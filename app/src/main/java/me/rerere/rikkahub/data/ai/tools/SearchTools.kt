@@ -1,5 +1,12 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -35,8 +42,9 @@ fun createSearchTools(
                 name = "search_web",
                 description = """
                     Search the web for up-to-date or specific information. Use focused
-                    keywords; run multiple searches if needed. Today is ${today.toLocalString(true)}.
-                    Response: items[].id/title/url/text, images[] (may be empty).
+                    keywords; pass `query` for a single search or `queries` (array of strings,
+                    up to 10) to run multiple searches concurrently in one call. Today is ${today.toLocalString(true)}.
+                    Response: items[].id/title/url/text, images[] (may be empty) — or searches[] in batch mode.
                     Citations: append `[citation,domain](id)` after sentences that use
                     results; omit if none cited. Images: embed 2-4 relevant images[]
                     urls with Markdown `![](url)`; never fabricate urls.
@@ -47,20 +55,39 @@ fun createSearchTools(
                         index = settings.searchServiceSelected,
                         defaultValue = { SearchServiceOptions.DEFAULT })
                     val service = SearchService.getService(options)
-                    service.parameters(options)
+                    val base = service.parameters(options)
+                    if (base is InputSchema.Obj) {
+                        InputSchema.Obj(
+                            properties = buildJsonObject {
+                                base.properties.forEach { (k, v) -> put(k, v) }
+                                put("queries", buildJsonObject {
+                                    put("type", "array")
+                                    put("description", "Multiple search queries to run concurrently in one call (up to 10).")
+                                    put("items", buildJsonObject { put("type", "string") })
+                                })
+                            },
+                            required = emptyList(),
+                        )
+                    } else {
+                        base
+                    }
                 },
-                execute = {
+                execute = { input ->
                     val options = settings.searchServices.getOrElse(
                         index = settings.searchServiceSelected,
                         defaultValue = { SearchServiceOptions.DEFAULT })
                     val service = SearchService.getService(options)
-                    val result = service.search(
-                        params = it.jsonObject,
-                        commonOptions = settings.searchCommonOptions,
-                        serviceOptions = options,
-                    )
-                    val results =
-                        JsonInstantPretty.encodeToJsonElement(result.getOrThrow()).jsonObject.let { json ->
+                    val obj = input.jsonObject
+                    val queries = (obj["queries"] as? JsonArray)
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { q -> q.isNotEmpty() } }
+
+                    suspend fun runSingle(params: JsonObject): JsonObject {
+                        val result = service.search(
+                            params = params,
+                            commonOptions = settings.searchCommonOptions,
+                            serviceOptions = options,
+                        )
+                        return JsonInstantPretty.encodeToJsonElement(result.getOrThrow()).jsonObject.let { json ->
                             val map = json.toMutableMap()
                             map["items"] =
                                 JsonArray(map["items"]!!.jsonArray.mapIndexed { index, item ->
@@ -71,7 +98,50 @@ fun createSearchTools(
                                 })
                             JsonObject(map)
                         }
-                    listOf(UIMessagePart.Text(results.toString()))
+                    }
+
+                    if (queries != null) {
+                        require(queries.isNotEmpty()) { "queries must not be empty" }
+                        require(queries.size <= 10) { "queries supports at most 10 searches per call" }
+                        val sem = Semaphore(4)
+                        val batchResults = coroutineScope {
+                            queries.map { q ->
+                                async(Dispatchers.IO) {
+                                    sem.withPermit {
+                                        val singleParams = JsonObject(
+                                            obj.toMutableMap().apply {
+                                                remove("queries")
+                                                put("query", JsonPrimitive(q))
+                                            }
+                                        )
+                                        try {
+                                            val res = runSingle(singleParams)
+                                            JsonObject(res.toMutableMap().apply {
+                                                put("query", JsonPrimitive(q))
+                                            })
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (t: Throwable) {
+                                            buildJsonObject {
+                                                put("query", q)
+                                                put("error", (t.message ?: t.javaClass.simpleName).take(500))
+                                            }
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        listOf(
+                            UIMessagePart.Text(
+                                buildJsonObject {
+                                    put("searches", JsonArray(batchResults))
+                                }.toString()
+                            )
+                        )
+                    } else {
+                        val results = runSingle(obj)
+                        listOf(UIMessagePart.Text(results.toString()))
+                    }
                 }
             )
         )

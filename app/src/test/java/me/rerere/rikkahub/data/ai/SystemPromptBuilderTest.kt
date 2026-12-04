@@ -19,10 +19,11 @@ class SystemPromptBuilderTest {
         )
 
         assertTrue(prompt.startsWith("Assistant prompt"))
+        assertTrue(prompt.contains(SystemPromptBuilder.PROCESS_REPORTING_PROMPT))
         assertTrue(prompt.contains("Tool guidance: prefer low-cost text tools"))
         assertTrue(prompt.endsWith("Surface addendum"))
 
-        // Stable-first: assistant + tools precede the volatile memory/recent-chats sections.
+        // Stable-first: assistant + reporting policy + tools precede the volatile memory/recent-chats sections.
         assertTrue(prompt.indexOf("Assistant prompt") < prompt.indexOf("Tool guidance"))
         assertTrue(prompt.indexOf("Tool A") < prompt.indexOf("Tool B"))
         assertTrue(prompt.indexOf("Tool B") < prompt.indexOf("**Memories**"))
@@ -31,20 +32,16 @@ class SystemPromptBuilderTest {
     }
 
     @Test
-    fun `tool guidance treats search_tools as discovery-only, not a gate`() {
+    fun `tool guidance directs model to native batch params and code_mode with internal search_tools`() {
         val prompt = builder.build(
             assistantPrompt = "Assistant prompt",
             toolPrompts = listOf("Tool A"),
         )
-        // Every enabled tool is declared every turn: guidance must not tell the model
-        // tools are outside "the current set" or that search_tools must run first.
-        assertTrue(
-            prompt.contains(
-                "use search_tools only to find a capability whose name you don't know"
-            )
-        )
-        assertFalse(prompt.contains("current set"))
-        assertFalse(prompt.contains("not in your current"))
+        assertTrue(prompt.contains(SystemPromptBuilder.PROCESS_REPORTING_PROMPT))
+        assertTrue(prompt.contains("workspace_read_file"))
+        assertTrue(prompt.contains("natively accept batch arrays"))
+        assertTrue(prompt.contains("Use `code_mode`"))
+        assertTrue(prompt.contains("tools.search_tools"))
     }
 
     @Test

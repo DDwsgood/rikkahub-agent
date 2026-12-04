@@ -16,9 +16,15 @@ package me.rerere.rikkahub.data.ai
  */
 class SystemPromptBuilder {
 
+    companion object {
+        const val PROCESS_REPORTING_PROMPT =
+            "You **must** report your working process during task.Update the user on meaningful progress, a decision, a major finding, a blocker, or a need for intervention, so material changes stay trackable.Do not report only when you'll be idle.\n" +
+                "**ALL** communication is in the language the user uses."
+    }
+
     /**
      * Returns the system prompt split into `(stable, volatile)`.
-     * - stable: assistant prompt + tool cost guidance + tool prompts.
+     * - stable: assistant prompt + communication policy + tool guidance + tool prompts.
      * - volatile: memory + recent chats + per-call addendum.
      * Either may be blank.
      */
@@ -31,9 +37,11 @@ class SystemPromptBuilder {
     ): Pair<String, String> {
         val stable = buildString {
             if (assistantPrompt.isNotBlank()) append(assistantPrompt)
+            if (isNotEmpty()) appendLine()
+            append(PROCESS_REPORTING_PROMPT)
             if (toolPrompts.isNotEmpty()) {
                 if (isNotEmpty()) appendLine()
-                appendLine("Tool guidance: prefer low-cost text tools before visual ones. Most device/MCP tools are not preloaded — use search_tools only to find a capability whose name you don't know; discovery exposes it for the rest of the turn.")
+                appendLine("Tool guidance: prefer low-cost text tools before visual ones. Core file/search/memory tools (`workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_export_to_downloads`, `search_web`, `memory_tool`) natively accept batch arrays (`paths`/`files`/`edits`/`queries`/`operations`) to act on multiple targets in one call. Use `code_mode` (restricted JS runtime) to run MCP and Android device tools efficiently; call `tools.search_tools(...)` inside `code_mode` to inspect full schemas of unlisted tools.")
                 toolPrompts.forEachIndexed { index, toolPrompt ->
                     if (index > 0) appendLine()
                     append(toolPrompt)

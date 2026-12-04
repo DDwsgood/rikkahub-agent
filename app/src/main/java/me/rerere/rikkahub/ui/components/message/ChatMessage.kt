@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +72,9 @@ import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
@@ -88,6 +92,7 @@ import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkahub.ui.components.webview.WebViewContentCache
 import me.rerere.rikkahub.ui.components.ui.ChainOfThought
 import me.rerere.rikkahub.ui.components.ui.Favicon
+import me.rerere.rikkahub.ui.components.ui.acrylicSurface
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.ui.context.LocalSettings
@@ -99,6 +104,7 @@ import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.urlDecode
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.uuid.Uuid
 
 @Composable
 fun ChatMessage(
@@ -166,6 +172,8 @@ fun ChatMessage(
         }
         ProvideTextStyle(textStyle) {
             MessagePartsBlock(
+                messageId = message.id,
+                processedDurationMs = computeProcessedDurationMillis(message),
                 assistant = assistant,
                 role = message.role,
                 parts = message.parts,
@@ -270,6 +278,8 @@ fun ChatMessage(
 @OptIn(FlowPreview::class)
 @Composable
 private fun MessagePartsBlock(
+    messageId: Uuid,
+    processedDurationMs: Long?,
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -293,10 +303,15 @@ private fun MessagePartsBlock(
             partsState.forEach { part ->
                 if (part is UIMessagePart.Tool && part.toolName == "search_web" && part.isExecuted) {
                     val outputText = part.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-                    val items =
-                        runCatching { JsonInstant.parseToJsonElement(outputText).jsonObject["items"]?.jsonArray }.getOrNull()
-                            ?: return@forEach
-                    items.forEach { item ->
+                    val root = runCatching { JsonInstant.parseToJsonElement(outputText).jsonObject }.getOrNull()
+                        ?: return@forEach
+                    val allItems = buildList {
+                        root["items"]?.jsonArray?.let { addAll(it) }
+                        root["searches"]?.jsonArray?.forEach { searchEl ->
+                            runCatching { searchEl.jsonObject["items"]?.jsonArray }.getOrNull()?.let { addAll(it) }
+                        }
+                    }
+                    allItems.forEach { item ->
                         val id = item.jsonObject["id"]?.jsonPrimitive?.content ?: return@forEach
                         val url = item.jsonObject["url"]?.jsonPrimitive?.content ?: return@forEach
                         if (citationId == id) {
@@ -318,14 +333,199 @@ private fun MessagePartsBlock(
             }
     }
 
-    // Render parts in original order (group thinking/tool as chain-of-thought)
     // Key by size + last-part identity to avoid Compose's O(N) list-comparison on every
     // recomposition. During streaming the list grows one element at a time so size alone is
     // sufficient to detect a meaningful change; the lastOrNull() hash catches in-place edits
     // on the tail part (e.g. streaming text appended to the final Text part).
     val partsKey = parts.size.toString() + (parts.lastOrNull()?.hashCode()?.toString() ?: "")
-    val groupedParts = remember(partsKey) { parts.groupMessageParts() }
-    groupedParts.fastForEach { block ->
+    val hasPendingApproval = parts.any {
+        it is UIMessagePart.Tool && it.approvalState is ToolApprovalState.Pending
+    }
+    val shouldCollapseProcess = role == MessageRole.ASSISTANT && !loading && !hasPendingApproval
+    val split = remember(partsKey) { parts.splitAssistantProcess() }
+
+    var processExpanded by remember(messageId) { mutableStateOf(false) }
+    LaunchedEffect(loading) {
+        if (!loading) {
+            processExpanded = false
+        }
+    }
+
+    if (shouldCollapseProcess && split.processParts.isNotEmpty()) {
+        val processBlocks = remember(partsKey) { split.processParts.groupMessageParts() }
+        val finalBlocks = remember(partsKey) { split.finalParts.groupMessageParts() }
+        val summaryLabel = if (processedDurationMs != null) {
+            stringResource(R.string.chat_message_processed_duration, formatProcessedDuration(processedDurationMs))
+        } else {
+            stringResource(R.string.chat_message_processed)
+        }
+        val pillShape = RoundedCornerShape(14.dp)
+
+        Column(
+            modifier = Modifier.animateContentSize(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .acrylicSurface(shape = pillShape, highOpacity = true)
+                    .clip(pillShape)
+                    .clickable { processExpanded = !processExpanded },
+                color = Color.Transparent,
+                shape = pillShape,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.CheckmarkCircle02,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = summaryLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Icon(
+                        imageVector = if (processExpanded) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (processExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    RenderMessagePartBlocks(
+                        blocks = processBlocks,
+                        assistant = assistant,
+                        role = role,
+                        model = model,
+                        loading = false,
+                        forceExpandThinking = true,
+                        handleClickCitation = handleClickCitation,
+                        onToolApproval = onToolApproval,
+                        onToolAnswer = onToolAnswer,
+                        onUserMessageClick = onUserMessageClick,
+                    )
+                }
+            }
+        }
+
+        if (finalBlocks.isNotEmpty()) {
+            RenderMessagePartBlocks(
+                blocks = finalBlocks,
+                assistant = assistant,
+                role = role,
+                model = model,
+                loading = false,
+                forceExpandThinking = false,
+                handleClickCitation = handleClickCitation,
+                onToolApproval = onToolApproval,
+                onToolAnswer = onToolAnswer,
+                onUserMessageClick = onUserMessageClick,
+            )
+        }
+    } else {
+        val groupedParts = remember(partsKey) { parts.groupMessageParts() }
+        RenderMessagePartBlocks(
+            blocks = groupedParts,
+            assistant = assistant,
+            role = role,
+            model = model,
+            loading = loading,
+            forceExpandThinking = false,
+            handleClickCitation = handleClickCitation,
+            onToolApproval = onToolApproval,
+            onToolAnswer = onToolAnswer,
+            onUserMessageClick = onUserMessageClick,
+        )
+    }
+
+    // Annotations (always rendered at the end)
+    if (annotations.isNotEmpty()) {
+        Column(
+            modifier = Modifier.animateContentSize(),
+        ) {
+            var expand by remember { mutableStateOf(false) }
+            if (expand) {
+                ProvideTextStyle(
+                    MaterialTheme.typography.labelMedium.copy(
+                        color = MaterialTheme.extendColors.gray8.copy(alpha = 0.65f)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .drawWithContent {
+                                drawContent()
+                                drawRoundRect(
+                                    color = contentColor.copy(alpha = 0.2f),
+                                    size = Size(width = 10f, height = size.height),
+                                )
+                            }
+                            .padding(start = 16.dp)
+                            .padding(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        annotations.fastForEachIndexed { index, annotation ->
+                            when (annotation) {
+                                is UIMessageAnnotation.UrlCitation -> {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Favicon(annotation.url, modifier = Modifier.size(20.dp))
+                                        Text(
+                                            text = buildAnnotatedString {
+                                                append("${index + 1}. ")
+                                                withLink(LinkAnnotation.Url(annotation.url)) {
+                                                    append(annotation.title.urlDecode())
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TextButton(
+                onClick = {
+                    expand = !expand
+                }
+            ) {
+                Text(stringResource(R.string.citations_count, annotations.size))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenderMessagePartBlocks(
+    blocks: List<MessagePartBlock>,
+    assistant: Assistant?,
+    role: MessageRole,
+    model: Model?,
+    loading: Boolean,
+    forceExpandThinking: Boolean,
+    handleClickCitation: (String) -> Unit,
+    onToolApproval: ((toolCallId: String, approved: Boolean, reason: String, scope: me.rerere.rikkahub.service.ChatService.ApprovalScope, toolName: String) -> Unit)?,
+    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)?,
+    onUserMessageClick: (() -> Unit)?,
+) {
+    val context = LocalContext.current
+    val settings = LocalSettings.current
+
+    blocks.fastForEach { block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
                 if (block.steps.isNotEmpty()) {
@@ -342,7 +542,7 @@ private fun MessagePartsBlock(
                         modifier = Modifier.animateContentSize(),
                         steps = block.steps,
                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
-                        forceExpanded = hasPendingApproval,
+                        forceExpanded = forceExpandThinking || hasPendingApproval,
                         useAcrylic = true,
                     ) { step ->
                         when (step) {
@@ -375,12 +575,6 @@ private fun MessagePartsBlock(
             is MessagePartBlock.ContentBlock -> key(block.index) {
                 when (val part = block.part) {
                     is UIMessagePart.Text -> {
-                        // A Text part may carry a `rikkahub.webview` metadata block
-                        // emitted by a JS skill. When present we render a tap-to-open
-                        // card that routes into BrowserActivity instead of the standard
-                        // markdown ("browser as the viewer"). The card returns true on
-                        // render so we skip the markdown branch. Only consider for
-                        // non-user messages: user messages don't carry this metadata.
                         val renderedAsWebviewCard =
                             role != MessageRole.USER && SkillWebviewCardOrNull(part)
                         val textContent = @Composable {
@@ -611,63 +805,6 @@ private fun MessagePartsBlock(
                         // Skip unknown part types (e.g., deprecated ToolCall, ToolResult, Search)
                     }
                 }
-            }
-        }
-    }
-
-    // Annotations (always rendered at the end)
-    if (annotations.isNotEmpty()) {
-        Column(
-            modifier = Modifier.animateContentSize(),
-        ) {
-            var expand by remember { mutableStateOf(false) }
-            if (expand) {
-                ProvideTextStyle(
-                    MaterialTheme.typography.labelMedium.copy(
-                        color = MaterialTheme.extendColors.gray8.copy(alpha = 0.65f)
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .drawWithContent {
-                                drawContent()
-                                drawRoundRect(
-                                    color = contentColor.copy(alpha = 0.2f),
-                                    size = Size(width = 10f, height = size.height),
-                                )
-                            }
-                            .padding(start = 16.dp)
-                            .padding(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        annotations.fastForEachIndexed { index, annotation ->
-                            when (annotation) {
-                                is UIMessageAnnotation.UrlCitation -> {
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Favicon(annotation.url, modifier = Modifier.size(20.dp))
-                                        Text(
-                                            text = buildAnnotatedString {
-                                                append("${index + 1}. ")
-                                                withLink(LinkAnnotation.Url(annotation.url)) {
-                                                    append(annotation.title.urlDecode())
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            TextButton(
-                onClick = {
-                    expand = !expand
-                }
-            ) {
-                Text(stringResource(R.string.citations_count, annotations.size))
             }
         }
     }

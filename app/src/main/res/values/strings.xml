@@ -2505,8 +2505,8 @@
   <string name="setting_page_tool_approvals_systemone_endpoint">SystemOne endpoint</string>
   <string name="setting_page_tool_approvals_systemone_invalid">Enter a valid HTTPS endpoint ending in /v1/systemone, a model ID, and an API key. HTTP is allowed only on loopback.</string>
   <string name="setting_page_initial_tools">Initial Exposed Tools</string>
-  <string name="setting_page_initial_tools_desc">Configure which tools are declared directly on turn 1 before search_tools.</string>
-  <string name="setting_page_initial_tools_hint">Only checked tools are sent in the initial request schema. Unchecked tools stay available via tool search.</string>
+  <string name="setting_page_initial_tools_desc">Configure which Code Mode tools (Android &amp; MCP) expose full schemas upfront.</string>
+  <string name="setting_page_initial_tools_hint">Checked Android/MCP tools show full usage inside Code Mode alongside tools.search_tools. Unchecked ones are listed by name only. Workspace, Memory, and Termux tools are always directly exposed.</string>
   <string name="setting_page_initial_tools_reset">Reset</string>
   <string name="setting_page_initial_tools_search_hint">Filter tools…</string>
   <string name="setting_page_initial_tools_cat_core">Core</string>
@@ -2590,6 +2590,10 @@
   <string name="tool_display_search_media">Search Media</string>
   <string name="tool_display_conversation_search">Search Conversations</string>
   <string name="tool_display_search_tools">Search Tools</string>
+  <string name="tool_display_code_mode">Code Mode (JS)</string>
+  <string name="tool_ui_code_mode_calls">Executed Tools</string>
+  <string name="chat_message_processed">Processed</string>
+  <string name="chat_message_processed_duration">Processed %1$s</string>
   <string name="tool_display_use_skill">Use Skill</string>
   <string name="tool_display_skill_get_content">Read Skill Content</string>
   <string name="tool_display_skill_install_from_url">Install Skill from URL</string>

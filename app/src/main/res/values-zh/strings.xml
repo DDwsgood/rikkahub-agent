@@ -2507,8 +2507,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_tool_approvals_systemone_endpoint">SystemOne 端点</string>
   <string name="setting_page_tool_approvals_systemone_invalid">请输入以 /v1/systemone 结尾的有效 HTTPS 端点、模型 ID 和 API 密钥。只有本机回环地址支持 HTTP。</string>
   <string name="setting_page_initial_tools">初始暴露工具</string>
-  <string name="setting_page_initial_tools_desc">配置首轮直接暴露给模型的默认工具（其余工具通过搜索按需发现）。</string>
-  <string name="setting_page_initial_tools_hint">仅勾选的工具会在首轮请求中直接声明；未勾选的工具仍可通过工具搜索按需发现并调用。</string>
+  <string name="setting_page_initial_tools_desc">配置 Code Mode 中默认展示完整用法的 Android 与 MCP 工具。</string>
+  <string name="setting_page_initial_tools_hint">勾选的 Android/MCP 工具会与 tools.search_tools 一同在 Code Mode 中展示完整用法，其余工具仅挂名并按需搜索。工作区、记忆与 Termux 工具始终直接暴露。</string>
   <string name="setting_page_initial_tools_reset">恢复默认</string>
   <string name="setting_page_initial_tools_search_hint">筛选工具…</string>
   <string name="setting_page_initial_tools_cat_core">核心工具</string>
@@ -2592,6 +2592,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_display_search_media">搜索媒体</string>
   <string name="tool_display_conversation_search">搜索对话</string>
   <string name="tool_display_search_tools">搜索工具</string>
+  <string name="tool_display_code_mode">代码模式 (JS)</string>
+  <string name="tool_ui_code_mode_calls">实际调用的工具</string>
+  <string name="chat_message_processed">已处理</string>
+  <string name="chat_message_processed_duration">已处理 %1$s</string>
   <string name="tool_display_use_skill">使用技能</string>
   <string name="tool_display_skill_get_content">读取技能内容</string>
   <string name="tool_display_skill_install_from_url">从网址安装技能</string>

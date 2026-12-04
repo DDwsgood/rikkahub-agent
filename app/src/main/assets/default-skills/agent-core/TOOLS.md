@@ -2,9 +2,10 @@
 
 ## Discovery and common controls
 
-Local capabilities are opt-in per assistant. Enabled tools are callable even before their declarations appear in `tools`; discovery or first use adds them. `search_tools` is discovery-only: find unfamiliar capabilities and read exact schemas, not unlock execution. Never infer a tool name from this map's category labels.
+Local capabilities are opt-in per assistant. Workspace tools, `memory_tool`, Termux tools, `ask_user`, and `code_mode` are always directly exposed. Android device tools and MCP tools run inside `code_mode` (a restricted QuickJS ES2020 runtime), where `tools.search_tools` and initially exposed tools show full schemas and other tools are listed by name for on-demand discovery via `tools.search_tools(...)`.
 
-- Always injected: `get_time_info` (date/time/timezone) and `eval_javascript` (QuickJS, five seconds, no DOM/network/Node).
+- Core tools natively accept batch arrays (`workspace_read_file.paths`, `workspace_write_file.files`, `workspace_edit_file.edits`, `workspace_export_to_downloads.paths`, `search_web.queries`, `memory_tool.operations`) to operate on multiple items in one call.
+- Use `code_mode` for MCP tools, Android tools (sdcard, clipboard, apps, browser, cron, device info, etc.), and local JS computation.
 - `ask_user`: structured clarification. `memory_tool`: durable memory. `skill_get_content` / `use_skill`: retrieve or activate relevant skills; keep heavier coding guidance lazy.
 - Interactive sensitive/mutating calls use UI approvals, including Telegram Yes/No. Some tools cannot Always Allow. Headless cron, workflow, external-intent, and sub-agent calls auto-approve; establish authority before dispatch.
 - Read `{success, reason}` or `{error, recovery}` results, not just tool completion. Follow HEARTBEAT for recovery; do not bypass a guard.
@@ -43,14 +44,14 @@ Other device APIs use Android tools. For attachments: `whisper_status` → inspe
 ## 3. PRoot workspace and MCP
 
 - `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`: files inside the selected Linux rootfs.
-- `workspace_shell`: foreground commands. `workspace_run_background`, `workspace_background_status`, `workspace_background_kill`: managed long-running processes.
+- `workspace_shell`: foreground commands, or pass `background: true` for persistent long-running processes (dev servers, watchers).
 - Bound real directories: `/workspace`, `/skills`, `/tool_outputs`, `/upload`. Use `/tmp` for scratch without assuming automatic cleanup. The environment runs as app uid; apparent root is not host privilege. No systemd, Docker, kernel modules, or host firewall control. Match binaries to arm64-v8a or x86_64.
 - Optional `/sdcard` shared-storage mount is per workspace: **none (default), read-only, read-write**. Read-only is a strict user promise enforced by tool-layer guards, not a kernel-level PRoot restriction. No writes, deletes, truncation, or indirect workarounds. Process copies in `/workspace`; write back only with an authorized writable configuration.
 - MCP `type: stdio` servers run in a fixed workspace rootfs via commands such as npx/uvx/Python. Discover server tools and schemas; do not assume they run on a remote machine.
 
 ## 4. Headless in-app browser
 
-The WebView supports opening pages, text/DOM/link extraction, clicking, typing, scrolling, form submission, selection, keys, JavaScript, cookies, dialogs, viewport, click-and-read, and history. Discover exact tools with `search_tools`. It returns no screen images. Verify with page text/DOM; use Android node text only for the foreground phone UI. `browser_eval_js` runs in the page, unlike QuickJS `eval_javascript`.
+The WebView supports opening pages, text/DOM/link extraction, clicking, typing, scrolling, form submission, selection, keys, JavaScript, cookies, dialogs, viewport, click-and-read, and history. Discover exact tools with `tools.search_tools` inside `code_mode`. It returns no screen images. Verify with page text/DOM; use Android node text only for the foreground phone UI. `browser_eval_js` runs in the page, unlike QuickJS `code_mode`.
 
 ## 5. Delegation and unattended work
 

@@ -31,6 +31,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.KNOWN_CONFIGURABLE_TOOLS
 import me.rerere.rikkahub.data.ai.tools.ToolRegistry
 import me.rerere.rikkahub.data.ai.tools.effectiveInitialExposedTools
+import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.ui.components.message.tools.toolDisplayName
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -58,8 +59,11 @@ fun SettingInitialToolsPage() {
     }
     val allTools = remember {
         val map = linkedMapOf<String, String>()
-        KNOWN_CONFIGURABLE_TOOLS.forEach { (name, cat) -> map[name] = cat }
+        KNOWN_CONFIGURABLE_TOOLS
+            .filter { (name, _) -> isCodeModeTool(name) }
+            .forEach { (name, cat) -> map[name] = cat }
         ToolRegistry.getAll()
+            .filter { entry -> isCodeModeTool(entry.name) }
             .sortedBy { it.name }
             .forEach { entry -> map.putIfAbsent(entry.name, entry.category) }
         map.entries.map { (name, cat) -> ConfigurableToolItem(name, cat) }
@@ -81,7 +85,7 @@ fun SettingInitialToolsPage() {
     }
 
     val grouped = remember(filtered) {
-        val order = listOf("shell", "workspace", "file", "misc")
+        val order = listOf("misc", "file", "app", "browser", "cron", "device", "mcp")
         filtered.groupBy { it.category }.toSortedMap(
             compareBy<String> {
                 val idx = order.indexOf(it)

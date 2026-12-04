@@ -299,10 +299,8 @@ object HardlineCommandGuard {
             // layer (e.g. sdcard/boundary rules) belongs in a separate guard.
             toolName == "workspace_shell" || toolName == "workspace_run_background" ->
                 checkShellCommand(input["command"]?.jsonPrimitive?.contentOrNull)
-            // eval_javascript: no shell to match. JS-side hardline patterns are out of
-            // scope because QuickJS in this repo has no DOM / Node / fetch — realistic
-            // blast radius is bounded to local CPU. Add JS rules here when the surface
-            // grows.
+            // eval_javascript / code_mode: QuickJS itself has no DOM / Node / fetch, and
+            // every inner tool call inside code_mode runs checkToolParsed() before executing.
             else -> null
         }
     }

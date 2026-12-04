@@ -1,9 +1,19 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -16,7 +26,6 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.utils.generateUnifiedDiff
-import me.rerere.workspace.BackgroundStatus
 import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceManager
@@ -25,6 +34,8 @@ import java.io.ByteArrayOutputStream
 
 private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
+private const val MAX_WORKSPACE_BATCH_ITEMS = 25
+private const val MAX_WORKSPACE_READ_CONCURRENCY = 8
 
 val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_read_file" to false,
@@ -32,9 +43,6 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_edit_file" to false,
     "workspace_export_to_downloads" to false,
     "workspace_shell" to true,
-    "workspace_run_background" to true,
-    "workspace_background_status" to false,
-    "workspace_background_kill" to false,
 )
 
 fun resolveWorkspaceToolApproval(name: String, overrides: Map<String, Boolean>): Boolean =
@@ -57,9 +65,6 @@ suspend fun createWorkspaceTools(
         createEditFileTool(workspaceId, ::needsApproval, workspaceRepository),
         createExportToDownloadsTool(workspaceId, ::needsApproval, workspaceRepository),
         createShellTool(workspaceId, ::needsApproval, workspaceRepository, shellCwd),
-        createRunBackgroundTool(workspaceId, ::needsApproval, workspaceRepository, shellCwd),
-        createBackgroundStatusTool(workspaceId, ::needsApproval, workspaceRepository),
-        createBackgroundKillTool(workspaceId, ::needsApproval, workspaceRepository),
     )
 }
 
@@ -77,32 +82,104 @@ private fun createReadFileTool(
 ) = Tool(
     name = "workspace_read_file",
     description = """
-        Read a file in the bound workspace Rootfs (absolute path; /workspace is the
-        files area). Supports UTF-8 text and common image formats.
+        Read one or more files in the bound workspace Rootfs (absolute path; /workspace is the
+        files area). Pass `path` for a single file, or `paths` (array, up to $MAX_WORKSPACE_BATCH_ITEMS)
+        to read multiple files in a single call. Supports UTF-8 text and common image formats.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                putPathProperty(required = false)
+                put("paths", buildJsonObject {
+                    put("type", "array")
+                    put("description", "Multiple absolute Rootfs paths to read in one call (up to $MAX_WORKSPACE_BATCH_ITEMS).")
+                    put("items", buildJsonObject { put("type", "string") })
+                })
             },
-            required = listOf("path"),
+            required = emptyList(),
         )
     },
     needsApproval = { needsApproval("workspace_read_file") },
-    execute = {
-        val path = it.jsonObject.absolutePath("path")
-        if (path.isImagePath()) {
-            workspaceRepository.readImageInRootfs(workspaceId, path)
-        } else {
-            val text = workspaceRepository.readTextInRootfs(workspaceId, path)
-            listOf(
-                UIMessagePart.Text(
-                    buildJsonObject {
-                        put("path", path)
-                        put("text", text)
-                    }.toString()
-                )
+    execute = { input ->
+        val obj = input.jsonObject
+        val batchPaths = obj.stringList("paths")
+        if (batchPaths != null) {
+            require(batchPaths.isNotEmpty()) { "paths must not be empty" }
+            require(batchPaths.size <= MAX_WORKSPACE_BATCH_ITEMS) {
+                "paths supports at most $MAX_WORKSPACE_BATCH_ITEMS files per call"
+            }
+            val normalizedPaths = batchPaths.map { WorkspacePublicExport.normalizeRootfsPath(it) }
+            val sem = Semaphore(MAX_WORKSPACE_READ_CONCURRENCY)
+            data class ReadOutcome(
+                val entry: JsonObject,
+                val images: List<UIMessagePart.Image>,
             )
+            val outcomes = coroutineScope {
+                normalizedPaths.map { path ->
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            try {
+                                if (path.isImagePath()) {
+                                    val parts = workspaceRepository.readImageInRootfs(workspaceId, path)
+                                    val imgs = parts.filterIsInstance<UIMessagePart.Image>()
+                                    ReadOutcome(
+                                        entry = buildJsonObject {
+                                            put("path", path)
+                                            put("type", "image")
+                                            put("images", imgs.size)
+                                        },
+                                        images = imgs,
+                                    )
+                                } else {
+                                    val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+                                    ReadOutcome(
+                                        entry = buildJsonObject {
+                                            put("path", path)
+                                            put("text", text)
+                                        },
+                                        images = emptyList(),
+                                    )
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                ReadOutcome(
+                                    entry = buildJsonObject {
+                                        put("path", path)
+                                        put("error", (t.message ?: t.javaClass.simpleName).take(500))
+                                    },
+                                    images = emptyList(),
+                                )
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+            buildList {
+                add(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("files", buildJsonArray { outcomes.forEach { add(it.entry) } })
+                        }.toString()
+                    )
+                )
+                outcomes.forEach { addAll(it.images) }
+            }
+        } else {
+            val path = obj.absolutePath("path")
+            if (path.isImagePath()) {
+                workspaceRepository.readImageInRootfs(workspaceId, path)
+            } else {
+                val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+                listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("path", path)
+                            put("text", text)
+                        }.toString()
+                    )
+                )
+            }
         }
     },
 )
@@ -114,33 +191,87 @@ private fun createWriteFileTool(
 ) = Tool(
     name = "workspace_write_file",
     description = """
-        Write a UTF-8 text file in the bound workspace Rootfs (absolute path;
-        /workspace is the files area).
+        Write one or more UTF-8 text files in the bound workspace Rootfs (absolute path;
+        /workspace is the files area). Pass `path` + `text` for a single file, or `files`
+        (array of {path, text, overwrite?}, up to $MAX_WORKSPACE_BATCH_ITEMS) to write multiple
+        files in one call.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                putPathProperty(required = false)
                 put("text", buildJsonObject {
                     put("type", "string")
-                    put("description", "UTF-8 text content to write")
+                    put("description", "UTF-8 text content to write (single-file mode)")
                 })
                 put("overwrite", buildJsonObject {
                     put("type", "boolean")
                     put("description", "Whether to overwrite an existing file. Defaults to true.")
                 })
+                put("files", buildJsonObject {
+                    put("type", "array")
+                    put("description", "Multiple files to write in one call (up to $MAX_WORKSPACE_BATCH_ITEMS).")
+                    put("items", buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject {
+                            putPathProperty(required = true)
+                            put("text", buildJsonObject {
+                                put("type", "string")
+                                put("description", "UTF-8 text content to write")
+                            })
+                            put("overwrite", buildJsonObject {
+                                put("type", "boolean")
+                                put("description", "Whether to overwrite an existing file. Defaults to true.")
+                            })
+                        })
+                        put("required", buildJsonArray {
+                            add(JsonPrimitive("path"))
+                            add(JsonPrimitive("text"))
+                        })
+                    })
+                })
             },
-            required = listOf("path", "text"),
+            required = emptyList(),
         )
     },
-    needsApproval = { needsApproval("workspace_write_file") || it.pathOutsideWritableRoots("path") },
-    execute = {
-        val params = it.jsonObject
-        val path = params.absolutePath("path")
-        val text = params.string("text") ?: error("text is required")
-        val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
-        val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, text, overwrite)
-        listOf(UIMessagePart.Text(entry.toJson().toString()))
+    needsApproval = {
+        needsApproval("workspace_write_file") || it.anyWritePathOutsideWritableRoots()
+    },
+    execute = { input ->
+        val params = input.jsonObject
+        val batchFiles = params["files"] as? JsonArray
+        if (batchFiles != null) {
+            require(batchFiles.isNotEmpty()) { "files must not be empty" }
+            require(batchFiles.size <= MAX_WORKSPACE_BATCH_ITEMS) {
+                "files supports at most $MAX_WORKSPACE_BATCH_ITEMS items per call"
+            }
+            val results = buildJsonArray {
+                batchFiles.forEachIndexed { idx, elem ->
+                    val item = elem as? JsonObject ?: error("files[$idx] must be an object")
+                    val path = item.absolutePath("path")
+                    val text = item.string("text") ?: error("files[$idx].text is required")
+                    val overwrite = item["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
+                    try {
+                        val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, text, overwrite)
+                        add(entry.toJson())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        add(buildJsonObject {
+                            put("path", path)
+                            put("error", (t.message ?: t.javaClass.simpleName).take(500))
+                        })
+                    }
+                }
+            }
+            listOf(UIMessagePart.Text(buildJsonObject { put("files", results) }.toString()))
+        } else {
+            val path = params.absolutePath("path")
+            val text = params.string("text") ?: error("text is required")
+            val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
+            val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, text, overwrite)
+            listOf(UIMessagePart.Text(entry.toJson().toString()))
+        }
     },
 )
 
@@ -151,61 +282,157 @@ private fun createEditFileTool(
 ) = Tool(
     name = "workspace_edit_file",
     description = """
-        Replace old_text with new_text in a UTF-8 file in the bound workspace Rootfs
-        (absolute path; /workspace is the files area). old_text must occur exactly
-        once unless replace_all=true. Falls back to whitespace-tolerant matching.
+        Replace old_text with new_text in one or more UTF-8 files in the bound workspace Rootfs
+        (absolute path; /workspace is the files area). Pass `path` + `old_text` + `new_text` for a
+        single edit, or `edits` (array of {path, old_text, new_text, replace_all?}, up to
+        $MAX_WORKSPACE_BATCH_ITEMS) to apply multiple edits across one or more files in one call.
+        old_text must occur exactly once unless replace_all=true. Falls back to whitespace-tolerant matching.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(required = true)
+                putPathProperty(required = false)
                 put("old_text", buildJsonObject {
                     put("type", "string")
-                    put("description", "Exact text to replace")
+                    put("description", "Exact text to replace (single-edit mode)")
                 })
                 put("new_text", buildJsonObject {
                     put("type", "string")
-                    put("description", "Replacement text")
+                    put("description", "Replacement text (single-edit mode)")
                 })
                 put("replace_all", buildJsonObject {
                     put("type", "boolean")
                     put("description", "Whether to replace every occurrence. Defaults to false.")
                 })
+                put("edits", buildJsonObject {
+                    put("type", "array")
+                    put("description", "Multiple edits to apply in order (up to $MAX_WORKSPACE_BATCH_ITEMS). Each item can specify its own `path` or inherit top-level `path`.")
+                    put("items", buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject {
+                            putPathProperty(required = false)
+                            put("old_text", buildJsonObject {
+                                put("type", "string")
+                                put("description", "Exact text to replace")
+                            })
+                            put("new_text", buildJsonObject {
+                                put("type", "string")
+                                put("description", "Replacement text")
+                            })
+                            put("replace_all", buildJsonObject {
+                                put("type", "boolean")
+                                put("description", "Whether to replace every occurrence. Defaults to false.")
+                            })
+                        })
+                        put("required", buildJsonArray {
+                            add(JsonPrimitive("old_text"))
+                            add(JsonPrimitive("new_text"))
+                        })
+                    })
+                })
             },
-            required = listOf("path", "old_text", "new_text"),
+            required = emptyList(),
         )
     },
-    needsApproval = { needsApproval("workspace_edit_file") || it.pathOutsideWritableRoots("path") },
-    execute = {
-        val params = it.jsonObject
-        val path = params.absolutePath("path")
-        val oldText = params.string("old_text") ?: error("old_text is required")
-        val newText = params.string("new_text") ?: error("new_text is required")
-        val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
-        require(oldText.isNotEmpty()) { "old_text must not be empty" }
-
-        val original = workspaceRepository.readTextInRootfs(workspaceId, path)
-        // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
-        val result = try {
-            replaceText(original, oldText, newText, replaceAll)
-        } catch (e: IllegalArgumentException) {
-            error("${e.message} (path: $path)")
-        }
-        val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, result.updated, overwrite = true)
-        val diff = generateUnifiedDiff(original, result.updated, entry.path)
-        listOf(
-            UIMessagePart.Text(
-                text = buildJsonObject {
-                    put("path", entry.path)
-                    put("replacements", result.replacements)
-                    if (result.strategy != ExactReplacer.name) put("matchStrategy", result.strategy)
-                    put("sizeBytes", entry.sizeBytes)
-                    put("updatedAt", entry.updatedAt)
-                }.toString(),
-                // diff 存入 metadata 供 UI 渲染 diff view, 不会随工具结果发送给 API
-                metadata = diff?.let { d -> DiffMetadata(diff = d).toMetadata() },
+    needsApproval = {
+        needsApproval("workspace_edit_file") || it.anyEditPathOutsideWritableRoots()
+    },
+    execute = { input ->
+        val params = input.jsonObject
+        val batchEdits = params["edits"] as? JsonArray
+        if (batchEdits != null) {
+            require(batchEdits.isNotEmpty()) { "edits must not be empty" }
+            require(batchEdits.size <= MAX_WORKSPACE_BATCH_ITEMS) {
+                "edits supports at most $MAX_WORKSPACE_BATCH_ITEMS items per call"
+            }
+            val defaultPath = params.string("path")?.let { WorkspacePublicExport.normalizeRootfsPath(it) }
+            val diffItems = mutableListOf<JsonObject>()
+            val resultItems = buildJsonArray {
+                batchEdits.forEachIndexed { idx, elem ->
+                    val item = elem as? JsonObject ?: error("edits[$idx] must be an object")
+                    val path = item.string("path")?.let { WorkspacePublicExport.normalizeRootfsPath(it) }
+                        ?: defaultPath
+                        ?: error("edits[$idx].path is required")
+                    val oldText = item.string("old_text") ?: error("edits[$idx].old_text is required")
+                    val newText = item.string("new_text") ?: error("edits[$idx].new_text is required")
+                    val replaceAll = item["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
+                    try {
+                        require(oldText.isNotEmpty()) { "old_text must not be empty" }
+                        val original = workspaceRepository.readTextInRootfs(workspaceId, path)
+                        val result = try {
+                            replaceText(original, oldText, newText, replaceAll)
+                        } catch (e: IllegalArgumentException) {
+                            error("${e.message} (path: $path)")
+                        }
+                        val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, result.updated, overwrite = true)
+                        val diff = generateUnifiedDiff(original, result.updated, entry.path)
+                        if (diff != null) {
+                            diffItems.add(buildJsonObject {
+                                put("index", idx)
+                                put("path", entry.path)
+                                put("diff", diff)
+                            })
+                        }
+                        add(buildJsonObject {
+                            put("path", entry.path)
+                            put("replacements", result.replacements)
+                            if (result.strategy != ExactReplacer.name) put("matchStrategy", result.strategy)
+                            put("sizeBytes", entry.sizeBytes)
+                            put("updatedAt", entry.updatedAt)
+                        })
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        add(buildJsonObject {
+                            put("path", path)
+                            put("error", (t.message ?: t.javaClass.simpleName).take(500))
+                        })
+                    }
+                }
+            }
+            val meta = if (diffItems.isNotEmpty()) {
+                buildJsonObject {
+                    put("batch_diffs", JsonArray(diffItems))
+                }
+            } else {
+                null
+            }
+            listOf(
+                UIMessagePart.Text(
+                    text = buildJsonObject { put("edits", resultItems) }.toString(),
+                    metadata = meta,
+                )
             )
-        )
+        } else {
+            val path = params.absolutePath("path")
+            val oldText = params.string("old_text") ?: error("old_text is required")
+            val newText = params.string("new_text") ?: error("new_text is required")
+            val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
+            require(oldText.isNotEmpty()) { "old_text must not be empty" }
+
+            val original = workspaceRepository.readTextInRootfs(workspaceId, path)
+            // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
+            val result = try {
+                replaceText(original, oldText, newText, replaceAll)
+            } catch (e: IllegalArgumentException) {
+                error("${e.message} (path: $path)")
+            }
+            val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, result.updated, overwrite = true)
+            val diff = generateUnifiedDiff(original, result.updated, entry.path)
+            listOf(
+                UIMessagePart.Text(
+                    text = buildJsonObject {
+                        put("path", entry.path)
+                        put("replacements", result.replacements)
+                        if (result.strategy != ExactReplacer.name) put("matchStrategy", result.strategy)
+                        put("sizeBytes", entry.sizeBytes)
+                        put("updatedAt", entry.updatedAt)
+                    }.toString(),
+                    // diff 存入 metadata 供 UI 渲染 diff view, 不会随工具结果发送给 API
+                    metadata = diff?.let { d -> DiffMetadata(diff = d).toMetadata() },
+                )
+            )
+        }
     },
 )
 
@@ -219,6 +446,7 @@ private fun createShellTool(
     description = buildString {
         append("Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. ")
         append("Use cwd for a path relative to the workspace files root. ")
+        append("Set background=true to run a long-lived process persistently in the background (for dev servers or watchers; do NOT append '&'). ")
         append("Shared device storage may be mounted at /sdcard depending on the workspace's sdcard mode: ")
         append("when mounted, treat files under /sdcard as the USER'S PERSONAL data (photos, documents) — ")
         append("never bulk-delete or overwrite public directories such as /sdcard/DCIM, /sdcard/Pictures or /sdcard/Download; ")
@@ -250,7 +478,14 @@ private fun createShellTool(
                     put("type", "integer")
                     put(
                         "description",
-                        "Command timeout in seconds. Defaults to 30, max $SHELL_TIMEOUT_MAX_SECONDS."
+                        "Foreground command timeout in seconds. Defaults to 30, max $SHELL_TIMEOUT_MAX_SECONDS. Ignored when background=true."
+                    )
+                })
+                put("background", buildJsonObject {
+                    put("type", "boolean")
+                    put(
+                        "description",
+                        "Whether to run the command persistently in the background (survives across tool calls, for dev servers or watchers). Do NOT append '&'. Defaults to false."
                     )
                 })
             },
@@ -269,170 +504,39 @@ private fun createShellTool(
         WorkspaceSdcardGuard.check(command, sdcardMode)?.let { error(it) }
         val cwd = (params.string("cwd") ?: defaultCwd.orEmpty())
             .removePrefix("/workspace/").removePrefix("/workspace")
-        val timeoutMillis = params.string("timeout")?.toLongOrNull()
-            ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
-            ?.times(1_000L)
-            ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
-        val result = workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
-        listOf(
-            UIMessagePart.Text(
-                buildJsonObject {
-                    put("exitCode", result.exitCode)
-                    put("stdout", result.stdout)
-                    put("stderr", result.stderr)
-                    put("timedOut", result.timedOut)
-                    if (result.truncated) put("truncated", true)
-                }.toString()
+        val runInBackground = params["background"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
+        if (runInBackground) {
+            val status = workspaceRepository.startBackground(workspaceId, command, cwd)
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("id", status.id)
+                        put("status", "running")
+                        put("background", true)
+                        put("command", status.command)
+                    }.toString()
+                )
             )
-        )
-    },
-)
-
-private fun createRunBackgroundTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
-    defaultCwd: String? = null,
-) = Tool(
-    name = "workspace_run_background",
-    description = buildString {
-        append("Run a shell command persistently in the background in the bound workspace Rootfs — survives across tool calls, for dev servers or watchers. Do NOT append '&'. ")
-        append("Returns a task id: poll with workspace_background_status, stop with workspace_background_kill. ")
-        append("cwd is relative to the workspace files root. ")
-        if (!defaultCwd.isNullOrBlank()) {
-            append("Defaults to '$defaultCwd'. ")
-        }
-        append("Requires Rootfs to be installed and ready.")
-    },
-    parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("command", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Shell command to run persistently in the background")
-                })
-                put("cwd", buildJsonObject {
-                    put("type", "string")
-                    put(
-                        "description",
-                        if (!defaultCwd.isNullOrBlank()) {
-                            "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
-                        } else {
-                            "Working directory relative to the workspace files root. Defaults to root."
-                        }
-                    )
-                })
-            },
-            required = listOf("command"),
-        )
-    },
-    needsApproval = { needsApproval("workspace_run_background") },
-    execute = {
-        val params = it.jsonObject
-        val command = params.string("command") ?: error("command is required")
-        // 与 workspace_shell 相同的 sdcard 守卫: 后台进程同样以 app uid 跑在 proot 里
-        val sdcardMode = workspaceRepository.sdcardMode(workspaceId)
-        WorkspaceSdcardGuard.check(command, sdcardMode)?.let { error(it) }
-        val cwd = (params.string("cwd") ?: defaultCwd.orEmpty())
-            .removePrefix("/workspace/").removePrefix("/workspace")
-        val status = workspaceRepository.startBackground(workspaceId, command, cwd)
-        listOf(
-            UIMessagePart.Text(
-                buildJsonObject {
-                    put("id", status.id)
-                    put("status", "running")
-                    put("command", status.command)
-                }.toString()
-            )
-        )
-    },
-)
-
-private fun createBackgroundStatusTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
-) = Tool(
-    name = "workspace_background_status",
-    description = """
-        Check the status and captured output of background processes started with workspace_run_background.
-        Omit id to list every background process for this workspace.
-    """.trimIndent().replace("\n", " "),
-    parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Task id returned by workspace_run_background. Omit to list all.")
-                })
-            },
-            required = emptyList(),
-        )
-    },
-    needsApproval = { needsApproval("workspace_background_status") },
-    execute = {
-        val taskId = it.jsonObject.string("id")
-        val statuses = if (taskId != null) {
-            listOfNotNull(workspaceRepository.backgroundStatus(workspaceId, taskId))
         } else {
-            workspaceRepository.listBackground(workspaceId)
+            val timeoutMillis = params.string("timeout")?.toLongOrNull()
+                ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
+                ?.times(1_000L)
+                ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
+            val result = workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("exitCode", result.exitCode)
+                        put("stdout", result.stdout)
+                        put("stderr", result.stderr)
+                        put("timedOut", result.timedOut)
+                        if (result.truncated) put("truncated", true)
+                    }.toString()
+                )
+            )
         }
-        listOf(
-            UIMessagePart.Text(
-                buildJsonObject {
-                    put("processes", buildJsonArray {
-                        statuses.forEach { status -> add(status.toJson()) }
-                    })
-                }.toString()
-            )
-        )
     },
 )
-
-private fun createBackgroundKillTool(
-    workspaceId: String,
-    needsApproval: (String) -> Boolean,
-    workspaceRepository: WorkspaceRepository,
-) = Tool(
-    name = "workspace_background_kill",
-    description = "Stop a background process started with workspace_run_background.",
-    parameters = {
-        InputSchema.Obj(
-            properties = buildJsonObject {
-                put("id", buildJsonObject {
-                    put("type", "string")
-                    put("description", "Task id returned by workspace_run_background")
-                })
-            },
-            required = listOf("id"),
-        )
-    },
-    needsApproval = { needsApproval("workspace_background_kill") },
-    execute = {
-        val taskId = it.jsonObject.string("id") ?: error("id is required")
-        val killed = workspaceRepository.killBackground(workspaceId, taskId)
-        listOf(
-            UIMessagePart.Text(
-                buildJsonObject {
-                    put("id", taskId)
-                    put("killed", killed)
-                }.toString()
-            )
-        )
-    },
-)
-
-private fun BackgroundStatus.toJson() = buildJsonObject {
-    put("id", id)
-    put("command", command)
-    put("status", if (running) "running" else "exited")
-    if (!running) put("exitCode", exitCode)
-    put("startedAt", startedAtMillis)
-    put("stdout", stdout)
-    put("stderr", stderr)
-    if (droppedStdout > 0) put("droppedStdout", droppedStdout)
-    if (droppedStderr > 0) put("droppedStderr", droppedStderr)
-}
 
 private fun kotlinx.serialization.json.JsonObject.string(name: String): String? =
     this[name]?.jsonPrimitive?.contentOrNull
@@ -567,33 +671,110 @@ private fun createExportToDownloadsTool(
                     put("type", "string")
                     put("description", "Optional output filename override in Downloads")
                 })
+                put("paths", buildJsonObject {
+                    put("type", "array")
+                    put("description", "Optional array of Rootfs paths to export in one call (up to $MAX_WORKSPACE_BATCH_ITEMS).")
+                    put("items", buildJsonObject { put("type", "string") })
+                })
             },
-            required = listOf("path"),
+            required = emptyList(),
         )
     },
     needsApproval = { needsApproval("workspace_export_to_downloads") },
-    execute = {
-        val obj = it.jsonObject
-        val path = obj.absolutePath("path")
-        val filename = obj.string("filename")?.takeIf { name -> name.isNotBlank() }
-        val exported = workspaceRepository.exportWorkspacePathToDownloads(
-            id = workspaceId,
-            rootfsPath = path,
-            customFileName = filename,
-        )
-        listOf(
-            UIMessagePart.Text(
-                buildJsonObject {
-                    put("success", true)
-                    put("source_path", path)
-                    put("display_path", exported.displayPath)
-                    exported.contentUri?.let { uri -> put("content_uri", uri) }
-                    put("bytes_written", exported.bytesWritten)
-                }.toString()
+    execute = { input ->
+        val obj = input.jsonObject
+        val batchPaths = obj.stringList("paths")
+        if (batchPaths != null) {
+            require(batchPaths.isNotEmpty()) { "paths must not be empty" }
+            require(batchPaths.size <= MAX_WORKSPACE_BATCH_ITEMS) {
+                "paths supports at most $MAX_WORKSPACE_BATCH_ITEMS files per call"
+            }
+            val exportedItems = buildJsonArray {
+                batchPaths.forEach { rawPath ->
+                    val path = WorkspacePublicExport.normalizeRootfsPath(rawPath)
+                    try {
+                        val exported = workspaceRepository.exportWorkspacePathToDownloads(
+                            id = workspaceId,
+                            rootfsPath = path,
+                            customFileName = null,
+                        )
+                        add(buildJsonObject {
+                            put("success", true)
+                            put("source_path", path)
+                            put("display_path", exported.displayPath)
+                            exported.contentUri?.let { uri -> put("content_uri", uri) }
+                            put("bytes_written", exported.bytesWritten)
+                        })
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        add(buildJsonObject {
+                            put("success", false)
+                            put("source_path", path)
+                            put("error", (t.message ?: t.javaClass.simpleName).take(500))
+                        })
+                    }
+                }
+            }
+            listOf(UIMessagePart.Text(buildJsonObject { put("files", exportedItems) }.toString()))
+        } else {
+            val path = obj.absolutePath("path")
+            val filename = obj.string("filename")?.takeIf { name -> name.isNotBlank() }
+            val exported = workspaceRepository.exportWorkspacePathToDownloads(
+                id = workspaceId,
+                rootfsPath = path,
+                customFileName = filename,
             )
-        )
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("success", true)
+                        put("source_path", path)
+                        put("display_path", exported.displayPath)
+                        exported.contentUri?.let { uri -> put("content_uri", uri) }
+                        put("bytes_written", exported.bytesWritten)
+                    }.toString()
+                )
+            )
+        }
     },
 )
+
+private fun JsonObject.stringList(name: String): List<String>? {
+    val arr = this[name] as? JsonArray ?: return null
+    return arr.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+}
+
+private fun kotlinx.serialization.json.JsonElement.anyWritePathOutsideWritableRoots(): Boolean =
+    runCatching {
+        val obj = jsonObject
+        val files = obj["files"] as? JsonArray
+        if (files != null) {
+            files.any { elem ->
+                val p = (elem as? JsonObject)?.absolutePath("path") ?: return@any true
+                p.isOutsideWritableRoots()
+            }
+        } else {
+            obj.absolutePath("path").isOutsideWritableRoots()
+        }
+    }.getOrDefault(true)
+
+private fun kotlinx.serialization.json.JsonElement.anyEditPathOutsideWritableRoots(): Boolean =
+    runCatching {
+        val obj = jsonObject
+        val edits = obj["edits"] as? JsonArray
+        if (edits != null) {
+            val defaultPath = obj.string("path")?.let { WorkspacePublicExport.normalizeRootfsPath(it) }
+            edits.any { elem ->
+                val p = (elem as? JsonObject)?.string("path")?.let { WorkspacePublicExport.normalizeRootfsPath(it) }
+                    ?: defaultPath
+                    ?: return@any true
+                p.isOutsideWritableRoots()
+            }
+        } else {
+            obj.absolutePath("path").isOutsideWritableRoots()
+        }
+    }.getOrDefault(true)
 
 private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
     val raw = string(name) ?: error("$name is required")

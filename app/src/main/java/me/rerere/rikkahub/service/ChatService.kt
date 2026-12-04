@@ -70,15 +70,17 @@ import me.rerere.rikkahub.data.ai.approval.ToolReviewAction
 import me.rerere.rikkahub.data.ai.reviewForPermissionMode
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.buildMcpToolName
+import me.rerere.rikkahub.data.ai.tools.CODE_MODE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.DEFAULT_INITIAL_EXPOSED_TOOLS
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.LocalTools
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.ai.tools.ToolRegistry
+import me.rerere.rikkahub.data.ai.tools.createCodeModeTool
 import me.rerere.rikkahub.data.ai.tools.createSearchTools
 import me.rerere.rikkahub.data.ai.tools.createSkillTools
 import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
-import me.rerere.rikkahub.data.ai.tools.toolSearchTool
+import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
@@ -151,7 +153,7 @@ internal val DIRECT_LOCAL_TOOL_OPTIONS = setOf(
  * Tools that are always injected regardless of assistant tool config, so sub-agents
  * (which inherit the parent's tool set) don't use bash workarounds for basic needs.
  */
-internal val ESSENTIAL_TOOL_NAMES = setOf("get_time_info", "eval_javascript")
+internal val ESSENTIAL_TOOL_NAMES = setOf("get_time_info")
 
 /** Max length of an MCP tool description injected into prompts/search results. */
 private const val MAX_MCP_TOOL_DESC_CHARS = 500
@@ -204,7 +206,9 @@ internal fun selectDirectLocalToolNames(
     directOptionToolNames: Set<String>,
     availableToolNames: Set<String>,
     initialExposedToolNames: Set<String> = DEFAULT_INITIAL_EXPOSED_TOOLS,
-): Set<String> = availableToolNames.intersect(initialExposedToolNames)
+): Set<String> = availableToolNames.filterTo(linkedSetOf()) {
+    !isCodeModeTool(it) && it != "eval_javascript"
+}
 
 internal fun backgroundTextGenerationParams(
     model: Model,
@@ -1217,18 +1221,24 @@ class ChatService(
 
             val allLocalTools = localTools.getTools(assistant.localTools, baseInvocationCtx).toMutableList()
 
-            // Ensure essential tools are always available, even if the assistant doesn't have them
-            // enabled. Sub-agents inherit the parent's tool configuration, which may omit basic tools
-            // like get_time_info, leading to bash workarounds (e.g. running `date` via workspace_shell).
-            // These are nearly free and universally useful.
+            // Ensure get_time_info is always available inside code_mode, even if the assistant
+            // doesn't have it explicitly enabled.
             if (allLocalTools.none { it.name == "get_time_info" }) {
                 allLocalTools.add(localTools.timeTool)
+                ToolRegistry.register(
+                    ToolRegistry.ToolEntry(
+                        name = localTools.timeTool.name,
+                        description = localTools.timeTool.description,
+                        category = "misc",
+                        schema = runCatching { localTools.timeTool.parameters() }.getOrNull(),
+                        needsApproval = false,
+                        source = ToolRegistry.ToolSource.LOCAL,
+                    )
+                )
             }
-            if (allLocalTools.none { it.name == "eval_javascript" }) {
-                allLocalTools.add(localTools.javascriptTool)
-            }
-            if ("termux_run_command" in effectiveInitialTools &&
-                allLocalTools.none { it.name == "termux_run_command" } &&
+            // Embedded Termux is excluded from code_mode and always directly exposed whenever
+            // installed, even if not explicitly toggled per assistant.
+            if (allLocalTools.none { it.name == "termux_run_command" } &&
                 localTools.isEmbeddedTermuxInstalled()
             ) {
                 val termuxTool = localTools.embeddedTermuxTool
@@ -1316,10 +1326,21 @@ class ChatService(
                 )
             }
 
-            // Only configured initial tools are declared up front; every other enabled tool
-            // (including sdcard_*, workspace background/export, device tools, and MCP tools)
-            // is exposed lazily via search_tools or execution.
+            // Partition tools into:
+            // 1. Direct tools (NOT in code_mode): workspace tools, memory_tool (injected by
+            //    GenerationHandler), Termux tools, ask_user, web search, skills, code_mode, batch.
+            //    These are always directly exposed to the agent on turn 1.
+            // 2. Codemode tools: all MCP tools + all Android-side local tools + search_tools.
+            //    These execute inside the restricted QuickJS `code_mode` runtime (with
+            //    search_tools and configured initialExposedTools fully documented, and all
+            //    other codemode tools listed by name only).
             val discoveredToolNames = session.discoveredToolNames
+            val directLocalTools = allLocalTools.filter {
+                !isCodeModeTool(it.name) && it.name != "eval_javascript"
+            }
+            val codemodeLocalTools = allLocalTools.filter { isCodeModeTool(it.name) }
+            val codemodeTools = codemodeLocalTools + mcpToolDefinitions
+
             val discoverableTools = buildDiscoverableToolMap(allLocalTools, mcpToolDefinitions, workspaceTools)
                 .mapValues { (_, tool) ->
                     tool.copy(execute = { input ->
@@ -1328,10 +1349,10 @@ class ChatService(
                     })
                 }
             val invocationCtx = baseInvocationCtx.copy(
-                dynamicToolsProvider = {
-                    val orderedNames = synchronized(discoveredToolNames) { discoveredToolNames.toList() }
-                    orderedNames.mapNotNull { discoverableTools[it] }
-                },
+                // Codemode tools stay inside `code_mode` rather than being re-declared as
+                // individual top-level LLM tools. Keep `resolvableToolsProvider` complete so
+                // `batch` and legacy history tool calls resolve cleanly.
+                dynamicToolsProvider = { emptyList() },
                 resolvableToolsProvider = {
                     discoverableTools.values.toList()
                 },
@@ -1348,10 +1369,11 @@ class ChatService(
                 } else {
                     assistant.systemPrompt
                 }
-            val initialNames = effectiveInitialTools + ESSENTIAL_TOOL_NAMES
             val initialToolNamesSnapshot = buildList {
-                allLocalTools.filter { it.name in initialNames }.forEach { add(it.name) }
-                workspaceTools.filter { it.name in initialNames }.forEach { add(it.name) }
+                directLocalTools.forEach { add(it.name) }
+                workspaceTools.forEach { add(it.name) }
+                add(CODE_MODE_TOOL_NAME)
+                effectiveInitialTools.sorted().forEach { add("cm:$it") }
             }
             val prefixConfigKey = me.rerere.rikkahub.data.ai.ConversationPrefixCache.PrefixConfigKey(
                 modelId = model.modelId,
@@ -1382,38 +1404,56 @@ class ChatService(
                 },
             )
 
-            // Static tools injected up front (search_tools meta-tool + web search + initial
-            // exposed local/workspace tools + essentials + skills).
-            val tools = buildList {
-                // Always inject the search_tools meta-tool first.
-                add(
-                    toolSearchTool(
-                        availableToolNames = discoverableTools.keys,
-                        onDiscovered = { names -> discoveredToolNames.addAll(names) },
-                    )
+            val yoloSnapshot = toolApprovalPreferences.currentYolo()
+            val alwaysAllowedSnapshot = toolApprovalPreferences.current()
+            val isToolAutoApprovedSync: (String) -> Boolean = { toolName ->
+                if (toolName == "ask_user") {
+                    me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+                        .shouldAutoApprove(conversationId)
+                } else {
+                    (baseInvocationCtx.isHeadless && yoloSnapshot) ||
+                        me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+                            .shouldAutoApprove(conversationId) ||
+                        me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList
+                            .isAllowedForChat(conversationId, toolName) ||
+                        alwaysAllowedSnapshot.contains(toolName)
+                }
+            }
+
+            val webSearchTools = if (assistant.enableWebSearch) {
+                createSearchTools(settings, today = prefixSnapshot.pinnedDate)
+            } else {
+                emptyList()
+            }
+            val skillTools = if (assistant.enabledSkills.isNotEmpty()) {
+                createSkillTools(
+                    enabledSkills = assistant.enabledSkills,
+                    allSkills = skillManager.listSkills(),
+                    skillManager = skillManager,
                 )
+            } else {
+                emptyList()
+            }
 
-                // Search tools (web search) - conditionally injected with pinned date.
-                if (assistant.enableWebSearch) {
-                    addAll(createSearchTools(settings, today = prefixSnapshot.pinnedDate))
-                }
+            val codeModeTool = createCodeModeTool(
+                codemodeTools = codemodeTools,
+                initialExposedToolNames = effectiveInitialTools,
+                onDiscovered = { names -> discoveredToolNames.addAll(names) },
+                isInnerToolAutoApproved = isToolAutoApprovedSync,
+                isHeadless = baseInvocationCtx.isHeadless,
+            )
 
-                // Initial exposed local & workspace tools (configurable in Settings).
-                addAll(allLocalTools.filter { it.name in initialNames })
-                addAll(workspaceTools.filter { it.name in initialNames })
-
-                // Skill tools - conditionally injected.
-                if (assistant.enabledSkills.isNotEmpty()) {
-                    addAll(
-                        createSkillTools(
-                            enabledSkills = assistant.enabledSkills,
-                            allSkills = skillManager.listSkills(),
-                            skillManager = skillManager,
-                        )
-                    )
-                }
-
-                // MCP tools are declared only after search_tools discovers them.
+            // Top-level tools declared up front:
+            // - Direct non-codemode tools (workspace, termux, ask_user, web search, skills)
+            //   with native multi-item batch support on read/write/edit/export/search/memory
+            // - `code_mode` (restricted JS runtime hosting MCP + Android tools + search_tools)
+            // - `memory_tool` (injected directly by GenerationHandler when enableMemory is on)
+            val tools = buildList {
+                addAll(directLocalTools)
+                addAll(workspaceTools)
+                addAll(webSearchTools)
+                addAll(skillTools)
+                add(codeModeTool)
             }
 
             generationHandler.generateText(
@@ -1430,28 +1470,6 @@ class ChatService(
                         .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
                         .takeUnless { baseInvocationCtx.isHeadless },
                 isToolAutoApproved = { toolName ->
-                    // YOLO mode ("I AM STUPID" toggle in Settings → Tool approvals): every
-                    // tool auto-approves. User opted into this explicitly. HARDLINE still
-                    // blocks rm -rf / et al — that check runs BEFORE auto-approval in
-                    // GenerationHandler, so YOLO can't smuggle one through.
-                    //
-                    // Headless conversations (cron-driven) also auto-approve EVERY tool;
-                    // the user pre-authorised the schedule itself at job-creation time
-                    // and there's no UI surface to prompt at fire time.
-                    //
-                    // Otherwise: "Allow for this chat" (in-memory, per-conversation) OR
-                    // "Always Allow" (DataStore-backed, across the whole app). The
-                    // Once-grant lives in the message itself as
-                    // ToolApprovalState.Approved, so it's already handled by the regular
-                    // Pending → Approved transition.
-                    //
-                    // ask_user is a human-input request, NOT a permission gate. It must pause
-                    // for the user whenever there's a surface to ask on (the in-app question card
-                    // or the Telegram clarify flow), so it ignores YOLO and the allow-lists —
-                    // otherwise it auto-executes its placeholder body and returns
-                    // ask_user_unavailable. In a headless run (cron / sub-agent) there's nobody to
-                    // answer, so it still auto-approves there and falls through to that graceful
-                    // envelope instead of hanging the turn.
                     if (toolName == "ask_user") {
                         me.rerere.rikkahub.data.ai.tools.HeadlessConversations
                             .shouldAutoApprove(conversationId)

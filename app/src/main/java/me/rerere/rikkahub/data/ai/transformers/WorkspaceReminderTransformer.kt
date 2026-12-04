@@ -111,7 +111,7 @@ private fun buildWorkspacePrompt(
  */
 private fun buildWorkspaceNotReadyPrompt(workspace: WorkspaceEntity): String = buildString {
     appendLine("<workspace-setup>")
-    appendLine("A workspace named \"${workspace.name}\" is bound to this assistant, but its Linux shell is not ready (status: ${workspace.shellStatus}), so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_shell, workspace_run_background, workspace_background_status, workspace_background_kill) are NOT available right now.")
+    appendLine("A workspace named \"${workspace.name}\" is bound to this assistant, but its Linux shell is not ready (status: ${workspace.shellStatus}), so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_export_to_downloads, workspace_shell) are NOT available right now.")
     val howto = when (workspace.shellStatus) {
         WorkspaceShellStatus.INSTALLING.name ->
             "the rootfs is currently installing; ask them to wait for the install to finish, then send a new message."
@@ -130,7 +130,7 @@ private fun buildWorkspaceNotReadyPrompt(workspace: WorkspaceEntity): String = b
  */
 private fun buildWorkspaceUnboundPrompt(): String = buildString {
     appendLine("<workspace-setup>")
-    appendLine("The user has a workspace, but none is bound to this assistant, so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_shell, workspace_run_background, workspace_background_status, workspace_background_kill) are NOT available.")
+    appendLine("The user has a workspace, but none is bound to this assistant, so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_export_to_downloads, workspace_shell) are NOT available.")
     appendLine("If the user asks to save files or run shell / Linux commands in a workspace, explain in the user's language how to enable it:")
     appendLine("1. Tap the + button in the chat input bar and select a workspace to bind it to this assistant.")
     appendLine("2. If that workspace's shell is not Ready yet, open Extensions > Workspace, open the workspace, and install its rootfs until the shell status shows Ready.")

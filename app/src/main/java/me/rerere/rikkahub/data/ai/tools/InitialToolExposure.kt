@@ -1,45 +1,73 @@
 package me.rerere.rikkahub.data.ai.tools
 
 /**
- * Default set of tool names exposed directly on turn 1 before any `search_tools` call.
- * All other enabled tools (including `sdcard_*`, `workspace_run_background`,
- * `workspace_background_status`, `workspace_background_kill`, `workspace_export_to_downloads`,
- * device tools, and MCP tools) are discovered lazily via `search_tools`.
+ * Tools that are NOT hosted inside `code_mode` and are therefore always exposed directly
+ * to the agent on turn 1 whenever enabled (and excluded from the "Initial Exposed Tools"
+ * settings page):
+ * - Workspace tools (`workspace_*`)
+ * - Memory tools (`memory_tool`)
+ * - Termux tools (`termux_*`, `transcribe_audio_file`, `whisper_status`)
+ * - Core agent / meta / search / skill tools (`ask_user`, `batch`, `code_mode`,
+ *   `search_tools`, `eval_javascript`, `search_web`, `scrape_web`, `search_media`,
+ *   `use_skill`, `skill_get_content`)
  */
-internal val DEFAULT_INITIAL_EXPOSED_TOOLS: Set<String> = linkedSetOf(
-    "ask_user",
-    "get_time_info",
-    "eval_javascript",
+internal val NON_CODEMODE_EXACT_TOOLS: Set<String> = setOf(
+    "memory_tool",
     "termux_run_command",
-    "workspace_read_file",
-    "workspace_write_file",
-    "workspace_edit_file",
-    "workspace_shell",
+    "transcribe_audio_file",
+    "whisper_status",
+    "ask_user",
+    "eval_javascript",
+    "search_tools",
+    CODE_MODE_TOOL_NAME,
+    "search_web",
+    "scrape_web",
+    "search_media",
+    "use_skill",
+    "skill_get_content",
 )
 
 /**
- * Resolves the effective initial exposed tool name set from Settings (`null` = built-in defaults).
+ * Returns true if [toolName] belongs inside the `code_mode` restricted JS runtime
+ * (MCP tools + Android-side device tools), and false if it is directly exposed to the
+ * agent (workspace, memory, termux, core meta tools).
  */
-internal fun effectiveInitialExposedTools(configured: Set<String>?): Set<String> =
-    configured ?: DEFAULT_INITIAL_EXPOSED_TOOLS
+internal fun isCodeModeTool(toolName: String): Boolean {
+    if (toolName.startsWith("workspace_")) return false
+    if (toolName.startsWith("termux_")) return false
+    if (toolName in NON_CODEMODE_EXACT_TOOLS) return false
+    return true
+}
 
 /**
- * Known built-in tool names surfaced in Settings -> Initial Exposed Tools even before
- * `ToolRegistry` is populated by the first generation turn.
+ * Default set of codemode tool names whose full usage/schemas are exposed upfront inside
+ * `code_mode` (alongside `tools.search_tools`, which is always fully exposed).
+ * All other enabled Android device tools and MCP tools are listed by name only inside
+ * `code_mode` and discovered via `tools.search_tools(...)`.
+ */
+internal val DEFAULT_INITIAL_EXPOSED_TOOLS: Set<String> = linkedSetOf(
+    "get_time_info",
+    "clipboard_tool",
+)
+
+/**
+ * Resolves the effective initial exposed codemode tool set from Settings (`null` = defaults),
+ * filtering out any non-codemode tools (workspace, memory, termux, etc.) that are always
+ * exposed directly.
+ */
+internal fun effectiveInitialExposedTools(configured: Set<String>?): Set<String> =
+    (configured ?: DEFAULT_INITIAL_EXPOSED_TOOLS).filterTo(linkedSetOf()) { isCodeModeTool(it) }
+
+/**
+ * Known built-in codemode tool names surfaced in Settings -> Initial Exposed Tools even
+ * before `ToolRegistry` is populated by the first generation turn.
+ *
+ * Non-codemode tools (workspace, memory, termux, ask_user, batch, code_mode) are always
+ * exposed directly and intentionally omitted here.
  */
 internal val KNOWN_CONFIGURABLE_TOOLS: List<Pair<String, String>> = listOf(
-    "ask_user" to "misc",
     "get_time_info" to "misc",
-    "eval_javascript" to "misc",
-    "termux_run_command" to "shell",
-    "workspace_shell" to "workspace",
-    "workspace_read_file" to "workspace",
-    "workspace_write_file" to "workspace",
-    "workspace_edit_file" to "workspace",
-    "workspace_run_background" to "workspace",
-    "workspace_background_status" to "workspace",
-    "workspace_background_kill" to "workspace",
-    "workspace_export_to_downloads" to "workspace",
+    "clipboard_tool" to "misc",
     "sdcard_list_files" to "file",
     "sdcard_read_file" to "file",
     "sdcard_write_binary_file" to "file",
@@ -55,4 +83,16 @@ internal val KNOWN_CONFIGURABLE_TOOLS: List<Pair<String, String>> = listOf(
     "show_image" to "file",
     "open_file" to "file",
     "write_text_file" to "file",
+    "launch_app" to "app",
+    "list_installed_apps" to "app",
+    "open_url" to "app",
+    "browser_open" to "browser",
+    "browser_get_text" to "browser",
+    "schedule_job" to "cron",
+    "list_jobs" to "cron",
+    "get_battery_status" to "device",
+    "get_wifi_info" to "device",
+    "get_storage_info" to "storage",
+    "web_fetch" to "misc",
+    "web_extract" to "misc",
 )

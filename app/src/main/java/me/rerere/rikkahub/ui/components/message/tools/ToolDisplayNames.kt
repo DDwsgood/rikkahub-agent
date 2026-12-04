@@ -14,6 +14,7 @@ private val TOOL_DISPLAY_NAME_RES: Map<String, Int> = mapOf(
     "recent_chats" to R.string.chat_message_tool_recent_chats,
     "conversation_search" to R.string.tool_display_conversation_search,
     "search_tools" to R.string.tool_display_search_tools,
+    "code_mode" to R.string.tool_display_code_mode,
     "use_skill" to R.string.tool_display_use_skill,
     "skill_get_content" to R.string.tool_display_skill_get_content,
     "skill_install_from_url" to R.string.tool_display_skill_install_from_url,

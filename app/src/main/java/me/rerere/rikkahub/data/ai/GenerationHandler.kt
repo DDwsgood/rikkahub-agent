@@ -12,6 +12,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.data.ai.tools.ToolExecutionApprovalContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
@@ -886,7 +888,13 @@ class GenerationHandler(
                             // Execute without a generation-loop wall-clock cap. Tools may
                             // enforce their own operation-specific timeout. User Stop and
                             // coroutine cancellation still interrupt execution mid-tool.
-                            val result = toolDef.execute(args)
+                            val result = withContext(
+                                ToolExecutionApprovalContext(
+                                    approvedByUser = tool.approvalState is ToolApprovalState.Approved
+                                )
+                            ) {
+                                toolDef.execute(args)
+                            }
                             // Upstream tool-output truncation: when the workspace shell is
                             // available, oversized text output is spilled to /tool_outputs/
                             // and replaced with a preview + read/grep instructions so the
@@ -1064,7 +1072,7 @@ class GenerationHandler(
                     prefixSnapshot?.pinnedRecentChatsPrompt = it
                 }
             } else ""
-            val toolPrompts = tools.map { tool -> tool.systemPrompt(model, messages) }
+            val toolPrompts = tools.map { tool -> tool.systemPrompt(model, messages) }.filter { it.isNotBlank() }
             // Split into stable (assistant + tools) and volatile (memory + recent chats +
             // addendum) so prompt caching survives memory injection: the stable part is the
             // cached prefix, the volatile part sits after it. See SystemPromptBuilder.

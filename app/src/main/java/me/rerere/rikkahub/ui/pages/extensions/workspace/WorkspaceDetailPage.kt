@@ -536,9 +536,6 @@ private fun workspaceToolApprovalItems() = listOf(
     "workspace_edit_file" to stringResource(R.string.workspace_detail_tool_edit_file),
     "workspace_export_to_downloads" to stringResource(R.string.workspace_detail_tool_export_to_downloads),
     "workspace_shell" to stringResource(R.string.workspace_detail_tool_shell),
-    "workspace_run_background" to stringResource(R.string.workspace_detail_tool_run_background),
-    "workspace_background_status" to stringResource(R.string.workspace_detail_tool_background_status),
-    "workspace_background_kill" to stringResource(R.string.workspace_detail_tool_background_kill),
 )
 
 @Composable

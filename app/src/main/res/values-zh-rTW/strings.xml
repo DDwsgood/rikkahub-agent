@@ -2437,8 +2437,8 @@
   <string name="workspace_detail_shared_dir_approval_note">寫入 /shared 仍會要求你授權。</string>
   <string name="setting_page_scheduled_jobs_calendar_permission_denied">需要日曆權限才能同步提醒。</string>
   <string name="setting_page_initial_tools">初始暴露工具</string>
-  <string name="setting_page_initial_tools_desc">設定首輪直接暴露給模型的預設工具（其餘工具透過搜尋按需發現）。</string>
-  <string name="setting_page_initial_tools_hint">僅勾選的工具會在首輪請求中直接宣告；未勾選的工具仍可透過工具搜尋按需發現並呼叫。</string>
+  <string name="setting_page_initial_tools_desc">設定 Code Mode 中預設展示完整用法的 Android 與 MCP 工具。</string>
+  <string name="setting_page_initial_tools_hint">勾選的 Android/MCP 工具會與 tools.search_tools 一同在 Code Mode 中展示完整用法，其餘工具僅掛名並按需搜尋。工作區、記憶與 Termux 工具始終直接暴露。</string>
   <string name="setting_page_initial_tools_reset">恢復預設</string>
   <string name="setting_page_initial_tools_search_hint">篩選工具…</string>
   <string name="setting_page_initial_tools_cat_core">核心工具</string>
@@ -2522,6 +2522,10 @@
   <string name="tool_display_search_media">搜尋媒體</string>
   <string name="tool_display_conversation_search">搜尋對話</string>
   <string name="tool_display_search_tools">搜尋工具</string>
+  <string name="tool_display_code_mode">程式碼模式 (JS)</string>
+  <string name="tool_ui_code_mode_calls">實際呼叫的工具</string>
+  <string name="chat_message_processed">已處理</string>
+  <string name="chat_message_processed_duration">已處理 %1$s</string>
   <string name="tool_display_use_skill">使用技能</string>
   <string name="tool_display_skill_get_content">讀取技能內容</string>
   <string name="tool_display_skill_install_from_url">從網址安裝技能</string>

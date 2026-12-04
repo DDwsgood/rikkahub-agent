@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.ui.UIMessagePart
@@ -111,6 +112,7 @@ object ToolUIRegistry {
         ReadFileToolUI,
         WriteFileToolUI,
         ShellToolUI,
+        CodeModeToolUI,
         RunJsToolUI,
         CreateCalendarEventToolUI,
         CreateContactToolUI,
@@ -238,6 +240,12 @@ internal fun formatToolArgumentSummary(toolName: String, arguments: JsonElement)
                 category != null -> "category=$category"
                 else -> null
             }
+        }
+        toolName == "code_mode" -> {
+            val code = (obj["code"] as? JsonPrimitive)?.content
+            code?.lineSequence()
+                ?.map { it.trim() }
+                ?.firstOrNull { it.isNotEmpty() && !it.startsWith("//") }
         }
         toolName in setOf("sdcard_move_file", "sdcard_copy_file", "ssh_upload", "ssh_download") -> {
             val src = firstNonBlank("source", "src", "local_path")

@@ -1,0 +1,162 @@
+package me.rerere.rikkahub.data.ai.tools
+
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.Tool
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CodeModeToolTest {
+
+    private fun dummyTool(
+        name: String,
+        desc: String = "desc for $name",
+        approval: Boolean = false,
+        paramName: String? = null,
+    ) = Tool(
+        name = name,
+        description = desc,
+        parameters = {
+            if (paramName != null) {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put(paramName, buildJsonObject { put("type", "string") })
+                    },
+                    required = listOf(paramName),
+                )
+            } else {
+                InputSchema.Obj(properties = buildJsonObject {})
+            }
+        },
+        needsApproval = { approval },
+        execute = { emptyList() },
+    )
+
+    @Test
+    fun `isCodeModeTool excludes workspace, memory, termux, and core meta tools`() {
+        assertFalse(isCodeModeTool("workspace_shell"))
+        assertFalse(isCodeModeTool("workspace_read_file"))
+        assertFalse(isCodeModeTool("workspace_write_file"))
+        assertFalse(isCodeModeTool("workspace_edit_file"))
+        assertFalse(isCodeModeTool("workspace_export_to_downloads"))
+        assertFalse(isCodeModeTool("memory_tool"))
+        assertFalse(isCodeModeTool("termux_run_command"))
+        assertFalse(isCodeModeTool("transcribe_audio_file"))
+        assertFalse(isCodeModeTool("whisper_status"))
+        assertFalse(isCodeModeTool("ask_user"))
+        assertFalse(isCodeModeTool(CODE_MODE_TOOL_NAME))
+
+        // Android device tools and MCP tools belong in code_mode.
+        assertTrue(isCodeModeTool("sdcard_read_file"))
+        assertTrue(isCodeModeTool("clipboard_tool"))
+        assertTrue(isCodeModeTool("launch_app"))
+        assertTrue(isCodeModeTool("browser_open"))
+        assertTrue(isCodeModeTool("schedule_job"))
+        assertTrue(isCodeModeTool("get_battery_status"))
+        assertTrue(isCodeModeTool("mcp__srv1_github__list_issues"))
+    }
+
+    @Test
+    fun `system prompt fully exposes search_tools and configured initial tools, lists others by name only`() {
+        val timeTool = dummyTool("get_time_info", desc = "Get device time")
+        val clipTool = dummyTool("clipboard_tool", desc = "Read or write clipboard", paramName = "action")
+        val batteryTool = dummyTool("get_battery_status", desc = "Battery details secret-desc")
+        val mcpTool = dummyTool("mcp__srv_git__list_repos", desc = "List git repos secret-desc", paramName = "org")
+
+        val prompt = buildCodeModeSystemPrompt(
+            codemodeTools = listOf(timeTool, clipTool, batteryTool, mcpTool),
+            initialExposedToolNames = setOf("get_time_info", "clipboard_tool"),
+        )
+
+        // search_tools is always fully documented inside code_mode.
+        assertTrue(prompt.contains("tools.search_tools(args)"))
+        // Configured initial exposed tools show description + parameter schema.
+        assertTrue(prompt.contains("tools.get_time_info(args)"))
+        assertTrue(prompt.contains("tools.clipboard_tool(args)"))
+        assertTrue(prompt.contains("\"action\""))
+        // Other tools are listed by name only (no full description or parameter schema).
+        assertTrue(prompt.contains("get_battery_status"))
+        assertTrue(prompt.contains("mcp__srv_git__list_repos"))
+        assertFalse(prompt.contains("Battery details secret-desc"))
+        assertFalse(prompt.contains("List git repos secret-desc"))
+    }
+
+    @Test
+    fun `static approval analyzer allows read-only and search scripts, gates side-effecting and dynamic calls`() {
+        val tools = mapOf(
+            "get_time_info" to dummyTool("get_time_info", approval = false),
+            "get_battery_status" to dummyTool("get_battery_status", approval = false),
+            "send_sms" to dummyTool("send_sms", approval = true),
+            "sdcard_read_file" to dummyTool("sdcard_read_file", approval = true),
+        )
+
+        // Pure JS and search_tools need no approval.
+        assertFalse(CodeModeApprovalAnalyzer.requiresApproval("1 + 2", tools, { false }))
+        assertFalse(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """tools.search_tools({ query: "sdcard" })""",
+                tools,
+                { false },
+            )
+        )
+        // Read-only tools need no approval.
+        assertFalse(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """const t = tools.get_time_info(); const b = tools.get_battery_status(); return { t, b };""",
+                tools,
+                { false },
+            )
+        )
+        // Approval-gated tool triggers approval unless auto-approved.
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """tools.sdcard_read_file({ path: "/sdcard/note.txt" })""",
+                tools,
+                { false },
+            )
+        )
+        assertFalse(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """tools.sdcard_read_file({ path: "/sdcard/note.txt" })""",
+                tools,
+                { it == "sdcard_read_file" },
+            )
+        )
+        // Dynamic bracket/call dispatch requires approval when any gated tool exists.
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """tools["send" + "_sms"]({ to: "123", body: "hi" })""",
+                tools,
+                { false },
+            )
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """callTool("send_sms", { to: "123", body: "hi" })""",
+                tools,
+                { false },
+            )
+        )
+    }
+
+    @Test
+    fun `formatCodeModeInvocationSummary formats opencode-style call line and redacts secrets`() {
+        val args = buildJsonObject {
+            put("method", "GET")
+            put("url", "https://huggingface.co/api/models?search=facexlib&limit=8")
+            put("api_key", "super-secret-value")
+        }
+        val redacted = redactCodeModeTraceArgs(args)
+        val line = formatCodeModeInvocationSummary("web_fetch", redacted)
+        assertTrue(line.startsWith("web_fetch ["))
+        assertTrue(line.contains("method=GET"))
+        assertTrue(line.contains("url=https://huggingface.co/api/models?search=facexlib&limit=8"))
+        assertTrue(line.contains("api_key=***"))
+        assertFalse(line.contains("super-secret-value"))
+
+        assertEquals("get_battery_status", formatCodeModeInvocationSummary("get_battery_status", buildJsonObject {}))
+    }
+}

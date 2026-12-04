@@ -23,8 +23,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.ui.DiffMetadata
@@ -62,6 +65,11 @@ object EditFileToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String {
         val path = context.arguments.getStringContent("path")
+            ?: (context.arguments.jsonObjectOrNull?.get("edits") as? JsonArray)
+                ?.mapNotNull { (it as? JsonObject)?.get("path")?.jsonPrimitiveOrNull?.contentOrNull }
+                ?.distinct()
+                ?.takeIf { it.isNotEmpty() }
+                ?.joinToString(", ")
         return if (path != null) stringResource(R.string.tool_ui_edit_file, path) else stringResource(R.string.tool_ui_edit_file_default)
     }
 
@@ -206,6 +214,11 @@ object WriteFileToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String {
         val path = context.arguments.getStringContent("path")
+            ?: (context.arguments.jsonObjectOrNull?.get("files") as? JsonArray)
+                ?.mapNotNull { (it as? JsonObject)?.get("path")?.jsonPrimitiveOrNull?.contentOrNull }
+                ?.distinct()
+                ?.takeIf { it.isNotEmpty() }
+                ?.joinToString(", ")
         return if (path != null) stringResource(R.string.tool_ui_write_file, path) else stringResource(R.string.tool_ui_write_file_default)
     }
 
@@ -404,9 +417,19 @@ object ShellToolUI : ToolUIRenderer {
     }
 }
 
-/** Shell 退出状态文本: exit code 为 0 显示绿色, 超时或非零显示错误色 */
+/** Shell 退出状态文本: exit code 为 0 或后台已启动显示绿色, 超时或非零显示错误色 */
 @Composable
 private fun ShellExitStatus(content: JsonElement, style: androidx.compose.ui.text.TextStyle) {
+    val isBackground = content.boolean("background") == true || content.getStringContent("status") == "running"
+    if (isBackground) {
+        val bgId = content.getStringContent("id")
+        Text(
+            text = if (bgId != null) "background #$bgId" else "background",
+            style = style,
+            color = DiffAddedColor,
+        )
+        return
+    }
     val exitCode = content.int("exitCode")
     val timedOut = content.boolean("timedOut") ?: false
     val ok = !timedOut && exitCode == 0

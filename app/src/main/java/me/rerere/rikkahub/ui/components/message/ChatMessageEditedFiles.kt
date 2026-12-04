@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
@@ -63,8 +64,17 @@ internal fun EditedFilesList(
     val editedFiles = remember(parts) {
         parts.filterIsInstance<UIMessagePart.Tool>()
             .filter { it.toolName in WORKSPACE_FILE_TOOL_NAMES && it.isExecuted }
-            .mapNotNull { tool ->
-(tool.inputAsJson() as? JsonObject)?.get("path")?.jsonPrimitive?.contentOrNull
+            .flatMap { tool ->
+                val obj = tool.inputAsJson() as? JsonObject ?: return@flatMap emptyList()
+                buildList {
+                    obj["path"]?.jsonPrimitive?.contentOrNull?.let { add(it) }
+                    (obj["files"] as? JsonArray)?.forEach { elem ->
+                        (elem as? JsonObject)?.get("path")?.jsonPrimitive?.contentOrNull?.let { add(it) }
+                    }
+                    (obj["edits"] as? JsonArray)?.forEach { elem ->
+                        (elem as? JsonObject)?.get("path")?.jsonPrimitive?.contentOrNull?.let { add(it) }
+                    }
+                }
             }
             .distinct()
     }

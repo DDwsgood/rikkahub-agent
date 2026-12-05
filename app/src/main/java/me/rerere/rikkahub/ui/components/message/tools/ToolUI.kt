@@ -285,6 +285,14 @@ internal fun formatToolTitle(
     return if (summary.isNullOrBlank()) displayName else "$displayName: $summary"
 }
 
+private val AUTO_WRAP_INPUT_TOOL_NAMES = setOf(
+    "workspace_shell",
+    "workspace_run_background",
+    "termux_run_command",
+    "code_mode",
+    "eval_javascript",
+)
+
 /**
  * 默认工具详情: 入参与输出的 JSON 高亮展示
  *
@@ -295,6 +303,7 @@ fun DefaultToolPreview(
     context: ToolUIContext,
     headerActions: (@Composable () -> Unit)? = null,
 ) {
+    val autoWrapInput = context.tool.toolName in AUTO_WRAP_INPUT_TOOL_NAMES
     Column(
         modifier = Modifier
             .fillMaxHeight(0.8f)
@@ -327,7 +336,8 @@ fun DefaultToolPreview(
             HighlightCodeBlock(
                 code = JsonInstantPretty.encodeToString(context.arguments),
                 language = "json",
-                style = TextStyle(fontSize = 10.sp, lineHeight = 12.sp)
+                style = TextStyle(fontSize = 10.sp, lineHeight = 12.sp),
+                autoWrapOverride = if (autoWrapInput) true else null,
             )
         }
         if (context.tool.output.isNotEmpty()) {

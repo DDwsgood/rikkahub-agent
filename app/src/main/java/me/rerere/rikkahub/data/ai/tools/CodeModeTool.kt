@@ -300,6 +300,23 @@ private fun partsToJsonElement(parts: List<UIMessagePart>): JsonElement {
  * Restricted QuickJS runtime tool (`code_mode`) hosting all enabled MCP tools, Android-side
  * device tools, and `search_tools`.
  */
+internal fun isCodeModeInnerToolAllowed(
+    toolName: String,
+    needsApproval: Boolean,
+    approvedByUser: Boolean,
+    allowCodeModeInnerTools: Boolean,
+    isHeadless: Boolean,
+    isInnerToolAutoApproved: (String) -> Boolean,
+): Boolean {
+    if (!needsApproval) return true
+    if (allowCodeModeInnerTools) return true
+    return if (toolName in ToolApprovalDefaults.NO_ALWAYS_ALLOW) {
+        approvedByUser || isHeadless
+    } else {
+        approvedByUser || isInnerToolAutoApproved(toolName)
+    }
+}
+
 fun createCodeModeTool(
     codemodeTools: List<Tool>,
     initialExposedToolNames: Set<String>,
@@ -350,7 +367,9 @@ fun createCodeModeTool(
             val code = (input as? JsonObject)?.get("code")?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.isNotBlank() }
                 ?: error("code is required")
-            val approvedByUser = coroutineContext[ToolExecutionApprovalContext]?.approvedByUser == true
+            val approvalCtx = coroutineContext[ToolExecutionApprovalContext]
+            val approvedByUser = approvalCtx?.approvedByUser == true
+            val allowCodeModeInnerTools = approvalCtx?.allowCodeModeInnerTools == true
             val collectedImages = Collections.synchronizedList(mutableListOf<UIMessagePart.Image>())
             val recordedCalls = Collections.synchronizedList(mutableListOf<JsonObject>())
             val callCounter = AtomicInteger(0)
@@ -402,17 +421,18 @@ fun createCodeModeTool(
                     return Result.failure(IllegalArgumentException(err))
                 }
 
-                if (toolDef.needsApproval(argsObj)) {
-                    val allowed = if (toolName in ToolApprovalDefaults.NO_ALWAYS_ALLOW) {
-                        approvedByUser || isHeadless
-                    } else {
-                        approvedByUser || isInnerToolAutoApproved(toolName)
-                    }
-                    if (!allowed) {
-                        val err = "approval_required: Tool '$toolName' requires explicit user approval. Invoke it directly as tools.$toolName(...) so the approval prompt triggers."
-                        recordCall(toolName, argsObj, ok = false, error = err)
-                        return Result.failure(SecurityException(err))
-                    }
+                val allowed = isCodeModeInnerToolAllowed(
+                    toolName = toolName,
+                    needsApproval = toolDef.needsApproval(argsObj),
+                    approvedByUser = approvedByUser,
+                    allowCodeModeInnerTools = allowCodeModeInnerTools,
+                    isHeadless = isHeadless,
+                    isInnerToolAutoApproved = isInnerToolAutoApproved,
+                )
+                if (!allowed) {
+                    val err = "approval_required: Tool '$toolName' requires explicit user approval. Invoke it directly as tools.$toolName(...) so the approval prompt triggers."
+                    recordCall(toolName, argsObj, ok = false, error = err)
+                    return Result.failure(SecurityException(err))
                 }
 
                 return try {

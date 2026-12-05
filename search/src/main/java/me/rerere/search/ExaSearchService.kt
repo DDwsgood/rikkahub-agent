@@ -27,6 +27,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 private const val TAG = "ExaSearchService"
+internal const val EXA_SEARCH_MAX_CHARS = DEFAULT_SEARCH_ITEM_MAX_CHARS
+internal const val EXA_ANSWER_MAX_CHARS = DEFAULT_SEARCH_ANSWER_MAX_CHARS
+internal const val EXA_SCRAPE_MAX_CHARS = DEFAULT_SCRAPE_MAX_CHARS
 
 object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
     override val name: String = "Exa"
@@ -74,21 +77,48 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
             required = listOf("url")
         )
 
+    internal fun buildSearchRequestBody(
+        params: JsonObject,
+        commonOptions: SearchCommonOptions,
+    ): JsonObject {
+        val query = params["query"]?.jsonPrimitive?.content ?: error("query is required")
+        return buildJsonObject {
+            put("query", JsonPrimitive(query))
+            put("numResults", JsonPrimitive(commonOptions.resultSize))
+            put("type", JsonPrimitive(params["type"]?.jsonPrimitive?.content ?: "auto"))
+            put("contents", buildJsonObject {
+                put("highlights", buildJsonObject {
+                    put("maxCharacters", JsonPrimitive(EXA_SEARCH_MAX_CHARS))
+                })
+            })
+        }
+    }
+
+    internal fun mapSearchResponse(response: ExaData): SearchResult = SearchResult(
+        answer = response.output?.content?.let { truncateSearchText(it, EXA_ANSWER_MAX_CHARS) },
+        items = response.results.map { item ->
+            val excerpt = item.highlights
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.joinToString("\n…\n")
+                ?.takeIf { it.isNotEmpty() }
+                ?: item.text.orEmpty()
+            SearchResultItem(
+                title = item.title,
+                url = item.url,
+                text = truncateSearchText(excerpt, EXA_SEARCH_MAX_CHARS),
+            )
+        },
+        images = response.results.mapNotNull { it.image?.takeIf { url -> url.isNotBlank() } },
+    )
+
     override suspend fun search(
         params: JsonObject,
         commonOptions: SearchCommonOptions,
         serviceOptions: SearchServiceOptions.ExaOptions
     ): Result<SearchResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val query = params["query"]?.jsonPrimitive?.content ?: error("query is required")
-            val body = buildJsonObject {
-                put("query", JsonPrimitive(query))
-                put("numResults", JsonPrimitive(commonOptions.resultSize))
-                put("type", JsonPrimitive(params["type"]?.jsonPrimitive?.content ?: "auto"))
-                put("contents", buildJsonObject {
-                    put("text", JsonPrimitive(true))
-                })
-            }
+            val body = buildSearchRequestBody(params, commonOptions)
             val apiKey = keyRoulette.next(serviceOptions.apiKey, serviceOptions.id.toString())
 
             val request = Request.Builder()
@@ -100,25 +130,14 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
             val response = httpClient.newCall(request).execute()
             if (response.isSuccessful) {
                 val bodyRaw = response.body.string()
-                val response = runCatching {
+                val data = runCatching {
                     json.decodeFromString<ExaData>(bodyRaw)
                 }.onFailure {
                     Log.e(TAG, "Failed to decode Exa search response: $bodyRaw", it)
                     error("Failed to decode response: $bodyRaw")
                 }.getOrThrow()
 
-                return@withContext Result.success(
-                    SearchResult(
-                        answer = response.output?.content,
-                        items = response.results.map {
-                            SearchResultItem(
-                                title = it.title,
-                                url = it.url,
-                                text = it.text ?: ""
-                            )
-                        },
-                        images = response.results.mapNotNull { it.image?.takeIf { url -> url.isNotBlank() } },
-                    ))
+                return@withContext Result.success(mapSearchResponse(data))
             } else {
                 Log.e(TAG, "Exa search failed with code ${response.code}: ${response.body.string()}")
                 error("response failed #${response.code}")
@@ -137,7 +156,9 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
                 put("urls", buildJsonArray {
                     add(JsonPrimitive(url))
                 })
-                put("text", JsonPrimitive(true))
+                put("text", buildJsonObject {
+                    put("maxCharacters", JsonPrimitive(EXA_SCRAPE_MAX_CHARS))
+                })
             }
             val apiKey = keyRoulette.next(serviceOptions.apiKey, serviceOptions.id.toString())
 
@@ -231,6 +252,8 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
         val author: String?,
         @SerialName("text")
         val text: String? = null,
+        @SerialName("highlights")
+        val highlights: List<String>? = null,
         @SerialName("image")
         val image: String? = null,
     )

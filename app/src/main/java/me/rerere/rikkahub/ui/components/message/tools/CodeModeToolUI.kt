@@ -228,6 +228,7 @@ object CodeModeToolUI : ToolUIRenderer {
                     code = jsCode,
                     language = "javascript",
                     modifier = Modifier.fillMaxWidth(),
+                    autoWrapOverride = true,
                 )
             }
 

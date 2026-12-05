@@ -29,9 +29,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -44,6 +48,10 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
+import dev.chrisbanes.haze.HazeState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -106,10 +114,88 @@ import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 
+internal data class ExpandedProcessEntry(
+    val messageId: Uuid,
+    val nodeIndex: Int,
+    val summaryLabel: String,
+    val containerTopY: Float,
+    val containerBottomY: Float,
+    val pillHeightPx: Float,
+    val onCollapse: () -> Unit,
+)
+
+internal class StickyProcessCapsuleHost {
+    val entries = mutableStateMapOf<Uuid, ExpandedProcessEntry>()
+
+    fun update(entry: ExpandedProcessEntry) {
+        val prev = entries[entry.messageId]
+        if (prev != null &&
+            prev.nodeIndex == entry.nodeIndex &&
+            prev.summaryLabel == entry.summaryLabel &&
+            prev.containerTopY == entry.containerTopY &&
+            prev.containerBottomY == entry.containerBottomY &&
+            prev.pillHeightPx == entry.pillHeightPx
+        ) {
+            return
+        }
+        entries[entry.messageId] = entry
+    }
+
+    fun remove(messageId: Uuid) {
+        entries.remove(messageId)
+    }
+}
+
+internal val LocalStickyProcessCapsuleHost = compositionLocalOf<StickyProcessCapsuleHost?> { null }
+
+@Composable
+internal fun ProcessedSummaryPill(
+    summaryLabel: String,
+    expanded: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    hazeStateOverride: HazeState? = null,
+) {
+    val pillShape = RoundedCornerShape(14.dp)
+    Surface(
+        modifier = modifier
+            .acrylicSurface(shape = pillShape, highOpacity = true, hazeStateOverride = hazeStateOverride)
+            .clip(pillShape)
+            .clickable(onClick = onClick),
+        color = Color.Transparent,
+        shape = pillShape,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.CheckmarkCircle02,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = summaryLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Icon(
+                imageVector = if (expanded) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
 @Composable
 fun ChatMessage(
     node: MessageNode,
     modifier: Modifier = Modifier,
+    nodeIndex: Int = -1,
     loading: Boolean = false,
     model: Model? = null,
     assistant: Assistant? = null,
@@ -173,6 +259,7 @@ fun ChatMessage(
         ProvideTextStyle(textStyle) {
             MessagePartsBlock(
                 messageId = message.id,
+                nodeIndex = nodeIndex,
                 processedDurationMs = computeProcessedDurationMillis(message),
                 assistant = assistant,
                 role = message.role,
@@ -279,6 +366,7 @@ fun ChatMessage(
 @Composable
 private fun MessagePartsBlock(
     messageId: Uuid,
+    nodeIndex: Int = -1,
     processedDurationMs: Long?,
     assistant: Assistant?,
     role: MessageRole,
@@ -359,44 +447,53 @@ private fun MessagePartsBlock(
         } else {
             stringResource(R.string.chat_message_processed)
         }
-        val pillShape = RoundedCornerShape(14.dp)
+        val stickyHost = LocalStickyProcessCapsuleHost.current
+        var pillHeightPx by remember(messageId) { mutableFloatStateOf(0f) }
+
+        DisposableEffect(stickyHost, messageId, processExpanded) {
+            if (!processExpanded) {
+                stickyHost?.remove(messageId)
+            }
+            onDispose {
+                stickyHost?.remove(messageId)
+            }
+        }
 
         Column(
-            modifier = Modifier.animateContentSize(),
+            modifier = Modifier
+                .animateContentSize()
+                .then(
+                    if (processExpanded && stickyHost != null) {
+                        Modifier.onGloballyPositioned { coords ->
+                            if (!coords.isAttached) return@onGloballyPositioned
+                            val topY = coords.positionInRoot().y
+                            val bottomY = topY + coords.size.height
+                            stickyHost.update(
+                                ExpandedProcessEntry(
+                                    messageId = messageId,
+                                    nodeIndex = nodeIndex,
+                                    summaryLabel = summaryLabel,
+                                    containerTopY = topY,
+                                    containerBottomY = bottomY,
+                                    pillHeightPx = pillHeightPx,
+                                    onCollapse = { processExpanded = false },
+                                )
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Surface(
-                modifier = Modifier
-                    .acrylicSurface(shape = pillShape, highOpacity = true)
-                    .clip(pillShape)
-                    .clickable { processExpanded = !processExpanded },
-                color = Color.Transparent,
-                shape = pillShape,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.CheckmarkCircle02,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        text = summaryLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Icon(
-                        imageVector = if (processExpanded) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            ProcessedSummaryPill(
+                summaryLabel = summaryLabel,
+                expanded = processExpanded,
+                onClick = { processExpanded = !processExpanded },
+                modifier = Modifier.onSizeChanged { size ->
+                    pillHeightPx = size.height.toFloat()
+                },
+            )
 
             if (processExpanded) {
                 Column(

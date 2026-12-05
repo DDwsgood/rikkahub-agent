@@ -32,6 +32,49 @@ import me.rerere.search.SearchServiceOptions
 import java.time.LocalDate
 import kotlin.uuid.Uuid
 
+internal const val MAX_SEARCH_ITEM_TEXT_CHARS = 1_500
+internal const val MIN_SEARCH_ITEM_TEXT_CHARS = 300
+internal const val MAX_SEARCH_ANSWER_CHARS = 3_000
+internal const val MAX_SEARCH_BATCH_TOTAL_TEXT_CHARS = 24_000
+
+internal fun capSearchItemText(text: String, maxChars: Int): String {
+    val trimmed = text.trim()
+    if (trimmed.length <= maxChars) return trimmed
+    return trimmed.take(maxChars).trimEnd() + "…"
+}
+
+internal fun capSearchResultJson(
+    result: JsonObject,
+    maxItemChars: Int = MAX_SEARCH_ITEM_TEXT_CHARS,
+    maxAnswerChars: Int = MAX_SEARCH_ANSWER_CHARS,
+): JsonObject {
+    val map = result.toMutableMap()
+    val answer = (map["answer"] as? JsonPrimitive)?.contentOrNull
+    if (answer != null) {
+        map["answer"] = JsonPrimitive(capSearchItemText(answer, maxAnswerChars))
+    }
+    val items = map["items"] as? JsonArray
+    if (items != null) {
+        map["items"] = JsonArray(items.map { elem ->
+            val itemObj = elem as? JsonObject ?: return@map elem
+            val itemText = (itemObj["text"] as? JsonPrimitive)?.contentOrNull ?: return@map elem
+            JsonObject(itemObj.toMutableMap().apply {
+                put("text", JsonPrimitive(capSearchItemText(itemText, maxItemChars)))
+            })
+        })
+    }
+    return JsonObject(map)
+}
+
+internal fun capBatchSearchResultsJson(results: List<JsonObject>): List<JsonObject> {
+    val totalItems = results.sumOf { (it["items"] as? JsonArray)?.size ?: 0 }.coerceAtLeast(1)
+    val perItemCap = (MAX_SEARCH_BATCH_TOTAL_TEXT_CHARS / totalItems)
+        .coerceIn(MIN_SEARCH_ITEM_TEXT_CHARS, MAX_SEARCH_ITEM_TEXT_CHARS)
+    val perAnswerCap = (MAX_SEARCH_ANSWER_CHARS / results.size.coerceAtLeast(1))
+        .coerceAtLeast(600)
+    return results.map { capSearchResultJson(it, maxItemChars = perItemCap, maxAnswerChars = perAnswerCap) }
+}
+
 fun createSearchTools(
     settings: Settings,
     today: LocalDate = LocalDate.now(),
@@ -131,15 +174,16 @@ fun createSearchTools(
                                 }
                             }.awaitAll()
                         }
+                        val cappedBatch = capBatchSearchResultsJson(batchResults)
                         listOf(
                             UIMessagePart.Text(
                                 buildJsonObject {
-                                    put("searches", JsonArray(batchResults))
+                                    put("searches", JsonArray(cappedBatch))
                                 }.toString()
                             )
                         )
                     } else {
-                        val results = runSingle(obj)
+                        val results = capSearchResultJson(runSingle(obj))
                         listOf(UIMessagePart.Text(results.toString()))
                     }
                 }

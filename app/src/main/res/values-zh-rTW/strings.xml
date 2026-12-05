@@ -2522,7 +2522,7 @@
   <string name="tool_display_search_media">搜尋媒體</string>
   <string name="tool_display_conversation_search">搜尋對話</string>
   <string name="tool_display_search_tools">搜尋工具</string>
-  <string name="tool_display_code_mode">程式碼模式 (JS)</string>
+  <string name="tool_display_code_mode">執行程式碼</string>
   <string name="tool_ui_code_mode_calls">實際呼叫的工具</string>
   <string name="chat_message_processed">已處理</string>
   <string name="chat_message_processed_duration">已處理 %1$s</string>

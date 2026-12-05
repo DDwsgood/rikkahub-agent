@@ -35,10 +35,11 @@ fun Modifier.acrylicSurface(
     shape: Shape,
     highOpacity: Boolean = true,
     borderWidth: Dp = 1.dp,
+    hazeStateOverride: HazeState? = null,
 ): Modifier = composed {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val settings = LocalSettings.current
-    val bgHazeState = LocalBackgroundHazeState.current
+    val bgHazeState = hazeStateOverride ?: LocalBackgroundHazeState.current
 
     val darkAlpha = if (highOpacity) 0.55f else 0.45f
     val lightAlpha = if (highOpacity) 0.75f else 0.62f

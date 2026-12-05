@@ -55,6 +55,19 @@ object OllamaSearchService : SearchService<SearchServiceOptions.OllamaOptions> {
             required = listOf("url")
         )
 
+    internal fun mapSearchResponse(
+        searchResponse: OllamaSearchResponse,
+        maxItems: Int = 10,
+    ): SearchResult = SearchResult(
+        items = searchResponse.results.take(maxItems.coerceAtLeast(1)).map {
+            SearchResultItem(
+                title = it.title,
+                url = it.url,
+                text = truncateSearchText(it.content, DEFAULT_SEARCH_ITEM_MAX_CHARS),
+            )
+        }
+    )
+
     override suspend fun search(
         params: JsonObject,
         commonOptions: SearchCommonOptions,
@@ -65,7 +78,7 @@ object OllamaSearchService : SearchService<SearchServiceOptions.OllamaOptions> {
 
             val body = buildJsonObject {
                 put("query", query)
-                put("max_results", commonOptions.resultSize.coerceIn(5..10))
+                put("max_results", commonOptions.resultSize.coerceIn(1..10))
             }
 
             val request = Request.Builder()
@@ -80,15 +93,7 @@ object OllamaSearchService : SearchService<SearchServiceOptions.OllamaOptions> {
                 val searchResponse = json.decodeFromString<OllamaSearchResponse>(responseBody)
 
                 return@withContext Result.success(
-                    SearchResult(
-                        items = searchResponse.results.map {
-                            SearchResultItem(
-                                title = it.title,
-                                url = it.url,
-                                text = it.content
-                            )
-                        }
-                    )
+                    mapSearchResponse(searchResponse, maxItems = commonOptions.resultSize)
                 )
             } else {
                 error("Ollama search failed with code ${response.code}: ${response.message}")
@@ -137,12 +142,12 @@ object OllamaSearchService : SearchService<SearchServiceOptions.OllamaOptions> {
     }
 
     @Serializable
-    private data class OllamaSearchResponse(
+    internal data class OllamaSearchResponse(
         val results: List<OllamaSearchResult>
     )
 
     @Serializable
-    private data class OllamaSearchResult(
+    internal data class OllamaSearchResult(
         val title: String,
         val url: String,
         val content: String

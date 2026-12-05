@@ -2590,7 +2590,7 @@
   <string name="tool_display_search_media">Search Media</string>
   <string name="tool_display_conversation_search">Search Conversations</string>
   <string name="tool_display_search_tools">Search Tools</string>
-  <string name="tool_display_code_mode">Code Mode (JS)</string>
+  <string name="tool_display_code_mode">Execute code</string>
   <string name="tool_ui_code_mode_calls">Executed Tools</string>
   <string name="chat_message_processed">Processed</string>
   <string name="chat_message_processed_duration">Processed %1$s</string>

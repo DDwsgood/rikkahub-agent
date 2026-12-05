@@ -2592,7 +2592,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_display_search_media">搜索媒体</string>
   <string name="tool_display_conversation_search">搜索对话</string>
   <string name="tool_display_search_tools">搜索工具</string>
-  <string name="tool_display_code_mode">代码模式 (JS)</string>
+  <string name="tool_display_code_mode">执行代码</string>
   <string name="tool_ui_code_mode_calls">实际调用的工具</string>
   <string name="chat_message_processed">已处理</string>
   <string name="chat_message_processed_duration">已处理 %1$s</string>

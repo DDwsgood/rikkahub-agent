@@ -43,6 +43,9 @@ class AutoApprovalPolicy(
         needsApproval: Boolean,
         userIntent: String,
     ): ToolReviewResult {
+        if (toolName in CODE_MODE_AUTO_ALLOWED_TOOLS) {
+            return ToolReviewResult.allow("code_mode_auto_allowed")
+        }
         if (!needsApproval && isOrdinaryWorkspaceFileCall(toolName, args)) {
             return ToolReviewResult.allow("ordinary_workspace_file_operation")
         }
@@ -80,6 +83,10 @@ class AutoApprovalPolicy(
 
     private companion object {
         const val MAX_USER_INTENT_CHARS = 4_000
+        val CODE_MODE_AUTO_ALLOWED_TOOLS = setOf(
+            "code_mode",
+            "eval_javascript",
+        )
         val WORKSPACE_FILE_TOOLS = setOf(
             "workspace_read_file",
             "workspace_write_file",

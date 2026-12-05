@@ -888,9 +888,14 @@ class GenerationHandler(
                             // Execute without a generation-loop wall-clock cap. Tools may
                             // enforce their own operation-specific timeout. User Stop and
                             // coroutine cancellation still interrupt execution mid-tool.
+                            val effectiveMode = approvedModes[tool.toolCallId] ?: currentPermissionMode()
+                            val allowCodeModeInnerTools =
+                                effectiveMode == ChatPermissionMode.AUTO_REVIEW ||
+                                    effectiveMode == ChatPermissionMode.FULL_ACCESS
                             val result = withContext(
                                 ToolExecutionApprovalContext(
-                                    approvedByUser = tool.approvalState is ToolApprovalState.Approved
+                                    approvedByUser = tool.approvalState is ToolApprovalState.Approved,
+                                    allowCodeModeInnerTools = allowCodeModeInnerTools,
                                 )
                             ) {
                                 toolDef.execute(args)

@@ -298,6 +298,26 @@ class AutoApprovalPolicyAdversarialTest {
         assertFalse("Cancelled review returned a decision", returnedDecision)
     }
 
+    @Test
+    fun `code_mode and eval_javascript auto-allow directly without calling decision reviewer`() = runBlocking {
+        val policy = AutoApprovalPolicy { error("Code Mode must not invoke decision reviewer in AUTO_REVIEW") }
+        val codeModeDecision = policy.review(
+            toolName = "code_mode",
+            args = args("code" to """tools.scan_media({ path: "/sdcard/Music" })"""),
+            needsApproval = true,
+            userIntent = "Scan my music folder",
+        )
+        assertEquals(ToolReviewAction.ALLOW, codeModeDecision.action)
+
+        val evalJsDecision = policy.review(
+            toolName = "eval_javascript",
+            args = args("code" to "1 + 1"),
+            needsApproval = true,
+            userIntent = "Calculate 1 + 1",
+        )
+        assertEquals(ToolReviewAction.ALLOW, evalJsDecision.action)
+    }
+
     private suspend fun assertDelegated(
         case: String,
         request: ToolReviewRequest,

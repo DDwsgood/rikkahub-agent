@@ -392,6 +392,7 @@ object ShellToolUI : ToolUIRenderer {
                 code = if (cwd.isNullOrBlank()) command else "# cwd: $cwd\n$command",
                 language = "bash",
                 modifier = Modifier.fillMaxWidth(),
+                autoWrapOverride = true,
             )
             if (stdout.isNotEmpty()) {
                 Text(text = "stdout", style = MaterialTheme.typography.labelMedium)

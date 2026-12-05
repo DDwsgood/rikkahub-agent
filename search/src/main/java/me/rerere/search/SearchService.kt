@@ -44,7 +44,7 @@ interface SearchService<T : SearchServiceOptions> {
     companion object {
         @Suppress("UNCHECKED_CAST")
         fun <T : SearchServiceOptions> getService(options: T): SearchService<T> {
-            return when (options) {
+            val raw = when (options) {
                 is SearchServiceOptions.TavilyOptions -> TavilySearchService
                 is SearchServiceOptions.ExaOptions -> ExaSearchService
                 is SearchServiceOptions.ZhipuOptions -> ZhipuSearchService
@@ -65,6 +65,7 @@ interface SearchService<T : SearchServiceOptions> {
                 is SearchServiceOptions.SerperOptions -> SerperSearchService
                 is SearchServiceOptions.CustomJsOptions -> CustomJsSearchService
             } as SearchService<T>
+            return BoundedSearchService(raw)
         }
 
         @Volatile
@@ -95,6 +96,56 @@ interface SearchService<T : SearchServiceOptions> {
 /** Cap for a scraped page body: bounds memory before Jsoup parses it (which roughly doubles
  * the footprint), so a huge or unbounded response can't be dragged fully into memory first. */
 internal const val SCRAPE_BODY_CAP = 256 * 1024
+
+internal const val DEFAULT_SEARCH_ITEM_MAX_CHARS = 1_500
+internal const val DEFAULT_SEARCH_ANSWER_MAX_CHARS = 3_000
+internal const val DEFAULT_SCRAPE_MAX_CHARS = 24_000
+
+internal fun truncateSearchText(raw: String, maxChars: Int): String {
+    val trimmed = raw.trim()
+    if (trimmed.length <= maxChars) return trimmed
+    return trimmed.take(maxChars).trimEnd() + "…"
+}
+
+fun SearchResult.bounded(
+    maxItems: Int? = null,
+    maxItemChars: Int = DEFAULT_SEARCH_ITEM_MAX_CHARS,
+    maxAnswerChars: Int = DEFAULT_SEARCH_ANSWER_MAX_CHARS,
+): SearchResult {
+    val sliced = if (maxItems != null && maxItems > 0) items.take(maxItems) else items
+    return copy(
+        answer = answer?.let { truncateSearchText(it, maxAnswerChars) },
+        items = sliced.map { item ->
+            item.copy(text = truncateSearchText(item.text, maxItemChars))
+        },
+    )
+}
+
+fun ScrapedResult.bounded(maxContentChars: Int = DEFAULT_SCRAPE_MAX_CHARS): ScrapedResult = copy(
+    urls = urls.map { entry ->
+        entry.copy(content = truncateSearchText(entry.content, maxContentChars))
+    }
+)
+
+private class BoundedSearchService<T : SearchServiceOptions>(
+    private val delegate: SearchService<T>,
+) : SearchService<T> by delegate {
+    override suspend fun search(
+        params: JsonObject,
+        commonOptions: SearchCommonOptions,
+        serviceOptions: T,
+    ): Result<SearchResult> = delegate.search(params, commonOptions, serviceOptions).map { result ->
+        result.bounded(maxItems = commonOptions.resultSize)
+    }
+
+    override suspend fun scrape(
+        params: JsonObject,
+        commonOptions: SearchCommonOptions,
+        serviceOptions: T,
+    ): Result<ScrapedResult> = delegate.scrape(params, commonOptions, serviceOptions).map { result ->
+        result.bounded()
+    }
+}
 
 /**
  * Read at most [capBytes] from [response]'s body and decode it using its declared charset

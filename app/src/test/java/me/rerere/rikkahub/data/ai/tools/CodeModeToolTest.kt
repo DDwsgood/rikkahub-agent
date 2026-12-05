@@ -159,4 +159,41 @@ class CodeModeToolTest {
 
         assertEquals("get_battery_status", formatCodeModeInvocationSummary("get_battery_status", buildJsonObject {}))
     }
+
+    @Test
+    fun `inner tool approval allows gated tools when AUTO_REVIEW or FULL_ACCESS flag is set`() {
+        // Manual mode (allowCodeModeInnerTools = false): gated tool without user approval is blocked.
+        assertFalse(
+            isCodeModeInnerToolAllowed(
+                toolName = "scan_media",
+                needsApproval = true,
+                approvedByUser = false,
+                allowCodeModeInnerTools = false,
+                isHeadless = false,
+                isInnerToolAutoApproved = { false },
+            )
+        )
+        // AUTO_REVIEW / FULL_ACCESS (allowCodeModeInnerTools = true): passes without user prompt.
+        assertTrue(
+            isCodeModeInnerToolAllowed(
+                toolName = "scan_media",
+                needsApproval = true,
+                approvedByUser = false,
+                allowCodeModeInnerTools = true,
+                isHeadless = false,
+                isInnerToolAutoApproved = { false },
+            )
+        )
+        // Even NO_ALWAYS_ALLOW tools pass under AUTO_REVIEW / FULL_ACCESS (hardline guard runs before this).
+        assertTrue(
+            isCodeModeInnerToolAllowed(
+                toolName = "send_sms",
+                needsApproval = true,
+                approvedByUser = false,
+                allowCodeModeInnerTools = true,
+                isHeadless = false,
+                isInnerToolAutoApproved = { false },
+            )
+        )
+    }
 }

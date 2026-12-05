@@ -54,8 +54,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,9 +70,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
@@ -95,6 +102,9 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
+import me.rerere.rikkahub.ui.components.message.LocalStickyProcessCapsuleHost
+import me.rerere.rikkahub.ui.components.message.ProcessedSummaryPill
+import me.rerere.rikkahub.ui.components.message.StickyProcessCapsuleHost
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkahub.ui.components.ui.RabbitLoadingIndicator
@@ -269,6 +279,20 @@ private fun ChatListNormal(
             .associateBy { it.id }
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
+    val stickyProcessHost = remember(conversation.id) { StickyProcessCapsuleHost() }
+    var listViewportTopY by remember { mutableFloatStateOf(0f) }
+    val stickyTopMarginPx = with(density) { 8.dp.toPx() }
+    val activeStickyProcess by remember(stickyProcessHost, stickyTopMarginPx) {
+        derivedStateOf {
+            val anchorTopY = listViewportTopY + stickyTopMarginPx
+            stickyProcessHost.entries.values
+                .filter { entry ->
+                    entry.containerTopY < anchorTopY &&
+                        entry.containerBottomY > anchorTopY + entry.pillHeightPx * 0.25f
+                }
+                .maxByOrNull { it.containerTopY }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -301,17 +325,23 @@ private fun ChatListNormal(
             }
         }
 
-        ChatFontProvider(displaySetting = settings.displaySetting) {
-            LazyColumn(
-                state = state,
-                contentPadding = PaddingValues(16.dp) + PaddingValues(bottom = 32.dp + innerPadding.calculateBottomPadding()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .hazeSource(state = hazeState)
-                    .padding(top = innerPadding.calculateTopPadding()),
-            ) {
+        CompositionLocalProvider(LocalStickyProcessCapsuleHost provides stickyProcessHost) {
+            ChatFontProvider(displaySetting = settings.displaySetting) {
+                LazyColumn(
+                    state = state,
+                    contentPadding = PaddingValues(16.dp) + PaddingValues(bottom = 32.dp + innerPadding.calculateBottomPadding()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .hazeSource(state = hazeState)
+                        .padding(top = innerPadding.calculateTopPadding())
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) {
+                                listViewportTopY = coords.positionInRoot().y
+                            }
+                        },
+                ) {
             itemsIndexed(
                 items = conversation.messageNodes,
                 key = { index, item -> item.id },
@@ -331,6 +361,7 @@ private fun ChatListNormal(
                     ) {
                         ChatMessage(
                             node = node,
+                            nodeIndex = index,
                             model = node.currentMessage.modelId?.let(modelById::get),
                             assistant = assistant,
                             loading = loading && index == lastMessageIndex,
@@ -410,6 +441,7 @@ private fun ChatListNormal(
                 )
             }
             }
+            }
         }
 
         Box(
@@ -417,6 +449,42 @@ private fun ChatListNormal(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            // 展开长处理细节时吸顶的「已处理 ?m ?s」亚克力胶囊
+            activeStickyProcess?.let { entry ->
+                val anchorTopY = listViewportTopY + stickyTopMarginPx
+                val pushOffsetPx = (entry.containerBottomY - (anchorTopY + entry.pillHeightPx))
+                    .coerceAtMost(0f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .clipToBounds()
+                        .zIndex(4f),
+                ) {
+                    ProcessedSummaryPill(
+                        summaryLabel = entry.summaryLabel,
+                        expanded = true,
+                        hazeStateOverride = hazeState,
+                        onClick = {
+                            entry.onCollapse()
+                            if (entry.nodeIndex >= 0 &&
+                                state.firstVisibleItemIndex == entry.nodeIndex &&
+                                state.firstVisibleItemScrollOffset > 0
+                            ) {
+                                scope.launch {
+                                    state.animateScrollToItem(entry.nodeIndex)
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .padding(start = 16.dp, top = 8.dp)
+                            .graphicsLayer {
+                                translationY = pushOffsetPx
+                            },
+                    )
+                }
+            }
+
             // 错误消息卡片
             ErrorCardsDisplay(
                 errors = errors,

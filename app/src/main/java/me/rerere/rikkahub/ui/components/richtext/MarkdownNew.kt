@@ -1336,7 +1336,32 @@ private fun parseCssDeclarations(style: String): Map<String, String> {
         .toMap()
 }
 
-private fun parseFontSize(
+private fun cssPxToSp(px: Float, baseFontSize: TextUnit): TextUnit {
+    // CSS `px` is a logical pixel (~1sp at 16sp default), NOT a physical Android pixel.
+    // Dividing by screen density shrinks e.g. `13px` to ~4sp on xxhdpi/xxxhdpi devices.
+    return if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
+        (px * (baseFontSize.value / 16f)).sp
+    } else {
+        px.sp
+    }
+}
+
+private fun clampHtmlFontSize(size: TextUnit, baseFontSize: TextUnit): TextUnit {
+    val baseSp = if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
+        baseFontSize.value
+    } else {
+        16f
+    }
+    val minSp = maxOf(12f, baseSp * 0.8f)
+    val maxSp = maxOf(32f, baseSp * 2.0f)
+    return when (size.type) {
+        TextUnitType.Sp -> size.value.coerceIn(minSp, maxSp).sp
+        TextUnitType.Em -> size.value.coerceIn(0.8f, 2.0f).em
+        else -> size
+    }
+}
+
+internal fun parseFontSize(
     fontSize: String,
     density: Density,
     baseFontSize: TextUnit,
@@ -1365,36 +1390,38 @@ private fun parseFontSize(
         "larger" -> 1.2f
         else -> null
     }
-    if (absoluteKeywordScale != null) {
-        return scaleBase(absoluteKeywordScale)
-    }
+    val raw = if (absoluteKeywordScale != null) {
+        scaleBase(absoluteKeywordScale)
+    } else {
+        when {
+            normalized.endsWith("sp") -> normalized.removeSuffix("sp").trim().toFloatOrNull()?.sp
+            normalized.endsWith("px") -> normalized.removeSuffix("px").trim().toFloatOrNull()?.let {
+                cssPxToSp(it, baseFontSize)
+            }
 
-    return when {
-        normalized.endsWith("sp") -> normalized.removeSuffix("sp").trim().toFloatOrNull()?.sp
-        normalized.endsWith("px") -> normalized.removeSuffix("px").trim().toFloatOrNull()?.let {
-            with(density) { it.toSp() }
-        }
+            normalized.endsWith("rem") -> normalized.removeSuffix("rem").trim().toFloatOrNull()?.let {
+                if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
+                    (baseFontSize.value * it).sp
+                } else {
+                    16.sp * it
+                }
+            }
 
-        normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.em
-        normalized.endsWith("rem") -> normalized.removeSuffix("rem").trim().toFloatOrNull()?.let {
-            if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
-                (baseFontSize.value * it).sp
-            } else {
-                16.sp * it
+            normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.em
+            normalized.endsWith("%") -> normalized.removeSuffix("%").trim().toFloatOrNull()?.let {
+                scaleBase(it / 100f)
+            }
+
+            else -> normalized.toFloatOrNull()?.let {
+                cssPxToSp(it, baseFontSize)
             }
         }
-
-        normalized.endsWith("%") -> normalized.removeSuffix("%").trim().toFloatOrNull()?.let {
-            scaleBase(it / 100f)
-        }
-
-        else -> normalized.toFloatOrNull()?.let {
-            with(density) { it.toSp() }
-        }
     }
+
+    return raw?.let { clampHtmlFontSize(it, baseFontSize) }
 }
 
-private fun parseSpacing(
+internal fun parseSpacing(
     spacing: String,
     density: Density,
     baseFontSize: TextUnit,
@@ -1402,13 +1429,12 @@ private fun parseSpacing(
     val normalized = spacing.trim().lowercase()
     if (normalized.isEmpty()) return null
 
-    return when {
+    val raw = when {
         normalized.endsWith("sp") -> normalized.removeSuffix("sp").trim().toFloatOrNull()?.sp
         normalized.endsWith("px") -> normalized.removeSuffix("px").trim().toFloatOrNull()?.let {
-            with(density) { it.toSp() }
+            cssPxToSp(it, baseFontSize)
         }
 
-        normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.em
         normalized.endsWith("rem") -> normalized.removeSuffix("rem").trim().toFloatOrNull()?.let {
             if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
                 (baseFontSize.value * it).sp
@@ -1417,6 +1443,7 @@ private fun parseSpacing(
             }
         }
 
+        normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.em
         normalized.endsWith("%") -> normalized.removeSuffix("%").trim().toFloatOrNull()?.let {
             if (!baseFontSize.isSpecified) return@let null
             when (baseFontSize.type) {
@@ -1427,12 +1454,20 @@ private fun parseSpacing(
         }
 
         else -> normalized.toFloatOrNull()?.let {
-            with(density) { it.toSp() }
+            cssPxToSp(it, baseFontSize)
+        }
+    }
+
+    return raw?.let {
+        when (it.type) {
+            TextUnitType.Sp -> it.value.coerceIn(-1f, 8f).sp
+            TextUnitType.Em -> it.value.coerceIn(-0.1f, 0.5f).em
+            else -> it
         }
     }
 }
 
-private fun parseLineHeight(
+internal fun parseLineHeight(
     lineHeight: String,
     density: Density,
     baseFontSize: TextUnit,
@@ -1440,20 +1475,44 @@ private fun parseLineHeight(
     val normalized = lineHeight.trim().lowercase()
     if (normalized.isEmpty()) return null
 
-    if (normalized.matches(Regex("[0-9]*\\.?[0-9]+"))) {
-        if (!baseFontSize.isSpecified) return null
-        return when (baseFontSize.type) {
-            TextUnitType.Sp -> (baseFontSize.value * normalized.toFloat()).sp
-            TextUnitType.Em -> (baseFontSize.value * normalized.toFloat()).em
-            else -> null
+    val baseSp = if (baseFontSize.isSpecified && baseFontSize.type == TextUnitType.Sp) {
+        baseFontSize.value
+    } else {
+        16f
+    }
+    val minSp = maxOf(14f, baseSp * 1.05f)
+    val maxSp = maxOf(56f, baseSp * 3.0f)
+
+    val raw = when {
+        normalized.matches(Regex("[0-9]*\\.?[0-9]+")) -> {
+            if (!baseFontSize.isSpecified) null
+            else when (baseFontSize.type) {
+                TextUnitType.Sp -> (baseFontSize.value * normalized.toFloat()).sp
+                TextUnitType.Em -> (baseFontSize.value * normalized.toFloat()).em
+                else -> null
+            }
         }
+        normalized.endsWith("sp") -> normalized.removeSuffix("sp").trim().toFloatOrNull()?.sp
+        normalized.endsWith("px") -> normalized.removeSuffix("px").trim().toFloatOrNull()?.let {
+            cssPxToSp(it, baseFontSize)
+        }
+        normalized.endsWith("rem") -> normalized.removeSuffix("rem").trim().toFloatOrNull()?.let {
+            (baseSp * it).sp
+        }
+        normalized.endsWith("em") -> normalized.removeSuffix("em").trim().toFloatOrNull()?.em
+        normalized.endsWith("%") -> normalized.removeSuffix("%").trim().toFloatOrNull()?.let {
+            (baseSp * it / 100f).sp
+        }
+        else -> null
     }
 
-    return parseFontSize(
-        fontSize = normalized,
-        density = density,
-        baseFontSize = baseFontSize,
-    )
+    return raw?.let {
+        when (it.type) {
+            TextUnitType.Sp -> it.value.coerceIn(minSp, maxSp).sp
+            TextUnitType.Em -> it.value.coerceIn(1.05f, 3.0f).em
+            else -> it
+        }
+    }
 }
 
 private fun parseLegacyFontSize(

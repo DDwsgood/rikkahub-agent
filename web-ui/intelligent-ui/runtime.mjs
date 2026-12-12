@@ -15,6 +15,7 @@ export const WIDGET_CSS = `
   --err:#fb7185;--err-bg:rgba(244,63,94,.16);
   --info:#60a5fa;--info-bg:rgba(59,130,246,.16);
   --radius:16px;
+  --font-scale:1;
 }
 :root[data-theme="light"]{
   --surface:rgba(255,255,255,.72);
@@ -33,8 +34,11 @@ html,body{
   margin:0;padding:0;
   background:transparent;
   color:var(--text);
-  font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Noto Sans SC",sans-serif;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Noto Sans SC",sans-serif;
+  font-size:max(12px,calc(15px * var(--font-scale)));
+  line-height:1.5;
   overflow:hidden;
+  overscroll-behavior:none;
   -webkit-font-smoothing:antialiased;
 }
 #surface{display:flow-root;padding:2px 0;max-width:100%;overflow-wrap:anywhere}
@@ -49,7 +53,8 @@ html,body{
   max-width:100%;
   min-width:0;
 }
-html[data-host="android"] .w-card{-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+html[data-host="android"],html[data-host="android"] *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+html[data-host="android"] .w-card{box-shadow:none}
 .w-subcard{
   background:var(--surface-2);
   border:1px solid var(--border);
@@ -60,12 +65,14 @@ html[data-host="android"] .w-card{-webkit-backdrop-filter:none;backdrop-filter:n
 .w-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .w-grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .w-grid-3 .w-subcard{padding:8px 6px}
-.w-grid-3 .w-big{font-size:clamp(13px,4.6vw,15.5px)!important;letter-spacing:-.02em}
+.w-grid-3 .w-big{font-size:max(13px,calc(clamp(13px,4.6vw,15.5px) * var(--font-scale)))!important;letter-spacing:-.02em}
 .w-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
-.w-title{font-size:16px;font-weight:650;margin:0 0 10px;color:var(--text)}
-.w-muted{color:var(--muted);font-size:12.5px}
+.w-title{font-size:max(12px,calc(16px * var(--font-scale)));font-weight:650;margin:0 0 10px;color:var(--text)}
+.w-subtitle{font-size:max(12px,calc(13.5px * var(--font-scale)));font-weight:600;margin:0 0 6px;color:var(--muted)}
+.w-body{font-size:max(12px,calc(14.5px * var(--font-scale)));line-height:1.55;color:var(--text)}
+.w-muted{color:var(--muted);font-size:max(12.5px,calc(12.5px * var(--font-scale,1)))}
 .w-big{
-  font-size:clamp(18px,5.6vw,24px);
+  font-size:max(15px,calc(clamp(18px,5.6vw,24px) * var(--font-scale)));
   font-weight:700;
   font-variant-numeric:tabular-nums;
   letter-spacing:-.02em;
@@ -86,7 +93,7 @@ html[data-host="android"] .w-card{-webkit-backdrop-filter:none;backdrop-filter:n
 }
 .w-tab{
   border:0;background:transparent;color:var(--muted);
-  padding:5px 10px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;
+  padding:5px 10px;border-radius:8px;font-size:max(12px,calc(13px * var(--font-scale)));cursor:pointer;white-space:nowrap;
   transition:background .15s,color .15s;
 }
 .w-tab[aria-selected="true"],.w-tab.is-active{
@@ -95,7 +102,7 @@ html[data-host="android"] .w-card{-webkit-backdrop-filter:none;backdrop-filter:n
 }
 .w-pill{
   display:inline-flex;align-items:center;gap:4px;
-  padding:3px 9px;border-radius:999px;font-size:12px;font-weight:550;
+  padding:3px 9px;border-radius:999px;font-size:max(12px,calc(12px * var(--font-scale,1)));font-weight:550;
   max-width:100%;white-space:normal;overflow-wrap:anywhere;
   border:1px solid transparent;
 }
@@ -109,14 +116,16 @@ html[data-host="android"] .w-card{-webkit-backdrop-filter:none;backdrop-filter:n
 .w-st.warn::before{content:"⚠";color:var(--warn);font-weight:700}
 .w-st.err::before{content:"×";color:var(--err);font-weight:700}
 .w-st.muted::before{content:"–";color:var(--muted);font-weight:700}
-table{width:100%;border-collapse:collapse;font-size:13.5px}
+table{width:100%;border-collapse:collapse;font-size:max(12px,calc(13.5px * var(--font-scale)))}
 th,td{padding:8px 6px;border-bottom:1px solid var(--border);text-align:left;overflow-wrap:anywhere}
 th{color:var(--muted);font-weight:550}
 tr:last-child td{border-bottom:none}
 button{font-family:inherit}
-canvas{max-width:100%;display:block;touch-action:none}
+canvas{max-width:100%;display:block}
+canvas:not([data-capture-touch="false"]){touch-action:none}
 svg{max-width:100%;height:auto}
-[data-capture-touch]{touch-action:none;user-select:none;-webkit-user-select:none}
+[data-capture-touch]:not([data-capture-touch="false"]){touch-action:none;user-select:none;-webkit-user-select:none}
+[data-scroll-area]{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 .w-error{
   margin-top:8px;padding:8px 10px;border-radius:10px;
   font-size:12px;color:var(--warn);background:var(--warn-bg);border:1px solid rgba(251,191,36,.28);
@@ -172,10 +181,62 @@ export const WIDGET_JS = `
     };
   }
 
+  // Defensive shim: enforce minimum readable 12px font size on 2D canvases.
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    var fontDesc = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, "font");
+    if (fontDesc && fontDesc.set && fontDesc.get) {
+      Object.defineProperty(CanvasRenderingContext2D.prototype, "font", {
+        configurable: true,
+        get: function() { return fontDesc.get.call(this); },
+        set: function(v) {
+          fontDesc.set.call(this, v);
+          var font = fontDesc.get.call(this);
+          var safe = font.replace(/[0-9.]+px/i, function(m) { return parseFloat(m) < 12 ? "12px" : m; });
+          if (font !== safe) fontDesc.set.call(this, safe);
+        }
+      });
+      // A fresh or resized context defaults to 10px without invoking the font setter.
+      ["fillText", "strokeText", "measureText"].forEach(function(name) {
+        var proto = CanvasRenderingContext2D.prototype, draw = proto[name];
+        proto[name] = function() {
+          if (this.font === "10px sans-serif") this.font = "12px sans-serif";
+          return draw.apply(this, arguments);
+        };
+      });
+    }
+  }
+
+  // Pause-aware requestAnimationFrame gate so offscreen/scrolling widgets don't starve host FPS.
+  var isActive = true;
+  var frames = new Map(), nextId = 0;
+  var raf = window.requestAnimationFrame.bind(window);
+  function scheduleFrame(cb, id) {
+    if (!isActive || document.hidden) return;
+    raf(function(time) {
+      if (isActive && !document.hidden && frames.delete(id)) cb(time);
+    });
+  }
+  window.requestAnimationFrame = function(cb) {
+    frames.set(++nextId, cb);
+    scheduleFrame(cb, nextId);
+    return nextId;
+  };
+  window.cancelAnimationFrame = function(id) { frames.delete(id); };
+  function flushPendingRafs() { frames.forEach(scheduleFrame); }
+  window.rikkaSetActive = function(active) {
+    if (isActive === active) return true;
+    isActive = Boolean(active);
+    if (isActive) flushPendingRafs();
+    return true;
+  };
+  document.addEventListener("visibilitychange", flushPendingRafs);
+
   var surface = document.getElementById("surface");
   var styleHost = document.getElementById("widget-styles");
   var hostPort = null;
   var lastHeight = 0;
+  var lastZonesJson = "";
+  var zonesTimer = 0;
   var executedSignature = null;
 
   function notify(type, value) {
@@ -254,15 +315,6 @@ export const WIDGET_JS = `
     }
   }
 
-  function tagInteractiveTouchTargets() {
-    var els = surface.querySelectorAll('canvas, input[type="range"]');
-    for (var i = 0; i < els.length; i++) {
-      if (!els[i].hasAttribute("data-capture-touch")) {
-        els[i].setAttribute("data-capture-touch", "true");
-      }
-    }
-  }
-
   function showScriptWarning(msg) {
     if (!surface.querySelector(".w-error")) {
       var box = document.createElement("div");
@@ -282,6 +334,65 @@ export const WIDGET_JS = `
     }
   }
 
+  function enforceMinFontSize() {
+    var walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT), node, small = new Set();
+    while ((node = walker.nextNode())) {
+      var el = node.parentElement;
+      if (!node.data.trim() || el.matches("style,script")) continue;
+      if (parseFloat(getComputedStyle(el).fontSize) < 12) small.add(el);
+    }
+    small.forEach(function(el) { el.style.setProperty("font-size", "12px", "important"); });
+  }
+
+  function reportTouchZones() {
+    if (!window.RikkaSize || !window.RikkaSize.zones) return;
+    var zones = [];
+    var all = surface.querySelectorAll("*");
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      var cs = getComputedStyle(el);
+      if (cs.visibility !== "visible" || cs.pointerEvents === "none") continue;
+      var axis = null;
+      if (el.matches('canvas,[data-capture-touch],input[type=range]') && el.dataset.captureTouch !== "false") {
+        axis = "both";
+      } else {
+        var oy = cs.overflowY, ox = cs.overflowX;
+        var canY = (oy === "auto" || oy === "scroll") && (el.scrollHeight > el.clientHeight + 2);
+        var canX = (ox === "auto" || ox === "scroll") && (el.scrollWidth > el.clientWidth + 2);
+        if (canY || canX) {
+          if (el.style.overscrollBehavior !== "contain") el.style.overscrollBehavior = "contain";
+          axis = (canY && canX) ? "both" : (canY ? "y" : "x");
+        }
+      }
+      if (axis) {
+        var rect = el.getBoundingClientRect();
+        var l = rect.left, t = rect.top, r = rect.right, b = rect.bottom;
+        // A scrolled-out child must not capture touches on the rest of the card.
+        for (var p = el.parentElement; p && p !== surface; p = p.parentElement) {
+          var clip = getComputedStyle(p);
+          if (clip.overflow === "visible") continue;
+          var box = p.getBoundingClientRect();
+          if (clip.overflowX !== "visible") { l = Math.max(l, box.left); r = Math.min(r, box.right); }
+          if (clip.overflowY !== "visible") { t = Math.max(t, box.top); b = Math.min(b, box.bottom); }
+        }
+        if (r > l && b > t) zones.push({l:l, t:t, r:r, b:b, a:axis});
+      }
+    }
+    var json = JSON.stringify(zones);
+    if (json === lastZonesJson) return;
+    lastZonesJson = json;
+    window.RikkaSize.zones(json);
+  }
+
+  function scheduleZones() {
+    if (zonesTimer) return;
+    zonesTimer = setTimeout(function() {
+      zonesTimer = 0;
+      enforceMinFontSize();
+      reportTouchZones();
+    }, 40);
+  }
+
   function reportHeight() {
     var rect = surface.getBoundingClientRect();
     var h = Math.ceil(Math.max(rect.height, surface.scrollHeight));
@@ -289,6 +400,7 @@ export const WIDGET_JS = `
       lastHeight = h;
       notify("height", h);
     }
+    scheduleZones();
   }
 
   function update(data) {
@@ -297,6 +409,10 @@ export const WIDGET_JS = `
     var dark = data.dark !== false;
     var zh = String(data.lang || "").toLowerCase().startsWith("zh");
     if (data.host) document.documentElement.dataset.host = String(data.host);
+    if (typeof data.fontScale === "number" && Number.isFinite(data.fontScale)) {
+      var clampedScale = Math.min(2, Math.max(0.5, data.fontScale));
+      document.documentElement.style.setProperty("--font-scale", String(clampedScale));
+    }
     document.documentElement.lang = zh ? "zh" : "en";
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     document.documentElement.style.colorScheme = dark ? "dark" : "light";
@@ -305,12 +421,11 @@ export const WIDGET_JS = `
     if (styleHost) styleHost.textContent = unwrapped.styles.join("\\n");
 
     var visual = stripPending(unwrapped.html, done);
-    var sig = unwrapped.html.length + ":" + unwrapped.html.slice(-48);
+    var sig = unwrapped.html;
     if (!done || executedSignature !== sig) {
       var tpl = document.createElement("template");
       tpl.innerHTML = visual;
       morphChildren(surface, tpl.content);
-      tagInteractiveTouchTargets();
     }
 
     if (done && executedSignature !== sig) {
@@ -323,28 +438,18 @@ export const WIDGET_JS = `
           showScriptWarning(err && err.message ? err.message : String(err));
         }
       }
-      tagInteractiveTouchTargets();
-      reportHeight();
-      setTimeout(reportHeight, 60);
-      notify("final", Number(data.revision || 0));
-    } else {
-      reportHeight();
-      if (done) notify("final", Number(data.revision || 0));
     }
+    enforceMinFontSize();
+    reportHeight();
+    reportTouchZones();
+    if (done) notify("final", Number(data.revision || 0));
   }
 
-  document.addEventListener("pointerdown", function(e) {
-    if (e.target && e.target.closest && e.target.closest("[data-capture-touch]")) {
-      notify("capture-touch", 1);
-    }
-  }, true);
-  ["pointerup", "pointercancel"].forEach(function(ev) {
-    document.addEventListener(ev, function() { notify("capture-touch", 0); }, true);
-  });
-
+  surface.addEventListener("scroll", scheduleZones, true);
   document.addEventListener("click", function(e) {
     var anchor = e.target && e.target.closest ? e.target.closest("a") : null;
     if (anchor) e.preventDefault();
+    scheduleZones();
   }, true);
 
   window.addEventListener("error", function(e) {
@@ -355,6 +460,13 @@ export const WIDGET_JS = `
   });
 
   new ResizeObserver(reportHeight).observe(surface);
+  new MutationObserver(function() { scheduleZones(); }).observe(surface, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["style", "class", "hidden", "data-scroll-area", "data-capture-touch"]
+  });
 
   window.rikkaUpdate = function(data) {
     update(data);
@@ -383,6 +495,22 @@ export const WIDGET_JS = `
 })();
 `;
 
+function compactCss(css) {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\s*\n\s*/g, "")
+    .replace(/\s*([{}:;,])\s*/g, "$1")
+    .trim();
+}
+
+function compactJs(js) {
+  return js
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("//"))
+    .join("\n");
+}
+
 export function buildWidgetDocument() {
   const csp = [
     "default-src 'none'",
@@ -394,6 +522,7 @@ export function buildWidgetDocument() {
     "form-action 'none'",
     "base-uri 'none'",
   ].join("; ");
-  const safeScript = WIDGET_JS.replace(/<\/script/gi, "<\\/script");
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>${WIDGET_CSS}</style><style id="widget-styles"></style></head><body><main id="surface"></main><script>${safeScript}</script></body></html>`;
+  const safeCss = compactCss(WIDGET_CSS);
+  const safeScript = compactJs(WIDGET_JS).replace(/<\/script/gi, "<\\/script");
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>${safeCss}</style><style id="widget-styles"></style></head><body><main id="surface"></main><script>${safeScript}</script></body></html>`;
 }

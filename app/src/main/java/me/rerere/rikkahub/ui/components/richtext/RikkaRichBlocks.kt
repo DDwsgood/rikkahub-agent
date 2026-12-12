@@ -31,14 +31,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -184,14 +186,14 @@ private fun GlassMediaCard(
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val context = LocalContext.current
     var resolvedImg by remember(card.img, card.query) { mutableStateOf(card.img) }
-    var imageFailed by remember(resolvedImg) { mutableStateOf(false) }
+    var imageFailed by remember(card.img, card.query, resolvedImg) { mutableStateOf(false) }
 
-    LaunchedEffect(card.img, card.query, allowNetwork) {
-        if (resolvedImg.isEmpty() && card.query.isNotEmpty() && allowNetwork) {
+    LaunchedEffect(card.img, card.query, allowNetwork, imageFailed) {
+        val needsLookup = resolvedImg == card.img && (resolvedImg.isEmpty() || imageFailed)
+        if (needsLookup && card.query.isNotEmpty() && allowNetwork) {
             val found = MediaQueryResolver.resolveImage(context, card.query, allowNetwork = true)
-            if (!found.isNullOrEmpty()) {
+            if (!found.isNullOrEmpty() && found != resolvedImg) {
                 resolvedImg = found
-                imageFailed = false
             }
         }
     }
@@ -206,19 +208,29 @@ private fun GlassMediaCard(
     }
     val hasImage = resolvedImg.isNotEmpty() && !imageFailed
     val isPortrait = aspectRatio < 0.9f
+    val isHeroBanner = hasImage && !isPortrait && aspectRatio >= 1.5f
     val showFooterSource = card.source.isNotEmpty() &&
         !card.body.contains("citation,${card.source}", ignoreCase = true)
 
-    Column(
-        modifier = Modifier
+    val containerModifier = if (isHeroBanner) {
+        Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(glassSurfaceColor(dark))
             .border(1.dp, glassBorderColor(dark), RoundedCornerShape(16.dp))
-            .padding(12.dp),
+            .padding(12.dp)
+    } else {
+        // Borderless Cradle-style editorial flow on chat canvas for maximum text breathing room
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+    }
+
+    Column(
+        modifier = containerModifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (hasImage && !isPortrait && aspectRatio >= 1.5f) {
+        if (isHeroBanner) {
             // Wide 16:9 hero banner on top
             Box(
                 modifier = Modifier
@@ -232,6 +244,7 @@ private fun GlassMediaCard(
                     contentDescription = card.title.takeIf { it.isNotEmpty() },
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
+                    onError = { imageFailed = true },
                 )
             }
             MediaCardTextColumn(
@@ -245,17 +258,18 @@ private fun GlassMediaCard(
             // Cradle-style left-image + right-text editorial row
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.Top,
             ) {
                 if (hasImage) {
-                    val imgWidth = if (isPortrait) 104.dp else 112.dp
+                    val imgWidth = if (isPortrait) 118.dp else 120.dp
                     Box(
                         modifier = Modifier
                             .width(imgWidth)
                             .aspectRatio(aspectRatio)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(glassSubSurfaceColor(dark)),
+                            .background(glassSubSurfaceColor(dark))
+                            .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
                     ) {
                         AsyncImage(
                             model = resolvedImg,
@@ -298,13 +312,31 @@ private fun MediaCardTextColumn(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         if (card.title.isNotEmpty()) {
+            val hasLink = card.href.isNotEmpty()
+            val underlineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (dark) 0.48f else 0.42f)
+            val titleModifier = if (hasLink) {
+                Modifier
+                    .clickable(onClick = onOpenHref)
+                    .drawBehind {
+                        val y = size.height + 1.dp.toPx()
+                        drawLine(
+                            color = underlineColor,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx()), 0f),
+                        )
+                    }
+                    .padding(bottom = 2.dp)
+            } else {
+                Modifier
+            }
             Text(
                 text = card.title,
-                fontSize = 16.sp,
+                fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
-                textDecoration = if (card.href.isNotEmpty()) TextDecoration.Underline else TextDecoration.None,
-                modifier = if (card.href.isNotEmpty()) Modifier.clickable(onClick = onOpenHref) else Modifier,
+                modifier = titleModifier,
             )
         }
         if (card.subtitle.isNotEmpty()) {
@@ -342,14 +374,14 @@ private fun GlassGallery(
     ) {
         items(photos) { photo ->
             var resolvedSrc by remember(photo.src, photo.query) { mutableStateOf(photo.src) }
-            var failed by remember(resolvedSrc) { mutableStateOf(false) }
+            var failed by remember(photo.src, photo.query, resolvedSrc) { mutableStateOf(false) }
 
-            LaunchedEffect(photo.src, photo.query, allowNetwork) {
-                if (resolvedSrc.isEmpty() && photo.query.isNotEmpty() && allowNetwork) {
+            LaunchedEffect(photo.src, photo.query, allowNetwork, failed) {
+                val needsLookup = resolvedSrc == photo.src && (resolvedSrc.isEmpty() || failed)
+                if (needsLookup && photo.query.isNotEmpty() && allowNetwork) {
                     val found = MediaQueryResolver.resolveImage(context, photo.query, allowNetwork = true)
-                    if (!found.isNullOrEmpty()) {
+                    if (!found.isNullOrEmpty() && found != resolvedSrc) {
                         resolvedSrc = found
-                        failed = false
                     }
                 }
             }
@@ -373,6 +405,7 @@ private fun GlassGallery(
                             contentDescription = photo.caption.takeIf { it.isNotEmpty() },
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Crop,
+                            onError = { failed = true },
                         )
                     }
                     if (photo.caption.isNotEmpty() || photo.source.isNotEmpty()) {

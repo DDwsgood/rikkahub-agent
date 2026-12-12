@@ -337,14 +337,14 @@ function MediaCardView({
     Boolean(block.source) && !block.body.toLowerCase().includes(`citation,${block.source.toLowerCase()}`);
 
   return (
-    <div className="rikka-glass-card my-3 p-3.5">
-      <div className={isWide ? "flex flex-col gap-3" : "flex items-start gap-3.5"}>
+    <div className={isWide ? "rikka-glass-card my-3 p-3.5" : "my-3 py-1"}>
+      <div className={isWide ? "flex flex-col gap-3" : "flex items-start gap-4"}>
         {showImg && (
           <div
             className={
               isWide
                 ? `w-full overflow-hidden rounded-xl bg-muted/30 ${aspectClass}`
-                : `w-28 shrink-0 overflow-hidden rounded-xl bg-muted/30 ${aspectClass}`
+                : `w-32 shrink-0 overflow-hidden rounded-xl border border-border/60 bg-muted/30 ${aspectClass}`
             }
           >
             <img

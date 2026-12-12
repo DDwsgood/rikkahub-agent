@@ -102,6 +102,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
+import me.rerere.rikkahub.ui.components.message.LocalChatListIsScrolling
 import me.rerere.rikkahub.ui.components.message.LocalStickyProcessCapsuleHost
 import me.rerere.rikkahub.ui.components.message.ProcessedSummaryPill
 import me.rerere.rikkahub.ui.components.message.StickyProcessCapsuleHost
@@ -325,7 +326,11 @@ private fun ChatListNormal(
             }
         }
 
-        CompositionLocalProvider(LocalStickyProcessCapsuleHost provides stickyProcessHost) {
+        val isScrollingProvider = remember(state) { { state.isScrollInProgress } }
+        CompositionLocalProvider(
+            LocalStickyProcessCapsuleHost provides stickyProcessHost,
+            LocalChatListIsScrolling provides isScrollingProvider,
+        ) {
             ChatFontProvider(displaySetting = settings.displaySetting) {
                 LazyColumn(
                     state = state,

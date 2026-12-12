@@ -13,16 +13,20 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import me.rerere.ai.ui.UIMessage
+import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
+import me.rerere.rikkahub.data.db.dao.ConversationCompactionDAO
 import me.rerere.rikkahub.data.db.dao.FavoriteDAO
 import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
+import me.rerere.rikkahub.data.db.entity.ConversationCompactionEntity
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
 import java.time.Instant
@@ -46,6 +50,7 @@ internal inline fun <T> readMessageNodePageOrNull(
 
 class ConversationRepository(
     private val conversationDAO: ConversationDAO,
+    private val conversationCompactionDAO: ConversationCompactionDAO,
     private val messageNodeDAO: MessageNodeDAO,
     private val favoriteDAO: FavoriteDAO,
     private val database: AppDatabase,
@@ -57,6 +62,9 @@ class ConversationRepository(
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
     }
+
+    suspend fun hasFileReference(fileUrl: String): Boolean =
+        messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
 
     suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
         return conversationDAO.getRecentConversationsOfAssistant(
@@ -302,17 +310,58 @@ class ConversationRepository(
         return conversationDAO.countAll()
     }
 
-    suspend fun insertConversation(conversation: Conversation) {
+    suspend fun getCompaction(conversationId: Uuid): ConversationCompaction? =
+        conversationCompactionDAO.getByConversationId(conversationId.toString())?.let { entity ->
+            ConversationCompaction(
+                conversationId = Uuid.parse(entity.conversationId),
+                summary = entity.summary,
+                tailStartNodeId = entity.tailStartNodeId?.let(Uuid::parse),
+                sourceEndNodeId = Uuid.parse(entity.sourceEndNodeId),
+                summaryModelId = Uuid.parse(entity.summaryModelId),
+                isAuto = entity.isAuto,
+                sourceTokenEstimate = entity.sourceTokenEstimate,
+                createdAt = Instant.ofEpochMilli(entity.createdAt),
+            )
+        }
+
+    suspend fun upsertCompaction(compaction: ConversationCompaction) {
+        conversationCompactionDAO.upsert(
+            ConversationCompactionEntity(
+                conversationId = compaction.conversationId.toString(),
+                summary = compaction.summary,
+                tailStartNodeId = compaction.tailStartNodeId?.toString(),
+                sourceEndNodeId = compaction.sourceEndNodeId.toString(),
+                summaryModelId = compaction.summaryModelId.toString(),
+                isAuto = compaction.isAuto,
+                sourceTokenEstimate = compaction.sourceTokenEstimate,
+                createdAt = compaction.createdAt.toEpochMilli(),
+            )
+        )
+    }
+
+    suspend fun clearCompaction(conversationId: Uuid) {
+        conversationCompactionDAO.deleteByConversationId(conversationId.toString())
+    }
+
+    suspend fun insertConversation(
+        conversation: Conversation,
+        updateSearchIndex: Boolean = true,
+    ) {
         database.withTransaction {
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
         }
-        messageFtsManager.indexConversation(conversation)
+        if (updateSearchIndex) {
+            messageFtsManager.indexConversation(conversation)
+        }
     }
 
-    suspend fun updateConversation(conversation: Conversation) {
+    suspend fun updateConversation(
+        conversation: Conversation,
+        updateSearchIndex: Boolean = true,
+    ) {
         database.withTransaction {
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
@@ -321,7 +370,9 @@ class ConversationRepository(
             messageNodeDAO.deleteByConversation(conversation.id.toString())
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
         }
-        messageFtsManager.indexConversation(conversation)
+        if (updateSearchIndex) {
+            messageFtsManager.indexConversation(conversation)
+        }
     }
 
     suspend fun deleteConversation(conversation: Conversation) {
@@ -348,7 +399,8 @@ class ConversationRepository(
     suspend fun searchMessages(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
-    ) = messageFtsManager.search(keyword, sort)
+        assistantId: Uuid? = null,
+    ) = messageFtsManager.search(keyword, sort, assistantId?.toString())
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
         messageFtsManager.deleteAll()
@@ -405,6 +457,7 @@ class ConversationRepository(
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
             folderId = conversation.folderId?.toString() ?: "",
+            chatModelId = encodeChatModelId(conversation.chatModelId),
         )
     }
 
@@ -426,6 +479,7 @@ class ConversationRepository(
             lorebookIds = JsonInstant.decodeFromString(conversationEntity.lorebookIds),
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
+            chatModelId = decodeChatModelId(conversationEntity.chatModelId),
         )
     }
 
@@ -477,6 +531,16 @@ class ConversationRepository(
             runCatching { messageFtsManager.updateConversationTitle(idStr, title) }
         }
         return affected > 0
+    }
+
+    /**
+     * 单列更新会话标题。刻意不走 [updateConversation]：抽屉列表项来自
+     * [LightConversationEntity] 投影，messageNodes 为空，若传入 updateConversation
+     * 会把消息节点全部删除重建，等于清空聊天记录。
+     */
+    suspend fun renameConversation(conversationId: Uuid, title: String) {
+        conversationDAO.updateTitle(conversationId.toString(), title)
+        messageFtsManager.updateConversationTitle(conversationId.toString(), title)
     }
 
     private fun conversationSummaryToConversation(entity: LightConversationEntity): Conversation {
@@ -568,6 +632,32 @@ class ConversationRepository(
             )
         }
         messageNodeDAO.insertAll(entities)
+    }
+}
+
+private const val CONVERSATION_REPOSITORY_TAG = "ConversationRepository"
+
+/**
+ * Encodes [Conversation.chatModelId] for the `chat_model_id` column. `null` (no override)
+ * stores as the empty string, matching the `folder_id` convention.
+ */
+internal fun encodeChatModelId(chatModelId: Uuid?): String = chatModelId?.toString() ?: ""
+
+/**
+ * Decodes the `chat_model_id` column back to [Conversation.chatModelId]. A blank column means
+ * "no override". A malformed stored value must not throw - a corrupt row would otherwise make
+ * the conversation unopenable - so it decodes to `null` with a warning naming the bad value.
+ */
+internal fun decodeChatModelId(stored: String): Uuid? {
+    if (stored.isEmpty()) return null
+    return try {
+        Uuid.parse(stored)
+    } catch (e: IllegalArgumentException) {
+        // android.util.Log is unmocked in JVM unit tests (throws instead of logging), so this
+        // testable top-level function uses the Logging facade instead - see the identical note
+        // in GeminiProvider.kt's resolveStreamFailureCause.
+        Logging.log(CONVERSATION_REPOSITORY_TAG, "Malformed chat_model_id \"$stored\" in conversation row; treating as unset: ${e.message}")
+        null
     }
 }
 

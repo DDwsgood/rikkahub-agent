@@ -36,6 +36,7 @@ import me.rerere.workspace.WorkspaceSdcard
 import me.rerere.workspace.WorkspaceSdcardMode
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.workspace.WorkspaceStorageArea
+import me.rerere.workspace.WorkspaceTreeResult
 import me.rerere.workspace.readResult
 import me.rerere.workspace.terminateProcessTree
 import java.io.ByteArrayOutputStream
@@ -119,6 +120,11 @@ class WorkspaceRepository(
     suspend fun isNameTaken(name: String, excludeId: String?): Boolean {
         val target = name.trim()
         return dao.getAll().any { it.id != excludeId && it.name.trim() == target }
+    }
+
+    /** Upstream 2.5.1: per-workspace "Shell compatibility mode" flag (workspaces.shell_compatibility_mode). */
+    suspend fun setShellCompatibilityMode(id: String, enabled: Boolean) {
+        dao.setShellCompatibilityMode(id, enabled, System.currentTimeMillis())
     }
 
     suspend fun setToolApproval(id: String, toolName: String, needsApproval: Boolean): Boolean =
@@ -412,10 +418,11 @@ class WorkspaceRepository(
         id: String,
         area: WorkspaceStorageArea,
         path: String,
+        limit: Int? = null,
     ): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: return@withContext emptyList()
         manager.ensureWorkspace(workspace.root)
-        manager.listFiles(workspace.root, path, area)
+        manager.listFiles(workspace.root, path, area, limit)
     }
 
     suspend fun readText(
@@ -484,6 +491,16 @@ class WorkspaceRepository(
     ): Long = withContext(Dispatchers.IO) {
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
         manager.fileSize(workspace.root, path, area)
+    }
+
+    suspend fun resolveFile(
+        id: String,
+        area: WorkspaceStorageArea,
+        path: String,
+    ) = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        manager.ensureWorkspace(workspace.root)
+        manager.resolveFile(workspace.root, path, area)
     }
 
     suspend fun exportFile(
@@ -569,6 +586,16 @@ class WorkspaceRepository(
         exportFileToDownloads(id, WorkspaceStorageArea.FILES, relPath, customFileName)
     }
 
+    /** 按 Rootfs 内绝对路径递归列出目录树, 支持 /workspace、bind mount 与 Rootfs 内部路径 */
+    suspend fun readFolderTree(
+        id: String,
+        path: String,
+    ): WorkspaceTreeResult = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+        manager.ensureWorkspace(workspace.root)
+        manager.rootfsTree(workspace.root, path)
+    }
+
     suspend fun deleteFile(
         id: String,
         area: WorkspaceStorageArea,
@@ -625,6 +652,7 @@ class WorkspaceRepository(
                             stdin = stdin,
                             sdcardMode = effectiveSdcardMode,
                             extraBindMounts = extra,
+                            shellCompatibilityMode = workspace.shellCompatibilityMode,
                         )
                     }
                 }

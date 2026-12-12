@@ -51,8 +51,11 @@ fun launchAppTool(
 ): Tool = Tool(
     name = "launch_app",
     description = """
-        Open an installed app by package name (use list_installed_apps to find it).
-        The app comes to the foreground; screen-automation tools can then drive its UI.
+        Open an installed app on the device by its package name (e.g. com.termux, com.android.settings).
+        Returns {success: true} if the launch intent was dispatched. If you do not know the package name,
+        first call list_installed_apps to discover available packages. The app is brought to the
+        foreground; if the screen automation tools are enabled, they can then drive its UI
+        (tap, swipe, read_window_tree).
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -116,7 +119,7 @@ fun launchAppTool(
                             put("current_foreground", finalForeground.orEmpty())
                             put(
                                 "recovery",
-                                "The launch intent was dispatched but the OS did not move ${pkg} to the foreground within 2.5s. The user is likely actively viewing another app (often RikkaHub itself) — do NOT pass package_name to read_window_tree on this turn. Either ask the user to switch to ${pkg}, or call read_window_tree with no package_name guard so you can see whatever IS currently on screen."
+                                "The launch intent was dispatched but the OS did not move ${pkg} to the foreground within 2.5s. The user is likely actively viewing another app (often RikkaHub itself) — If the screen automation tools are enabled: do NOT pass package_name to read_window_tree on this turn. Either ask the user to switch to ${pkg}, or call read_window_tree with no package_name guard so you can see whatever IS currently on screen; otherwise ask the user to switch to the app manually."
                             )
                             if (wasOff) put("woke_screen", woke)
                         }.toString()
@@ -142,6 +145,9 @@ fun launchAppTool(
                                     put("warn", "Screen is woken but PIN/biometric keyguard is up. The user must unlock for the launched app to be visible and drivable.")
                                 }
                             }
+                            RikkaAccessibilityService.instance?.let { svc ->
+                                put("after", screenStateJson(svc, screenChanged = null))
+                            }
                         }.toString()
                     )
                 )
@@ -163,7 +169,7 @@ fun launchAppTool(
 
 fun listInstalledAppsTool(context: Context): Tool = Tool(
     name = "list_installed_apps",
-    description = "List installed apps as {label, package, has_launcher}. Default: launcher-visible only; pass `filter` or include_no_launcher=true to also list service-only addons without an app-drawer entry.",
+    description = "List installed apps as {label, package, version, has_launcher}. Default: launcher-visible only. With `filter` or `include_no_launcher=true`, also returns service-only addons (Termux:API, Termux:Boot, etc.) that have no app-drawer entry. Optional `include_permissions` adds each app's requested permissions.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -183,6 +189,10 @@ fun listInstalledAppsTool(context: Context): Tool = Tool(
                     put("type", "boolean")
                     put("description", "If true, also returns packages that have no launcher activity (service-only addons). Auto-true when filter is non-empty.")
                 })
+                put("include_permissions", buildJsonObject {
+                    put("type", "boolean")
+                    put("description", "If true, each row also lists the permissions the app requests. Output grows a lot; combine with `filter` or a small `limit`.")
+                })
             }
         )
     },
@@ -195,6 +205,8 @@ fun listInstalledAppsTool(context: Context): Tool = Tool(
             ?.toIntOrNull()?.coerceIn(1, 1000) ?: 200
         val includeNoLauncher = (input.jsonObject["include_no_launcher"]?.jsonPrimitive?.contentOrNull
             ?.toBooleanStrictOrNull() ?: false) || filter != null
+        val includePermissions = input.jsonObject["include_permissions"]?.jsonPrimitive?.contentOrNull
+            ?.toBooleanStrictOrNull() ?: false
 
         val pm = context.packageManager
 
@@ -206,7 +218,21 @@ fun listInstalledAppsTool(context: Context): Tool = Tool(
         val launcherResolved = pm.queryIntentActivities(launcherIntent, 0)
         val launcherPkgs = launcherResolved.mapNotNull { it.activityInfo?.packageName }.toHashSet()
 
-        data class Row(val label: String, val pkg: String, val hasLauncher: Boolean)
+        data class Row(
+            val label: String,
+            val pkg: String,
+            val hasLauncher: Boolean,
+            val version: String,
+            val permissions: List<String>?,
+        )
+
+        fun versionOf(pkg: String): String =
+            runCatching { pm.getPackageInfo(pkg, 0).versionName }.getOrNull() ?: ""
+
+        fun permissionsOf(pkg: String): List<String>? =
+            if (!includePermissions) null else runCatching {
+                pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS).requestedPermissions?.toList()
+            }.getOrNull() ?: emptyList()
 
         val rows = mutableListOf<Row>()
         val seen = mutableSetOf<String>()
@@ -230,7 +256,7 @@ fun listInstalledAppsTool(context: Context): Tool = Tool(
             if (filter != null && !label.lowercase().contains(filter) && !pkg.lowercase().contains(filter)) {
                 continue
             }
-            rows.add(Row(label, pkg, hasLauncher = true))
+            rows.add(Row(label, pkg, hasLauncher = true, version = versionOf(pkg), permissions = permissionsOf(pkg)))
             if (rows.size >= limit) break
         }
 
@@ -254,7 +280,15 @@ fun listInstalledAppsTool(context: Context): Tool = Tool(
                 if (filter != null && !label.lowercase().contains(filter) && !pkg.lowercase().contains(filter)) {
                     continue
                 }
-                rows.add(Row(label, pkg, hasLauncher = pkg in launcherPkgs))
+                rows.add(
+                    Row(
+                        label,
+                        pkg,
+                        hasLauncher = pkg in launcherPkgs,
+                        version = versionOf(pkg),
+                        permissions = permissionsOf(pkg),
+                    )
+                )
                 if (rows.size >= limit) break
             }
         }
@@ -268,7 +302,13 @@ fun listInstalledAppsTool(context: Context): Tool = Tool(
                     addJsonObject {
                         put("label", row.label)
                         put("package", row.pkg)
+                        put("version", row.version)
                         put("has_launcher", row.hasLauncher)
+                        if (includePermissions) {
+                            put("permissions", buildJsonArray {
+                                row.permissions?.forEach { add(it) }
+                            })
+                        }
                     }
                 }
             })
@@ -294,9 +334,14 @@ fun openUrlTool(
 ): Tool = Tool(
     name = "open_url",
     description = """
-        Open a URL in its default handler app (browser, dialer for tel:, maps for geo:,
-        mailto:, etc.). Strongly preferred over launch_app + screen automation for
-        anything that maps to a URL. Pass package_name to force a specific handler app.
+        Open a URL in the system's default handler app (browser for http/https, dialer for
+        tel:, maps for geo:, mailto: for email, etc.). Strongly preferred over
+        launch_app + screen automation (when those tools are enabled) when the user asks you to "search X in chrome",
+        "open google.com", "call this number", "show me this address on a map", or any
+        request that maps cleanly to a URL — typing into a browser URL bar via accessibility
+        is unreliable and slow. Optionally pass package_name to force a specific app
+        (e.g. com.android.chrome) when multiple handlers exist. Auto-wakes the screen if
+        it was off.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -578,6 +623,9 @@ fun launchActivityTool(
                                 put("warn", "Screen is woken but PIN/biometric keyguard is up. The user must unlock before this screen is visible.")
                             }
                         }
+                        RikkaAccessibilityService.instance?.let { svc ->
+                            put("after", screenStateJson(svc, screenChanged = null))
+                        }
                     }.toString()
                 )
             )
@@ -589,7 +637,7 @@ fun launchActivityTool(
                         put("package", pkg)
                         put("activity", activity)
                         put("reason", e.message ?: "SecurityException")
-                        put("recovery", "Android only allows launching activities declared exported=true. Call list_app_activities with exported_only=true and pick one of those, or use launch_app and navigate with screen automation.")
+                        put("recovery", "Android only allows launching activities declared exported=true. Call list_app_activities with exported_only=true and pick one of those, or use launch_app and, if the screen automation tools are enabled, navigate from there.")
                     }.toString()
                 )
             )

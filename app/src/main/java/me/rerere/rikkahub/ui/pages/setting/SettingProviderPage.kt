@@ -193,7 +193,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
                         IconButton(onClick = { searchQuery = "" }) {
-                            Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.clear))
+                            Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.accessibility_clear_text))
                         }
                     }
                 },
@@ -625,7 +625,7 @@ private fun handleImageQRCode(
 @Composable
 private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
     val dialogState = useEditState<ProviderSetting> {
-        onAdd(it)
+        onAdd(it.copyProvider(name = it.name.trim()))
     }
 
     IconButton(
@@ -633,7 +633,7 @@ private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
             dialogState.open(ProviderSetting.OpenAI())
         }
     ) {
-        Icon(HugeIcons.Add01, "Add")
+        Icon(HugeIcons.Add01, stringResource(R.string.accessibility_add_provider))
     }
 
     if (dialogState.isEditing) {

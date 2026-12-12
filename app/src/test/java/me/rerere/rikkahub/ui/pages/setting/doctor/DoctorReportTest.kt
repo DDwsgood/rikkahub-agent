@@ -12,6 +12,18 @@ import org.junit.Test
  */
 class DoctorReportTest {
 
+    private val names = mapOf(
+        DoctorCategory.Permissions to "Permissions",
+        DoctorCategory.Services to "Background services",
+        DoctorCategory.AssistantInfo to "Active assistant",
+        DoctorCategory.ToolGroups to "Tool groups",
+        DoctorCategory.Database to "Database",
+        DoctorCategory.Network to "Network & providers",
+        DoctorCategory.Termux to "Termux integration",
+        DoctorCategory.Maintenance to "Maintenance",
+        DoctorCategory.Diagnostics to "Diagnostics",
+    )
+
     private fun check(
         id: String,
         category: DoctorCategory,
@@ -21,12 +33,12 @@ class DoctorReportTest {
     ) = DoctorCheck(id = id, category = category, label = label, detail = detail, severity = severity)
 
     @Test fun `header line is the supplied header`() {
-        val out = DoctorReport.format(emptyList(), header = "custom header")
+        val out = DoctorReport.format(emptyList(), header = "custom header") { names.getValue(it) }
         assertTrue(out.startsWith("custom header\n"))
     }
 
     @Test fun `default header is used when none supplied`() {
-        val out = DoctorReport.format(emptyList())
+        val out = DoctorReport.format(emptyList()) { names.getValue(it) }
         assertTrue(out.startsWith("RikkaHub-agent — diagnostic report\n"))
     }
 
@@ -39,12 +51,12 @@ class DoctorReportTest {
                 check("d", DoctorCategory.Services, Severity.OK),
                 check("e", DoctorCategory.Services, Severity.INFO),
             ),
-        )
+        ) { names.getValue(it) }
         assertTrue(out.contains("Summary: fail=1  warn=2  ok=1  info=1"))
     }
 
     @Test fun `summary shows zero for absent severities`() {
-        val out = DoctorReport.format(listOf(check("a", DoctorCategory.Database, Severity.OK)))
+        val out = DoctorReport.format(listOf(check("a", DoctorCategory.Database, Severity.OK))) { names.getValue(it) }
         assertTrue(out.contains("Summary: fail=0  warn=0  ok=1  info=0"))
     }
 
@@ -54,15 +66,15 @@ class DoctorReportTest {
                 check("a", DoctorCategory.Permissions, Severity.OK),
                 check("b", DoctorCategory.Database, Severity.FAIL),
             ),
-        )
-        assertTrue(out.contains("## Permissions"))
-        assertTrue(out.contains("## Database"))
+        ) { names.getValue(it) }
+        assertTrue(out.contains("## ${names.getValue(DoctorCategory.Permissions)}"))
+        assertTrue(out.contains("## ${names.getValue(DoctorCategory.Database)}"))
     }
 
     @Test fun `empty categories are skipped`() {
-        val out = DoctorReport.format(listOf(check("a", DoctorCategory.Network, Severity.OK)))
-        assertTrue(out.contains("## Network & providers"))
-        assertTrue(!out.contains("## Termux integration"))
+        val out = DoctorReport.format(listOf(check("a", DoctorCategory.Network, Severity.OK))) { names.getValue(it) }
+        assertTrue(out.contains("## ${names.getValue(DoctorCategory.Network)}"))
+        assertTrue(!out.contains("## ${names.getValue(DoctorCategory.Termux)}"))
     }
 
     @Test fun `each severity gets its mark`() {
@@ -73,7 +85,7 @@ class DoctorReportTest {
                 check("c", DoctorCategory.Diagnostics, Severity.WARN, label = "warn-row"),
                 check("d", DoctorCategory.Diagnostics, Severity.FAIL, label = "fail-row"),
             ),
-        )
+        ) { names.getValue(it) }
         assertTrue(out.contains("[ok]    ok-row — detail-a"))
         assertTrue(out.contains("[info]  info-row — detail-b"))
         assertTrue(out.contains("[warn]  warn-row — detail-c"))
@@ -86,14 +98,14 @@ class DoctorReportTest {
                 check("a", DoctorCategory.Maintenance, Severity.OK),
                 check("b", DoctorCategory.Permissions, Severity.OK),
             ),
-        )
-        val permIdx = out.indexOf("## ${DoctorCategory.Permissions.reportName}")
-        val maintIdx = out.indexOf("## ${DoctorCategory.Maintenance.reportName}")
+        ) { names.getValue(it) }
+        val permIdx = out.indexOf("## ${names.getValue(DoctorCategory.Permissions)}")
+        val maintIdx = out.indexOf("## ${names.getValue(DoctorCategory.Maintenance)}")
         assertTrue(permIdx in 0 until maintIdx)
     }
 
     @Test fun `output has no trailing whitespace`() {
-        val out = DoctorReport.format(listOf(check("a", DoctorCategory.Database, Severity.OK)))
+        val out = DoctorReport.format(listOf(check("a", DoctorCategory.Database, Severity.OK))) { names.getValue(it) }
         assertEquals(out, out.trimEnd())
     }
 }

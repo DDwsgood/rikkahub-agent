@@ -125,6 +125,13 @@ class ProotShellRunner(
         context: WorkspaceShellContext,
         loader: File,
     ): ProcessBuilder = apply {
+        // Upstream 2.5.1 "Shell compatibility mode": disables proot's seccomp filter, which
+        // breaks basic commands on some newer ROMs/kernels at the cost of a weaker sandbox.
+        if (context.shellCompatibilityMode) {
+            environment()["PROOT_NO_SECCOMP"] = "1"
+        } else {
+            environment().remove("PROOT_NO_SECCOMP")
+        }
         environment()["PROOT_LOADER"] = loader.absolutePath
         environment()["PROOT_TMP_DIR"] = context.tempDir.absolutePath
         environment()["TMPDIR"] = context.tempDir.absolutePath
@@ -143,6 +150,10 @@ class ProotShellRunner(
             "TERM=xterm-256color",
             "LANG=C.UTF-8",
             "LC_ALL=C.UTF-8",
+            // 非交互执行约定, 抑制各类 CLI 的交互行为 (确认提示/分页器/颜色转义)
+            "CI=true",
+            "NO_COLOR=1",
+            "PAGER=cat",
             "/bin/bash",
             "-l",
             "-c",

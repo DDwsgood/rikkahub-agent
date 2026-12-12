@@ -41,7 +41,7 @@ fun ChatMessageBranchSelector(
 
             Icon(
                 imageVector = HugeIcons.ArrowLeft01,
-                contentDescription = stringResource(R.string.chat_message_previous_branch),
+                contentDescription = stringResource(R.string.accessibility_previous_branch),
                 modifier = Modifier
                     .clip(CircleShape)
                     .alpha(if (node.selectIndex == 0) 0.5f else 1f)
@@ -71,7 +71,7 @@ fun ChatMessageBranchSelector(
 
             Icon(
                 imageVector = HugeIcons.ArrowRight01,
-                contentDescription = stringResource(R.string.chat_message_next_branch),
+                contentDescription = stringResource(R.string.accessibility_next_branch),
                 modifier = Modifier
                     .clip(CircleShape)
                     .alpha(if (node.selectIndex == node.messages.lastIndex) 0.5f else 1f)

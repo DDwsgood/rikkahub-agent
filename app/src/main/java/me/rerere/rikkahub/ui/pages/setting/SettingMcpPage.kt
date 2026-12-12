@@ -157,14 +157,14 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                             showImportDialog = true
                         }
                     ) {
-                        Icon(HugeIcons.FileImport, null)
+                        Icon(HugeIcons.FileImport, stringResource(R.string.setting_mcp_page_import_title))
                     }
                     IconButton(
                         onClick = {
                             creationState.open(McpServerConfig.StreamableHTTPServer())
                         }
                     ) {
-                        Icon(HugeIcons.Add01, null)
+                        Icon(HugeIcons.Add01, stringResource(R.string.add))
                     }
                 },
                 scrollBehavior = scrollBehavior,
@@ -274,6 +274,8 @@ private fun McpServerItem(
     val mcpManager = koinInject<McpManager>()
     val status by mcpManager.getStatus(item).collectAsStateWithLifecycle(McpStatus.Idle)
     var errorDetail by remember { mutableStateOf<McpStatus.Error?>(null) }
+    val dismissBoxState = rememberSwipeToDismissBoxState()
+    val scope = rememberCoroutineScope()
     var menuExpanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
@@ -344,12 +346,33 @@ private fun McpServerItem(
             },
         )
     }
-    Card(
-        onClick = { onEdit(item) },
-        colors = CardDefaults.cardColors(
-            containerColor = CustomColors.listItemColors.containerColor
-        ),
-        modifier = modifier,
+    SwipeToDismissBox(
+        state = dismissBoxState,
+        backgroundContent = {
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                FilledTonalIconButton(
+                    onClick = {
+                        scope.launch { dismissBoxState.reset() }
+                    }
+                ) {
+                    Icon(HugeIcons.Cancel01, null)
+                }
+                FilledTonalIconButton(
+                    onClick = {
+                        onDelete()
+                    }
+                ) {
+                    Icon(HugeIcons.Delete01, stringResource(R.string.delete))
+                }
+            }
+        },
+        enableDismissFromStartToEnd = false,
+        enableDismissFromEndToStart = true,
+        modifier = modifier
     ) {
             Row(
                 modifier = Modifier
@@ -495,7 +518,7 @@ private fun McpServerItem(
                 }
             }
         }
-}
+    }
 
 @Composable
 private fun McpServerConfigModal(
@@ -944,7 +967,7 @@ private fun McpCommonOptionsConfigure(
                                     IconButton(onClick = { headerValueVisible = !headerValueVisible }) {
                                         Icon(
                                             if (headerValueVisible) HugeIcons.ViewOff else HugeIcons.View,
-                                            contentDescription = null
+                                            contentDescription = stringResource(if (headerValueVisible) R.string.accessibility_hide_password else R.string.accessibility_show_password)
                                         )
                                     }
                                 },
@@ -1329,7 +1352,7 @@ private fun McpToolCard(
                 ) {
                     Icon(
                         if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                        contentDescription = null,
+                        contentDescription = stringResource(if (expanded) R.string.code_block_collapse else R.string.code_block_expand),
                         modifier = Modifier.size(16.dp)
                     )
                 }

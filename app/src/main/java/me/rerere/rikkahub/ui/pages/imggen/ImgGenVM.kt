@@ -9,6 +9,7 @@ import androidx.paging.PagingConfig
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.map
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.ImageEditParams
@@ -55,6 +57,29 @@ private fun GenMediaEntity.toGeneratedImage(filesManager: FilesManager): Generat
     )
 }
 
+/**
+ * Pure selection logic backing the gallery orphan purge (#39): given every persisted
+ * gen-media row and the images directory, returns the entities whose backing file no
+ * longer exists on disk. Resolves each entity's file exactly like [toGeneratedImage] does.
+ * Extracted as a top-level function so it's unit-testable without constructing the VM.
+ */
+internal fun selectOrphanedGenMedia(
+    entities: List<GenMediaEntity>,
+    imagesDir: File,
+): List<GenMediaEntity> =
+    entities.filter { entity -> !File(imagesDir, entity.path.removePrefix("images/")).exists() }
+
+/**
+ * Makes a model display name safe to use as a single filename component (#39). Model
+ * display names can contain path separators (e.g. an OpenRouter id like
+ * "google/gemini-2.5-flash-image-preview"), which would otherwise make `File(dir, name)`
+ * write into a subdirectory the DB never records.
+ */
+internal fun sanitizeFilenameComponent(name: String): String =
+    name.map { c -> if (c in FILENAME_UNSAFE_CHARS || c.isISOControl()) '_' else c }.joinToString("")
+
+private val FILENAME_UNSAFE_CHARS = charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
+
 class ImgGenVM(
     context: Application,
     val settingsStore: SettingsStore,
@@ -93,6 +118,28 @@ class ImgGenVM(
             pagingData.map { entity -> entity.toGeneratedImage(filesManager) }
         }
         .cachedIn(viewModelScope)
+
+    init {
+        purgeOrphanedGenMedia()
+    }
+
+    // One-shot purge of gallery entries whose backing file is missing (#39). Room
+    // invalidation refreshes the paging flow automatically, so this needs no extra wiring.
+    private fun purgeOrphanedGenMedia() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val entities = genMediaRepository.getAllMediaList()
+                val orphans = selectOrphanedGenMedia(entities, filesManager.getImagesDir())
+                orphans.forEach { genMediaRepository.deleteMedia(it.id) }
+                if (orphans.isNotEmpty()) {
+                    Log.i(TAG, "Purged ${orphans.size} orphaned gallery entries")
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) return@launch
+                Log.e(TAG, "Failed to purge orphaned gallery entries", e)
+            }
+        }
+    }
 
     fun updatePrompt(prompt: String) {
         _prompt.value = prompt
@@ -149,9 +196,6 @@ class ImgGenVM(
                 val provider = model.findProvider(settings.providers)
                     ?: throw IllegalStateException("Provider not found")
 
-                val providerSetting = settings.providers.find { it.id == provider.id }
-                    ?: throw IllegalStateException("Provider setting not found")
-
                 val requestPrompt = _prompt.value
                 val params = ImageGenerationParams(
                     model = model,
@@ -163,7 +207,7 @@ class ImgGenVM(
                 )
 
                 val images = providerManager.getProviderByType(provider)
-                    .generateImage(providerSetting, params)
+                    .generateImage(provider, params)
 
                 collectImageGeneration(
                     images = images,
@@ -196,9 +240,6 @@ class ImgGenVM(
                 val provider = model.findProvider(settings.providers)
                     ?: throw IllegalStateException("Provider not found")
 
-                val providerSetting = settings.providers.find { it.id == provider.id }
-                    ?: throw IllegalStateException("Provider setting not found")
-
                 val requestPrompt = _prompt.value
                 val sourceImages = _referenceImages.value
                 val params = ImageEditParams(
@@ -212,7 +253,7 @@ class ImgGenVM(
                 )
 
                 val images = providerManager.getProviderByType(provider)
-                    .editImage(providerSetting, params)
+                    .editImage(provider, params)
 
                 collectImageGeneration(
                     images = images,
@@ -294,7 +335,8 @@ class ImgGenVM(
         index: Int,
     ): File {
         val timestamp = System.currentTimeMillis()
-        val imageFile = File(getApplication<Application>().appTempFolder, "imggen_${timestamp}_${modelName}_$index.png")
+        val safeModelName = sanitizeFilenameComponent(modelName)
+        val imageFile = File(getApplication<Application>().appTempFolder, "imggen_${timestamp}_${safeModelName}_$index.png")
         return filesManager.createImageFileFromBase64(item.data, imageFile.absolutePath)
     }
 
@@ -309,7 +351,7 @@ class ImgGenVM(
         val imagesDir = filesManager.getImagesDir()
 
         val timestamp = System.currentTimeMillis()
-        val filename = "${timestamp}_${modelName}_$index.png"
+        val filename = "${timestamp}_${sanitizeFilenameComponent(modelName)}_$index.png"
         val imageFile = File(imagesDir, filename)
 
         val createdFile = filesManager.createImageFileFromBase64(item.data, imageFile.absolutePath)
@@ -346,6 +388,23 @@ class ImgGenVM(
             }
         }
     }
+
+    suspend fun deleteImages(images: List<GeneratedImage>): List<GeneratedImage> =
+        withContext(Dispatchers.IO) {
+            images.filter { image ->
+                try {
+                    val file = File(image.filePath)
+                    check(!file.exists() || file.delete()) { "Failed to delete image file" }
+                    genMediaRepository.deleteMedia(image.id)
+                    false
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to delete image ${image.id}", e)
+                    true
+                }
+            }
+        }
 
     private fun deleteReferenceFiles(paths: List<String>) {
         viewModelScope.launch {

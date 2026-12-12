@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting.doctor
 
 import android.content.Intent
-import androidx.annotation.StringRes
 import me.rerere.rikkahub.R
 
 /**
@@ -31,15 +30,16 @@ data class DoctorCheck(
 
 enum class Severity { OK, INFO, WARN, FAIL }
 
-enum class DoctorCategory(@StringRes val displayNameRes: Int, val reportName: String) {
-    Permissions(R.string.doctor_category_permissions, "Permissions"),
-    Services(R.string.doctor_category_services, "Background services"),
-    AssistantInfo(R.string.doctor_category_assistant, "Active assistant"),
-    Database(R.string.doctor_category_database, "Database"),
-    Network(R.string.doctor_category_network, "Network & providers"),
-    Termux(R.string.doctor_category_termux, "Termux integration"),
-    Maintenance(R.string.doctor_category_maintenance, "Maintenance"),
-    Diagnostics(R.string.doctor_category_diagnostics, "Diagnostics"),
+enum class DoctorCategory(val displayNameRes: Int) {
+    Permissions(R.string.doctor_cat_permissions),
+    Services(R.string.doctor_cat_services),
+    AssistantInfo(R.string.doctor_cat_assistant),
+    ToolGroups(R.string.doctor_cat_toolgroups),
+    Database(R.string.doctor_cat_database),
+    Network(R.string.doctor_cat_network),
+    Termux(R.string.doctor_cat_termux),
+    Maintenance(R.string.doctor_cat_maintenance),
+    Diagnostics(R.string.doctor_cat_diagnostics),
 }
 
 /**
@@ -78,6 +78,9 @@ enum class AppRouteKey {
     SettingPermissions,
     SettingProvider,
     Assistant,
+    SettingSubAgents,
+    SettingMcp,
+    Skills,
 }
 
 data class AutoFixResult(val ok: Boolean, val message: String)

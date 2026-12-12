@@ -25,8 +25,8 @@ import kotlin.uuid.Uuid
  * 1. P1-Reg-3: FTS search query joins live `ConversationEntity.title` and qualifies sort columns
  *    to avoid ambiguous `update_at` SQLite errors.
  * 2. P1-Gap-P1-1: [WorkspaceTerminalRegistry] rejects stale mount-generation registrations.
- * 3. P1-Gap-P1-8: [ConversationSession.sendExecutionMutex] + [ConversationSession.replaceJob]
- *    keeps 3+ rapid sends strictly serialized even when an unstarted middle LAZY job cancels instantly.
+ * 3. P1-Gap-P1-8: [ConversationSession.sendExecutionMutex] + [ConversationSession.setJob] keeps
+ *    3+ rapid sends strictly serialized even when a middle send is displaced immediately.
  */
 class MessageFtsTitleSyncTest {
 
@@ -72,7 +72,7 @@ class MessageFtsTitleSyncTest {
     }
 
     @Test
-    fun threeRapidSendsNeverOverlapEvenWhenMiddleLazyJobCancelsBeforeStart() = runBlocking {
+    fun threeRapidSendsNeverOverlapEvenWhenMiddleSendIsReplacedImmediately() = runBlocking {
         val convId = Uuid.random()
         val session = ConversationSession(
             id = convId,
@@ -80,6 +80,17 @@ class MessageFtsTitleSyncTest {
             scope = this,
             onIdle = {},
         )
+
+        // ConversationSession now exposes the upstream getJob()/setJob() pair (the fork's
+        // replaceJob() was dropped by the merge). setJob() both cancels the displaced job and
+        // starts the new one, which is exactly what ChatService.startMessageTurn does, so the
+        // helper keeps the test on the production code path.
+        fun replaceJob(job: Job): Job? {
+            val previous = session.getJob()
+            session.setJob(job)
+            return previous
+        }
+
         val firstEntered = CompletableDeferred<Unit>()
         val allowFirstUnwind = CompletableDeferred<Unit>()
         val activeConcurrency = AtomicInteger(0)
@@ -106,11 +117,10 @@ class MessageFtsTitleSyncTest {
                 }
             }
         }
-        prev1 = session.replaceJob(job1)
-        job1.start()
+        prev1 = replaceJob(job1)
         firstEntered.await()
 
-        // Job 2 is created LAZY and replaced by Job 3 BEFORE Job 2 ever starts!
+        // Job 2 is displaced by Job 3 as soon as it is registered (never reaches the mutex).
         var prev2: Job? = null
         val job2 = launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
             runCatching { prev2?.join() }
@@ -119,8 +129,8 @@ class MessageFtsTitleSyncTest {
                 recordConcurrency(-1)
             }
         }
-        prev2 = session.replaceJob(job2)
-        // Notice: do NOT start job2 yet — Job 3 arrives immediately and cancels unstarted job2!
+        prev2 = replaceJob(job2)
+        // Job 3 arrives immediately and cancels job2 while it is still waiting on the mutex.
 
         var prev3: Job? = null
         val job3 = launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
@@ -131,8 +141,7 @@ class MessageFtsTitleSyncTest {
                 recordConcurrency(-1)
             }
         }
-        prev3 = session.replaceJob(job3)
-        job3.start()
+        prev3 = replaceJob(job3)
         // Release Job 1's unwind after a tiny delay so Job 3 is definitely racing it
         Thread.sleep(25)
         allowFirstUnwind.complete(Unit)

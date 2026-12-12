@@ -15,9 +15,10 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.HazeColorEffect
-import dev.chrisbanes.haze.blur.blurEffect
-import dev.chrisbanes.haze.hazeEffect
+import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.blur.hazeBlur
 import me.rerere.rikkahub.ui.context.LocalSettings
 
 /**
@@ -67,15 +68,16 @@ fun Modifier.acrylicSurface(
     val surfaceModifier = if (settings.displaySetting.enableBlurEffect && bgHazeState != null) {
         Modifier
             .clip(shape)
-            .hazeEffect(state = bgHazeState) {
-                blurEffect {
-                    blurRadius = 20.dp
-                    noiseFactor = 0.04f
-                    backgroundColor = surfaceColor
-                    colorEffects = listOf(HazeColorEffect.TintColor(surfaceColor))
-                    fallbackTint = HazeColorEffect.TintColor(surfaceColor)
-                }
-            }
+            .hazeBlur(
+                input = HazeInput.Sources(bgHazeState),
+                style = HazeBlurStyle {
+                    blurRadius(20.dp)
+                    noiseFactor(0.04f)
+                    backgroundColor(surfaceColor)
+                    colorEffects(listOf(HazeColorEffect.tint(surfaceColor)))
+                    fallbackColorEffect(HazeColorEffect.tint(surfaceColor))
+                },
+            )
     } else {
         Modifier
             .clip(shape)

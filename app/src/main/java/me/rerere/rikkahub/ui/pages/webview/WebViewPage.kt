@@ -99,27 +99,21 @@ fun WebViewPage(url: String, contentId: String) {
                 },
                 actions = {
                     IconButton(onClick = { state.reload() }) {
-                        Icon(
-                            HugeIcons.Refresh01,
-                            contentDescription = stringResource(R.string.browser_address_bar_refresh),
-                        )
+                        Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.accessibility_refresh_page))
                     }
 
                     IconButton(
                         onClick = { state.goForward() },
                         enabled = state.canGoForward
                     ) {
-                        Icon(
-                            HugeIcons.ArrowRight01,
-                            contentDescription = stringResource(R.string.browser_address_bar_forward),
-                        )
+                        Icon(HugeIcons.ArrowRight01, contentDescription = stringResource(R.string.accessibility_forward))
                     }
 
                     val urlHandler = LocalUriHandler.current
                     IconButton(
                         onClick = { showDropdown = true }
                     ) {
-                        Icon(HugeIcons.MoreVertical, contentDescription = stringResource(R.string.more_options))
+                        Icon(HugeIcons.MoreVertical, contentDescription = stringResource(R.string.accessibility_more_options))
 
                         DropdownMenu(
                             expanded = showDropdown,

@@ -95,7 +95,7 @@ fun EmojiPicker(
                         leadingIcon = {
                             Icon(
                                 imageVector = HugeIcons.Search01,
-                                contentDescription = stringResource(R.string.emoji_picker_search_placeholder)
+                                contentDescription = stringResource(R.string.accessibility_search)
                             )
                         },
                         modifier = Modifier

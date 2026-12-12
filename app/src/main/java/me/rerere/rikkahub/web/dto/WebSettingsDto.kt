@@ -289,6 +289,7 @@ private fun SearchServiceOptions.toWebDto(): WebSearchServiceDto {
             is SearchServiceOptions.TinyfishOptions -> "tinyfish"
             is SearchServiceOptions.SerperOptions -> "serper"
             is SearchServiceOptions.CustomJsOptions -> "custom_js"
+            is SearchServiceOptions.DoubaoOptions -> "doubao"
         }
     return WebSearchServiceDto(
         id = id.toString(),

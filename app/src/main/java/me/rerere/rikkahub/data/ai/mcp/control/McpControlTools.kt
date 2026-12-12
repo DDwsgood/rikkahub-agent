@@ -148,16 +148,26 @@ private fun Settings.callingAssistantId(callerId: Uuid?): Uuid = callerId ?: get
 private fun Settings.callingAssistantMcpServers(callerId: Uuid?): Set<Uuid> =
     assistants.find { it.id == callingAssistantId(callerId) }?.mcpServers.orEmpty()
 
+/**
+ * #88: whether [serverId] is in the calling assistant's per-assistant MCP allowlist — the
+ * same test [me.rerere.rikkahub.data.ai.mcp.McpManager.getAllAvailableTools] applies to decide
+ * what actually gets dispatched. Shared by mcp_list / mcp_get / mcp_list_tools so their
+ * `enabled_for_assistant` field can't drift from each other. Pure.
+ */
 internal fun isEnabledForAssistant(serverId: Uuid, assistantMcpServers: Set<Uuid>): Boolean =
     serverId in assistantMcpServers
 
+/**
+ * #88: add [newServerId] to the [callingAssistantId] assistant's `mcpServers` set, leaving
+ * every other assistant untouched. A model that adds a server via mcp_add is adding it in
+ * order to use it, and has no other way to reach the per-assistant picker. Pure.
+ */
 internal fun addServerToCallingAssistant(
     assistants: List<Assistant>,
     callingAssistantId: Uuid,
     newServerId: Uuid,
-): List<Assistant> = assistants.map { assistant ->
-    if (assistant.id == callingAssistantId) assistant.copy(mcpServers = assistant.mcpServers + newServerId)
-    else assistant
+): List<Assistant> = assistants.map { a ->
+    if (a.id == callingAssistantId) a.copy(mcpServers = a.mcpServers + newServerId) else a
 }
 
 /**
@@ -374,9 +384,10 @@ fun mcpListTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uui
     description = """
         List all configured MCP servers with their connection status and tool counts. Read-only.
         Use this to find out what's already wired up before deciding whether to add a new server,
-        or to confirm a previously-added server is healthy. enabled_for_assistant indicates
-        whether the server is allowed for the calling assistant, even if already connected.
-        Headers are redacted in the result.
+        or to confirm a previously-added server is healthy. enabled_for_assistant is false when a
+        server is connected and listed here but not wired up for you to call - its tools will
+        fail as not found until it's enabled (mcp_add enables the server it creates for you
+        automatically). Headers are redacted in the result.
     """.trimIndent().replace("\n", " "),
     parameters = { InputSchema.Obj(properties = buildJsonObject {}, required = emptyList()) },
     execute = {
@@ -903,9 +914,11 @@ fun mcpListToolsTool(settingsStore: SettingsStore, callerId: Uuid?): Tool = Tool
     description = """
         List the MCP tools exposed by one server (when id is provided), or aggregated across
         all enabled servers (when id is null/absent). Each entry includes server name + id,
-        tool name, dispatchable_name (the exact name to call), enabled_for_assistant (false
-        means the server must be enabled for this assistant in Settings), description, whether
-        it requires approval, and the tool's input_schema when the server supplies one.
+        tool name, dispatchable_name (the exact name to pass when calling this tool -
+        tool_name alone is not callable), enabled_for_assistant (false means this server is
+        connected and listed but not wired up for you - use mcp_add or ask the user to enable
+        it in Settings before calling), whether it requires approval, and (when the server
+        supplied one) the tool's input_schema describing its argument shape.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -929,7 +942,10 @@ fun mcpListToolsTool(settingsStore: SettingsStore, callerId: Uuid?): Tool = Tool
                 ?: return@Tool errEnv("unknown_mcp_server_id", "no MCP server registered with id $serverId")
             listOf(one)
         }
-        val assistantServerIds = settings.callingAssistantMcpServers(callerId)
+        // #88: same resolution as mcp_list / McpManager.getAllAvailableTools(). Not-enabled
+        // servers stay in the listing (kept above, unchanged) — this only adds the flag so
+        // the gap is diagnosable rather than filtering it away.
+        val assistantServerIds = settings.getCurrentAssistant().mcpServers
         val arr = buildJsonArray {
             for (server in targets) {
                 val enabledForAssistant = isEnabledForAssistant(server.id, assistantServerIds)
@@ -938,6 +954,9 @@ fun mcpListToolsTool(settingsStore: SettingsStore, callerId: Uuid?): Tool = Tool
                         put("server_id", server.id.toString())
                         put("server_name", server.commonOptions.name)
                         put("tool_name", tool.name)
+                        // The name to actually call this tool by — built by the exact same
+                        // helper the registration path uses, so a model can never end up
+                        // with a name that was never offered (#88).
                         put("dispatchable_name", buildMcpToolName(server.id, server.commonOptions.name, tool.name))
                         put("enabled_for_assistant", enabledForAssistant)
                         put("description", tool.description ?: "")

@@ -8,6 +8,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.agentrun.AgentRunKind
@@ -42,6 +45,144 @@ internal suspend fun finishSubAgentWait(completed: Boolean, stop: suspend () -> 
         return true
     }
     return false
+}
+
+/**
+ * Resolves subagent_dispatch's `model_id` (uuid, provider model id, or display name) against
+ * the CHAT-type models of ENABLED providers. #28: `model_id` was parsed, stored and
+ * echoed back but never used to pick a model - the sub-agent silently inherited the parent's.
+ * That silent fallback is the bug; this resolver fails loudly instead.
+ */
+internal object SubAgentModelResolver {
+    sealed class Result {
+        data object Inherit : Result()
+        data class Resolved(val modelId: Uuid) : Result()
+        data class Failed(val message: String) : Result()
+    }
+
+    /**
+     * [modelIdInput] null/blank -> [Result.Inherit] (today's behavior unchanged). Otherwise
+     * tried in order - uuid exact match, then case-insensitive exact match on [Model.modelId],
+     * then case-insensitive exact match on [Model.displayName] - stopping at the first step
+     * with any match. Exactly one match at a step resolves; more than one is ambiguous;
+     * falling through all three with nothing is unknown. Both failure cases list the
+     * candidates as "displayName (providerName) -> uuid" so the caller can retry unambiguously.
+     */
+    fun resolve(modelIdInput: String?, providers: List<ProviderSetting>): Result {
+        if (modelIdInput.isNullOrBlank()) return Result.Inherit
+
+        val chatModels: List<Pair<ProviderSetting, Model>> = providers
+            .filter { it.enabled }
+            .flatMap { provider -> provider.models.filter { it.type == ModelType.CHAT }.map { provider to it } }
+
+        val asUuid = runCatching { Uuid.parse(modelIdInput) }.getOrNull()
+        if (asUuid != null) {
+            chatModels.firstOrNull { (_, model) -> model.id == asUuid }
+                ?.let { (_, model) -> return Result.Resolved(model.id) }
+        }
+
+        val byModelId = chatModels.filter { (_, model) -> model.modelId.equals(modelIdInput, ignoreCase = true) }
+        if (byModelId.size == 1) return Result.Resolved(byModelId[0].second.id)
+        if (byModelId.size > 1) return Result.Failed(ambiguousMessage(modelIdInput, byModelId))
+
+        val byDisplayName = chatModels.filter { (_, model) -> model.displayName.equals(modelIdInput, ignoreCase = true) }
+        if (byDisplayName.size == 1) return Result.Resolved(byDisplayName[0].second.id)
+        if (byDisplayName.size > 1) return Result.Failed(ambiguousMessage(modelIdInput, byDisplayName))
+
+        return Result.Failed(unknownMessage(modelIdInput, chatModels))
+    }
+
+    private fun candidateLine(candidate: Pair<ProviderSetting, Model>): String {
+        val (provider, model) = candidate
+        return "${model.displayName} (${provider.name}) -> ${model.id}"
+    }
+
+    private fun ambiguousMessage(input: String, matches: List<Pair<ProviderSetting, Model>>): String =
+        "model_id \"$input\" matches multiple models - retry with one of these uuids:\n" +
+            matches.joinToString("\n") { candidateLine(it) }
+
+    private fun unknownMessage(input: String, available: List<Pair<ProviderSetting, Model>>): String =
+        if (available.isEmpty()) {
+            "model_id \"$input\" did not match any model, and no chat models are available from enabled providers"
+        } else {
+            "model_id \"$input\" did not match any model. Available models:\n" +
+                available.joinToString("\n") { candidateLine(it) }
+        }
+}
+
+/**
+ * #36: resolves subagent_dispatch's `agent` (a [SubAgentProfile] name) against the
+ * user's configured profiles. Mirrors [SubAgentModelResolver]'s contract: no input is not an
+ * error (nothing was requested), an unknown or disabled name fails loudly with the list of
+ * valid names rather than silently falling back to the parent's model - the same
+ * silent-inheritance bug `model_id` had before #28 fixed it.
+ */
+internal object SubAgentProfileResolver {
+    sealed class Result {
+        data object NotRequested : Result()
+        data class Resolved(val profile: SubAgentProfile) : Result()
+        data class Failed(val message: String) : Result()
+    }
+
+    /**
+     * Profiles eligible for dispatch or for listing in `subagent_dispatch`'s description - a
+     * disabled profile is neither resolvable nor discoverable, so it behaves exactly as if it
+     * didn't exist. Shared by [resolve] and the tool description built in SubAgentTools.kt so
+     * there's a single definition of "eligible" to test.
+     */
+    fun enabledProfiles(profiles: List<SubAgentProfile>): List<SubAgentProfile> =
+        profiles.filter { it.enabled }
+
+    /**
+     * [agentName] null/blank -> [Result.NotRequested]. Otherwise matched case-insensitively by
+     * [SubAgentProfile.name] against only the ENABLED profiles. More than one enabled profile
+     * sharing a name (case-insensitively) is ambiguous and fails loudly naming the duplicate,
+     * mirroring [SubAgentModelResolver]'s ambiguous-`model_id` handling - a sub-agent must never
+     * silently run on whichever of two same-named profiles happened to come first.
+     */
+    fun resolve(agentName: String?, profiles: List<SubAgentProfile>): Result {
+        if (agentName.isNullOrBlank()) return Result.NotRequested
+
+        val enabled = enabledProfiles(profiles)
+        val matches = enabled.filter { it.name.equals(agentName, ignoreCase = true) }
+        if (matches.size > 1) {
+            return Result.Failed(
+                "agent \"$agentName\" matches multiple sub-agent profiles - rename one of these " +
+                    "duplicates: " + matches.joinToString(", ") { it.name }
+            )
+        }
+        val match = matches.firstOrNull()
+        if (match != null) return Result.Resolved(match)
+
+        return Result.Failed(
+            if (enabled.isEmpty()) {
+                "agent \"$agentName\" did not match any sub-agent profile, and no profiles are configured"
+            } else {
+                "agent \"$agentName\" did not match any enabled sub-agent profile. Available: " +
+                    enabled.joinToString(", ") { it.name }
+            }
+        )
+    }
+}
+
+/**
+ * #36: combines `model_id`'s resolution with an `agent` profile's model - `model_id`
+ * always wins when it resolved to something (or failed - a bad explicit model_id must surface,
+ * not be papered over by falling back to the profile's model). Only when `model_id` was never
+ * given ([SubAgentModelResolver.Result.Inherit]) does the profile's model get a chance, and only
+ * if [profile] is non-null and its `modelId` is set - otherwise this is a no-op, exactly
+ * preserving the behavior before named sub-agent profiles when no agent was requested. Split
+ * out as a pure function (same rationale as [finishSubAgentWait]) so the precedence rule is
+ * unit-testable without a live
+ * [SubAgentEngine].
+ */
+internal fun resolveSubAgentModel(
+    modelResolution: SubAgentModelResolver.Result,
+    profile: SubAgentProfile?,
+): SubAgentModelResolver.Result = when (modelResolution) {
+    is SubAgentModelResolver.Result.Inherit ->
+        profile?.modelId?.let { SubAgentModelResolver.Result.Resolved(it) } ?: modelResolution
+    else -> modelResolution
 }
 
 /**
@@ -161,6 +302,7 @@ class SubAgentEngine(
             modelId = cleaned.modelId,
             tools = cleaned.tools,
             runInBackground = cleaned.runInBackground,
+            noResult = cleaned.noResult,
             timeoutSeconds = cleaned.timeoutSeconds,
             maxTrips = cleaned.maxTrips,
             status = SubAgentStatus.PENDING,
@@ -229,11 +371,46 @@ class SubAgentEngine(
                 markTerminal(runId, SubAgentStatus.FAILED, "bad parent assistant id")
                 return
             }
+        val settings = settingsStore.settingsFlow.first()
+        // #36: resolve `agent` before `model_id` so model_id's own resolution can
+        // fall back to the profile's model when model_id is absent - `model_id` still wins
+        // when both are given (see SubAgentTools' parameter description).
+        val profileResolution = SubAgentProfileResolver.resolve(request.agentName, settings.subAgents)
+        val profile = when (profileResolution) {
+            is SubAgentProfileResolver.Result.NotRequested -> null
+            is SubAgentProfileResolver.Result.Resolved -> profileResolution.profile
+            is SubAgentProfileResolver.Result.Failed -> {
+                markTerminal(runId, SubAgentStatus.FAILED, profileResolution.message)
+                return
+            }
+        }
+        val modelResolution = resolveSubAgentModel(
+            SubAgentModelResolver.resolve(request.modelId, settings.providers),
+            profile,
+        )
+        val resolvedChatModelId = when (modelResolution) {
+            is SubAgentModelResolver.Result.Inherit -> null
+            is SubAgentModelResolver.Result.Resolved -> modelResolution.modelId
+            is SubAgentModelResolver.Result.Failed -> {
+                markTerminal(runId, SubAgentStatus.FAILED, modelResolution.message)
+                return
+            }
+        }
+        // The profile's system prompt is prepended to the task text itself (same technique as
+        // the wrap-up instruction below) rather than plumbed into Conversation/ChatService -
+        // sub-agent runs don't get a per-run system prompt override today, and wiring one in
+        // is out of scope here (see Non-goals: don't change how runs execute).
+        val effectiveTask = profile?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { "$it\n\n${request.task}" }
+            ?: request.task
         val conv = Conversation.ofId(
             id = Uuid.random(),
             assistantId = parentAsstUuid,
             newConversation = true,
-        ).copy(title = "[Sub-agent] ${request.label?.take(40) ?: request.task.take(40)}")
+        ).copy(
+            title = "[Sub-agent] ${request.label?.take(40) ?: request.task.take(40)}",
+            chatModelId = resolvedChatModelId,
+        )
         conversationRepo.insertConversation(conv)
         chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
         HeadlessConversations.mark(conv.id)
@@ -243,7 +420,7 @@ class SubAgentEngine(
             // no closing text. Without explicit text the parent has nothing to harvest and
             // the sub-agent's findings are lost.
             val taskWithWrapup = buildString {
-                append(request.task)
+                append(effectiveTask)
                 appendLine()
                 appendLine()
                 append("When you have finished, end with one short paragraph in plain text that summarises what you did and what you found. Do NOT stop on a tool call — finish with assistant text. The dispatcher harvests only your final text reply, so this paragraph is the entire response the parent sees.")
@@ -345,9 +522,11 @@ class SubAgentEngine(
             run.error?.takeIf { it.isNotBlank() }?.let {
                 appendLine("Error: $it")
             }
-            run.result?.takeIf { it.isNotBlank() }?.let {
-                appendLine()
-                append(it)
+            if (!run.noResult) {
+                run.result?.takeIf { it.isNotBlank() }?.let {
+                    appendLine()
+                    append(it)
+                }
             }
         }.trimEnd()
 

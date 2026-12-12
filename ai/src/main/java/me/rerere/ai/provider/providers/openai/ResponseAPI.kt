@@ -1,6 +1,7 @@
 package me.rerere.ai.provider.providers.openai
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -33,19 +34,25 @@ import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.registry.ModelRegistry
-import me.rerere.ai.ui.MessageChunk
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.OpenAIReasoningMetadata
+import me.rerere.ai.ui.ReasoningType
+import me.rerere.ai.ui.ServerToolMetadata
+import me.rerere.ai.ui.ServerToolProtocol
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessage
-import me.rerere.ai.ui.UIMessageChoice
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.KeyRoulette
 import me.rerere.ai.util.configureReferHeaders
+import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
@@ -66,9 +73,111 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 
 private const val TAG = "ResponseAPI"
+private val USER_CANCELLATION_MARKERS = listOf(
+    "canceled by user",
+    "cancelled by user",
+    "user_canceled",
+    "user_cancelled",
+)
+
+private fun isCancellationFailure(failure: Throwable): Boolean =
+    generateSequence(failure) { it.cause }
+        .take(8)
+        .any { cause ->
+            cause is CancellationException ||
+                USER_CANCELLATION_MARKERS.any { marker ->
+                    cause.message?.contains(marker, ignoreCase = true) == true
+                }
+        }
+
+/**
+ * A transport failure from a Response API stream. The output marker protects callers from
+ * replaying a request after text or a tool call has already reached the conversation.
+ */
+internal class ResponseStreamFailureException(
+    val receivedMeaningfulOutput: Boolean,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+/**
+ * A provider-side Response API error delivered as an SSE event. These errors are already a
+ * complete business response, so replaying the exact same request is both noisy and harmful
+ * (a context-length error, for example, can never succeed without changing the input).
+ */
+class ResponseStreamErrorException(
+    val code: String?,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+private fun JsonObject.responseErrorObject(): JsonObject? =
+    this["error"]?.jsonObject
+        ?: this["response"]?.jsonObject?.get("error")?.jsonObject
+
+private fun JsonObject.responseErrorText(name: String): String? = runCatching {
+    this[name]?.jsonPrimitive?.contentOrNull
+        ?: this["response"]?.jsonObject?.get(name)?.jsonPrimitive?.contentOrNull
+        ?: this.responseErrorObject()?.get(name)?.jsonPrimitive?.contentOrNull
+}.getOrNull()?.takeIf { it.isNotBlank() }
+
+/** Convert `error`/`response.failed` SSE payloads into a useful, non-retryable exception. */
+internal fun parseResponseStreamError(
+    payload: JsonObject,
+    eventType: String?,
+): ResponseStreamErrorException {
+    val code = payload.responseErrorText("code")
+    val message = runCatching {
+        val error = payload["error"] ?: payload["response"]?.jsonObject?.get("error")
+        error?.parseErrorDetail()?.message
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+        ?: payload.responseErrorText("message")
+        ?: code
+        ?: "unknown provider error"
+    val eventLabel = eventType?.takeIf { it.isNotBlank() } ?: "error"
+    val detail = buildString {
+        append("Response API $eventLabel")
+        if (code != null && !message.contains(code, ignoreCase = true)) {
+            append(" [$code]")
+        }
+        append(": ")
+        append(message)
+    }
+    return ResponseStreamErrorException(code = code, message = detail)
+}
+
+internal fun shouldRetryResponseStream(
+    failure: Throwable,
+    retryAttempt: Long,
+    maxRetries: Int,
+): Boolean {
+    if (retryAttempt >= maxRetries.coerceAtLeast(0).toLong()) return false
+    if (failure is ResponseStreamErrorException) return false
+    // Some gateways return the context error as a non-2xx response body instead of an SSE
+    // event. Preserve the error for ChatService's compaction path and never replay it blindly.
+    if (generateSequence(failure) { it.cause }.take(8).any { cause ->
+            val text = (cause.message.orEmpty() + " " + cause.toString())
+                .lowercase()
+                .replace('_', ' ')
+            "context length exceeded" in text ||
+                "context_length_exceeded" in text ||
+                "maximum context length" in text
+        }) {
+        return false
+    }
+    if ((failure as? ResponseStreamFailureException)?.receivedMeaningfulOutput == true) {
+        return false
+    }
+    // Response API can surface HTTP, decoding, callback, and other provider failures using
+    // different exception types. Retry every failure except cancellation requested by the user
+    // (or cancellation propagated from the parent coroutine).
+    return !isCancellationFailure(failure)
+}
 
 // Same wording ChatCompletionsAPI uses when downgrading an image to text for a
 // model without image input support; reused here for consistency.
@@ -83,7 +192,7 @@ class ResponseAPI(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): MessageChunk = withContext(Dispatchers.IO) {
+    ): TextGenerationResult = withContext(Dispatchers.IO) {
         val requestBody = buildRequestBody(
             providerSetting = providerSetting,
             messages = messages,
@@ -91,7 +200,7 @@ class ResponseAPI(
             stream = false,
         )
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/responses")
+            .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(params.customHeaders.toHeaders())
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
             .addHeader(
@@ -100,6 +209,7 @@ class ResponseAPI(
             )
             .addHeader("Content-Type", "application/json")
             .configureReferHeaders(providerSetting.baseUrl)
+            .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
         if (Logging.isDebugLoggingEnabled()) {
@@ -125,7 +235,7 @@ class ResponseAPI(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): Flow<MessageChunk> = callbackFlow {
+    ): Flow<StreamChunk> = callbackFlow {
         val requestBody = buildRequestBody(
             providerSetting = providerSetting,
             messages = messages,
@@ -133,7 +243,7 @@ class ResponseAPI(
             stream = true,
         )
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/responses")
+            .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(params.customHeaders.toHeaders())
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
             .addHeader(
@@ -141,10 +251,25 @@ class ResponseAPI(
                 "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}"
             )
             .configureReferHeaders(providerSetting.baseUrl)
+            .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
         if (Logging.isDebugLoggingEnabled()) {
             Log.i(TAG, "streamText: ${json.encodeToString(redactSecrets(requestBody))}")
+        }
+
+        val completionReceived = AtomicBoolean(false)
+        val canceledByCollector = AtomicBoolean(false)
+        val receivedMeaningfulOutput = AtomicBoolean(false)
+
+        val decoder = ResponseApiStreamDecoder()
+
+        fun sendChunks(chunks: Iterable<StreamChunk>) {
+            chunks.forEach { chunk ->
+                trySend(chunk).onFailure { e ->
+                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                }
+            }
         }
 
         val listener = object : EventSourceListener() {
@@ -154,32 +279,65 @@ class ResponseAPI(
                 type: String?,
                 data: String
             ) {
-                if (data == "[DONE]") {
+                Log.d(TAG, "onEvent: $id/$type $data")
+                if (data.trim() == "[DONE]") {
+                    try {
+                        sendChunks(decoder.accept(SseEvent(id = id, event = type, data = data)).chunks)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "onEvent: failed to finish decoder for [DONE]", e)
+                    }
+                    completionReceived.set(true)
                     close()
                     return
                 }
-                Log.d(TAG, "onEvent: $id/$type $data")
-                // A single malformed/unparseable chunk must not escape this callback:
-                // an uncaught exception here propagates through OkHttp's SSE reader and
-                // aborts the whole stream instead of just skipping this one line.
+                // A business error is already a complete response from the provider (context
+                // length, moderation refusal, etc.) - classify it before handing the raw event
+                // to the decoder so it surfaces as a non-retryable ResponseStreamErrorException
+                // instead of a generic decode failure.
+                val json = runCatching {
+                    json.parseToJsonElement(data).jsonObject
+                }.getOrElse { error ->
+                    close(
+                        ResponseStreamFailureException(
+                            receivedMeaningfulOutput = receivedMeaningfulOutput.get(),
+                            message = "Response stream contained invalid JSON: ${error.message.orEmpty()}",
+                            cause = error,
+                        )
+                    )
+                    return
+                }
+                val eventType = json["type"]?.jsonPrimitive?.contentOrNull ?: type
+                if (eventType == "error" || eventType == "response.failed") {
+                    close(parseResponseStreamError(json, eventType))
+                    return
+                }
                 try {
-                    val json = json.parseToJsonElement(data).jsonObject
-                    val chunk = parseResponseDelta(json)
-                    if (chunk != null) {
-                        trySend(chunk).onFailure { e ->
-                            Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
-                        }
+                    val result = decoder.accept(SseEvent(id = id, event = type, data = data))
+                    if (result.chunks.any { it !is StreamChunk.Usage && it !is StreamChunk.Finish }) {
+                        receivedMeaningfulOutput.set(true)
                     }
-                    if (type == "response.completed") {
+                    sendChunks(result.chunks)
+                    if (result.completed) {
+                        completionReceived.set(true)
                         close()
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
+                } catch (e: Throwable) {
+                    close(
+                        ResponseStreamFailureException(
+                            receivedMeaningfulOutput = receivedMeaningfulOutput.get(),
+                            message = "Failed to decode stream event: ${e.message.orEmpty()}",
+                            cause = e,
+                        )
+                    )
                 }
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                var exception = t
+                if (canceledByCollector.get() || completionReceived.get()) return
+
+                var exception: Throwable = t ?: IOException(
+                    "Response stream failed${response?.code?.let { " (HTTP $it)" }.orEmpty()}"
+                )
 
                 Log.w(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
 
@@ -188,18 +346,44 @@ class ResponseAPI(
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
                         Log.d(TAG, "onFailure: error body $bodyElement")
-                        exception = bodyElement.parseErrorDetail()
+                        val detail = bodyElement.parseErrorDetail()
+                        val code = (bodyElement as? JsonObject)?.responseErrorText("code")
+                        exception = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
+                            IOException("$code: ${detail.message.orEmpty()}", detail)
+                        } else {
+                            detail
+                        }
                         Log.i(TAG, "onFailure: $exception")
                     }
                 } catch (e: Throwable) {
                     Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
-                } finally {
-                    close(exception)
                 }
+                if (receivedMeaningfulOutput.get()) {
+                    exception = ResponseStreamFailureException(
+                        receivedMeaningfulOutput = true,
+                        message = "Response stream failed after partial output: ${exception.message.orEmpty()}",
+                        cause = exception,
+                    )
+                }
+                close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
-                close()
+                if (canceledByCollector.get() || completionReceived.get()) {
+                    sendChunks(decoder.onClosed())
+                    close()
+                    return
+                }
+                close(
+                    ResponseStreamFailureException(
+                        receivedMeaningfulOutput = receivedMeaningfulOutput.get(),
+                        message = if (receivedMeaningfulOutput.get()) {
+                            "Response stream closed before completion after partial output"
+                        } else {
+                            "Response stream closed unexpectedly before response.completed or [DONE]"
+                        },
+                    )
+                )
             }
         }
 
@@ -207,7 +391,7 @@ class ResponseAPI(
             .newEventSource(request, listener)
 
         awaitClose {
-            println("[awaitClose] 关闭eventSource ")
+            canceledByCollector.set(true)
             eventSource.cancel()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
@@ -322,7 +506,14 @@ class ResponseAPI(
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
     ) = buildJsonArray {
         messages
-            .filter { it.isValidToUpload() && it.role != MessageRole.SYSTEM }
+            .filter { message ->
+                message.role != MessageRole.SYSTEM && (
+                    message.isValidToUpload() || message.parts.any { part ->
+                        part is UIMessagePart.Reasoning &&
+                            part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent != null
+                    }
+                )
+            }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
                     addAssistantItems(message, supportInputModalities)
@@ -339,33 +530,54 @@ class ResponseAPI(
         for (group in groups) {
             when (group) {
                 is PartGroup.Content -> {
+                    val emittedReasoningIds = mutableSetOf<String>()
                     group.parts.forEach { part ->
                         when (part) {
                             is UIMessagePart.Reasoning -> {
+                                val reasoningMetadata = part.metadataAs<OpenAIReasoningMetadata>()
+                                val reasoningId = reasoningMetadata?.reasoningId
+                                if (reasoningId != null && !emittedReasoningIds.add(reasoningId)) {
+                                    return@forEach
+                                }
                                 // 先输出累积的文本/图片内容
                                 if (contentBuffer.isNotEmpty()) {
                                     addContentItem(MessageRole.ASSISTANT, contentBuffer, supportInputModalities)
                                     contentBuffer.clear()
                                 }
                                 // 输出 reasoning item
-                                val reasoningMetadata = part.metadataAs<OpenAIReasoningMetadata>()
+                                val reasoningParts = if (reasoningId == null) {
+                                    listOf(part)
+                                } else {
+                                    group.parts.filterIsInstance<UIMessagePart.Reasoning>().filter {
+                                        it.metadataAs<OpenAIReasoningMetadata>()?.reasoningId == reasoningId
+                                    }
+                                }
                                 add(buildJsonObject {
                                     put("type", "reasoning")
+                                    reasoningId?.let { put("id", it) }
+                                    put("summary", buildJsonArray {
+                                        reasoningParts
+                                            .filter { it.reasoningType == ReasoningType.SUMMARY_TEXT }
+                                            .filter { it.reasoning.isNotEmpty() }
+                                            .forEach {
+                                                add(buildJsonObject {
+                                                    put("type", "summary_text")
+                                                    put("text", it.reasoning)
+                                                })
+                                            }
+                                    })
                                     val encryptedContent = reasoningMetadata?.encryptedContent
-                                    reasoningMetadata?.reasoningId?.let {
-                                        put("id", it)
-                                    }
-                                    // When the encrypted form is available, never replay the
-                                    // plaintext reasoning (even as a summary): the fork's
-                                    // UIMessagePart.Reasoning has a single text field, so an
-                                    // encrypted reasoning item with non-empty text would leak
-                                    // the plaintext back into the request.
-                                    if (encryptedContent == null && part.reasoning.isNotEmpty()) {
-                                        put("summary", buildJsonArray {
-                                            add(buildJsonObject {
-                                                put("type", "summary_text")
-                                                put("text", part.reasoning)
-                                            })
+                                    val content = reasoningParts
+                                        .filter { it.reasoningType == ReasoningType.REASONING_TEXT }
+                                        .filter { it.reasoning.isNotEmpty() }
+                                    if (encryptedContent == null && content.isNotEmpty()) {
+                                        put("content", buildJsonArray {
+                                            content.forEach {
+                                                add(buildJsonObject {
+                                                    put("type", "reasoning_text")
+                                                    put("text", it.reasoning)
+                                                })
+                                            }
                                         })
                                     }
                                     encryptedContent?.let {
@@ -386,6 +598,14 @@ class ResponseAPI(
                                 contentBuffer.add(part)
                             }
 
+                            is UIMessagePart.ServerTool -> {
+                                if (contentBuffer.isNotEmpty()) {
+                                    addContentItem(MessageRole.ASSISTANT, contentBuffer, supportInputModalities)
+                                    contentBuffer.clear()
+                                }
+                                addServerToolItem(part)
+                            }
+
                             else -> {}
                         }
                     }
@@ -398,7 +618,7 @@ class ResponseAPI(
                         contentBuffer.clear()
                     }
 
-                    // 输出 function_call + function_call_output
+                    // 同一批并发工具调用需先输出全部 function_call，再输出对应结果。
                     group.tools.forEach { tool ->
                         add(buildJsonObject {
                             put("type", "function_call")
@@ -407,6 +627,8 @@ class ResponseAPI(
                             // 使用 inputAsJson() 归一化，避免流式中断导致的残缺 JSON 被发送
                             put("arguments", tool.inputAsJson().toString())
                         })
+                    }
+                    group.tools.forEach { tool ->
                         add(buildJsonObject {
                             put("type", "function_call_output")
                             put("call_id", tool.toolCallId)
@@ -473,6 +695,30 @@ class ResponseAPI(
         }
     }
 
+    private fun JsonArrayBuilder.addServerToolItem(tool: UIMessagePart.ServerTool) {
+        val metadata = tool.metadataAs<ServerToolMetadata>()
+        val protocol = metadata?.protocol
+        if (protocol != null && protocol != ServerToolProtocol.OPENAI_RESPONSES) return
+
+        val rawCall = metadata?.call.takeIf { protocol == ServerToolProtocol.OPENAI_RESPONSES }
+        if (rawCall != null) {
+            add(rawCall)
+            return
+        }
+
+        add(buildJsonObject {
+            put("type", "${tool.toolName.removeSuffix("_call")}_call")
+            put("id", tool.toolCallId)
+            put("status", tool.status.toOpenAIStatus())
+            tool.input?.let { input ->
+                if (tool.toolName.removeSuffix("_call") == "web_search") put("action", input)
+                else if (input is JsonObject) input.forEach { (key, value) -> put(key, value) }
+                else put("input", input)
+            }
+            tool.output?.let { put("output", it) }
+        })
+    }
+
     private fun JsonArrayBuilder.addUserItems(message: UIMessage, supportInputModalities: List<Modality>) {
         val contentParts = message.parts.filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
         if (contentParts.isNotEmpty()) {
@@ -529,222 +775,8 @@ class ResponseAPI(
         })
     }
 
-    fun parseResponseDelta(jsonObject: JsonObject): MessageChunk? {
-        val chunkType = jsonObject["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
-
-        when (chunkType) {
-            "response.output_text.delta" -> {
-                return MessageChunk(
-                    id = jsonObject["item_id"]?.jsonPrimitive?.contentOrNull ?: "",
-                    model = "",
-                    choices = listOf(
-                        UIMessageChoice(
-                            index = 0,
-                            delta = UIMessage.assistant(
-                                jsonObject["delta"]?.jsonPrimitive?.contentOrNull ?: ""
-                            ),
-                            message = null,
-                            finishReason = null
-                        )
-                    )
-                )
-            }
-
-            "response.reasoning_summary_text.delta", "response.reasoning_text.delta" -> {
-                return MessageChunk(
-                    id = jsonObject["item_id"]?.jsonPrimitive?.contentOrNull ?: "",
-                    model = "",
-                    choices = listOf(
-                        UIMessageChoice(
-                            index = 0,
-                            delta = UIMessage(
-                                role = MessageRole.ASSISTANT,
-                                parts = listOf(
-                                    UIMessagePart.Reasoning(
-                                        reasoning = jsonObject["delta"]?.jsonPrimitive?.contentOrNull
-                                            ?: "",
-                                        createdAt = Clock.System.now(),
-                                        finishedAt = null
-                                    )
-                                )
-                            ),
-                            message = null,
-                            finishReason = null
-                        )
-                    )
-                )
-            }
-
-            "response.output_item.added" -> {
-                val item = jsonObject["item"]?.jsonObject ?: error("chunk item not found")
-                val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
-                val id = item["id"]?.jsonPrimitive?.content ?: error("chunk id not found")
-                if (type == "function_call") {
-                    return MessageChunk(
-                        id = id,
-                        model = "",
-                        choices = listOf(
-                            UIMessageChoice(
-                                index = 0,
-                                message = null,
-                                delta = UIMessage(
-                                    role = MessageRole.ASSISTANT,
-                                    parts = listOf(
-                                        UIMessagePart.Tool(
-                                            toolCallId = id,
-                                            toolName = item["name"]?.jsonPrimitive?.content ?: "",
-                                            input = item["arguments"]?.jsonPrimitive?.content
-                                                ?: "",
-                                            output = emptyList()
-                                        )
-                                    )
-                                ),
-                                finishReason = null
-                            )
-                        )
-                    )
-                } else if (type == "image_generation_call") {
-                    return MessageChunk(
-                        id = id,
-                        model = "",
-                        choices = listOf(
-                            UIMessageChoice(
-                                index = 0,
-                                delta = UIMessage(
-                                    role = MessageRole.ASSISTANT,
-                                    parts = listOf(UIMessagePart.Image(url = ""))
-                                ),
-                                message = null,
-                                finishReason = null
-                            )
-                        )
-                    )
-                } else if (type == "reasoning") {
-                    val encryptedContent = item["encrypted_content"]?.jsonPrimitive?.content
-                    return MessageChunk(
-                        id = id,
-                        model = "",
-                        choices = listOf(
-                            UIMessageChoice(
-                                index = 0,
-                                message = null,
-                                delta = UIMessage(
-                                    role = MessageRole.ASSISTANT,
-                                    parts = listOf(
-                                        UIMessagePart.Reasoning(
-                                            reasoning = "",
-                                            createdAt = Clock.System.now(),
-                                            finishedAt = null,
-                                            metadata = OpenAIReasoningMetadata(
-                                                reasoningId = id,
-                                                encryptedContent = encryptedContent,
-                                            ).toMetadata()
-                                        )
-                                    )
-                                ),
-                                finishReason = null,
-                            )
-                        )
-                    )
-                }
-            }
-
-            "response.output_item.done" -> {
-                val item = jsonObject["item"]?.jsonObject ?: error("chunk item not found")
-                val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
-                val id = item["id"]?.jsonPrimitive?.content ?: error("chunk id not found")
-                if (type == "reasoning") {
-                    val encryptedContent = item["encrypted_content"]?.jsonPrimitive?.content
-                    return MessageChunk(
-                        id = id,
-                        model = "",
-                        choices = listOf(
-                            UIMessageChoice(
-                                index = 0,
-                                message = null,
-                                delta = UIMessage(
-                                    role = MessageRole.ASSISTANT,
-                                    parts = listOf(
-                                        UIMessagePart.Reasoning(
-                                            reasoning = "",
-                                            createdAt = Clock.System.now(),
-                                            finishedAt = null,
-                                            metadata = OpenAIReasoningMetadata(
-                                                reasoningId = id,
-                                                encryptedContent = encryptedContent,
-                                            ).toMetadata()
-                                        )
-                                    )
-                                ),
-                                finishReason = null,
-                            )
-                        )
-                    )
-                } else if (type == "image_generation_call") {
-                    val result = item["result"]?.jsonPrimitive?.content ?: error("result not found")
-                    return MessageChunk(
-                        id = item["id"]?.jsonPrimitive?.content ?: error("item_id not found"),
-                        model = "",
-                        choices = listOf(
-                            UIMessageChoice(
-                                index = 0,
-                                delta = UIMessage(
-                                    role = MessageRole.ASSISTANT,
-                                    parts = listOf(
-                                        UIMessagePart.Image(url = result)
-                                    )
-                                ),
-                                message = null,
-                                finishReason = null
-                            )
-                        )
-                    )
-                }
-            }
-
-            "response.function_call_arguments.done" -> {
-                val toolCallId =
-                    jsonObject["item_id"]?.jsonPrimitive?.content ?: error("item_id not found")
-                val arguments =
-                    jsonObject["arguments"]?.jsonPrimitive?.content ?: error("arguments not found")
-                return MessageChunk(
-                    id = toolCallId,
-                    model = "",
-                    choices = listOf(
-                        UIMessageChoice(
-                            index = 0,
-                            delta = UIMessage(
-                                role = MessageRole.ASSISTANT,
-                                parts = listOf(
-                                    UIMessagePart.Tool(
-                                        toolCallId = toolCallId,
-                                        toolName = "",
-                                        input = arguments,
-                                        output = emptyList()
-                                    )
-                                )
-                            ),
-                            message = null,
-                            finishReason = null
-                        )
-                    ),
-                )
-            }
-
-            "response.completed" -> {
-                return MessageChunk(
-                    id = jsonObject["item_id"]?.jsonPrimitive?.contentOrNull ?: "",
-                    model = "",
-                    choices = emptyList(),
-                    usage = parseTokenUsage(jsonObject["response"]?.jsonObject?.get("usage")?.jsonObject)
-                )
-            }
-        }
-
-        return null
-    }
-
-    fun parseResponseOutput(jsonObject: JsonObject): MessageChunk {
+    internal fun parseResponseOutput(jsonObject: JsonObject): TextGenerationResult {
+        println(jsonObject)
         val outputs = jsonObject["output"]?.jsonArray ?: error("output not found")
         val status = jsonObject["status"]?.jsonPrimitive?.contentOrNull
         val parts = arrayListOf<UIMessagePart>()
@@ -754,8 +786,12 @@ class ResponseAPI(
             val type = output["type"]?.jsonPrimitive?.content ?: error("output type not found")
             when (type) {
                 "reasoning" -> {
-                    val summary = output["summary"]?.jsonArray ?: error("summary not found")
-                    summary.map { it.jsonObject }.forEach { part ->
+                    val reasoningMetadata = OpenAIReasoningMetadata(
+                        reasoningId = output["id"]?.jsonPrimitive?.contentOrNull,
+                        encryptedContent = output["encrypted_content"]?.jsonPrimitive?.contentOrNull,
+                    ).toMetadata()
+                    val reasoningPartStart = parts.size
+                    output["summary"]?.jsonArray.orEmpty().map { it.jsonObject }.forEach { part ->
                         val partType = part["type"]?.jsonPrimitive?.content ?: error("part type not found")
                         when (partType) {
                             "summary_text" -> {
@@ -764,11 +800,37 @@ class ResponseAPI(
                                     UIMessagePart.Reasoning(
                                         reasoning = text,
                                         createdAt = Clock.System.now(),
-                                        finishedAt = Clock.System.now()
+                                        finishedAt = Clock.System.now(),
+                                        metadata = reasoningMetadata,
+                                        reasoningType = ReasoningType.SUMMARY_TEXT,
                                     )
                                 )
                             }
                         }
+                    }
+                    output["content"]?.jsonArray.orEmpty().map { it.jsonObject }.forEach { part ->
+                        if (part["type"]?.jsonPrimitive?.contentOrNull == "reasoning_text") {
+                            parts.add(
+                                UIMessagePart.Reasoning(
+                                    reasoning = part["text"]?.jsonPrimitive?.content ?: error("text not found"),
+                                    createdAt = Clock.System.now(),
+                                    finishedAt = Clock.System.now(),
+                                    metadata = reasoningMetadata,
+                                    reasoningType = ReasoningType.REASONING_TEXT,
+                                )
+                            )
+                        }
+                    }
+                    if (parts.size == reasoningPartStart) {
+                        parts.add(
+                            UIMessagePart.Reasoning(
+                                reasoning = "",
+                                createdAt = Clock.System.now(),
+                                finishedAt = Clock.System.now(),
+                                metadata = reasoningMetadata,
+                                reasoningType = ReasoningType.REASONING_TEXT,
+                            )
+                        )
                     }
                 }
 
@@ -805,23 +867,21 @@ class ResponseAPI(
                         }
                     }
                 }
+
+                else -> if (isOpenAIServerToolCall(type)) {
+                    parts.add(output.toOpenAIServerTool())
+                }
             }
         }
 
-        return MessageChunk(
+        return TextGenerationResult(
             id = jsonObject["id"]?.jsonPrimitive?.contentOrNull ?: "",
             model = jsonObject["model"]?.jsonPrimitive?.contentOrNull ?: "",
-            choices = listOf(
-                UIMessageChoice(
-                    index = 0,
-                    message = UIMessage(
-                        role = MessageRole.ASSISTANT,
-                        parts = parts,
-                    ),
-                    finishReason = status?.takeUnless { it == "completed" }?.let { "incomplete" },
-                    delta = null
-                )
+            message = UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = parts,
             ),
+            finishReason = jsonObject["status"]?.jsonPrimitive?.contentOrNull,
             usage = parseTokenUsage(jsonObject["usage"]?.jsonObject)
         )
     }
@@ -836,6 +896,46 @@ class ResponseAPI(
                 ?: 0
         )
     }
+}
+
+internal fun isOpenAIServerToolCall(type: String): Boolean =
+    type.endsWith("_call") && type !in setOf(
+        "function_call",
+        "custom_tool_call",
+        "computer_call",
+        "local_shell_call",
+        "shell_call",
+        "image_generation_call",
+    )
+
+internal fun JsonObject.toOpenAIServerTool(): UIMessagePart.ServerTool {
+    val type = get("type")?.jsonPrimitive?.contentOrNull ?: "server_tool_call"
+    val protocolFields = setOf("type", "id", "status", "result", "output")
+    val input = get("action") ?: JsonObject(filterKeys { it !in protocolFields })
+        .takeUnless { it.isEmpty() }
+    return UIMessagePart.ServerTool(
+        toolCallId = get("id")?.jsonPrimitive?.contentOrNull ?: "",
+        toolName = type.removeSuffix("_call"),
+        input = input,
+        output = get("output") ?: get("result"),
+        status = get("status")?.jsonPrimitive?.contentOrNull.toServerToolStatus(),
+        metadata = ServerToolMetadata(
+            protocol = ServerToolProtocol.OPENAI_RESPONSES,
+            call = this,
+        ).toMetadata(),
+    )
+}
+
+internal fun String?.toServerToolStatus(): ServerToolStatus = when (this) {
+    "completed" -> ServerToolStatus.COMPLETED
+    "failed", "incomplete", "cancelled" -> ServerToolStatus.FAILED
+    else -> ServerToolStatus.IN_PROGRESS
+}
+
+private fun ServerToolStatus.toOpenAIStatus(): String = when (this) {
+    ServerToolStatus.IN_PROGRESS -> "in_progress"
+    ServerToolStatus.COMPLETED -> "completed"
+    ServerToolStatus.FAILED -> "failed"
 }
 
 private fun isModelAllowTemperature(model: Model): Boolean {

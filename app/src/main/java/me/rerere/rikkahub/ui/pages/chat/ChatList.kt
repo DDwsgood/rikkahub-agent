@@ -144,6 +144,7 @@ fun ChatList(
     onJumpToMessage: (Int) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String, scope: me.rerere.rikkahub.service.ChatService.ApprovalScope, toolName: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onRerunTool: (suspend (toolCallId: String) -> me.rerere.rikkahub.service.ChatService.RerunToolResult)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
 ) {
@@ -186,6 +187,7 @@ fun ChatList(
                 animatedVisibilityScope = this@AnimatedContent,
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
+                onRerunTool = onRerunTool,
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
             )
@@ -216,13 +218,13 @@ private fun ChatListNormal(
     animatedVisibilityScope: AnimatedVisibilityScope,
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String, scope: me.rerere.rikkahub.service.ChatService.ApprovalScope, toolName: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onRerunTool: (suspend (toolCallId: String) -> me.rerere.rikkahub.service.ChatService.RerunToolResult)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val loadingState by rememberUpdatedState(loading)
     var isRecentScroll by remember { mutableStateOf(false) }
-    val conversationUpdated by rememberUpdatedState(conversation)
     val density = LocalDensity.current
     val activity = LocalContext.current as? me.rerere.rikkahub.RouteActivity
 
@@ -279,7 +281,6 @@ private fun ChatListNormal(
             .flatMap { it.models }
             .associateBy { it.id }
     }
-    val lastMessageIndex = conversation.messageNodes.lastIndex
     val stickyProcessHost = remember(conversation.id) { StickyProcessCapsuleHost() }
     var listViewportTopY by remember { mutableFloatStateOf(0f) }
     val stickyTopMarginPx = with(density) { 8.dp.toPx() }
@@ -294,6 +295,11 @@ private fun ChatListNormal(
                 .maxByOrNull { it.containerTopY }
         }
     }
+    val displayGroups = remember(conversation.messageNodes) {
+        conversation.messageNodes.groupAutomaticCompactionMessages()
+    }
+    val latestGroupIndex by rememberUpdatedState(displayGroups.lastIndex)
+    val lastMessageNodeId = conversation.messageNodes.lastOrNull()?.id
 
     Box(
         modifier = Modifier
@@ -306,8 +312,7 @@ private fun ChatListNormal(
                     // println("is bottom = ${visibleItemsInfo.isAtBottom()}, scroll = ${state.isScrollInProgress}, can_scroll = ${state.canScrollForward}, loading = $loading")
                     if (!state.isScrollInProgress && loadingState) {
                         if (visibleItemsInfo.isAtBottom()) {
-                            state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
-                            // Log.i(TAG, "ChatList: scroll to ${conversationUpdated.messageNodes.lastIndex}")
+                            state.requestScrollToItem(latestGroupIndex + 10)
                         }
                     }
                 }
@@ -348,17 +353,18 @@ private fun ChatListNormal(
                         },
                 ) {
             itemsIndexed(
-                items = conversation.messageNodes,
-                key = { index, item -> item.id },
-            ) { index, node ->
+                items = displayGroups,
+                key = { _, item -> item.id },
+            ) { index, group ->
+                val node = group.terminalNode
                 Column {
                     ListSelectableItem(
-                        key = node.id,
+                        key = group.id,
                         onSelectChange = {
-                            if (!selectedItems.contains(node.id)) {
-                                selectedItems.add(node.id)
+                            if (group.nodes.any { it.id !in selectedItems }) {
+                                selectedItems.addAll(group.nodes.map { it.id }.filterNot(selectedItems::contains))
                             } else {
-                                selectedItems.remove(node.id)
+                                selectedItems.removeAll(group.nodes.map { it.id }.toSet())
                             }
                         },
                         selectedKeys = selectedItems,
@@ -367,9 +373,15 @@ private fun ChatListNormal(
                         ChatMessage(
                             node = node,
                             nodeIndex = index,
+                            displayMessage = group.displayMessage,
                             model = node.currentMessage.modelId?.let(modelById::get),
                             assistant = assistant,
-                            loading = loading && index == lastMessageIndex,
+                            loading = loading && node.id == lastMessageNodeId,
+                            // Un-narrowed: whether ANY generation is running in this
+                            // conversation, not just one targeting this message - the
+                            // rerun button in an older message's tool-call sheet must stay
+                            // hidden while a newer message is still streaming.
+                            generationActive = loading,
                             onRegenerate = {
                                 onRegenerate(node.currentMessage)
                             },
@@ -399,7 +411,8 @@ private fun ChatListNormal(
                             onClearTranslation = onClearTranslation,
                             onToolApproval = onToolApproval,
                             onToolAnswer = onToolAnswer,
-                            lastMessage = index == lastMessageIndex,
+                            onRerunTool = onRerunTool,
+                            lastMessage = node.id == lastMessageNodeId,
                         )
                     }
                 }
@@ -716,7 +729,7 @@ private fun ChatListPreview(
                     IconButton(onClick = { searchQuery = "" }) {
                         Icon(
                             imageVector = HugeIcons.Cancel01,
-                            contentDescription = stringResource(R.string.common_clear),
+                            contentDescription = stringResource(R.string.accessibility_clear_text),
                             modifier = Modifier.size(20.dp)
                         )
                     }

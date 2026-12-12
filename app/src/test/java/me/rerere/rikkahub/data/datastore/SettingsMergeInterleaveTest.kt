@@ -40,6 +40,17 @@ class SettingsMergeInterleaveTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    /**
+     * [SettingsStore.settingsFlowRaw] invalidates the shared Pebble template cache on every
+     * emission through an injectable hook ([SettingsStore.onSettingsEmitted]). The production
+     * default resolves the engine from Koin, which these tests do not start - and a real
+     * PebbleEngine cannot be built on a plain JVM (its constructor binds slf4j-android, which
+     * calls `android.util.Log`). A no-op hook is the whole behaviour the flow needs here.
+     */
+    private fun noTemplateCacheInvalidation(store: SettingsStore) {
+        store.onSettingsEmitted = {}
+    }
+
     @Test
     fun mergeProviderConfigChangesPreservesConcurrentModelsAndUntouchedFields() {
         val providerId = Uuid.random()
@@ -81,7 +92,7 @@ class SettingsMergeInterleaveTest {
             dataStore = dataStore,
             scope = scope,
             settingsFlowRawOverride = null,
-        )
+        ).apply { noTemplateCacheInvalidation(this) }
 
         try {
             val initialProvider = ProviderSetting.OpenAI(
@@ -173,7 +184,7 @@ class SettingsMergeInterleaveTest {
             dataStore = dataStore,
             scope = scope,
             settingsFlowRawOverride = null,
-        )
+        ).apply { noTemplateCacheInvalidation(this) }
 
         try {
             val a1 = Assistant(id = Uuid.random(), name = "Alpha")

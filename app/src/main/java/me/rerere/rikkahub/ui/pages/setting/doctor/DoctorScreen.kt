@@ -95,7 +95,7 @@ fun DoctorScreen(vm: DoctorViewModel = koinViewModel()) {
                     onCopyReport = {
                         copyToClipboard(
                             ctx,
-                            DoctorReport.format(state.results, ctx.getString(R.string.doctor_report_header)),
+                            DoctorReport.format(state.results, ctx.getString(R.string.doctor_report_header)) { ctx.getString(it.displayNameRes) },
                         )
                         scope.launch {
                             snackbar.showSnackbar(ctx.getString(R.string.setting_page_doctor_report_copied))
@@ -140,10 +140,7 @@ fun DoctorScreen(vm: DoctorViewModel = koinViewModel()) {
                                             }.onFailure {
                                                 scope.launch {
                                                     snackbar.showSnackbar(
-                                                        ctx.getString(
-                                                            R.string.doctor_could_not_open,
-                                                            it.message ?: it::class.simpleName ?: "?",
-                                                        )
+                                                        ctx.getString(R.string.doctor_could_not_open, "${it.message ?: it::class.simpleName}")
                                                     )
                                                 }
                                             }
@@ -278,11 +275,12 @@ private fun routeFor(key: AppRouteKey): Screen = when (key) {
     AppRouteKey.SettingPermissions -> Screen.SettingPermissions
     AppRouteKey.SettingProvider -> Screen.SettingProvider
     AppRouteKey.Assistant -> Screen.Assistant
+    AppRouteKey.SettingSubAgents -> Screen.SettingSubAgents
+    AppRouteKey.SettingMcp -> Screen.SettingMcp
+    AppRouteKey.Skills -> Screen.Skills
 }
 
 private fun copyToClipboard(ctx: Context, text: String) {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(
-        ClipData.newPlainText(ctx.getString(R.string.doctor_report_header), text),
-    )
+    cm.setPrimaryClip(ClipData.newPlainText(ctx.getString(R.string.doctor_clipboard_label), text))
 }

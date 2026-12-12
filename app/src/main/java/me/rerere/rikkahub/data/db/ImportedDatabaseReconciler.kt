@@ -23,8 +23,13 @@ import java.io.File
  * This step runs once, right after the restore writes `rikka_hub.db`, on the raw file before
  * Room touches it:
  *  - It creates any of the fork-only tables that are missing, empty, with the exact schema
- *    Room expects (copied verbatim from app/schemas/.../28.json), so the file looks like a
+ *    Room expects (copied verbatim from app/schemas/.../32.json), so the file looks like a
  *    clean agent install for those tables.
+ *  - It backfills the indices and columns that Room would normally add via the auto-migrations
+ *    between the restored version and [EXPECTED_VERSION] (see [BACKFILL_INDEX_DDL] and the
+ *    `chat_model_id` column below). Those auto-migrations never run on the "already current"
+ *    path, since it jumps straight to [EXPECTED_VERSION] instead of walking the chain, so
+ *    anything they would have added has to be recreated here too (issue #60).
  *  - If the file is already at the fork's current schema (stamped at the matching version, or
  *    an upstream file whose shared tables already carry every modern column), it stamps Room's
  *    user_version and identity row to the fork's current values so Room opens the file with no
@@ -33,9 +38,10 @@ import java.io.File
  *    because the fork tracks upstream's schema, so trusting the hash is sound.
  *
  * If the backup is at an older version that is not yet schema-complete, Room runs its normal
- * migrations up to current and sets the identity itself; pre-creating the tables just lets
- * those migrations find them. Backups newer than the app are left untouched (Room reports the
- * downgrade).
+ * migrations up to current and sets the identity itself; pre-creating the tables/indices just
+ * lets those migrations find them (all statements are `IF NOT EXISTS`, matching how Room's own
+ * generated auto-migration SQL creates indices, so replaying them causes no conflict). Backups
+ * newer than the app are left untouched (Room reports the downgrade).
  *
  * Best-effort: any failure here is logged and swallowed so a restore never half-breaks. The
  * worst case is the same pre-existing crash on next open, never data loss: there is no
@@ -47,15 +53,16 @@ object ImportedDatabaseReconciler {
     private const val DB_NAME = "rikka_hub"
 
     /**
-     * Baseline Room version/identity the reconciler normalizes a restored file TO. This is
-     * deliberately the fork's v28 (from app/schemas/.../28.json), not the current v29: after
-     * a restored file has every fork-only table and the v28 precision column, it is stamped
-     * v28 and the normal Room migration path runs 28→29 (indices, and the precision column
-     * heal for upstream-v28 files that reach this far). Update these constants only if the
-     * v28 baseline itself changes; current-version backups are simply left untouched.
+     * Room's schema version and identity hash for [AppDatabase]. Both are copied verbatim
+     * from app/schemas/me.rerere.rikkahub.data.db.AppDatabase/32.json (the identity hash also
+     * appears in the generated AppDatabase_Impl RoomOpenDelegate). When the schema version is
+     * bumped, update BOTH constants (and the table DDL below if the fork-only tables changed,
+     * BACKFILL_INDEX_DDL if any entity gained/lost an index, and MODERN_COLUMN_SENTINELS if
+     * newer *shared* conversation columns were added) or this reconciliation will silently stop
+     * matching. `internal` so a JVM test can assert these stay in sync with the schema export.
      */
-    private const val EXPECTED_VERSION = 28
-    private const val EXPECTED_IDENTITY_HASH = "f16c87ce1946b4661c2090b38ed74fb8"
+    internal const val EXPECTED_VERSION = 32
+    internal const val EXPECTED_IDENTITY_HASH = "1f46f01ce1ce4d75043c3f4df046847a"
 
     /**
      * Columns that a restored file must already have for its shared schema to be considered
@@ -66,6 +73,26 @@ object ImportedDatabaseReconciler {
      * v27 carries only a prefix, so it still migrates normally.
      */
     private val MODERN_COLUMN_SENTINELS = listOf("custom_system_prompt", "workspace_cwd", "folder_id")
+
+    private const val CONTEXT_COMPACTION_DDL =
+        "CREATE TABLE IF NOT EXISTS `conversation_compaction` (`conversation_id` TEXT NOT NULL, `summary` TEXT NOT NULL, `tail_start_node_id` TEXT, `source_end_node_id` TEXT NOT NULL, `summary_model_id` TEXT NOT NULL, `is_auto` INTEGER NOT NULL, `source_token_estimate` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, PRIMARY KEY(`conversation_id`), FOREIGN KEY(`conversation_id`) REFERENCES `ConversationEntity`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )"
+
+    /**
+     * v32 merges upstream v31, which adds this column to `workspaces` via [me.rerere.rikkahub.data.db.migrations.Migration_31_32].
+     * That migration never runs on the "already current" path below, so it has to be backfilled
+     * here too (issue #105), same reasoning as `chat_model_id` further down. DDL byte-identical
+     * to the migration's.
+     */
+    private const val SHELL_COMPATIBILITY_MODE_DDL =
+        "ALTER TABLE `workspaces` ADD COLUMN `shell_compatibility_mode` INTEGER NOT NULL DEFAULT 0"
+
+    /**
+     * v32 merges the fork's own `workspaces.sdcard_mode` (fork v30) with upstream's v31. An
+     * upstream backup that is stamped straight to [EXPECTED_VERSION] never runs
+     * Migration_31_32, so the column is backfilled here with the same DDL.
+     */
+    private const val SDCARD_MODE_DDL =
+        "ALTER TABLE `workspaces` ADD COLUMN `sdcard_mode` TEXT NOT NULL DEFAULT 'NONE'"
 
     /**
      * Fork-only tables absent from an upstream backup, with their exact v25 create + index
@@ -85,6 +112,25 @@ object ImportedDatabaseReconciler {
         "CREATE INDEX IF NOT EXISTS `idx_runs_kind_dom` ON `agent_runs` (`kind`, `domain_id`)",
         "CREATE INDEX IF NOT EXISTS `idx_runs_parent` ON `agent_runs` (`parent_run_id`)",
         "CREATE INDEX IF NOT EXISTS `idx_runs_updated_at` ON `agent_runs` (`updated_at_ms`)",
+    )
+
+    /**
+     * Indices the fork's 27->28 auto-migration adds on tables that already exist before that
+     * step (`ConversationEntity`, `MemoryEntity`) or that [FORK_ONLY_DDL] just created fresh
+     * (`scheduled_jobs`, `scheduled_job_runs`). That migration is a pure schema diff compiled
+     * from app/schemas/.../27.json and 28.json, so it never runs on the "already current" path
+     * below, which stamps the file straight to [EXPECTED_VERSION]: the indices would otherwise
+     * be silently missing (issue #60, `Found: indices = {}` on `ConversationEntity`). Every
+     * statement is `IF NOT EXISTS`, so running this against a database that already has the
+     * indices - including a genuine backup already on v30 - is a safe no-op that touches no data.
+     */
+    internal val BACKFILL_INDEX_DDL: List<String> = listOf(
+        "CREATE INDEX IF NOT EXISTS `index_ConversationEntity_assistant_id_is_pinned_update_at` ON `ConversationEntity` (`assistant_id`, `is_pinned`, `update_at`)",
+        "CREATE INDEX IF NOT EXISTS `index_ConversationEntity_is_pinned_update_at` ON `ConversationEntity` (`is_pinned`, `update_at`)",
+        "CREATE INDEX IF NOT EXISTS `index_MemoryEntity_assistant_id` ON `MemoryEntity` (`assistant_id`)",
+        "CREATE INDEX IF NOT EXISTS `index_scheduled_jobs_enabled` ON `scheduled_jobs` (`enabled`)",
+        "CREATE INDEX IF NOT EXISTS `index_scheduled_job_runs_jobId_startedAtMs` ON `scheduled_job_runs` (`jobId`, `startedAtMs`)",
+        "CREATE INDEX IF NOT EXISTS `index_scheduled_job_runs_jobId_outcome` ON `scheduled_job_runs` (`jobId`, `outcome`)",
     )
 
     /**
@@ -130,7 +176,7 @@ object ImportedDatabaseReconciler {
                 // below with the v28 precision column, so it is safe to stamp directly. A
                 // genuine fork v27 file already has the table but not the column and must be
                 // allowed through Room's 27->28 auto-migration instead of being falsely stamped.
-                val hasScheduledJobs = hasTable(db, "scheduled_jobs")
+                val hasScheduledJobs = tableExists(db, "scheduled_jobs")
                 val precisionSchemaReady = !hasScheduledJobs ||
                     hasColumn(db, "scheduled_jobs", "schedulePrecision")
                 val alreadyCurrent = sharedSchemaCurrent && precisionSchemaReady
@@ -138,14 +184,37 @@ object ImportedDatabaseReconciler {
                 db.beginTransaction()
                 try {
                     FORK_ONLY_DDL.forEach(db::execSQL)
+                    BACKFILL_INDEX_DDL.forEach(db::execSQL)
 
-                    if (alreadyCurrent && version <= EXPECTED_VERSION) {
-                        // No migration should run only when the shared schema AND the fork-only
-                        // scheduled_jobs precision column already match. An upstream v28 file
-                        // with indices but no schedulePrecision must NOT be stamped here — it
-                        // goes through Migration_28_29 so the column is added.
-                        // Point Room's identity row and user_version at the fork so the
-                        // integrity check passes now that every fork-only table is present.
+                    if (version == EXPECTED_VERSION || alreadyCurrent) {
+                        // v32 adds the compaction table, chat_model_id and the two
+                        // workspace columns below, through hand-written migrations that an
+                        // imported upstream database or a genuine v27/v28 fork database never
+                        // runs because it is stamped straight to EXPECTED_VERSION here. Create
+                        // and add them before installing the identity for EXPECTED_VERSION.
+                        db.execSQL(CONTEXT_COMPACTION_DDL)
+                        if (!hasColumn(db, "ConversationEntity", "chat_model_id")) {
+                            db.execSQL(
+                                "ALTER TABLE `ConversationEntity` ADD COLUMN `chat_model_id` TEXT NOT NULL DEFAULT ''"
+                            )
+                        }
+                        // A restored file without a `workspaces` table (pre-2.3 upstream) has
+                        // nothing to add this column to; running the ALTER would fail and roll
+                        // back the whole transaction, so only attempt it when the table exists.
+                        if (tableExists(db, "workspaces") &&
+                            !hasColumn(db, "workspaces", "shell_compatibility_mode")
+                        ) {
+                            db.execSQL(SHELL_COMPATIBILITY_MODE_DDL)
+                        }
+                        if (tableExists(db, "workspaces") &&
+                            !hasColumn(db, "workspaces", "sdcard_mode")
+                        ) {
+                            db.execSQL(SDCARD_MODE_DDL)
+                        }
+                        // No migration should run: the file is either already stamped at the
+                        // fork's version, or it is an upstream file whose shared schema already
+                        // matches it. Point Room's identity row and user_version at the fork so
+                        // the integrity check passes now that every fork-only table is present.
                         db.execSQL(
                             "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY, identity_hash TEXT)"
                         )
@@ -192,14 +261,15 @@ object ImportedDatabaseReconciler {
         }
     }
 
-    private fun hasTable(db: SQLiteDatabase, table: String): Boolean {
+    /** True if [table] exists. Best-effort; false on error. */
+    private fun tableExists(db: SQLiteDatabase, table: String): Boolean {
         return try {
             db.rawQuery(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                 arrayOf(table),
-            ).use { it.moveToFirst() }
+            ).use { cursor -> cursor.moveToFirst() }
         } catch (t: Throwable) {
-            Log.w(TAG, "hasTable: failed to inspect $table", t)
+            Log.w(TAG, "tableExists: failed to check $table", t)
             false
         }
     }

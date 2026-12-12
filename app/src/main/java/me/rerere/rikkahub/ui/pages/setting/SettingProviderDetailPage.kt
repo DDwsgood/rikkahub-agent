@@ -936,7 +936,9 @@ private fun AddModelButton(
     parentProvider: ProviderSetting,
     onMutateProvider: ((ProviderSetting) -> ProviderSetting) -> Unit,
 ) {
-    val dialogState = useEditState<Model> { onAddModel(it) }
+    val dialogState = useEditState<Model> {
+        onAddModel(it.copy(displayName = it.displayName.trim()))
+    }
     val scope = rememberCoroutineScope()
 
     Row(
@@ -1207,9 +1209,9 @@ private fun ModelPicker(
                                     }
                                 ) {
                                     if (selectedModels.any { model -> model.modelId == it.modelId }) {
-                                        Icon(HugeIcons.Cancel01, null)
+                                        Icon(HugeIcons.Cancel01, stringResource(R.string.delete))
                                     } else {
-                                        Icon(HugeIcons.Add01, null)
+                                        Icon(HugeIcons.Add01, stringResource(R.string.add))
                                     }
                                 }
                             }
@@ -1244,7 +1246,7 @@ private fun ModelPicker(
                 showModal = true
             }
         ) {
-            Icon(HugeIcons.Package01, null)
+            Icon(HugeIcons.Package01, stringResource(R.string.setting_model_page_title))
         }
     }
 }
@@ -1403,7 +1405,7 @@ private fun ModelCard(
     parentProvider: ProviderSetting
 ) {
     val dialogState = useEditState<Model> {
-        onEdit(it)
+        onEdit(it.copy(displayName = it.displayName.trim()))
     }
     val scope = rememberCoroutineScope()
     val canDeleteModel = parentProvider !is ProviderSetting.AICore
@@ -1894,7 +1896,7 @@ private fun ProviderOverrideSettings(
                         }
                         TextButton(
                             onClick = {
-                                onUpdateProviderOverride(internalProvider)
+                                onUpdateProviderOverride(internalProvider.copyProvider(name = internalProvider.name.trim()))
                                 showProviderConfig = false
                                 editingProvider = null
                             },

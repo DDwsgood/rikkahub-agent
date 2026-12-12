@@ -51,6 +51,16 @@ Each of those is a one-line setup.
 
 Tap, swipe, scroll, type, open apps, adjust brightness/volume, post notifications, check battery/WiFi/signal/location/sensors, read contacts & SMS, send SMS, set wallpaper, read/write NFC tags, sign and encrypt data with the Android Keystore, access external storage and SD cards, and manage ZIP archives. **80+ tools**, all built into Android. Each one stays off until you flip it on.
 
+### Chat
+
+When a reply ends in an error or comes back with no visible text, a continue chip appears among the suggestions so you can nudge it forward with one tap. Tap any tool call in a message to open its details and re-run it with the same arguments, without spending a new turn. Tap a composer attachment before sending to preview it: images open in a swipeable viewer, other files open through the system chooser. Voice mode lets you talk to the assistant instead of typing, with speech recognition on the way in and optional spoken replies on the way out. Messages you send while a reply is still generating are queued and delivered in order rather than interrupting it.
+
+### Shizuku
+
+Install [Shizuku](https://github.com/RikkaApps/Shizuku/releases/latest) and the assistant can run shell commands at a higher privilege level than a normal app, without root and without Termux. Useful for the things Android normally refuses: granting permissions, poking at system settings, inspecting other packages. Settings shows live status so you can tell whether Shizuku is installed, running, and authorized.
+
+Off by default on every assistant, behind Local Tools, Privileged tools. Enabling it takes effect on new conversations, so start a fresh chat after switching it on. Commands still pass the HARDLINE floor below, so the genuinely destructive ones stay blocked no matter how they are invoked.
+
 ### Workflows & Schedules
 
 **Workflows** — Describe a trigger and action in plain language: *"when I get home, turn the ringer off."* 19 triggers (WiFi, Bluetooth, headphones, geofence, app launch, notifications, time, charging, screen state, and more) and 14 conditions (battery thresholds, sunrise/sunset, day-of-week, foreground app, screen state) decide when each fires. Receivers register only when needed — battery drain stays minimal.
@@ -59,7 +69,7 @@ Tap, swipe, scroll, type, open apps, adjust brightness/volume, post notification
 
 ### Telegram Bot
 
-Talk to your assistant from anywhere. Send a question, photo, PDF, or voice note. Approval prompts use simple Yes/No buttons. When the AI needs input, it pops a tappable multiple-choice question right in the chat. Long messages arrive as downloadable files. Message bursts are paced to avoid Telegram rate limits.
+Talk to your assistant from anywhere. Send a question, photo, PDF, or voice note. Approval prompts use simple Yes/No buttons. When the AI needs input, it pops a tappable multiple-choice question right in the chat. Long messages arrive as downloadable files. Message bursts are paced to avoid Telegram rate limits. Where Telegram is blocked, point the bot at a SOCKS5 or HTTP proxy in its settings; the proxy covers the bot's own traffic only.
 
 ### In-App Browser
 
@@ -82,7 +92,7 @@ Find files, read them, save new ones, copy, move, rename, delete. *"Find every P
 
 ### Workspace
 
-A real Linux environment on the phone. The AI runs shell commands, reads, writes, and patches files in it, and browses the result in a built-in file manager with a text editor and image/video preview. Copy files in from anywhere on the device through the system file picker.
+A real Linux environment on the phone. The AI runs shell commands, reads, writes, and patches files in it, creates folders, and browses the tree in a built-in file manager with a text editor, image thumbnails, video preview, and rendered previews of HTML and SVG files. Copy files in from anywhere on the device through the system file picker (up to 256 MiB), or export a whole folder back out to a location you pick.
 
 Long-running work survives across turns: `workspace_run_background` starts a dev server, install, or file watcher and hands back a task id, `workspace_background_status` polls its recent output, and `workspace_background_kill` stops it. Task ids are scoped to their workspace, and deleting a workspace kills everything it started.
 
@@ -100,11 +110,17 @@ Drop a Markdown skill file and the AI gains a new playbook. A bundled catalog sh
 
 ### Sub-Agents
 
-For long tasks, the main assistant dispatches focused sub-agents into clean side-contexts, optionally on smaller, cheaper models. Run multiple in parallel. Each result comes back as a single summary. `/stop` cascades cancellation through every active child in one tick.
+For long tasks, the main assistant dispatches focused sub-agents into clean side-contexts, optionally on smaller, cheaper models: name a model when you dispatch and that sub-agent runs on it, so cheap work does not have to share the main model. Run multiple in parallel. Each result comes back as a single summary. `/stop` cascades cancellation through every active child in one tick.
+
+Define a sub-agent once and reuse it: a profile pairs a name with its own system prompt and model, and the assistant dispatches to it by name instead of respelling the setup every time. Manage profiles in Settings.
+
+### Context Compaction
+
+Long agent runs fill the context window and eventually fail. Compaction summarizes older turns automatically when usage crosses a threshold you set, keeping recent tool calls and their results so the assistant does not lose the thread. Summaries are written alongside the conversation rather than over it, so the original messages stay readable. Can also be triggered by hand.
 
 ### Doctor
 
-A built-in health checkup. Runs a full audit of permissions, background services, database integrity, network, Termux, and diagnostics. Tap auto-fix to grant permissions, restart services, or rebuild search indexes. Also available remotely via `/doctor` on Telegram.
+A built-in health checkup. Runs a full audit of permissions, background services, database integrity, network, Termux, and diagnostics, plus Shizuku, MCP servers, sub-agent profiles, skills, the image gallery, workspaces, the Telegram proxy, and context compaction. A tool-groups overview shows, per backend-dependent group (screen automation, app launcher, agent keyboard, notification listener, Termux, Shizuku, files, browser), whether it's in use and whether its backend is ready. Tap auto-fix to grant permissions, restart services, or rebuild search indexes. Also available remotely via `/doctor` on Telegram.
 
 ### MCP Servers
 
@@ -187,6 +203,7 @@ Download the latest `*-release.apk` from [Releases](https://github.com/ExTV/rikk
 **Settings → Providers → pick one → paste your API key.**
 
 - **OpenRouter** — first-class support with auto-detected model capabilities, pricing, and routing, plus a fallback model list tried in order when your primary is down, rate-limited, or refuses
+  - Image generation works with OpenRouter's image models (FLUX.2, Seedream, Recraft, Qwen Image, gpt-image, and more), including aspect ratio and reference images
 - **Codex** — sign in with your ChatGPT account (OpenAI plan over OAuth)
 - **Grok** — sign in with your xAI account (SuperGrok or X Premium+ over OAuth)
 - **Local · LiteRT** — download a local model (Gemma, Qwen). No key, no network. Runs on-device with GPU acceleration where supported
@@ -196,7 +213,7 @@ Download the latest `*-release.apk` from [Releases](https://github.com/ExTV/rikk
 
 **Settings → Assistants → tap your assistant → Local Tools** — flip the categories you want enabled.
 
-If you don't turn anything on, the app behaves exactly like vanilla RikkaHub.
+If you don't turn anything on, the app behaves exactly like vanilla RikkaHub. Can't find a toggle? Tap the search icon in Settings' top bar to search every page by name.
 
 ### 4. (Optional) Telegram Bot
 
@@ -219,7 +236,9 @@ If you don't turn anything on, the app behaves exactly like vanilla RikkaHub.
 
 ## Languages
 
-The interface ships in **English, 简体中文, 繁體中文, 日本語, 한국어, Русский, and العربية**. The app follows your system language and falls back to English. RTL languages (Arabic, Persian, Urdu) render correctly in chat — code blocks stay LTR.
+The interface ships in **English, 简体中文, 繁體中文, 日本語, 한국어, Русский, and العربية**. The app follows your system language and falls back to English. RTL languages (Arabic, Persian, Urdu) render correctly in chat — code blocks stay LTR. Arabic now covers the full interface rather than a subset.
+
+Screen readers are supported throughout: icon-only buttons, attachment chips, and the media and speech controls carry spoken labels, so the app is navigable with TalkBack.
 
 ---
 

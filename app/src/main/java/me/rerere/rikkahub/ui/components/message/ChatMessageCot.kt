@@ -19,7 +19,7 @@ import java.time.Duration
 import java.util.Locale
 
 /**
- * 思考步骤类型，用于分组 Reasoning 和 Tool
+ * 思考步骤类型，用于分组 Reasoning、客户端 Tool 和 ServerTool
  */
 sealed interface ThinkingStep {
     data class ReasoningStep(
@@ -28,6 +28,10 @@ sealed interface ThinkingStep {
 
     data class ToolStep(
         val tool: UIMessagePart.Tool,
+    ) : ThinkingStep
+
+    data class ServerToolStep(
+        val tool: UIMessagePart.ServerTool,
     ) : ThinkingStep
 }
 
@@ -41,7 +45,7 @@ sealed interface MessagePartBlock {
 
 /**
  * 将 parts 分组成 ThinkingBlock 和 ContentBlock
- * 连续的 Reasoning 和 Tool 会被分组到一个 ThinkingBlock 中
+ * 连续的 Reasoning、客户端 Tool 和 ServerTool 会被分组到一个 ThinkingBlock 中
  */
 fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
@@ -64,6 +68,10 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
                 part.expandBatchToolForDisplay().forEach { expanded ->
                     currentThinkingSteps.add(ThinkingStep.ToolStep(expanded))
                 }
+            }
+
+            is UIMessagePart.ServerTool -> {
+                currentThinkingSteps.add(ThinkingStep.ServerToolStep(part))
             }
 
             else -> {

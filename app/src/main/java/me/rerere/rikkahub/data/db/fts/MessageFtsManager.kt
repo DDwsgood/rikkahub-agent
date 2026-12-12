@@ -7,7 +7,6 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.model.MessageNode
 import java.time.Instant
 
 data class MessageSearchResult(
@@ -106,11 +105,23 @@ class MessageFtsManager(private val database: AppDatabase) {
     suspend fun search(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
+        assistantId: String? = null,
     ): List<MessageSearchResult> = withContext(Dispatchers.IO) {
         val results = mutableListOf<MessageSearchResult>()
+        val assistantFilter = if (assistantId != null) {
+            """
+            AND EXISTS (
+                SELECT 1 FROM conversationentity AS conversation
+                WHERE conversation.id = message_fts.conversation_id
+                  AND conversation.assistant_id = ?
+            )
+            """.trimIndent()
+        } else {
+            ""
+        }
         val cursor = db.query(
-            buildSearchQuerySql(sort),
-            arrayOf(keyword)
+            buildSearchQuerySql(sort, assistantFilter),
+            if (assistantId != null) arrayOf(keyword, assistantId) else arrayOf(keyword),
         )
         Log.i(TAG, "search: $keyword")
         cursor.use {
@@ -131,7 +142,10 @@ class MessageFtsManager(private val database: AppDatabase) {
     }
 
     companion object {
-        internal fun buildSearchQuerySql(sort: MessageSearchSort): String = """
+        internal fun buildSearchQuerySql(
+            sort: MessageSearchSort,
+            assistantFilter: String = "",
+        ): String = """
             SELECT message_fts.node_id, message_fts.message_id, message_fts.conversation_id,
                    COALESCE(c.title, message_fts.title) AS title,
                    message_fts.update_at,
@@ -139,6 +153,7 @@ class MessageFtsManager(private val database: AppDatabase) {
             FROM message_fts
             LEFT JOIN ConversationEntity AS c ON c.id = message_fts.conversation_id
             WHERE message_fts.text MATCH jieba_query(?)
+            $assistantFilter
             ORDER BY ${sort.orderBy}
             LIMIT 50
         """.trimIndent()

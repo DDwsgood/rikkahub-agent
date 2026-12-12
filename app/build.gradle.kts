@@ -22,8 +22,8 @@ android {
         applicationId = "excp.rikkahub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 190
-        versionName = "2.5.18"
+        versionCode = 191
+        versionName = "2.5.19"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -139,7 +139,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-        // agent-keyboard IPC: IKeyboardApi.aidl + EditorInfoBundle.aidl in src/main/aidl.
+        // agent-keyboard IPC (IKeyboardApi.aidl + EditorInfoBundle.aidl) lives in src/main/aidl.
         aidl = true
     }
     sourceSets {
@@ -241,7 +241,7 @@ dependencies {
     // Haze (background blur)
     implementation(libs.haze)
     implementation(libs.haze.blur)
-    implementation(libs.haze.blur.materials)
+    implementation(libs.haze.blur.material3)
 
     // koin
     implementation(platform(libs.koin.bom))
@@ -282,6 +282,9 @@ dependencies {
 
     // serialization
     implementation(libs.kotlinx.serialization.json)
+
+    // YAML front matter
+    implementation(libs.snakeyaml)
 
     // zxing
     implementation(libs.zxing.core)
@@ -360,9 +363,11 @@ dependencies {
     implementation(project(":highlight"))
     implementation(project(":search"))
     implementation(project(":speech"))
+    implementation(project(":videogen"))
     implementation(project(":common"))
     implementation(project(":material3"))
     implementation(project(":workspace"))
+    implementation(project(":oauth"))
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
     implementation(kotlin("reflect"))
 
@@ -372,8 +377,6 @@ dependencies {
     // Cron utilities (expression parsing & validation)
     implementation(libs.cron.utils)
 
-    // Leak Canary
-    // debugImplementation(libs.leakcanary.android)
 
     // tests
     testImplementation(libs.junit)

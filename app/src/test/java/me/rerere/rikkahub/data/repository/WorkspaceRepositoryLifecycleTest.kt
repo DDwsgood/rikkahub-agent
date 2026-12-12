@@ -72,6 +72,11 @@ class WorkspaceRepositoryLifecycleTest {
             val current = state.value[id] ?: return
             upsert(current.copy(sdcardMode = mode, updatedAt = updatedAt))
         }
+        override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long): Int {
+            val current = state.value[id] ?: return 0
+            state.value = state.value + (id to current.copy(shellCompatibilityMode = enabled, updatedAt = updatedAt))
+            return 1
+        }
         override suspend fun updateShellStatus(id: String, shellStatus: String, updatedAt: Long): Int {
             val cur = state.value[id] ?: return 0
             state.value = state.value + (id to cur.copy(shellStatus = shellStatus, updatedAt = updatedAt))

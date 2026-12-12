@@ -180,6 +180,29 @@ fun ModelSelector(
         providers = providers,
         type = type,
     )
+
+    ModelSelectorButton(
+        state = state,
+        modifier = modifier,
+        onlyIcon = onlyIcon,
+        allowClear = allowClear,
+        onClear = { onSelect(Model()) },
+    )
+
+    ModelListSheet(
+        state = state,
+        onSelect = onSelect,
+    )
+}
+
+@Composable
+internal fun ModelSelectorButton(
+    state: ModelListState,
+    modifier: Modifier = Modifier,
+    onlyIcon: Boolean = false,
+    allowClear: Boolean = false,
+    onClear: () -> Unit = {},
+) {
     val model = state.currentModel
 
     if (!onlyIcon) {
@@ -209,13 +232,11 @@ fun ModelSelector(
             }
             if (allowClear && model != null) {
                 IconButton(
-                    onClick = {
-                        onSelect(Model())
-                    }
+                    onClick = onClear,
                 ) {
                     Icon(
                         imageVector = HugeIcons.Cancel01,
-                        contentDescription = stringResource(R.string.common_clear)
+                        contentDescription = stringResource(R.string.accessibility_clear_model_selection)
                     )
                 }
             }
@@ -241,11 +262,6 @@ fun ModelSelector(
             }
         }
     }
-
-    ModelListSheet(
-        state = state,
-        onSelect = onSelect,
-    )
 }
 
 @Composable
@@ -517,7 +533,7 @@ private fun ColumnScope.ModelList(
                             ) {
                                 Icon(
                                     HeartIcon,
-                                    contentDescription = null,
+                                    contentDescription = stringResource(R.string.chat_message_remove_favorite),
                                     modifier = Modifier.size(20.dp),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
@@ -602,14 +618,14 @@ private fun ColumnScope.ModelList(
                             if (favorite) {
                                 Icon(
                                     HeartIcon,
-                                    contentDescription = null,
+                                    contentDescription = stringResource(R.string.chat_message_remove_favorite),
                                     modifier = Modifier.size(20.dp),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                             } else {
                                 Icon(
                                     imageVector = HugeIcons.Favourite,
-                                    contentDescription = null,
+                                    contentDescription = stringResource(R.string.chat_message_add_favorite),
                                     modifier = Modifier.size(20.dp)
                                 )
                             }

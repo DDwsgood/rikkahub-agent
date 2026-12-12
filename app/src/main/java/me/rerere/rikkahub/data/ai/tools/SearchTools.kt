@@ -30,6 +30,7 @@ import me.rerere.search.SearchCommonOptions
 import me.rerere.search.SearchService
 import me.rerere.search.SearchServiceOptions
 import java.time.LocalDate
+import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
 internal const val MAX_SEARCH_ITEM_TEXT_CHARS = 1_500
@@ -84,13 +85,30 @@ fun createSearchTools(
             Tool(
                 name = "search_web",
                 description = """
-                    Search the web for up-to-date or specific information. Use focused
-                    keywords; pass `query` for a single search or `queries` (array of strings,
-                    up to 10) to run multiple searches concurrently in one call. Today is ${today.toLocalString(true)}.
-                    Response: items[].id/title/url/text, images[] (may be empty) — or searches[] in batch mode.
-                    Citations: append `[citation,domain](id)` after sentences that use
-                    results; omit if none cited. Images: embed 2-4 relevant images[]
-                    urls with Markdown `![](url)`; never fabricate urls.
+                    Search the web for up-to-date or specific information. Use focused keywords,
+                    or pass `queries` (array of strings, up to 10) to run multiple searches
+                    concurrently in one call.
+                    Do not treat result order as proof of freshness. Prefer primary sources and
+                    inspect each result's title, URL, publication date, and content before making
+                    a current claim. Use the optional publication-date and domain filters only
+                    when they match the question. If a date or primary source is missing, or
+                    sources conflict, run another focused search or use scrape_web to verify the
+                    most relevant source before answering.
+                    Today is ${today.toLocalString(true)}.
+
+                    Response format:
+                    - retrievedAt is the local retrieval time, never a publication date
+                    - items[].id (short id), index, title, url, publishedDate (if supplied),
+                      highlights (if supplied), text
+                    - images[]: image urls related to the query (may be empty)
+                    - batch mode (`queries`): searches[] holds one entry per query, each with
+                      `query` plus items/error
+
+                    Citations: append `[citation,domain](id)` after sentences that use results;
+                    omit if none cited.
+                    Images: embed 2-4 relevant images[] urls with Markdown `![](url)`; never
+                    fabricate or alter urls.
+
                     Example: The capital of France is Paris. [citation,example.com](abc123)
                     """.trimIndent(),
                 parameters = {
@@ -130,7 +148,9 @@ fun createSearchTools(
                             commonOptions = settings.searchCommonOptions,
                             serviceOptions = options,
                         )
-                        return JsonInstantPretty.encodeToJsonElement(result.getOrThrow()).jsonObject.let { json ->
+                        return JsonInstantPretty.encodeToJsonElement(
+                            result.getOrThrow().copy(retrievedAt = Clock.System.now().toString()),
+                        ).jsonObject.let { json ->
                             val map = json.toMutableMap()
                             map["items"] =
                                 JsonArray(map["items"]!!.jsonArray.mapIndexed { index, item ->
@@ -313,7 +333,8 @@ fun createSearchTools(
                     name = "scrape_web",
                     description = """
                         Scrape a URL for detailed page content.
-                        Use this when the user requests content from a specific page or when search snippets are insufficient.
+                        Use this when the user requests content from a specific page, when search snippets are insufficient,
+                        or when a current claim needs verification against a specific source.
                         Avoid using it for common questions unless the user asks.
                         """.trimIndent(),
                     parameters = {
@@ -332,8 +353,8 @@ fun createSearchTools(
                             params = it.jsonObject,
                             commonOptions = settings.searchCommonOptions,
                             serviceOptions = options,
-                        )
-                        val payload = JsonInstantPretty.encodeToJsonElement(result.getOrThrow()).jsonObject
+                        ).getOrThrow().copy(retrievedAt = Clock.System.now().toString())
+                        val payload = JsonInstantPretty.encodeToJsonElement(result).jsonObject
                         listOf(UIMessagePart.Text(payload.toString()))
                     }
                 ))

@@ -7,6 +7,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
@@ -34,10 +35,11 @@ class GoogleProviderImagePartTest {
     private fun invokeParseMessagePart(json: String): UIMessagePart? {
         val method = GoogleProvider::class.java.getDeclaredMethod(
             "parseMessagePart",
-            JsonObject::class.java
+            JsonObject::class.java,
+            Int::class.javaPrimitiveType
         )
         method.isAccessible = true
-        return method.invoke(provider, Json.parseToJsonElement(json).jsonObject) as UIMessagePart?
+        return method.invoke(provider, Json.parseToJsonElement(json).jsonObject, 0) as UIMessagePart?
     }
 
     private fun invokeBuildContents(messages: List<UIMessage>): JsonArray {

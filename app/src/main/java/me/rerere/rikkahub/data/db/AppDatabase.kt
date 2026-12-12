@@ -9,6 +9,7 @@ import me.rerere.ai.core.TokenUsage
 import me.rerere.rikkahub.data.agentrun.AgentRun
 import me.rerere.rikkahub.data.agentrun.AgentRunDao
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
+import me.rerere.rikkahub.data.db.dao.ConversationCompactionDAO
 import me.rerere.rikkahub.data.db.dao.FavoriteDAO
 import me.rerere.rikkahub.data.db.dao.FolderDAO
 import me.rerere.rikkahub.data.db.dao.GenMediaDAO
@@ -21,6 +22,7 @@ import me.rerere.rikkahub.data.db.dao.SshHostDao
 import me.rerere.rikkahub.data.db.dao.TelegramChatDao
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
+import me.rerere.rikkahub.data.db.entity.ConversationCompactionEntity
 import me.rerere.rikkahub.data.db.entity.FavoriteEntity
 import me.rerere.rikkahub.data.db.entity.FolderEntity
 import me.rerere.rikkahub.data.db.entity.GenMediaEntity
@@ -46,6 +48,7 @@ import me.rerere.rikkahub.workflow.db.WorkflowRunEntity
 @Database(
     entities = [
         ConversationEntity::class,
+        ConversationCompactionEntity::class,
         MemoryEntity::class,
         GenMediaEntity::class,
         MessageNodeEntity::class,
@@ -61,7 +64,7 @@ import me.rerere.rikkahub.workflow.db.WorkflowRunEntity
         WorkspaceEntity::class,
         FolderEntity::class,
     ],
-    version = 30,
+    version = 32,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -94,22 +97,23 @@ import me.rerere.rikkahub.workflow.db.WorkflowRunEntity
         // via schedulePrecision; existing jobs stay on the battery-friendly WorkManager backend
         // through the column default. No indices were added in this step.
         AutoMigration(from = 27, to = 28),
-        // v29: the fork↔upstream 2.4.5 merge folded upstream's v28 indices (conversation
-        // listing, memory lookup, enabled-job scan, run history) into the fork's own v28
-        // (schedulePrecision column). Both sides were already stamped v28 with DIFFERENT
-        // schemas, so the merged build bumps to v29. The 28→29 transition is hand-written
-        // (Migration_28_29, registered in DataSourceModule) because a plain AutoMigration only
-        // creates indices and cannot heal an upstream-v28 backup whose scheduled_jobs table is
-        // missing the schedulePrecision column. 28.json stays the fork's original schema.
-        // v30: pure column addition — workspaces.sdcard_mode (shared-storage mount mode,
-        // default 'NONE'). defaultValue is declared on the entity, so a plain AutoMigration
-        // suffices; no hand-written migration is needed.
-        AutoMigration(from = 29, to = 30),
+        // v29-v32: NO auto-migrations from here on. The fork and upstream both shipped v29 and
+        // v30 with DIFFERENT schemas (fork v30 = fork v29 + workspaces.sdcard_mode; upstream
+        // v31 = compaction table + ConversationEntity.chat_model_id +
+        // workspaces.shell_compatibility_mode), so one exported schema per version cannot
+        // describe both. 29.json / 30.json are the fork's shape; 31.json is upstream's.
+        //  - 28 -> 29: hand-written Migration_28_29 (fork index migration + schedulePrecision
+        //    heal), registered in AppDatabaseFactory / DataSourceModule.
+        //  - 29|30|31 -> 32: hand-written idempotent Migration_29_32 / Migration_30_32 /
+        //    Migration_31_32 (ensureV32Schema), each adding whatever of the additions above is
+        //    missing. Never replace these with auto-migrations.
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDAO
+
+    abstract fun conversationCompactionDao(): ConversationCompactionDAO
 
     abstract fun memoryDao(): MemoryDAO
 

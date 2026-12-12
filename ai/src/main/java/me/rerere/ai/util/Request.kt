@@ -42,6 +42,15 @@ fun Request.Builder.configureReferHeaders(url: String): Request.Builder {
     }
 }
 
+fun Request.Builder.configureSessionHeaders(url: String, sessionId: String?): Request.Builder = apply {
+    if (sessionId != null) {
+        header("X-Session-ID", sessionId)
+        if (url.toHttpUrl().host == "opencode.ai") {
+            header("x-opencode-session", sessionId)
+        }
+    }
+}
+
 fun ResponseBody.stringSafe(): String? {
     return when (this) {
         is RealResponseBody -> string()
@@ -93,44 +102,11 @@ private fun mergeJsonObjects(base: JsonObject, overlay: JsonObject): JsonObject 
 }
 
 /**
- * 从 JsonElement 中移除或保留指定的键
- * @param keys 要操作的键列表
- * @param keepOnly 如果为 true，则只保留指定的键；如果为 false，则移除指定的键
- * @return 处理后的 JsonElement
- */
-fun JsonElement.removeElements(keys: List<String>, keepOnly: Boolean = false): JsonElement {
-    return when (this) {
-        is JsonObject -> {
-            val newContent = if (keepOnly) {
-                // 只保留指定的键（且键存在）
-                keys.mapNotNull { key ->
-                    get(key)?.let { key to it }
-                }.toMap()
-            } else {
-                // 移除指定的键
-                toMap().filterKeys { key -> key !in keys }
-            }
-
-            // 递归处理嵌套的 JsonElement
-            JsonObject(newContent.mapValues { (_, value) ->
-                value.removeElements(keys, keepOnly)
-            })
-        }
-
-        is JsonArray -> {
-            JsonArray(map { it.removeElements(keys, keepOnly) })
-        }
-
-        else -> this // 基本类型直接返回
-    }
-}
-
-/**
  * Keys Google's Schema proto actually accepts (verified against googleapis/java-genai
  * `types/Schema.java`, which mirrors the proto). Anything else - `$ref`, `$schema`, `$defs`,
  * `deprecated`, `x-google-*`, `oneOf`, `allOf`, ... - triggers
  * `Invalid JSON payload received. Unknown name "..."` 400s from Google, so unlike the old
- * blacklist this replaces, this is an allowlist: everything not named here is dropped.
+ * blacklist this replaced, this is an allowlist: everything not named here is dropped.
  *
  * `enum` and `format` are deliberately excluded to keep behavior parity with the blacklist
  * this replaces.

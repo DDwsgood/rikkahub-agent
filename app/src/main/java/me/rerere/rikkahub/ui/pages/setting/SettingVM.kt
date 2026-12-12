@@ -6,20 +6,31 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 
 class SettingVM(
     private val settingsStore: SettingsStore,
-    private val mcpManager: McpManager
+    private val mcpManager: McpManager,
+    private val appScope: AppScope,
 ) :
     ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, Settings(init = true, providers = emptyList()))
 
+    /**
+     * Snapshot-based overload kept for upstream (2.5.1) call sites that hand over a whole
+     * [Settings] object. Prefer the transform overload: it applies the edit to the latest value
+     * instead of writing a possibly stale screen snapshot back.
+     */
+    fun updateSettings(settings: Settings) {
+        updateSettings { settings }
+    }
+
     fun updateSettings(transform: (Settings) -> Settings) {
-        viewModelScope.launch {
+        appScope.launch {
             settingsStore.update(transform)
         }
     }

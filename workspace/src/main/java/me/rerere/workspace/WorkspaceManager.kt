@@ -115,8 +115,13 @@ class WorkspaceManager(
         root: String,
         path: String = "",
         area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
+        limit: Int? = null,
     ): List<WorkspaceFileEntry> =
-        fileSystem.list(areaDir(root, area), path)
+        if (limit == null) {
+            fileSystem.list(areaDir(root, area), path)
+        } else {
+            fileSystem.list(areaDir(root, area), path, limit)
+        }
 
     fun readText(
         root: String,
@@ -222,6 +227,17 @@ class WorkspaceManager(
         throw IllegalArgumentException("File does not exist: $path", e)
     }
 
+    fun resolveFile(
+        root: String,
+        path: String,
+        area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
+    ): File {
+        val file = fileSystem.resolve(areaDir(root, area), path)
+        require(file.exists()) { "File does not exist: $path" }
+        require(file.isFile) { "Path is not a file: $path" }
+        return file
+    }
+
     fun exportFile(
         root: String,
         path: String,
@@ -321,6 +337,17 @@ class WorkspaceManager(
         if (!candPath.startsWith(ancPath)) return null
         val rel = ancPath.relativize(candPath)
         return rel.toString().replace(File.separatorChar, '/').trim('/')
+    }
+
+    /** 按 Rootfs 内绝对路径递归列出目录树, 支持 /workspace、bind mount 与 Rootfs 内部路径 */
+    fun rootfsTree(root: String, path: String, maxDepth: Int = 10): WorkspaceTreeResult {
+        val location = resolveRootfsPath(root, path)
+        return fileSystem.tree(location.rootDir, location.relativePath, maxDepth)
+    }
+
+    private fun resolveRootfsFile(root: String, path: String): File {
+        val location = resolveRootfsPath(root, path)
+        return fileSystem.resolve(location.rootDir, location.relativePath)
     }
 
     /**
@@ -536,6 +563,7 @@ class WorkspaceManager(
         stdin: ByteArray? = null,
         sdcardMode: WorkspaceSdcardMode = WorkspaceSdcardMode.NONE,
         extraBindMounts: List<WorkspaceBindMount> = emptyList(),
+        shellCompatibilityMode: Boolean = false,
     ): WorkspaceCommandResult {
         require(command.isNotBlank()) { "Command is required" }
         val workingDir = resolveCommandWorkingDir(root, cwd)
@@ -552,6 +580,7 @@ class WorkspaceManager(
                 timeoutMillis = timeoutMillis,
                 stdin = stdin,
                 bindMounts = effectiveBindMounts(sdcardMode, extraBindMounts),
+                shellCompatibilityMode = shellCompatibilityMode,
             )
         )
     }
@@ -607,6 +636,7 @@ class WorkspaceManager(
         stdin: ByteArray? = null,
         sdcardMode: WorkspaceSdcardMode = WorkspaceSdcardMode.NONE,
         extraBindMounts: List<WorkspaceBindMount> = emptyList(),
+        shellCompatibilityMode: Boolean = false,
     ): TrackedForegroundCommand = synchronized(backgroundLifecycleLock) {
         require(command.isNotBlank()) { "Command is required" }
         val workingDir = resolveCommandWorkingDir(root, cwd)
@@ -622,6 +652,7 @@ class WorkspaceManager(
                 timeoutMillis = timeoutMillis,
                 stdin = stdin,
                 bindMounts = effectiveBindMounts(sdcardMode, extraBindMounts),
+                shellCompatibilityMode = shellCompatibilityMode,
             )
         )
         foregroundProcesses.computeIfAbsent(root) { ConcurrentHashMap.newKeySet() }.apply {

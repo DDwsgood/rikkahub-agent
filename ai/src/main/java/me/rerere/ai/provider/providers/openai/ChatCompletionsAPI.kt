@@ -36,17 +36,23 @@ import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.registry.ModelRegistry
-import me.rerere.ai.ui.MessageChunk
+import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.OpenRouterReasoningMetadata
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
-import me.rerere.ai.ui.UIMessageChoice
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.ui.toMetadata
+import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.KeyRoulette
 import me.rerere.ai.util.configureReferHeaders
+import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
@@ -85,7 +91,7 @@ class ChatCompletionsAPI(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): MessageChunk = withContext(Dispatchers.IO) {
+    ): TextGenerationResult = withContext(Dispatchers.IO) {
         val requestBody =
             buildChatCompletionRequest(
                 messages = messages,
@@ -99,6 +105,7 @@ class ChatCompletionsAPI(
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
             .addHeader("Authorization", "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}")
             .configureReferHeaders(providerSetting.baseUrl)
+            .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
         if (Logging.isDebugLoggingEnabled()) {
@@ -125,17 +132,11 @@ class ChatCompletionsAPI(
             ?: "unknown"
         val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
 
-        MessageChunk(
+        TextGenerationResult(
             id = id,
             model = model,
-            choices = listOf(
-                UIMessageChoice(
-                    index = 0,
-                    delta = null,
-                    message = parseMessage(message),
-                    finishReason = finishReason
-                )
-            ),
+            message = parseMessage(message),
+            finishReason = finishReason,
             usage = usage
         )
     }
@@ -144,7 +145,7 @@ class ChatCompletionsAPI(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): Flow<MessageChunk> = callbackFlow {
+    ): Flow<StreamChunk> = callbackFlow {
         val requestBody = buildChatCompletionRequest(
             messages = messages,
             params = params,
@@ -159,6 +160,7 @@ class ChatCompletionsAPI(
             .addHeader("Authorization", "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}")
             .addHeader("Content-Type", "application/json")
             .configureReferHeaders(providerSetting.baseUrl)
+            .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
         if (Logging.isDebugLoggingEnabled()) {
@@ -168,6 +170,16 @@ class ChatCompletionsAPI(
         // just for debugging response body
         // println(client.newCall(request).await().body.string())
 
+        val decoder = ChatCompletionsStreamDecoder()
+
+        fun sendChunks(chunks: Iterable<StreamChunk>) {
+            chunks.forEach { chunk ->
+                trySend(chunk).onFailure { e ->
+                    Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                }
+            }
+        }
+
         val listener = object : EventSourceListener() {
             override fun onEvent(
                 eventSource: EventSource,
@@ -175,72 +187,20 @@ class ChatCompletionsAPI(
                 type: String?,
                 data: String
             ) {
-                if (data == "[DONE]") {
-                    println("[onEvent] (done) 结束流: $data")
-                    close()
-                    return
-                }
                 Log.d(TAG, "onEvent: $data")
-                data
-                    .trim()
-                    .split("\n")
-                    .filter { it.isNotBlank() }
-                    .forEach { line ->
-                        // A single malformed/unparseable line must not escape this
-                        // callback: an uncaught exception here propagates through
-                        // OkHttp's SSE reader and aborts the whole stream instead of
-                        // just skipping this one line.
-                        try {
-                            val it = json.parseToJsonElement(line).jsonObject
-                            if (it["error"] != null) {
-                                val error = it["error"]!!.parseErrorDetail()
-                                close(error)
-                                return@forEach
-                            }
-                            val id = it["id"]?.jsonPrimitive?.contentOrNull ?: ""
-                            val model = it["model"]?.jsonPrimitive?.contentOrNull ?: ""
-
-                            // Some OpenAI-compatible backends serialise choices/delta/tool_calls
-                            // as an explicit JSON null. Use the OrNull accessors so a null
-                            // container degrades to an empty chunk instead of throwing inside
-                            // this SSE callback and skipping the whole line.
-                            val choices = it["choices"]?.jsonArrayOrNull ?: JsonArray(emptyList())
-                            val choiceList = buildList {
-                                val choice = choices.firstOrNull()?.jsonObjectOrNull
-                                if (choice != null) {
-                                    val message =
-                                        choice["delta"]?.jsonObjectOrNull
-                                            ?: choice["message"]?.jsonObjectOrNull
-                                    if (message != null) {
-                                        val finishReason =
-                                            choice["finish_reason"]?.jsonPrimitive?.contentOrNull
-                                                ?: "unknown"
-                                        add(
-                                            UIMessageChoice(
-                                                index = 0,
-                                                delta = parseMessage(message),
-                                                message = null,
-                                                finishReason = finishReason,
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                            val usage = parseTokenUsage(it["usage"] as? JsonObject)
-
-                            val messageChunk = MessageChunk(
-                                id = id,
-                                model = model,
-                                choices = choiceList,
-                                usage = usage
-                            )
-                            trySend(messageChunk).onFailure { e ->
-                                Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
-                            }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
-                        }
-                    }
+                try {
+                    val result = decoder.accept(SseEvent(id = id, event = type, data = data))
+                    sendChunks(result.chunks)
+                    if (result.completed) close()
+                } catch (e: HttpException) {
+                    close(e)
+                } catch (e: Throwable) {
+                    // A single malformed/unparseable line must not escape this
+                    // callback: an uncaught exception here propagates through
+                    // OkHttp's SSE reader and aborts the whole stream instead of
+                    // just skipping this one line.
+                    Log.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
+                }
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
@@ -265,6 +225,7 @@ class ChatCompletionsAPI(
             }
 
             override fun onClosed(eventSource: EventSource) {
+                sendChunks(decoder.onClosed())
                 close()
             }
         }
@@ -278,7 +239,6 @@ class ChatCompletionsAPI(
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
-
     private fun buildChatCompletionRequest(
         messages: List<UIMessage>,
         params: TextGenerationParams,
@@ -286,15 +246,17 @@ class ChatCompletionsAPI(
         stream: Boolean = false,
     ): JsonObject {
         val host = providerSetting.baseUrl.toHttpUrl().host
+        val isOpenRouter = host == "openrouter.ai"
         // OpenRouter prompt caching: add per-block cache_control breakpoints for every model.
         // Anthropic/Gemini/Qwen need them explicitly; providers that cache automatically
         // (OpenAI/DeepSeek/Grok/MiniMax) have the field stripped by OpenRouter. So this is safe
         // for any model and, unlike top-level cache_control, never pins routing to one upstream.
-        val openRouterCache = host == "openrouter.ai" && providerSetting.promptCaching
+        val openRouterCache = isOpenRouter && providerSetting.promptCaching
         val messagesArray = buildMessages(
-            messages,
-            providerSetting.includeHistoryReasoning,
+            messages = messages,
+            includeHistoryReasoning = providerSetting.includeHistoryReasoning,
             openRouterCache = openRouterCache,
+            includeOpenRouterReasoningDetails = isOpenRouter,
             supportInputModalities = params.model.inputModalities,
         ).let {
             if (openRouterCache) insertOpenRouterCacheControl(it) else it
@@ -319,12 +281,13 @@ class ChatCompletionsAPI(
             }
 
             // open router适配
-            if(host == "openrouter.ai") {
+            if(isOpenRouter) {
                 // Ask OpenRouter to report the real generation cost in the usage object
                 // (surfaced per-message in the UI). Works for both streamed and non-streamed.
                 put("usage", buildJsonObject {
                     put("include", true)
                 })
+                params.sessionId?.let { put("session_id", it) }
                 if(params.model.outputModalities.contains(Modality.IMAGE)) {
                     put("modalities", buildJsonArray {
                         add("image")
@@ -428,6 +391,14 @@ class ChatCompletionsAPI(
                         })
                     }
 
+                    "api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com" -> {
+                        // 小米 MiMo
+                        // https://mimo.mi.com/docs/zh-CN/api/chat/openai-api
+                        put("thinking", buildJsonObject {
+                            put("type", if (!level.isEnabled) "disabled" else "enabled")
+                        })
+                    }
+
                     "api.moonshot.cn" -> {
                         put("thinking", buildJsonObject {
                             put("type", if (!level.isEnabled) "disabled" else "enabled")
@@ -444,7 +415,12 @@ class ChatCompletionsAPI(
                             put("type", if (!level.isEnabled) "disabled" else "enabled")
                         })
                         if (level.isEnabled && level != ReasoningLevel.AUTO) {
-                            put("reasoning_effort", level.effort)
+                            val effort = when (level) {
+                                ReasoningLevel.MEDIUM, ReasoningLevel.HIGH -> "high"
+                                ReasoningLevel.MAX -> "max"
+                                else -> level.effort
+                            }
+                            put("reasoning_effort", effort)
                         }
                     }
 
@@ -452,7 +428,7 @@ class ChatCompletionsAPI(
                         if ("deepseek-v4" in params.model.modelId.lowercase()) {
                             if (level != ReasoningLevel.AUTO) {
                                 val effort = when (level) {
-                                    ReasoningLevel.XHIGH -> "max"
+                                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "max"
                                     ReasoningLevel.OFF -> "none"
                                     else -> "high"
                                 }
@@ -586,8 +562,8 @@ class ChatCompletionsAPI(
                 ModelRegistry.KIMI_K2_6.match(model.modelId) ||
                 ModelRegistry.KIMI_K3.match(model.modelId) ||
                 ModelRegistry.KIMI_K3_ALIAS.match(model.modelId)
-        return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) && 
-               !ModelRegistry.GPT_5.match(model.modelId) && 
+        return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) &&
+               !ModelRegistry.GPT_5.match(model.modelId) &&
                !isMoonshotRestricted
     }
 
@@ -595,6 +571,7 @@ class ChatCompletionsAPI(
         messages: List<UIMessage>,
         includeHistoryReasoning: Boolean = true,
         openRouterCache: Boolean = false,
+        includeOpenRouterReasoningDetails: Boolean = false,
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
     ) = buildJsonArray {
         val filteredMessages = messages.filter { it.isValidToUpload() }
@@ -604,6 +581,7 @@ class ChatCompletionsAPI(
                 addAssistantMessages(
                     message = message,
                     includeReasoning = includeHistoryReasoning,
+                    includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
                     supportInputModalities = supportInputModalities,
                 )
             } else {
@@ -619,6 +597,7 @@ class ChatCompletionsAPI(
     private fun JsonArrayBuilder.addAssistantMessages(
         message: UIMessage,
         includeReasoning: Boolean,
+        includeOpenRouterReasoningDetails: Boolean,
         supportInputModalities: List<Modality>,
     ) {
         val groups = groupPartsByToolBoundary(message.parts)
@@ -646,6 +625,7 @@ class ChatCompletionsAPI(
                         tools = group.tools,
                         reasoningPart = reasoningPart,
                         supportInputModalities = supportInputModalities,
+                        includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
                     )?.let { assistantMessage ->
                         add(assistantMessage)
                     }
@@ -711,6 +691,7 @@ class ChatCompletionsAPI(
                 tools = emptyList(),
                 reasoningPart = reasoningPart,
                 supportInputModalities = supportInputModalities,
+                includeOpenRouterReasoningDetails = includeOpenRouterReasoningDetails,
             )?.let { assistantMessage ->
                 add(assistantMessage)
             }
@@ -722,6 +703,7 @@ class ChatCompletionsAPI(
         tools: List<UIMessagePart.Tool>,
         reasoningPart: UIMessagePart.Reasoning?,
         supportInputModalities: List<Modality>,
+        includeOpenRouterReasoningDetails: Boolean,
     ): JsonObject? {
         val hasUsableContent = contentParts.any { part ->
             when (part) {
@@ -730,7 +712,12 @@ class ChatCompletionsAPI(
                 else -> false
             }
         }
-        val hasReasoning = !reasoningPart?.reasoning.isNullOrBlank()
+        val reasoningDetails = if (includeOpenRouterReasoningDetails) {
+            reasoningPart?.metadataAs<OpenRouterReasoningMetadata>()?.reasoningDetails
+        } else {
+            null
+        }
+        val hasReasoning = !reasoningPart?.reasoning.isNullOrBlank() || !reasoningDetails.isNullOrEmpty()
         if (!hasUsableContent && !hasReasoning && tools.isEmpty()) {
             return null
         }
@@ -740,7 +727,11 @@ class ChatCompletionsAPI(
 
             // reasoning_content
             if (hasReasoning) {
-                put("reasoning_content", reasoningPart.reasoning)
+                if (!reasoningDetails.isNullOrEmpty()) {
+                    put("reasoning_details", reasoningDetails)
+                } else {
+                    put("reasoning_content", reasoningPart?.reasoning.orEmpty())
+                }
             }
 
             // content
@@ -919,18 +910,22 @@ class ChatCompletionsAPI(
                     "text"
                 )?.jsonPrimitiveOrNull?.contentOrNull
             }
+        val reasoningMetadata = jsonObject["reasoning_details"]?.jsonArrayOrNull?.let {
+            OpenRouterReasoningMetadata(reasoningDetails = it).toMetadata()
+        }
         val toolCalls = jsonObject["tool_calls"] as? JsonArray ?: JsonArray(emptyList())
         val images = jsonObject["images"] as? JsonArray ?: JsonArray(emptyList())
 
         return UIMessage(
             role = role,
             parts = buildList {
-                if (!reasoning.isNullOrEmpty()) {
+                if (!reasoning.isNullOrEmpty() || reasoningMetadata != null) {
                     add(
                         UIMessagePart.Reasoning(
-                            reasoning = reasoning,
+                            reasoning = reasoning.orEmpty(),
                             createdAt = Clock.System.now(),
-                            finishedAt = null
+                            finishedAt = null,
+                            metadata = reasoningMetadata,
                         )
                     )
                 }

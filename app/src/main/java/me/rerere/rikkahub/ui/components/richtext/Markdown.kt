@@ -917,7 +917,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = stringResource(R.string.markdown_table),
+                text = stringResource(R.string.table),
                 fontSize = 12.sp,
                 lineHeight = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -933,7 +933,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
 
                 Icon(
                     imageVector = HugeIcons.Copy01,
-                    contentDescription = stringResource(R.string.copy),
+                    contentDescription = stringResource(R.string.accessibility_copy_table),
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
@@ -948,7 +948,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
 
                 Icon(
                     imageVector = HugeIcons.Download04,
-                    contentDescription = stringResource(R.string.markdown_table_download),
+                    contentDescription = stringResource(R.string.accessibility_download_table),
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))

@@ -90,11 +90,16 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         } else {
             val baseDir = checkedBaseDir()
             val segments = WorkspaceSafeFiles.parseRelativeSegments(target.relPath)
-            val attrs = WorkspaceSafeFiles.statEntryNoFollow(
-                root = baseDir,
-                relPath = baseRelPath(target.root, segments),
-                displayPath = documentId,
-            )
+            // The file can be deleted or renamed between a directory listing and this query.
+            // Report it as missing (an empty cursor) instead of letting the NoSuchFileException
+            // escape the ContentProvider, which the system surfaces as a SAF failure.
+            val attrs = runCatching {
+                WorkspaceSafeFiles.statEntryNoFollow(
+                    root = baseDir,
+                    relPath = baseRelPath(target.root, segments),
+                    displayPath = documentId,
+                )
+            }.getOrNull() ?: return cursor
             val displayName = if (segments.isEmpty()) workspaceName(target.root) else segments.last()
             addEntryRow(
                 cursor = cursor,

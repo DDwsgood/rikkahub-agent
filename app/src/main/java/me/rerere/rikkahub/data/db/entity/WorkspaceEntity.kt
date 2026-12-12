@@ -38,6 +38,8 @@ data class WorkspaceEntity(
     // (由应用层 guard 强制, proot 无内核级只读) / READ_WRITE 可写。默认 NONE。
     @ColumnInfo("sdcard_mode", defaultValue = "NONE")
     val sdcardMode: String = WorkspaceSdcardMode.NONE.name,
+    @ColumnInfo("shell_compatibility_mode", defaultValue = "0")
+    val shellCompatibilityMode: Boolean = false,
 ) {
     fun toolApprovalOverrides(): Map<String, Boolean> = runCatching {
         JsonInstant.decodeFromString<Map<String, Boolean>>(toolApprovals)

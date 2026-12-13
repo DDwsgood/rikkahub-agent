@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.providers.google.GoogleProvider
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -94,14 +95,17 @@ class GoogleProviderStreamChunkTest {
     }
 
     @Test
-    fun `a signature-only thought part with no text is skipped without throwing`() {
+    fun `a signature-only thought part with no text is preserved as metadata without throwing`() {
         val chunk = parse(
             """{"candidates":[{"content":{"role":"model","parts":[
                 {"thought":true,"thoughtSignature":"sig-1"}
             ]}}]}"""
         )
         val delta = requireNotNull(requireNotNull(chunk).choices[0].delta)
-        assertEquals(0, delta.parts.size)
+        assertEquals(1, delta.parts.size)
+        val textPart = delta.parts.single() as UIMessagePart.Text
+        assertEquals("", textPart.text)
+        assertEquals("sig-1", textPart.metadata?.get("thoughtSignature")?.jsonPrimitive?.content)
     }
 
     @Test

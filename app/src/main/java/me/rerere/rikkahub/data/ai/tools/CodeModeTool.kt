@@ -2,7 +2,6 @@ package me.rerere.rikkahub.data.ai.tools
 
 import com.whl.quickjs.wrapper.JSCallFunction
 import com.whl.quickjs.wrapper.QuickJSContext
-import com.whl.quickjs.wrapper.QuickJSObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +109,11 @@ internal object CodeModeApprovalAnalyzer {
         Regex("""\bglobalThis\s*\[\s*"""),
     )
 
+    private val FETCH_PATTERNS = listOf(
+        Regex("""\bfetch\s*\("""),
+        Regex("""\bglobalThis\s*\.\s*fetch\b"""),
+    )
+
     private val TOOL_DOT_ACCESS = Regex("""\btools\s*\.\s*([A-Za-z0-9_]+)""")
     private val STRING_LITERAL = Regex("""['"`]([A-Za-z0-9_]+)['"`]""")
 
@@ -118,6 +122,7 @@ internal object CodeModeApprovalAnalyzer {
         codemodeTools: Map<String, Tool>,
         isInnerToolAutoApproved: (String) -> Boolean,
         isHeadless: Boolean = false,
+        allowFetch: Boolean = "web_fetch" in codemodeTools,
     ): Boolean {
         if (code.isBlank()) return false
 
@@ -133,10 +138,15 @@ internal object CodeModeApprovalAnalyzer {
             }
         }
 
-        val hasAnyUnapprovedTool = codemodeTools.keys.any { innerNeedsApproval(it) }
+        val fetchNeedsApproval = allowFetch && !isHeadless && !isInnerToolAutoApproved("web_fetch")
+        if (fetchNeedsApproval && FETCH_PATTERNS.any { it.containsMatchIn(code) }) {
+            return true
+        }
 
-        // Dynamic dispatch could invoke any codemode tool at runtime — require approval
-        // whenever at least one enabled codemode tool is approval-gated.
+        val hasAnyUnapprovedTool = fetchNeedsApproval || codemodeTools.keys.any { innerNeedsApproval(it) }
+
+        // Dynamic dispatch could invoke any codemode tool (or fetch) at runtime — require approval
+        // whenever at least one enabled codemode tool or fetch is approval-gated.
         if (hasAnyUnapprovedTool && DYNAMIC_DISPATCH_PATTERNS.any { it.containsMatchIn(code) }) {
             return true
         }
@@ -181,18 +191,25 @@ internal object CodeModeApprovalAnalyzer {
 internal fun buildCodeModeSystemPrompt(
     codemodeTools: List<Tool>,
     initialExposedToolNames: Set<String>,
+    allowFetch: Boolean = true,
 ): String = buildString {
     val fullyExposed = codemodeTools.filter { it.name in initialExposedToolNames }
     val nameOnly = codemodeTools.filter { it.name !in initialExposedToolNames }
 
     appendLine("<code_mode>")
     appendLine("You have a restricted QuickJS (ES2020) runtime via the `$CODE_MODE_TOOL_NAME` tool for MCP tools, Android device tools, and local JavaScript computation in a single turn.")
-    appendLine("Runtime API (all `tools.*` calls are SYNCHRONOUS — do NOT use `async`/`await`):")
+    appendLine("Runtime API (`async`/`await` and top-level `await` are supported; `tools.*` calls return values synchronously):")
     appendLine("- `tools.search_tools({ query?, category?, limit? })` — search enabled codemode tools by keyword or category and return their full descriptions & JSON parameter schemas.")
     appendLine("- `tools.<toolName>(argsObject)` — invoke any enabled codemode tool synchronously and receive its parsed JSON result.")
     appendLine("- `tools.batch([{ tool, args }, ...])` — run up to $CODE_MODE_MAX_BATCH_CALLS codemode tool calls concurrently and return `[{ index, tool, ok, output|error }, ...]`.")
+    if (allowFetch) {
+        appendLine("- Standard APIs: `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, `sleep(ms)`/`delay(ms)`, `queueMicrotask`, `TextEncoder`/`TextDecoder`, `crypto` (`getRandomValues`, `randomUUID`, `subtle.digest`), `structuredClone`, `URL`/`URLSearchParams`, `atob`/`btoa`, `Intl` (`NumberFormat`, `DateTimeFormat`, `Collator`, `ListFormat`), `performance`, `AbortController`, `fetch`, `Headers`/`Request`/`Response`.")
+        appendLine("- `fetch` returns a Promise, requires approval (unless `web_fetch` is auto-approved), and supports HTTP(S) only; private/loopback/link-local targets are blocked. Request bodies are capped at 1 MiB and responses at 8 MiB. No file/content URL or filesystem API exists.")
+    } else {
+        appendLine("- Standard APIs: `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, `sleep(ms)`/`delay(ms)`, `queueMicrotask`, `TextEncoder`/`TextDecoder`, `crypto` (`getRandomValues`, `randomUUID`, `subtle.digest`), `structuredClone`, `URL`/`URLSearchParams`, `atob`/`btoa`, `Intl` (`NumberFormat`, `DateTimeFormat`, `Collator`, `ListFormat`), `performance`, `AbortController`, `Headers`/`Request`/`Response` (network `fetch` is disabled in this session; no file/content URL or filesystem API exists).")
+    }
     appendLine("- `console.log(...)` — captured in `logs`. Return a value with `return ...` or as the final expression.")
-    appendLine("Sandbox limits: no DOM/Node/network fetch, 64 MiB heap, max $CODE_MODE_MAX_TOOL_CALLS tool calls/script, ${CODE_MODE_TIMEOUT_MS / 1000}s timeout.")
+    appendLine("Sandbox limits: no DOM/Node/file/shell APIs, 64 MiB heap, max $CODE_MODE_MAX_TOOL_CALLS tool calls/script, ${CODE_MODE_TIMEOUT_MS / 1000}s timeout.")
     appendLine()
 
     appendLine("### Initially Exposed Codemode Tools (full usage)")
@@ -230,6 +247,8 @@ private fun buildJsBootstrap(toolNames: Collection<String>): String {
     }.toString()
     return """
         (function() {
+            var __callNative = globalThis.__cm_call;
+            var __batchNative = globalThis.__cm_batch;
             var __parse = function(raw) {
                 var env = JSON.parse(raw);
                 if (env && env.__cm_error) {
@@ -239,22 +258,22 @@ private fun buildJsBootstrap(toolNames: Collection<String>): String {
             };
             var __tools = {};
             __tools.search_tools = function(args) {
-                return __parse(__cm_call("search_tools", JSON.stringify(args || {})));
+                return __parse(__callNative("search_tools", JSON.stringify(args || {})));
             };
             __tools.call = function(name, args) {
-                return __parse(__cm_call(String(name), JSON.stringify(args || {})));
+                return __parse(__callNative(String(name), JSON.stringify(args || {})));
             };
             __tools.batch = function(calls) {
                 if (!Array.isArray(calls)) {
                     throw new Error("tools.batch expects an array of { tool, args } objects");
                 }
-                return __parse(__cm_batch(JSON.stringify(calls)));
+                return __parse(__batchNative(JSON.stringify(calls)));
             };
             var __names = $namesJson;
             for (var i = 0; i < __names.length; i++) {
                 (function(n) {
                     __tools[n] = function(args) {
-                        return __parse(__cm_call(n, JSON.stringify(args || {})));
+                        return __parse(__callNative(n, JSON.stringify(args || {})));
                     };
                 })(__names[i]);
             }
@@ -263,9 +282,86 @@ private fun buildJsBootstrap(toolNames: Collection<String>): String {
             globalThis.searchTools = __tools.search_tools;
             globalThis.callTool = __tools.call;
             globalThis.batch = __tools.batch;
+            delete globalThis.__cm_call;
+            delete globalThis.__cm_batch;
         })();
     """.trimIndent()
 }
+
+/**
+ * Selects the correct async wrapper by probe-compiling candidates in priority order:
+ * 1. Raw [code] compiles directly -> direct `eval` preserves final-expression completion values.
+ * 2. Single awaited expression (even with a trailing `;`) -> `(async function() { return (\n...\n); })()`.
+ * 3. Multi-statement async body (e.g. `const r = await ...; return r;`) -> `(async function() {\n...\n})()`.
+ */
+internal fun selectCodeModeUserProgram(
+    code: String,
+    canCompile: (String) -> Boolean,
+): String {
+    if (canCompile(code)) {
+        return "(async function() { return eval(${JsonPrimitive(code)}); })()"
+    }
+    val trimmedExpr = code.trimEnd().removeSuffix(";").trimEnd()
+    if (trimmedExpr.isNotEmpty()) {
+        val exprWrapper = "(async function() { return (\n$trimmedExpr\n); })()"
+        if (canCompile(exprWrapper)) {
+            return exprWrapper
+        }
+    }
+    val bodyWrapper = "(async function() {\n$code\n})()"
+    if (canCompile(bodyWrapper)) {
+        return bodyWrapper
+    }
+    return "(async function() { return eval(${JsonPrimitive(code)}); })()"
+}
+
+internal fun wrapCodeModeExecutionProgram(userProgram: String): String = """
+    (function() {
+        globalThis.__cm_execution_result = { status: "pending" };
+        Promise.resolve().then(function() {
+            return $userProgram;
+        }).then(function(value) {
+            globalThis.__cm_execution_result = { status: "fulfilled", value: value };
+        }, function(error) {
+            var message = error && error.stack ? error.stack : String(error);
+            globalThis.__cm_execution_result = { status: "rejected", error: String(message) };
+        });
+    })();
+""".trimIndent()
+
+/**
+ * Legacy helper retained for callers/tests that pass a single precomputed [compileError].
+ * Production execution uses [selectCodeModeUserProgram] with live `qjs.compile` probing.
+ */
+internal fun buildCodeModeExecutionScript(code: String, compileError: String? = null): String {
+    val trimmedExpr = code.trimEnd().removeSuffix(";").trimEnd()
+    val hasTopLevelStatements = Regex("""\b(return|const|let|var|for|while|if|try|switch|throw)\b|;""").containsMatchIn(trimmedExpr)
+    val userProgram = when {
+        compileError == null -> "(async function() { return eval(${JsonPrimitive(code)}); })()"
+        compileError.contains("return", ignoreCase = true) ->
+            "(async function() {\n$code\n})()"
+        Regex("\\bawait\\b").containsMatchIn(code) && !hasTopLevelStatements ->
+            "(async function() { return (\n$trimmedExpr\n); })()"
+        Regex("\\bawait\\b").containsMatchIn(code) ->
+            "(async function() {\n$code\n})()"
+        else -> "(async function() { return eval(${JsonPrimitive(code)}); })()"
+    }
+    return wrapCodeModeExecutionProgram(userProgram)
+}
+
+private const val SAFE_RESULT_STRINGIFY_JS = """
+(function() {
+    var seen = new WeakSet();
+    return JSON.stringify(globalThis.__cm_execution_result, function(k, v) {
+        if (typeof v === "bigint") return v.toString();
+        if (v && typeof v === "object") {
+            if (seen.has(v)) return "[Circular]";
+            seen.add(v);
+        }
+        return v;
+    });
+})()
+"""
 
 private fun encodeOkEnvelope(value: JsonElement): String = buildJsonObject {
     put("result", value)
@@ -323,6 +419,7 @@ fun createCodeModeTool(
     onDiscovered: (Collection<String>) -> Unit = {},
     isInnerToolAutoApproved: (String) -> Boolean = { false },
     isHeadless: Boolean = false,
+    allowFetch: Boolean = codemodeTools.any { it.name == "web_fetch" },
 ): Tool {
     val toolMap: Map<String, Tool> = codemodeTools.associateBy { it.name }
     val searchTool = toolSearchTool(
@@ -332,12 +429,13 @@ fun createCodeModeTool(
     val promptSection = buildCodeModeSystemPrompt(
         codemodeTools = codemodeTools,
         initialExposedToolNames = initialExposedToolNames,
+        allowFetch = allowFetch,
     )
 
     return Tool(
         name = CODE_MODE_TOOL_NAME,
         description = """
-            Execute restricted JavaScript (QuickJS ES2020, synchronous) with direct bindings to enabled MCP tools, Android device tools, and `tools.search_tools`. Chain multiple tool calls, filter/transform results, or run parallel batches via `tools.batch([...])` in a single turn. Do NOT use `async`/`await`.
+            Execute restricted JavaScript (QuickJS ES2020 with async/await) with direct bindings to enabled MCP tools, Android device tools, and `tools.search_tools`. Chain multiple tool calls, filter/transform results, use standard Web APIs and guarded HTTP(S) fetch, or run parallel batches via `tools.batch([...])` in a single turn.
         """.trimIndent(),
         parameters = {
             InputSchema.Obj(
@@ -346,7 +444,7 @@ fun createCodeModeTool(
                         put("type", "string")
                         put(
                             "description",
-                            "Synchronous ES2020 JavaScript code. Use `tools.<name>(args)`, `tools.search_tools({ query, category })`, and `tools.batch([{ tool, args }])`. Return a value with `return ...` or as the last expression."
+                            "ES2020 JavaScript with async/await and standard Web APIs. Use `tools.<name>(args)`, `tools.search_tools({ query, category })`, `tools.batch([{ tool, args }])`, and Promise-based `fetch`. Return a value with `return ...` or as the last expression."
                         )
                     })
                 },
@@ -361,6 +459,7 @@ fun createCodeModeTool(
                 codemodeTools = toolMap,
                 isInnerToolAutoApproved = isInnerToolAutoApproved,
                 isHeadless = isHeadless,
+                allowFetch = allowFetch,
             )
         },
         execute = { input ->
@@ -385,7 +484,38 @@ fun createCodeModeTool(
                 )
             }
 
+            val runtime = CodeModeRuntimeControl(
+                deadlineMs = System.currentTimeMillis() + CODE_MODE_TIMEOUT_MS,
+                fetchEnabled = allowFetch,
+                checkFetchApproval = {
+                    val allowed = isCodeModeInnerToolAllowed(
+                        toolName = "web_fetch",
+                        needsApproval = true,
+                        approvedByUser = approvedByUser,
+                        allowCodeModeInnerTools = allowCodeModeInnerTools,
+                        isHeadless = isHeadless,
+                        isInnerToolAutoApproved = isInnerToolAutoApproved,
+                    )
+                    if (allowed) null
+                    else "approval_required: fetch() requires explicit user approval. Call fetch(...) directly so the approval prompt triggers."
+                },
+                onFetchRecorded = { method, url, ok, err ->
+                    recordCall(
+                        toolName = "code_mode_fetch",
+                        argsObj = buildJsonObject {
+                            put("method", method)
+                            put("url", url)
+                        },
+                        ok = ok,
+                        error = err,
+                    )
+                },
+            )
+
             suspend fun invokeInner(toolName: String, argsObj: JsonObject): Result<JsonElement> {
+                if (runtime.isCancelled()) {
+                    return Result.failure(InterruptedException("code_mode execution was cancelled or timed out"))
+                }
                 val count = callCounter.incrementAndGet()
                 if (count > CODE_MODE_MAX_TOOL_CALLS) {
                     val err = "code_mode exceeded maximum of $CODE_MODE_MAX_TOOL_CALLS tool calls in a single script"
@@ -449,7 +579,7 @@ fun createCodeModeTool(
             }
 
             val done = CompletableDeferred<String>()
-            Thread {
+            val worker = Thread {
                 val logs = arrayListOf<String>()
                 var qjs: QuickJSContext? = null
                 try {
@@ -469,6 +599,9 @@ fun createCodeModeTool(
                     })
 
                     qjs.globalObject.setProperty("__cm_call", JSCallFunction { callArgs ->
+                        if (runtime.isCancelled()) {
+                            return@JSCallFunction encodeErrorEnvelope("code_mode execution was cancelled or timed out")
+                        }
                         val name = callArgs.getOrNull(0) as? String
                             ?: return@JSCallFunction encodeErrorEnvelope("tool name must be a string")
                         val rawJson = callArgs.getOrNull(1) as? String ?: "{}"
@@ -485,6 +618,9 @@ fun createCodeModeTool(
                     })
 
                     qjs.globalObject.setProperty("__cm_batch", JSCallFunction { batchArgs ->
+                        if (runtime.isCancelled()) {
+                            return@JSCallFunction encodeErrorEnvelope("code_mode execution was cancelled or timed out")
+                        }
                         val rawCalls = batchArgs.getOrNull(0) as? String ?: "[]"
                         val callsArr = runCatching {
                             codeModeJson.parseToJsonElement(rawCalls) as? JsonArray
@@ -543,41 +679,63 @@ fun createCodeModeTool(
                         encodeOkEnvelope(JsonArray(batchResult))
                     })
 
+                    CodeModeStandardLibrary.install(qjs, runtime)
                     qjs.evaluate(buildJsBootstrap(toolMap.keys))
 
-                    // Support both expression-style scripts (final expression is returned) and
-                    // function-body scripts with top-level `return ...;`.
-                    val scriptToRun = try {
-                        qjs.compile(code)
-                        code
-                    } catch (e: Throwable) {
-                        if (e.message?.contains("return", ignoreCase = true) == true) {
-                            "(function() {\n$code\n})()"
-                        } else {
-                            code
+                    // Probe-compile raw script, awaited expression, and async function body in order
+                    // so multi-statement top-level await (`const r = await ...; return r;`) and
+                    // trailing-semicolon expressions (`await sleep(10);`) both compile reliably.
+                    val userProgram = selectCodeModeUserProgram(code) { candidate ->
+                        try {
+                            qjs.compile(candidate)
+                            true
+                        } catch (_: Throwable) {
+                            false
                         }
                     }
+                    qjs.evaluate(wrapCodeModeExecutionProgram(userProgram))
 
-                    val evalResult = qjs.evaluate(scriptToRun)
+                    // Drive the real deadline-sorted timer event loop on the single QuickJS thread
+                    // until the top-level promise settles, timers drain, or the timeout/cancel fires.
+                    while (!runtime.isCancelled()) {
+                        val status = qjs.evaluate("globalThis.__cm_execution_result && globalThis.__cm_execution_result.status") as? String
+                        if (status != "pending") break
+                        val waitMs = (qjs.evaluate("globalThis.__cm_next_timer_wait_ms()") as? Number)?.toLong() ?: -1L
+                        if (waitMs < 0L) break
+                        val remaining = runtime.remainingBudgetMs()
+                        if (remaining <= 0L) {
+                            runtime.cancel()
+                            throw InterruptedException("code_mode execution exceeded ${CODE_MODE_TIMEOUT_MS}ms timeout")
+                        }
+                        if (waitMs > 0L) {
+                            Thread.sleep(minOf(waitMs, remaining))
+                        }
+                        if (runtime.isCancelled()) break
+                        qjs.evaluate("globalThis.__cm_fire_due_timers()")
+                    }
+
+                    val execution = qjs.evaluate(SAFE_RESULT_STRINGIFY_JS) as? String
+                        ?: error("code_mode did not produce an execution result")
+                    val executionResult = codeModeJson.parseToJsonElement(execution).jsonObject
                     val payload = buildJsonObject {
                         put("toolCalls", callCounter.get())
                         if (logs.isNotEmpty()) {
                             put("logs", JsonPrimitive(logs.joinToString("\n")))
                         }
-                        put(
-                            key = "result",
-                            element = when (evalResult) {
-                                null -> JsonNull
-                                is QuickJSObject -> {
-                                    val s = evalResult.stringify()
-                                    runCatching { codeModeJson.parseToJsonElement(s) }
-                                        .getOrElse { JsonPrimitive(s) }
-                                }
-                                is Boolean -> JsonPrimitive(evalResult)
-                                is Number -> JsonPrimitive(evalResult)
-                                else -> JsonPrimitive(evalResult.toString())
-                            }
-                        )
+                        when (executionResult["status"]?.jsonPrimitive?.contentOrNull) {
+                            "fulfilled" -> put("result", executionResult["value"] ?: JsonNull)
+                            "rejected" -> put(
+                                "error",
+                                JsonPrimitive(
+                                    executionResult["error"]?.jsonPrimitive?.contentOrNull
+                                        ?: "JavaScript execution failed",
+                                ),
+                            )
+                            else -> put(
+                                "error",
+                                "JavaScript execution finished with a pending Promise. Await the operation you intend to wait for.",
+                            )
+                        }
                     }
                     done.complete(payload.toString())
                 } catch (e: Throwable) {
@@ -590,6 +748,7 @@ fun createCodeModeTool(
                     }
                     done.complete(payload.toString())
                 } finally {
+                    runtime.cancel()
                     try {
                         qjs?.destroy()
                     } catch (_: Throwable) {
@@ -602,17 +761,24 @@ fun createCodeModeTool(
                 start()
             }
 
-            val payload = withTimeoutOrNull(CODE_MODE_TIMEOUT_MS) { done.await() }
-                ?: buildJsonObject {
-                    put("toolCalls", callCounter.get())
-                    put(
-                        "error",
-                        JsonPrimitive(
-                            "code_mode execution exceeded ${CODE_MODE_TIMEOUT_MS}ms and was abandoned. " +
-                                "Split long operations or avoid infinite loops."
+            val payload = try {
+                withTimeoutOrNull(CODE_MODE_TIMEOUT_MS) { done.await() }
+                    ?: buildJsonObject {
+                        put("toolCalls", callCounter.get())
+                        put(
+                            "error",
+                            JsonPrimitive(
+                                "code_mode execution exceeded ${CODE_MODE_TIMEOUT_MS}ms and was abandoned. " +
+                                    "Split long operations or avoid infinite loops."
+                            )
                         )
-                    )
-                }.toString()
+                    }.toString()
+            } finally {
+                if (!done.isCompleted) {
+                    runtime.cancel()
+                    worker.interrupt()
+                }
+            }
 
             val callsMetadata = synchronized(recordedCalls) {
                 if (recordedCalls.isEmpty()) {

@@ -45,6 +45,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Connect
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.theme.extendColors
 import me.rerere.rikkahub.utils.UiState
@@ -122,23 +123,25 @@ fun ProviderConnectionTester(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (model == null) return@TextButton
-                        val provider = providerManager.getProviderByType(internalProvider)
+                        val testModel = model ?: return@TextButton
+                        // 和聊天一致：模型设置了提供商重写时用重写后的配置（API Key、Base URL 等）发请求 (#2356)
+                        val providerSetting = testModel.findProvider(listOf(internalProvider)) ?: internalProvider
+                        val provider = providerManager.getProviderByType(providerSetting)
                         resetStates()
                         scope.launch {
                             launch {
                                 runCatching {
                                     nonStreamingState = UiState.Loading
                                     val result = provider.generateText(
-                                        providerSetting = internalProvider,
+                                        providerSetting = providerSetting,
                                         messages = listOf(
                                             UIMessage.system("You are a helpful assistant"),
                                             UIMessage.user("hello"),
                                         ),
                                         params = TextGenerationParams(
-                                            model = model!!,
-                                            customHeaders = model!!.customHeaders,
-                                            customBody = model!!.customBodies
+                                            model = testModel,
+                                            customHeaders = testModel.customHeaders,
+                                            customBody = testModel.customBodies
                                         )
                                     )
                                     val text = result.message.parts
@@ -151,15 +154,15 @@ fun ProviderConnectionTester(
                                 runCatching {
                                     streamingState = UiState.Loading
                                     val flow = provider.streamText(
-                                        providerSetting = internalProvider,
+                                        providerSetting = providerSetting,
                                         messages = listOf(
                                             UIMessage.system("You are a helpful assistant"),
                                             UIMessage.user("hello"),
                                         ),
                                         params = TextGenerationParams(
-                                            model = model!!,
-                                            customHeaders = model!!.customHeaders,
-                                            customBody = model!!.customBodies
+                                            model = testModel,
+                                            customHeaders = testModel.customHeaders,
+                                            customBody = testModel.customBodies
                                         )
                                     )
                                     flow.collect { chunk ->
@@ -179,16 +182,16 @@ fun ProviderConnectionTester(
                                         execute = { emptyList() }
                                     )
                                     val result = provider.generateText(
-                                        providerSetting = internalProvider,
+                                        providerSetting = providerSetting,
                                         messages = listOf(
                                             UIMessage.system("You are a helpful assistant"),
                                             UIMessage.user("Use the get_current_time tool."),
                                         ),
                                         params = TextGenerationParams(
-                                            model = model!!,
+                                            model = testModel,
                                             tools = listOf(testTool),
-                                            customHeaders = model!!.customHeaders,
-                                            customBody = model!!.customBodies
+                                            customHeaders = testModel.customHeaders,
+                                            customBody = testModel.customBodies
                                         )
                                     )
                                     val message = result.message

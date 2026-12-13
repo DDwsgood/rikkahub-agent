@@ -133,6 +133,7 @@ import me.rerere.rikkahub.ui.pages.setting.SettingsSearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingTTSPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSubAgentsPage
+import me.rerere.rikkahub.ui.pages.setting.SettingSystemHubPage
 import me.rerere.rikkahub.ui.pages.setting.SettingTelegramPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerPage
@@ -391,35 +392,35 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.AssistantDetail> { key ->
-                                AssistantDetailPage(key.id)
+                                AssistantDetailPage(key.id, initialTab = 0)
                             }
 
                             entry<Screen.AssistantBasic> { key ->
-                                AssistantBasicPage(key.id)
+                                AssistantDetailPage(key.id, initialTab = 0)
                             }
 
                             entry<Screen.AssistantPrompt> { key ->
-                                AssistantPromptPage(key.id)
-                            }
-
-                            entry<Screen.AssistantMemory> { key ->
-                                AssistantMemoryPage(key.id)
-                            }
-
-                            entry<Screen.AssistantRequest> { key ->
-                                AssistantRequestPage(key.id)
-                            }
-
-                            entry<Screen.AssistantMcp> { key ->
-                                AssistantMcpPage(key.id)
+                                AssistantDetailPage(key.id, initialTab = 1)
                             }
 
                             entry<Screen.AssistantLocalTool> { key ->
-                                AssistantLocalToolPage(key.id)
+                                AssistantDetailPage(key.id, initialTab = 2)
+                            }
+
+                            entry<Screen.AssistantMcp> { key ->
+                                AssistantDetailPage(key.id, initialTab = 3)
                             }
 
                             entry<Screen.AssistantInjections> { key ->
-                                AssistantExtensionsPage(key.id)
+                                AssistantDetailPage(key.id, initialTab = 4)
+                            }
+
+                            entry<Screen.AssistantMemory> { key ->
+                                AssistantDetailPage(key.id, initialTab = 5)
+                            }
+
+                            entry<Screen.AssistantRequest> { key ->
+                                AssistantDetailPage(key.id, initialTab = 6)
                             }
 
                             entry<Screen.Translator> {
@@ -451,27 +452,27 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingPreferences> {
-                                SettingPreferencesPage()
+                                SettingPreferencesPage(initialTab = 0)
                             }
 
                             entry<Screen.SettingPreferencesTheme> {
-                                SettingPreferencesThemePage()
-                            }
-
-                            entry<Screen.SettingPreferencesNotification> {
-                                SettingPreferencesNotificationPage()
-                            }
-
-                            entry<Screen.SettingPreferencesGeneral> {
-                                SettingPreferencesGeneralPage()
+                                SettingPreferencesPage(initialTab = 0)
                             }
 
                             entry<Screen.SettingPreferencesUI> {
-                                SettingPreferencesUIPage()
+                                SettingPreferencesPage(initialTab = 0)
+                            }
+
+                            entry<Screen.SettingPreferencesGeneral> {
+                                SettingPreferencesPage(initialTab = 1)
+                            }
+
+                            entry<Screen.SettingPreferencesNotification> {
+                                SettingPreferencesPage(initialTab = 2)
                             }
 
                             entry<Screen.SettingPreferencesNetwork> {
-                                SettingPreferencesNetworkPage()
+                                SettingPreferencesPage(initialTab = 3)
                             }
 
                             entry<Screen.SettingProvider> {
@@ -544,7 +545,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingReliability> {
-                                me.rerere.rikkahub.ui.pages.setting.SettingReliabilityPage()
+                                SettingSystemHubPage(initialTab = 1)
                             }
 
                             entry<Screen.SettingBrowser> {
@@ -561,7 +562,7 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingDoctor> {
-                                me.rerere.rikkahub.ui.pages.setting.doctor.DoctorScreen()
+                                SettingSystemHubPage(initialTab = 0)
                             }
 
                             entry<Screen.SettingToolApprovals> {
@@ -573,15 +574,15 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.SettingAccessibility> {
-                                SettingAccessibilityPage()
+                                SettingSystemHubPage(initialTab = 3)
                             }
 
                             entry<Screen.SettingNotifications> {
-                                SettingNotificationsPage()
+                                SettingSystemHubPage(initialTab = 4)
                             }
 
                             entry<Screen.SettingPermissions> {
-                                SettingPermissionsPage()
+                                SettingSystemHubPage(initialTab = 2)
                             }
 
                             entry<Screen.Developer> {

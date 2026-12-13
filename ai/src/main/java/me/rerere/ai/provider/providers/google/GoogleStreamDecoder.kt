@@ -142,6 +142,7 @@ internal class GoogleStreamDecoder(
                 )
             }
         }
+        part.containsKey("thoughtSignature") -> UIMessagePart.Text("", part.toGoogleThoughtMetadata())
         else -> {
             Log.w(TAG, "parsePart: skipping unrecognized part, keys=${part.keys}")
             null
@@ -174,7 +175,9 @@ internal class GoogleStreamDecoder(
     private class GoogleStreamState {
         private var sequence = 0
         private var textId: String? = null
+        private var textHasMetadata = false
         private var reasoningId: String? = null
+        private var reasoningHasMetadata = false
         private var imageId: String? = null
         private val openToolIds = linkedSetOf<String>()
 
@@ -183,18 +186,24 @@ internal class GoogleStreamDecoder(
             var emittedImages = 0
             message.parts.forEach { part ->
                 when (part) {
-                    is UIMessagePart.Text -> if (part.text.isNotEmpty()) {
-                        addAll(closeReasoning()); addAll(closeImage()); addAll(closeTools())
-                        val id = textId ?: nextId(responseId, "text").also {
-                            textId = it; add(StreamChunk.TextStart(it, part.metadata))
+                    is UIMessagePart.Text -> when {
+                        part.text.isNotEmpty() -> {
+                            addAll(closeReasoning()); addAll(closeImage()); addAll(closeTools())
+                            val id = textId ?: nextId(responseId, "text").also {
+                                textId = it; add(StreamChunk.TextStart(it, part.metadata))
+                            }
+                            if (part.metadata != null) textHasMetadata = true
+                            add(StreamChunk.TextDelta(id, part.text, part.metadata))
                         }
-                        add(StreamChunk.TextDelta(id, part.text, part.metadata))
+
+                        else -> part.metadata?.let { addAll(appendStandaloneMetadata(it, responseId)) }
                     }
                     is UIMessagePart.Reasoning -> if (part.reasoning.isNotEmpty() || part.metadata != null) {
                         addAll(closeText()); addAll(closeImage()); addAll(closeTools())
                         val id = reasoningId ?: nextId(responseId, "reasoning").also {
                             reasoningId = it; add(StreamChunk.ReasoningStart(it, part.metadata))
                         }
+                        if (part.metadata != null) reasoningHasMetadata = true
                         add(StreamChunk.ReasoningDelta(id, part.reasoning, part.metadata))
                     }
                     is UIMessagePart.Tool -> {
@@ -255,9 +264,42 @@ internal class GoogleStreamDecoder(
             add(StreamChunk.Finish(reason, responseId, model))
         }
 
-        private fun closeText() = textId?.let { textId = null; listOf(StreamChunk.TextEnd(it)) }.orEmpty()
+        private fun appendStandaloneMetadata(metadata: JsonObject, responseId: String): List<StreamChunk> = buildList {
+            val currentText = textId
+            val currentReasoning = reasoningId
+            when {
+                currentText != null && !textHasMetadata -> {
+                    textHasMetadata = true
+                    add(StreamChunk.TextDelta(currentText, "", metadata))
+                }
+
+                currentReasoning != null && !reasoningHasMetadata -> {
+                    reasoningHasMetadata = true
+                    add(StreamChunk.ReasoningDelta(currentReasoning, "", metadata))
+                }
+
+                else -> {
+                    addAll(closeText())
+                    addAll(closeReasoning())
+                    addAll(closeImage())
+                    addAll(closeTools())
+                    val id = nextId(responseId, "text")
+                    textId = id
+                    textHasMetadata = true
+                    add(StreamChunk.TextStart(id, metadata))
+                }
+            }
+        }
+
+        private fun closeText() = textId?.let {
+            textId = null
+            textHasMetadata = false
+            listOf(StreamChunk.TextEnd(it))
+        }.orEmpty()
         private fun closeReasoning() = reasoningId?.let {
-            reasoningId = null; listOf(StreamChunk.ReasoningEnd(it))
+            reasoningId = null
+            reasoningHasMetadata = false
+            listOf(StreamChunk.ReasoningEnd(it))
         }.orEmpty()
         private fun closeImage() = imageId?.let { imageId = null; listOf(StreamChunk.ImageEnd(it)) }.orEmpty()
         private fun closeTools() = openToolIds.toList().map { StreamChunk.ToolCallEnd(it) }.also {

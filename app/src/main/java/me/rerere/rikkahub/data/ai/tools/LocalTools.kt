@@ -965,6 +965,9 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.subagent.subagentListTool(subAgentRegistry))
             tools.add(me.rerere.rikkahub.subagent.subagentGetTool(subAgentRegistry))
             tools.add(me.rerere.rikkahub.subagent.subagentCancelTool(subAgentRegistry))
+            tools.add(me.rerere.rikkahub.subagent.subagentProfileListTool(settingsStore))
+            tools.add(me.rerere.rikkahub.subagent.subagentProfileUpsertTool(settingsStore))
+            tools.add(me.rerere.rikkahub.subagent.subagentProfileDeleteTool(settingsStore))
         }
         if (options.contains(LocalToolOption.CostGuards)) {
             tools.add(me.rerere.rikkahub.costguards.checkTokenUsageTool(settingsStore, conversationRepo))

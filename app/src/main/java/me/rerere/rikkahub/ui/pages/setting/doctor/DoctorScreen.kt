@@ -51,21 +51,9 @@ import org.koin.androidx.compose.koinViewModel
 
 @Composable
 fun DoctorScreen(vm: DoctorViewModel = koinViewModel()) {
-    val state by vm.state.collectAsStateWithLifecycle()
-    val nav = LocalNavController.current
-    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val snackbar = remember { SnackbarHostState() }
-
-    val severityCounts = remember(state.results) {
-        mapOf(
-            Severity.FAIL to state.results.count { it.severity == Severity.FAIL },
-            Severity.WARN to state.results.count { it.severity == Severity.WARN },
-            Severity.OK to state.results.count { it.severity == Severity.OK },
-            Severity.INFO to state.results.count { it.severity == Severity.INFO },
-        )
-    }
 
     Scaffold(
         topBar = {
@@ -80,76 +68,99 @@ fun DoctorScreen(vm: DoctorViewModel = koinViewModel()) {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding + PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            // Summary card — counts + actions. Always-rendered so the layout doesn't jump
-            // when running starts/stops; the "Run again" button shows a spinner inline.
-            item(key = "summary") {
-                SummaryCard(
-                    counts = severityCounts,
-                    running = state.running,
-                    onRunAgain = { vm.runAll() },
-                    onCopyReport = {
-                        copyToClipboard(
-                            ctx,
-                            DoctorReport.format(state.results, ctx.getString(R.string.doctor_report_header)) { ctx.getString(it.displayNameRes) },
-                        )
-                        scope.launch {
-                            snackbar.showSnackbar(ctx.getString(R.string.setting_page_doctor_report_copied))
-                        }
-                    },
-                )
-            }
+        DoctorContent(
+            vm = vm,
+            contentPadding = innerPadding,
+            onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
+        )
+    }
+}
 
-            // One CardGroup per category — matches the rest of the Settings UI exactly.
-            DoctorCategory.entries.forEach { category ->
-                val rows = state.results.filter { it.category == category }
-                if (rows.isEmpty()) return@forEach
-                item("group-${category.name}") {
-                    CardGroup(
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                        title = { Text(stringResource(category.displayNameRes)) },
-                    ) {
-                        for (check in rows) {
-                            item(
-                                leadingContent = { SeverityDot(check.severity) },
-                                headlineContent = { Text(check.label) },
-                                supportingContent = {
-                                    Text(
-                                        check.detail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                },
-                                trailingContent = {
-                                    val fix = check.fix
-                                    if (fix != null) FixButton(
-                                        fix = fix,
-                                        onAutoFix = { f ->
-                                            scope.launch {
-                                                val res = vm.applyAutoFix(f)
-                                                snackbar.showSnackbar(res.message)
-                                            }
-                                        },
-                                        onOpenIntent = { intent ->
-                                            runCatching {
-                                                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                ctx.startActivity(intent)
-                                            }.onFailure {
-                                                scope.launch {
-                                                    snackbar.showSnackbar(
-                                                        ctx.getString(R.string.doctor_could_not_open, "${it.message ?: it::class.simpleName}")
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onOpenAppRoute = { key -> nav.navigate(routeFor(key)) },
-                                    )
-                                },
-                            )
-                        }
+@Composable
+internal fun DoctorContent(
+    vm: DoctorViewModel = koinViewModel(),
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    onShowMessage: (String) -> Unit,
+) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    val nav = LocalNavController.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val severityCounts = remember(state.results) {
+        mapOf(
+            Severity.FAIL to state.results.count { it.severity == Severity.FAIL },
+            Severity.WARN to state.results.count { it.severity == Severity.WARN },
+            Severity.OK to state.results.count { it.severity == Severity.OK },
+            Severity.INFO to state.results.count { it.severity == Severity.INFO },
+        )
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding + PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Summary card — counts + actions. Always-rendered so the layout doesn't jump
+        // when running starts/stops; the "Run again" button shows a spinner inline.
+        item(key = "summary") {
+            SummaryCard(
+                counts = severityCounts,
+                running = state.running,
+                onRunAgain = { vm.runAll() },
+                onCopyReport = {
+                    copyToClipboard(
+                        ctx,
+                        DoctorReport.format(state.results, ctx.getString(R.string.doctor_report_header)) { ctx.getString(it.displayNameRes) },
+                    )
+                    onShowMessage(ctx.getString(R.string.setting_page_doctor_report_copied))
+                },
+            )
+        }
+
+        // One CardGroup per category — matches the rest of the Settings UI exactly.
+        DoctorCategory.entries.forEach { category ->
+            val rows = state.results.filter { it.category == category }
+            if (rows.isEmpty()) return@forEach
+            item("group-${category.name}") {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    title = { Text(stringResource(category.displayNameRes)) },
+                ) {
+                    for (check in rows) {
+                        item(
+                            leadingContent = { SeverityDot(check.severity) },
+                            headlineContent = { Text(check.label) },
+                            supportingContent = {
+                                Text(
+                                    check.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            },
+                            trailingContent = {
+                                val fix = check.fix
+                                if (fix != null) FixButton(
+                                    fix = fix,
+                                    onAutoFix = { f ->
+                                        scope.launch {
+                                            val res = vm.applyAutoFix(f)
+                                            onShowMessage(res.message)
+                                        }
+                                    },
+                                    onOpenIntent = { intent ->
+                                        runCatching {
+                                            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            ctx.startActivity(intent)
+                                        }.onFailure {
+                                            onShowMessage(
+                                                ctx.getString(R.string.doctor_could_not_open, "${it.message ?: it::class.simpleName}")
+                                            )
+                                        }
+                                    },
+                                    onOpenAppRoute = { key -> nav.navigate(routeFor(key)) },
+                                )
+                            },
+                        )
                     }
                 }
             }

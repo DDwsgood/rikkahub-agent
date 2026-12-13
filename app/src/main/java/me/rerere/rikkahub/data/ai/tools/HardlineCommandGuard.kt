@@ -256,12 +256,15 @@ object HardlineCommandGuard {
             toolName == "termux_run_command" -> {
                 val cmd = input["command"]?.jsonPrimitive?.contentOrNull
                 checkShellCommand(cmd)?.let { return it }
+                WorkspacePathGuard.checkShellCommand(cmd)?.let { return it }
                 val exe = input["executable"]?.jsonPrimitive?.contentOrNull
                 val args = input["arguments"]?.jsonArray
                     ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                     ?.joinToString(" ")
                 if (exe != null || args != null) {
-                    checkShellCommand("${exe.orEmpty()} ${args.orEmpty()}")
+                    val combined = "${exe.orEmpty()} ${args.orEmpty()}"
+                    checkShellCommand(combined)?.let { return it }
+                    WorkspacePathGuard.checkShellCommand(combined)
                 } else null
             }
             toolName == "ssh_exec" || toolName == "ssh_exec_saved" ->
@@ -297,8 +300,10 @@ object HardlineCommandGuard {
             // data — the same floor applies. Deliberately thin: inside-workspace file
             // ops are the agent's own sandbox and stay unfiltered here; a path-aware
             // layer (e.g. sdcard/boundary rules) belongs in a separate guard.
-            toolName == "workspace_shell" || toolName == "workspace_run_background" ->
-                checkShellCommand(input["command"]?.jsonPrimitive?.contentOrNull)
+            toolName == "workspace_shell" || toolName == "workspace_run_background" -> {
+                val cmd = input["command"]?.jsonPrimitive?.contentOrNull
+                checkShellCommand(cmd) ?: WorkspacePathGuard.checkShellCommand(cmd)
+            }
             // eval_javascript / code_mode: QuickJS itself has no DOM / Node / fetch, and
             // every inner tool call inside code_mode runs checkToolParsed() before executing.
             else -> null

@@ -168,6 +168,34 @@ object BrowserController {
     private val _taskActive = MutableStateFlow(false)
     fun taskActiveFlow(): StateFlow<Boolean> = _taskActive.asStateFlow()
 
+    private val _sessionUiState = MutableStateFlow(BrowserSessionUiState.EMPTY)
+    fun sessionUiStateFlow(): StateFlow<BrowserSessionUiState> = _sessionUiState.asStateFlow()
+
+    internal fun publishSessionState(state: BrowserSessionUiState) {
+        _sessionUiState.value = state
+    }
+
+    internal fun clearSessionStateIfOwner(conversationId: String) {
+        if (_sessionUiState.value.conversationId == conversationId) {
+            _sessionUiState.value = BrowserSessionUiState.EMPTY
+        }
+    }
+
+    /** Returns the conversation id that currently owns the live headless session, if any. */
+    fun activeConversationId(): String? = synchronized(bindLock) {
+        (mode as? Mode.Headless)?.callerConvId
+    }
+
+    /** Update the bound headless WebView when switching tabs inside the same session. */
+    fun switchActiveHeadlessWebView(callerConvId: String, webView: WebView) {
+        synchronized(bindLock) {
+            val current = mode
+            if (current is Mode.Headless && current.callerConvId == callerConvId) {
+                mode = Mode.Headless(callerConvId, webView)
+            }
+        }
+    }
+
     /** Guards [nextActionId] / [nextActionStep] and the read-modify-write of [_recentActions]. */
     private val actionLock = Any()
     private var nextActionId = 0L
@@ -368,6 +396,9 @@ object BrowserController {
                 bindDeferred = CompletableDeferred()
             }
         }
+        if (_sessionUiState.value.conversationId == callerConvId) {
+            _sessionUiState.value = BrowserSessionUiState.EMPTY
+        }
     }
 
     /**
@@ -394,6 +425,9 @@ object BrowserController {
                 resetActionTrail()
                 bindDeferred = CompletableDeferred()
             }
+        }
+        if (_sessionUiState.value.conversationId == callerConvId) {
+            _sessionUiState.value = BrowserSessionUiState.EMPTY
         }
     }
 
@@ -509,6 +543,25 @@ object BrowserController {
     fun bindBusyEnvelope(): JsonObject = buildJsonObject {
         put("error", "browser_busy")
         put("recovery", "Another conversation is currently driving the browser. Wait for it to finish (it calls browser_done), then retry browser_open.")
+    }
+}
+
+data class BrowserSessionUiState(
+    val conversationId: String? = null,
+    val tabs: List<BrowserTabInfo> = emptyList(),
+    val activeTabId: String? = null,
+    val currentUrl: String = "",
+    val currentTitle: String = "",
+    val loadProgress: Int = 100,
+    val isDesktopUa: Boolean = false,
+) {
+    val hasLiveTabs: Boolean get() = tabs.isNotEmpty() && conversationId != null
+
+    fun isVisibleForConversation(convId: String): Boolean =
+        hasLiveTabs && (conversationId == convId || conversationId == "app-direct")
+
+    companion object {
+        val EMPTY = BrowserSessionUiState()
     }
 }
 

@@ -2188,13 +2188,31 @@ class ChatService(
                 emptyList()
             }
 
+            val isSetupSession = me.rerere.rikkahub.data.ai.config.AppConfigSession
+                .isSetupConversation(conversationId)
+
             val codeModeTool = createCodeModeTool(
                 codemodeTools = codemodeTools,
                 initialExposedToolNames = effectiveInitialTools,
                 onDiscovered = { names -> discoveredToolNames.addAll(names) },
                 isInnerToolAutoApproved = isToolAutoApprovedSync,
                 isHeadless = baseInvocationCtx.isHeadless,
+                allowFetch = !isSetupSession && codemodeTools.any { it.name == "web_fetch" },
             )
+
+            val setupSessionTools = if (isSetupSession) {
+                me.rerere.rikkahub.data.ai.config.AppConfigSession.createSetupTools(
+                    context = context,
+                    settingsStore = settingsStore,
+                    mcpManager = mcpManager,
+                    skillManager = skillManager,
+                    localTools = localTools,
+                    callerAssistantId = assistant.id,
+                    invocationContext = invocationCtx,
+                )
+            } else {
+                emptyList()
+            }
 
             // Top-level tools declared up front:
             // - Direct non-codemode tools (workspace, termux, ask_user, web search, skills)
@@ -2206,7 +2224,22 @@ class ChatService(
                 addAll(workspaceTools)
                 addAll(webSearchTools)
                 addAll(skillTools)
+                addAll(setupSessionTools)
                 add(codeModeTool)
+            }.distinctBy { it.name }
+
+            val baseSystemAddendum = me.rerere.rikkahub.data.ai.tools
+                .ConversationSystemAddendum.get(conversationId)
+                ?: me.rerere.rikkahub.data.ai.IntelligentUi
+                    .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
+                    .takeUnless { baseInvocationCtx.isHeadless }
+            val effectiveSystemAddendum = if (isSetupSession) {
+                listOfNotNull(
+                    me.rerere.rikkahub.data.ai.config.AppConfigSession.buildSetupSystemPrompt(),
+                    baseSystemAddendum,
+                ).joinToString("\n\n")
+            } else {
+                baseSystemAddendum
             }
 
             generationLoop.generateText(
@@ -2217,11 +2250,7 @@ class ChatService(
                 // anything else) gets its runtime context into the system prompt without
                 // having to plumb a parameter all the way through sendMessage. Returns null
                 // for in-app conversations that didn't register one.
-                systemAddendum = me.rerere.rikkahub.data.ai.tools
-                    .ConversationSystemAddendum.get(conversationId)
-                    ?: me.rerere.rikkahub.data.ai.IntelligentUi
-                        .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
-                        .takeUnless { baseInvocationCtx.isHeadless },
+                systemAddendum = effectiveSystemAddendum,
                 isToolAutoApproved = { toolName ->
                     // YOLO mode ("I AM STUPID" toggle in Settings → Tool approvals): every
                     // tool auto-approves. User opted into this explicitly. HARDLINE still
@@ -2248,6 +2277,8 @@ class ChatService(
                     if (toolName == "ask_user") {
                         me.rerere.rikkahub.data.ai.tools.HeadlessConversations
                             .shouldAutoApprove(conversationId)
+                    } else if (isSetupSession && toolName in me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.NO_ALWAYS_ALLOW) {
+                        false
                     } else {
                         (baseInvocationCtx.isHeadless && toolApprovalPreferences.currentYolo()) ||
                             me.rerere.rikkahub.data.ai.tools.HeadlessConversations
@@ -2264,7 +2295,7 @@ class ChatService(
                 },
                 reviewToolForAutoApproval = autoApprovalPolicy::review,
                 currentPermissionMode = {
-                    if (baseInvocationCtx.isHeadless) null else toolApprovalPreferences.currentPermissionMode()
+                    if (baseInvocationCtx.isHeadless || isSetupSession) null else toolApprovalPreferences.currentPermissionMode()
                 },
                 trustedUserIntent = trustedUserIntent,
                 persistToolState = true,

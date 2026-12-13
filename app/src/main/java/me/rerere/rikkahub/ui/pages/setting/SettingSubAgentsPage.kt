@@ -24,16 +24,25 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
 import androidx.compose.material3.HorizontalFloatingToolbar
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwipeToDismissBox
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.subagent.SubAgentDefaults
+import me.rerere.rikkahub.ui.components.ui.CardGroup
+import kotlin.math.roundToInt
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -87,13 +96,19 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
     var expanded by rememberSaveable { mutableStateOf(true) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val editState = useEditState<SubAgentProfile> { edited ->
-        val index = profiles.indexOfFirst { it.id == edited.id }
-        val updated = if (index >= 0) {
-            profiles.toMutableList().apply { set(index, edited) }
-        } else {
-            profiles + edited
+        vm.updateSettings { latest ->
+            val index = latest.subAgents.indexOfFirst { it.id == edited.id }
+            val updated = if (index >= 0) {
+                latest.subAgents.toMutableList().apply { set(index, edited) }
+            } else {
+                latest.subAgents + edited
+            }
+            latest.copy(subAgents = updated)
         }
-        vm.updateSettings(settings.copy(subAgents = updated))
+    }
+    val currentAssistant = settings.getCurrentAssistant()
+    val assistantNames = remember(settings.assistants) {
+        settings.assistants.associate { it.id to it.name.ifBlank { "Assistant" } }
     }
 
     Scaffold(
@@ -120,6 +135,47 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                 contentPadding = innerPadding + PaddingValues(16.dp) + PaddingValues(bottom = 128.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                item(key = "concurrency_card") {
+                    val cap = currentAssistant.maxConcurrentSubAgents.coerceIn(
+                        SubAgentDefaults.MIN_PER_ASSISTANT_CAP,
+                        SubAgentDefaults.MAX_PER_ASSISTANT_CAP,
+                    )
+                    var sliderCap by remember(currentAssistant.id, cap) {
+                        androidx.compose.runtime.mutableFloatStateOf(cap.toFloat())
+                    }
+                    CardGroup(
+                        title = { Text("${currentAssistant.name.ifBlank { "Assistant" }} · Concurrency") },
+                    ) {
+                        item(
+                            headlineContent = { Text("Max concurrent sub-agents: ${sliderCap.roundToInt()}") },
+                            supportingContent = {
+                                Slider(
+                                    value = sliderCap,
+                                    onValueChange = { sliderCap = it },
+                                    onValueChangeFinished = {
+                                        val nextCap = sliderCap.roundToInt().coerceIn(
+                                            SubAgentDefaults.MIN_PER_ASSISTANT_CAP,
+                                            SubAgentDefaults.MAX_PER_ASSISTANT_CAP,
+                                        )
+                                        if (nextCap != currentAssistant.maxConcurrentSubAgents) {
+                                            vm.updateSettings { latest ->
+                                                latest.copy(
+                                                    assistants = latest.assistants.map { a ->
+                                                        if (a.id == currentAssistant.id) {
+                                                            a.copy(maxConcurrentSubAgents = nextCap)
+                                                        } else a
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    },
+                                    valueRange = SubAgentDefaults.MIN_PER_ASSISTANT_CAP.toFloat()..SubAgentDefaults.MAX_PER_ASSISTANT_CAP.toFloat(),
+                                    steps = SubAgentDefaults.MAX_PER_ASSISTANT_CAP - SubAgentDefaults.MIN_PER_ASSISTANT_CAP - 1,
+                                )
+                            },
+                        )
+                    }
+                }
                 if (profiles.isEmpty()) {
                     item {
                         Column(
@@ -145,8 +201,13 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                     items(profiles, key = { it.id }) { profile ->
                         SubAgentProfileCard(
                             profile = profile,
+                            linkedAssistantName = profile.assistantId?.let { assistantNames[it] },
                             onEdit = { editState.open(profile) },
-                            onDelete = { vm.updateSettings(settings.copy(subAgents = profiles - profile)) },
+                            onDelete = {
+                                vm.updateSettings { latest ->
+                                    latest.copy(subAgents = latest.subAgents.filterNot { it.id == profile.id })
+                                }
+                            },
                         )
                     }
                 }
@@ -180,6 +241,7 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
             SubAgentProfileEditSheet(
                 profile = state,
                 providers = settings.providers,
+                assistants = settings.assistants,
                 existingProfiles = profiles,
                 onDismiss = { editState.dismiss() },
                 onConfirm = { editState.confirm() },
@@ -192,6 +254,7 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
 @Composable
 private fun SubAgentProfileCard(
     profile: SubAgentProfile,
+    linkedAssistantName: String? = null,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -254,6 +317,11 @@ private fun SubAgentProfileCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    if (linkedAssistantName != null) {
+                        Tag(type = TagType.INFO) {
+                            Text("Assistant: $linkedAssistantName")
+                        }
+                    }
                     if (!profile.enabled) {
                         Tag(type = TagType.WARNING) {
                             Text(stringResource(R.string.setting_sub_agents_page_disabled))
@@ -272,6 +340,7 @@ private fun SubAgentProfileCard(
 private fun SubAgentProfileEditSheet(
     profile: SubAgentProfile,
     providers: List<ProviderSetting>,
+    assistants: List<Assistant>,
     existingProfiles: List<SubAgentProfile>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -350,6 +419,48 @@ private fun SubAgentProfileEditSheet(
                             checked = profile.enabled,
                             onCheckedChange = { onEdit(profile.copy(enabled = it)) },
                         )
+                    },
+                )
+
+                FormItem(
+                    label = { Text("Bound Assistant Profile") },
+                    description = {
+                        Text("Optional: run this sub-agent using a full Assistant profile (inherits its tools, MCP servers, skills, and workspace).")
+                    },
+                    content = {
+                        var asstMenuExpanded by remember { mutableStateOf(false) }
+                        val boundName = profile.assistantId
+                            ?.let { id -> assistants.firstOrNull { it.id == id }?.name?.ifBlank { "Assistant" } }
+                            ?: "Inherit caller assistant"
+                        Box {
+                            OutlinedButton(
+                                onClick = { asstMenuExpanded = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(boundName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            DropdownMenu(
+                                expanded = asstMenuExpanded,
+                                onDismissRequest = { asstMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Inherit caller assistant") },
+                                    onClick = {
+                                        asstMenuExpanded = false
+                                        onEdit(profile.copy(assistantId = null))
+                                    },
+                                )
+                                assistants.forEach { assistant ->
+                                    DropdownMenuItem(
+                                        text = { Text(assistant.name.ifBlank { "Default Assistant" }) },
+                                        onClick = {
+                                            asstMenuExpanded = false
+                                            onEdit(profile.copy(assistantId = assistant.id))
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     },
                 )
 

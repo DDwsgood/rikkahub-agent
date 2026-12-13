@@ -74,6 +74,10 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
                 currentThinkingSteps.add(ThinkingStep.ServerToolStep(part))
             }
 
+            is UIMessagePart.Text if part.text.isEmpty() -> {
+                // 只携带 metadata（例如 Gemini thoughtSignature）的空文本块，不渲染空气泡、不打断思考块
+            }
+
             else -> {
                 flushThinkingSteps()
                 result.add(MessagePartBlock.ContentBlock(part, index))

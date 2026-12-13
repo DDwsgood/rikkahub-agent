@@ -11,17 +11,24 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -31,6 +38,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
+import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
@@ -50,6 +58,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatVM"
 
+@OptIn(FlowPreview::class)
 class ChatVM(
     id: String,
     private val context: Application,
@@ -59,6 +68,7 @@ class ChatVM(
     val updateChecker: UpdateChecker,
     private val filesManager: FilesManager,
     private val favoriteRepository: FavoriteRepository,
+    private val draftStore: ChatDraftStore,
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
@@ -85,13 +95,39 @@ class ChatVM(
         .getConversationJobs()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
+    @Volatile
+    private var draftLoaded = false
+
     init {
         // 添加对话引用
         chatService.addConversationReference(_conversationId)
 
-        // 初始化对话
+        // 初始化对话与恢复输入草稿 (#2393)
         viewModelScope.launch {
             chatService.initializeConversation(_conversationId)
+            try {
+                val savedDraft = draftStore.load(_conversationId)
+                if (savedDraft != null && inputState.isEmpty()) {
+                    val restored = if (savedDraft.editingMessageId != null) {
+                        val stillExists = conversation.value.messageNodes.any { node ->
+                            node.messages.any { it.id == savedDraft.editingMessageId }
+                        }
+                        if (stillExists) savedDraft else savedDraft.withoutEditing()
+                    } else {
+                        savedDraft
+                    }
+                    inputState.restoreDraft(restored)
+                }
+            } finally {
+                draftLoaded = true
+            }
+            snapshotFlow { inputState.toDraft() }
+                .drop(1)
+                .distinctUntilChanged()
+                .debounce(300L)
+                .collectLatest { draft ->
+                    draftStore.save(_conversationId, draft)
+                }
         }
 
         // 记住对话ID, 方便下次启动恢复
@@ -100,6 +136,15 @@ class ChatVM(
 
     override fun onCleared() {
         voiceSession.stop()
+        val finalDraft = inputState.toDraft()
+        val convId = _conversationId
+        // Only persist an empty draft (which deletes the draft file) after initial load has completed,
+        // so quickly backing out before init finishes never wipes a previously saved draft.
+        if (draftLoaded || !finalDraft.isEmpty()) {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching { draftStore.save(convId, finalDraft) }
+            }
+        }
         super.onCleared()
         // 移除对话引用
         chatService.removeConversationReference(_conversationId)
@@ -208,6 +253,11 @@ class ChatVM(
     fun handleMessageSend(content: List<UIMessagePart>,answer: Boolean = true) {
         if (content.isEmptyInputMessage()) return
 
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                draftStore.save(_conversationId, me.rerere.rikkahub.data.model.ChatDraft())
+            }
+        }
         chatService.sendMessage(_conversationId, content, answer)
     }
 

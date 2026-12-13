@@ -555,11 +555,15 @@ class HighlightCodeVisualTransformation(
     val highlighter: CodeHighlighter,
     val darkMode: Boolean
 ) : VisualTransformation {
+    companion object {
+        // 大段 Custom JS / JSON 脚本在主线程做全量正则高亮与海量 Span 排版会导致 ANR (#2436)
+        private const val MAX_INPUT_HIGHLIGHT_LENGTH = 8_000
+    }
     override fun filter(text: AnnotatedString): TransformedText {
         val annotatedString = try {
             val colorPalette = if (darkMode) AtomOneDarkPalette else AtomOneLightPalette
-            if (text.text.isEmpty()) {
-                AnnotatedString("")
+            if (text.text.isEmpty() || text.text.length > MAX_INPUT_HIGHLIGHT_LENGTH) {
+                AnnotatedString(text.text)
             } else {
                 val tokens = highlighter.highlight(text.text, language)
                 buildAnnotatedString {

@@ -31,7 +31,9 @@ import me.rerere.rikkahub.di.appModule
 import me.rerere.rikkahub.di.dataSourceModule
 import me.rerere.rikkahub.di.repositoryModule
 import me.rerere.rikkahub.di.viewModelModule
+import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.sync.BackupManager
@@ -537,6 +539,12 @@ class RikkaHubApp : Application() {
                 get<FilesManager>().syncFolder()
             }.onFailure {
                 Log.e(TAG, "syncManagedFiles failed", it)
+            }
+            runCatching {
+                val convRepo = get<ConversationRepository>()
+                get<ChatDraftStore>().pruneUnsaved { id -> convRepo.getConversationById(id) != null }
+            }.onFailure {
+                Log.e(TAG, "pruneUnsaved drafts failed", it)
             }
         }
     }

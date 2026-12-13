@@ -20,8 +20,10 @@ import me.rerere.rikkahub.data.ai.tools.local.browserSubmitTool
 import me.rerere.rikkahub.data.ai.tools.local.browserTypeTool
 import me.rerere.rikkahub.data.ai.tools.local.browserWaitForTool
 import me.rerere.rikkahub.data.ai.tools.local.createBrowserTool
+import me.rerere.rikkahub.data.ai.tools.local.resolveBrowserSelector
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -210,14 +212,15 @@ class BrowserToolsTest {
         assertNull(t)
     }
 
-    @Test fun `default enabled map covers all 20 tools`() {
-        // browser_screenshot removed (headless-only mode, no screenshot tools).
-        // browser_get_cookies (read), browser_handle_dialog + browser_set_viewport (write) remain.
+    @Test fun `default enabled map covers all 29 tools`() {
+        // Multi-tab, UA switching, screenshot, snapshot, console & network inspection tools
+        // were added on top of the original 20 browser tools (18 read + 10 write + 1 loop control).
         // Every tool MUST have a default. A missing key would fall through to `false`,
         // which would silently disable a tool the user expected to be on. The reverse
         // (a default for a name not in ALL_TOOLS) wouldn't break anything but suggests
         // a typo, so we check both directions.
-        assertEquals(20, BrowserToolDefaults.ALL_TOOLS.size)
+        assertEquals(29, BrowserToolDefaults.ALL_TOOLS.size)
+        assertEquals(18, BrowserToolDefaults.READ_TOOLS.size)
         assertEquals(10, BrowserToolDefaults.WRITE_TOOLS.size)
         assertEquals(BrowserToolDefaults.ALL_TOOLS.toSet(), BrowserToolDefaults.DEFAULT_ENABLED.keys)
         // Read tools default ON
@@ -299,5 +302,35 @@ class BrowserToolsTest {
         assertTrue(BrowserController.isWithinTaskWindow())
         BrowserController.clearTaskWindow()
         assertTrue(BrowserController.isWithinTaskWindow())
+    }
+
+    @Test fun `resolveBrowserSelector translates snapshot uids and preserves css selectors`() {
+        assertEquals("""[data-rikka-uid="e12"]""", resolveBrowserSelector("@e12"))
+        assertEquals("""[data-rikka-uid="e1"]""", resolveBrowserSelector("e1"))
+        assertEquals("#login-btn", resolveBrowserSelector("#login-btn"))
+        assertEquals("button.primary", resolveBrowserSelector("  button.primary  "))
+    }
+
+    @Test fun `BrowserNavigationPolicy blocks custom app schemes and cross-origin file urls`() {
+        assertTrue(shouldBlockBrowserNavigation("zhihu", "https://www.zhihu.com/"))
+        assertTrue(shouldBlockBrowserNavigation("zhihu://question/123", "https://www.zhihu.com/"))
+        assertTrue(shouldBlockBrowserNavigation("intent", "https://example.com"))
+        assertTrue(shouldBlockBrowserNavigation("weixin://dl/business", "https://example.com"))
+        assertTrue(shouldBlockBrowserNavigation("file", "https://example.com"))
+        assertTrue(shouldBlockBrowserNavigation("file:///etc/hosts", "https://example.com"))
+        assertFalse(shouldBlockBrowserNavigation("https", "https://example.com"))
+        assertFalse(shouldBlockBrowserNavigation("https://example.com/login", "https://example.com"))
+        assertFalse(shouldBlockBrowserNavigation("http://localhost:8080/", "http://localhost:8080/"))
+        assertFalse(shouldBlockBrowserNavigation("about", null))
+        assertFalse(shouldBlockBrowserNavigation("about:blank", null))
+        assertFalse(shouldBlockBrowserNavigation("file", "file:///app/home.html"))
+        assertFalse(shouldBlockBrowserNavigation("file:///app/index.html", "file:///app/home.html"))
+    }
+
+    @Test fun `BrowserUserAgentPresets resolves desktop mobile and custom values`() {
+        assertTrue(BrowserUserAgentPresets.resolve("desktop", "DefaultUA").contains("Windows NT"))
+        assertTrue(BrowserUserAgentPresets.resolve("mobile", "DefaultUA").contains("Mobile"))
+        assertEquals("DefaultUA", BrowserUserAgentPresets.resolve("default", "DefaultUA"))
+        assertEquals("CustomBot/1.0", BrowserUserAgentPresets.resolve("CustomBot/1.0", "DefaultUA"))
     }
 }

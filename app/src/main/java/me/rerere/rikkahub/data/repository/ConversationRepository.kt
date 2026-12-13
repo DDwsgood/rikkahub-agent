@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.SerializationException
 import me.rerere.ai.ui.UIMessage
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.db.AppDatabase
@@ -24,11 +25,14 @@ import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.db.entity.ConversationCompactionEntity
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.replaceLoneSurrogates
+import me.rerere.rikkahub.utils.splitSqliteMergedSurrogates
 import java.time.Instant
 import kotlin.uuid.Uuid
 
@@ -56,6 +60,7 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    private val draftStore: ChatDraftStore? = null,
 ) {
     companion object {
         private const val TAG = "ConversationRepository"
@@ -394,6 +399,7 @@ class ConversationRepository(
         // which already index only after their transaction completes).
         messageFtsManager.deleteConversation(conversation.id.toString())
         filesManager.deleteChatFiles(fullConversation.files)
+        draftStore?.discard(conversation.id)
     }
 
     suspend fun searchMessages(
@@ -445,14 +451,14 @@ class ConversationRepository(
         require(conversation.messageNodes.none { it.messages.any { message -> message.hasBase64Part() } })
         return ConversationEntity(
             id = conversation.id.toString(),
-            title = conversation.title,
+            title = conversation.title.replaceLoneSurrogates(),
             nodes = "[]",  // nodes 现在存储在单独的表中
             createAt = conversation.createAt.toEpochMilli(),
             updateAt = conversation.updateAt.toEpochMilli(),
             assistantId = conversation.assistantId.toString(),
-            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
+            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions).replaceLoneSurrogates(),
             isPinned = conversation.isPinned,
-            customSystemPrompt = conversation.customSystemPrompt ?: "",
+            customSystemPrompt = (conversation.customSystemPrompt ?: "").replaceLoneSurrogates(),
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
@@ -565,8 +571,22 @@ class ConversationRepository(
         return database.withTransaction {
             val nodes = mutableListOf<MessageNode>()
 
-            fun toMessageNode(entity: MessageNodeEntity): MessageNode {
-                val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+            fun toMessageNodeOrNull(entity: MessageNodeEntity): MessageNode? {
+                val messages = try {
+                    JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+                } catch (e: SerializationException) {
+                    val repaired = entity.messages.splitSqliteMergedSurrogates()
+                    if (repaired === entity.messages) {
+                        Log.e(TAG, "loadMessageNodes: dropping corrupt node JSON (conversationId=$conversationId, nodeId=${entity.id})", e)
+                        return null
+                    }
+                    try {
+                        JsonInstant.decodeFromString<List<UIMessage>>(repaired)
+                    } catch (repairedErr: SerializationException) {
+                        Log.e(TAG, "loadMessageNodes: dropping unrecoverable node JSON (conversationId=$conversationId, nodeId=${entity.id})", repairedErr)
+                        return null
+                    }
+                }
                 val nodeId = Uuid.parse(entity.id)
                 return MessageNode(
                     id = nodeId,
@@ -594,7 +614,7 @@ class ConversationRepository(
                         },
                     ) ?: continue
                     if (row.isEmpty()) return i
-                    nodes.add(toMessageNode(row.single()))
+                    toMessageNodeOrNull(row.single())?.let { nodes.add(it) }
                 }
                 return pageSize
             }
@@ -614,7 +634,7 @@ class ConversationRepository(
                     if (consumed < pageSize) break else continue
                 }
                 if (page.isEmpty()) break
-                page.forEach { entity -> nodes.add(toMessageNode(entity)) }
+                page.forEach { entity -> toMessageNodeOrNull(entity)?.let { nodes.add(it) } }
                 offset += page.size
             }
             nodes
@@ -627,7 +647,7 @@ class ConversationRepository(
                 id = node.id.toString(),
                 conversationId = conversationId,
                 nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
+                messages = JsonInstant.encodeToString(node.messages).replaceLoneSurrogates(),
                 selectIndex = node.selectIndex
             )
         }

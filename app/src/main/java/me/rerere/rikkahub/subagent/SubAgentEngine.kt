@@ -4,6 +4,8 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -186,6 +188,21 @@ internal fun resolveSubAgentModel(
 }
 
 /**
+ * Resolves which [me.rerere.rikkahub.data.model.Assistant] id executes the sub-agent run.
+ * If [profile] binds a full [SubAgentProfile.assistantId] that still exists in [assistants],
+ * that assistant's tools, skills, MCP servers, workspace, and prompt are used; otherwise we
+ * fall back to [parentAssistantId].
+ */
+internal fun resolveEffectiveSubAgentAssistantId(
+    parentAssistantId: Uuid,
+    profile: SubAgentProfile?,
+    assistants: List<me.rerere.rikkahub.data.model.Assistant>,
+): Uuid {
+    val boundId = profile?.assistantId ?: return parentAssistantId
+    return if (assistants.any { it.id == boundId }) boundId else parentAssistantId
+}
+
+/**
  * Phase 11 — sub-agent dispatch engine.
  *
  * The engine reuses the existing cron-headless dispatch pattern (mark conv headless,
@@ -243,6 +260,7 @@ class SubAgentEngine(
      * here simply skips the ledger write (best-effort — the ledger never breaks a run).
      */
     private val ledgerIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val dispatchMutex = Mutex()
 
     sealed class DispatchResult {
         data class Ok(val run: SubAgentRun) : DispatchResult()
@@ -276,39 +294,43 @@ class SubAgentEngine(
         }
         val cleaned = (validation as SubAgentRequestValidator.Result.Ok).request
 
-        // Concurrency cap. Global first (cheaper), then per-assistant.
-        if (registry.globalActiveCount() >= SubAgentDefaults.GLOBAL_CONCURRENCY_CAP) {
-            return@withContext DispatchResult.Reject(
-                "global_cap_reached",
-                "max ${SubAgentDefaults.GLOBAL_CONCURRENCY_CAP} concurrent sub-agents across all assistants"
-            )
-        }
-        val perAssistantCap = currentAssistantCap(parentAssistantId)
-        if (registry.activeCountForAssistant(parentAssistantId) >= perAssistantCap) {
-            return@withContext DispatchResult.Reject(
-                "assistant_cap_reached",
-                "this assistant's max_concurrent_sub_agents cap of $perAssistantCap is reached"
-            )
-        }
-
         val runId = Uuid.random().toString()
-        val now = System.currentTimeMillis()
-        val initialRun = SubAgentRun(
-            id = runId,
-            parentChatId = parentChatId,
-            parentAssistantId = parentAssistantId,
-            label = cleaned.label?.takeIf { it.isNotBlank() } ?: cleaned.task.take(60),
-            task = cleaned.task,
-            modelId = cleaned.modelId,
-            tools = cleaned.tools,
-            runInBackground = cleaned.runInBackground,
-            noResult = cleaned.noResult,
-            timeoutSeconds = cleaned.timeoutSeconds,
-            maxTrips = cleaned.maxTrips,
-            status = SubAgentStatus.PENDING,
-            startedAtMs = now,
-        )
-        registry.addPending(initialRun)
+        val initialRun = dispatchMutex.withLock {
+            // Concurrency cap. Global first (cheaper), then per-assistant — serialized by
+            // dispatchMutex so parallel tools.batch dispatches cannot TOCTOU past the cap.
+            if (registry.globalActiveCount() >= SubAgentDefaults.GLOBAL_CONCURRENCY_CAP) {
+                return@withContext DispatchResult.Reject(
+                    "global_cap_reached",
+                    "max ${SubAgentDefaults.GLOBAL_CONCURRENCY_CAP} concurrent sub-agents across all assistants"
+                )
+            }
+            val perAssistantCap = currentAssistantCap(parentAssistantId)
+            if (registry.activeCountForAssistant(parentAssistantId) >= perAssistantCap) {
+                return@withContext DispatchResult.Reject(
+                    "assistant_cap_reached",
+                    "this assistant's max_concurrent_sub_agents cap of $perAssistantCap is reached"
+                )
+            }
+
+            val now = System.currentTimeMillis()
+            val run = SubAgentRun(
+                id = runId,
+                parentChatId = parentChatId,
+                parentAssistantId = parentAssistantId,
+                label = cleaned.label?.takeIf { it.isNotBlank() } ?: cleaned.task.take(60),
+                task = cleaned.task,
+                modelId = cleaned.modelId,
+                tools = cleaned.tools,
+                runInBackground = cleaned.runInBackground,
+                noResult = cleaned.noResult,
+                timeoutSeconds = cleaned.timeoutSeconds,
+                maxTrips = cleaned.maxTrips,
+                status = SubAgentStatus.PENDING,
+                startedAtMs = now,
+            )
+            registry.addPending(run)
+            run
+        }
 
         // Phase 24 — open the cross-pillar ledger row. domain_id is the sub-agent run id.
         // The row starts in `queued` (the execution coroutine hasn't been launched yet);
@@ -396,16 +418,47 @@ class SubAgentEngine(
                 return
             }
         }
-        // The profile's system prompt is prepended to the task text itself (same technique as
-        // the wrap-up instruction below) rather than plumbed into Conversation/ChatService -
-        // sub-agent runs don't get a per-run system prompt override today, and wiring one in
-        // is out of scope here (see Non-goals: don't change how runs execute).
-        val effectiveTask = profile?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { "$it\n\n${request.task}" }
-            ?: request.task
+        val effectiveAssistantId = resolveEffectiveSubAgentAssistantId(
+            parentAssistantId = parentAsstUuid,
+            profile = profile,
+            assistants = settings.assistants,
+        )
+        val effectiveTimeoutSeconds = if (
+            !request.explicitTimeout &&
+            profile?.defaultTimeoutSeconds != null &&
+            profile.defaultTimeoutSeconds >= 1
+        ) {
+            profile.defaultTimeoutSeconds
+        } else {
+            request.timeoutSeconds
+        }
+        val effectiveMaxTrips = if (
+            !request.explicitMaxTrips &&
+            profile?.defaultMaxTrips != null &&
+            profile.defaultMaxTrips in 1..SubAgentDefaults.MAX_MAX_TRIPS
+        ) {
+            profile.defaultMaxTrips
+        } else {
+            request.maxTrips
+        }
+        registry.update(runId) {
+            it.copy(
+                timeoutSeconds = effectiveTimeoutSeconds,
+                maxTrips = effectiveMaxTrips,
+            )
+        }
+        val promptPrefix = listOfNotNull(
+            profile?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() },
+            request.systemPrompt?.trim()?.takeIf { it.isNotEmpty() },
+        ).joinToString("\n\n")
+        val effectiveTask = if (promptPrefix.isNotEmpty()) {
+            "$promptPrefix\n\n${request.task}"
+        } else {
+            request.task
+        }
         val conv = Conversation.ofId(
             id = Uuid.random(),
-            assistantId = parentAsstUuid,
+            assistantId = effectiveAssistantId,
             newConversation = true,
         ).copy(
             title = "[Sub-agent] ${request.label?.take(40) ?: request.task.take(40)}",
@@ -423,6 +476,7 @@ class SubAgentEngine(
                 append(effectiveTask)
                 appendLine()
                 appendLine()
+                append("Tool-call step budget: aim to complete within $effectiveMaxTrips tool rounds. ")
                 append("When you have finished, end with one short paragraph in plain text that summarises what you did and what you found. Do NOT stop on a tool call — finish with assistant text. The dispatcher harvests only your final text reply, so this paragraph is the entire response the parent sees.")
             }
             chatService.sendMessage(conv.id, listOf(UIMessagePart.Text(taskWithWrapup)))
@@ -432,7 +486,7 @@ class SubAgentEngine(
             // LLM finished). So `finished == null` was true on BOTH timeout AND success, and
             // every sub-agent looked TIMED_OUT despite actually finishing. Use a Unit sentinel
             // so the two outcomes are distinguishable.
-            val completed: Unit? = withTimeoutOrNull(request.timeoutSeconds * 1000L) {
+            val completed: Unit? = withTimeoutOrNull(effectiveTimeoutSeconds * 1000L) {
                 chatService.getGenerationJobStateFlow(conv.id).first { it == null }
                 Unit
             }
@@ -441,7 +495,7 @@ class SubAgentEngine(
                     .onFailure { Log.w(TAG, "sub-agent timeout: stopGeneration failed for $runId", it) }
             }
             if (timedOut) {
-                markTerminal(runId, SubAgentStatus.TIMED_OUT, "exceeded ${request.timeoutSeconds}-second cap")
+                markTerminal(runId, SubAgentStatus.TIMED_OUT, "exceeded ${effectiveTimeoutSeconds}-second cap")
                 notifyParentIfBackground(parentChatId, registry.get(runId))
                 return
             }

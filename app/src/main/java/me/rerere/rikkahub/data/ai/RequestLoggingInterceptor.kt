@@ -64,11 +64,31 @@ class RequestLoggingInterceptor : Interceptor {
 
     private fun okhttp3.Headers.toMap(): Map<String, String> {
         return names().associateWith { name ->
-            if (name.equals("Proxy-Authorization", ignoreCase = true)) {
+            if (isSensitiveHeader(name)) {
                 "██"
             } else {
                 get(name) ?: ""
             }
+        }
+    }
+
+    companion object {
+        private val SENSITIVE_HEADER_NAMES = setOf(
+            "authorization",
+            "proxy-authorization",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
+            "cookie",
+            "set-cookie",
+        )
+
+        internal fun isSensitiveHeader(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower in SENSITIVE_HEADER_NAMES ||
+                lower.endsWith("-api-key") ||
+                lower.endsWith("-token") ||
+                lower.contains("secret")
         }
     }
 }

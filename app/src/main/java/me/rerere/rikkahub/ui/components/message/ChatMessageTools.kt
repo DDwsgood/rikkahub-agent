@@ -279,6 +279,21 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                             )
                         }
                     }
+                    if (me.rerere.rikkahub.data.ai.config.AppConfigApprovalRenderer.isConfigTool(tool.toolName)) {
+                        val cfgRendered = runCatching {
+                            (tool.inputAsJson() as? JsonObject)?.let {
+                                me.rerere.rikkahub.data.ai.config.AppConfigApprovalRenderer
+                                    .render(tool.toolName, it)
+                            }
+                        }.getOrNull()
+                        if (!cfgRendered.isNullOrBlank()) {
+                            Text(
+                                text = cfgRendered,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     // Workflow_* mutators: human-readable approval body ("Create workflow X /
                     // When: WiFi connects to HomeWiFi / Do: 1. ssh_exec_saved(host=home) / …").
                     // Action arg values whose key is in the secret-redaction list are masked.

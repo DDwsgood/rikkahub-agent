@@ -1,22 +1,38 @@
 package me.rerere.rikkahub.ui.components.message
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import me.rerere.rikkahub.ui.components.ui.CardGroup
 import androidx.annotation.VisibleForTesting
 import kotlinx.datetime.toJavaLocalDateTime
 import me.rerere.ai.ui.UIMessage
@@ -35,6 +51,7 @@ import java.time.Duration
 /**
  * 显示消息的技术统计信息（如 token 使用量）
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatMessageNerdLine(
     message: UIMessage,
@@ -42,15 +59,124 @@ fun ChatMessageNerdLine(
     color: Color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f),
 ) {
     val settings = LocalSettings.current.displaySetting
+    var showUsageSheet by remember { mutableStateOf(false) }
+
+    val usage = message.usage
+    if (showUsageSheet && usage != null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showUsageSheet = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.setting_display_page_show_token_usage_title),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                CardGroup {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.accessibility_input_tokens)) },
+                        trailingContent = {
+                            Text(
+                                text = usage.promptTokens.formatNumber(),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            )
+                        },
+                    )
+                    if (usage.cachedTokens > 0 && usage.promptTokens > 0) {
+                        val hit = usage.cachedTokens.coerceAtMost(usage.promptTokens)
+                        val miss = usage.promptTokens - hit
+                        val rate = hit * 100 / usage.promptTokens
+                        item(
+                            headlineContent = { Text("Prompt Cache") },
+                            trailingContent = {
+                                Text(
+                                    text = "${hit.formatNumber()} hit / ${miss.formatNumber()} miss ($rate%)",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                )
+                            },
+                        )
+                    }
+                    item(
+                        headlineContent = { Text(stringResource(R.string.accessibility_output_tokens)) },
+                        trailingContent = {
+                            Text(
+                                text = usage.completionTokens.formatNumber(),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            )
+                        },
+                    )
+                    item(
+                        headlineContent = { Text("Total Tokens") },
+                        trailingContent = {
+                            Text(
+                                text = (usage.promptTokens + usage.completionTokens).formatNumber(),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            )
+                        },
+                    )
+                    val cost = usage.cost
+                    if (cost != null && cost > 0.0) {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.accessibility_cost)) },
+                            trailingContent = {
+                                Text(
+                                    text = formatCost(cost),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                )
+                            },
+                        )
+                    }
+                    if (message.finishedAt != null) {
+                        val durationMs = Duration.between(
+                            message.createdAt.toJavaLocalDateTime(),
+                            message.finishedAt!!.toJavaLocalDateTime()
+                        ).toMillis().coerceAtLeast(1L)
+                        val tps = usage.completionTokens.toFloat() / durationMs * 1000f
+                        val seconds = (durationMs / 1000f).toFixed(1)
+                        item(
+                            headlineContent = { Text(stringResource(R.string.accessibility_speed)) },
+                            trailingContent = {
+                                Text(
+                                    text = "${tps.toFixed(1)} tok/s",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                )
+                            },
+                        )
+                        item(
+                            headlineContent = { Text(stringResource(R.string.accessibility_duration)) },
+                            trailingContent = {
+                                Text(
+                                    text = "${seconds}s",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     ProvideTextStyle(MaterialTheme.typography.labelSmall.copy(color = color)) {
         CompositionLocalProvider(LocalContentColor provides color) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
-                modifier = modifier.padding(horizontal = 4.dp),
+                modifier = modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = settings.showTokenUsage && usage != null) {
+                        showUsageSheet = true
+                    }
+                    .padding(horizontal = 4.dp),
             ) {
-                val usage = message.usage
                 if (settings.showTokenUsage && usage != null) {
                     // Input tokens
                     StatsItem(

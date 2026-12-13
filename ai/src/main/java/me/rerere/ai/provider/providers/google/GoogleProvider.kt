@@ -65,6 +65,7 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.sanitizeForGeminiSchema
@@ -170,17 +171,24 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 models.mapNotNull {
                     val modelObject = it.jsonObject
 
-                    // 忽略非chat/embedding模型
+                    // 忽略非chat/embedding模型；部分模型不返回 supportedGenerationMethods，无法判断类型，直接跳过
                     val supportedGenerationMethods =
-                        modelObject["supportedGenerationMethods"]!!.jsonArray
-                            .map { method -> method.jsonPrimitive.content }
+                        (modelObject["supportedGenerationMethods"] as? JsonArray)
+                            ?.mapNotNull { method -> method.jsonPrimitiveOrNull?.contentOrNull }
+                            ?: return@mapNotNull null
                     if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
                         return@mapNotNull null
                     }
 
+                    val modelId = modelObject["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                        ?.substringAfter("/")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
                     Model(
-                        modelId = modelObject["name"]!!.jsonPrimitive.content.substringAfter("/"),
-                        displayName = modelObject["displayName"]!!.jsonPrimitive.content,
+                        modelId = modelId,
+                        // 部分兼容接口不返回 displayName，回退到 modelId
+                        displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
+                            ?.takeIf { it.isNotBlank() } ?: modelId,
                         type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
                     )
                 }
@@ -288,7 +296,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 type: String?,
                 data: String
             ) {
-                Log.i(TAG, "onEvent: $data")
+                logResponseContent(TAG) { "onEvent: $data" }
 
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
@@ -297,7 +305,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 } catch (e: IllegalStateException) {
                     // Deliberate stream termination raised by the decoder itself
                     // (e.g. a prompt-feedback block reason), not a parse failure.
-                    Log.e(TAG, "Stream terminated: $data", e)
+                    logResponseContent(TAG) { "Stream terminated: $data" }
                     close(e)
                 } catch (e: Throwable) {
                     // A single malformed/unparseable chunk must not escape this callback:
@@ -321,7 +329,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         val bodyStr = response.body.stringSafe()
                         if (!bodyStr.isNullOrEmpty()) {
                             val bodyElement = json.parseToJsonElement(bodyStr)
-                            Log.d(TAG, "onFailure: error body $bodyElement")
+                            logResponseContent(TAG) { "onFailure: error body $bodyElement" }
                             if (bodyElement is JsonObject) {
                                 exception = Exception(
                                     bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
@@ -454,7 +462,9 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                 when (params.reasoningLevel) {
                                     ReasoningLevel.LOW -> put("thinkingLevel", "LOW")
                                     ReasoningLevel.MEDIUM -> put("thinkingLevel", "MEDIUM")
-                                    else -> put("thinkingLevel", "HIGH") // HIGH, XHIGH, MAX
+                                    ReasoningLevel.HIGH -> put("thinkingLevel", "HIGH")
+                                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> put("thinkingLevel", "XHIGH")
+                                    else -> put("thinkingLevel", "HIGH")
                                 }
                             } else {
                                 put("thinkingBudget", params.reasoningLevel.budgetTokens)
@@ -592,6 +602,20 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
     private fun parseMessageParts(parts: JsonArray?): List<UIMessagePart> = buildList {
         parts.orEmpty().forEachIndexed { index, element ->
             val part = parseMessagePart(element.jsonObject, index) ?: return@forEachIndexed
+            if (part is UIMessagePart.Text && part.text.isEmpty() && part.metadata != null) {
+                // 不带文本的签名 part：挂到前一个还没有签名的文本/思考 part 上，否则单独保留
+                val previous = lastOrNull()
+                when {
+                    previous is UIMessagePart.Text && previous.metadata == null ->
+                        set(lastIndex, previous.copy(metadata = part.metadata))
+
+                    previous is UIMessagePart.Reasoning && previous.metadata == null ->
+                        set(lastIndex, previous.copy(metadata = part.metadata))
+
+                    else -> add(part)
+                }
+                return@forEachIndexed
+            }
             if (part !is UIMessagePart.ServerTool) {
                 add(part)
                 return@forEachIndexed
@@ -705,6 +729,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     metadata = GoogleThoughtMetadata(thoughtSignature = thoughtSignature)
                         .takeIf { thoughtSignature != null }
                         ?.toMetadata()
+                )
+            }
+
+            jsonObject.containsKey("thoughtSignature") -> {
+                UIMessagePart.Text(
+                    text = "",
+                    metadata = jsonObject.toGoogleThoughtMetadata(),
                 )
             }
 

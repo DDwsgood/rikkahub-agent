@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.model.ChatDraft
 import kotlin.uuid.Uuid
 
 class ChatInputState {
@@ -15,6 +16,21 @@ class ChatInputState {
     var editingMessage by mutableStateOf<Uuid?>(null)
     private var editingParts: List<UIMessagePart>? = null
     private var editingAttachmentUrls: Set<String> = emptySet()
+
+    fun toDraft(): ChatDraft = ChatDraft(
+        text = textContent.text.toString(),
+        parts = messageContent.toList(),
+        editingMessageId = editingMessage,
+        editingParts = editingParts?.toList(),
+    )
+
+    fun restoreDraft(draft: ChatDraft) {
+        textContent.setTextAndPlaceCursorAtEnd(draft.text)
+        messageContent = draft.parts
+        editingMessage = draft.editingMessageId
+        editingParts = draft.editingParts
+        editingAttachmentUrls = draft.editingParts?.mapNotNull { it.attachmentUrlOrNull() }.orEmpty().toSet()
+    }
 
     fun clearInput() {
         textContent.setTextAndPlaceCursorAtEnd("")
@@ -30,8 +46,15 @@ class ChatInputState {
         textContent.setTextAndPlaceCursorAtEnd(text)
     }
 
+    // 追加到已有文本之后；已有内容且不以换行结尾时自动补一个换行
     fun appendText(content: String) {
-        textContent.setTextAndPlaceCursorAtEnd(textContent.text.toString() + content)
+        val current = textContent.text.toString()
+        val text = when {
+            current.isBlank() -> content
+            current.endsWith('\n') -> current + content
+            else -> current + "\n" + content
+        }
+        textContent.setTextAndPlaceCursorAtEnd(text)
     }
 
     fun setContents(contents: List<UIMessagePart>) {

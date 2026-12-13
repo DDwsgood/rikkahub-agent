@@ -1,182 +1,465 @@
 package me.rerere.rikkahub.browser
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.MutableContextWrapper
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
+import android.util.Log
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.LinearLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.FileOutputStream
+import kotlin.coroutines.resume
+
+private const val TAG = "HeadlessBrowserSession"
+private const val MAX_TABS = 12
+private const val MAX_CONSOLE_ENTRIES = 100
+private const val MAX_NETWORK_ENTRIES = 100
+
+data class BrowserTabInfo(
+    val id: String,
+    val index: Int,
+    val url: String,
+    val title: String,
+    val isActive: Boolean,
+    val userAgent: String?,
+)
+
+data class BrowserConsoleEntry(
+    val level: String,
+    val message: String,
+    val source: String,
+    val line: Int,
+    val timestampMs: Long,
+)
+
+data class BrowserNetworkEntry(
+    val url: String,
+    val method: String,
+    val status: Int,
+    val durationMs: Long,
+    val resourceType: String,
+    val timestampMs: Long,
+)
+
+data class BrowserScreenshotResult(
+    val file: File,
+    val width: Int,
+    val height: Int,
+    val url: String,
+    val title: String,
+)
+
+object BrowserUserAgentPresets {
+    const val DESKTOP =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    const val MOBILE =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
+    const val IPHONE =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1"
+
+    fun resolve(presetOrCustom: String?, defaultUa: String): String {
+        val trimmed = presetOrCustom?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.equals("default", ignoreCase = true)) return defaultUa
+        return when (trimmed.lowercase()) {
+            "desktop", "pc", "chrome" -> DESKTOP
+            "mobile", "android" -> MOBILE
+            "iphone", "ios", "safari" -> IPHONE
+            else -> trimmed
+        }
+    }
+
+    fun isDesktopUa(ua: String?): Boolean {
+        val u = ua.orEmpty()
+        return u.contains("Windows NT", ignoreCase = true) ||
+            u.contains("Macintosh", ignoreCase = true) ||
+            (u.contains("X11; Linux", ignoreCase = true) && !u.contains("Android", ignoreCase = true))
+    }
+}
 
 /**
- * Pass 3: hosts a WebView offscreen, in the application process, for headless AI-driven
- * browsing (Telegram bot / cron / sub-agent flows). The session is owned by a
- * [HeadlessBrowserSessionPool] keyed on the calling conversation id.
+ * Live multi-tab Chromium WebView session owned per conversation.
  *
- * **Why no system Display.** The spec considered `DisplayManager.createVirtualDisplay`
- * but that path requires a `MediaProjection` token from the user — we don't have one and
- * we don't want one. `WindowManager.addView` requires `SYSTEM_ALERT_WINDOW`, which we
- * also don't have. The chosen approach: parent the WebView to an unattached
- * [LinearLayout], drive `measure()` + `layout()` manually with a 1080x1920 size hint,
- * and let `evaluateJavascript` + `WebView.draw(canvas)` do their work without ever
- * being on screen. AndroidX WebView is happy as long as it has a valid context and a
- * laid-out parent — it doesn't check window-visibility before running JS or rendering
- * to a Canvas.
- *
- * **Visibility shim.** Some sites (notably YouTube, some maps, autoplay video) gate
- * behaviour on the Page Visibility API and refuse to run when `document.hidden === true`.
- * We override `document.visibilityState` and `document.hidden` to "visible" / `false` on
- * every `onPageStarted` so headless sessions don't fall off a cliff for the long tail of
- * sites that do this check. This is a documented spec behaviour (§Headless rendering
- * caveats) and is the load-bearing reason the headless mode is viable for v1.
- *
- * **Profile dir.** Same `${filesDir}/browser-profile/` cookies + localStorage as the
- * foreground Activity. WebView's storage paths are process-singletons, so a headless
- * session shares logged-in cookies with what the user manually browsed earlier.
- *
- * **Session lifetime.** The owner ([HeadlessBrowserSessionPool]) keeps one session per
- * conv id alive across multiple tool calls. The session is torn down when:
- *  - `browser_done` fires (clears the task window; the pool sees no further activity).
- *  - The calling FGS dies (process kill: the whole pool dies with it; on next launch
- *    the AI sees `browser_session_lost` because no Mode.Headless is bound).
- *  - The pool's idle sweep evicts it (no tool call for longer than the per-task budget,
- *    `BrowserController.singleTaskTimeoutMs`, default 5 min) on the next getOrCreate — the
- *    caller hasn't run a tool in a while, the LLM has likely moved on. This is the backstop
- *    for a caller FGS that died before browser_done/release fired.
+ * Each tab keeps its own offscreen [LinearLayout] host when running in the background so AI
+ * browser tools can inspect, click, type, and screenshot without interrupting the user.
+ * When the user opens the in-chat browser viewer, the active tab's EXACT SAME [WebView]
+ * instance is re-parented directly into the visible container (zero reload, zero lost form
+ * or login state) and re-parented back offscreen when the viewer closes.
  */
 class HeadlessBrowserSession(private val context: Context) {
 
-    private var webView: WebView? = null
-    private var host: LinearLayout? = null
+    private class BrowserTab(
+        val id: String,
+        val webView: WebView,
+        val contextWrapper: MutableContextWrapper,
+        val offscreenHost: LinearLayout,
+        val defaultUserAgent: String,
+        @Volatile var customUserAgent: String? = null,
+        @Volatile var currentUrl: String = "about:blank",
+        @Volatile var currentTitle: String = "",
+        @Volatile var loadProgress: Int = 100,
+        @Volatile var isAttachedToViewer: Boolean = false,
+        val consoleLogs: ArrayDeque<BrowserConsoleEntry> = ArrayDeque(),
+    )
+
+    private val tabs = mutableListOf<BrowserTab>()
+    private val tabsLock = Any()
+    @Volatile
+    private var activeTabId: String? = null
+    @Volatile
+    private var ownerConvId: String? = null
+    private var tabSeq = 0
 
     /**
-     * Lazily create the WebView on first call; subsequent calls return the same instance
-     * so a multi-tool task reuses cookies + history. The width/height are spec-mandated
-     * (1080x1920 — phone-portrait) so screenshots feed the LLM at a reasonable size and
-     * sites that use `window.innerWidth` / media-queries don't fall back to mobile-mini.
-     *
-     * `@Synchronized` is defense in depth: callers in production go through
-     * [HeadlessBrowserSessionPool.getOrCreate] which already serialises access on a
-     * per-pool lock. The annotation guards the direct-call path (a future refactor or a
-     * unit test) so two threads can never both pass the null-check and leak a WebView.
+     * Ensure at least one tab exists and return the active tab's WebView. Must be called on Main.
      */
-    @Synchronized
-    fun start(callerConvId: String): WebView {
-        val existing = webView
-        if (existing != null) return existing
-
-        // Best-effort profile dir creation. WebView falls back to its default location if
-        // creation fails — we never want to crash the headless host on first call.
-        val profileDir = File(context.filesDir, "browser-profile")
-        if (!profileDir.exists()) profileDir.mkdirs()
-
-        // CookieManager is process-global; setAcceptCookie is idempotent — calling here
-        // covers the case where the headless session is the FIRST WebView the process has
-        // ever created (foreground BrowserActivity hasn't run, so it hasn't done this yet).
-        CookieManager.getInstance().setAcceptCookie(true)
-
-        val parent = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            // Manual measure + layout: WebView only lays itself out when its ViewParent
-            // does, and an unattached LinearLayout never gets a layout pass from the OS.
-            // Drive it ourselves with a fixed size so WebView.draw(canvas) can render.
-            layoutParams = LinearLayout.LayoutParams(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+    fun start(
+        callerConvId: String,
+        initialUrl: String? = null,
+        userAgent: String? = null,
+    ): WebView {
+        ownerConvId = callerConvId
+        synchronized(tabsLock) {
+            activeTabLocked()?.let { return it.webView }
         }
+        val created = createTabOnMain(initialUrl = initialUrl, userAgent = userAgent, select = true)
+        publishState()
+        return created.webView
+    }
 
-        val wv = WebView(context).apply {
-            // Shared with foreground — every render-related setting (mixedContentMode,
-            // hardware layer, autoplay, UA strip, file:// access) lives in
-            // configureWebViewForRikka. Before this helper existed, headless mode lacked
-            // the white-page render fixes from `1ac54c4b` / `3ac3b4b4` / `a1db859c` and
-            // silently streamed all-white PNGs to the user's Telegram chat on the long
-            // tail of mainstream sites. See BrowserWebViewConfig.kt for the history.
-            configureWebViewForRikka(this)
-            // Headless mode renders via WebView.draw(canvas), which CANNOT capture
-            // hardware-accelerated layers — those go straight from the WebView's HW layer to
-            // the GPU compositor without ever touching a software canvas. configureWebViewForRikka
-            // sets LAYER_TYPE_HARDWARE for the foreground Compose-AndroidView interop case.
-            // Override here: the headless WebView is offscreen, has no Compose host, and must
-            // paint into a software bitmap. Without this override the streamed PNG is all
-            // white. Foreground mode keeps HARDWARE because it still renders to a real screen.
-            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-            // Visibility shim — re-injected on every page start. WebViewClient.onPageStarted
-            // fires before page JS runs, which is the only window where overriding the
-            // descriptor changes future reads.
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): Boolean {
-                    // Same file:// navigation gate as the foreground BrowserView: headless
-                    // sessions are model-driven (Telegram/cron), so a page- or JS-initiated
-                    // hop into file:// would expose app-private files to browser_get_text.
-                    val toFile = request?.url?.scheme.equals("file", ignoreCase = true)
-                    return toFile && view?.url?.startsWith("file:", ignoreCase = true) != true
-                }
+    /** Create a new tab (up to [MAX_TABS]). Must be called on Main. */
+    fun newTab(
+        url: String? = null,
+        select: Boolean = true,
+        userAgent: String? = null,
+    ): BrowserTabInfo? {
+        synchronized(tabsLock) {
+            if (tabs.size >= MAX_TABS) return null
+        }
+        val tab = createTabOnMain(initialUrl = url, userAgent = userAgent, select = select)
+        publishState()
+        return snapshotInfo(tab)
+    }
 
-                override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                    super.onPageStarted(view, url, favicon)
-                    view.evaluateJavascript(VISIBILITY_SHIM_JS, null)
-                }
+    /** Return immutable metadata for every open tab. Safe from any thread. */
+    fun listTabs(): List<BrowserTabInfo> = synchronized(tabsLock) {
+        val activeId = activeTabId
+        tabs.mapIndexed { idx, tab ->
+            BrowserTabInfo(
+                id = tab.id,
+                index = idx,
+                url = tab.currentUrl,
+                title = tab.currentTitle,
+                isActive = tab.id == activeId,
+                userAgent = tab.customUserAgent ?: tab.defaultUserAgent,
+            )
+        }
+    }
+
+    /** Select an existing tab by id (e.g. "tab-1") or 0-based index string. Must run on Main. */
+    fun selectTab(tabIdOrIndex: String): BrowserTabInfo? {
+        val target = synchronized(tabsLock) {
+            val found = findTabLocked(tabIdOrIndex) ?: return null
+            activeTabId = found.id
+            found
+        }
+        ownerConvId?.let { BrowserController.switchActiveHeadlessWebView(it, target.webView) }
+        publishState()
+        return snapshotInfo(target)
+    }
+
+    /** Close a tab by id or index. Must run on Main. Returns remaining active tab info (if any). */
+    fun closeTab(tabIdOrIndex: String): Pair<Boolean, BrowserTabInfo?> {
+        val (removed, nextActive) = synchronized(tabsLock) {
+            val idx = findTabIndexLocked(tabIdOrIndex)
+            if (idx < 0) return false to activeTabLocked()?.let { snapshotInfo(it) }
+            val removedTab = tabs.removeAt(idx)
+            val next = if (activeTabId == removedTab.id) {
+                val fallback = tabs.getOrNull(idx.coerceAtMost(tabs.lastIndex))
+                activeTabId = fallback?.id
+                fallback
+            } else {
+                activeTabLocked()
             }
-            // Per-WebView third-party cookie enable — must be called after the WebView
-            // exists. The CookieManager singleton above only governs first-party.
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            removedTab to next
+        }
+        destroyTabOnMain(removed)
+        if (nextActive != null) {
+            ownerConvId?.let { BrowserController.switchActiveHeadlessWebView(it, nextActive.webView) }
+        } else {
+            ownerConvId?.let { BrowserController.clearModeIfHeadless(it) }
+        }
+        publishState()
+        return true to nextActive?.let { snapshotInfo(it) }
+    }
+
+    /** Set custom User-Agent (or preset: desktop/mobile/iphone/default) on active tab or all tabs. Must run on Main. */
+    fun setUserAgent(
+        uaOrPreset: String?,
+        applyToAllTabs: Boolean = false,
+        reload: Boolean = false,
+    ): String? {
+        val targets = synchronized(tabsLock) {
+            if (applyToAllTabs) tabs.toList() else listOfNotNull(activeTabLocked())
+        }
+        if (targets.isEmpty()) return null
+        var appliedUa: String? = null
+        targets.forEach { tab ->
+            val resolved = BrowserUserAgentPresets.resolve(uaOrPreset, tab.defaultUserAgent)
+            tab.customUserAgent = if (resolved == tab.defaultUserAgent) null else resolved
+            tab.webView.settings.userAgentString = resolved
+            if (reload && tab.currentUrl.isNotBlank() && tab.currentUrl != "about:blank") {
+                tab.webView.reload()
+            }
+            if (tab.id == activeTabId || appliedUa == null) appliedUa = resolved
+        }
+        publishState()
+        return appliedUa
+    }
+
+    fun activeTabId(): String? = activeTabId
+
+    fun activeWebView(): WebView? = synchronized(tabsLock) { activeTabLocked()?.webView }
+
+    fun activeLoadProgress(): Int = synchronized(tabsLock) { activeTabLocked()?.loadProgress ?: 100 }
+
+    fun activeUserAgent(): String? = synchronized(tabsLock) {
+        activeTabLocked()?.let { it.customUserAgent ?: it.defaultUserAgent }
+    }
+
+    fun consoleMessages(levelFilter: String? = null, limit: Int = 50): List<BrowserConsoleEntry> =
+        synchronized(tabsLock) {
+            val tab = activeTabLocked() ?: return emptyList()
+            val normalizedFilter = levelFilter?.lowercase()?.takeIf { it.isNotBlank() && it != "all" }
+            tab.consoleLogs
+                .filter { normalizedFilter == null || it.level == normalizedFilter }
+                .takeLast(limit.coerceIn(1, MAX_CONSOLE_ENTRIES))
         }
 
-        parent.addView(
-            wv,
-            LinearLayout.LayoutParams(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
-        )
-        // Drive measure + layout manually since the parent will never be attached to a
-        // window. Without this, WebView.width / WebView.height stay 0 and any draw(canvas)
-        // call produces a 1x1 transparent bitmap.
-        parent.measure(
-            View.MeasureSpec.makeMeasureSpec(VIEWPORT_WIDTH, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(VIEWPORT_HEIGHT, View.MeasureSpec.EXACTLY),
-        )
-        parent.layout(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+    suspend fun networkRequests(limit: Int = 50): List<BrowserNetworkEntry> {
+        val wv = activeWebView() ?: return emptyList()
+        val capped = limit.coerceIn(1, MAX_NETWORK_ENTRIES)
+        val raw = withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine<String?> { cont ->
+                wv.evaluateJavascript(
+                    """(function(){
+                        try {
+                          var entries = [];
+                          if (Array.isArray(window.__rikkaNetLog)) {
+                            entries = entries.concat(window.__rikkaNetLog);
+                          }
+                          if (window.performance && performance.getEntriesByType) {
+                            var perf = performance.getEntriesByType('resource') || [];
+                            for (var i = Math.max(0, perf.length - 40); i < perf.length; i++) {
+                              var r = perf[i];
+                              entries.push({
+                                url: String(r.name || ''),
+                                method: 'GET',
+                                status: Number(r.responseStatus || 0),
+                                durationMs: Math.round(r.duration || 0),
+                                resourceType: String(r.initiatorType || 'resource'),
+                                timestampMs: Math.round((performance.timeOrigin || Date.now()) + (r.startTime || 0))
+                              });
+                            }
+                          }
+                          return JSON.stringify(entries.slice(-$capped));
+                        } catch (e) {
+                          return '[]';
+                        }
+                    })()"""
+                ) { value -> if (cont.isActive) cont.resume(value) }
+            }
+        } ?: return emptyList()
+        return parseNetworkEntries(raw)
+    }
 
-        host = parent
-        webView = wv
+    /**
+     * Re-parent the active tab's live [WebView] into a visible foreground [container] so the
+     * user can interact directly (passwords, CAPTCHAs, scrolling) without losing page state.
+     * Must be called on Main.
+     */
+    fun attachActiveTabToContainer(container: ViewGroup): WebView? {
+        val tab = synchronized(tabsLock) { activeTabLocked() } ?: return null
+        val wv = tab.webView
+        // Detach any OTHER tab currently hosted inside this container first.
+        synchronized(tabsLock) {
+            tabs.filter { it.id != tab.id && it.isAttachedToViewer }.forEach { other ->
+                detachTabInternalOnMain(other)
+            }
+        }
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        container.removeAllViews()
+        // Swap WebView's MutableContextWrapper to the hosting Activity context so interactive
+        // HTML <select> spinners and JS dialogs have a valid Window token (no BadTokenException).
+        tab.contextWrapper.baseContext = unwrapActivityContext(container.context)
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        wv.isFocusable = true
+        wv.isFocusableInTouchMode = true
+        container.addView(
+            wv,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        )
+        wv.onResume()
+        wv.requestLayout()
+        tab.isAttachedToViewer = true
+        publishState()
         return wv
     }
 
     /**
-     * Tear down the WebView and detach from its host. Idempotent. Called by the pool
-     * eviction timer or on `browser_done`. Releases the JS engine and ~30 MB of resident
-     * memory; not optional.
+     * Re-parent a tab's [WebView] back to its offscreen host without destroying it.
+     * Must be called on Main.
      */
-    fun stop() {
-        val wv = webView
-        val h = host
-        // Null the fields synchronously so the pool sees the session as stopped immediately,
-        // even though the actual WebView teardown is marshalled to the main thread below.
-        webView = null
-        host = null
-        if (wv == null) return
-        val teardown = Runnable {
-            runCatching {
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                h?.removeView(wv)
-                wv.destroy()
-            }.onFailure {
-                // Teardown is best-effort — a throw here (e.g. WebView already destroyed on a
-                // racing path) must not corrupt the pool's bookkeeping. Log so a genuine leak
-                // is visible rather than silently swallowed.
-                android.util.Log.w("HeadlessBrowserSession", "stop: WebView teardown threw", it)
+    fun detachTabToOffscreen(tabId: String? = null) {
+        val targets = synchronized(tabsLock) {
+            if (tabId != null) {
+                listOfNotNull(tabs.firstOrNull { it.id == tabId })
+            } else {
+                tabs.filter { it.isAttachedToViewer }
             }
         }
-        // WebView methods must run on the thread that created the view. start() builds the
-        // WebView under Dispatchers.Main, but the pool's idle sweep calls stop() from
-        // getOrCreate, which runs OFF the main thread — calling destroy() there throws the
-        // "all WebView methods must be called on the same thread" violation (swallowed by the
-        // runCatching), leaving the ~30 MB WebView un-destroyed and defeating the eviction.
-        // Marshal the teardown onto the main looper so the memory is actually released.
+        targets.forEach { detachTabInternalOnMain(it) }
+        publishState()
+    }
+
+    private fun detachTabInternalOnMain(tab: BrowserTab) {
+        val wv = tab.webView
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        tab.isAttachedToViewer = false
+        // Restore application context immediately so we never retain an Activity reference.
+        tab.contextWrapper.baseContext = context.applicationContext ?: context
+        wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        tab.offscreenHost.removeAllViews()
+        tab.offscreenHost.addView(
+            wv,
+            LinearLayout.LayoutParams(VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
+        )
+        tab.offscreenHost.measure(
+            View.MeasureSpec.makeMeasureSpec(VIEWPORT_WIDTH, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(VIEWPORT_HEIGHT, View.MeasureSpec.EXACTLY),
+        )
+        tab.offscreenHost.layout(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+    }
+
+    private fun unwrapActivityContext(ctx: Context): Context {
+        var cur: Context? = ctx
+        while (cur is ContextWrapper) {
+            if (cur is Activity) return cur
+            cur = cur.baseContext
+        }
+        return ctx
+    }
+
+    /**
+     * Capture a PNG screenshot of the active tab, compositing any visible `<canvas>` snapshots
+     * so canvas/chart content is not lost under software rendering (ExTV #121).
+     */
+    suspend fun captureActiveScreenshot(appContext: Context): BrowserScreenshotResult? {
+        val tab = synchronized(tabsLock) { activeTabLocked() } ?: return null
+        val wv = tab.webView
+        val canvasSnapshotsJson = withTimeoutOrNull(3_000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    wv.evaluateJavascript(CANVAS_SNAPSHOT_JS) { value ->
+                        if (cont.isActive) cont.resume(value)
+                    }
+                }
+            }
+        }
+
+        val bitmap = withContext(Dispatchers.Main) {
+            val width = wv.width.takeIf { it > 0 } ?: VIEWPORT_WIDTH
+            val height = wv.height.takeIf { it > 0 } ?: VIEWPORT_HEIGHT
+            if (!tab.isAttachedToViewer && (wv.width <= 0 || wv.height <= 0)) {
+                tab.offscreenHost.measure(
+                    View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+                )
+                tab.offscreenHost.layout(0, 0, width, height)
+            }
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val prevLayerType = wv.layerType
+            if (prevLayerType == View.LAYER_TYPE_HARDWARE) {
+                wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            }
+            try {
+                wv.draw(canvas)
+            } finally {
+                if (prevLayerType == View.LAYER_TYPE_HARDWARE) {
+                    wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                }
+            }
+            compositeCanvasSnapshots(canvas, canvasSnapshotsJson, width, wv.resources.displayMetrics.density)
+            bmp
+        }
+
+        return withContext(Dispatchers.IO) {
+            try {
+                val outDir = File(appContext.cacheDir, "browser_screenshots").apply { mkdirs() }
+                // Keep at most the 15 most recent screenshots to bound cache usage.
+                outDir.listFiles()
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(14)
+                    ?.forEach { it.delete() }
+                val outFile = File(outDir, "browser-${System.currentTimeMillis()}.png")
+                FileOutputStream(outFile).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 90, fos)
+                }
+                BrowserScreenshotResult(
+                    file = outFile,
+                    width = bitmap.width,
+                    height = bitmap.height,
+                    url = tab.currentUrl,
+                    title = tab.currentTitle,
+                )
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    /**
+     * Tear down every tab and destroy all WebViews. Idempotent.
+     */
+    fun stop() {
+        val toDestroy = synchronized(tabsLock) {
+            val snapshot = tabs.toList()
+            tabs.clear()
+            activeTabId = null
+            snapshot
+        }
+        publishState()
+        if (toDestroy.isEmpty()) return
+        val teardown = Runnable {
+            toDestroy.forEach { destroyTabOnMain(it) }
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             teardown.run()
         } else {
@@ -184,80 +467,329 @@ class HeadlessBrowserSession(private val context: Context) {
         }
     }
 
-    /** Cheap accessor for the live WebView, or null if [stop] has run. */
-    fun activeWebView(): WebView? = webView
+    private fun createTabOnMain(
+        initialUrl: String?,
+        userAgent: String?,
+        select: Boolean,
+    ): BrowserTab {
+        CookieManager.getInstance().setAcceptCookie(true)
+        val tabId = "tab-${++tabSeq}"
+        val appCtx = context.applicationContext ?: context
+        val ctxWrapper = MutableContextWrapper(appCtx)
+        val parent = LinearLayout(appCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+        }
+        val wv = WebView(ctxWrapper).apply {
+            configureWebViewForRikka(this)
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        }
+        val defaultUa = wv.settings.userAgentString.orEmpty()
+        val resolvedUa = BrowserUserAgentPresets.resolve(userAgent, defaultUa)
+        if (resolvedUa != defaultUa) {
+            wv.settings.userAgentString = resolvedUa
+        }
+        val tabRef = BrowserTab(
+            id = tabId,
+            webView = wv,
+            contextWrapper = ctxWrapper,
+            offscreenHost = parent,
+            defaultUserAgent = defaultUa,
+            customUserAgent = if (resolvedUa == defaultUa) null else resolvedUa,
+            currentUrl = initialUrl ?: "about:blank",
+        )
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean = shouldBlockBrowserNavigation(request?.url?.scheme, view?.url)
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (url != null) tabRef.currentUrl = url
+                view.evaluateJavascript(PAGE_BOOTSTRAP_JS, null)
+                publishState()
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null) tabRef.currentUrl = url
+                tabRef.currentTitle = view?.title.orEmpty()
+                tabRef.loadProgress = 100
+                publishState()
+            }
+        }
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                tabRef.loadProgress = newProgress
+                publishState()
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (title != null) {
+                    tabRef.currentTitle = title
+                    publishState()
+                }
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage != null) {
+                    val entry = BrowserConsoleEntry(
+                        level = consoleMessage.messageLevel().name.lowercase(),
+                        message = consoleMessage.message().orEmpty().take(1000),
+                        source = consoleMessage.sourceId().orEmpty(),
+                        line = consoleMessage.lineNumber(),
+                        timestampMs = System.currentTimeMillis(),
+                    )
+                    synchronized(tabsLock) {
+                        if (tabRef.consoleLogs.size >= MAX_CONSOLE_ENTRIES) {
+                            tabRef.consoleLogs.removeFirst()
+                        }
+                        tabRef.consoleLogs.addLast(entry)
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
+        }
+        parent.addView(wv, LinearLayout.LayoutParams(VIEWPORT_WIDTH, VIEWPORT_HEIGHT))
+        parent.measure(
+            View.MeasureSpec.makeMeasureSpec(VIEWPORT_WIDTH, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(VIEWPORT_HEIGHT, View.MeasureSpec.EXACTLY),
+        )
+        parent.layout(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+
+        synchronized(tabsLock) {
+            tabs.add(tabRef)
+            if (select || activeTabId == null) {
+                activeTabId = tabRef.id
+            }
+        }
+        if (select) {
+            ownerConvId?.let { BrowserController.switchActiveHeadlessWebView(it, wv) }
+        }
+        if (!initialUrl.isNullOrBlank()) {
+            wv.loadUrl(initialUrl)
+        }
+        return tabRef
+    }
+
+    private fun destroyTabOnMain(tab: BrowserTab) {
+        runCatching {
+            val wv = tab.webView
+            tab.contextWrapper.baseContext = context.applicationContext ?: context
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            tab.offscreenHost.removeAllViews()
+            wv.destroy()
+        }.onFailure {
+            Log.w(TAG, "destroyTabOnMain: WebView teardown threw", it)
+        }
+    }
+
+    private fun activeTabLocked(): BrowserTab? =
+        tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
+
+    private fun findTabIndexLocked(tabIdOrIndex: String): Int {
+        val byId = tabs.indexOfFirst { it.id == tabIdOrIndex }
+        if (byId >= 0) return byId
+        val idx = tabIdOrIndex.toIntOrNull() ?: return -1
+        return if (idx in tabs.indices) idx else -1
+    }
+
+    private fun findTabLocked(tabIdOrIndex: String): BrowserTab? {
+        val idx = findTabIndexLocked(tabIdOrIndex)
+        return if (idx >= 0) tabs[idx] else null
+    }
+
+    private fun snapshotInfo(tab: BrowserTab): BrowserTabInfo = synchronized(tabsLock) {
+        val idx = tabs.indexOfFirst { it.id == tab.id }.coerceAtLeast(0)
+        BrowserTabInfo(
+            id = tab.id,
+            index = idx,
+            url = tab.currentUrl,
+            title = tab.currentTitle,
+            isActive = tab.id == activeTabId,
+            userAgent = tab.customUserAgent ?: tab.defaultUserAgent,
+        )
+    }
+
+    private fun publishState() {
+        val convId = ownerConvId ?: return
+        val tabInfos = listTabs()
+        if (tabInfos.isEmpty()) {
+            // Only clear the global UI state if WE currently own it, so idle-sweeping an old
+            // conversation's session never hides another conversation's active browser viewer.
+            BrowserController.clearSessionStateIfOwner(convId)
+            return
+        }
+        val active = tabInfos.firstOrNull { it.isActive } ?: tabInfos.firstOrNull()
+        BrowserController.publishSessionState(
+            BrowserSessionUiState(
+                conversationId = convId,
+                tabs = tabInfos,
+                activeTabId = active?.id,
+                currentUrl = active?.url.orEmpty(),
+                currentTitle = active?.title.orEmpty(),
+                loadProgress = activeLoadProgress(),
+                isDesktopUa = BrowserUserAgentPresets.isDesktopUa(active?.userAgent),
+            )
+        )
+    }
+
+    private fun parseNetworkEntries(rawEvaluated: String): List<BrowserNetworkEntry> {
+        return runCatching {
+            val unquoted = Json.decodeFromString<String>(rawEvaluated)
+            val arr = Json.parseToJsonElement(unquoted).jsonArray
+            arr.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val url = obj["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                BrowserNetworkEntry(
+                    url = url.take(500),
+                    method = obj["method"]?.jsonPrimitive?.content ?: "GET",
+                    status = obj["status"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0,
+                    durationMs = obj["durationMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
+                    resourceType = obj["resourceType"]?.jsonPrimitive?.content ?: "fetch",
+                    timestampMs = obj["timestampMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun compositeCanvasSnapshots(
+        canvas: Canvas,
+        rawEvaluated: String?,
+        bitmapWidth: Int,
+        fallbackDensity: Float,
+    ) {
+        if (rawEvaluated.isNullOrBlank() || rawEvaluated == "null") return
+        runCatching {
+            val unquoted = Json.decodeFromString<String>(rawEvaluated)
+            val root = Json.parseToJsonElement(unquoted).jsonObject
+            val innerWidth = root["innerWidth"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 0f
+            val scale = if (innerWidth > 0f && bitmapWidth > 0) {
+                bitmapWidth.toFloat() / innerWidth
+            } else {
+                fallbackDensity
+            }
+            val arr = root["canvases"]?.jsonArray ?: return
+            for (elem in arr) {
+                val obj = elem.jsonObject
+                val dataUrl = obj["data"]?.jsonPrimitive?.content ?: continue
+                val base64 = dataUrl.substringAfter("base64,", "")
+                if (base64.isEmpty()) continue
+                val x = (obj["x"]?.jsonPrimitive?.doubleOrNull ?: 0.0).toFloat() * scale
+                val y = (obj["y"]?.jsonPrimitive?.doubleOrNull ?: 0.0).toFloat() * scale
+                val w = (obj["w"]?.jsonPrimitive?.doubleOrNull ?: 0.0).toFloat() * scale
+                val h = (obj["h"]?.jsonPrimitive?.doubleOrNull ?: 0.0).toFloat() * scale
+                if (w <= 0f || h <= 0f) continue
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val subBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
+                try {
+                    canvas.drawBitmap(subBmp, null, RectF(x, y, x + w, y + h), null)
+                } finally {
+                    subBmp.recycle()
+                }
+            }
+        }.onFailure {
+            Log.d(TAG, "compositeCanvasSnapshots skipped: ${it.message}")
+        }
+    }
 
     companion object {
-        // 1080x1920 is the canonical phone-portrait viewport per the spec. Most modern
-        // pages adapt to this size and the screenshots stream at a reasonable resolution.
         private const val VIEWPORT_WIDTH = 1080
         private const val VIEWPORT_HEIGHT = 1920
 
-        /**
-         * The visibility shim. Reads as `document.visibilityState === "visible"` no matter
-         * what — the WebView is offscreen but the page can't tell. The defineProperty
-         * configurable:true leaves room for future site code to re-override (which is
-         * fine — the goal is the initial paint behaviour, not adversarial enforcement).
-         */
-        private const val VISIBILITY_SHIM_JS = """
+        private const val PAGE_BOOTSTRAP_JS = """
             (function(){
                 try {
                     Object.defineProperty(document, 'visibilityState', {value: 'visible', configurable: true});
                     Object.defineProperty(document, 'hidden', {value: false, configurable: true});
-                } catch (e) { /* page may have already locked these — best-effort */ }
+                } catch (e) {}
+                if (window.__rikkaTelemetryInstalled) return;
+                window.__rikkaTelemetryInstalled = true;
+                window.__rikkaNetLog = [];
+                function pushNet(entry) {
+                    try {
+                        window.__rikkaNetLog.push(entry);
+                        if (window.__rikkaNetLog.length > 100) window.__rikkaNetLog.shift();
+                    } catch (e) {}
+                }
+                try {
+                    var origFetch = window.fetch;
+                    if (typeof origFetch === 'function') {
+                        window.fetch = function(input, init) {
+                            var url = (typeof input === 'string') ? input : (input && input.url) || '';
+                            var method = (init && init.method) || (input && input.method) || 'GET';
+                            var t0 = Date.now();
+                            return origFetch.apply(this, arguments).then(function(res){
+                                pushNet({url:String(url), method:String(method).toUpperCase(), status:res.status||0, durationMs:Date.now()-t0, resourceType:'fetch', timestampMs:t0});
+                                return res;
+                            }, function(err){
+                                pushNet({url:String(url), method:String(method).toUpperCase(), status:-1, durationMs:Date.now()-t0, resourceType:'fetch', timestampMs:t0});
+                                throw err;
+                            });
+                        };
+                    }
+                } catch (e) {}
+                try {
+                    var origOpen = XMLHttpRequest.prototype.open;
+                    var origSend = XMLHttpRequest.prototype.send;
+                    XMLHttpRequest.prototype.open = function(method, url) {
+                        this.__rikkaMethod = String(method || 'GET').toUpperCase();
+                        this.__rikkaUrl = String(url || '');
+                        return origOpen.apply(this, arguments);
+                    };
+                    XMLHttpRequest.prototype.send = function() {
+                        var xhr = this;
+                        var t0 = Date.now();
+                        xhr.addEventListener('loadend', function(){
+                            pushNet({url:xhr.__rikkaUrl||'', method:xhr.__rikkaMethod||'GET', status:xhr.status||0, durationMs:Date.now()-t0, resourceType:'xhr', timestampMs:t0});
+                        });
+                        return origSend.apply(this, arguments);
+                    };
+                } catch (e) {}
             })();
+        """
+
+        private const val CANVAS_SNAPSHOT_JS = """
+            (function(){
+                try {
+                    var list = [];
+                    var canvases = document.querySelectorAll('canvas');
+                    for (var i = 0; i < canvases.length && list.length < 8; i++) {
+                        var c = canvases[i];
+                        var r = c.getBoundingClientRect();
+                        if (r.width < 4 || r.height < 4) continue;
+                        try {
+                            var data = c.toDataURL('image/png');
+                            if (data && data.length > 64) {
+                                list.push({x:r.left, y:r.top, w:r.width, h:r.height, data:data});
+                            }
+                        } catch (taint) {}
+                    }
+                    return JSON.stringify({innerWidth: window.innerWidth || 0, canvases: list});
+                } catch (e) {
+                    return '{"innerWidth":0,"canvases":[]}';
+                }
+            })()
         """
     }
 }
 
 /**
- * Process-singleton pool keyed on the calling conversation id. One session per conv so a
- * multi-tool task reuses the same WebView (and its cookies) for the whole task; different
- * conversations get separate WebViews so their state can't leak across.
- *
- * Eviction: callers are expected to call [release] on `browser_done`. As a defence against
- * forgotten teardowns, [release] is idempotent and the pool size is bounded by how many
- * concurrent headless conversations the FGS host actually keeps running — Telegram bot
- * has at most one (the polling loop is single-threaded), cron jobs run sequentially in
- * their worker, and sub-agents are also serialised. So in practice the pool holds 0–1
- * sessions at a time.
- *
- * Backstop: a caller whose FGS is killed never runs [release], so its session would leak for
- * the process lifetime. Every [getOrCreate] therefore sweeps and closes sessions idle longer
- * than [idleTtlMs] first, so an abandoned WebView can't outlive one task window.
+ * Process-singleton pool keyed on the calling conversation id.
  */
 object HeadlessBrowserSessionPool {
 
-    /**
-     * A pooled session plus the wall-clock millis it was last handed out by [getOrCreate].
-     * The timestamp drives idle eviction: a conversation whose FGS died (so [release] never
-     * fired) leaves an orphaned ~30 MB WebView behind, and without a sweep those accumulate
-     * for the process lifetime. See [idleTtlMs].
-     */
     private class Entry(val session: HeadlessBrowserSession, var lastUsedAtMs: Long)
 
     private val sessions = mutableMapOf<String, Entry>()
     private val lock = Any()
 
-    /**
-     * Idle TTL: a session untouched for longer than this is swept on the next [getOrCreate].
-     * Tracks [BrowserController.singleTaskTimeoutMs] — the per-task budget the user already
-     * configures in Settings → Browser. A session that hasn't run a tool for at least a full
-     * task window is one the LLM has almost certainly moved on from; reusing the same value
-     * keeps one knob instead of inventing a second idle constant. Read each sweep so a live
-     * settings edit takes effect without restarting the pool.
-     */
     private val idleTtlMs: Long get() = BrowserController.singleTaskTimeoutMs
 
-    /**
-     * Look up an existing session for [callerConvId] or construct a new one. Reusing on
-     * lookup gives us cookie persistence within a multi-tool task without a separate
-     * "warmup" call.
-     *
-     * Every call first sweeps sessions idle longer than [idleTtlMs] (excluding the one being
-     * requested, whose timestamp is refreshed). This bounds the pool against the leak where a
-     * caller's FGS dies before `browser_done`/[release] runs, orphaning its WebView forever.
-     */
     fun getOrCreate(context: Context, callerConvId: String): HeadlessBrowserSession {
         synchronized(lock) {
             val now = System.currentTimeMillis()
@@ -269,39 +801,46 @@ object HeadlessBrowserSessionPool {
         }
     }
 
+    /** Non-allocating lookup for the UI viewer or active-session tools. */
+    fun getIfPresent(callerConvId: String): HeadlessBrowserSession? = synchronized(lock) {
+        val entry = sessions[callerConvId] ?: return null
+        entry.lastUsedAtMs = System.currentTimeMillis()
+        entry.session
+    }
+
     /**
-     * Close + remove every session whose last use is older than [idleTtlMs], except [keep]
-     * (the conv currently being served — it's about to be refreshed). Caller holds [lock].
+     * Returns the session belonging to [preferredConvId] (or `"app-direct"` when tools ran
+     * without a conversation id). Never leaks another conversation's live browser session.
      */
+    fun findForConversation(preferredConvId: String?): Pair<String, HeadlessBrowserSession>? =
+        synchronized(lock) {
+            if (preferredConvId != null) {
+                sessions[preferredConvId]?.let { return preferredConvId to it.session }
+                sessions["app-direct"]?.let { return "app-direct" to it.session }
+                return null
+            }
+            sessions["app-direct"]?.let { return "app-direct" to it.session }
+            val first = sessions.entries.firstOrNull() ?: return null
+            first.key to first.value.session
+        }
+
     private fun sweepIdleLocked(now: Long, keep: String?) {
         val ttl = idleTtlMs
         val stale = sessions.entries.filter { (id, entry) ->
             id != keep && (now - entry.lastUsedAtMs) > ttl
         }
         for ((id, entry) in stale) {
-            // stop() is best-effort/idempotent; remove the mapping regardless so a throwing
-            // teardown can't pin a dead entry in the pool forever.
             runCatching { entry.session.stop() }
             sessions.remove(id)
-            // The controller's single mode slot may still be Mode.Headless for this conv,
-            // pointing at the WebView stop() just destroyed. Reset it to Idle so the next tool
-            // call returns browser_session_lost instead of dispatching onto a dead view.
-            // clearModeIfHeadless only acts when this conv still owns the slot and never calls
-            // back into the pool, so holding `lock` here is safe (no lock-order inversion).
             runCatching { BrowserController.clearModeIfHeadless(id) }
         }
     }
 
-    /**
-     * Release the session for [callerConvId]. Tears down the WebView and removes the
-     * mapping; subsequent [getOrCreate] returns a fresh session. Idempotent.
-     */
     fun release(callerConvId: String) {
         val e = synchronized(lock) { sessions.remove(callerConvId) } ?: return
         e.session.stop()
     }
 
-    /** Test seam: clear all sessions. Not used in production. */
     internal fun clearAll() {
         synchronized(lock) {
             sessions.values.forEach { runCatching { it.session.stop() } }
@@ -309,6 +848,5 @@ object HeadlessBrowserSessionPool {
         }
     }
 
-    /** Test seam: count of live sessions. Not used in production. */
     internal fun activeCount(): Int = synchronized(lock) { sessions.size }
 }

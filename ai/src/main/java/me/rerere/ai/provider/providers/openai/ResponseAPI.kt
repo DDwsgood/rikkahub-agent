@@ -55,6 +55,7 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.redactSecrets
@@ -279,7 +280,7 @@ class ResponseAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $id/$type $data")
+                logResponseContent(TAG) { "onEvent: $id/$type $data" }
                 if (data.trim() == "[DONE]") {
                     try {
                         sendChunks(decoder.accept(SseEvent(id = id, event = type, data = data)).chunks)

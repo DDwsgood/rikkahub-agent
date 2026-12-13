@@ -52,7 +52,7 @@ object SubAgentDefaults {
     const val MAX_LABEL_LENGTH = 60
     const val GLOBAL_CONCURRENCY_CAP = 30
     const val MIN_PER_ASSISTANT_CAP = 1
-    const val MAX_PER_ASSISTANT_CAP = 8
+    const val MAX_PER_ASSISTANT_CAP = 12
     const val REGISTRY_LRU_CAP = 50
 
     /** Default system prompt used when the assistant's per-sub-agent prompt is empty. */
@@ -88,6 +88,8 @@ data class SubAgentRequest(
     val timeoutSeconds: Int = SubAgentDefaults.DEFAULT_TIMEOUT_SECONDS,
     val maxTrips: Int = SubAgentDefaults.DEFAULT_MAX_TRIPS,
     val label: String? = null,
+    val explicitTimeout: Boolean = false,
+    val explicitMaxTrips: Boolean = false,
 )
 
 object SubAgentRequestValidator {
@@ -147,4 +149,10 @@ data class SubAgentProfile(
     val systemPrompt: String = "",
     val modelId: Uuid? = null,
     val enabled: Boolean = true,
+    /** Optional full Assistant profile to run this sub-agent as (inherits tools, skills, MCP, workspace, prompt). */
+    val assistantId: Uuid? = null,
+    /** Optional default timeout override (seconds) for this specialist profile. */
+    val defaultTimeoutSeconds: Int? = null,
+    /** Optional default max-trips override for this specialist profile. */
+    val defaultMaxTrips: Int? = null,
 )

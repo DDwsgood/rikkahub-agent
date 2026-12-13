@@ -44,13 +44,18 @@ class ChatCompletionsRequestMessageTest {
         includeHistoryReasoning: Boolean = true,
         includeOpenRouterReasoningDetails: Boolean = false,
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
+        reasoningReplayFormat: ReasoningReplayFormat = if (includeOpenRouterReasoningDetails) {
+            ReasoningReplayFormat.OPENROUTER_DETAILS
+        } else {
+            ReasoningReplayFormat.REASONING_CONTENT
+        },
     ): JsonArray {
         val method = ChatCompletionsAPI::class.java.getDeclaredMethod(
             "buildMessages",
             List::class.java,
             Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType,
+            ReasoningReplayFormat::class.java,
             List::class.java
         )
         method.isAccessible = true
@@ -59,7 +64,7 @@ class ChatCompletionsRequestMessageTest {
             messages,
             includeHistoryReasoning,
             false,
-            includeOpenRouterReasoningDetails,
+            reasoningReplayFormat,
             supportInputModalities
         ) as JsonArray
     }

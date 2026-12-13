@@ -164,6 +164,8 @@ fun subagentDispatchTool(
             val params = args.jsonObject
             val task = params["task"]?.jsonPrimitive?.contentOrNull
                 ?: return@Tool errEnv("invalid_task", "task is required")
+            val rawTimeout = params["timeout_seconds"]?.jsonPrimitive?.intOrNull
+            val rawMaxTrips = params["max_trips"]?.jsonPrimitive?.intOrNull
             val request = SubAgentRequest(
                 task = task,
                 modelId = params["model_id"]?.jsonPrimitive?.contentOrNull,
@@ -173,11 +175,11 @@ fun subagentDispatchTool(
                     ?.mapNotNull { it.jsonPrimitive.contentOrNull },
                 runInBackground = params["run_in_background"]?.jsonPrimitive?.booleanOrNull ?: false,
                 noResult = params["no_result"]?.jsonPrimitive?.booleanOrNull ?: false,
-                timeoutSeconds = params["timeout_seconds"]?.jsonPrimitive?.intOrNull
-                    ?: SubAgentDefaults.DEFAULT_TIMEOUT_SECONDS,
-                maxTrips = params["max_trips"]?.jsonPrimitive?.intOrNull
-                    ?: SubAgentDefaults.DEFAULT_MAX_TRIPS,
+                timeoutSeconds = rawTimeout ?: SubAgentDefaults.DEFAULT_TIMEOUT_SECONDS,
+                maxTrips = rawMaxTrips ?: SubAgentDefaults.DEFAULT_MAX_TRIPS,
                 label = params["label"]?.jsonPrimitive?.contentOrNull,
+                explicitTimeout = rawTimeout != null,
+                explicitMaxTrips = rawMaxTrips != null,
             )
             // The engine's recursion guard checks `HeadlessConversations.isHeadless(parentChatId)`
             // — if the calling conversation is itself headless (cron / sub-agent / workflow /

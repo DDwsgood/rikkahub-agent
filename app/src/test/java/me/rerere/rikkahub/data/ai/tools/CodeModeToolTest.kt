@@ -82,6 +82,12 @@ class CodeModeToolTest {
         assertTrue(prompt.contains("mcp__srv_git__list_repos"))
         assertFalse(prompt.contains("Battery details secret-desc"))
         assertFalse(prompt.contains("List git repos secret-desc"))
+        assertTrue(prompt.contains("async`/`await"))
+        assertTrue(prompt.contains("`TextEncoder`/`TextDecoder`"))
+        assertTrue(prompt.contains("`fetch` returns a Promise"))
+        assertTrue(prompt.contains("private/loopback/link-local"))
+        assertTrue(prompt.contains("No file/content URL or filesystem API exists"))
+        assertFalse(prompt.contains("do NOT use `async`/`await`"))
     }
 
     @Test
@@ -138,6 +144,69 @@ class CodeModeToolTest {
                 """callTool("send_sms", { to: "123", body: "hi" })""",
                 tools,
                 { false },
+            )
+        )
+    }
+
+    @Test
+    fun `execution wrapper preserves completion values, returns, and top-level await`() {
+        val expression = buildCodeModeExecutionScript("const x = 2; x + 1")
+        assertTrue(expression.contains("return eval(\"const x = 2; x + 1\")"))
+        assertTrue(expression.contains("status: \"fulfilled\""))
+
+        val functionBody = buildCodeModeExecutionScript("await sleep(1); return 42", "return outside function")
+        assertTrue(functionBody.contains("await sleep(1); return 42"))
+        assertFalse(functionBody.contains("return eval("))
+
+        val awaitedExpression = buildCodeModeExecutionScript("await Promise.resolve(42)", "await outside function")
+        assertTrue(awaitedExpression.contains("return (\nawait Promise.resolve(42)\n)"))
+
+        // Multi-statement top-level await and trailing-semicolon await expression
+        val multiStmtAwait = buildCodeModeExecutionScript(
+            "const r = await fetch(u); return await r.text();",
+            "expecting ';'",
+        )
+        assertFalse(multiStmtAwait.contains("return (\nconst r ="))
+        assertTrue(multiStmtAwait.contains("(async function() {\nconst r = await fetch(u); return await r.text();\n})()"))
+
+        val semiAwait = buildCodeModeExecutionScript("await sleep(10);", "expecting ';'")
+        assertTrue(semiAwait.contains("return (\nawait sleep(10)\n)"))
+
+        // Live probe-compile selector picks expression vs body cleanly
+        val selectedBody = selectCodeModeUserProgram("const x = await sleep(1); return x;") { candidate ->
+            candidate.startsWith("(async function() {\n")
+        }
+        assertEquals("(async function() {\nconst x = await sleep(1); return x;\n})()", selectedBody)
+    }
+
+    @Test
+    fun `static approval analyzer gates global fetch when enabled and respects web_fetch auto-approval`() {
+        val tools = mapOf(
+            "get_time_info" to dummyTool("get_time_info", approval = false),
+            "web_fetch" to dummyTool("web_fetch", approval = true),
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                code = """const r = await fetch("https://example.com"); return await r.text();""",
+                codemodeTools = tools,
+                isInnerToolAutoApproved = { false },
+                allowFetch = true,
+            )
+        )
+        assertFalse(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                code = """const r = await fetch("https://example.com"); return await r.text();""",
+                codemodeTools = tools,
+                isInnerToolAutoApproved = { it == "web_fetch" },
+                allowFetch = true,
+            )
+        )
+        assertFalse(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                code = """const x = 1 + 2; x""",
+                codemodeTools = tools,
+                isInnerToolAutoApproved = { false },
+                allowFetch = true,
             )
         )
     }

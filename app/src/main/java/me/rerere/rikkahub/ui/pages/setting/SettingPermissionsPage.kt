@@ -48,9 +48,30 @@ import me.rerere.rikkahub.ui.theme.CustomColors
  */
 @Composable
 fun SettingPermissionsPage() {
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    Scaffold(
+        topBar = {
+            LargeFlexibleTopAppBar(
+                title = { Text(stringResource(R.string.setting_page_permissions)) },
+                navigationIcon = { BackButton() },
+                scrollBehavior = scrollBehavior,
+                colors = CustomColors.topBarColors,
+            )
+        },
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = CustomColors.topBarColors.containerColor,
+    ) { innerPadding ->
+        SettingPermissionsContent(contentPadding = innerPadding)
+    }
+}
+
+@Composable
+internal fun SettingPermissionsContent(
+    contentPadding: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(0.dp),
+) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     var rows by remember(configuration) { mutableStateOf(PermissionInventory.build(context)) }
 
@@ -75,26 +96,14 @@ fun SettingPermissionsPage() {
 
     val grouped = rows.groupBy { it.group }
 
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_permissions)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .padding(innerPadding)
-                .padding(16.dp)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+    Column(
+        modifier = Modifier
+            .padding(contentPadding)
+            .padding(16.dp)
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
             Group.values().forEach { group ->
                 val rowsForGroup = grouped[group] ?: return@forEach
                 if (rowsForGroup.isEmpty()) return@forEach
@@ -142,7 +151,6 @@ fun SettingPermissionsPage() {
                 }
             }
         }
-    }
 }
 
 @Composable

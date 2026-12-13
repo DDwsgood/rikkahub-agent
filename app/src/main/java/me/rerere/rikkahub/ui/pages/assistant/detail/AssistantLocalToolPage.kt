@@ -99,7 +99,7 @@ fun AssistantLocalToolPage(id: String) {
 }
 
 @Composable
-private fun AssistantLocalToolContent(
+internal fun AssistantLocalToolContent(
     modifier: Modifier = Modifier,
     assistant: Assistant,
     onUpdate: (Assistant) -> Unit,

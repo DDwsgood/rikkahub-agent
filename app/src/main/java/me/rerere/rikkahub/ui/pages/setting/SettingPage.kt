@@ -18,6 +18,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -34,7 +35,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -81,8 +84,11 @@ import me.rerere.hugeicons.stroke.Tiktok
 import me.rerere.hugeicons.stroke.WavingHand01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.ai.config.AppConfigSession
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.isNotConfigured
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.Select
@@ -94,6 +100,7 @@ import me.rerere.rikkahub.ui.hooks.rememberColorMode
 import me.rerere.rikkahub.ui.theme.ColorMode
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.joinQQGroup
+import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.writeClipboardText
@@ -106,6 +113,27 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val navController = LocalNavController.current
     val settings by vm.settings.collectAsStateWithLifecycle()
     val filesManager: FilesManager = koinInject()
+    val conversationRepo: ConversationRepository = koinInject()
+    val settingsStore: SettingsStore = koinInject()
+    val scope = rememberCoroutineScope()
+    var launchingSetupSession by remember { mutableStateOf(false) }
+
+    fun openAiSetupSession(reset: Boolean) {
+        if (launchingSetupSession) return
+        launchingSetupSession = true
+        scope.launch {
+            try {
+                val chatId = AppConfigSession.ensureSetupConversation(
+                    conversationRepo = conversationRepo,
+                    settingsStore = settingsStore,
+                    reset = reset,
+                )
+                navigateToChatPage(navController, chatId)
+            } finally {
+                launchingSetupSession = false
+            }
+        }
+    }
 
     if (settings.launchCount > 100 && (settings.launchCount - settings.sponsorAlertDismissedAt) >= 50) {
         AlertDialog(
@@ -178,6 +206,14 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 item {
                     ProviderConfigWarningCard(navController)
                 }
+            }
+
+            item("aiAppSetup") {
+                AiAppSetupCard(
+                    busy = launchingSetupSession,
+                    onOpen = { openAiSetupSession(reset = false) },
+                    onReset = { openAiSetupSession(reset = true) },
+                )
             }
 
             item("generalSettings") {
@@ -274,23 +310,19 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_page_mcp_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_mcp)) },
                     )
+                }
+            }
+
+            item("agentAutomation") {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    title = { Text("Agent 与自动化") },
+                ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingSubAgents) },
                         leadingContent = { Icon(HugeIcons.Robot01, null) },
                         supportingContent = { Text(stringResource(R.string.setting_page_sub_agents_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_sub_agents)) },
-                    )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingWeb) },
-                        leadingContent = { Icon(HugeIcons.ServerStack01, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_web_server_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_web_server)) },
-                    )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingTelegram) },
-                        leadingContent = { Icon(HugeIcons.Telegram, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_telegram_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_telegram)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingWorkflows) },
@@ -305,12 +337,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_page_scheduled_jobs)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.SettingReliability) },
-                        leadingContent = { Icon(HugeIcons.ShieldEnergy, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_reliability_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_reliability)) },
-                    )
-                    item(
                         onClick = { navController.navigate(Screen.SettingBrowser) },
                         leadingContent = { Icon(HugeIcons.Earth, null) },
                         supportingContent = { Text(stringResource(R.string.setting_page_browser_desc)) },
@@ -323,11 +349,25 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_page_termux)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.SettingDoctor) },
-                        leadingContent = { Icon(HugeIcons.Wrench01, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_doctor_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_doctor)) },
+                        onClick = { navController.navigate(Screen.SettingTelegram) },
+                        leadingContent = { Icon(HugeIcons.Telegram, null) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_telegram_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_page_telegram)) },
                     )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingWeb) },
+                        leadingContent = { Icon(HugeIcons.ServerStack01, null) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_web_server_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_page_web_server)) },
+                    )
+                }
+            }
+
+            item("securityAndSystem") {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    title = { Text("安全与系统状态") },
+                ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingToolApprovals) },
                         leadingContent = { Icon(HugeIcons.Tick01, null) },
@@ -341,22 +381,10 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_page_initial_tools)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.SettingAccessibility) },
-                        leadingContent = { Icon(HugeIcons.SmartPhone01, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_accessibility_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_accessibility)) },
-                    )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingNotifications) },
-                        leadingContent = { Icon(HugeIcons.Alert01, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_notifications_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_notifications)) },
-                    )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingPermissions) },
-                        leadingContent = { Icon(HugeIcons.Shield01, null) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_permissions_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_permissions)) },
+                        onClick = { navController.navigate(Screen.SettingDoctor) },
+                        leadingContent = { Icon(HugeIcons.ShieldEnergy, null) },
+                        supportingContent = { Text("体检 · 后台保活 · 权限清单 · 无障碍 · 通知监听") },
+                        headlineContent = { Text("运行诊断与系统权限") },
                     )
                 }
             }
@@ -484,6 +512,69 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_page_share_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_share)) },
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiAppSetupCard(
+    busy: Boolean,
+    onOpen: () -> Unit,
+    onReset: () -> Unit,
+) {
+    Card(
+        onClick = onOpen,
+        enabled = !busy,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.AiMagic,
+                    contentDescription = null,
+                )
+                Text(
+                    text = "AI 助手帮你配置 App",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+            Text(
+                text = "在专属会话中直接用自然语言配置外观、模型、助手、搜索、代理、MCP、子代理和体检（不涉及工具授权变更）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onReset,
+                    enabled = !busy,
+                ) {
+                    Text("重置会话")
+                }
+                FilledTonalButton(
+                    onClick = onOpen,
+                    enabled = !busy,
+                ) {
+                    Text(if (busy) "正在打开..." else "进入配置会话")
                 }
             }
         }

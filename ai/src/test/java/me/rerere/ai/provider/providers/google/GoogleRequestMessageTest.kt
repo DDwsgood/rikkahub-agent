@@ -482,7 +482,7 @@ class GoogleRequestMessageTest {
             ReasoningLevel.LOW to "LOW",
             ReasoningLevel.MEDIUM to "MEDIUM",
             ReasoningLevel.HIGH to "HIGH",
-            ReasoningLevel.XHIGH to "HIGH",
+            ReasoningLevel.XHIGH to "XHIGH",
         )
 
         for ((level, thinkingLevel) in expected) {

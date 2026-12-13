@@ -270,7 +270,7 @@ fun browserGetLinksTool(): Tool = Tool(
     },
     execute = { input ->
         val selector = (input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
-            ?.takeIf { it.isNotBlank() }) ?: "body"
+            ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)) ?: "body"
         val out = withTimeoutOrNull(toolTimeoutMs) {
             BrowserControllerHandle.withController {
                 val js = """(function(){
@@ -389,7 +389,8 @@ fun browserWaitForTool(): Tool = Tool(
         }, required = listOf("selector"))
     },
     execute = { input ->
-        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)
         val rawState = input.jsonObject["state"]?.jsonPrimitive?.contentOrNull?.lowercase()
         val out = when {
             selector == null ->
@@ -439,7 +440,8 @@ fun browserClickTool(): Tool = Tool(
     description = "Click an element matching a CSS selector. Returns the diff between the page before and after the action by default ({added, removed, added_chars, removed_chars, truncated} truncated to 4000 chars total). Pass full:true to skip the diff and get post_click_url only — use when the click navigates to an entirely new page. Waits up to 8 s for readyState=complete",
     parameters = { selectorWithFullSchema("CSS selector to click") },
     execute = { input ->
-        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val rawSelector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val selector = rawSelector?.let(::resolveBrowserSelector)
         val full = parseFullArg(input)
         val out = if (selector == null) {
             missingArgEnvelope("selector", "selector is required and must be a non-empty CSS selector")
@@ -539,7 +541,8 @@ fun browserTypeTool(): Tool = Tool(
         }, required = listOf("selector","text"))
     },
     execute = { input ->
-        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val rawSelector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val selector = rawSelector?.let(::resolveBrowserSelector)
         val text = input.jsonObject["text"]?.jsonPrimitive?.contentOrNull
         val clear = input.jsonObject["clear"]?.jsonPrimitive?.booleanOrNull ?: true
         val full = parseFullArg(input)
@@ -614,7 +617,8 @@ fun browserSubmitTool(): Tool = Tool(
     description = "Submit a form. If the selector is a <button type=submit> click it; otherwise locates the enclosing <form> and calls .submit(). Awaits the post-navigation readyState. Returns the diff between the page before and after by default; pass full:true to skip the diff (recommended when submission navigates to a brand-new page). {success, post_submit_url, [diff]}",
     parameters = { selectorWithFullSchema("CSS selector of a submit button or any element inside the target form") },
     execute = { input ->
-        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val rawSelector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val selector = rawSelector?.let(::resolveBrowserSelector)
         val full = parseFullArg(input)
         val out = if (selector == null) {
             missingArgEnvelope("selector", "selector is required")
@@ -665,7 +669,8 @@ fun browserSelectTool(): Tool = Tool(
         }, required = listOf("selector","value"))
     },
     execute = { input ->
-        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val rawSelector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val selector = rawSelector?.let(::resolveBrowserSelector)
         val value = input.jsonObject["value"]?.jsonPrimitive?.contentOrNull
         val full = parseFullArg(input)
         val out = when {
@@ -938,7 +943,8 @@ fun browserClickAndReadTool(): Tool = Tool(
         }, required = listOf("selector"))
     },
     execute = { input ->
-        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val selector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)
         val mode = input.jsonObject["extract_mode"]?.jsonPrimitive?.contentOrNull?.lowercase()
             ?.takeIf { it in setOf("diff", "auto", "readability", "raw") } ?: "diff"
         val maxChars = (input.jsonObject["max_chars"]?.jsonPrimitive?.intOrNull ?: 4000)
@@ -1214,7 +1220,7 @@ private suspend fun runReadHelper(
     jsBuilder: (selector: String, maxChars: Int) -> String,
 ): JsonObject {
     val selector = (input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
-        ?.takeIf { it.isNotBlank() }) ?: "body"
+        ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)) ?: "body"
     // Clamp max_chars at 100 (anything smaller is unhelpful) and 64 KB (so a runaway
     // model can't tell us to grab a megabyte of HTML).
     val maxChars = (input.jsonObject["max_chars"]?.jsonPrimitive?.intOrNull ?: defaultMax)
@@ -1243,7 +1249,7 @@ private const val READABILITY_MIN_CHARS = 200
 
 private suspend fun runGetText(input: kotlinx.serialization.json.JsonElement): JsonObject {
     val explicitSelector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
-        ?.takeIf { it.isNotBlank() }
+        ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)
     val maxChars = (input.jsonObject["max_chars"]?.jsonPrimitive?.intOrNull ?: 8000)
         .coerceIn(100, 64 * 1024)
     val mode = input.jsonObject["extract_mode"]?.jsonPrimitive?.contentOrNull?.lowercase()
@@ -1438,6 +1444,15 @@ fun createBrowserTool(
     invocationContext: ToolInvocationContext? = null,
 ): Tool? = when (toolName) {
     BrowserToolDefaults.OPEN -> browserOpenTool(context, invocationContext)
+    BrowserToolDefaults.LIST_TABS -> browserListTabsTool(invocationContext)
+    BrowserToolDefaults.NEW_TAB -> browserNewTabTool(context, invocationContext)
+    BrowserToolDefaults.SELECT_TAB -> browserSelectTabTool(invocationContext)
+    BrowserToolDefaults.CLOSE_TAB -> browserCloseTabTool(invocationContext)
+    BrowserToolDefaults.SET_USER_AGENT -> browserSetUserAgentTool(invocationContext)
+    BrowserToolDefaults.SCREENSHOT -> browserScreenshotTool(context, invocationContext)
+    BrowserToolDefaults.SNAPSHOT -> browserSnapshotTool()
+    BrowserToolDefaults.CONSOLE_MESSAGES -> browserConsoleMessagesTool(invocationContext)
+    BrowserToolDefaults.NETWORK_REQUESTS -> browserNetworkRequestsTool(invocationContext)
     BrowserToolDefaults.CURRENT_URL -> browserCurrentUrlTool()
     BrowserToolDefaults.GET_TEXT -> browserGetTextTool()
     BrowserToolDefaults.GET_DOM -> browserGetDomTool()

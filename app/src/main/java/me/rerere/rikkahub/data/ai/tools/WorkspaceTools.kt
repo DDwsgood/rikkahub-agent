@@ -522,6 +522,14 @@ private fun createShellTool(
                     put("type", "string")
                     put("description", "Shell command to run")
                 })
+                put("description", buildJsonObject {
+                    put("type", "string")
+                    put(
+                        "description",
+                        "Clear, concise description of what this command does in active voice, usually 5-10 words, " +
+                            "written in the user's language. It is shown to the user in place of the raw command."
+                    )
+                })
                 put("cwd", buildJsonObject {
                     put("type", "string")
                     put(
@@ -561,6 +569,7 @@ private fun createShellTool(
         // 这层是 READ_ONLY 语义的唯一强制点)。
         val sdcardMode = workspaceRepository.sdcardMode(workspaceId)
         WorkspaceSdcardGuard.check(command, sdcardMode)?.let { error(it) }
+        WorkspacePathGuard.checkShellCommand(command)?.let { error(it) }
         val cwd = (params.string("cwd") ?: defaultCwd.orEmpty())
             .removePrefix("/workspace/").removePrefix("/workspace")
         val runInBackground = params["background"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false

@@ -3,9 +3,12 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DrawerState
@@ -62,6 +65,9 @@ import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.browser.BrowserController
+import me.rerere.rikkahub.browser.ChatBrowserCornerFab
+import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -316,6 +322,9 @@ private fun ChatPageContent(
 
     var showWorkspaceFilesSheet by remember { mutableStateOf(false) }
     val boundWorkspaceId = assistant.workspaceId?.toString()
+    val browserSessionState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
+    var showBrowserViewer by remember { mutableStateOf(false) }
+    val showBrowserFab = browserSessionState.isVisibleForConversation(conversation.id.toString())
 
     Surface(
         color = MaterialTheme.colorScheme.background,
@@ -478,87 +487,110 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
-            CompositionLocalProvider(LocalBackgroundHazeState provides backgroundHazeState) {
-                ChatList(
-                    innerPadding = innerPadding,
-                    conversation = conversation,
-                    state = chatListState,
-                    loading = loadingJob != null,
-                    processingStatus = processingStatus,
-                    previewMode = previewMode,
-                    settings = setting,
-                    hazeState = hazeState,
-                    errors = errors,
-                    onDismissError = onDismissError,
-                    onClearAllErrors = onClearAllErrors,
-                    onRegenerate = {
-                        vm.regenerateAtMessage(it)
-                    },
-                    onEdit = {
-                        inputState.editingMessage = it.id
-                        inputState.setContents(it.parts)
-                    },
-                    onForkMessage = {
-                        scope.launch {
-                            val fork = vm.forkMessage(message = it)
-                            navigateToChatPage(navController, chatId = fork.id)
-                        }
-                    },
-                    onDelete = {
-                        if (loadingJob != null) {
-                            vm.showDeleteBlockedWhileGeneratingError()
-                        } else {
-                            vm.deleteMessage(it)
-                        }
-                    },
-                    onUpdateMessage = { newNode ->
-                        vm.updateConversation(
-                            conversation.copy(
-                                messageNodes = conversation.messageNodes.map { node ->
-                                    if (node.id == newNode.id) {
-                                        newNode
-                                    } else {
-                                        node
+            Box(modifier = Modifier.fillMaxSize()) {
+                CompositionLocalProvider(LocalBackgroundHazeState provides backgroundHazeState) {
+                    ChatList(
+                        innerPadding = innerPadding,
+                        conversation = conversation,
+                        state = chatListState,
+                        loading = loadingJob != null,
+                        processingStatus = processingStatus,
+                        previewMode = previewMode,
+                        settings = setting,
+                        hazeState = hazeState,
+                        errors = errors,
+                        onDismissError = onDismissError,
+                        onClearAllErrors = onClearAllErrors,
+                        onRegenerate = {
+                            vm.regenerateAtMessage(it)
+                        },
+                        onEdit = {
+                            inputState.editingMessage = it.id
+                            inputState.setContents(it.parts)
+                        },
+                        onForkMessage = {
+                            scope.launch {
+                                val fork = vm.forkMessage(message = it)
+                                navigateToChatPage(navController, chatId = fork.id)
+                            }
+                        },
+                        onDelete = {
+                            if (loadingJob != null) {
+                                vm.showDeleteBlockedWhileGeneratingError()
+                            } else {
+                                vm.deleteMessage(it)
+                            }
+                        },
+                        onUpdateMessage = { newNode ->
+                            vm.updateConversation(
+                                conversation.copy(
+                                    messageNodes = conversation.messageNodes.map { node ->
+                                        if (node.id == newNode.id) {
+                                            newNode
+                                        } else {
+                                            node
+                                        }
                                     }
-                                }
-                            ))
-                        vm.saveConversationAsync()
-                    },
-                    onClickSuggestion = { suggestion ->
-                        inputState.editingMessage = null
-                        inputState.setMessageText(suggestion)
-                    },
-                    onTranslate = { message, locale ->
-                        vm.translateMessage(message, locale)
-                    },
-                    onClearTranslation = { message ->
-                        vm.clearTranslationField(message.id)
-                    },
-                    onJumpToMessage = { index ->
-                        previewMode = false
-                        val nodes = conversation.messageNodes
-                        nodes.getOrNull(index)?.let { target ->
-                            chatListState.requestScrollToItem(nodes.displayIndexOf(target.id))
-                        }
-                    },
-                    onToolApproval = { toolCallId, approved, reason, scope, toolName ->
-                        vm.handleToolApproval(toolCallId, approved, reason, scope, toolName)
-                    },
-                    onToolAnswer = { toolCallId, answer ->
-                        vm.handleToolAnswer(toolCallId, answer)
-                    },
-                    onRerunTool = { toolCallId ->
-                        vm.rerunTool(toolCallId)
-                    },
-                    onToggleFavorite = { node ->
-                        vm.toggleMessageFavorite(node)
-                    },
-                    onConversationSystemPromptChange = { newPrompt ->
-                        vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
-                        vm.saveConversationAsync()
-                    },
+                                ))
+                            vm.saveConversationAsync()
+                        },
+                        onClickSuggestion = { suggestion ->
+                            inputState.editingMessage = null
+                            inputState.setMessageText(suggestion)
+                        },
+                        onTranslate = { message, locale ->
+                            vm.translateMessage(message, locale)
+                        },
+                        onClearTranslation = { message ->
+                            vm.clearTranslationField(message.id)
+                        },
+                        onJumpToMessage = { index ->
+                            previewMode = false
+                            val nodes = conversation.messageNodes
+                            nodes.getOrNull(index)?.let { target ->
+                                chatListState.requestScrollToItem(nodes.displayIndexOf(target.id))
+                            }
+                        },
+                        onToolApproval = { toolCallId, approved, reason, scope, toolName ->
+                            vm.handleToolApproval(toolCallId, approved, reason, scope, toolName)
+                        },
+                        onToolAnswer = { toolCallId, answer ->
+                            vm.handleToolAnswer(toolCallId, answer)
+                        },
+                        onRerunTool = { toolCallId ->
+                            vm.rerunTool(toolCallId)
+                        },
+                        onToggleFavorite = { node ->
+                            vm.toggleMessageFavorite(node)
+                        },
+                        onConversationSystemPromptChange = { newPrompt ->
+                            vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
+                            vm.saveConversationAsync()
+                        },
+                    )
+                }
+
+                // Bottom-right browser corner icon when AI has an active browser session.
+                // Positioned above the input area at BottomEnd (opposite top-left of input).
+                ChatBrowserCornerFab(
+                    visible = showBrowserFab,
+                    tabCount = browserSessionState.tabs.size,
+                    onClick = { showBrowserViewer = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(
+                            end = 14.dp,
+                            bottom = innerPadding.calculateBottomPadding() + 14.dp,
+                        ),
                 )
             }
+        }
+
+        if (showBrowserViewer) {
+            ChatBrowserViewerDialog(
+                conversationId = conversation.id.toString(),
+                onDismiss = { showBrowserViewer = false },
+            )
         }
 
         if (showWorkspaceFilesSheet && boundWorkspaceId != null) {

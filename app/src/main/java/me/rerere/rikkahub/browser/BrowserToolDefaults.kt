@@ -11,7 +11,7 @@ package me.rerere.rikkahub.browser
  */
 object BrowserToolDefaults {
 
-    // --- Read tools (default ON) --------------------------------------------------------------
+    // --- Read & CDP-style Inspection / Tab tools (default ON) ---------------------------------
     const val OPEN = "browser_open"
     const val CURRENT_URL = "browser_current_url"
     const val GET_TEXT = "browser_get_text"
@@ -21,6 +21,15 @@ object BrowserToolDefaults {
     const val BACK = "browser_back"
     const val FORWARD = "browser_forward"
     const val WAIT_FOR = "browser_wait_for"
+    const val LIST_TABS = "browser_list_tabs"
+    const val NEW_TAB = "browser_new_tab"
+    const val SELECT_TAB = "browser_select_tab"
+    const val CLOSE_TAB = "browser_close_tab"
+    const val SET_USER_AGENT = "browser_set_user_agent"
+    const val SCREENSHOT = "browser_screenshot"
+    const val SNAPSHOT = "browser_snapshot"
+    const val CONSOLE_MESSAGES = "browser_console_messages"
+    const val NETWORK_REQUESTS = "browser_network_requests"
 
     // --- Write tools (default OFF) -----------------------------------------------------------
     const val CLICK = "browser_click"
@@ -44,6 +53,8 @@ object BrowserToolDefaults {
 
     val READ_TOOLS: Set<String> = setOf(
         OPEN, CURRENT_URL, GET_TEXT, GET_DOM, GET_LINKS, GET_COOKIES, BACK, FORWARD, WAIT_FOR,
+        LIST_TABS, NEW_TAB, SELECT_TAB, CLOSE_TAB, SET_USER_AGENT, SCREENSHOT, SNAPSHOT,
+        CONSOLE_MESSAGES, NETWORK_REQUESTS,
     )
 
     val WRITE_TOOLS: Set<String> = setOf(
@@ -54,7 +65,9 @@ object BrowserToolDefaults {
 
     /** Stable display order for the Settings page. Read first, then write, then loop-control. */
     val ALL_TOOLS: List<String> = listOf(
-        OPEN, CURRENT_URL, GET_TEXT, GET_DOM, GET_LINKS, GET_COOKIES, BACK, FORWARD, WAIT_FOR,
+        OPEN, LIST_TABS, NEW_TAB, SELECT_TAB, CLOSE_TAB, SET_USER_AGENT, SCREENSHOT, SNAPSHOT,
+        CONSOLE_MESSAGES, NETWORK_REQUESTS,
+        CURRENT_URL, GET_TEXT, GET_DOM, GET_LINKS, GET_COOKIES, BACK, FORWARD, WAIT_FOR,
         CLICK, TYPE, SCROLL, SUBMIT, SELECT, PRESS_KEY, EVAL_JS, HANDLE_DIALOG, SET_VIEWPORT, CLICK_AND_READ,
         DONE,
     )

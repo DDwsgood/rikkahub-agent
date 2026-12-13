@@ -19,6 +19,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 import kotlin.uuid.Uuid
 
+internal const val SEARCH_QUERY_DESCRIPTION = "Search query string"
+
 interface SearchService<T : SearchServiceOptions> {
     val name: String
 
@@ -64,6 +66,7 @@ interface SearchService<T : SearchServiceOptions> {
                 is SearchServiceOptions.GrokOptions -> GrokSearchService
                 is SearchServiceOptions.TinyfishOptions -> TinyfishSearchService
                 is SearchServiceOptions.SerperOptions -> SerperSearchService
+                is SearchServiceOptions.KimiOptions -> KimiSearchService
                 is SearchServiceOptions.CustomJsOptions -> CustomJsSearchService
             } as SearchService<T>
             return BoundedSearchService(raw)
@@ -246,6 +249,7 @@ sealed class SearchServiceOptions {
             GrokOptions::class to "Grok",
             TinyfishOptions::class to "Tinyfish",
             SerperOptions::class to "Serper",
+            KimiOptions::class to "Kimi",
             CustomJsOptions::class to "Custom JS",
         )
     }
@@ -395,6 +399,14 @@ sealed class SearchServiceOptions {
     data class SerperOptions(
         override val id: Uuid = Uuid.random(),
         val apiKey: String = "",
+    ) : SearchServiceOptions()
+
+    @Serializable
+    @SerialName("kimi")
+    data class KimiOptions(
+        override val id: Uuid = Uuid.random(),
+        val apiKey: String = "",
+        val baseUrl: String = KimiSearchService.DEFAULT_BASE_URL,
     ) : SearchServiceOptions()
 
     @Serializable

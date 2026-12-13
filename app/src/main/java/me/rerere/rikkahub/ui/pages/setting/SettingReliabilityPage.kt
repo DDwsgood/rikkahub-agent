@@ -48,9 +48,30 @@ import me.rerere.rikkahub.utils.plus
  */
 @Composable
 fun SettingReliabilityPage() {
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    Scaffold(
+        topBar = {
+            LargeFlexibleTopAppBar(
+                title = { Text(stringResource(R.string.setting_page_reliability)) },
+                navigationIcon = { BackButton() },
+                scrollBehavior = scrollBehavior,
+                colors = CustomColors.topBarColors,
+            )
+        },
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = CustomColors.topBarColors.containerColor,
+    ) { innerPadding ->
+        SettingReliabilityContent(contentPadding = innerPadding)
+    }
+}
+
+@Composable
+internal fun SettingReliabilityContent(
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val rom = remember { RomUtils.detect() }
 
     // Re-check battery whitelist on every resume — returning from the system prompt or the
@@ -88,23 +109,11 @@ fun SettingReliabilityPage() {
         RomUtils.Aggressiveness.NONE -> R.string.setting_page_reliability_level_normal
     }
 
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_reliability)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding + PaddingValues(8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
             // FairEmail-style red warning, only on ROMs known to force-stop background apps.
             if (rom.needsWarning) {
                 item {
@@ -259,5 +268,4 @@ fun SettingReliabilityPage() {
                 }
             }
         }
-    }
 }

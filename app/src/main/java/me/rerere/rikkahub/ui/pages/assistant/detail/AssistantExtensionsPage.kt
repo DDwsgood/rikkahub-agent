@@ -38,13 +38,7 @@ import org.koin.core.parameter.parametersOf
 @Composable
 fun AssistantExtensionsPage(id: String) {
     val vm: AssistantDetailVM = koinViewModel(parameters = { parametersOf(id) })
-    val assistant by vm.assistant.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    val skills by vm.skills.collectAsStateWithLifecycle()
-    val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val scope = rememberCoroutineScope()
-    val pagerState = rememberPagerState { 4 }
 
     Scaffold(
         topBar = {
@@ -58,11 +52,28 @@ fun AssistantExtensionsPage(id: String) {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        Column(
+        AssistantExtensionsContent(
+            vm = vm,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-        ) {
+                .padding(innerPadding),
+        )
+    }
+}
+
+@Composable
+internal fun AssistantExtensionsContent(
+    vm: AssistantDetailVM,
+    modifier: Modifier = Modifier,
+) {
+    val assistant by vm.assistant.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val skills by vm.skills.collectAsStateWithLifecycle()
+    val navController = LocalNavController.current
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState { 4 }
+
+    Column(modifier = modifier) {
             SecondaryTabRow(
                 selectedTabIndex = pagerState.currentPage,
                 containerColor = Color.Transparent,
@@ -214,5 +225,4 @@ fun AssistantExtensionsPage(id: String) {
                 }
             }
         }
-    }
 }

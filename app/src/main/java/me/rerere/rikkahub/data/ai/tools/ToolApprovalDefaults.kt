@@ -248,6 +248,16 @@ object ToolApprovalDefaults {
         "keyboard_clear",
         "keyboard_set_cursor",
         "keyboard_select_range",
+        // Dedicated App Setup Session & Sub-agent profile mutators (read tools remain free).
+        "app_config_patch",
+        "app_assistant_upsert",
+        "app_assistant_delete",
+        "app_provider_update",
+        "app_search_service_manage",
+        "app_quick_message_manage",
+        "app_open_system_setting",
+        "subagent_profile_upsert",
+        "subagent_profile_delete",
     )
 
     /**
@@ -292,6 +302,11 @@ object ToolApprovalDefaults {
         // by the user at share time. The file may contain PII / secrets / credentials, so
         // every invocation gets a per-call confirmation — no blanket "Always Allow".
         "share_file",
+        // App config, assistant, and provider mutations require fresh human confirmation each call.
+        "app_config_patch",
+        "app_assistant_upsert",
+        "app_provider_update",
+        "app_assistant_delete",
     )
 
     fun allowsAlwaysAllow(toolName: String): Boolean = toolName !in NO_ALWAYS_ALLOW

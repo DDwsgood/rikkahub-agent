@@ -175,7 +175,7 @@ fun SettingSearchDetailPage(
 
 @Suppress("UNCHECKED_CAST")
 @Composable
-private fun SearchServiceOptionsEditor(
+internal fun SearchServiceOptionsEditor(
     options: SearchServiceOptions,
     onUpdateOptions: (SearchServiceOptions) -> Unit
 ) {
@@ -243,7 +243,7 @@ private fun SearchServiceOptionsEditor(
 }
 
 @Composable
-private fun SearchTestSection(
+internal fun SearchTestSection(
     options: SearchServiceOptions,
     commonOptions: SearchCommonOptions
 ) {

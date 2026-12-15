@@ -172,6 +172,9 @@ class SettingsStore internal constructor(
         val SELECT_MODEL = stringPreferencesKey("chat_model")
         val FAST_MODEL = stringPreferencesKey("fast_model")
         val FAST_MODEL_REASONING_LEVEL = stringPreferencesKey("fast_model_reasoning_level")
+        val DEFAULT_CHAT_REASONING = stringPreferencesKey("default_chat_reasoning")
+        val MODEL_REASONING_LEVELS = stringPreferencesKey("model_reasoning_levels")
+        val RECENT_CHAT_MODELS = stringPreferencesKey("recent_chat_models")
         val TRANSLATE_MODEL = stringPreferencesKey("translate_model")
         val ENABLE_SUGGESTION = booleanPreferencesKey("enable_suggestion")
         val SUGGESTION_MODEL = stringPreferencesKey("suggestion_model")
@@ -267,7 +270,7 @@ class SettingsStore internal constructor(
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
-            persistSettings(context.settingsStore, settings)
+            persistSettings(context.settingsStore, settings.normalizeForRestore())
         }
 
         private suspend fun persistSettings(dataStore: DataStore<Preferences>, settings: Settings) {
@@ -294,6 +297,9 @@ class SettingsStore internal constructor(
             preferences[SELECT_MODEL] = settings.chatModelId.toString()
             preferences[FAST_MODEL] = settings.fastModelId.toString()
             preferences[FAST_MODEL_REASONING_LEVEL] = settings.fastModelReasoningLevel.name
+            preferences[DEFAULT_CHAT_REASONING] = settings.defaultChatReasoning.name
+            preferences[MODEL_REASONING_LEVELS] = JsonInstant.encodeToString(settings.modelReasoningLevels)
+            preferences[RECENT_CHAT_MODELS] = JsonInstant.encodeToString(settings.recentChatModelIds)
             preferences[TRANSLATE_MODEL] = settings.translateModeId.toString()
             preferences[ENABLE_SUGGESTION] = settings.enableSuggestion
             preferences[IMAGE_GENERATION_MODEL] = settings.imageGenerationModelId.toString()
@@ -386,6 +392,14 @@ class SettingsStore internal constructor(
                 fastModelReasoningLevel = preferences[FAST_MODEL_REASONING_LEVEL]
                     ?.let { value -> ReasoningLevel.entries.find { it.name == value } }
                     ?: ReasoningLevel.AUTO,
+                defaultChatReasoning = ReasoningLevel.entries.find { it.name == preferences[DEFAULT_CHAT_REASONING] }
+                    ?: ReasoningLevel.AUTO,
+                modelReasoningLevels = runCatching {
+                    JsonInstant.decodeFromString<Map<Uuid, ReasoningLevel>>(preferences[MODEL_REASONING_LEVELS] ?: "{}")
+                }.getOrDefault(emptyMap()),
+                recentChatModelIds = runCatching {
+                    JsonInstant.decodeFromString<List<Uuid>>(preferences[RECENT_CHAT_MODELS] ?: "[]")
+                }.getOrDefault(emptyList()),
                 translateModeId = preferences[TRANSLATE_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     ?: DEFAULT_AUTO_MODEL_ID,
                 enableSuggestion = preferences[ENABLE_SUGGESTION] != false,
@@ -671,7 +685,7 @@ class SettingsStore internal constructor(
             modeInjections = settings.modeInjections.distinctBy { it.id },
             lorebooks = settings.lorebooks.distinctBy { it.id },
             quickMessages = settings.quickMessages.distinctBy { it.id },
-        )
+        ).withChatReasoning(importLegacy = preferences[MODEL_REASONING_LEVELS] == null)
     }
 
     val settingsFlowRaw = settingsFlowRawOverride ?: dataStore!!.data
@@ -805,7 +819,7 @@ class SettingsStore internal constructor(
             return
         }
         transformLock.withLock {
-            updateInternal(settings)
+            updateInternal(settings.normalizeForRestore())
         }
     }
 
@@ -853,7 +867,8 @@ class SettingsStore internal constructor(
 
     suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid) {
         update { settings ->
-            settings.copy(
+            val previous = settings.getAssistantById(assistantId)?.chatModelId ?: settings.chatModelId
+            settings.rememberChatModel(previous).rememberChatModel(modelId).copy(
                 assistants = settings.assistants.map { assistant ->
                     if (assistant.id == assistantId) {
                         assistant.copy(chatModelId = modelId)
@@ -867,15 +882,9 @@ class SettingsStore internal constructor(
 
     suspend fun updateAssistantReasoningLevel(assistantId: Uuid, reasoningLevel: ReasoningLevel) {
         update { settings ->
-            settings.copy(
-                assistants = settings.assistants.map { assistant ->
-                    if (assistant.id == assistantId) {
-                        assistant.copy(reasoningLevel = reasoningLevel)
-                    } else {
-                        assistant
-                    }
-                }
-            )
+            val assistant = settings.getAssistantById(assistantId) ?: return@update settings
+            val modelId = assistant.chatModelId ?: settings.chatModelId
+            settings.copy(modelReasoningLevels = settings.modelReasoningLevels + (modelId to reasoningLevel))
         }
     }
 
@@ -945,6 +954,9 @@ data class Settings(
     val chatModelId: Uuid = Uuid.random(),
     val fastModelId: Uuid = Uuid.random(),
     val fastModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
+    val defaultChatReasoning: ReasoningLevel = ReasoningLevel.AUTO,
+    val modelReasoningLevels: Map<Uuid, ReasoningLevel> = emptyMap(),
+    val recentChatModelIds: List<Uuid> = emptyList(),
     val imageGenerationModelId: Uuid = Uuid.random(),
     val titlePrompt: String = DEFAULT_TITLE_PROMPT,
     val translateModeId: Uuid = Uuid.random(),

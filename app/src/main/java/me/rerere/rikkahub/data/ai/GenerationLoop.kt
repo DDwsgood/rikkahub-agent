@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withContext
@@ -564,6 +565,7 @@ class GenerationLoop(
         // result. ChatService uses this to reassert the foreground service before a background
         // continuation opens a new socket.
         onBeforeModelRequest: suspend () -> Unit = {},
+        onCancelledSnapshot: (List<UIMessage>) -> Unit = {},
         // Returns true when the user has pre-approved [toolName] for this turn (e.g.
         // "Allow for this chat" or "Always Allow" granted earlier). When true, the loop
         // below skips the Pending flip and lets the tool execute. ChatService injects the
@@ -715,6 +717,7 @@ class GenerationLoop(
                     messages = mergeSteeredMessages(messages, steered)
                     emit(GenerationChunk.Messages(messages))
                 }
+                var mergedThisRound = false
                 try {
                     onBeforeModelRequest()
                     val requestModel = if (currentPermissionMode() == ChatPermissionMode.AUTO_REVIEW) {
@@ -727,6 +730,10 @@ class GenerationLoop(
                         settings = settings,
                         systemAddendum = systemAddendum,
                         messages = messages,
+                        onMerged = {
+                            mergedThisRound = true
+                            messages = it
+                        },
                         onUpdateMessages = {
                             messages = it.transforms(
                                 transformers = outputTransformers,
@@ -787,7 +794,7 @@ class GenerationLoop(
                             messages = messages.dropLast(1) + lastMsg.copy(parts = newParts)
                             emit(GenerationChunk.Messages(messages))
                         }
-                    } else {
+                    } else if (mergedThisRound) {
                         // A stop mid-turn must leave the assistant message finalized the same
                         // way a normal completion does below (e.g. ThinkTagTransformer closing
                         // an unclosed <think> block) — otherwise stopGeneration persists a shape
@@ -798,14 +805,9 @@ class GenerationLoop(
                         // suspend writes) would immediately re-throw — run under NonCancellable,
                         // same as ChatService's own onCompletion persist for this exact reason.
                         //
-                        // This flow ends in .flowOn(Dispatchers.IO), so this block runs in the
-                        // upstream producer coroutine: emit() can still throw (e.g. the
-                        // downstream channel already closed because the consumer tore down
-                        // first) even under NonCancellable. That must never replace the
-                        // original CancellationException — best-effort only: log and fall
-                        // through to the unconditional rethrow below regardless.
-                        // (stopGeneration itself persists after joining these jobs, so skipping
-                        // this finalize on failure is safe — see ChatService.stopGeneration.)
+                        // The flowOn channel can already be closed. Hand the final snapshot to
+                        // the collector's completion hook rather than emitting into a cancelled flow.
+                        onCancelledSnapshot(messages) // Fallback if a finish transformer fails.
                         try {
                             withContext(NonCancellable) {
                                 messages = messages.visualTransforms(
@@ -822,13 +824,13 @@ class GenerationLoop(
                                     assistant = assistant,
                                     settings = settings
                                 )
-                                if (messages.isNotEmpty()) {
+                                if (messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
                                     messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(
                                         finishedAt = Clock.System.now()
                                             .toLocalDateTime(TimeZone.currentSystemDefault())
                                     )
+                                    onCancelledSnapshot(messages)
                                 }
-                                emit(GenerationChunk.Messages(messages))
                             }
                         } catch (finalizeError: Throwable) {
                             Log.w(TAG, "generateText: cancellation finalize failed, stop proceeds without it", finalizeError)
@@ -1316,6 +1318,7 @@ class GenerationLoop(
         settings: Settings,
         systemAddendum: String? = null,
         messages: List<UIMessage>,
+        onMerged: (List<UIMessage>) -> Unit,
         onUpdateMessages: suspend (List<UIMessage>) -> Unit,
         transformers: List<MessageTransformer>,
         model: Model,
@@ -1424,7 +1427,14 @@ class GenerationLoop(
                     providerSetting = provider,
                     messages = internalMessages,
                     params = params
-                ).onCompletion { cause ->
+                ).onEach { chunk ->
+                    // Update retry guards on the producer, before buffered delivery to the UI.
+                    receivedAnyChunk = true
+                    if (isMeaningfulStreamChunk(chunk)) {
+                        receivedMeaningfulOutput = true
+                        clearRetryStatus(processingStatus)
+                    }
+                }.onCompletion { cause ->
                     // Some SSE implementations report an abruptly closed socket through onClosed
                     // without an exception. Treat a clean close with no chunks at all as a transport
                     // failure so the retry policy can recover a background continuation. A clean
@@ -1469,13 +1479,10 @@ class GenerationLoop(
                         delay(delayMs)
                     }
                     shouldRetry
-                }.collect {
-                    receivedAnyChunk = true
-                    if (isMeaningfulStreamChunk(it)) {
-                        receivedMeaningfulOutput = true
-                        clearRetryStatus(processingStatus)
-                    }
+                }.collectStreamUpdates(merge = {
                     messages = streamChunkHandler.handle(messages, it)
+                    onMerged(messages)
+                }) {
                     onUpdateMessages(messages)
                 }
             } else {

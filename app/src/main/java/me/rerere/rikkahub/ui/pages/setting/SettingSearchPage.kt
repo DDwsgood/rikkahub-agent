@@ -203,7 +203,7 @@ fun SettingSearchPage(vm: SettingVM = koinViewModel()) {
 }
 
 @Composable
-private fun AddProviderDialog(
+internal fun AddProviderDialog(
     onDismiss: () -> Unit,
     onConfirm: (SearchServiceOptions) -> Unit
 ) {

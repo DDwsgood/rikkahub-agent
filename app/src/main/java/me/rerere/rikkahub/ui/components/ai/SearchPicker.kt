@@ -1,39 +1,43 @@
 package me.rerere.rikkahub.ui.components.ai
 
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ProvideTextStyle
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -41,40 +45,128 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.AiSearch02
-import me.rerere.hugeicons.stroke.ArrowLeft01
-import me.rerere.hugeicons.stroke.ArrowRight01
-import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
+import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.GlobalSearch
+import me.rerere.hugeicons.stroke.Globe
+import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ToggleSurface
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.setting.AddProviderDialog
 import me.rerere.rikkahub.ui.pages.setting.SearchAbilityTagLine
+import me.rerere.rikkahub.ui.pages.setting.SearchServiceOptionsEditor
+import me.rerere.rikkahub.ui.pages.setting.SearchTestSection
+import me.rerere.search.SearchService
+import me.rerere.search.SearchServiceOptions
+import org.koin.compose.koinInject
 
 enum class SearchMode {
     OFF,
     LOCAL,
     BUILT_IN,
+}
+
+/**
+ * Compact circular trigger positioned next to the model search input inside [ModelListSheet].
+ * Opens the all-in-one [UnifiedSearchSheet] for mode toggling, provider switching, and config.
+ */
+@Composable
+internal fun SearchPickerIconButton(
+    enableSearch: Boolean,
+    settings: Settings,
+    model: Model?,
+    onUpdateSearchMode: (SearchMode) -> Unit,
+    onUpdateSearchService: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var showSheet by remember { mutableStateOf(false) }
+    val hasBuiltIn = model?.tools?.contains(BuiltInTools.Search) == true
+    val active = enableSearch || hasBuiltIn
+    val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
+    val containerColor by animateColorAsState(
+        if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        label = "search_icon_bg",
+    )
+    val contentColor by animateColorAsState(
+        if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        label = "search_icon_fg",
+    )
+
+    Surface(
+        onClick = { showSheet = true },
+        modifier = modifier.size(52.dp),
+        shape = CircleShape,
+        color = containerColor,
+        border = if (active) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)) else null,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            when {
+                hasBuiltIn -> Icon(
+                    imageVector = HugeIcons.AiSearch02,
+                    contentDescription = stringResource(R.string.use_web_search),
+                    modifier = Modifier.size(22.dp),
+                    tint = contentColor,
+                )
+                enableSearch && currentService != null -> AutoAIIcon(
+                    name = currentService.displayName,
+                    modifier = Modifier.size(22.dp),
+                    color = Color.Transparent,
+                )
+                else -> Icon(
+                    imageVector = HugeIcons.Globe,
+                    contentDescription = stringResource(R.string.use_web_search),
+                    modifier = Modifier.size(22.dp),
+                    tint = contentColor,
+                )
+            }
+            if (active) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                )
+            }
+        }
+    }
+
+    if (showSheet) {
+        UnifiedSearchSheet(
+            enableSearch = enableSearch,
+            settings = settings,
+            model = model,
+            onUpdateSearchMode = onUpdateSearchMode,
+            onUpdateSearchService = onUpdateSearchService,
+            onDismiss = { showSheet = false },
+        )
+    }
 }
 
 @Composable
@@ -92,13 +184,10 @@ fun SearchPickerButton(
     ToggleSurface(
         modifier = modifier,
         checked = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true,
-        onClick = {
-            showSearchPicker = true
-        }
+        onClick = { showSearchPicker = true }
     ) {
         Row(
-            modifier = Modifier
-                .padding(vertical = 8.dp, horizontal = 8.dp),
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -107,371 +196,477 @@ fun SearchPickerButton(
                 contentAlignment = Alignment.Center
             ) {
                 if (model?.tools?.contains(BuiltInTools.Search) == true) {
-                    Icon(
-                        imageVector = HugeIcons.AiSearch02,
-                        contentDescription = stringResource(R.string.use_web_search),
-                    )
+                    Icon(HugeIcons.AiSearch02, contentDescription = null)
                 } else if (enableSearch && currentService != null) {
-                    AutoAIIcon(
-                        name = currentService.displayName,
-                        color = Color.Transparent
-                    )
+                    AutoAIIcon(name = currentService.displayName, color = Color.Transparent)
                 } else {
-                    Icon(
-                        imageVector = HugeIcons.Search01,
-                        contentDescription = stringResource(R.string.use_web_search),
-                    )
+                    Icon(HugeIcons.Search01, contentDescription = null)
                 }
             }
+            Text(stringResource(R.string.use_web_search), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 
     if (showSearchPicker) {
-        ModalBottomSheet(
-            onDismissRequest = { showSearchPicker = false },
-            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
-        ) {
-            var selectingProvider by remember { mutableStateOf(false) }
-            AnimatedContent(
-                targetState = selectingProvider,
-                transitionSpec = {
-                    if (targetState) {
-                        slideInHorizontally { it } + fadeIn() togetherWith
-                            slideOutHorizontally { -it } + fadeOut()
-                    } else {
-                        slideInHorizontally { -it } + fadeIn() togetherWith
-                            slideOutHorizontally { it } + fadeOut()
-                    }
-                },
-                label = "SearchPickerPage"
-            ) { selecting ->
-                if (selecting) {
-                    SearchProviderPicker(
-                        settings = settings,
-                        onUpdateSearchService = { index ->
-                            onUpdateSearchService(index)
-                            selectingProvider = false
-                        },
-                        onBack = { selectingProvider = false }
-                    )
-                } else {
-                    SearchPicker(
-                        enableSearch = enableSearch,
-                        settings = settings,
-                        onUpdateSearchMode = onUpdateSearchMode,
-                        model = model,
-                        onSelectProvider = { selectingProvider = true },
-                        onDismiss = { showSearchPicker = false }
-                    )
-                }
-            }
-        }
+        UnifiedSearchSheet(
+            enableSearch = enableSearch,
+            settings = settings,
+            model = model,
+            onUpdateSearchMode = onUpdateSearchMode,
+            onUpdateSearchService = onUpdateSearchService,
+            onDismiss = { showSearchPicker = false },
+        )
     }
 }
 
 @Composable
-private fun SearchPicker(
+private fun UnifiedSearchSheet(
     enableSearch: Boolean,
     settings: Settings,
     model: Model?,
     onUpdateSearchMode: (SearchMode) -> Unit,
-    onSelectProvider: () -> Unit,
+    onUpdateSearchService: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val navBackStack = LocalNavController.current
+    val settingsStore: SettingsStore = koinInject()
+    val scope = rememberCoroutineScope()
 
     val provider = model?.findProvider(settings.providers)
-    // Google 和使用 Responses API 的 OpenAI Provider 支持内置搜索
     val supportsBuiltInSearch = provider is ProviderSetting.Google ||
         provider is ProviderSetting.OpenAI && provider.useResponseApi
-    // 模型是否已开启内置搜索（可能是不支持的模型残留的孤儿状态）
     val hasBuiltInSearchEnabled = model?.tools?.contains(BuiltInTools.Search) == true
-    // 模型支持内置搜索，或已开启内置搜索（后者保证残留状态也能被关闭）时显示模型搜索卡片
-    val showModelSearch = model != null && (supportsBuiltInSearch || hasBuiltInSearchEnabled)
-    val isLocalSearchSelected = enableSearch && !hasBuiltInSearchEnabled
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = stringResource(R.string.search_picker_title),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(
-                onClick = {
-                    onDismiss()
-                    navBackStack.navigate(Screen.SettingSearch)
-                }
-            ) {
-                Icon(HugeIcons.Settings03, contentDescription = null)
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            SearchModeCard(
-                title = stringResource(R.string.search_picker_local_title),
-                description = stringResource(R.string.search_picker_local_description),
-                icon = HugeIcons.GlobalSearch,
-                selected = isLocalSearchSelected,
-                onClick = {
-                    if (isLocalSearchSelected) {
-                        onUpdateSearchMode(SearchMode.OFF)
-                    } else {
-                        onUpdateSearchMode(SearchMode.LOCAL)
-                    }
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-            )
-            if (showModelSearch) {
-                SearchModeCard(
-                    title = stringResource(R.string.search_picker_model_title),
-                    description = stringResource(R.string.search_picker_model_description),
-                    icon = HugeIcons.AiSearch02,
-                    selected = hasBuiltInSearchEnabled,
-                    onClick = {
-                        onUpdateSearchMode(
-                            if (hasBuiltInSearchEnabled) SearchMode.OFF else SearchMode.BUILT_IN
-                        )
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-            }
-        }
-
-        if (enableSearch || hasBuiltInSearchEnabled) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center
-            ) {
-                if (isLocalSearchSelected) {
-                    val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
-                    TextButton(onClick = onSelectProvider) {
-                        Text(
-                            text = buildString {
-                                append(stringResource(R.string.search_picker_select_provider))
-                                currentService?.let { append(" · ${it.displayName}") }
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Icon(
-                            imageVector = HugeIcons.ArrowRight01,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .padding(start = 4.dp)
-                                .size(16.dp)
-                        )
-                    }
-                }
-                TextButton(
-                    onClick = { onUpdateSearchMode(SearchMode.OFF) },
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.Cancel01,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.search_picker_turn_off),
-                        modifier = Modifier.padding(start = 4.dp)
-                    )
-                }
-            }
-        }
+    val showBuiltInOption = model != null && (supportsBuiltInSearch || hasBuiltInSearchEnabled)
+    val currentMode = when {
+        hasBuiltInSearchEnabled -> SearchMode.BUILT_IN
+        enableSearch -> SearchMode.LOCAL
+        else -> SearchMode.OFF
     }
-}
-
-@Composable
-private fun SearchModeCard(
-    title: String,
-    description: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val containerColor by animateColorAsState(
-        if (selected) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        }
+    val selectedIndex = settings.searchServiceSelected.coerceIn(
+        0,
+        (settings.searchServices.size - 1).coerceAtLeast(0),
     )
-    Card(
-        onClick = onClick,
-        modifier = modifier,
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = if (selected) {
-            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-        } else {
-            null
-        }
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-        ) {
-            Column {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .background(
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                            } else {
-                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                            },
-                            shape = CircleShape
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        modifier = Modifier.size(22.dp),
-                        tint = if (selected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
-                    )
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            if (selected) {
-                Icon(
-                    imageVector = HugeIcons.CheckmarkCircle02,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(20.dp),
-                    tint = MaterialTheme.colorScheme.primary
+    val selectedService = settings.searchServices.getOrNull(selectedIndex)
+
+    var showAddDialog by remember { mutableStateOf(false) }
+    var showTestPanel by remember(selectedService?.id) { mutableStateOf(false) }
+
+    fun saveServiceOptions(updated: SearchServiceOptions) {
+        scope.launch {
+            settingsStore.update { latest ->
+                val idx = latest.searchServices.indexOfFirst { it.id == updated.id }
+                if (idx < 0) latest else latest.copy(
+                    searchServices = latest.searchServices.toMutableList().apply { this[idx] = updated },
                 )
             }
         }
     }
-}
 
-@Composable
-private fun SearchProviderPicker(
-    settings: Settings,
-    onUpdateSearchService: (Int) -> Unit,
-    onBack: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .fillMaxHeight(0.7f)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxHeight(0.84f)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            IconButton(onClick = onBack) {
-                Icon(HugeIcons.ArrowLeft01, contentDescription = null)
-            }
-            Text(
-                text = stringResource(R.string.search_picker_select_provider),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
-            )
-        }
-        LazyVerticalGrid(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            columns = GridCells.Adaptive(150.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            itemsIndexed(settings.searchServices, key = { _, service -> service.id }) { index, service ->
-                val containerColor = animateColorAsState(
-                    if (settings.searchServiceSelected == index) {
+            // 1. Header: title + live mode pill + shortcut to full search settings
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.GlobalSearch,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp),
+                    tint = if (currentMode != SearchMode.OFF) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                Text(
+                    text = stringResource(R.string.search_picker_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                val statusText = when (currentMode) {
+                    SearchMode.OFF -> stringResource(R.string.search_picker_mode_off)
+                    SearchMode.LOCAL -> selectedService?.displayName ?: stringResource(R.string.search_picker_mode_local)
+                    SearchMode.BUILT_IN -> stringResource(R.string.search_picker_mode_builtin)
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = if (currentMode != SearchMode.OFF) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
-                        MaterialTheme.colorScheme.surface
-                    }
-                )
-                val textColor = animateColorAsState(
-                    if (settings.searchServiceSelected == index) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
-                )
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = containerColor.value,
-                        contentColor = textColor.value,
-                    ),
-                    onClick = {
-                        onUpdateSearchService(index)
+                        MaterialTheme.colorScheme.surfaceContainerHigh
                     },
-                    shape = MaterialTheme.shapes.large
+                ) {
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (currentMode != SearchMode.OFF) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        onDismiss()
+                        navBackStack.navigate(Screen.SettingSearch)
+                    },
+                ) {
+                    Icon(HugeIcons.Settings03, contentDescription = null, modifier = Modifier.size(20.dp))
+                }
+            }
+
+            // 2. Search mode segmented toggle (Off / Search tool / Built-in)
+            val modes = buildList {
+                add(SearchMode.OFF to stringResource(R.string.search_picker_mode_off))
+                add(SearchMode.LOCAL to stringResource(R.string.search_picker_mode_local))
+                if (showBuiltInOption) {
+                    add(SearchMode.BUILT_IN to stringResource(R.string.search_picker_mode_builtin))
+                }
+            }
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                modes.forEachIndexed { index, (mode, title) ->
+                    SegmentedButton(
+                        selected = currentMode == mode,
+                        onClick = {
+                            if (currentMode != mode) onUpdateSearchMode(mode)
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size),
+                    ) {
+                        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+
+            // 3. Search tool common switches (Web fetch toggle + result count stepper)
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(
-                        modifier = Modifier
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                            .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        AutoAIIcon(
-                            name = service.displayName,
-                            modifier = Modifier.size(24.dp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.setting_page_search_web_fetch_tools_title),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = stringResource(R.string.setting_page_search_web_fetch_tools_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Switch(
+                            checked = settings.enableWebFetchTools,
+                            onCheckedChange = { enabled ->
+                                scope.launch {
+                                    settingsStore.update { it.copy(enableWebFetchTools = enabled) }
+                                }
+                            },
                         )
-                        Column(
-                            modifier = Modifier.weight(1f),
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.setting_page_search_result_size),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val resultSize = settings.searchCommonOptions.resultSize
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Surface(
+                                onClick = {
+                                    val next = (resultSize - 1).coerceAtLeast(1)
+                                    if (next != resultSize) {
+                                        scope.launch {
+                                            settingsStore.update {
+                                                it.copy(searchCommonOptions = it.searchCommonOptions.copy(resultSize = next))
+                                            }
+                                        }
+                                    }
+                                },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("−", style = MaterialTheme.typography.titleMedium)
+                                }
+                            }
+                            Text(
+                                text = resultSize.toString(),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.widthIn(min = 24.dp),
+                            )
+                            Surface(
+                                onClick = {
+                                    val next = (resultSize + 1).coerceAtMost(30)
+                                    if (next != resultSize) {
+                                        scope.launch {
+                                            settingsStore.update {
+                                                it.copy(searchCommonOptions = it.searchCommonOptions.copy(resultSize = next))
+                                            }
+                                        }
+                                    }
+                                },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("+", style = MaterialTheme.typography.titleMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Provider selector strip + inline Add Provider
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.search_picker_select_provider),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { showAddDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text(stringResource(R.string.setting_page_search_add_provider))
+                    }
+                }
+
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(settings.searchServices, key = { _, service -> service.id }) { index, service ->
+                        val isSelected = selectedIndex == index
+                        val cardBg by animateColorAsState(
+                            if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            label = "provider_card_bg",
+                        )
+                        val cardFg by animateColorAsState(
+                            if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            label = "provider_card_fg",
+                        )
+                        Card(
+                            onClick = { onUpdateSearchService(index) },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = cardBg, contentColor = cardFg),
+                            border = if (isSelected) {
+                                BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                            } else {
+                                null
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                AutoAIIcon(
+                                    name = service.displayName,
+                                    modifier = Modifier.size(22.dp),
+                                    color = Color.Transparent,
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = service.displayName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                    SearchAbilityTagLine(options = service)
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = HugeIcons.CheckmarkCircle02,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Inline configuration & live test for the selected provider
+            if (selectedService != null) {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .animateContentSize()
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AutoAIIcon(
+                                name = selectedService.displayName,
+                                modifier = Modifier.size(20.dp),
+                                color = Color.Transparent,
+                            )
+                            Text(
+                                text = "${selectedService.displayName} · ${stringResource(R.string.setting_page_search_config)}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilterChip(
+                                selected = showTestPanel,
+                                onClick = { showTestPanel = !showTestPanel },
+                                label = { Text(stringResource(R.string.search_picker_test_toggle)) },
+                                leadingIcon = {
+                                    Icon(HugeIcons.Play, contentDescription = null, modifier = Modifier.size(14.dp))
+                                },
+                            )
+                            if (settings.searchServices.size > 1) {
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            settingsStore.update { latest ->
+                                                if (latest.searchServices.size <= 1) return@update latest
+                                                val idx = latest.searchServices.indexOfFirst { it.id == selectedService.id }
+                                                if (idx < 0) return@update latest
+                                                val updatedList = latest.searchServices.toMutableList().apply { removeAt(idx) }
+                                                val nextSelected = latest.searchServiceSelected
+                                                    .coerceAtMost(updatedList.lastIndex)
+                                                    .coerceAtLeast(0)
+                                                latest.copy(
+                                                    searchServices = updatedList,
+                                                    searchServiceSelected = nextSelected,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.Delete01,
+                                        contentDescription = stringResource(R.string.delete),
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (selectedService is SearchServiceOptions.BingLocalOptions ||
+                            selectedService is SearchServiceOptions.DuckDuckGoOptions
                         ) {
                             Text(
-                                text = service.displayName,
-                                style = MaterialTheme.typography.titleMedium,
+                                text = stringResource(R.string.search_picker_no_extra_config),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            SearchAbilityTagLine(
-                                options = service,
-                                modifier = Modifier
+                        } else {
+                            SearchServiceOptionsEditor(
+                                options = selectedService,
+                                onUpdateOptions = ::saveServiceOptions,
+                            )
+                        }
+
+                        ProvideTextStyle(MaterialTheme.typography.labelMedium) {
+                            SearchService.getService(selectedService).Description()
+                        }
+
+                        AnimatedVisibility(visible = showTestPanel) {
+                            SearchTestSection(
+                                options = selectedService,
+                                commonOptions = settings.searchCommonOptions,
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showAddDialog) {
+        AddProviderDialog(
+            onDismiss = { showAddDialog = false },
+            onConfirm = { created ->
+                showAddDialog = false
+                scope.launch {
+                    settingsStore.update { latest ->
+                        latest.copy(
+                            searchServices = listOf(created) + latest.searchServices,
+                            searchServiceSelected = 0,
+                        )
+                    }
+                }
+            },
+        )
     }
 }

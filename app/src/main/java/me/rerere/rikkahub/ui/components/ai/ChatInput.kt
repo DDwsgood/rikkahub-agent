@@ -13,7 +13,7 @@ import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -84,7 +83,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
-import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
@@ -93,7 +93,15 @@ import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Fullscreen
-import me.rerere.hugeicons.stroke.Shield01
+import me.rerere.hugeicons.stroke.AiSecurity01
+import me.rerere.hugeicons.stroke.Brain02
+import me.rerere.hugeicons.stroke.Camera01
+import me.rerere.hugeicons.stroke.CheckmarkCircle02
+import me.rerere.hugeicons.stroke.FileUpload
+import me.rerere.hugeicons.stroke.Globe
+import me.rerere.hugeicons.stroke.ImageUpload
+import me.rerere.hugeicons.stroke.LockOpen
+import me.rerere.hugeicons.stroke.SecurityLock
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
@@ -101,7 +109,10 @@ import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkahub.data.files.FilesManager
-import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.datastore.chatReasoning
+import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.reasoningChoices
+import me.rerere.rikkahub.data.datastore.recentChatModels
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
@@ -113,6 +124,7 @@ import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionItem
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionList
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionProvider
 import me.rerere.rikkahub.ui.components.ui.KeepScreenOn
+import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionRecordAudio
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
@@ -128,7 +140,7 @@ import me.rerere.rikkahub.ui.pages.chat.VoiceSessionState
 import kotlin.uuid.Uuid
 
 @Composable
-fun ChatInput(
+internal fun ChatInput(
     state: ChatInputState,
     loading: Boolean,
     settings: Settings,
@@ -138,7 +150,8 @@ fun ChatInput(
     modifier: Modifier = Modifier,
     completionProviders: List<ChatCompletionProvider> = emptyList(),
     onUpdateChatModel: (Model) -> Unit,
-    onUpdateAssistant: (Assistant) -> Unit,
+    onUpdateReasoning: (Model, ReasoningLevel) -> Unit,
+    attachmentActions: ChatAttachmentPickerActions,
     onUpdateSearchService: (Int) -> Unit,
     onMoreClick: () -> Unit,
     onCancelClick: () -> Unit,
@@ -169,6 +182,13 @@ fun ChatInput(
         providers = settings.providers,
         type = ModelType.CHAT,
     )
+    val model = settings.getCurrentChatModel()
+    val choices = remember(model, settings.providers) {
+        model?.reasoningChoices(model.findProvider(settings.providers)).orEmpty()
+    }
+    val level = model?.let(settings::chatReasoning) ?: ReasoningLevel.AUTO
+    val searchActive = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true
+    val recent = remember(settings.recentChatModelIds, settings.providers, model?.id) { settings.recentChatModels() }
 
     // While generating, the send button stays "Stop" only when there's nothing typed
     // (or an in-place edit is armed — mid-generation edits are not supported). With
@@ -279,75 +299,31 @@ fun ChatInput(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
+                            .padding(bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ComposerFanButton(
+                            label = stringResource(R.string.more_options),
+                            attachments = true,
+                            actions = listOf(
+                                FanAction(stringResource(R.string.take_picture), HugeIcons.Camera01,
+                                    select = attachmentActions.onTakePicture),
+                                FanAction(stringResource(R.string.composer_upload_image), HugeIcons.ImageUpload,
+                                    select = attachmentActions.onPickImage),
+                                FanAction(stringResource(R.string.upload_file), HugeIcons.FileUpload,
+                                    select = attachmentActions.onPickFile),
+                            ),
+                            modifier = Modifier.size(48.dp).testTag("composer_attachments")
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
+                            onClick = onMoreClick,
                         ) {
-                            // Model Picker
-                            ModelSelectorButton(
-                                state = modelListState,
-                                onlyIcon = true,
-                                modifier = Modifier,
-                            )
-
-                            // Search
-                            val enableSearchMsg = stringResource(R.string.web_search_enabled)
-                            val disableSearchMsg = stringResource(R.string.web_search_disabled)
-                            val chatModel = settings.getCurrentChatModel()
-                            SearchPickerButton(
-                                enableSearch = enableSearch,
-                                settings = settings,
-                                onUpdateSearchMode = { mode ->
-                                    onUpdateSearchMode(mode)
-                                    val enabled = mode != SearchMode.OFF
-                                    toaster.show(
-                                        message = if (enabled) enableSearchMsg else disableSearchMsg,
-                                        duration = 1.seconds,
-                                        type = if (enabled) {
-                                            ToastType.Success
-                                        } else {
-                                            ToastType.Normal
-                                        }
-                                    )
-                                },
-                                onUpdateSearchService = onUpdateSearchService,
-                                model = chatModel,
-                            )
-
-                            // Reasoning
-                            val model = settings.getCurrentChatModel()
-                            if (model?.abilities?.contains(ModelAbility.REASONING) == true) {
-                                ReasoningButton(
-                                    reasoningLevel = assistant.reasoningLevel,
-                                    onUpdateReasoningLevel = {
-                                        onUpdateAssistant(assistant.copy(reasoningLevel = it))
-                                    },
-                                    onlyIcon = true,
-                                )
-                            }
-
-                            PermissionModeSelector()
+                            Icon(HugeIcons.Add01, null, Modifier.size(30.dp))
                         }
-
-                        ActionIconButton(
-                            onClick = onMoreClick
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Add01,
-                                contentDescription = stringResource(R.string.more_options)
-                            )
-                        }
-
-                        if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
-                            AsrButton(
-                                state = asrState,
-                                onClick = {
+                        // The animated recording label can grow, but never at the expense of Send.
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                            if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
+                                AsrButton(state = asrState) {
                                     when (asrState.status) {
                                         ASRStatus.Listening -> asr.stop()
                                         ASRStatus.Idle, ASRStatus.Error -> {
@@ -366,7 +342,44 @@ fun ChatInput(
                                         ASRStatus.Connecting, ASRStatus.Stopping -> {}
                                     }
                                 }
-                            )
+                            }
+                        }
+
+                        PermissionModeSelector()
+                        ComposerFanButton(
+                            label = model?.displayName?.ifBlank { model.modelId }
+                                ?: stringResource(R.string.model_list_select_model),
+                            menuLabel = stringResource(R.string.composer_recent_models),
+                            attachments = false,
+                            actions = recent.map { item ->
+                                val provider = item.findProvider(settings.providers, checkOverwrite = false)
+                                val name = item.displayName.ifBlank { item.modelId }
+                                val title = listOfNotNull(
+                                    name.takeIf { it.isNotBlank() },
+                                    provider?.name?.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                                FanAction(title, modelId = item.modelId) {
+                                    onUpdateChatModel(item)
+                                }
+                            },
+                            modifier = Modifier.testTag("composer_model").heightIn(min = 48.dp).widthIn(min = 48.dp),
+                            onClick = modelListState::open,
+                        ) {
+                            Row(
+                                Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (model != null) {
+                                    AutoAIIcon(model.modelId, Modifier.size(26.dp), color = Color.Transparent)
+                                } else Icon(HugeIcons.Brain02, null, Modifier.size(26.dp))
+                                if (choices.isNotEmpty()) ReasoningBadge(level, choices)
+                                if (searchActive) Icon(
+                                    HugeIcons.Globe, stringResource(R.string.web_search_enabled),
+                                    Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                         }
 
                         // 录音中熄屏会截断语音输入；两种情况共用一个，各放一个的话先结束的那个会清掉亮屏标记
@@ -379,55 +392,7 @@ fun ChatInput(
                             enter = fadeIn() + scaleIn(),
                             exit = fadeOut() + scaleOut(),
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .testTag("chat_send_button")
-                                    .clip(CircleShape)
-                                    .combinedClickable(
-                                        enabled = loading || !state.isEmpty(),
-                                        onClick = {
-                                            sendMessage()
-                                        }, onLongClick = {
-                                            sendMessageWithoutAnswer()
-                                        }
-                                    )
-                            ) {
-                                if (loading) {
-                                    KeepScreenOn()
-                                }
-                                val containerColor = when {
-                                    showStop -> MaterialTheme.colorScheme.errorContainer
-                                    state.isEmpty() -> MaterialTheme.colorScheme.surfaceContainerHigh
-                                    else -> MaterialTheme.colorScheme.primary
-                                }
-                                val contentColor = when {
-                                    showStop -> MaterialTheme.colorScheme.onErrorContainer
-                                    state.isEmpty() -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                                    else -> MaterialTheme.colorScheme.onPrimary
-                                }
-                                Surface(
-                                    modifier = Modifier.fillMaxSize(),
-                                    shape = CircleShape,
-                                    color = containerColor,
-                                    content = {})
-                                if (showStop) {
-                                    Icon(
-                                        imageVector = HugeIcons.Cancel01,
-                                        contentDescription = stringResource(R.string.stop),
-                                        tint = contentColor,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = HugeIcons.ArrowUp02,
-                                        contentDescription = stringResource(R.string.send),
-                                        tint = contentColor,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
+                            SendButton(showStop, state.isEmpty(), ::sendMessage, ::sendMessageWithoutAnswer)
                         }
                     }
                 }
@@ -436,21 +401,45 @@ fun ChatInput(
         }
     }
 
+    val enabledMsg = stringResource(R.string.web_search_enabled)
+    val disabledMsg = stringResource(R.string.web_search_disabled)
     ModelListSheet(
         state = modelListState,
         onSelect = onUpdateChatModel,
+        searchBarTrailing = {
+            SearchPickerIconButton(
+                enableSearch = enableSearch,
+                settings = settings,
+                model = model,
+                onUpdateSearchMode = { mode ->
+                    onUpdateSearchMode(mode)
+                    toaster.show(if (mode == SearchMode.OFF) disabledMsg else enabledMsg, duration = 1.seconds)
+                },
+                onUpdateSearchService = onUpdateSearchService,
+            )
+        },
+        showProviderFilter = false,
+        footer = if (model != null && choices.size >= 2) {
+            {
+                InlineReasoningSliderBar(
+                    reasoningLevel = level,
+                    levels = choices,
+                    onUpdateReasoningLevel = { onUpdateReasoning(model, it) },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        } else null,
     )
 }
 
 @Composable
 private fun SendButton(
-    loading: Boolean,
+    showStop: Boolean,
     empty: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val showStop = loading && empty
     val containerColor = when {
         showStop -> MaterialTheme.colorScheme.errorContainer
         empty -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -464,7 +453,7 @@ private fun SendButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(30.dp)
+            .size(48.dp)
             .testTag("chat_send_button")
             .clip(CircleShape)
             .combinedClickable(
@@ -483,7 +472,7 @@ private fun SendButton(
             imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
             contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
             tint = contentColor,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(26.dp)
         )
     }
 }
@@ -501,6 +490,7 @@ private fun PermissionModeSelector() {
 
     fun selectMode(selected: ChatPermissionMode) {
         expanded = false
+        if (selected == mode) return
         if (selected == ChatPermissionMode.FULL_ACCESS) {
             confirmFullAccess = true
         } else {
@@ -515,51 +505,30 @@ private fun PermissionModeSelector() {
     }
 
     Box {
-        Surface(
-            onClick = { expanded = true },
-            shape = CircleShape,
-            color = if (mode == ChatPermissionMode.FULL_ACCESS) {
-                MaterialTheme.colorScheme.errorContainer
-            } else {
-                Color.Transparent
-            },
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Shield01,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = stringResource(
-                        when (mode) {
-                            ChatPermissionMode.MANUAL -> R.string.permission_mode_manual
-                            ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review
-                            ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access
-                        }
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                )
+        IconButton(onClick = { expanded = true }) {
+            val scheme = MaterialTheme.colorScheme
+            val (icon, description, tint) = when (mode) {
+                ChatPermissionMode.MANUAL -> Triple(HugeIcons.SecurityLock, R.string.permission_mode_manual, scheme.onSurfaceVariant)
+                ChatPermissionMode.AUTO_REVIEW -> Triple(HugeIcons.AiSecurity01, R.string.permission_mode_auto_review, scheme.primary)
+                ChatPermissionMode.FULL_ACCESS -> Triple(HugeIcons.LockOpen, R.string.permission_mode_full_access, scheme.error)
             }
+            Icon(icon, stringResource(description), Modifier.size(22.dp), tint = tint)
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             ChatPermissionMode.entries.forEach { option ->
+                val isSelected = option == mode
                 DropdownMenuItem(
                     text = {
                         Column {
                             Text(
-                                stringResource(
+                                text = stringResource(
                                     when (option) {
                                         ChatPermissionMode.MANUAL -> R.string.permission_mode_manual
                                         ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review
                                         ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access
                                     }
-                                )
+                                ),
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Unspecified,
                             )
                             Text(
                                 text = stringResource(
@@ -574,6 +543,16 @@ private fun PermissionModeSelector() {
                             )
                         }
                     },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = HugeIcons.CheckmarkCircle02,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    } else null,
                     onClick = { selectMode(option) },
                 )
             }
@@ -602,26 +581,6 @@ private fun PermissionModeSelector() {
                 }
             },
         )
-    }
-}
-
-@Composable
-private fun ActionIconButton(
-    onClick: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.size(30.dp),
-        shape = CircleShape,
-        tonalElevation = 0.dp,
-        color = Color.Transparent,
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center
-        ) {
-            content()
-        }
     }
 }
 
@@ -756,7 +715,7 @@ private fun TextInputRow(
                             onClick = {
                                 isFullScreen = !isFullScreen
                             }) {
-                            Icon(HugeIcons.Fullscreen, null)
+                            Icon(HugeIcons.Fullscreen, stringResource(R.string.text_area_fullscreen_edit), Modifier.size(17.dp))
                         }
                     }
                 }

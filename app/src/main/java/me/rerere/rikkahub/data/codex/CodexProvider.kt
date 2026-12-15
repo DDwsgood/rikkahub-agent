@@ -82,6 +82,11 @@ class CodexProvider(
                     modelId = slug,
                     displayName = item["display_name"]?.jsonPrimitive?.contentOrNull ?: slug,
                     inputModalities = modalities,
+                    supportedReasoningLevels = item["supported_reasoning_levels"]?.jsonArray.orEmpty()
+                        .mapNotNull { option ->
+                            val effort = ((option as? JsonObject)?.get("effort") ?: option) as? JsonPrimitive
+                            ReasoningLevel.entries.find { it.effort == effort?.contentOrNull }
+                        },
                     abilities = buildList {
                         add(ModelAbility.TOOL)
                         if (

@@ -127,6 +127,10 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 modelId = settings.chatModelId,
                 providers = settings.providers,
                 onSelect = { model -> vm.updateSettings { it.copy(chatModelId = model.id) } },
+                reasoningTitle = stringResource(R.string.default_chat_reasoning),
+                reasoningHint = stringResource(R.string.default_chat_reasoning_hint),
+                reasoningLevel = settings.defaultChatReasoning,
+                onUpdateReasoningLevel = { level -> vm.updateSettings { it.copy(defaultChatReasoning = level) } },
             )
         }
         item {
@@ -497,6 +501,8 @@ private fun ModelSettingItem(
     providers: List<ProviderSetting>,
     onSelect: (Model) -> Unit,
     reasoningLevel: ReasoningLevel? = null,
+    reasoningTitle: String = stringResource(R.string.assistant_page_thinking_budget),
+    reasoningHint: String = stringResource(R.string.reasoning_picker_hint),
     onUpdateReasoningLevel: ((ReasoningLevel) -> Unit)? = null,
 ) {
     val state = rememberModelListState(
@@ -533,10 +539,11 @@ private fun ModelSettingItem(
             )
             if (reasoningLevel != null && onUpdateReasoningLevel != null) {
                 item(
-                    headlineContent = { Text(stringResource(R.string.assistant_page_thinking_budget)) },
+                    headlineContent = { Text(reasoningTitle) },
                     trailingContent = {
                         ReasoningButton(
                             reasoningLevel = reasoningLevel,
+                            hint = reasoningHint,
                             onUpdateReasoningLevel = onUpdateReasoningLevel,
                         )
                     },

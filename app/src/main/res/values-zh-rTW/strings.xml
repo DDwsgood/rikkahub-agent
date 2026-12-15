@@ -2930,4 +2930,20 @@
   <string name="workspace_detail_compatibility_mode">相容模式</string>
   <string name="workspace_detail_compatibility_mode_desc">如果終端機無法啟動，請嘗試啟用此選項。這可能會降低效能。適用於新的終端機分頁和後續指令。</string>
   <string name="workspace_detail_settings_save_failed">儲存設定失敗</string>
+  <string name="default_chat_reasoning">預設思考強度</string>
+  <string name="default_chat_reasoning_hint">僅適用於尚未調整思考強度的聊天模型。個別調整後，所有對話使用該模型時都會沿用。</string>
+  <string name="composer_recent_models">最近使用的模型</string>
+  <string name="composer_upload_image">上傳圖片</string>
+  <string name="reasoning_short_off">無</string>
+  <string name="reasoning_short_auto">自動</string>
+  <string name="reasoning_short_low">低</string>
+  <string name="reasoning_short_medium">中</string>
+  <string name="reasoning_short_high">高</string>
+  <string name="reasoning_short_xhigh">超高</string>
+  <string name="reasoning_short_max">最高</string>
+  <string name="search_picker_mode_off">關閉</string>
+  <string name="search_picker_mode_local">搜尋工具</string>
+  <string name="search_picker_mode_builtin">模型內建</string>
+  <string name="search_picker_no_extra_config">無需額外設定，開箱即用。</string>
+  <string name="search_picker_test_toggle">測試搜尋</string>
 </resources>

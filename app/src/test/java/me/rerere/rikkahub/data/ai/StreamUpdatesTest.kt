@@ -1,0 +1,105 @@
+package me.rerere.rikkahub.data.ai
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import me.rerere.ai.ui.StreamChunk
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+
+class StreamUpdatesTest {
+    @Test
+    fun `fast stream merges in order and emits first tick and tail from the collecting flow`() = runBlocking {
+        val chunks = List(2400) { StreamChunk.TextDelta("answer", "$it,") }
+        val text = StringBuilder()
+        var clock = 0L
+        val snapshots = flow {
+            chunks.asFlow().collectStreamUpdates(merge = {
+                text.append((it as StreamChunk.TextDelta).text)
+                clock++
+            }, nowMs = { clock }) { emit(text.toString()) }
+        }.toList()
+        assertEquals("0,", snapshots.first())
+        assertEquals(chunks.joinToString("") { it.text }, snapshots.last())
+        assertEquals(49, snapshots.size)
+    }
+
+    @Test
+    fun `reasoning text and parallel tool boundaries are immediate`() = runBlocking {
+        val events = listOf(
+            StreamChunk.ReasoningDelta("r", "a"), StreamChunk.ReasoningDelta("r", "b"),
+            StreamChunk.ReasoningEnd("r"), StreamChunk.TextDelta("t", "c"),
+            StreamChunk.ToolCallStart("1"), StreamChunk.ToolCallDelta("1", inputDelta = "{"),
+            StreamChunk.ToolCallDelta("1", inputDelta = "}"), StreamChunk.ToolCallDelta("2", inputDelta = "{}"),
+            StreamChunk.ToolCallEnd("1"), StreamChunk.ToolCallEnd("2"),
+        )
+        val merged = mutableListOf<StreamChunk>()
+        val published = mutableListOf<Int>()
+        events.asFlow().collectStreamUpdates(merge = { merged += it }, nowMs = { 0L }) { published += merged.size }
+        assertEquals(events, merged)
+        assertEquals(listOf(1, 3, 4, 5, 6, 8, 9, 10), published)
+    }
+
+    @Test
+    fun `quiet connection flushes its last fragment without waiting for another event`() = runBlocking {
+        val flushed = CompletableDeferred<Unit>()
+        var count = 0
+        withTimeout(3_000) {
+            flow {
+                emit(StreamChunk.TextDelta("t", "a"))
+                emit(StreamChunk.TextDelta("t", "b"))
+                flushed.await()
+            }.collectStreamUpdates({ count++ }) { if (count == 2) flushed.complete(Unit) }
+        }
+        assertTrue(flushed.isCompleted)
+    }
+
+    @Test
+    fun `provider error publishes pending text and preserves the exception`() = runBlocking {
+        val failure = IOException("disconnected")
+        val published = mutableListOf<String>()
+        val text = StringBuilder()
+        val caught = runCatching {
+            flow {
+                emit(StreamChunk.TextDelta("t", "a"))
+                emit(StreamChunk.TextDelta("t", "b"))
+                throw failure
+            }.collectStreamUpdates({ text.append((it as StreamChunk.TextDelta).text) }) { published += text.toString() }
+        }.exceptionOrNull()
+        // Debug stack-trace recovery may copy the exception at a coroutine boundary.
+        assertTrue(caught is IOException)
+        assertEquals(failure.message, caught?.message)
+        assertTrue(generateSequence(caught) { it.cause }.any { it === failure })
+        assertEquals(listOf("a", "ab"), published)
+    }
+
+    @Test
+    fun `stop retains pending merge for finalization and closes the producer`() = runBlocking {
+        val merged = CompletableDeferred<Unit>()
+        var count = 0
+        var closed = false
+        val job = launch {
+            flow {
+                try {
+                    emit(StreamChunk.TextDelta("t", "a"))
+                    emit(StreamChunk.TextDelta("t", "b"))
+                    awaitCancellation()
+                } finally {
+                    closed = true
+                }
+            }.collectStreamUpdates({ if (++count == 2) merged.complete(Unit) }) {}
+        }
+        withTimeout(3_000) { merged.await() }
+        job.cancelAndJoin()
+        assertTrue(closed)
+        assertEquals(2, count)
+    }
+}

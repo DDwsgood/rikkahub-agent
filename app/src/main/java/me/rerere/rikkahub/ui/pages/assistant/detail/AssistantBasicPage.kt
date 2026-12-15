@@ -41,6 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.reasoningChoices
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
@@ -487,19 +490,23 @@ internal fun AssistantBasicContent(
                     )
                 }
             )
-            HorizontalDivider()
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_thinking_budget))
-                },
-            ) {
-                ReasoningButton(
-                    reasoningLevel = assistant.reasoningLevel,
-                    onUpdateReasoningLevel = { level ->
-                        onUpdate(assistant.copy(reasoningLevel = level))
-                    }
-                )
+            val settings by vm.settings.collectAsStateWithLifecycle()
+            val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+            val reasoningChoices = model?.reasoningChoices(model.findProvider(providers)).orEmpty()
+            if (reasoningChoices.size >= 2) {
+                HorizontalDivider()
+                FormItem(
+                    modifier = Modifier.padding(8.dp),
+                    label = {
+                        Text(stringResource(R.string.assistant_page_thinking_budget))
+                    },
+                ) {
+                    ReasoningButton(
+                        reasoningLevel = assistant.reasoningLevel,
+                        levels = reasoningChoices,
+                        onUpdateReasoningLevel = vm::setReasoning,
+                    )
+                }
             }
             HorizontalDivider()
             FormItem(

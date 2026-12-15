@@ -144,6 +144,10 @@ class AssistantDetailVM(
         }
     }
 
+    fun setReasoning(level: me.rerere.ai.core.ReasoningLevel) {
+        viewModelScope.launch { settingsStore.updateAssistantReasoningLevel(assistantId, level) }
+    }
+
     fun update(assistant: Assistant) {
         viewModelScope.launch {
             settingsStore.update { latest ->

@@ -268,6 +268,9 @@ internal fun ModelSelectorButton(
 fun ModelListSheet(
     state: ModelListState,
     onSelect: (Model) -> Unit,
+    searchBarTrailing: (@Composable () -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
+    showProviderFilter: Boolean = footer == null,
 ) {
     if (!state.visible) return
 
@@ -301,6 +304,9 @@ fun ModelListSheet(
                 currentModel = state.modelId,
                 providers = state.filteredProviders,
                 modelType = state.type,
+                searchBarTrailing = searchBarTrailing,
+                footer = footer,
+                showProviderFilter = showProviderFilter,
                 onSelect = {
                     onSelect(it)
                     dismiss()
@@ -318,6 +324,9 @@ private fun ColumnScope.ModelList(
     currentModel: Uuid? = null,
     providers: List<ProviderSetting>,
     modelType: ModelType,
+    searchBarTrailing: (@Composable () -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
+    showProviderFilter: Boolean = footer == null,
     onSelect: (Model) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -441,33 +450,40 @@ private fun ColumnScope.ModelList(
         }.toMap()
     }
 
-    Surface(
-        shape = RoundedCornerShape(50),
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        OutlinedTextField(
-            value = searchKeywords,
-            onValueChange = { searchKeywords = it },
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = {
-                Text(
-                    text = stringResource(R.string.model_list_search_placeholder),
-                )
-            },
+        Surface(
             shape = RoundedCornerShape(50),
-            colors = TextFieldDefaults.colors(
-                unfocusedIndicatorColor = Color.Transparent,
-                focusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = Color.Transparent,
-                unfocusedContainerColor = Color.Transparent,
-            ),
-            leadingIcon = {
-                Icon(HugeIcons.Search01, null)
-            },
-            maxLines = 1,
-        )
+            modifier = Modifier.weight(1f),
+        ) {
+            OutlinedTextField(
+                value = searchKeywords,
+                onValueChange = { searchKeywords = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.model_list_search_placeholder),
+                    )
+                },
+                shape = RoundedCornerShape(50),
+                colors = TextFieldDefaults.colors(
+                    unfocusedIndicatorColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent,
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                ),
+                leadingIcon = {
+                    Icon(HugeIcons.Search01, null)
+                },
+                maxLines = 1,
+            )
+        }
+        searchBarTrailing?.invoke()
     }
 
     LazyColumn(
@@ -636,31 +652,31 @@ private fun ColumnScope.ModelList(
         }
     }
 
-    // 供应商Badge行
-    val providerBadgeListState = rememberLazyListState()
-    LaunchedEffect(lazyListState) {
-        // 当LazyColumn滚动时，LazyRow也跟随滚动
-        @OptIn(kotlinx.coroutines.FlowPreview::class)
-        snapshotFlow { lazyListState.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .debounce(100) // 防抖处理
-            .collect { index ->
-                if (index > 0) {
-                    val currentProvider = providerPositions.entries.findLast {
-                        index > it.value
-                    }
-                    val index = providers.indexOfFirst { it.id == currentProvider?.key }
-                    if (index >= 0) {
-                        providerBadgeListState.animateScrollToItem(index)
+    // 供应商Badge行（若提供底部自定义 footer 或禁用过滤则替换之）
+    if (showProviderFilter && providers.isNotEmpty()) {
+        val providerBadgeListState = rememberLazyListState()
+        LaunchedEffect(lazyListState) {
+            // 当LazyColumn滚动时，LazyRow也跟随滚动
+            @OptIn(kotlinx.coroutines.FlowPreview::class)
+            snapshotFlow { lazyListState.firstVisibleItemIndex }
+                .distinctUntilChanged()
+                .debounce(100) // 防抖处理
+                .collect { index ->
+                    if (index > 0) {
+                        val currentProvider = providerPositions.entries.findLast {
+                            index > it.value
+                        }
+                        val idx = providers.indexOfFirst { it.id == currentProvider?.key }
+                        if (idx >= 0) {
+                            providerBadgeListState.animateScrollToItem(idx)
+                        } else {
+                            providerBadgeListState.requestScrollToItem(0)
+                        }
                     } else {
                         providerBadgeListState.requestScrollToItem(0)
                     }
-                } else {
-                    providerBadgeListState.requestScrollToItem(0)
                 }
-            }
-    }
-    if (providers.isNotEmpty()) {
+        }
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -685,6 +701,7 @@ private fun ColumnScope.ModelList(
             }
         }
     }
+    footer?.invoke()
 }
 
 @Composable

@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Size
@@ -93,11 +94,10 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
         )
     }
 
-    LaunchedEffect(reasoning.reasoning, loading) {
+    LaunchedEffect(state, loading, settings.displaySetting.showThinkingContent) {
         if (loading) {
             if (!state.expandState.expanded && settings.displaySetting.showThinkingContent)
                 state.expandState = ReasoningCardState.Preview
-            scrollState.animateScrollTo(scrollState.maxValue)
         } else {
             if (state.expandState.expanded) {
                 state.expandState = if (settings.displaySetting.autoCloseThinking)
@@ -112,7 +112,7 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
         if (loading) {
             while (isActive) {
                 state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
-                delay(50)
+                delay(100)
             }
         }
     }
@@ -130,6 +130,11 @@ private fun ReasoningContent(
     loading: Boolean,
 ) {
     val isPreview = expandState == ReasoningCardState.Preview
+    LaunchedEffect(scrollState, isPreview) {
+        if (isPreview) snapshotFlow { scrollState.maxValue }.collect { height ->
+            if (height != Int.MAX_VALUE) scrollState.scrollTo(height)
+        }
+    }
     val reasoningTextStyle = MaterialTheme.typography.bodySmall.copy(
         fontFamily = LocalTextStyle.current.fontFamily,
     )
@@ -167,20 +172,22 @@ private fun ReasoningContent(
                 }
             }
     ) {
+        val displayText = remember(reasoning.reasoning, assistant?.regexes) {
+            reasoning.reasoning.replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = true)
+        }
         val reasoningContent = @Composable {
             MarkdownBlock(
-                content = reasoning.reasoning.replaceRegexes(
-                    assistant = assistant,
-                    scope = AssistantAffectScope.ASSISTANT,
-                    visual = true,
-                ),
+                content = displayText,
                 style = reasoningTextStyle,
                 modifier = Modifier.fillMaxSize(),
             )
         }
         // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
         // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
-        if (loading) {
+        if (isPreview && loading) {
+            // Only a few lines fit in the 100dp preview. Expanding still renders all Markdown.
+            Text(displayText.takeLast(600), style = reasoningTextStyle)
+        } else if (loading) {
             reasoningContent()
         } else {
             SelectionContainer {
@@ -199,7 +206,9 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     collapsedAdaptiveWidth: Boolean = false,
 ) {
     val (state, loading) = rememberReasoningState(reasoning)
-    val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
+    val thinkingTitle = remember(loading, reasoning.reasoning) {
+        if (loading) reasoning.reasoning.extractThinkingTitle() else null
+    }
     val showThinkingTitle = loading && thinkingTitle != null
     val chatFontFamily = LocalTextStyle.current.fontFamily
 

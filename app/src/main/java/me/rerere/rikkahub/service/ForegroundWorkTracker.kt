@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.service
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -13,6 +17,14 @@ internal class ForegroundWorkTracker(
 ) {
     private val lock = Any()
     private var activeCount = 0
+
+    /** Acquire before dispatch, but release even if a replacement cancels the lazy job before entry. */
+    fun launchLazy(scope: CoroutineScope, block: suspend () -> Unit): Job {
+        val release = acquire()
+        val job = scope.launch(start = CoroutineStart.LAZY) { block() }
+        job.invokeOnCompletion { release() }
+        return job
+    }
 
     fun acquire(): () -> Unit {
         synchronized(lock) {

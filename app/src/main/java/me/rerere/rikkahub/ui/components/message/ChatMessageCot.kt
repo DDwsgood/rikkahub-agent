@@ -47,7 +47,9 @@ sealed interface MessagePartBlock {
  * 将 parts 分组成 ThinkingBlock 和 ContentBlock
  * 连续的 Reasoning、客户端 Tool 和 ServerTool 会被分组到一个 ThinkingBlock 中
  */
-fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
+fun List<UIMessagePart>.groupMessageParts(
+    expandTool: (UIMessagePart.Tool) -> List<UIMessagePart.Tool> = { it.expandBatchToolForDisplay() },
+): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
     var currentThinkingSteps = mutableListOf<ThinkingStep>()
 
@@ -65,7 +67,7 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
             }
 
             is UIMessagePart.Tool -> {
-                part.expandBatchToolForDisplay().forEach { expanded ->
+                expandTool(part).forEach { expanded ->
                     currentThinkingSteps.add(ThinkingStep.ToolStep(expanded))
                 }
             }
@@ -88,6 +90,11 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
     return result
 }
 
+private val batchTools = setOf(
+    "workspace_read_file", "workspace_write_file", "workspace_edit_file", "workspace_export_to_downloads",
+    "search_web", "memory_tool",
+)
+
 /**
  * Expands a single batched tool call (e.g., `workspace_read_file` with `paths: [a, b]`,
  * `workspace_write_file` with `files: [...]`, `workspace_edit_file` with `edits: [...]`,
@@ -100,11 +107,11 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
  * approval action bar binds cleanly to the real `toolCallId`.
  */
 internal fun UIMessagePart.Tool.expandBatchToolForDisplay(): List<UIMessagePart.Tool> {
-    if (isPending) return listOf(this)
+    if (isPending || toolName !in batchTools) return listOf(this)
     val argsObj = inputAsJson() as? JsonObject ?: return listOf(this)
     val firstTextPart = output.firstOrNull { it is UIMessagePart.Text } as? UIMessagePart.Text
-    val outputObj = firstTextPart?.let {
-        runCatching { JsonInstant.parseToJsonElement(it.text) as? JsonObject }.getOrNull()
+    val outputObj by lazy(LazyThreadSafetyMode.NONE) {
+        firstTextPart?.let { runCatching { JsonInstant.parseToJsonElement(it.text) as? JsonObject }.getOrNull() }
     }
 
     fun sliceOutput(arrayKey: String, index: Int, extraMetadata: JsonObject? = null): List<UIMessagePart> {

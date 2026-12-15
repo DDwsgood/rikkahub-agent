@@ -1917,7 +1917,7 @@ private fun ProviderOverrideSettings(
  * the registry lookup clobbered OpenRouter's detected image/tool/reasoning capabilities.
  */
 private fun Model.enrichCapabilities(): Model =
-    if (supportedParameters.isNotEmpty()) {
+    if (supportedParameters.isNotEmpty() || supportedReasoningLevels.isNotEmpty()) {
         this
     } else {
         copy(

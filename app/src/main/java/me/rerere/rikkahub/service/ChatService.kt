@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.service
 
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
@@ -115,6 +116,8 @@ import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.chatReasoning
+import me.rerere.rikkahub.data.datastore.rememberChatModel
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.DEFAULT_AUTO_MODEL_ID
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -603,6 +606,8 @@ class ChatService(
      */
     private val conversationNotificationSequence = ConcurrentHashMap<Uuid, Int>()
     private val nextConversationNotificationSequence = AtomicInteger(0)
+    private data class LiveUpdate(val postedAt: Long, val status: String)
+    private val liveUpdates = ConcurrentHashMap<Uuid, LiveUpdate>()
 
     private fun notificationSequenceFor(conversationId: Uuid): Int =
         conversationNotificationSequence.computeIfAbsent(conversationId) {
@@ -659,7 +664,10 @@ class ChatService(
 
     private val lifecycleObserver = LifecycleEventObserver { _, event ->
         when (event) {
-            Lifecycle.Event.ON_START -> _isForeground.value = true
+            Lifecycle.Event.ON_START -> {
+                _isForeground.value = true
+                liveUpdates.keys.toList().forEach(::cancelLiveUpdateNotification)
+            }
             Lifecycle.Event.ON_STOP -> {
                 _isForeground.value = false
                 // A user leaving the app does not cancel AppScope generation. Flush the latest
@@ -676,6 +684,21 @@ class ChatService(
 
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycleObserver)
+        // Per-chat slots are process-local. Remove only old ongoing previews, not completion,
+        // approval, or foreground-service notifications, after an abrupt process death.
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return@launch
+                val activeLiveIds = liveUpdates.keys.mapTo(HashSet()) { getLiveUpdateNotificationId(it) }
+                manager.activeNotifications.forEach { entry ->
+                    if (entry.isOngoing && entry.notification.channelId == CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID &&
+                        entry.id > 10_000 && entry.id !in activeLiveIds
+                    ) {
+                        manager.cancel(entry.id)
+                    }
+                }
+            }.onFailure { Log.w(TAG, "Unable to clear stale chat previews", it) }
+        }
     }
 
     fun cleanup() = runCatching {
@@ -835,20 +858,14 @@ class ChatService(
     }
 
     private fun launchGenerationJob(
-        conversationId: Uuid,
         keepAliveInBackground: Boolean = true,
         block: suspend () -> Unit,
     ): Job {
         if (!keepAliveInBackground) return appScope.launch(start = CoroutineStart.LAZY) { block() }
 
-        val releaseForegroundWork = foregroundWorkTracker.acquire()
-        return appScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                awaitForegroundWorkReady()
-                block()
-            } finally {
-                releaseForegroundWork()
-            }
+        return foregroundWorkTracker.launchLazy(appScope) {
+            awaitForegroundWorkReady()
+            block()
         }
     }
 
@@ -936,7 +953,7 @@ class ChatService(
         val session = getOrCreateSession(conversationId)
         var previousJob: Job? = null
 
-        val job = appScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+        val job = launchGenerationJob(keepAliveInBackground = answer) {
             try {
                 // Join the displaced predecessor AND acquire the per-session sendExecutionMutex
                 // so even 3+ rapid sends (where an unstarted middle job cancels instantly) can
@@ -1255,7 +1272,8 @@ class ChatService(
             pending.forEach { sessions[conversationId]?.enqueueSteer(it) }
             return
         }
-        val job = appScope.launch {
+        val session = sessions[conversationId] ?: return
+        val job = launchGenerationJob {
             try {
                 handleMessageComplete(conversationId)
                 _generationDoneFlow.emit(conversationId)
@@ -1265,7 +1283,7 @@ class ChatService(
                 }
             }
         }
-        sessions[conversationId]?.setJob(job)
+        session.setJob(job)
     }
 
     /**
@@ -1417,10 +1435,8 @@ class ChatService(
         val session = getOrCreateSession(conversationId)
         val previousJob = session.getJob()
 
-        val releaseForegroundWork = foregroundWorkTracker.acquire()
-        val job = appScope.launch {
+        val job = launchGenerationJob {
             try {
-                awaitForegroundWorkReady()
                 previousJob?.join()
                 val conversation = session.state.value
 
@@ -1434,7 +1450,7 @@ class ChatService(
                 val indexAt = conversation.messageNodes.indexOf(node)
                 if (indexAt < 0) {
                     Log.w(TAG, "regenerateAtMessage: node for message ${message.id} not in conversation; skipping")
-                    return@launch
+                    return@launchGenerationJob
                 }
                 if (message.role == MessageRole.USER) {
                     // 如果是用户消息，则截止到当前消息
@@ -1468,8 +1484,6 @@ class ChatService(
                 if (e is CancellationException) throw e
                 session.messageQueue.pause()
                 addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
-            } finally {
-                releaseForegroundWork()
             }
         }
 
@@ -1529,10 +1543,8 @@ class ChatService(
             }
         }
 
-        val releaseForegroundWork = foregroundWorkTracker.acquire()
-        val job = appScope.launch {
+        val job = launchGenerationJob {
             try {
-                awaitForegroundWorkReady()
                 convMutex.withLock {
                     // Hydrate from disk if the in-memory session is empty (post-restart
                     // path). Without this, the snapshot read below sees an empty
@@ -1587,8 +1599,6 @@ class ChatService(
                 if (e is CancellationException) throw e
                 session.messageQueue.pause()
                 addError(e, conversationId, title = context.getString(R.string.error_title_tool_approval))
-            } finally {
-                releaseForegroundWork()
             }
         }
 
@@ -1843,14 +1853,15 @@ class ChatService(
         // this generation was queued (multi-assistant crosstalk). Everything downstream
         // (model, memories, tools, sender name) keys off this resolved assistant.
         val initialConversation = getConversationFlow(conversationId).value
-        val assistant = settings.getAssistantById(initialConversation.assistantId)
+        val selectedAssistant = settings.getAssistantById(initialConversation.assistantId)
             ?: settings.getCurrentAssistant()
         val model = settings.findModelById(
-            initialConversation.chatModelId ?: assistant.chatModelId ?: settings.chatModelId
+            initialConversation.chatModelId ?: selectedAssistant.chatModelId ?: settings.chatModelId
         )
             ?: throw IllegalStateException(
                 "No chat model selected. Pick one in Settings → Default models, or send /model in Telegram."
             )
+        val assistant = selectedAssistant.copy(reasoningLevel = settings.chatReasoning(model))
         // Defence against an upstream-Settings bug where disabling all providers can leave
         // the assistant's chatModelId pointing at a model whose provider has enabled=false:
         // the model lookup walks every provider regardless of state, so without this gate
@@ -1868,6 +1879,14 @@ class ChatService(
                 "Provider '${resolvedProvider.name}' is disabled — refusing to send. " +
                     "Re-enable it in Settings → Providers, or pick a different model with /model."
             )
+        }
+
+        // A conversation override or an assistant switch can use a model without opening the picker.
+        if (settings.recentChatModelIds.firstOrNull() != model.id) {
+            appScope.launch(Dispatchers.IO) {
+                runCatching { settingsStore.update { it.rememberChatModel(model.id) } }
+                    .onFailure { Log.w(TAG, "Unable to remember recent model", it) }
+            }
         }
 
         val senderName = if (assistant.useAssistantAvatar) {
@@ -2242,7 +2261,16 @@ class ChatService(
                 baseSystemAddendum
             }
 
+            fun mergeSnapshot(messages: List<UIMessage>): Conversation {
+                val current = getConversationFlow(conversationId).value
+                val view = compactedMessageView
+                return if (view?.compaction != null) {
+                    ContextCompactionView.mergeGeneratedMessages(current, view, messages)
+                } else current.updateCurrentMessages(messages)
+            }
+            val cancelledSnapshot = java.util.concurrent.atomic.AtomicReference<List<UIMessage>?>()
             generationLoop.generateText(
+                onCancelledSnapshot = cancelledSnapshot::set,
                 settings = settings,
                 model = model,
                 processingStatus = session.processingStatus,
@@ -2381,8 +2409,10 @@ class ChatService(
                 cancelLiveUpdateNotification(conversationId)
 
                 // 可能被取消了，或者意外结束，兜底更新
-                val updatedConversation = getConversationFlow(conversationId).value.copy(
-                    messageNodes = getConversationFlow(conversationId).value.messageNodes.map { node ->
+                val finalState = cancelledSnapshot.get()?.let(::mergeSnapshot)
+                    ?: getConversationFlow(conversationId).value
+                val updatedConversation = finalState.copy(
+                    messageNodes = finalState.messageNodes.map { node ->
                         node.copy(messages = node.messages.map { it.finishReasoning() })
                     },
                     updateAt = Instant.now()
@@ -2427,16 +2457,7 @@ class ChatService(
             }.collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        val currentConversation = getConversationFlow(conversationId).value
-                        val updatedConversation = if (compactedMessageView?.compaction != null) {
-                            ContextCompactionView.mergeGeneratedMessages(
-                                conversation = currentConversation,
-                                view = compactedMessageView,
-                                generatedMessages = chunk.messages,
-                            )
-                        } else {
-                            currentConversation.updateCurrentMessages(chunk.messages)
-                        }
+                        val updatedConversation = mergeSnapshot(chunk.messages)
                         updateConversation(conversationId, updatedConversation)
                         markStreamingPersistence(conversationId)
                         persistStreamingStateIfDue(conversationId)
@@ -3140,7 +3161,7 @@ class ChatService(
     private suspend fun awaitForegroundWorkReady() {
         // Reassert the service for every model round. This is cheap when it is already running,
         // and recovers when an OEM reclaimed it between a tool result and the next request.
-        ChatGenerationForegroundService.start(context)
+        ChatGenerationForegroundService.ensureStarted(context)
         if (!ChatGenerationForegroundService.awaitReady()) {
             // Keep the operation usable on devices that reject FGS promotion, while making the
             // degraded path explicit in logs. Normal interactive sends wait only until the
@@ -3453,10 +3474,11 @@ class ChatService(
         senderName: String
     ) {
         val lastMessage = messages.lastOrNull() ?: return
-        val parts = lastMessage.parts
-
-        // 确定当前状态
-        val (chipText, statusText, contentText) = determineNotificationContent(parts)
+        val now = SystemClock.elapsedRealtime()
+        val (chipText, statusText, contentText) = determineNotificationContent(lastMessage.parts)
+        val previous = liveUpdates[conversationId]
+        if (previous?.status == statusText && now - previous.postedAt < 1_000L) return
+        liveUpdates[conversationId] = LiveUpdate(now, statusText)
 
         context.sendNotification(
             channelId = CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID,
@@ -3473,13 +3495,15 @@ class ChatService(
             requestPromotedOngoing = true
             shortCriticalText = chipText
         }
+        // The foreground observer may have run while Android was posting the preview.
+        if (isForeground.value) cancelLiveUpdateNotification(conversationId)
     }
 
     private fun determineNotificationContent(parts: List<UIMessagePart>): Triple<String, String, String> {
         // 检查最近的 part 来确定状态
-        val lastReasoning = parts.filterIsInstance<UIMessagePart.Reasoning>().lastOrNull()
-        val lastTool = parts.filterIsInstance<UIMessagePart.Tool>().lastOrNull()
-        val lastText = parts.filterIsInstance<UIMessagePart.Text>().lastOrNull()
+        val lastReasoning = parts.lastOrNull { it is UIMessagePart.Reasoning } as? UIMessagePart.Reasoning
+        val lastTool = parts.lastOrNull { it is UIMessagePart.Tool } as? UIMessagePart.Tool
+        val lastText = parts.lastOrNull { it is UIMessagePart.Text } as? UIMessagePart.Text
 
         return when {
             // 正在执行工具
@@ -3525,7 +3549,9 @@ class ChatService(
     }
 
     private fun cancelLiveUpdateNotification(conversationId: Uuid) {
-        context.cancelNotification(getLiveUpdateNotificationId(conversationId))
+        if (liveUpdates.remove(conversationId) != null) {
+            context.cancelNotification(getLiveUpdateNotificationId(conversationId))
+        }
     }
 
     private fun getPendingIntent(context: Context, conversationId: Uuid): PendingIntent {
@@ -3623,12 +3649,14 @@ class ChatService(
     }
 
     private fun checkFilesDelete(newConversation: Conversation, oldConversation: Conversation) {
+        if (oldConversation.messageNodes === newConversation.messageNodes) return
+        val oldFiles = oldConversation.files
+        if (oldFiles.isEmpty()) return
         val session = sessions[newConversation.id]
         val queuedFiles = (session?.messageQueue?.state?.value?.messages.orEmpty() +
                 listOfNotNull(session?.submittingMessage))
             .flatMap { it.parts }.localFileUrls().map { it.toUri() }
         val newFiles = newConversation.files + queuedFiles
-        val oldFiles = oldConversation.files
         val deletedFiles = oldFiles.filter { file ->
             newFiles.none { it == file }
         }

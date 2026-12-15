@@ -37,7 +37,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -114,7 +113,6 @@ import me.rerere.rikkahub.ui.components.ui.Tooltip
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.utils.plus
-import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatList"
@@ -224,7 +222,6 @@ private fun ChatListNormal(
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
-    val loadingState by rememberUpdatedState(loading)
     var isRecentScroll by remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val activity = LocalActivity.current as? me.rerere.rikkahub.RouteActivity
@@ -249,15 +246,6 @@ private fun ChatListNormal(
         onDispose {
             activity?.volumeKeyListeners?.remove(listener)
         }
-    }
-
-    fun List<LazyListItemInfo>.isAtBottom(): Boolean {
-        val lastItem = lastOrNull() ?: return false
-        val inputBarHeight = with(density) { innerPadding.calculateBottomPadding().toPx() }
-        val lastPos = lastItem.offset + lastItem.size
-        val inputPos = (state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt())
-        // println("lastPos = $lastPos, inputPos = $inputPos  | ${lastPos <= inputPos - 8}")
-        return lastPos <= inputPos - 8
     }
 
     // 聊天选择
@@ -303,7 +291,6 @@ private fun ChatListNormal(
     val displayGroups = remember(conversation.messageNodes) {
         conversation.messageNodes.groupAutomaticCompactionMessages()
     }
-    val latestGroupIndex by rememberUpdatedState(displayGroups.lastIndex)
     val lastMessageNodeId = conversation.messageNodes.lastOrNull()?.id
 
     Box(
@@ -312,13 +299,33 @@ private fun ChatListNormal(
     ) {
         // 自动滚动到底部
         if (settings.displaySetting.enableAutoScroll) {
-            LaunchedEffect(state) {
-                snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
-                    // println("is bottom = ${visibleItemsInfo.isAtBottom()}, scroll = ${state.isScrollInProgress}, can_scroll = ${state.canScrollForward}, loading = $loading")
-                    if (!state.isScrollInProgress && loadingState) {
-                        if (visibleItemsInfo.isAtBottom()) {
-                            state.requestScrollToItem(latestGroupIndex + 10)
-                        }
+            val loadingState by rememberUpdatedState(loading)
+            LaunchedEffect(state, conversation.id) {
+                var following = !state.canScrollForward
+                snapshotFlow {
+                    val active = loadingState
+                    val canScroll = state.canScrollForward
+                    val tailBottom = if (active && canScroll) {
+                        state.layoutInfo.visibleItemsInfo.lastOrNull()?.let { it.index to (it.offset + it.size) }
+                    } else {
+                        null
+                    }
+                    listOf(active, state.isScrollInProgress, canScroll, state.layoutInfo.totalItemsCount, tailBottom)
+                }.collect { snapshot ->
+                    val active = snapshot[0] as Boolean
+                    val scrolling = snapshot[1] as Boolean
+                    val canScroll = snapshot[2] as Boolean
+                    val count = snapshot[3] as Int
+                    if (!active) {
+                        // Track whether the user was at the bottom BEFORE loading flips true,
+                        // so inserting LoadingIndicatorKey on the first frame does not disarm auto-scroll.
+                        following = !canScroll
+                    } else if (scrolling || !canScroll) {
+                        following = !canScroll
+                    } else if (following && count > 0) {
+                        // Only a newly displaced bottom needs a remeasure. A drag opts out until
+                        // the user returns to the bottom; text-only recompositions do nothing.
+                        state.requestScrollToItem(count - 1)
                     }
                 }
             }

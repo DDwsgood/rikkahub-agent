@@ -86,7 +86,7 @@ import androidx.compose.ui.util.fastForEach
 import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
@@ -253,7 +253,7 @@ fun MarkdownBlock(
     val updatedContent by rememberUpdatedState(content)
     LaunchedEffect(Unit) {
         snapshotFlow { updatedContent }
-            .distinctUntilChanged()
+            .dropWhile { it == content } // already parsed by the initial composition
             .mapLatest { parseMarkdown(it) }
             .catch { exception -> Log.e(TAG, "MarkdownBlock: failed to parse markdown", exception) }
             .flowOn(Dispatchers.Default)
@@ -794,9 +794,9 @@ private fun Paragraph(
     // Per-paragraph direction: an Arabic/Hebrew paragraph renders RTL, a Latin
     // one stays LTR, even within the same message. Derived from the first strong
     // directional character of the paragraph's plain text.
-    val textDirection = remember(node, content) {
-        resolveTextDirection(node.getTextInNode(content))
-    }
+    val paragraphText = node.getTextInNode(content)
+    val currentCitationClick by rememberUpdatedState(onClickCitation)
+    val textDirection = remember(paragraphText) { resolveTextDirection(paragraphText) }
     val latexColorArgb = LocalContentColor.current.toArgb()
     FlowRow(
         modifier = modifier.then(
@@ -804,7 +804,10 @@ private fun Paragraph(
             else Modifier
         )
     ) {
-        val annotatedString = remember(content, enableLatexRendering, latexColorArgb) {
+        val annotatedString = remember(
+            paragraphText, textStyle, colorScheme, enableLatexRendering, latexColorArgb, trim, density,
+        ) {
+            inlineContents.clear()
             buildAnnotatedString {
                 node.children.fastForEach { child ->
                     appendMarkdownNodeContent(
@@ -812,7 +815,7 @@ private fun Paragraph(
                         content = content,
                         inlineContents = inlineContents,
                         colorScheme = colorScheme,
-                        onClickCitation = onClickCitation,
+                        onClickCitation = { currentCitationClick(it) },
                         style = textStyle,
                         density = density,
                         trim = trim,

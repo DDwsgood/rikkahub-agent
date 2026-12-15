@@ -3059,4 +3059,20 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="workspace_detail_compatibility_mode">兼容模式</string>
   <string name="workspace_detail_compatibility_mode_desc">如果终端无法启动，请尝试启用此功能。这可能会降低性能。适用于新的终端标签页及后续命令。</string>
   <string name="workspace_detail_settings_save_failed">保存设置失败</string>
+  <string name="default_chat_reasoning">默认思考强度</string>
+  <string name="default_chat_reasoning_hint">仅用于尚未调整过思考强度的聊天模型。单独调整后，所有会话使用该模型时都会沿用。</string>
+  <string name="composer_recent_models">最近使用的模型</string>
+  <string name="composer_upload_image">上传图片</string>
+  <string name="reasoning_short_off">无</string>
+  <string name="reasoning_short_auto">自动</string>
+  <string name="reasoning_short_low">低</string>
+  <string name="reasoning_short_medium">中</string>
+  <string name="reasoning_short_high">高</string>
+  <string name="reasoning_short_xhigh">超高</string>
+  <string name="reasoning_short_max">最高</string>
+  <string name="search_picker_mode_off">关闭</string>
+  <string name="search_picker_mode_local">搜索工具</string>
+  <string name="search_picker_mode_builtin">模型内置</string>
+  <string name="search_picker_no_extra_config">无需额外配置，开箱即用。</string>
+  <string name="search_picker_test_toggle">测试搜索</string>
 </resources>

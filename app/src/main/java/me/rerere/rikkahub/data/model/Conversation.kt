@@ -39,10 +39,11 @@ data class Conversation(
     val newConversation: Boolean = false
 ) {
     val files: List<Uri>
-        get() = messageNodes
-            .flatMap { node -> node.messages.flatMap { it.parts } }
-            .localFileUrls()
-            .map { it.toUri() }
+        get() = buildSet {
+            messageNodes.forEach { node ->
+                node.messages.forEach { message -> collectFileUrls(message.parts) }
+            }
+        }.map { it.toUri() }
 
     /**
      *  当前选中的 message
@@ -67,6 +68,10 @@ data class Conversation(
             val node = newNodes
                 .getOrElse(index) { message.toMessageNode() }
 
+            // The stream handler shares unchanged history. Preserve its node identities, too.
+            if (index < newNodes.size && node.messages.getOrNull(node.selectIndex) === message) {
+                return@forEachIndexed
+            }
             val newMessages = node.messages.toMutableList()
             var newMessageIndex = node.selectIndex
             if (newMessages.any { it.id == message.id }) {
@@ -142,14 +147,18 @@ fun UIMessage.toMessageNode(): MessageNode {
 
 /** 本地附件引用，包含工具结果中的嵌套附件。 */
 internal fun List<UIMessagePart>.localFileUrls(): Set<String> = buildSet {
-    this@localFileUrls.forEach { part ->
+    collectFileUrls(this@localFileUrls)
+}
+
+private fun MutableSet<String>.collectFileUrls(parts: List<UIMessagePart>) {
+    parts.forEach { part ->
         val url = when (part) {
             is UIMessagePart.Image -> part.url
             is UIMessagePart.Document -> part.url
             is UIMessagePart.Video -> part.url
             is UIMessagePart.Audio -> part.url
             is UIMessagePart.Tool -> {
-                addAll(part.output.localFileUrls())
+                collectFileUrls(part.output)
                 null
             }
 

@@ -438,11 +438,8 @@ private fun MessagePartsBlock(
             }
     }
 
-    // Key by size + last-part identity to avoid Compose's O(N) list-comparison on every
-    // recomposition. During streaming the list grows one element at a time so size alone is
-    // sufficient to detect a meaningful change; the lastOrNull() hash catches in-place edits
-    // on the tail part (e.g. streaming text appended to the final Text part).
-    val partsKey = parts.size.toString() + (parts.lastOrNull()?.hashCode()?.toString() ?: "")
+    // Deltas may target an earlier part (parallel tools, interleaved reasoning and text).
+    val partsKey = parts
     val hasPendingApproval = parts.any {
         it is UIMessagePart.Tool && it.approvalState is ToolApprovalState.Pending
     }
@@ -554,7 +551,12 @@ private fun MessagePartsBlock(
             )
         }
     } else {
-        val groupedParts = remember(partsKey) { parts.groupMessageParts() }
+        val tools = parts.filterIsInstance<UIMessagePart.Tool>()
+        val expandedTools = remember(tools) { tools.map { it.expandBatchToolForDisplay() } }
+        val groupedParts = remember(partsKey) {
+            var index = 0
+            parts.groupMessageParts { expandedTools[index++] }
+        }
         RenderMessagePartBlocks(
             blocks = groupedParts,
             assistant = assistant,

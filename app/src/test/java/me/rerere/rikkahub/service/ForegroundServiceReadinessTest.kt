@@ -9,6 +9,37 @@ import org.junit.Test
 
 class ForegroundServiceReadinessTest {
     @Test
+    fun `lost command can retry and destruction of previous instance does not reset new promotion`() = runBlocking {
+        val readiness = ForegroundServiceReadiness()
+        val previous = Any()
+        readiness.requestStart()
+        readiness.markReady(previous)
+        readiness.requestStop()
+        readiness.requestStart()
+        readiness.markUnavailable(previous)
+        assertFalse(readiness.awaitReady(10))
+        assertTrue(readiness.requestStart())
+        readiness.markReady(Any())
+        readiness.markUnavailable(previous)
+        assertTrue(readiness.awaitReady(100))
+        assertFalse(readiness.requestStart())
+    }
+
+    @Test
+    fun `model rounds reuse promotion and a stale callback cannot revive a stopped request`() = runBlocking {
+        val readiness = ForegroundServiceReadiness()
+        assertTrue(readiness.requestStart())
+        assertFalse(readiness.requestStart())
+        readiness.markReady()
+        assertFalse(readiness.requestStart())
+        assertTrue(readiness.awaitReady(100))
+        readiness.requestStop()
+        readiness.markReady()
+        assertFalse(readiness.awaitReady(100))
+        assertTrue(readiness.requestStart())
+    }
+
+    @Test
     fun `work waits until foreground promotion is confirmed`() = runBlocking {
         val readiness = ForegroundServiceReadiness()
         readiness.requestStart()

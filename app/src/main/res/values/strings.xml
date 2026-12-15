@@ -3289,4 +3289,20 @@
   <string name="workspace_detail_compatibility_mode">Compatibility mode</string>
   <string name="workspace_detail_compatibility_mode_desc">Try enabling this if the terminal fails to start. It may reduce performance. Applies to new terminal tabs and subsequent commands.</string>
   <string name="workspace_detail_settings_save_failed">Failed to save settings</string>
+  <string name="default_chat_reasoning">Default reasoning level</string>
+  <string name="default_chat_reasoning_hint">For chat models without a saved level. Changing a model’s level applies to all chats using that model.</string>
+  <string name="composer_recent_models">Recent models</string>
+  <string name="composer_upload_image">Upload image</string>
+  <string name="reasoning_short_off">none</string>
+  <string name="reasoning_short_auto">auto</string>
+  <string name="reasoning_short_low">low</string>
+  <string name="reasoning_short_medium">med</string>
+  <string name="reasoning_short_high">high</string>
+  <string name="reasoning_short_xhigh">xhigh</string>
+  <string name="reasoning_short_max">max</string>
+  <string name="search_picker_mode_off">Off</string>
+  <string name="search_picker_mode_local">Search tool</string>
+  <string name="search_picker_mode_builtin">Built-in</string>
+  <string name="search_picker_no_extra_config">No extra configuration required — ready to use.</string>
+  <string name="search_picker_test_toggle">Test search</string>
 </resources>

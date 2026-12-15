@@ -839,8 +839,8 @@ fun appAssistantUpsertTool(settingsStore: SettingsStore, skillManager: SkillMana
             if (obj.containsKey("max_tokens")) a = a.copy(maxTokens = obj["max_tokens"]?.jsonPrimitive?.intOrNull?.coerceAtLeast(1))
             obj["context_message_limit"]?.jsonPrimitive?.intOrNull?.let { a = a.copy(contextMessageLimit = it.coerceAtLeast(0)) }
             obj["stream_output"]?.jsonPrimitive?.booleanOrNull?.let { a = a.copy(streamOutput = it) }
-            obj["reasoning_level"]?.jsonPrimitive?.contentOrNull?.uppercase()?.let { lv ->
-                runCatching { ReasoningLevel.valueOf(lv) }.getOrNull()?.let { a = a.copy(reasoningLevel = it) }
+            val reasoning = obj["reasoning_level"]?.jsonPrimitive?.contentOrNull?.uppercase()?.let { lv ->
+                ReasoningLevel.entries.find { it.name == lv }
             }
             obj["enable_memory"]?.jsonPrimitive?.booleanOrNull?.let { a = a.copy(enableMemory = it) }
             obj["use_global_memory"]?.jsonPrimitive?.booleanOrNull?.let { a = a.copy(useGlobalMemory = it) }
@@ -910,7 +910,12 @@ fun appAssistantUpsertTool(settingsStore: SettingsStore, skillManager: SkillMana
                 s.assistants + a
             }
             val nextActiveId = if (obj["set_active"]?.jsonPrimitive?.booleanOrNull == true) a.id else s.assistantId
-            s.copy(assistants = nextAssistants, assistantId = nextActiveId)
+            s.copy(
+                assistants = nextAssistants,
+                assistantId = nextActiveId,
+                modelReasoningLevels = if (reasoning == null) s.modelReasoningLevels else
+                    s.modelReasoningLevels + ((a.chatModelId ?: s.chatModelId) to reasoning),
+            )
         }
 
         textJson(buildJsonObject {

@@ -23,6 +23,7 @@ private const val TAG = "ChatGenerationFgs"
  * state; [ChatService] starts it before a request begins and stops it after the final task ends.
  */
 class ChatGenerationForegroundService : Service() {
+    private val promotionOwner = Any()
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -32,7 +33,12 @@ class ChatGenerationForegroundService : Service() {
         // delayed stale stop a no-op instead of tearing down the foreground service for the
         // newer generation.
         if (!shouldRun.get()) {
-            readiness.markUnavailable()
+            // On Android 8-11 (minSdk 26) and some OEM ROMs, an intent started via
+            // startForegroundService() must call startForeground() before stopSelf() or the
+            // platform throws ForegroundServiceDidNotStartInTimeException.
+            if (intent?.getBooleanExtra(EXTRA_STARTED_AS_FOREGROUND, false) == true) {
+                startForegroundCompat()
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             releaseWakeLock()
             stopSelfResult(startId)
@@ -48,14 +54,15 @@ class ChatGenerationForegroundService : Service() {
         // Do not let ChatService open the streaming socket until both startForeground() and the
         // partial wake lock are active. Merely calling startForegroundService() does not provide
         // that ordering guarantee when the user presses Home immediately after Send.
-        readiness.markReady()
+        readiness.markReady(promotionOwner)
         // An OEM may reclaim the service while the process remains alive. Sticky restart lets it
         // reacquire the foreground notification and wake lock while work is still requested.
         return START_STICKY
     }
 
     override fun onDestroy() {
-        if (shouldRun.get()) readiness.markUnavailable()
+        readiness.markUnavailable(promotionOwner)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         releaseWakeLock()
         super.onDestroy()
     }
@@ -124,19 +131,27 @@ class ChatGenerationForegroundService : Service() {
 
     companion object {
         private const val ACTION_RECONCILE = "me.rerere.rikkahub.action.RECONCILE_CHAT_GENERATION_FGS"
+        private const val EXTRA_STARTED_AS_FOREGROUND = "me.rerere.rikkahub.extra.STARTED_AS_FOREGROUND"
         private const val NOTIFICATION_ID = 2002
         private const val STARTUP_TIMEOUT_MS = 5_000L
         private val shouldRun = AtomicBoolean(false)
         private val readiness = ForegroundServiceReadiness()
 
+        @Synchronized
         fun start(context: Context) {
             shouldRun.set(true)
-            readiness.requestStart()
+            ensureStarted(context)
+        }
+
+        @Synchronized
+        fun ensureStarted(context: Context) {
+            if (!shouldRun.get() || !readiness.requestStart()) return
             runCatching {
                 ContextCompat.startForegroundService(
                     context.applicationContext,
                     Intent(context, ChatGenerationForegroundService::class.java).apply {
                         action = ACTION_RECONCILE
+                        putExtra(EXTRA_STARTED_AS_FOREGROUND, true)
                     },
                 )
             }.onFailure {
@@ -147,6 +162,7 @@ class ChatGenerationForegroundService : Service() {
 
         suspend fun awaitReady(): Boolean = readiness.awaitReady(STARTUP_TIMEOUT_MS)
 
+        @Synchronized
         fun stop(context: Context) {
             shouldRun.set(false)
             readiness.requestStop()

@@ -378,11 +378,11 @@ private fun ChatPageContent(
                     },
                     enableSearch = enableWebSearch,
                     onUpdateSearchMode = { mode ->
-                        val current = setting.getCurrentAssistant()
-                        val model = setting.getCurrentChatModel()
-                        vm.updateSettings {
-                            setting.copy(
-                                assistants = setting.assistants.map { assistant ->
+                        vm.updateSettings { latest ->
+                            val current = latest.getCurrentAssistant()
+                            val model = latest.getCurrentChatModel()
+                            latest.copy(
+                                assistants = latest.assistants.map { assistant ->
                                     if (assistant.id == current.id) {
                                         assistant.copy(enableWebSearch = mode == SearchMode.LOCAL)
                                     } else {
@@ -390,9 +390,9 @@ private fun ChatPageContent(
                                     }
                                 },
                                 providers = if (model == null) {
-                                    setting.providers
+                                    latest.providers
                                 } else {
-                                    setting.providers.map { provider ->
+                                    latest.providers.map { provider ->
                                         provider.editModel(
                                             model.copy(
                                                 tools = if (mode == SearchMode.BUILT_IN) {
@@ -460,17 +460,10 @@ private fun ChatPageContent(
                     onUpdateChatModel = {
                         vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
                     },
-                    onUpdateAssistant = { updatedAssistant ->
+                    attachmentActions = attachmentPickerActions,
+                    onUpdateReasoning = { model, level ->
                         vm.updateSettings { latest ->
-                            latest.copy(
-                                assistants = latest.assistants.map { assistant ->
-                                    if (assistant.id == updatedAssistant.id) {
-                                        updatedAssistant
-                                    } else {
-                                        assistant
-                                    }
-                                }
-                            )
+                            latest.copy(modelReasoningLevels = latest.modelReasoningLevels + (model.id to level))
                         }
                     },
                     onUpdateSearchService = { index ->

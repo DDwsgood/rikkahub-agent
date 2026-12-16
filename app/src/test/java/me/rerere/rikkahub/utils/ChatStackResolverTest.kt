@@ -59,4 +59,20 @@ class ChatStackResolverTest {
         )
         assertEquals(listOf("new-id"), result)
     }
+
+    @Test
+    fun `bot initial stack always roots on main bot and pushes deep link on top`() {
+        assertEquals(
+            listOf("main-bot"),
+            resolveBotInitialChatStack(deepLinkConversationId = null, mainBotId = "main-bot"),
+        )
+        assertEquals(
+            listOf("main-bot"),
+            resolveBotInitialChatStack(deepLinkConversationId = "main-bot", mainBotId = "main-bot"),
+        )
+        assertEquals(
+            listOf("main-bot", "task-123"),
+            resolveBotInitialChatStack(deepLinkConversationId = "task-123", mainBotId = "main-bot"),
+        )
+    }
 }

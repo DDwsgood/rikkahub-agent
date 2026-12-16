@@ -13,7 +13,10 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.BottomAppBar
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBarItem
@@ -51,7 +54,10 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiBrain01
 import me.rerere.hugeicons.stroke.AiEditing
 import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.Brain02
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
@@ -59,6 +65,9 @@ import me.rerere.rikkahub.ui.components.ai.ReasoningButton
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.components.ui.Tag
+import me.rerere.rikkahub.ui.components.ui.TagType
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -115,35 +124,97 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
 
 @Composable
 private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding: PaddingValues) {
+    val navController = LocalNavController.current
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = contentPadding + PaddingValues(horizontal = 16.dp),
+        contentPadding = contentPadding + PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item {
+        item(key = "modelRosterBanner") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Bot 三档模型池（Model Roster）",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = "主 Bot 按任务复杂度在 平衡 / 快速 / 深度 三档之间自动路由并在失败时逐级升档；未单独配置快速档或深度档时自动回退至主脑模型。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
+                    )
+                }
+            }
+        }
+        item(key = "providerQuickEntry") {
+            CardGroup {
+                item(
+                    onClick = { navController.navigate(Screen.SettingProvider) },
+                    leadingContent = { Icon(HugeIcons.Brain02, null) },
+                    headlineContent = { Text("模型服务商与 API Key") },
+                    supportingContent = { Text("添加服务商、配置密钥并拉取可用模型列表") },
+                    trailingContent = {
+                        Icon(
+                            HugeIcons.ArrowRight01,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+            }
+        }
+        item(key = "tierBalanced") {
             ModelSettingItem(
-                title = stringResource(R.string.setting_model_page_chat_model),
-                description = stringResource(R.string.setting_model_page_chat_model_desc),
+                title = "主脑 / 平衡档 (Balanced)",
+                description = "主会话日常对话、任务编排与中等复杂度任务（也是快速档 / 深度档未配置时的默认回退模型）",
                 modelId = settings.chatModelId,
                 providers = settings.providers,
                 onSelect = { model -> vm.updateSettings { it.copy(chatModelId = model.id) } },
+                tierBadge = "主脑 · Bal",
+                tierBadgeType = TagType.INFO,
                 reasoningTitle = stringResource(R.string.default_chat_reasoning),
                 reasoningHint = stringResource(R.string.default_chat_reasoning_hint),
                 reasoningLevel = settings.defaultChatReasoning,
                 onUpdateReasoningLevel = { level -> vm.updateSettings { it.copy(defaultChatReasoning = level) } },
             )
         }
-        item {
+        item(key = "tierFast") {
             ModelSettingItem(
-                title = stringResource(R.string.setting_model_page_fast_model),
-                description = stringResource(R.string.setting_model_page_fast_model_desc),
+                title = "轻量 / 快速档 (Fast)",
+                description = "简单检索、摘要、格式整理与低成本子任务，未配置或不可用时自动回退主脑模型",
                 modelId = settings.fastModelId,
                 providers = settings.providers,
-                onSelect = { vm.updateSettings(settings.copy(fastModelId = it.id)) },
+                onSelect = { model -> vm.updateSettings { it.copy(fastModelId = model.id) } },
+                tierBadge = "快速 · Fast",
+                tierBadgeType = TagType.SUCCESS,
+                unsetLabel = "自动回退主脑模型",
                 reasoningLevel = settings.fastModelReasoningLevel,
-                onUpdateReasoningLevel = {
-                    vm.updateSettings(settings.copy(fastModelReasoningLevel = it))
+                onUpdateReasoningLevel = { level ->
+                    vm.updateSettings { it.copy(fastModelReasoningLevel = level) }
                 },
+            )
+        }
+        item(key = "tierDeep") {
+            ModelSettingItem(
+                title = "重度 / 深度档 (Deep)",
+                description = "复杂编码、深度调研、多步推理与高难度任务，未配置时自动回退主脑模型",
+                modelId = settings.deepModelId,
+                providers = settings.providers,
+                onSelect = { model -> vm.updateSettings { it.copy(deepModelId = model.id) } },
+                onClear = { vm.updateSettings { it.copy(deepModelId = null) } },
+                tierBadge = "深度 · Deep",
+                tierBadgeType = TagType.WARNING,
+                unsetLabel = "自动回退主脑模型",
             )
         }
         item {
@@ -265,13 +336,17 @@ private fun AutoCompactionSettingItem(
         mutableStateOf(settings.autoCompactionKeepRecentToolCalls.toString())
     }
 
-    CardGroup {
+    CardGroup(
+        title = { Text("4 层无感上下文压缩") },
+    ) {
         item(
             headlineContent = {
                 Text(stringResource(R.string.setting_model_page_enable_auto_compaction))
             },
             supportingContent = {
-                Text(stringResource(R.string.setting_model_page_enable_auto_compaction_desc))
+                Text(
+                    "启用 4 层无感压缩管线：MicroCompact 工具输出微压缩 + Shadow Compaction 后台影子压缩 + 自动回退摘要与紧急截断，保持长对话流畅且不中断推理。"
+                )
             },
             trailingContent = {
                 Switch(
@@ -484,8 +559,8 @@ private fun SuggestionSettingItem(
             trailingContent = {
                 Switch(
                     checked = settings.enableSuggestion,
-                    onCheckedChange = {
-                        vm.updateSettings(settings.copy(enableSuggestion = it))
+                    onCheckedChange = { enabled ->
+                        vm.updateSettings { it.copy(enableSuggestion = enabled) }
                     }
                 )
             },
@@ -500,6 +575,10 @@ private fun ModelSettingItem(
     modelId: Uuid?,
     providers: List<ProviderSetting>,
     onSelect: (Model) -> Unit,
+    onClear: (() -> Unit)? = null,
+    tierBadge: String? = null,
+    tierBadgeType: TagType = TagType.INFO,
+    unsetLabel: String? = null,
     reasoningLevel: ReasoningLevel? = null,
     reasoningTitle: String = stringResource(R.string.assistant_page_thinking_budget),
     reasoningHint: String = stringResource(R.string.reasoning_picker_hint),
@@ -512,7 +591,21 @@ private fun ModelSettingItem(
     )
 
     Column {
-        CardGroup(title = { Text(title) }) {
+        CardGroup(
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(title)
+                    if (tierBadge != null) {
+                        Tag(type = tierBadgeType) {
+                            Text(tierBadge)
+                        }
+                    }
+                }
+            },
+        ) {
             item(
                 onClick = { state.open() },
                 headlineContent = { Text(title) },
@@ -523,12 +616,25 @@ private fun ModelSettingItem(
                     ) {
                         Text(
                             text = state.currentModel?.displayName
+                                ?: unsetLabel
                                 ?: stringResource(R.string.model_list_select_model),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (onClear != null && state.currentModel != null) {
+                            IconButton(
+                                onClick = onClear,
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    HugeIcons.Cancel01,
+                                    contentDescription = stringResource(R.string.accessibility_clear_model_selection),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
                         Icon(
                             HugeIcons.ArrowRight01,
                             contentDescription = null,

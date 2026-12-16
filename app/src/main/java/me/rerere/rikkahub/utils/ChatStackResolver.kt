@@ -1,5 +1,21 @@
 package me.rerere.rikkahub.utils
 
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+
+/**
+ * Resolves the initial back stack for the Bot-centric single-main-session architecture.
+ * The root conversation is always [mainBotId]; if a notification deep-links into a task
+ * or scratchpad conversation, it is pushed on top so Back returns cleanly to Main Bot.
+ */
+fun resolveBotInitialChatStack(
+    deepLinkConversationId: String?,
+    mainBotId: String = MAIN_BOT_CONVERSATION_ID.toString(),
+): List<String> = if (!deepLinkConversationId.isNullOrBlank() && deepLinkConversationId != mainBotId) {
+    listOf(mainBotId, deepLinkConversationId)
+} else {
+    listOf(mainBotId)
+}
+
 /**
  * Resolves the ordered conversation ids for RouteActivity's initial chat back stack.
  *

@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -16,16 +17,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
 import androidx.compose.material3.HorizontalFloatingToolbar
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -34,15 +37,13 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwipeToDismissBox
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.subagent.SubAgentDefaults
-import me.rerere.rikkahub.ui.components.ui.CardGroup
-import kotlin.math.roundToInt
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -50,6 +51,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,9 +75,17 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.bot.CapabilityPack
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
+import me.rerere.rikkahub.data.bot.ModelTier
+import me.rerere.rikkahub.data.bot.TaskPresentationMode
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.subagent.SubAgentDefaults
 import me.rerere.rikkahub.subagent.SubAgentProfile
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.FormItem
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
@@ -82,6 +93,15 @@ import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
+import kotlin.math.roundToInt
+
+private fun CapabilityPack.shortLabel(): String = when (this) {
+    CapabilityPack.WORKSPACE -> "Workspace"
+    CapabilityPack.BROWSER_INTERACT -> "浏览器交互"
+    CapabilityPack.PHONE_DAILY -> "手机日常"
+    CapabilityPack.SCREEN_AUTO -> "屏幕自动化"
+    CapabilityPack.PRIVACY_EXTERNAL -> "隐私与外部"
+}
 
 /**
  * #36: named sub-agent profiles - a name, description, custom system prompt and model,
@@ -114,7 +134,7 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_sub_agents_page_title)) },
+                title = { Text("任务模板与限额") },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
@@ -141,37 +161,44 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                         SubAgentDefaults.MAX_PER_ASSISTANT_CAP,
                     )
                     var sliderCap by remember(currentAssistant.id, cap) {
-                        androidx.compose.runtime.mutableFloatStateOf(cap.toFloat())
+                        mutableFloatStateOf(cap.toFloat())
                     }
                     CardGroup(
-                        title = { Text("${currentAssistant.name.ifBlank { "Assistant" }} · Concurrency") },
+                        title = { Text("任务执行并发限额") },
                     ) {
                         item(
-                            headlineContent = { Text("Max concurrent sub-agents: ${sliderCap.roundToInt()}") },
+                            headlineContent = { Text("最大并发后台任务数：${sliderCap.roundToInt()}") },
                             supportingContent = {
-                                Slider(
-                                    value = sliderCap,
-                                    onValueChange = { sliderCap = it },
-                                    onValueChangeFinished = {
-                                        val nextCap = sliderCap.roundToInt().coerceIn(
-                                            SubAgentDefaults.MIN_PER_ASSISTANT_CAP,
-                                            SubAgentDefaults.MAX_PER_ASSISTANT_CAP,
-                                        )
-                                        if (nextCap != currentAssistant.maxConcurrentSubAgents) {
-                                            vm.updateSettings { latest ->
-                                                latest.copy(
-                                                    assistants = latest.assistants.map { a ->
-                                                        if (a.id == currentAssistant.id) {
-                                                            a.copy(maxConcurrentSubAgents = nextCap)
-                                                        } else a
-                                                    }
-                                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "控制主 Bot 同时可并行运行的隔离 Task Session 数量上限，平衡响应速度与令牌开销。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Slider(
+                                        value = sliderCap,
+                                        onValueChange = { sliderCap = it },
+                                        onValueChangeFinished = {
+                                            val nextCap = sliderCap.roundToInt().coerceIn(
+                                                SubAgentDefaults.MIN_PER_ASSISTANT_CAP,
+                                                SubAgentDefaults.MAX_PER_ASSISTANT_CAP,
+                                            )
+                                            if (nextCap != currentAssistant.maxConcurrentSubAgents) {
+                                                vm.updateSettings { latest ->
+                                                    latest.copy(
+                                                        assistants = latest.assistants.map { a ->
+                                                            if (a.id == currentAssistant.id) {
+                                                                a.copy(maxConcurrentSubAgents = nextCap)
+                                                            } else a
+                                                        }
+                                                    )
+                                                }
                                             }
-                                        }
-                                    },
-                                    valueRange = SubAgentDefaults.MIN_PER_ASSISTANT_CAP.toFloat()..SubAgentDefaults.MAX_PER_ASSISTANT_CAP.toFloat(),
-                                    steps = SubAgentDefaults.MAX_PER_ASSISTANT_CAP - SubAgentDefaults.MIN_PER_ASSISTANT_CAP - 1,
-                                )
+                                        },
+                                        valueRange = SubAgentDefaults.MIN_PER_ASSISTANT_CAP.toFloat()..SubAgentDefaults.MAX_PER_ASSISTANT_CAP.toFloat(),
+                                        steps = SubAgentDefaults.MAX_PER_ASSISTANT_CAP - SubAgentDefaults.MIN_PER_ASSISTANT_CAP - 1,
+                                    )
+                                }
                             },
                         )
                     }
@@ -180,20 +207,21 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                     item {
                         Column(
                             modifier = Modifier
-                                .fillParentMaxHeight(0.8f)
-                                .fillMaxWidth(),
+                                .fillParentMaxHeight(0.7f)
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
+                            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                         ) {
                             Text(
-                                text = stringResource(R.string.setting_sub_agents_page_empty),
+                                text = "暂无任务模板",
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = stringResource(R.string.setting_sub_agents_page_empty_hint),
+                                text = "点击下方按钮新建任务模板，可预设模型档位、最小能力包权限与交付方式，供主 Bot 按需自动派发",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                             )
                         }
                     }
@@ -227,7 +255,7 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                         Icon(HugeIcons.Add01, null)
                         AnimatedVisibility(expanded) {
                             Row {
-                                Text(stringResource(R.string.setting_sub_agents_page_add))
+                                Text("新建任务模板")
                             }
                         }
                     }
@@ -300,14 +328,38 @@ private fun SubAgentProfileCard(
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = profile.name.ifEmpty { stringResource(R.string.setting_sub_agents_page_unnamed) },
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val effectiveTier = profile.modelTier
+                        ?: if (profile.modelId != null) ModelTier.CUSTOM else ModelTier.BALANCED
+                    val (tierLabel, tierType) = when (effectiveTier) {
+                        ModelTier.FAST -> "Fast" to TagType.SUCCESS
+                        ModelTier.BALANCED -> "Bal" to TagType.INFO
+                        ModelTier.DEEP -> "Deep" to TagType.WARNING
+                        ModelTier.CUSTOM -> "Custom" to TagType.DEFAULT
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = profile.name.ifEmpty { stringResource(R.string.setting_sub_agents_page_unnamed) },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Tag(type = tierType) {
+                            Text(tierLabel)
+                        }
+                        if (profile.presentationMode == TaskPresentationMode.DIRECT_DELIVERABLE) {
+                            Tag(type = TagType.SUCCESS) {
+                                Text("直出交付")
+                            }
+                        }
+                    }
+
                     if (profile.description.isNotEmpty()) {
                         Text(
                             text = profile.description,
@@ -317,14 +369,46 @@ private fun SubAgentProfileCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (linkedAssistantName != null) {
-                        Tag(type = TagType.INFO) {
-                            Text("Assistant: $linkedAssistantName")
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val packs = profile.capabilityPacks.orEmpty()
+                        if (packs.isEmpty()) {
+                            Tag(type = TagType.DEFAULT) {
+                                Text("公开联网基线")
+                            }
+                        } else {
+                            CapabilityPack.entries
+                                .filter { it in packs }
+                                .forEach { pack ->
+                                    Tag(
+                                        type = if (pack in CapabilityPack.HIGH_RISK) TagType.WARNING else TagType.INFO
+                                    ) {
+                                        Text(pack.shortLabel())
+                                    }
+                                }
                         }
-                    }
-                    if (!profile.enabled) {
-                        Tag(type = TagType.WARNING) {
-                            Text(stringResource(R.string.setting_sub_agents_page_disabled))
+                        if (profile.defaultMaxTrips != null) {
+                            Tag(type = TagType.DEFAULT) {
+                                Text("≤${profile.defaultMaxTrips}步")
+                            }
+                        }
+                        if (!profile.workspaceCwd.isNullOrBlank()) {
+                            Tag(type = TagType.DEFAULT) {
+                                Text(profile.workspaceCwd)
+                            }
+                        }
+                        if (linkedAssistantName != null) {
+                            Tag(type = TagType.INFO) {
+                                Text("兼容助手: $linkedAssistantName")
+                            }
+                        }
+                        if (!profile.enabled) {
+                            Tag(type = TagType.WARNING) {
+                                Text(stringResource(R.string.setting_sub_agents_page_disabled))
+                            }
                         }
                     }
                 }
@@ -381,7 +465,7 @@ private fun SubAgentProfileEditSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = stringResource(R.string.setting_sub_agents_page_edit_title),
+                text = "编辑任务模板",
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
@@ -420,6 +504,114 @@ private fun SubAgentProfileEditSheet(
                             onCheckedChange = { onEdit(profile.copy(enabled = it)) },
                         )
                     },
+                )
+
+                FormItem(
+                    label = { Text("模型档位 (Model Tier)") },
+                    description = {
+                        Text("按复杂度从三档模型池解析模型；若下方设置了指定模型，将优先使用指定模型。")
+                    },
+                    content = {
+                        val tiers = listOf(
+                            ModelTier.FAST to "Fast 快速",
+                            ModelTier.BALANCED to "Bal 平衡",
+                            ModelTier.DEEP to "Deep 深度",
+                        )
+                        val selectedTier = profile.modelTier ?: ModelTier.BALANCED
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            tiers.forEachIndexed { index, (tier, label) ->
+                                SegmentedButton(
+                                    shape = SegmentedButtonDefaults.itemShape(index, tiers.size),
+                                    selected = selectedTier == tier,
+                                    onClick = { onEdit(profile.copy(modelTier = tier)) },
+                                ) {
+                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    },
+                )
+
+                FormItem(
+                    label = { Text("授权能力包 (Capability Packs)") },
+                    description = {
+                        Text("常驻公开联网基线始终可用；勾选此模板运行所需的最小能力包集合。")
+                    },
+                    content = {
+                        val selectedPacks = profile.capabilityPacks.orEmpty()
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CapabilityPack.entries.forEach { pack ->
+                                val isSelected = pack in selectedPacks
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        val next = if (isSelected) {
+                                            selectedPacks - pack
+                                        } else {
+                                            selectedPacks + pack
+                                        }
+                                        onEdit(profile.copy(capabilityPacks = next.ifEmpty { null }))
+                                    },
+                                    label = { Text(pack.shortLabel()) },
+                                )
+                            }
+                        }
+                    },
+                )
+
+                FormItem(
+                    label = { Text("交付模式 (Presentation)") },
+                    description = {
+                        Text("汇总回报：任务完成后返回摘要，由主 Bot 综合回复；直出交付：直接向用户呈现可交互交付物。")
+                    },
+                    content = {
+                        val modes = listOf(
+                            TaskPresentationMode.INTERNAL_REPORT to "汇总回报",
+                            TaskPresentationMode.DIRECT_DELIVERABLE to "直出交付",
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            modes.forEachIndexed { index, (mode, label) ->
+                                SegmentedButton(
+                                    shape = SegmentedButtonDefaults.itemShape(index, modes.size),
+                                    selected = profile.presentationMode == mode,
+                                    onClick = { onEdit(profile.copy(presentationMode = mode)) },
+                                ) {
+                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    },
+                )
+
+                OutlinedTextField(
+                    value = profile.workspaceCwd.orEmpty(),
+                    onValueChange = { onEdit(profile.copy(workspaceCwd = it.ifBlank { null })) },
+                    label = { Text("默认工作目录 (可选)") },
+                    placeholder = { Text("/workspace/project") },
+                    supportingText = { Text("启用 Workspace 能力包时默认进入的工作路径") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                val defaultTripsForTier = CapabilityPackCatalog.defaultMaxTrips(
+                    profile.modelTier ?: ModelTier.BALANCED
+                )
+                OutlinedTextField(
+                    value = profile.defaultMaxTrips?.toString().orEmpty(),
+                    onValueChange = { raw ->
+                        val digits = raw.filter(Char::isDigit).take(3)
+                        val parsed = digits.toIntOrNull()?.coerceIn(1, SubAgentDefaults.MAX_MAX_TRIPS)
+                        onEdit(profile.copy(defaultMaxTrips = parsed))
+                    },
+                    label = { Text("单次最大工具步数限额 (可选)") },
+                    placeholder = { Text("默认 $defaultTripsForTier 步") },
+                    supportingText = { Text("留空则按所选模型档位自动使用默认步数上限（1~${SubAgentDefaults.MAX_MAX_TRIPS}）") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
                 )
 
                 FormItem(

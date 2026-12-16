@@ -13,6 +13,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -26,6 +27,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.CronJobWakeActivity
 import me.rerere.rikkahub.R
@@ -34,15 +37,26 @@ import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.LocalTools
+import me.rerere.rikkahub.data.bot.CapabilityPack
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import me.rerere.rikkahub.data.bot.ModelTier
+import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskPresentationMode
+import me.rerere.rikkahub.data.bot.TaskSession
+import me.rerere.rikkahub.data.bot.TaskSessionStatus
+import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findAssistantById
 import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.db.entity.ScheduledJobRunEntity
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.preferences.WebhookDeliveryState
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.ScheduledJobRunRepository
+import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 
@@ -182,6 +196,65 @@ private object CronJobRunningTracker {
 internal fun isCronRunActiveInCurrentProcess(runId: String): Boolean =
     CronJobRunningTracker.isRunActive(runId)
 
+/**
+ * Decides whether a completed scheduled LLM run should post a proactive briefing note
+ * into [MAIN_BOT_CONVERSATION_ID].
+ *
+ * When [cronProactiveBriefingOnly] is `true` (default), routine successful runs archive
+ * silently in the drawer's `task_sessions` feed; only failures or replies carrying an
+ * explicit `[BRIEFING]` / `[重要]` marker interrupt the Main Bot thread.
+ */
+internal fun shouldPostCronBriefingToMainBot(
+    cronProactiveBriefingOnly: Boolean,
+    outcome: String,
+    summary: String,
+): Boolean {
+    if (!cronProactiveBriefingOnly) return true
+    if (!outcome.trim().equals("success", ignoreCase = true)) return true
+    return summary.contains("[BRIEFING]", ignoreCase = true) ||
+        summary.contains("[重要]")
+}
+
+internal fun formatCronMainBotBriefing(
+    jobName: String,
+    outcome: String,
+    summary: String,
+): String {
+    val isSuccess = outcome.trim().equals("success", ignoreCase = true)
+    val header = if (isSuccess) {
+        "📌 [定时任务简报] $jobName"
+    } else {
+        "⚠️ [定时任务失败] $jobName ($outcome)"
+    }
+    val cleanedBody = summary.trim()
+        .replace(Regex("""^(\[BRIEFING\]|\[重要\])\s*""", RegexOption.IGNORE_CASE), "")
+        .take(1500)
+    return if (cleanedBody.isNotEmpty()) "$header\n\n$cleanedBody" else header
+}
+
+internal fun buildCronTaskSession(
+    conversationId: Uuid,
+    jobName: String,
+    ledgerId: String?,
+    resolvedModelId: Uuid?,
+    grantedPacks: Set<CapabilityPack>,
+    nowMs: Long,
+): TaskSession = TaskSession(
+    conversationId = conversationId,
+    parentConversationId = MAIN_BOT_CONVERSATION_ID,
+    agentRunId = ledgerId,
+    sessionKind = SessionKind.TASK,
+    triggerSource = TaskTriggerSource.CRON,
+    title = jobName,
+    modelTier = ModelTier.BALANCED,
+    resolvedModelId = resolvedModelId,
+    grantedPacks = grantedPacks,
+    presentationMode = TaskPresentationMode.INTERNAL_REPORT,
+    status = TaskSessionStatus.RUNNING,
+    createdAtMs = nowMs,
+    updatedAtMs = nowMs,
+)
+
 class CronJobWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -192,6 +265,7 @@ class CronJobWorker(
     private val scheduler: CronJobScheduler by inject()
     private val chatService: ChatService by inject()
     private val conversationRepo: ConversationRepository by inject()
+    private val taskSessionRepo: TaskSessionRepository by inject()
     private val settingsStore: SettingsStore by inject()
     private val localTools: LocalTools by inject()
     private val directRunner: DirectModeActionRunner by inject()
@@ -427,7 +501,7 @@ class CronJobWorker(
 
             var directStepSummaries: List<String> = emptyList()
             val (outcome, errorMessage, convIdMaybe) = when (job.mode) {
-                "llm"    -> runLlm(job)
+                "llm"    -> runLlm(job, ledgerId)
                 "direct" -> {
                     val (o, e, summaries) = runDirectWithSummaries(job)
                     directStepSummaries = summaries
@@ -793,7 +867,10 @@ class CronJobWorker(
         return false
     }
 
-    private suspend fun runLlm(job: ScheduledJobEntity): Triple<String, String?, Uuid?> {
+    private suspend fun runLlm(
+        job: ScheduledJobEntity,
+        ledgerId: String? = null,
+    ): Triple<String, String?, Uuid?> {
         val prompt = job.prompt ?: return Triple("failed", "missing_prompt_for_llm_mode", null)
         val assistantUuid = runCatching { Uuid.parse(job.assistantId) }.getOrNull()
             ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", null)
@@ -804,24 +881,162 @@ class CronJobWorker(
             newConversation = true,
         ).copy(title = "[Scheduled] ${job.name}")
         conversationRepo.insertConversation(conv)
+
+        val loadedSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
+        val now = System.currentTimeMillis()
+        val runningSession = buildCronTaskSession(
+            conversationId = conv.id,
+            jobName = job.name,
+            ledgerId = ledgerId,
+            resolvedModelId = loadedSettings?.let {
+                CapabilityPackCatalog.resolveModelId(it, ModelTier.BALANCED)
+            },
+            grantedPacks = loadedSettings?.enabledCapabilityPacks ?: emptySet(),
+            nowMs = now,
+        )
+        runCatching { taskSessionRepo.upsert(runningSession) }
+            .onFailure { Log.w(TAG, "runLlm: failed to insert running TaskSession for ${job.id}", it) }
+
         chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
         HeadlessConversations.mark(conv.id)
         try {
             val turn = chatService.startMessageTurn(conv.id, listOf(UIMessagePart.Text(prompt)))
             val result = awaitLlmTurn(turn)
+            val doneAtMs = System.currentTimeMillis()
             return if (result.success) {
+                val replyText = extractLlmAssistantReply(conv.id)
+                val conciseSummary = replyText.ifBlank { "Scheduled job completed" }.take(1000)
+                runCatching {
+                    taskSessionRepo.upsert(
+                        runningSession.copy(
+                            status = TaskSessionStatus.SUCCEEDED,
+                            summary = conciseSummary,
+                            updatedAtMs = doneAtMs,
+                            finishedAtMs = doneAtMs,
+                        ),
+                    )
+                }.onFailure { Log.w(TAG, "runLlm: failed to finalize succeeded TaskSession for ${job.id}", it) }
+                maybePostCronBriefingToMainBot(
+                    jobName = job.name,
+                    outcome = "success",
+                    summary = replyText,
+                )
                 Triple("success", null, conv.id)
             } else {
-                Triple("failed", result.errorMessage ?: "llm send failed", conv.id)
+                val errMsg = result.errorMessage ?: "llm send failed"
+                runCatching {
+                    taskSessionRepo.upsert(
+                        runningSession.copy(
+                            status = TaskSessionStatus.FAILED,
+                            summary = errMsg.take(1000),
+                            updatedAtMs = doneAtMs,
+                            finishedAtMs = doneAtMs,
+                        ),
+                    )
+                }.onFailure { Log.w(TAG, "runLlm: failed to finalize failed TaskSession for ${job.id}", it) }
+                maybePostCronBriefingToMainBot(
+                    jobName = job.name,
+                    outcome = "failed",
+                    summary = errMsg,
+                )
+                Triple("failed", errMsg, conv.id)
             }
         } catch (c: CancellationException) {
             // WorkManager cancellation (deadline, replacement, system preemption) must
             // retain its structured-concurrency semantics so the work can be replayed.
+            withContext(NonCancellable) {
+                val cancelledAtMs = System.currentTimeMillis()
+                runCatching {
+                    taskSessionRepo.upsert(
+                        runningSession.copy(
+                            status = TaskSessionStatus.CANCELLED,
+                            summary = "Cancelled",
+                            updatedAtMs = cancelledAtMs,
+                            finishedAtMs = cancelledAtMs,
+                        ),
+                    )
+                }.onFailure { Log.w(TAG, "runLlm: failed to finalize cancelled TaskSession for ${job.id}", it) }
+            }
             throw c
         } catch (t: Throwable) {
-            return Triple("failed", "${t::class.simpleName}: ${t.message.orEmpty()}", conv.id)
+            val errMsg = "${t::class.simpleName}: ${t.message.orEmpty()}"
+            val failedAtMs = System.currentTimeMillis()
+            runCatching {
+                taskSessionRepo.upsert(
+                    runningSession.copy(
+                        status = TaskSessionStatus.FAILED,
+                        summary = errMsg.take(1000),
+                        updatedAtMs = failedAtMs,
+                        finishedAtMs = failedAtMs,
+                    ),
+                )
+            }.onFailure { Log.w(TAG, "runLlm: failed to finalize exception TaskSession for ${job.id}", it) }
+            maybePostCronBriefingToMainBot(
+                jobName = job.name,
+                outcome = "failed",
+                summary = errMsg,
+            )
+            return Triple("failed", errMsg, conv.id)
         } finally {
             HeadlessConversations.unmark(conv.id)
+        }
+    }
+
+    private suspend fun extractLlmAssistantReply(convId: Uuid): String = runCatching {
+        val liveText = chatService.getConversationFlow(convId).value.messageNodes
+            .mapNotNull { it.messages.getOrNull(it.selectIndex) }
+            .lastOrNull { it.role == MessageRole.ASSISTANT }
+            ?.toText()
+            ?.trim()
+            .orEmpty()
+        if (liveText.isNotBlank()) return@runCatching liveText
+        val persisted = conversationRepo.getConversationById(convId) ?: return@runCatching ""
+        persisted.messageNodes
+            .mapNotNull { it.messages.getOrNull(it.selectIndex) }
+            .lastOrNull { it.role == MessageRole.ASSISTANT }
+            ?.toText()
+            ?.trim()
+            .orEmpty()
+    }.getOrDefault("")
+
+    private suspend fun maybePostCronBriefingToMainBot(
+        jobName: String,
+        outcome: String,
+        summary: String,
+    ) {
+        val settings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
+        val proactiveOnly = settings?.cronProactiveBriefingOnly ?: true
+        if (!shouldPostCronBriefingToMainBot(proactiveOnly, outcome, summary)) return
+
+        runCatching {
+            val existing = conversationRepo.getConversationById(MAIN_BOT_CONVERSATION_ID) ?: return@runCatching
+            withTimeoutOrNull(10_000L) {
+                chatService.getGenerationJobStateFlow(MAIN_BOT_CONVERSATION_ID).first { it == null }
+                Unit
+            }
+            chatService.initializeConversation(MAIN_BOT_CONVERSATION_ID, updateGlobalAssistant = false)
+            val briefingText = formatCronMainBotBriefing(jobName, outcome, summary)
+            val briefingNode = UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text(briefingText)),
+            ).toMessageNode()
+            var updatedConversation: Conversation? = null
+            chatService.updateConversationState(MAIN_BOT_CONVERSATION_ID) { current ->
+                val base = if (current.messageNodes.isEmpty() && existing.messageNodes.isNotEmpty()) {
+                    existing
+                } else {
+                    current
+                }
+                val updated = base.copy(
+                    messageNodes = base.messageNodes + briefingNode,
+                    updateAt = Instant.now(),
+                )
+                updatedConversation = updated
+                updated
+            }
+            updatedConversation?.let { conversationRepo.updateConversation(it) }
+        }.onFailure { err ->
+            Log.w(TAG, "maybePostCronBriefingToMainBot failed for $jobName", err)
         }
     }
 

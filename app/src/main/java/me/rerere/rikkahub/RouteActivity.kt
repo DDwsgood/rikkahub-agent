@@ -91,7 +91,12 @@ import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantMemoryPage
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantPromptPage
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantRequestPage
 import me.rerere.rikkahub.ui.pages.backup.BackupPage
+import me.rerere.rikkahub.ui.pages.bot.TaskSessionDetailPage
 import me.rerere.rikkahub.ui.pages.chat.ChatPage
+import me.rerere.rikkahub.ui.pages.setting.SettingBotProfilePage
+import me.rerere.rikkahub.ui.pages.setting.SettingCapabilitiesPage
+import me.rerere.rikkahub.ui.pages.setting.SettingRoutinesPage
+import me.rerere.rikkahub.utils.resolveBotInitialChatStack
 import me.rerere.rikkahub.ui.pages.debug.DebugPage
 import me.rerere.rikkahub.ui.pages.developer.DeveloperPage
 import me.rerere.rikkahub.ui.pages.extensions.ExtensionsPage
@@ -293,11 +298,8 @@ class RouteActivity : ComponentActivity() {
         // Intent's extras can't flip which rememberNavBackStack() branch below gets called.
         val deepLinkConversationId = remember { intent?.getStringExtra("conversationId") }
         val initialChatIds = remember {
-            resolveInitialChatStack(
+            resolveBotInitialChatStack(
                 deepLinkConversationId = deepLinkConversationId,
-                createNewOnStart = readBooleanPreference("create_new_conversation_on_start", true),
-                lastConversationId = readStringPreference("lastConversationId", null),
-                newId = { Uuid.random().toString() },
             )
         }
 
@@ -645,6 +647,22 @@ class RouteActivity : ComponentActivity() {
                                 StatsPage()
                             }
 
+                            entry<Screen.TaskDetail> { key ->
+                                TaskSessionDetailPage(conversationId = Uuid.parse(key.conversationId))
+                            }
+
+                            entry<Screen.SettingBotProfile> {
+                                SettingBotProfilePage()
+                            }
+
+                            entry<Screen.SettingCapabilities> {
+                                SettingCapabilitiesPage()
+                            }
+
+                            entry<Screen.SettingRoutines> {
+                                SettingRoutinesPage()
+                            }
+
                         }
                     )
                     if (BuildConfig.DEBUG) {
@@ -901,5 +919,17 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Stats : Screen
+
+    @Serializable
+    data class TaskDetail(val conversationId: String) : Screen
+
+    @Serializable
+    data object SettingBotProfile : Screen
+
+    @Serializable
+    data object SettingCapabilities : Screen
+
+    @Serializable
+    data object SettingRoutines : Screen
 
 }

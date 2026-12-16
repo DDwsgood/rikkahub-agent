@@ -33,11 +33,25 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+import me.rerere.rikkahub.data.bot.ArtifactType
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import me.rerere.rikkahub.data.bot.ModelTier
+import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskArtifact
+import me.rerere.rikkahub.data.bot.TaskPresentationMode
+import me.rerere.rikkahub.data.bot.TaskSession
+import me.rerere.rikkahub.data.bot.TaskSessionStatus
+import me.rerere.rikkahub.data.bot.TaskTriggerSource
+import me.rerere.rikkahub.data.bot.degradeArtifactTagsForPlainText
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.entity.TelegramChatEntity
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.repository.TaskArtifactRepository
+import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.TelegramChatRepository
 import me.rerere.rikkahub.data.telegram.AttachmentKind
 import me.rerere.rikkahub.data.telegram.TelegramApiException
@@ -77,11 +91,20 @@ class TelegramBotService : Service() {
     internal val conversationRepo: ConversationRepository by inject()
     internal val chatRepo: TelegramChatRepository by inject()
     internal val settingsStore: SettingsStore by inject()
+    internal val taskSessionRepo: TaskSessionRepository by inject()
+    internal val taskArtifactRepo: TaskArtifactRepository by inject()
     internal val doctorChecks: me.rerere.rikkahub.ui.pages.setting.doctor.DoctorChecks by inject()
     internal val agentRunRepo: me.rerere.rikkahub.data.agentrun.AgentRunRepository by inject()
     // Phase 24 — shared long-poll stall tracker. The poll loop stamps it on every
     // getUpdates; the stall checker reads it; DoctorChecks reads it.
     private val pollStallTracker: me.rerere.rikkahub.data.telegram.TelegramPollStallTracker by inject()
+
+    /**
+     * Chats where the user explicitly sent `/new` while [Settings.telegramUnifiedMainThread]
+     * is enabled, opting into an isolated scratchpad until they send `/main`.
+     */
+    internal val isolatedScratchpadChats: MutableSet<Long> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
@@ -499,8 +522,15 @@ class TelegramBotService : Service() {
                 return@collect
             }
             runCatching {
-                sendChunked(mapping.chatId, text, replyTo = null)
-                android.util.Log.i(TAG, "external-gen-pump: convId=$convId → pushed ${text.length} chars to Telegram chat ${mapping.chatId}")
+                val prepared = prepareTelegramReplyWithArtifacts(text) { id ->
+                    runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+                }
+                sendChunked(mapping.chatId, prepared.text, replyTo = null)
+                deliverArtifactMedia(mapping.chatId, prepared.mediaAttachments)
+                android.util.Log.i(
+                    TAG,
+                    "external-gen-pump: convId=$convId → pushed ${prepared.text.length} chars (+${prepared.mediaAttachments.size} media) to Telegram chat ${mapping.chatId}",
+                )
             }.onFailure {
                 android.util.Log.w(TAG, "external-gen-pump: send failed for convId=$convId", it)
             }
@@ -522,6 +552,7 @@ class TelegramBotService : Service() {
         turnJobs.remove(update.chatId)?.let { runCatching { it.cancelAndJoin() } }
         // Drop the chat -> conversation mapping. Conversation rows stay in the DB so the
         // user can still browse history in-app; only the Telegram routing breaks.
+        isolatedScratchpadChats.remove(update.chatId)
         runCatching { chatRepo.deleteByChatId(update.chatId) }
         // Stale approval keyboards in this chat are now orphan; their messageIds belong to
         // a chat we can no longer edit. Drop them from the registry so no future cancellation
@@ -592,6 +623,7 @@ class TelegramBotService : Service() {
         // they are NOT serialized behind any in-flight LLM call: that's what makes /stop
         // and /new actually responsive while a long generation is running.
         if (m.text.startsWith("/")) {
+            if (handleChannelRoutingCommand(m)) return
             if (handleBuiltInCommand(cfg, m)) return
         }
 
@@ -963,8 +995,19 @@ class TelegramBotService : Service() {
             )
         }
 
-        val finalReply = renderAssistantStream(convId, finalizing = true, baselineMessageCount)
-        android.util.Log.i(TAG, "handleIncoming: finalizing ${finalReply.length} chars to chat=${m.chatId}")
+        val rawFinalReply = renderAssistantStream(convId, finalizing = true, baselineMessageCount)
+        val preparedFinal = if (rawFinalReply.isNotBlank()) {
+            prepareTelegramReplyWithArtifacts(rawFinalReply) { id ->
+                runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+            }
+        } else {
+            PreparedTelegramReply(text = rawFinalReply)
+        }
+        val finalReply = preparedFinal.text
+        android.util.Log.i(
+            TAG,
+            "handleIncoming: finalizing ${finalReply.length} chars (+${preparedFinal.mediaAttachments.size} media) to chat=${m.chatId}",
+        )
 
         when {
             finalReply.isBlank() -> {
@@ -1025,6 +1068,9 @@ class TelegramBotService : Service() {
                 }
                 sendChunked(m.chatId, finalReply, replyTo = m.messageId)
             }
+        }
+        if (finalReply.isNotBlank() && preparedFinal.mediaAttachments.isNotEmpty()) {
+            deliverArtifactMedia(m.chatId, preparedFinal.mediaAttachments)
         }
         chatRepo.touch(m.chatId, System.currentTimeMillis())
     }
@@ -1177,25 +1223,229 @@ class TelegramBotService : Service() {
         cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
         chatId: Long,
     ): Pair<kotlin.uuid.Uuid, Boolean> {
+        val settings = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrDefault(settingsStore.settingsFlow.value)
         val existing = chatRepo.getByChatId(chatId)
-        if (existing != null) {
-            val asUuid = try { Uuid.parse(existing.conversationId) } catch (_: Throwable) { null }
-            if (asUuid != null && conversationRepo.existsConversationById(asUuid)) return asUuid to false
-            chatRepo.deleteByChatId(chatId)  // dangling row — fall through to create
+        val existingUuid = existing?.let {
+            try { Uuid.parse(it.conversationId) } catch (_: Throwable) { null }
         }
+        val validExistingUuid = existingUuid?.takeIf { conversationRepo.existsConversationById(it) }
+        val existingSessionKind = validExistingUuid?.let { id ->
+            runCatching { taskSessionRepo.getById(id)?.sessionKind }.getOrNull()
+        }
+
+        if (shouldRouteTelegramToMainBot(
+                unifiedMainThread = settings.telegramUnifiedMainThread,
+                forcedScratchpad = chatId in isolatedScratchpadChats,
+                existingSessionKind = existingSessionKind,
+            )
+        ) {
+            ensureMainBotConversationAndSession(settings)
+            val wasNewlyBound = validExistingUuid != MAIN_BOT_CONVERSATION_ID
+            if (wasNewlyBound) {
+                val now = System.currentTimeMillis()
+                chatRepo.upsert(TelegramChatEntity(chatId, MAIN_BOT_CONVERSATION_ID.toString(), now, now))
+            }
+            return MAIN_BOT_CONVERSATION_ID to wasNewlyBound
+        }
+
+        if (existing != null) {
+            if (validExistingUuid != null && validExistingUuid != MAIN_BOT_CONVERSATION_ID) {
+                return validExistingUuid to false
+            }
+            chatRepo.deleteByChatId(chatId) // dangling row or switching off main thread
+        }
+
         val assistantUuid = cfg.assistantId?.let {
             try { Uuid.parse(it) } catch (_: Throwable) { null }
-        } ?: settingsStore.settingsFlow.value.getCurrentAssistant().id
+        } ?: settings.getCurrentAssistant().id
+        val isScratchpad = chatId in isolatedScratchpadChats
         val convId = Uuid.random()
+        val title = if (isScratchpad) "[Telegram Scratchpad]" else "[Telegram $chatId]"
         val conv = Conversation.ofId(
             id = convId,
             assistantId = assistantUuid,
             newConversation = true,
-        ).copy(title = "[Telegram $chatId]")
+        ).copy(title = title)
         conversationRepo.insertConversation(conv)
         val now = System.currentTimeMillis()
         chatRepo.upsert(TelegramChatEntity(chatId, convId.toString(), now, now))
+        if (isScratchpad) {
+            runCatching {
+                taskSessionRepo.upsert(
+                    TaskSession(
+                        conversationId = convId,
+                        parentConversationId = MAIN_BOT_CONVERSATION_ID,
+                        agentRunId = null,
+                        sessionKind = SessionKind.SCRATCHPAD,
+                        triggerSource = TaskTriggerSource.TELEGRAM,
+                        title = title,
+                        modelTier = ModelTier.BALANCED,
+                        resolvedModelId = CapabilityPackCatalog.resolveModelId(settings, ModelTier.BALANCED),
+                        grantedPacks = settings.enabledCapabilityPacks,
+                        presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+                        status = TaskSessionStatus.RUNNING,
+                        createdAtMs = now,
+                        updatedAtMs = now,
+                    ),
+                )
+            }.onFailure { err ->
+                android.util.Log.w(TAG, "lookupOrCreateConversation: failed to persist SCRATCHPAD TaskSession", err)
+            }
+        }
         return convId to true
+    }
+
+    /**
+     * Handles unified-main-thread routing commands (`/main` to reconnect to the shared
+     * [MAIN_BOT_CONVERSATION_ID] thread, and `/new` / `/reset` / `/clear` when unified
+     * routing is enabled so the chat switches to an isolated scratchpad without wiping
+     * the Main Bot thread).
+     */
+    private suspend fun handleChannelRoutingCommand(m: TelegramIncomingMessage): Boolean {
+        val raw = m.text.trim()
+        val withoutMention = raw.replace(Regex("@\\w+"), "").trim()
+        val tokens = withoutMention.split(Regex("\\s+"), limit = 2)
+        val cmd = tokens[0].lowercase()
+        return when (cmd) {
+            "/main" -> {
+                handleReconnectMainCommand(m.chatId)
+                SlashCommandLog.record(m.chatId, cmd)
+                true
+            }
+            "/new", "/reset", "/clear" -> {
+                val settings = runCatching { settingsStore.awaitLoadedSettings() }
+                    .getOrDefault(settingsStore.settingsFlow.value)
+                if (settings.telegramUnifiedMainThread) {
+                    handleNewScratchpadCommand(m.chatId)
+                    SlashCommandLog.record(m.chatId, cmd)
+                    true
+                } else {
+                    isolatedScratchpadChats.remove(m.chatId)
+                    false
+                }
+            }
+            else -> false
+        }
+    }
+
+    private suspend fun handleNewScratchpadCommand(chatId: Long) {
+        val existing = chatRepo.getByChatId(chatId)
+        if (existing != null) {
+            runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
+                runCatching { chatService.stopGeneration(convId) }
+                me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
+                if (convId != MAIN_BOT_CONVERSATION_ID) {
+                    me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(convId)
+                    chatService.dropSession(convId)
+                    runCatching {
+                        me.rerere.rikkahub.browser.BrowserController.unbindHeadless(convId.toString())
+                        me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(convId.toString())
+                    }
+                }
+            }
+        }
+        turnJobs.remove(chatId)?.cancelAndJoin()
+        cancelStaleApprovalKeyboards(chatId, reason = "/new")
+        clearClarifyForChat(chatId)
+        isolatedScratchpadChats.add(chatId)
+        chatRepo.deleteByChatId(chatId)
+        val (modelName, _) = activeModelDisplay()
+        val msg = """
+            🆕 Fresh isolated scratchpad started.
+
+            I'm running $modelName. Send /main anytime to reconnect to your unified main thread.
+        """.trimIndent()
+        try { client.sendMessage(chatId, msg) } catch (_: Throwable) {}
+    }
+
+    private suspend fun handleReconnectMainCommand(chatId: Long) {
+        val settings = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrDefault(settingsStore.settingsFlow.value)
+        val existing = chatRepo.getByChatId(chatId)
+        if (existing != null) {
+            runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
+                if (convId != MAIN_BOT_CONVERSATION_ID) {
+                    runCatching { chatService.stopGeneration(convId) }
+                    me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
+                }
+            }
+        }
+        turnJobs.remove(chatId)?.cancelAndJoin()
+        cancelStaleApprovalKeyboards(chatId, reason = "/main")
+        clearClarifyForChat(chatId)
+        isolatedScratchpadChats.remove(chatId)
+
+        if (!settings.telegramUnifiedMainThread) {
+            val msg = "ℹ️ Unified main thread is disabled in Settings. Enable \"Telegram Unified Main Thread\" in the app to share your Main Bot thread."
+            try { client.sendMessage(chatId, msg) } catch (_: Throwable) {}
+            return
+        }
+
+        ensureMainBotConversationAndSession(settings)
+        val now = System.currentTimeMillis()
+        chatRepo.upsert(TelegramChatEntity(chatId, MAIN_BOT_CONVERSATION_ID.toString(), now, now))
+        val botTitle = settings.botName.trim().ifBlank { "Rikka" }
+        val msg = "🔗 Reconnected to unified main thread ($botTitle).\n\nSend /new anytime to start an isolated scratchpad."
+        try { client.sendMessage(chatId, msg) } catch (_: Throwable) {}
+    }
+
+    private suspend fun ensureMainBotConversationAndSession(settings: Settings) {
+        val botTitle = settings.botName.trim().ifBlank { "Rikka" }
+        if (!conversationRepo.existsConversationById(MAIN_BOT_CONVERSATION_ID)) {
+            conversationRepo.insertConversation(
+                conversation = Conversation.ofId(
+                    id = MAIN_BOT_CONVERSATION_ID,
+                    assistantId = settings.assistantId,
+                    newConversation = false,
+                ).copy(
+                    title = botTitle,
+                    isPinned = true,
+                ),
+            )
+        }
+        if (taskSessionRepo.getById(MAIN_BOT_CONVERSATION_ID) == null) {
+            val now = System.currentTimeMillis()
+            taskSessionRepo.upsert(
+                TaskSession(
+                    conversationId = MAIN_BOT_CONVERSATION_ID,
+                    parentConversationId = null,
+                    agentRunId = null,
+                    sessionKind = SessionKind.MAIN_BOT,
+                    triggerSource = TaskTriggerSource.TELEGRAM,
+                    title = botTitle,
+                    modelTier = ModelTier.BALANCED,
+                    resolvedModelId = CapabilityPackCatalog.resolveModelId(settings, ModelTier.BALANCED),
+                    grantedPacks = settings.enabledCapabilityPacks,
+                    presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+                    status = TaskSessionStatus.RUNNING,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                ),
+            )
+        }
+    }
+
+    private suspend fun deliverArtifactMedia(
+        chatId: Long,
+        media: List<TelegramArtifactMedia>,
+    ) {
+        for (item in media) {
+            runCatching {
+                when (item.kind) {
+                    TelegramArtifactDeliveryKind.PHOTO ->
+                        client.sendPhoto(chatId, item.file, caption = item.caption)
+                    TelegramArtifactDeliveryKind.DOCUMENT ->
+                        client.sendDocument(chatId, item.file, caption = item.caption)
+                }
+            }.onFailure { err ->
+                android.util.Log.w(
+                    TAG,
+                    "deliverArtifactMedia: failed to send ${item.kind} for artifact=${item.artifactId}",
+                    err,
+                )
+            }
+        }
     }
 
     private fun assistantTextOf(m: UIMessage): String =
@@ -2143,7 +2393,8 @@ class TelegramBotService : Service() {
         val BUILT_IN_COMMANDS: List<Pair<String, String>> = listOf(
             "start" to "Show a quick welcome and the most useful commands",
             "help" to "List every built-in slash command",
-            "new" to "Start a fresh conversation (clears history)",
+            "new" to "Start a fresh conversation / isolated scratchpad",
+            "main" to "Reconnect to the unified main bot thread",
             "stop" to "Cancel the current generation immediately",
             "status" to "Show service state, current model, assistant, and rate limit",
             "model" to "Show or switch the chat model. Usage: /model [name]",
@@ -2169,5 +2420,109 @@ class TelegramBotService : Service() {
             context.stopService(Intent(context, TelegramBotService::class.java))
         }
     }
+}
+
+internal enum class TelegramArtifactDeliveryKind {
+    PHOTO,
+    DOCUMENT,
+}
+
+internal data class TelegramArtifactMedia(
+    val artifactId: String,
+    val kind: TelegramArtifactDeliveryKind,
+    val file: java.io.File,
+    val caption: String,
+)
+
+internal data class PreparedTelegramReply(
+    val text: String,
+    val mediaAttachments: List<TelegramArtifactMedia> = emptyList(),
+)
+
+/**
+ * Pure routing decision for Telegram unified main-thread mode.
+ * Routes to [MAIN_BOT_CONVERSATION_ID] whenever [unifiedMainThread] is enabled and the chat
+ * has not explicitly opted into an isolated scratchpad via `/new` (in-memory or persisted).
+ */
+internal fun shouldRouteTelegramToMainBot(
+    unifiedMainThread: Boolean,
+    forcedScratchpad: Boolean,
+    existingSessionKind: SessionKind?,
+): Boolean {
+    if (!unifiedMainThread) return false
+    if (forcedScratchpad) return false
+    if (existingSessionKind == SessionKind.SCRATCHPAD) return false
+    return true
+}
+
+/**
+ * Resolves a local file path or `file://` URI to an existing regular [java.io.File],
+ * returning `null` for remote URLs, `content://` URIs, missing paths, or directories.
+ */
+internal fun resolveLocalArtifactFile(uriOrPath: String?): java.io.File? {
+    val raw = uriOrPath?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val candidate = when {
+        raw.startsWith("file:", ignoreCase = true) -> {
+            runCatching { java.io.File(java.net.URI(raw)) }.getOrNull()
+                ?: java.io.File(raw.removePrefix("file://").removePrefix("file:"))
+        }
+        raw.contains("://") -> return null
+        else -> java.io.File(raw)
+    }
+    return candidate.takeIf { it.exists() && it.isFile }
+}
+
+/**
+ * Degrades `<artifact id="..." />` tags in an assistant reply into Telegram-safe plain text
+ * via [degradeArtifactTagsForPlainText], and extracts any referenced local media/file artifacts
+ * (`IMAGE` -> photo, `VIDEO`/`FILE` -> document) for native Telegram delivery.
+ */
+internal suspend fun prepareTelegramReplyWithArtifacts(
+    rawText: String,
+    resolveArtifact: suspend (String) -> TaskArtifact?,
+): PreparedTelegramReply {
+    if (!rawText.contains("<artifact", ignoreCase = true)) {
+        return PreparedTelegramReply(text = rawText)
+    }
+    val referencedIds = linkedSetOf<String>()
+    degradeArtifactTagsForPlainText(rawText) { id ->
+        referencedIds += id
+        null
+    }
+    if (referencedIds.isEmpty()) {
+        return PreparedTelegramReply(text = rawText)
+    }
+    val resolvedById = linkedMapOf<String, TaskArtifact>()
+    for (id in referencedIds) {
+        val artifact = runCatching { resolveArtifact(id) }.getOrNull()
+        if (artifact != null) {
+            resolvedById[id] = artifact
+        }
+    }
+    val degradedText = degradeArtifactTagsForPlainText(rawText) { id -> resolvedById[id] }
+    val media = buildList {
+        val seenPaths = hashSetOf<String>()
+        for (id in referencedIds) {
+            val artifact = resolvedById[id] ?: continue
+            val kind = when (artifact.type) {
+                ArtifactType.IMAGE -> TelegramArtifactDeliveryKind.PHOTO
+                ArtifactType.VIDEO, ArtifactType.FILE -> TelegramArtifactDeliveryKind.DOCUMENT
+                ArtifactType.URL, ArtifactType.TEXT, ArtifactType.RIKKA_UI -> null
+            } ?: continue
+            val localFile = resolveLocalArtifactFile(artifact.uriOrPath) ?: continue
+            val dedupKey = runCatching { localFile.canonicalPath }.getOrDefault(localFile.absolutePath)
+            if (!seenPaths.add(dedupKey)) continue
+            add(
+                TelegramArtifactMedia(
+                    artifactId = artifact.id,
+                    kind = kind,
+                    file = localFile,
+                    caption = artifact.title.trim().ifEmpty { localFile.name }.take(1000),
+                ),
+            )
+        }
+    }
+    return PreparedTelegramReply(text = degradedText, mediaAttachments = media)
 }
 

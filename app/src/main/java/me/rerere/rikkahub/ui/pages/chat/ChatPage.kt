@@ -3,16 +3,25 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -39,11 +48,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,15 +70,23 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
-import me.rerere.hugeicons.stroke.MessageAdd01
+import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.Robot01
+import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
 import me.rerere.rikkahub.browser.ChatBrowserCornerFab
 import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import me.rerere.rikkahub.data.bot.TaskEscalationCoordinator
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -76,7 +95,14 @@ import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.ui.pages.bot.BotLiveTaskBanner
+import me.rerere.rikkahub.ui.pages.bot.MainSessionInspectorSheet
+import me.rerere.rikkahub.ui.pages.bot.ProotOnboardingSheet
+import me.rerere.rikkahub.ui.pages.bot.WorkspaceHubSheet
+import me.rerere.rikkahub.utils.navigateToMainBot
+import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
@@ -199,6 +225,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
     }
 
+    var showWorkspaceHubFromDrawer by remember { mutableStateOf(false) }
+
     when {
         isBigScreen -> {
             PermanentNavigationDrawer(
@@ -207,7 +235,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         navController = navController,
                         current = conversation,
                         vm = vm,
-                        settings = setting
+                        settings = setting,
+                        onOpenWorkspaceHub = { showWorkspaceHubFromDrawer = true },
                     )
                 }
             ) {
@@ -228,6 +257,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     errors = errors,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
+                    externalOpenWorkspaceHub = showWorkspaceHubFromDrawer,
+                    onConsumeExternalOpenWorkspaceHub = { showWorkspaceHubFromDrawer = false },
                 )
             }
         }
@@ -240,7 +271,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         navController = navController,
                         current = conversation,
                         vm = vm,
-                        settings = setting
+                        settings = setting,
+                        onCloseDrawer = { scope.launch { drawerState.close() } },
+                        onOpenWorkspaceHub = { showWorkspaceHubFromDrawer = true },
                     )
                 }
             ) {
@@ -261,6 +294,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     errors = errors,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
+                    externalOpenWorkspaceHub = showWorkspaceHubFromDrawer,
+                    onConsumeExternalOpenWorkspaceHub = { showWorkspaceHubFromDrawer = false },
                 )
             }
             BackHandler(drawerState.isOpen) {
@@ -288,16 +323,26 @@ private fun ChatPageContent(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
+    externalOpenWorkspaceHub: Boolean = false,
+    onConsumeExternalOpenWorkspaceHub: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val taskSessionRepo: TaskSessionRepository = koinInject()
+    val escalationCoordinator: TaskEscalationCoordinator = koinInject()
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     val backgroundHazeState = rememberHazeState()
     val assistant = setting.getCurrentAssistant()
     var showFilesSheet by remember { mutableStateOf(false) }
+    var showMainInspector by remember { mutableStateOf(false) }
+    var onboardingDismissedThisSession by rememberSaveable { mutableStateOf(false) }
+    val activeTasks by taskSessionRepo.observeActiveTasks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val pendingEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
+    val workspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
+    val isMainBot = conversation.id == MAIN_BOT_CONVERSATION_ID
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
         setting = setting,
@@ -321,7 +366,19 @@ private fun ChatPageContent(
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
     var showWorkspaceFilesSheet by remember { mutableStateOf(false) }
-    val boundWorkspaceId = assistant.workspaceId?.toString()
+    LaunchedEffect(externalOpenWorkspaceHub) {
+        if (externalOpenWorkspaceHub) {
+            showWorkspaceFilesSheet = true
+            onConsumeExternalOpenWorkspaceHub()
+        }
+    }
+    val boundWorkspaceId = assistant.workspaceId?.toString() ?: workspaces.firstOrNull()?.id
+    val workspaceReady = remember(workspaces, boundWorkspaceId) {
+        workspaces.firstOrNull { it.id == boundWorkspaceId }?.shellStatus == WorkspaceShellStatus.READY.name
+    }
+    val awaitingCount = remember(activeTasks, pendingEscalations) {
+        activeTasks.count { it.status.isAwaiting || it.conversationId in pendingEscalations }
+    }
     val browserSessionState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
     var showBrowserViewer by remember { mutableStateOf(false) }
     val showBrowserFab = browserSessionState.isVisibleForConversation(conversation.id.toString())
@@ -344,16 +401,14 @@ private fun ChatPageContent(
                     bigScreen = bigScreen,
                     drawerState = drawerState,
                     previewMode = previewMode,
-                    hasWorkspace = boundWorkspaceId != null,
-                    onClickWorkspaceFiles = {
-                        showWorkspaceFilesSheet = true
-                    },
-                    onNewChat = {
-                        navigateToChatPage(navController)
-                    },
-                    onClickMenu = {
-                        previewMode = !previewMode
-                    },
+                    isMainBot = isMainBot,
+                    activeTaskCount = activeTasks.size,
+                    awaitingCount = awaitingCount,
+                    workspaceReady = workspaceReady,
+                    navController = navController,
+                    onClickBotStatus = { showMainInspector = true },
+                    onClickWorkspaceFiles = { showWorkspaceFilesSheet = true },
+                    onClickTogglePreview = { previewMode = !previewMode },
                 )
             },
             bottomBar = {
@@ -563,6 +618,21 @@ private fun ChatPageContent(
                     )
                 }
 
+                if (isMainBot) {
+                    BotLiveTaskBanner(
+                        onOpenTaskDetail = { taskId ->
+                            navController.navigate(Screen.TaskDetail(taskId.toString()))
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(
+                                top = innerPadding.calculateTopPadding() + 4.dp,
+                                start = 12.dp,
+                                end = 12.dp,
+                            ),
+                    )
+                }
+
                 // Bottom-right browser corner icon when AI has an active browser session.
                 // Positioned above the input area at BottomEnd (opposite top-left of input).
                 ChatBrowserCornerFab(
@@ -586,12 +656,33 @@ private fun ChatPageContent(
             )
         }
 
-        if (showWorkspaceFilesSheet && boundWorkspaceId != null) {
-        ChatWorkspaceFilesSheet(
-            workspaceId = boundWorkspaceId,
-            onDismissRequest = { showWorkspaceFilesSheet = false },
-        )
-    }
+        if (showWorkspaceFilesSheet) {
+            WorkspaceHubSheet(
+                workspaceId = boundWorkspaceId,
+                onDismissRequest = { showWorkspaceFilesSheet = false },
+            )
+        }
+
+        if (showMainInspector) {
+            MainSessionInspectorSheet(
+                conversation = conversation,
+                settings = setting,
+                onCompressNow = {
+                    scope.launch {
+                        vm.handleCompressContext("", 1200, 12)
+                    }
+                },
+                onDismissRequest = { showMainInspector = false },
+            )
+        }
+
+        if (isMainBot && !setting.prootSetupCompleted && !onboardingDismissedThisSession) {
+            ProotOnboardingSheet(
+                settings = setting,
+                onUpdateSettings = { transform -> vm.updateSettings(transform) },
+                onDismiss = { onboardingDismissedThisSession = true },
+            )
+        }
 
     if (showFilesSheet) {
             ChatFilesPickerSheet(
@@ -696,89 +787,214 @@ private fun TopBar(
     drawerState: DrawerState,
     bigScreen: Boolean,
     previewMode: Boolean,
-    hasWorkspace: Boolean = false,
-    onClickWorkspaceFiles: () -> Unit = {},
-    onClickMenu: () -> Unit,
-    onNewChat: () -> Unit,
+    isMainBot: Boolean,
+    activeTaskCount: Int,
+    awaitingCount: Int,
+    workspaceReady: Boolean,
+    navController: Navigator,
+    onClickBotStatus: () -> Unit,
+    onClickWorkspaceFiles: () -> Unit,
+    onClickTogglePreview: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
-    // 与抽屉的 Rename 菜单项共享同一个重命名对话框状态，见 ChatDrawerVM.conversationToRename
     val activity = LocalContext.current as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
         navigationIcon = {
             if (!bigScreen) {
-                IconButton(
-                    onClick = {
-                        scope.launch { drawerState.open() }
+                Box {
+                    IconButton(
+                        onClick = {
+                            scope.launch { drawerState.open() }
+                        }
+                    ) {
+                        Icon(HugeIcons.Menu03, stringResource(R.string.menu))
                     }
-                ) {
-                    Icon(HugeIcons.Menu03, stringResource(R.string.menu))
+                    if (awaitingCount > 0 || activeTaskCount > 0) {
+                        val badgeColor = if (awaitingCount > 0) Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary
+                        val badgeCount = if (awaitingCount > 0) awaitingCount else activeTaskCount
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 6.dp, end = 6.dp)
+                                .size(16.dp)
+                                .clip(CircleShape)
+                                .background(badgeColor),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (badgeCount > 9) "9+" else badgeCount.toString(),
+                                color = Color.White,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
                 }
             }
         },
         title = {
             val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
+            val model = settings.getCurrentChatModel()
+            val botName = settings.botName.ifBlank { "Rikka" }
             Surface(
                 onClick = {
-                    if (conversation.messageNodes.isNotEmpty()) {
+                    if (isMainBot) {
+                        onClickBotStatus()
+                    } else if (conversation.messageNodes.isNotEmpty()) {
                         drawerVm.requestRenameConversation(conversation)
                     } else {
                         toaster.show(editTitleWarning, type = ToastType.Warning)
                     }
                 },
-                color = Color.Transparent,
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.65f),
             ) {
-                Column {
-                    val assistant = settings.getCurrentAssistant()
-                    val model = settings.getCurrentChatModel()
-                    val provider = model?.findProvider(providers = settings.providers, checkOverwrite = false)
-                    Text(
-                        text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
-                        maxLines = 1,
-                        style = MaterialTheme.typography.bodyMedium,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (model != null && provider != null) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isMainBot) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Robot01,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f, fill = false)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = if (isMainBot) botName else conversation.title.ifBlank { "临时对话" },
+                                maxLines = 1,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!isMainBot) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                ) {
+                                    Text(
+                                        text = "临时",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        val statusText = when {
+                            !isMainBot -> model?.displayName ?: "临时独立会话"
+                            awaitingCount > 0 -> "待审批/回复 ($awaitingCount) · 点击查看详情"
+                            activeTaskCount > 0 -> "$activeTaskCount 个后台任务运行中 · ${model?.displayName.orEmpty()}"
+                            else -> "就绪 · ${model?.displayName ?: "未选择模型"}"
+                        }
                         Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${model.displayName} (${provider.name})",
+                            text = statusText,
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
+                            color = if (awaitingCount > 0 && isMainBot) {
+                                Color(0xFFD97706)
+                            } else {
+                                LocalContentColor.current.copy(0.68f)
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         )
                     }
                 }
             }
         },
         actions = {
-            if (hasWorkspace) {
+            if (!isMainBot) {
+                IconButton(onClick = { navigateToMainBot(navController) }) {
+                    Icon(HugeIcons.Robot01, contentDescription = "返回主脑")
+                }
+            }
+            Box {
                 IconButton(onClick = onClickWorkspaceFiles) {
                     Icon(
                         imageVector = HugeIcons.Folder01,
                         contentDescription = stringResource(R.string.chat_workspace_files_title),
                     )
                 }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 10.dp, end = 10.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (workspaceReady) Color(0xFF22C55E) else Color(0xFFF59E0B)),
+                )
             }
-            IconButton(
-                onClick = {
-                    onClickMenu()
+            Box {
+                IconButton(onClick = { showOverflowMenu = true }) {
+                    Icon(
+                        imageVector = if (previewMode) HugeIcons.Cancel01 else HugeIcons.MoreVertical,
+                        contentDescription = stringResource(R.string.accessibility_chat_options),
+                    )
                 }
-            ) {
-                Icon(if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet, stringResource(R.string.accessibility_chat_options))
-            }
-
-            IconButton(
-                onClick = {
-                    onNewChat()
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("主会话上下文与记忆") },
+                        leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showOverflowMenu = false
+                            onClickBotStatus()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (previewMode) "退出大纲预览" else "对话大纲预览") },
+                        leadingIcon = { Icon(HugeIcons.LeftToRightListBullet, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showOverflowMenu = false
+                            onClickTogglePreview()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("全局搜索记录") },
+                        leadingIcon = { Icon(HugeIcons.Search01, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showOverflowMenu = false
+                            navController.navigate(Screen.MessageSearch)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("例行与工作流") },
+                        leadingIcon = { Icon(HugeIcons.Clock02, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showOverflowMenu = false
+                            navController.navigate(Screen.SettingRoutines)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.settings)) },
+                        leadingIcon = { Icon(HugeIcons.Settings03, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showOverflowMenu = false
+                            navController.navigate(Screen.Setting)
+                        },
+                    )
                 }
-            ) {
-                Icon(HugeIcons.MessageAdd01, stringResource(R.string.chat_page_new_message))
             }
         },
     )

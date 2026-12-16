@@ -11,7 +11,15 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.rikkahub.data.ai.tools.HardlineCommandGuard
 import me.rerere.rikkahub.data.ai.tools.LocalTools
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import me.rerere.rikkahub.data.bot.ModelTier
+import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskPresentationMode
+import me.rerere.rikkahub.data.bot.TaskSession
+import me.rerere.rikkahub.data.bot.TaskSessionStatus
+import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.workflow.condition.ConditionEvaluator
 import me.rerere.rikkahub.workflow.condition.ContextProvider
 import me.rerere.rikkahub.workflow.model.TriggerSpec
@@ -20,8 +28,10 @@ import me.rerere.rikkahub.workflow.model.WorkflowDefinition
 import me.rerere.rikkahub.workflow.model.WorkflowRunStatus
 import me.rerere.rikkahub.workflow.repository.WorkflowRepository
 import me.rerere.rikkahub.workflow.trigger.TriggerFireCallback
+import org.koin.core.context.GlobalContext
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.uuid.Uuid
 
 /**
  * Phase 12 — workflow execution engine. The single entry point for any workflow fire.
@@ -80,6 +90,15 @@ class WorkflowEngine(
      */
     private val agentRunRepo: me.rerere.rikkahub.data.agentrun.AgentRunRepository by lazy {
         org.koin.java.KoinJavaComponent.getKoin().get<me.rerere.rikkahub.data.agentrun.AgentRunRepository>()
+    }
+
+    /**
+     * Phase 4 Bot Architecture — best-effort unified task-feed tracking for workflow fires.
+     * Resolved lazily via [GlobalContext.getOrNull] so unit tests that instantiate
+     * [WorkflowEngine] without Koin keep passing with zero breakage.
+     */
+    private val taskSessionRepo: TaskSessionRepository? by lazy {
+        resolveTaskSessionRepoFromKoinOrNull()
     }
 
     private val perWorkflowLocks = mutableMapOf<String, Mutex>()
@@ -165,8 +184,16 @@ class WorkflowEngine(
             },
         )
 
+        val taskSession = buildWorkflowTaskSession(
+            conversationId = Uuid.random(),
+            workflowName = def.name,
+            ledgerId = ledgerId,
+            startedAtMs = firedAtMs,
+        )
+        upsertWorkflowTaskSessionBestEffort(taskSessionRepo, taskSession)
+
         if (!entity.enabled) {
-            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DISABLED, null, "", ledgerId)
+            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DISABLED, null, "", ledgerId, taskSession)
         }
 
         // Trigger runtime pre-flight — surface "this trigger needs setup" as an explicit
@@ -176,7 +203,7 @@ class WorkflowEngine(
         //  - notification_received without notification listener bound
         //  - app_launched / app_closed without accessibility service running
         triggerRuntimeCheck(def.trigger)?.let { reason ->
-            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED, reason, "", ledgerId)
+            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED, reason, "", ledgerId, taskSession)
         }
 
         // Cooldown gate. NOTE: must use `lastActualFireAtMs` (most-recent SUCCESS/FAILED
@@ -186,7 +213,7 @@ class WorkflowEngine(
         // be satisfied by waiting.
         val lastActualFireMs = if (def.cooldownSeconds > 0) repository.lastActualFireAtMs(workflowId) else null
         if (CooldownGate.isWithinCooldown(def.cooldownSeconds, lastActualFireMs, firedAtMs)) {
-            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_COOLDOWN, null, "", ledgerId)
+            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_COOLDOWN, null, "", ledgerId, taskSession)
         }
 
         // Daily-cap gate
@@ -194,7 +221,7 @@ class WorkflowEngine(
             val today = LocalDate.now(ZoneId.systemDefault()).toString()
             val countedToday = if (entity.runsTodayDate == today) entity.runsTodayCount else 0
             if (countedToday >= def.maxRunsPerDay) {
-                return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DAILY_CAP, null, "", ledgerId)
+                return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DAILY_CAP, null, "", ledgerId, taskSession)
             }
         }
 
@@ -205,7 +232,7 @@ class WorkflowEngine(
             if (cr is ConditionEvaluator.Result.FailedAt) {
                 return persistAndReturn(
                     workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_CONDITIONS,
-                    "condition[${cr.index}] failed: ${cr.reason}", "", ledgerId,
+                    "condition[${cr.index}] failed: ${cr.reason}", "", ledgerId, taskSession,
                 )
             }
         }
@@ -233,7 +260,7 @@ class WorkflowEngine(
         }
         if (authoringAssistant == null) {
             return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED,
-                "no_workflows_assistant", "", ledgerId)
+                "no_workflows_assistant", "", ledgerId, taskSession)
         }
         // Headless context — sub-agent recursion guard fires from workflow-action
         // dispatch so a workflow's actions can't spawn a sub-agent that re-fires another
@@ -252,7 +279,7 @@ class WorkflowEngine(
         beforeActions?.invoke()
         val result = actionRunner.run(def.actions, tools)
         val status = if (result.success) WorkflowRunStatus.SUCCESS else WorkflowRunStatus.FAILED
-        return persistAndReturn(workflowId, firedAtMs, started, status, result.error, result.summary, ledgerId)
+        return persistAndReturn(workflowId, firedAtMs, started, status, result.error, result.summary, ledgerId, taskSession)
     }
 
     /**
@@ -318,6 +345,7 @@ class WorkflowEngine(
         error: String?,
         summary: String,
         ledgerId: String,
+        taskSession: TaskSession? = null,
     ): FireOutcome {
         val durationMs = (System.nanoTime() - startedNanos) / 1_000_000L
         runCatching {
@@ -343,6 +371,16 @@ class WorkflowEngine(
             status = ledgerStatus,
             lastError = error ?: if (ledgerStatus == me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled) status.name else null,
         )
+        if (taskSession != null) {
+            val terminalSession = completeWorkflowTaskSession(
+                session = taskSession,
+                status = status,
+                error = error,
+                summary = summary,
+                finishedAtMs = System.currentTimeMillis(),
+            )
+            upsertWorkflowTaskSessionBestEffort(taskSessionRepo, terminalSession)
+        }
         return FireOutcome(status, error, summary)
     }
 
@@ -428,4 +466,73 @@ class WorkflowActionRunner {
     }
 
     companion object { private const val TAG = "WorkflowActionRunner" }
+}
+
+internal fun resolveTaskSessionRepoFromKoinOrNull(): TaskSessionRepository? =
+    runCatching { GlobalContext.getOrNull()?.get<TaskSessionRepository>() }.getOrNull()
+
+internal suspend fun upsertWorkflowTaskSessionBestEffort(
+    repo: TaskSessionRepository?,
+    session: TaskSession,
+): Boolean {
+    if (repo == null) return false
+    return runCatching {
+        repo.upsert(session)
+        true
+    }.onFailure { err ->
+        runCatching { Log.w("WorkflowEngine", "taskSessionRepo.upsert failed for ${session.conversationId}", err) }
+    }.getOrDefault(false)
+}
+
+internal fun buildWorkflowTaskSession(
+    conversationId: Uuid,
+    workflowName: String,
+    ledgerId: String,
+    startedAtMs: Long,
+): TaskSession = TaskSession(
+    conversationId = conversationId,
+    parentConversationId = MAIN_BOT_CONVERSATION_ID,
+    agentRunId = ledgerId,
+    sessionKind = SessionKind.TASK,
+    triggerSource = TaskTriggerSource.WORKFLOW,
+    title = workflowName,
+    modelTier = ModelTier.BALANCED,
+    resolvedModelId = null,
+    grantedPacks = emptySet(),
+    presentationMode = TaskPresentationMode.INTERNAL_REPORT,
+    status = TaskSessionStatus.RUNNING,
+    createdAtMs = startedAtMs,
+    updatedAtMs = startedAtMs,
+)
+
+internal fun workflowStatusToTaskSessionStatus(status: WorkflowRunStatus): TaskSessionStatus =
+    when (status) {
+        WorkflowRunStatus.SUCCESS -> TaskSessionStatus.SUCCEEDED
+        WorkflowRunStatus.FAILED -> TaskSessionStatus.FAILED
+        WorkflowRunStatus.SKIPPED_CONDITIONS,
+        WorkflowRunStatus.SKIPPED_COOLDOWN,
+        WorkflowRunStatus.SKIPPED_DAILY_CAP,
+        WorkflowRunStatus.SKIPPED_DISABLED -> TaskSessionStatus.CANCELLED
+    }
+
+internal fun completeWorkflowTaskSession(
+    session: TaskSession,
+    status: WorkflowRunStatus,
+    error: String?,
+    summary: String,
+    finishedAtMs: Long,
+): TaskSession {
+    val taskStatus = workflowStatusToTaskSessionStatus(status)
+    val conciseSummary = when {
+        !error.isNullOrBlank() -> error.trim().take(1000)
+        summary.isNotBlank() -> summary.trim().take(1000)
+        taskStatus == TaskSessionStatus.CANCELLED -> status.name
+        else -> null
+    }
+    return session.copy(
+        status = taskStatus,
+        summary = conciseSummary,
+        updatedAtMs = finishedAtMs,
+        finishedAtMs = finishedAtMs,
+    )
 }

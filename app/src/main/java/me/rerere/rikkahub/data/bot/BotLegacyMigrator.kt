@@ -63,9 +63,15 @@ class BotLegacyMigrator internal constructor(
 
         // Step 3 (run before flipping botModeMigrated so partial crashes remain retryable and idempotent):
         // Merge all per-assistant memories into __global__ with exact-text deduplication.
-        val unifiedCount = runCatching { memoryRepo.unifyAllMemoriesToGlobal() }
-            .onFailure { logSafe { Log.w(MIGRATOR_TAG, "unifyAllMemoriesToGlobal failed", it) } }
-            .getOrDefault(0)
+        // Never swallow migration failures and flip botModeMigrated=true; if unifying memories fails,
+        // bail out cleanly so the next startup retries without silently losing legacy notes.
+        val unifiedCount = try {
+            memoryRepo.unifyAllMemoriesToGlobal()
+        } catch (err: Throwable) {
+            logSafe { Log.e(MIGRATOR_TAG, "unifyAllMemoriesToGlobal failed; deferring botModeMigrated", err) }
+            ensureMainBotBootstrap(loaded)
+            return@withLock
+        }
 
         // Steps 1, 2, 4 (assistant settings), 5: atomic SettingsStore transaction.
         var finalSettings = loaded

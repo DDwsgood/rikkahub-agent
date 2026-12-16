@@ -133,15 +133,23 @@ class HeadlessBrowserSession(private val context: Context) {
     private var ownerConvId: String? = null
     private var tabSeq = 0
 
+    @Volatile
+    private var acceptCookiesForSession: Boolean = true
+
     /**
      * Ensure at least one tab exists and return the active tab's WebView. Must be called on Main.
+     * When [allowCookies] is false (public read-only baseline without `BROWSER_INTERACT`),
+     * cookies are disabled on the WebView so read-only tasks never inherit logged-in sessions.
      */
     fun start(
         callerConvId: String,
         initialUrl: String? = null,
         userAgent: String? = null,
+        allowCookies: Boolean = true,
     ): WebView {
         ownerConvId = callerConvId
+        acceptCookiesForSession = allowCookies
+        runCatching { CookieManager.getInstance().setAcceptCookie(allowCookies) }
         synchronized(tabsLock) {
             activeTabLocked()?.let { return it.webView }
         }
@@ -472,7 +480,8 @@ class HeadlessBrowserSession(private val context: Context) {
         userAgent: String?,
         select: Boolean,
     ): BrowserTab {
-        CookieManager.getInstance().setAcceptCookie(true)
+        val cookiesAllowed = acceptCookiesForSession
+        runCatching { CookieManager.getInstance().setAcceptCookie(cookiesAllowed) }
         val tabId = "tab-${++tabSeq}"
         val appCtx = context.applicationContext ?: context
         val ctxWrapper = MutableContextWrapper(appCtx)
@@ -483,7 +492,7 @@ class HeadlessBrowserSession(private val context: Context) {
         val wv = WebView(ctxWrapper).apply {
             configureWebViewForRikka(this)
             setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, cookiesAllowed) }
         }
         val defaultUa = wv.settings.userAgentString.orEmpty()
         val resolvedUa = BrowserUserAgentPresets.resolve(userAgent, defaultUa)

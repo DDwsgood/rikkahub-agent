@@ -287,9 +287,10 @@ class ShadowCompactorTest {
         // Building ContextCompactionView from the promoted compaction preserves ALL newer tail messages!
         val view = ContextCompactionView.build(updatedConversation, promoted)
         assertEquals(6, view.rawTailStartIndex)
+        assertTrue(view.messages.first().toText().startsWith("fresh 5-section shadow summary covering 0..5"))
+        assertTrue(view.messages.first().toText().contains("conversation_history"))
         assertEquals(
             listOf(
-                "fresh 5-section shadow summary covering 0..5",
                 "msg-6",
                 "msg-7",
                 "msg-8",
@@ -300,7 +301,7 @@ class ShadowCompactorTest {
                 "msg-13-new",
                 "msg-14-new",
             ),
-            view.messages.map { it.toText() },
+            view.messages.drop(1).map { it.toText() },
         )
     }
 
@@ -376,9 +377,10 @@ class ShadowCompactorTest {
         assertNull(promoted.pendingSummary)
 
         val view = ContextCompactionView.build(conversation, promoted)
+        assertTrue(view.messages.first().toText().startsWith("first shadow checkpoint covering 0..7"))
         assertEquals(
-            listOf("first shadow checkpoint covering 0..7", "msg-8-new", "msg-9-new"),
-            view.messages.map { it.toText() },
+            listOf("msg-8-new", "msg-9-new"),
+            view.messages.drop(1).map { it.toText() },
         )
     }
 }

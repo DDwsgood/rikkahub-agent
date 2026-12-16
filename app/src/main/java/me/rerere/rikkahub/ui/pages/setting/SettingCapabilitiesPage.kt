@@ -179,11 +179,11 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
     val trustModeLabel = when (permissionMode) {
         ChatPermissionMode.AUTO_REVIEW -> "智能托管（默认）"
         ChatPermissionMode.MANUAL -> "逐步确认"
-        ChatPermissionMode.FULL_ACCESS -> "完全放行（YOLO）"
+        ChatPermissionMode.FULL_ACCESS -> "完全放行"
     }
 
-    val hasReadyWorkspace = settings.prootSetupCompleted ||
-        workspaces.any { it.shellStatus == WorkspaceShellStatus.READY.name }
+    // Reflect actual PRoot sandbox readiness instead of onboarding-dismissed flag.
+    val hasReadyWorkspace = workspaces.any { it.shellStatus == WorkspaceShellStatus.READY.name }
 
     Scaffold(
         topBar = {
@@ -222,12 +222,12 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                         ) {
                             Icon(HugeIcons.GlobalSearch, contentDescription = null)
                             Text(
-                                text = "常驻公开联网基线（默认自动放行）",
+                                text = "公开网页只读基线（默认可用）",
                                 style = MaterialTheme.typography.titleSmall,
                             )
                         }
                         Text(
-                            text = "search_web、web_fetch (GET)、web_extract、只读 browser_* 以及 code_mode 纯计算始终启用，全程受 GuardedDns 保护，无需反复授权；高敏工具 browser_get_cookies 已永久屏蔽。",
+                            text = "公开网页搜索、GET 页面抓取、只读浏览（不携带已登录 Cookie）以及纯计算脚本默认放行，无需反复授权；涉及登录态交互或提交请求需要开启下方「浏览器深度交互」或单次确认。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
                         )
@@ -286,7 +286,9 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                                 Tag(type = statusType) { Text(statusText) }
                                             }
                                             CapabilityPack.BROWSER_INTERACT -> {
-                                                Tag(type = TagType.SUCCESS) { Text("内置 WebView 就绪") }
+                                                Tag(type = if (enabled) TagType.SUCCESS else TagType.INFO) {
+                                                    Text(if (enabled) "允许登录态点击与填表" else "仅允许只读浏览")
+                                                }
                                             }
                                             CapabilityPack.PHONE_DAILY -> {
                                                 val (statusText, statusType) = when {
@@ -426,7 +428,7 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { Icon(HugeIcons.Tick01, null) },
                         headlineContent = { Text("信任模式与审批") },
                         supportingContent = {
-                            Text("当前信任模式：$trustModeLabel · 管理始终允许工具与 SystemOne 审查")
+                            Text("当前信任模式：$trustModeLabel · 管理始终允许工具与高风险操作审查")
                         },
                         trailingContent = {
                             Icon(

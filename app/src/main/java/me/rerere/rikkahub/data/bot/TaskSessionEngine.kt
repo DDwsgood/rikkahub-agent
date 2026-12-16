@@ -8,6 +8,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -18,11 +20,13 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.agentrun.AgentRunKind
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
+import me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.local.AgentWorkspace
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
@@ -39,6 +43,52 @@ import kotlin.uuid.Uuid
 
 private const val ENGINE_TAG = "TaskSessionEngine"
 
+/**
+ * Lightweight process-scoped execution bridge connecting [TaskSessionEngine], [ChatService],
+ * [me.rerere.rikkahub.data.ai.GenerationLoop], [me.rerere.rikkahub.workflow.execution.WorkflowEngine],
+ * and [me.rerere.rikkahub.service.CronJobWorker] without circular Koin dependencies.
+ */
+object TaskExecutionRegistry {
+    private val maxStepsByConv = ConcurrentHashMap<Uuid, Int>()
+    private val progressListeners = ConcurrentHashMap<Uuid, (Int, Long, Long) -> Unit>()
+    @Volatile private var workflowCanceller: ((Uuid) -> Boolean)? = null
+    @Volatile private var cronCanceller: ((Uuid) -> Boolean)? = null
+
+    fun registerTaskLimits(
+        conversationId: Uuid,
+        maxSteps: Int,
+        onStepProgress: (steps: Int, tokensIn: Long, tokensOut: Long) -> Unit,
+    ) {
+        maxStepsByConv[conversationId] = maxSteps.coerceAtLeast(1)
+        progressListeners[conversationId] = onStepProgress
+    }
+
+    fun unregisterTaskLimits(conversationId: Uuid) {
+        maxStepsByConv.remove(conversationId)
+        progressListeners.remove(conversationId)
+    }
+
+    fun maxStepsFor(conversationId: Uuid): Int? = maxStepsByConv[conversationId]
+
+    fun reportStepProgress(conversationId: Uuid, steps: Int, tokensIn: Long, tokensOut: Long) {
+        progressListeners[conversationId]?.invoke(steps, tokensIn, tokensOut)
+    }
+
+    fun registerWorkflowCanceller(canceller: (Uuid) -> Boolean) {
+        workflowCanceller = canceller
+    }
+
+    fun registerCronCanceller(canceller: (Uuid) -> Boolean) {
+        cronCanceller = canceller
+    }
+
+    fun cancelExternalRun(conversationId: Uuid): Boolean {
+        if (workflowCanceller?.invoke(conversationId) == true) return true
+        if (cronCanceller?.invoke(conversationId) == true) return true
+        return false
+    }
+}
+
 data class TaskDispatchRequest(
     val title: String,
     val task: String,
@@ -51,7 +101,7 @@ data class TaskDispatchRequest(
     val runInBackground: Boolean = true,
     val triggerSource: TaskTriggerSource = TaskTriggerSource.USER_DISPATCH,
     val maxTrips: Int? = null,
-    val timeoutSeconds: Int = 600,
+    val timeoutSeconds: Int? = null,
     val notifyParentOnFinish: Boolean = true,
     val contextSlice: String? = null,
 )
@@ -147,16 +197,25 @@ class TaskSessionEngine internal constructor(
 
     private val activeJobs = ConcurrentHashMap<Uuid, Job>()
     private val grantedPacksByTask = ConcurrentHashMap<Uuid, MutableSet<CapabilityPack>>()
+    private val oneTimeExceptionPacksByTask = ConcurrentHashMap<Uuid, MutableSet<CapabilityPack>>()
     private val taskReports = ConcurrentHashMap<Uuid, TaskReportPayload>()
     private val ledgerIds = ConcurrentHashMap<Uuid, String>()
+    private val dispatchMutex = Mutex()
+    private val parentDeliveryMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    private val deliveredCompletionKeys = ConcurrentHashMap.newKeySet<String>()
 
     /**
      * Live granted capability packs for [conversationId]. Read synchronously by
      * `dynamicToolsProvider` on every tool/model step so newly approved packs from
-     * `task_request_capability` take effect immediately without restarting the task.
+     * `task_request_capability` (both global grants and one-time per-task exceptions)
+     * take effect immediately without restarting the task.
      */
     fun effectivePacksFor(conversationId: Uuid): Set<CapabilityPack> =
         grantedPacksByTask[conversationId]?.toSet() ?: emptySet()
+
+    /** Packs explicitly approved by the user as a one-time exception for this task even if globally OFF. */
+    fun oneTimeExceptionPacksFor(conversationId: Uuid): Set<CapabilityPack> =
+        oneTimeExceptionPacksByTask[conversationId]?.toSet() ?: emptySet()
 
     fun isTaskActive(conversationId: Uuid): Boolean = activeJobs[conversationId]?.isActive == true
 
@@ -189,14 +248,10 @@ class TaskSessionEngine internal constructor(
             )
         }
 
-        if (activeTaskCount() >= MAX_CONCURRENT_TASKS) {
-            return DispatchOutcome.Rejected(
-                error = "concurrency_cap_reached",
-                detail = "Maximum $MAX_CONCURRENT_TASKS concurrent task sessions active; wait or cancel an existing task.",
-            )
-        }
-
         val settings = readSettings()
+        val concurrencyLimit = runCatching {
+            settings.getCurrentAssistant().maxConcurrentSubAgents
+        }.getOrDefault(MAX_CONCURRENT_TASKS).coerceIn(1, MAX_CONCURRENT_TASKS)
 
         val profileResolution = SubAgentProfileResolver.resolve(request.templateName, settings.subAgents)
         val template = when (profileResolution) {
@@ -253,8 +308,9 @@ class TaskSessionEngine internal constructor(
             ).coerceIn(1, MAX_TASK_TRIPS)
 
         val effectiveTimeoutSeconds = (
-            if (request.timeoutSeconds > 0) request.timeoutSeconds
-            else (template?.defaultTimeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS)
+            request.timeoutSeconds?.takeIf { it > 0 }
+                ?: template?.defaultTimeoutSeconds
+                ?: DEFAULT_TIMEOUT_SECONDS
             ).coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
 
         val effectiveAssistantId = template?.assistantId
@@ -266,73 +322,92 @@ class TaskSessionEngine internal constructor(
         val effectiveParentId = parentConversationId ?: MAIN_BOT_CONVERSATION_ID
         val now = System.currentTimeMillis()
 
-        val agentRunKind = when (request.triggerSource) {
-            TaskTriggerSource.CRON -> AgentRunKind.Cron
-            TaskTriggerSource.WORKFLOW -> AgentRunKind.Workflow
-            TaskTriggerSource.TELEGRAM -> AgentRunKind.Telegram
-            TaskTriggerSource.EXTERNAL -> AgentRunKind.ExternalAutomation
-            TaskTriggerSource.USER_DISPATCH -> AgentRunKind.SubAgent
-        }
-        val agentRunId = agentRunRepo.open(
-            kind = agentRunKind,
-            domainId = taskConvId.toString(),
-            parentRunId = effectiveParentId.toString(),
-            status = AgentRunStatus.queued,
-            metadata = buildJsonObject {
-                put("title", normalizedTitle)
-                put("trigger_source", request.triggerSource.wire)
-                put("model_tier", effectiveTier.wire)
-                put("run_in_background", request.runInBackground)
-            },
-        )
-        ledgerIds[taskConvId] = agentRunId
-
-        val initialSession = TaskSession(
-            conversationId = taskConvId,
-            parentConversationId = effectiveParentId,
-            agentRunId = agentRunId,
-            sessionKind = SessionKind.TASK,
-            triggerSource = request.triggerSource,
-            title = normalizedTitle,
-            modelTier = effectiveTier,
-            resolvedModelId = resolvedModelId,
-            grantedPacks = effectivePacks,
-            presentationMode = effectivePresentationMode,
-            status = TaskSessionStatus.QUEUED,
-            workspaceCwd = effectiveWorkspaceCwd,
-            maxTrips = effectiveMaxTrips,
-            createdAtMs = now,
-            updatedAtMs = now,
-        )
-
-        val livePacks = ConcurrentHashMap.newKeySet<CapabilityPack>().apply { addAll(effectivePacks) }
-        grantedPacksByTask[taskConvId] = livePacks
-        taskReports.remove(taskConvId)
-
-        val customPrompt = template?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
-        val conversation = Conversation.ofId(
-            id = taskConvId,
-            assistantId = effectiveAssistantId,
-            newConversation = true,
-        ).copy(
-            title = normalizedTitle,
-            chatModelId = resolvedModelId,
-            workspaceCwd = effectiveWorkspaceCwd,
-            customSystemPrompt = customPrompt,
-        )
-        insertConversation(conversation)
-        taskSessionRepo.upsert(initialSession)
-
-        val job = scope.launch(Dispatchers.IO) {
-            executeTask(
-                session = initialSession,
-                taskBrief = cleanedTask,
-                contextSlice = request.contextSlice,
-                runInBackground = request.runInBackground,
-                notifyParentOnFinish = request.notifyParentOnFinish,
-                timeoutSeconds = effectiveTimeoutSeconds,
+        // Atomic concurrency reservation using configured subAgentMaxConcurrent (no race).
+        val reservedJob: Job = dispatchMutex.withLock {
+            if (activeTaskCount() >= concurrencyLimit) {
+                return DispatchOutcome.Rejected(
+                    error = "concurrency_cap_reached",
+                    detail = "已达并发上限（$concurrencyLimit 个同时运行中的任务），请等待完成或停止旧任务。",
+                )
+            }
+            val agentRunKind = when (request.triggerSource) {
+                TaskTriggerSource.CRON -> AgentRunKind.Cron
+                TaskTriggerSource.WORKFLOW -> AgentRunKind.Workflow
+                TaskTriggerSource.TELEGRAM -> AgentRunKind.Telegram
+                TaskTriggerSource.EXTERNAL -> AgentRunKind.ExternalAutomation
+                TaskTriggerSource.USER_DISPATCH -> AgentRunKind.SubAgent
+            }
+            val agentRunId = agentRunRepo.open(
+                kind = agentRunKind,
+                domainId = taskConvId.toString(),
+                parentRunId = effectiveParentId.toString(),
+                status = AgentRunStatus.queued,
+                metadata = buildJsonObject {
+                    put("title", normalizedTitle)
+                    put("trigger_source", request.triggerSource.wire)
+                    put("model_tier", effectiveTier.wire)
+                    put("run_in_background", request.runInBackground)
+                },
             )
+            ledgerIds[taskConvId] = agentRunId
+
+            val initialSession = TaskSession(
+                conversationId = taskConvId,
+                parentConversationId = effectiveParentId,
+                agentRunId = agentRunId,
+                sessionKind = SessionKind.TASK,
+                triggerSource = request.triggerSource,
+                title = normalizedTitle,
+                modelTier = effectiveTier,
+                resolvedModelId = resolvedModelId,
+                grantedPacks = effectivePacks,
+                presentationMode = effectivePresentationMode,
+                status = TaskSessionStatus.QUEUED,
+                workspaceCwd = effectiveWorkspaceCwd,
+                maxTrips = effectiveMaxTrips,
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+
+            val livePacks = ConcurrentHashMap.newKeySet<CapabilityPack>().apply { addAll(effectivePacks) }
+            grantedPacksByTask[taskConvId] = livePacks
+            oneTimeExceptionPacksByTask.remove(taskConvId)
+            taskReports.remove(taskConvId)
+
+            val customPrompt = template?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
+            if (customPrompt != null) {
+                // Inject template prompt via ConversationSystemAddendum so it ALWAYS applies
+                // regardless of assistant.enableCustomSystemPrompt.
+                ConversationSystemAddendum.set(taskConvId, customPrompt)
+            }
+            val conversation = Conversation.ofId(
+                id = taskConvId,
+                assistantId = effectiveAssistantId,
+                newConversation = true,
+            ).copy(
+                title = normalizedTitle,
+                chatModelId = resolvedModelId,
+                workspaceCwd = effectiveWorkspaceCwd,
+                customSystemPrompt = customPrompt,
+            )
+            insertConversation(conversation)
+            taskSessionRepo.upsert(initialSession)
+
+            scope.launch(Dispatchers.IO) {
+                executeTask(
+                    session = initialSession,
+                    taskBrief = cleanedTask,
+                    contextSlice = request.contextSlice,
+                    runInBackground = request.runInBackground,
+                    notifyParentOnFinish = request.notifyParentOnFinish,
+                    timeoutSeconds = effectiveTimeoutSeconds,
+                )
+            }.also { job ->
+                activeJobs[taskConvId] = job
+            }
         }
+        val initialSession = taskSessionRepo.getById(taskConvId)!!
+        val job = reservedJob
         activeJobs[taskConvId] = job
 
         return if (request.runInBackground) {
@@ -352,8 +427,9 @@ class TaskSessionEngine internal constructor(
     }
 
     /**
-     * Injects mid-turn guidance into an active task via [ChatService.steerMessage], or resumes
-     * an already-finished task session with a follow-up turn.
+     * Injects mid-turn guidance into an active interactive task via [ChatService.steerMessage],
+     * or resumes a finished interactive task through the unified [TaskSessionEngine] runner.
+     * Returns `false` for non-chat runs (e.g., deterministic Workflow action executions).
      */
     suspend fun steerTask(
         taskConversationId: Uuid,
@@ -362,18 +438,22 @@ class TaskSessionEngine internal constructor(
         val cleaned = message.trim()
         if (cleaned.isEmpty()) return false
         val session = taskSessionRepo.getById(taskConversationId) ?: return false
+        if (session.triggerSource == TaskTriggerSource.WORKFLOW) return false
 
         if (isTaskActive(taskConversationId)) {
             chatService.steerMessage(taskConversationId, listOf(UIMessagePart.Text(cleaned)))
             return true
         }
 
-        // Resume a terminal/idle task conversation cleanly.
+        // Only resume if a real backing Conversation exists in Room (direct-mode cron has no chat).
+        if (getConversationById(taskConversationId) == null) return false
+
         val settings = readSettings()
         val livePacks = ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
             addAll(session.grantedPacks intersect settings.enabledCapabilityPacks)
         }
         grantedPacksByTask[taskConversationId] = livePacks
+        oneTimeExceptionPacksByTask.remove(taskConversationId)
         taskReports.remove(taskConversationId)
 
         val resumedSession = session.copy(
@@ -396,27 +476,44 @@ class TaskSessionEngine internal constructor(
         return true
     }
 
+    /** Alias for resuming a completed/failed interactive task cleanly through the engine. */
+    suspend fun resumeTask(taskConversationId: Uuid, message: String): Boolean =
+        steerTask(taskConversationId, message)
+
     suspend fun cancelTask(taskConversationId: Uuid): Boolean {
         val session = taskSessionRepo.getById(taskConversationId)
         val job = activeJobs[taskConversationId]
-        if (session == null && job == null) return false
-        if (session?.status?.isTerminal == true && job?.isActive != true) return false
+        val cancelledExternal = TaskExecutionRegistry.cancelExternalRun(taskConversationId)
+        val hasLiveEngineJob = job?.isActive == true
+        val hasPendingEscalation = escalationCoordinator.getPending(taskConversationId) != null
+        val isAwaitingOrQueued = session?.status == TaskSessionStatus.QUEUED ||
+            session?.status == TaskSessionStatus.AWAITING_USER ||
+            session?.status == TaskSessionStatus.AWAITING_APPROVAL
+
+        // Do not pretend to cancel a non-existent or already-finished run (P1-11).
+        if (!hasLiveEngineJob && !cancelledExternal && !hasPendingEscalation && !isAwaitingOrQueued) {
+            return false
+        }
 
         escalationCoordinator.cancelAllForTask(taskConversationId, "cancelled")
-        runCatching { chatService.stopGeneration(taskConversationId) }
-            .onFailure { logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", it) } }
-        job?.cancel(CancellationException("Task cancelled"))
+        if (hasLiveEngineJob) {
+            runCatching { chatService.stopGeneration(taskConversationId) }
+                .onFailure { logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", it) } }
+            job?.cancel(CancellationException("Task cancelled"))
+        }
 
         taskSessionRepo.markFinished(
             conversationId = taskConversationId,
             status = TaskSessionStatus.CANCELLED,
-            summary = session?.summary ?: "Task cancelled.",
+            summary = session?.summary?.takeIf { it.isNotBlank() } ?: "任务已取消。",
         )
         ledgerIds.remove(taskConversationId)?.let { ledgerId ->
             agentRunRepo.markTerminal(ledgerId, AgentRunStatus.cancelled, "cancelled")
         }
         activeJobs.remove(taskConversationId)
         grantedPacksByTask.remove(taskConversationId)
+        oneTimeExceptionPacksByTask.remove(taskConversationId)
+        TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
         return true
     }
 
@@ -463,10 +560,17 @@ class TaskSessionEngine internal constructor(
             )
         }
 
+        val packDisplayLabel = when (requestedPack) {
+            CapabilityPack.WORKSPACE -> "Workspace 沙箱"
+            CapabilityPack.BROWSER_INTERACT -> "浏览器互动"
+            CapabilityPack.PHONE_DAILY -> "手机日常与 Termux"
+            CapabilityPack.SCREEN_AUTO -> "屏幕操控与输入法"
+            CapabilityPack.PRIVACY_EXTERNAL -> "隐私数据与外部通道"
+        }
         val escalation = PendingTaskEscalation(
             id = "esc_${Uuid.random().toString().replace("-", "").take(8)}",
             kind = TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST,
-            question = "Grant capability pack '${requestedPack.wire}' to this task?",
+            question = "允许此任务使用「$packDisplayLabel」吗？",
             blockingReason = reason.trim(),
             requestedPack = requestedPack,
             targetScope = targetScope?.trim()?.takeIf { it.isNotEmpty() },
@@ -493,6 +597,12 @@ class TaskSessionEngine internal constructor(
                 updateSettings { current ->
                     current.copy(enabledCapabilityPacks = current.enabledCapabilityPacks + requestedPack)
                 }
+            } else {
+                // Record explicit one-time task exception so dynamicToolsProvider activates this
+                // pack for THIS task even while the global toggle stays OFF (P1-07).
+                oneTimeExceptionPacksByTask
+                    .computeIfAbsent(taskConversationId) { ConcurrentHashMap.newKeySet() }
+                    .add(requestedPack)
             }
             currentPacks.add(requestedPack)
             runCatching {
@@ -603,7 +713,21 @@ class TaskSessionEngine internal constructor(
     ) {
         val convId = session.conversationId
         runCatching { chatService.initializeConversation(convId, updateGlobalAssistant = false) }
-        HeadlessConversations.mark(convId)
+        val baselineMessageCount = runCatching {
+            getConversationById(convId)?.messageNodes?.size ?: 0
+        }.getOrDefault(0)
+        // P0-03: markBrowserHeadless runs without foreground UI popup while STILL enforcing
+        // user approval policies (MANUAL / AUTO_REVIEW / CodeMode) — NEVER auto-approves!
+        HeadlessConversations.markBrowserHeadless(convId)
+        TaskExecutionRegistry.registerTaskLimits(
+            conversationId = convId,
+            maxSteps = session.maxTrips,
+            onStepProgress = { steps, tokensIn, tokensOut ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { taskSessionRepo.updateProgress(convId, steps, tokensIn, tokensOut) }
+                }
+            },
+        )
         try {
             val sendDeferred = chatService.sendMessage(convId, listOf(UIMessagePart.Text(promptText)))
             var sendResult: SendMessageResult? = null
@@ -620,7 +744,7 @@ class TaskSessionEngine internal constructor(
                 escalationCoordinator.cancelAllForTask(convId, "timed_out")
                 runCatching { chatService.stopGeneration(convId) }
                     .onFailure { logSafe { Log.w(ENGINE_TAG, "timeout stopGeneration failed for $convId", it) } }
-                val timeoutSummary = "Task timed out after ${timeoutSeconds}s of active execution."
+                val timeoutSummary = "任务在活跃执行 ${timeoutSeconds} 秒后超时。"
                 taskSessionRepo.markFinished(convId, TaskSessionStatus.FAILED, timeoutSummary)
                 ledgerIds.remove(convId)?.let { agentRunRepo.markTerminal(it, AgentRunStatus.failed, timeoutSummary) }
                 if (shouldNotifyParent) {
@@ -643,13 +767,19 @@ class TaskSessionEngine internal constructor(
             val finalArtifacts: List<TaskArtifact>
             val suggestedMemories: List<SuggestedMemory>
 
-            if (submittedReport != null) {
+            // P1-14: strict outcome precedence — execution failure > explicit report > THIS turn's text only.
+            if (sendResult?.success == false && submittedReport == null) {
+                finalStatus = TaskSessionStatus.FAILED
+                rawSummary = sendResult?.errorMessage?.takeIf { it.isNotBlank() } ?: "任务执行失败。"
+                finalArtifacts = persistedArtifacts
+                suggestedMemories = emptyList()
+            } else if (submittedReport != null) {
                 finalStatus = if (submittedReport.status == TaskSessionStatus.FAILED) {
                     TaskSessionStatus.FAILED
                 } else {
                     TaskSessionStatus.SUCCEEDED
                 }
-                rawSummary = submittedReport.summary.ifBlank { "(Task completed without summary.)" }
+                rawSummary = submittedReport.summary.ifBlank { "(任务已完成，未附摘要。)" }
                 finalArtifacts = if (submittedReport.artifacts.isNotEmpty()) {
                     runCatching { taskArtifactRepo.saveAll(submittedReport.artifacts) }
                     submittedReport.artifacts
@@ -658,14 +788,9 @@ class TaskSessionEngine internal constructor(
                 }
                 suggestedMemories = submittedReport.suggestedMemories
             } else {
-                val harvested = harvestFinalText(convId)
-                if (sendResult?.success == false && harvested.isBlank()) {
-                    finalStatus = TaskSessionStatus.FAILED
-                    rawSummary = sendResult?.errorMessage ?: "Task execution failed."
-                } else {
-                    finalStatus = TaskSessionStatus.SUCCEEDED
-                    rawSummary = harvested.ifBlank { "(Task finished without text output.)" }
-                }
+                val harvested = harvestFinalText(convId, minNodeExclusive = baselineMessageCount)
+                finalStatus = if (harvested.isBlank()) TaskSessionStatus.FAILED else TaskSessionStatus.SUCCEEDED
+                rawSummary = harvested.ifBlank { "任务结束但本轮未产生有效回复。" }
                 finalArtifacts = persistedArtifacts
                 suggestedMemories = emptyList()
             }
@@ -733,8 +858,10 @@ class TaskSessionEngine internal constructor(
             }
         } finally {
             HeadlessConversations.unmark(convId)
+            TaskExecutionRegistry.unregisterTaskLimits(convId)
             activeJobs.remove(convId)
             grantedPacksByTask.remove(convId)
+            oneTimeExceptionPacksByTask.remove(convId)
             escalationCoordinator.cancelAllForTask(convId, "task_finished")
         }
     }
@@ -749,6 +876,9 @@ class TaskSessionEngine internal constructor(
         val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
         if (isHeadlessSafe(parentId)) return
 
+        val dedupKey = "${session.conversationId}:${finalStatus.wire}:${summary.hashCode()}"
+        if (!deliveredCompletionKeys.add(dedupKey)) return
+
         val eventMessage = buildParentCompletionEvent(
             session = session,
             finalStatus = finalStatus,
@@ -756,14 +886,14 @@ class TaskSessionEngine internal constructor(
             artifacts = artifacts,
             suggestedMemories = suggestedMemories,
         )
-        runCatching {
-            withTimeoutOrNull(PARENT_IDLE_WAIT_MS) {
-                chatService.getGenerationJobStateFlow(parentId).first { it == null }
-                Unit
+        val mutex = parentDeliveryMutexes.computeIfAbsent(parentId) { Mutex() }
+        mutex.withLock {
+            runCatching {
+                // Serialize delivery and NEVER interrupt an active user turn in Main Bot (P1-13).
+                chatService.enqueueTaskEvent(parentId, eventMessage)
+            }.onFailure { err ->
+                logSafe { Log.w(ENGINE_TAG, "Failed to notify parent $parentId of task ${session.conversationId}", err) }
             }
-            chatService.sendMessage(parentId, listOf(UIMessagePart.Text(eventMessage)))
-        }.onFailure { err ->
-            logSafe { Log.w(ENGINE_TAG, "Failed to notify parent $parentId of task ${session.conversationId}", err) }
         }
     }
 
@@ -775,45 +905,44 @@ class TaskSessionEngine internal constructor(
     ) {
         if (isHeadlessSafe(parentConversationId)) return
         val prompt = buildString {
-            appendLine("[Task Clarification Request]")
-            appendLine("task_id: $taskConversationId")
-            appendLine("title: $taskTitle")
-            appendLine("question: ${escalation.question}")
+            appendLine("[系统事件 · 子任务请求澄清]")
+            appendLine("任务：$taskTitle（ID: $taskConversationId）")
+            appendLine("问题：${escalation.question}")
             if (escalation.options.isNotEmpty()) {
-                appendLine("options: ${escalation.options.joinToString(" | ")}")
+                appendLine("可选项：${escalation.options.joinToString(" / ")}")
             }
             if (escalation.blockingReason.isNotBlank()) {
-                appendLine("blocking_reason: ${escalation.blockingReason}")
+                appendLine("阻塞原因：${escalation.blockingReason}")
             }
             escalation.suggestedDefault?.takeIf { it.isNotBlank() }?.let {
-                appendLine("suggested_default: $it")
+                appendLine("建议默认项：$it")
             }
             appendLine()
             append(
-                "If you already know the answer from L1 Bot Notes or recent conversation context, " +
-                    "call `task_answer(task_id=\"$taskConversationId\", answer=\"...\")` to resume the task immediately. " +
-                    "Otherwise ask the user briefly or let them respond on the inline escalation card."
+                "如果你能根据长期笔记或近期上下文直接确认答案，请调用 " +
+                    "`task_answer(task_id=\"$taskConversationId\", escalation_id=\"${escalation.id}\", answer=\"...\")` 立即恢复任务；" +
+                    "否则请简明转问用户或等待用户在卡片上回复。"
             )
         }
-        runCatching {
-            withTimeoutOrNull(PARENT_IDLE_WAIT_MS) {
-                chatService.getGenerationJobStateFlow(parentConversationId).first { it == null }
-                Unit
+        val mutex = parentDeliveryMutexes.computeIfAbsent(parentConversationId) { Mutex() }
+        mutex.withLock {
+            runCatching {
+                if (escalationCoordinator.getPending(taskConversationId)?.id == escalation.id) {
+                    chatService.enqueueTaskEvent(parentConversationId, prompt)
+                }
+            }.onFailure { err ->
+                logSafe { Log.w(ENGINE_TAG, "Failed to route clarification request to parent $parentConversationId", err) }
             }
-            // Only wake parent if this escalation is still pending.
-            if (escalationCoordinator.getPending(taskConversationId)?.id == escalation.id) {
-                chatService.sendMessage(parentConversationId, listOf(UIMessagePart.Text(prompt)))
-            }
-        }.onFailure { err ->
-            logSafe { Log.w(ENGINE_TAG, "Failed to route clarification request to parent $parentConversationId", err) }
         }
     }
 
-    private suspend fun harvestFinalText(conversationId: Uuid): String = runCatching {
+    private suspend fun harvestFinalText(conversationId: Uuid, minNodeExclusive: Int = 0): String = runCatching {
         val conv = getConversationById(conversationId) ?: return@runCatching ""
-        val selectedMessages = conv.messageNodes.mapNotNull { node ->
-            node.messages.getOrNull(node.selectIndex)
-        }
+        val selectedMessages = conv.messageNodes
+            .drop(minNodeExclusive.coerceIn(0, conv.messageNodes.size))
+            .mapNotNull { node ->
+                node.messages.getOrNull(node.selectIndex)
+            }
         val assistantMessages = selectedMessages.filter { msg ->
             msg.role.name.equals("assistant", ignoreCase = true)
         }

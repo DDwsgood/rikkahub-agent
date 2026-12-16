@@ -37,7 +37,9 @@ class ContextCompactionViewTest {
 
         val view = ContextCompactionView.build(conversation, compaction)
 
-        assertEquals(listOf("summary of one and two", "three", "four"), view.messages.map { it.toText() })
+        assertTrue(view.messages.first().toText().startsWith("summary of one and two"))
+        assertTrue(view.messages.first().toText().contains("conversation_history"))
+        assertEquals(listOf("three", "four"), view.messages.drop(1).map { it.toText() })
         assertEquals(4, conversation.messageNodes.size)
         conversation.messageNodes.zip(nodes).forEach { (actual, original) ->
             assertSame(original, actual)
@@ -205,7 +207,8 @@ class ContextCompactionViewTest {
 
         assertEquals(compaction, view.compaction)
         assertEquals(1, view.rawTailStartIndex)
-        assertEquals(listOf("summary of one", "two", "three"), view.messages.map { it.toText() })
+        assertTrue(view.messages.first().toText().startsWith("summary of one"))
+        assertEquals(listOf("two", "three"), view.messages.drop(1).map { it.toText() })
     }
 
     @Test
@@ -270,7 +273,8 @@ class ContextCompactionViewTest {
         val view = ContextCompactionView.buildForRange(conversation, compaction, endExclusive = 3)
 
         assertEquals(2, view!!.rawTailStartIndex)
-        assertEquals(listOf("summary of one and two", "three"), view.messages.map { it.toText() })
+        assertTrue(view.messages.first().toText().startsWith("summary of one and two"))
+        assertEquals(listOf("three"), view.messages.drop(1).map { it.toText() })
     }
 
     @Test

@@ -45,6 +45,16 @@ class TaskSessionRepository(
     fun observeScratchpads(limit: Int = 50): Flow<List<TaskSession>> =
         dao.observeScratchpadsFlow(limit).map { list -> list.map { it.toModel() } }
 
+    suspend fun listScratchpadIds(): List<Uuid> =
+        dao.listScratchpadIds().mapNotNull { raw -> runCatching { Uuid.parse(raw) }.getOrNull() }
+
+    suspend fun markStaleActiveTasksInterrupted(reason: String): Int =
+        dao.markStaleActiveTasksInterrupted(reason, System.currentTimeMillis())
+
+    suspend fun updateTitle(conversationId: Uuid, title: String) {
+        dao.updateTitle(conversationId.toString(), title, System.currentTimeMillis())
+    }
+
     suspend fun updateStatus(conversationId: Uuid, status: TaskSessionStatus, finishedAtMs: Long? = null) {
         dao.updateStatus(conversationId.toString(), status.wire, System.currentTimeMillis(), finishedAtMs)
     }

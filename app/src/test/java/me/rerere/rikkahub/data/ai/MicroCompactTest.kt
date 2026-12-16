@@ -284,7 +284,8 @@ class MicroCompactTest {
         assertTrue(stubText.contains("action=read"))
         assertFalse(stubText.contains("super-secret"))
         assertTrue(stubText.contains("status=ok"))
-        assertTrue(stubText.contains("call read_file again if full detail is needed]"))
+        assertTrue(stubText.contains("ref=\"mc:"))
+        assertTrue(stubText.contains("conversation_history(record_id=\"mc:"))
 
         // Old small tool (<400 tokens) was left untouched.
         val smallTool = result.messages[3].parts.filterIsInstance<UIMessagePart.Tool>().single()
@@ -340,13 +341,13 @@ class MicroCompactTest {
         assertNotNull(result.watermarkNodeId)
         val newWatermarkIndex = nodes.indexOfFirst { it.id == result.watermarkNodeId }
         assertTrue(newWatermarkIndex >= view.rawTailStartIndex)
-        // Index 0 synthetic summary must stay completely intact.
-        assertEquals("Summary of turns 0 and 1", result.messages.first().toText())
+        // Index 0 synthetic summary must stay completely intact (plus recall hint footer).
+        assertTrue(result.messages.first().toText().startsWith("Summary of turns 0 and 1"))
         assertTrue(result.prunedToolCount > 0)
     }
 
     @Test
-    fun `apply below trigger threshold does not advance watermark but still strips old reasoning`() {
+    fun `apply below trigger threshold preserves reasoning and does not advance watermark`() {
         val nodes = mutableListOf<MessageNode>()
         nodes += MessageNode.of(UIMessage.user("q0"))
         nodes += MessageNode.of(
@@ -374,8 +375,9 @@ class MicroCompactTest {
         assertNull(result.watermarkNodeId)
         assertFalse(result.watermarkAdvanced)
         assertEquals(0, result.prunedToolCount)
-        assertTrue(result.savedTokensEstimate >= 200)
-        assertTrue(result.messages[1].parts.none { it is UIMessagePart.Reasoning })
+        assertEquals(0, result.strippedReasoningCount)
+        // Below context pressure trigger, old reasoning stays intact so short chats keep exact prefix cache.
+        assertTrue(result.messages[1].parts.any { it is UIMessagePart.Reasoning })
     }
 
     @Test

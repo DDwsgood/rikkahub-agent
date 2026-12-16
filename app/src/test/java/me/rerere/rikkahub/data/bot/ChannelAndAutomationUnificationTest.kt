@@ -7,11 +7,13 @@ import kotlinx.coroutines.runBlocking
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.TelegramArtifactDeliveryKind
 import me.rerere.rikkahub.service.buildCronTaskSession
 import me.rerere.rikkahub.service.formatCronMainBotBriefing
 import me.rerere.rikkahub.service.prepareTelegramReplyWithArtifacts
 import me.rerere.rikkahub.service.resolveLocalArtifactFile
+import me.rerere.rikkahub.service.shouldForwardCompletionToTelegram
 import me.rerere.rikkahub.service.shouldPostCronBriefingToMainBot
 import me.rerere.rikkahub.service.shouldRouteTelegramToMainBot
 import me.rerere.rikkahub.workflow.execution.buildWorkflowTaskSession
@@ -127,7 +129,10 @@ class ChannelAndAutomationUnificationTest {
             <artifact id="art_unknown" />
         """.trimIndent()
 
-        val prepared = prepareTelegramReplyWithArtifacts(raw) { id -> artifacts[id] }
+        val prepared = prepareTelegramReplyWithArtifacts(
+            rawText = raw,
+            allowedRoots = listOf(tempFolder.root),
+        ) { id -> artifacts[id] }
 
         // No raw <artifact ...> tags may leak to Telegram
         assertFalse(prepared.text.contains("<artifact", ignoreCase = true))
@@ -178,7 +183,10 @@ class ChannelAndAutomationUnificationTest {
             Boom: <artifact id="art_throw" />
         """.trimIndent()
 
-        val prepared = prepareTelegramReplyWithArtifacts(raw) { id ->
+        val prepared = prepareTelegramReplyWithArtifacts(
+            rawText = raw,
+            allowedRoots = listOf(tempFolder.root),
+        ) { id ->
             when (id) {
                 "art_long" -> art
                 "art_throw" -> error("simulated db error")
@@ -192,15 +200,80 @@ class ChannelAndAutomationUnificationTest {
     }
 
     @Test
-    fun `resolveLocalArtifactFile handles plain paths, file URIs, remote URLs, and directories`() {
-        val f = tempFolder.newFile("sample.txt").apply { writeText("ok") }
-        assertEquals(f.canonicalPath, resolveLocalArtifactFile(f.absolutePath)?.canonicalPath)
-        assertEquals(f.canonicalPath, resolveLocalArtifactFile(f.toURI().toString())?.canonicalPath)
-        assertNull(resolveLocalArtifactFile("https://example.com/a.png"))
-        assertNull(resolveLocalArtifactFile("content://media/external/images/1"))
-        assertNull(resolveLocalArtifactFile(tempFolder.root.absolutePath))
-        assertNull(resolveLocalArtifactFile("   "))
-        assertNull(resolveLocalArtifactFile(null))
+    fun `resolveLocalArtifactFile enforces allowedRoots allowlist and blocks traversal or outside files`() {
+        val allowedDir = tempFolder.newFolder("task_artifacts")
+        val insideFile = File(allowedDir, "sample.txt").apply { writeText("ok") }
+        val outsideSecret = tempFolder.newFile("app.db").apply { writeText("secret-db") }
+        val traversalPath = File(allowedDir, "../app.db").absolutePath
+        val roots = listOf(allowedDir)
+
+        assertEquals(insideFile.canonicalPath, resolveLocalArtifactFile(insideFile.absolutePath, roots)?.canonicalPath)
+        assertEquals(insideFile.canonicalPath, resolveLocalArtifactFile(insideFile.toURI().toString(), roots)?.canonicalPath)
+
+        // P0-06: Outside files, path traversal, and empty allowedRoots must be rejected.
+        assertNull(resolveLocalArtifactFile(outsideSecret.absolutePath, roots))
+        assertNull(resolveLocalArtifactFile(traversalPath, roots))
+        assertNull(resolveLocalArtifactFile(insideFile.absolutePath, emptyList()))
+        assertNull(resolveLocalArtifactFile("https://example.com/a.png", roots))
+        assertNull(resolveLocalArtifactFile("content://media/external/images/1", roots))
+        assertNull(resolveLocalArtifactFile(allowedDir.absolutePath, roots))
+        assertNull(resolveLocalArtifactFile("   ", roots))
+        assertNull(resolveLocalArtifactFile(null, roots))
+    }
+
+    @Test
+    fun `shouldForwardCompletionToTelegram blocks APP turns, revoked whitelist, and disabled unified thread`() {
+        val convId = MAIN_BOT_CONVERSATION_ID
+        val whitelist = setOf(1001L)
+
+        // P0-05: In-app local user chats must NEVER leak into Telegram.
+        assertFalse(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.APP),
+                isMainBotConv = true,
+                unifiedMainThread = true,
+                chatId = 1001L,
+                whitelist = whitelist,
+            )
+        )
+        // Direct Telegram turns are already delivered by handleLlmTurn.
+        assertFalse(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TELEGRAM),
+                isMainBotConv = true,
+                unifiedMainThread = true,
+                chatId = 1001L,
+                whitelist = whitelist,
+            )
+        )
+        // Background task/cron completions forward ONLY when whitelisted and unifiedMainThread is on.
+        assertTrue(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK),
+                isMainBotConv = true,
+                unifiedMainThread = true,
+                chatId = 1001L,
+                whitelist = whitelist,
+            )
+        )
+        assertFalse(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK),
+                isMainBotConv = true,
+                unifiedMainThread = false,
+                chatId = 1001L,
+                whitelist = whitelist,
+            )
+        )
+        assertFalse(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.CRON),
+                isMainBotConv = true,
+                unifiedMainThread = true,
+                chatId = 9999L, // revoked / not in whitelist
+                whitelist = whitelist,
+            )
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -249,7 +322,7 @@ class ChannelAndAutomationUnificationTest {
     @Test
     fun `formatCronMainBotBriefing formats headers and strips leading marker tags`() {
         val okBriefing = formatCronMainBotBriefing("Morning Digest", "success", "[BRIEFING] 3 PRs merged overnight.")
-        assertTrue(okBriefing.startsWith("📌 [定时任务简报] Morning Digest"))
+        assertTrue(okBriefing.startsWith("[定时任务简报] Morning Digest"))
         assertTrue(okBriefing.contains("3 PRs merged overnight."))
         assertFalse(okBriefing.contains("[BRIEFING]"))
 
@@ -258,7 +331,7 @@ class ChannelAndAutomationUnificationTest {
         assertFalse(cnBriefing.contains("[重要]"))
 
         val failBriefing = formatCronMainBotBriefing("Nightly Sync", "failed", "Connection reset")
-        assertTrue(failBriefing.startsWith("⚠️ [定时任务失败] Nightly Sync (failed)"))
+        assertTrue(failBriefing.startsWith("[定时任务失败] Nightly Sync (failed)"))
         assertTrue(failBriefing.contains("Connection reset"))
     }
 
@@ -456,6 +529,26 @@ class ChannelAndAutomationUnificationTest {
 
         override fun observeScratchpadsFlow(limit: Int): Flow<List<TaskSessionEntity>> =
             flow.map { list -> list.filter { it.sessionKind == "scratchpad" }.take(limit) }
+
+        override suspend fun listScratchpadIds(): List<String> =
+            rows.values.filter { it.sessionKind == "scratchpad" }.map { it.conversationId }
+
+        override suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long): Int {
+            var count = 0
+            rows.entries.forEach { (id, old) ->
+                if (old.sessionKind == "task" && old.status in setOf("queued", "running", "awaiting_user", "awaiting_approval")) {
+                    rows[id] = old.copy(status = "failed", summary = reason, pendingRequestJson = null, updatedAtMs = nowMs, finishedAtMs = nowMs)
+                    count++
+                }
+            }
+            if (count > 0) publish()
+            return count
+        }
+
+        override suspend fun updateTitle(conversationId: String, title: String, updatedAtMs: Long) {
+            rows.computeIfPresent(conversationId) { _, old -> old.copy(title = title, updatedAtMs = updatedAtMs) }
+            publish()
+        }
 
         override suspend fun updateStatus(conversationId: String, status: String, updatedAtMs: Long, finishedAtMs: Long?) {
             rows.computeIfPresent(conversationId) { _, old ->

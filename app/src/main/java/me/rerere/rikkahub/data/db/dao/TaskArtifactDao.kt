@@ -1,11 +1,24 @@
 package me.rerere.rikkahub.data.db.dao
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+
+/** Lightweight metadata projection omitting potentially large HTML/text `content` blobs. */
+data class TaskArtifactMetaRow(
+    @ColumnInfo(name = "id") val id: String,
+    @ColumnInfo(name = "task_conversation_id") val taskConversationId: String,
+    @ColumnInfo(name = "type") val type: String,
+    @ColumnInfo(name = "title") val title: String,
+    @ColumnInfo(name = "description") val description: String,
+    @ColumnInfo(name = "uri_or_path") val uriOrPath: String?,
+    @ColumnInfo(name = "mime_type") val mimeType: String?,
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long,
+)
 
 @Dao
 interface TaskArtifactDao {
@@ -29,6 +42,12 @@ interface TaskArtifactDao {
 
     @Query("SELECT * FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit")
     fun observeRecent(limit: Int = 40): Flow<List<TaskArtifactEntity>>
+
+    @Query(
+        "SELECT id, task_conversation_id, type, title, description, uri_or_path, mime_type, created_at_ms " +
+            "FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit"
+    )
+    fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifactMetaRow>>
 
     @Query("DELETE FROM task_artifacts WHERE task_conversation_id = :taskConversationId")
     suspend fun deleteForTask(taskConversationId: String)

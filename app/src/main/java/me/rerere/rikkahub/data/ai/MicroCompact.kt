@@ -25,13 +25,32 @@ data class MicroCompactConfig(
     val epochAdvanceMinMessages: Int = 8,
 )
 
+/** Lightweight telemetry stored per conversation (never retains [UIMessage] references). */
+data class MicroCompactMetrics(
+    val watermarkNodeId: Uuid?,
+    val watermarkAdvanced: Boolean,
+    val prunedToolCount: Int,
+    val strippedReasoningCount: Int = 0,
+    val savedTokensEstimate: Int,
+)
+
 data class MicroCompactResult(
     val messages: List<UIMessage>,
     val watermarkNodeId: Uuid?,
     val watermarkAdvanced: Boolean,
     val prunedToolCount: Int,
     val savedTokensEstimate: Int,
-)
+    val strippedReasoningCount: Int = 0,
+    val modifiedMessageIds: Set<Uuid> = emptySet(),
+) {
+    fun toMetrics(): MicroCompactMetrics = MicroCompactMetrics(
+        watermarkNodeId = watermarkNodeId,
+        watermarkAdvanced = watermarkAdvanced,
+        prunedToolCount = prunedToolCount,
+        strippedReasoningCount = strippedReasoningCount,
+        savedTokensEstimate = savedTokensEstimate,
+    )
+}
 
 /**
  * Tier 0 & Tier 1 deterministic, request-view-only context compaction.
@@ -50,7 +69,25 @@ object MicroCompact {
     private const val MAX_SINGLE_ARG_VALUE_CHARS = 60
     private const val CHARS_PER_TOKEN = 3
     private const val MEDIA_PART_TOKENS = 1_024L
-    private const val STUB_PREFIX = "[MicroCompacted:"
+    private const val STUB_PREFIX = "[MicroCompacted"
+    private const val RECORD_ID_PREFIX = "mc:"
+
+    /** Builds a deterministic recall ID pointing to the authoritative original tool record in Room. */
+    fun buildMicroCompactRecordId(nodeId: Uuid, toolCallId: String): String =
+        "$RECORD_ID_PREFIX$nodeId:$toolCallId"
+
+    /** Parses `mc:<nodeId>:<toolCallId>` back into `(nodeId, toolCallId)`, or null if invalid. */
+    fun parseMicroCompactRecordId(recordId: String): Pair<Uuid, String>? {
+        val trimmed = recordId.trim()
+        if (!trimmed.startsWith(RECORD_ID_PREFIX)) return null
+        val rest = trimmed.removePrefix(RECORD_ID_PREFIX)
+        val sep = rest.indexOf(':')
+        if (sep <= 0 || sep >= rest.lastIndex) return null
+        val nodeUuid = runCatching { Uuid.parse(rest.substring(0, sep)) }.getOrNull() ?: return null
+        val callId = rest.substring(sep + 1).trim()
+        if (callId.isEmpty()) return null
+        return nodeUuid to callId
+    }
 
     private val lenientJson = Json {
         ignoreUnknownKeys = true
@@ -168,25 +205,52 @@ object MicroCompact {
             )
         }
 
-        // Step 1 (Tier 0): strip reasoning from older messages before the protected tail.
-        val tokensBeforeStrip = ContextBudgetPlanner.estimateContextTokens(view.messages)
-        val afterReasoningStrip = stripOldReasoning(
-            messages = view.messages,
-            keepRecentTurns = config.keepRecentMessages,
-        )
-        val tokensAfterStrip = ContextBudgetPlanner.estimateContextTokens(afterReasoningStrip)
-        val reasoningSavedTokens = (tokensBeforeStrip - tokensAfterStrip).coerceAtLeast(0)
-
-        val summaryOffset = if (view.compaction != null) 1 else 0
-        val activeTailMessageCount = (afterReasoningStrip.size - summaryOffset).coerceAtLeast(0)
+        val summaryOffset = if (view.hasActiveSummary) 1 else 0
+        val activeTailMessageCount = (view.messages.size - summaryOffset).coerceAtLeast(0)
         val activeEndNodeExclusive = (view.rawTailStartIndex + activeTailMessageCount)
             .coerceIn(view.rawTailStartIndex.coerceAtMost(nodes.size), nodes.size)
 
-        // Step 2: resolve existing watermark relative to view.rawTailStartIndex.
+        // Resolve existing watermark relative to view.rawTailStartIndex before deciding pressure.
         val existingWatermarkNodeIndex = existingWatermarkNodeId?.let { watermarkId ->
             nodes.indexOfFirst { it.id == watermarkId }
                 .takeIf { it in view.rawTailStartIndex until activeEndNodeExclusive }
         }
+
+        val tokensBeforeStrip = ContextBudgetPlanner.estimateContextTokens(view.messages)
+        val triggerPercent = config.triggerPercent.coerceIn(1, 100)
+        val triggerTokens = if (contextLength > 0) {
+            (contextLength.toLong() * triggerPercent / 100L).coerceAtLeast(1L)
+        } else {
+            Long.MAX_VALUE
+        }
+
+        // Step 1 (Tier 0): strip reasoning from older messages ONLY once context pressure crosses
+        // triggerPercent or an epoch watermark is already active — short conversations stay untouched.
+        val modifiedIds = LinkedHashSet<Uuid>()
+        var strippedReasoningCount = 0
+        val afterReasoningStrip = if (existingWatermarkNodeIndex != null || tokensBeforeStrip.toLong() >= triggerTokens) {
+            val stripped = stripOldReasoning(
+                messages = view.messages,
+                keepRecentTurns = config.keepRecentMessages,
+            )
+            if (stripped !== view.messages) {
+                stripped.forEachIndexed { idx, msg ->
+                    if (msg !== view.messages[idx]) {
+                        modifiedIds += msg.id
+                        strippedReasoningCount += view.messages[idx].parts.count { it is UIMessagePart.Reasoning }
+                    }
+                }
+            }
+            stripped
+        } else {
+            view.messages
+        }
+        val tokensAfterStrip = if (modifiedIds.isNotEmpty()) {
+            ContextBudgetPlanner.estimateContextTokens(afterReasoningStrip)
+        } else {
+            tokensBeforeStrip
+        }
+        val reasoningSavedTokens = (tokensBeforeStrip - tokensAfterStrip).coerceAtLeast(0)
 
         val protectedToolLocations = findProtectedToolLocations(
             messages = afterReasoningStrip,
@@ -203,6 +267,8 @@ object MicroCompact {
                 summaryOffset + (existingWatermarkNodeIndex - view.rawTailStartIndex)
             val effectiveExistingEnd = minOf(existingWatermarkMsgIndex, maxByRecency)
             pruneToolsUpTo(
+                nodes = nodes,
+                rawTailStartIndex = view.rawTailStartIndex,
                 messages = afterReasoningStrip,
                 summaryOffset = summaryOffset,
                 endInclusiveMsgIndex = effectiveExistingEnd,
@@ -210,7 +276,7 @@ object MicroCompact {
                 config = config,
             )
         } else {
-            PruneOutcome(afterReasoningStrip, prunedToolCount = 0, savedTokensEstimate = 0)
+            PruneOutcome(afterReasoningStrip, prunedToolCount = 0, savedTokensEstimate = 0, modifiedMessageIds = emptySet())
         }
 
         // Step 3: determine whether to advance the epoch watermark.
@@ -227,8 +293,6 @@ object MicroCompact {
         }
 
         val shouldAdvance = if (contextLength > 0 && candidateWatermarkNodeIndex != null) {
-            val triggerPercent = config.triggerPercent.coerceIn(1, 100)
-            val triggerTokens = (contextLength.toLong() * triggerPercent / 100L).coerceAtLeast(1L)
             val minAdvance = config.epochAdvanceMinMessages.coerceAtLeast(1)
             estimatedTokens.toLong() >= triggerTokens &&
                 (existingWatermarkNodeIndex == null ||
@@ -239,6 +303,8 @@ object MicroCompact {
 
         if (shouldAdvance && candidateWatermarkMsgIndex != null && candidateWatermarkNodeIndex != null) {
             val advancedPrune = pruneToolsUpTo(
+                nodes = nodes,
+                rawTailStartIndex = view.rawTailStartIndex,
                 messages = afterReasoningStrip,
                 summaryOffset = summaryOffset,
                 endInclusiveMsgIndex = candidateWatermarkMsgIndex,
@@ -251,6 +317,8 @@ object MicroCompact {
                 watermarkAdvanced = true,
                 prunedToolCount = advancedPrune.prunedToolCount,
                 savedTokensEstimate = reasoningSavedTokens + advancedPrune.savedTokensEstimate,
+                strippedReasoningCount = strippedReasoningCount,
+                modifiedMessageIds = modifiedIds + advancedPrune.modifiedMessageIds,
             )
         }
 
@@ -261,6 +329,8 @@ object MicroCompact {
                 watermarkAdvanced = false,
                 prunedToolCount = existingPrune.prunedToolCount,
                 savedTokensEstimate = reasoningSavedTokens + existingPrune.savedTokensEstimate,
+                strippedReasoningCount = strippedReasoningCount,
+                modifiedMessageIds = modifiedIds + existingPrune.modifiedMessageIds,
             )
         }
 
@@ -270,6 +340,8 @@ object MicroCompact {
             watermarkAdvanced = false,
             prunedToolCount = 0,
             savedTokensEstimate = reasoningSavedTokens,
+            strippedReasoningCount = strippedReasoningCount,
+            modifiedMessageIds = modifiedIds,
         )
     }
 
@@ -277,6 +349,7 @@ object MicroCompact {
         val messages: List<UIMessage>,
         val prunedToolCount: Int,
         val savedTokensEstimate: Int,
+        val modifiedMessageIds: Set<Uuid>,
     )
 
     private fun findProtectedToolLocations(
@@ -343,6 +416,8 @@ object MicroCompact {
     }
 
     private fun pruneToolsUpTo(
+        nodes: List<MessageNode>,
+        rawTailStartIndex: Int,
         messages: List<UIMessage>,
         summaryOffset: Int,
         endInclusiveMsgIndex: Int,
@@ -350,7 +425,7 @@ object MicroCompact {
         config: MicroCompactConfig,
     ): PruneOutcome {
         if (endInclusiveMsgIndex < summaryOffset || messages.size <= summaryOffset) {
-            return PruneOutcome(messages, prunedToolCount = 0, savedTokensEstimate = 0)
+            return PruneOutcome(messages, prunedToolCount = 0, savedTokensEstimate = 0, modifiedMessageIds = emptySet())
         }
         val clampedEnd = endInclusiveMsgIndex.coerceAtMost(messages.lastIndex)
         val minTokens = config.minPruneToolOutputTokens.coerceAtLeast(1)
@@ -358,11 +433,13 @@ object MicroCompact {
         var prunedCount = 0
         var savedTokens = 0L
         var anyMessageChanged = false
+        val modifiedIds = LinkedHashSet<Uuid>()
 
         val updatedMessages = messages.mapIndexed { msgIndex, message ->
             if (msgIndex !in summaryOffset..clampedEnd) {
                 return@mapIndexed message
             }
+            val nodeId = nodes.getOrNull(rawTailStartIndex + (msgIndex - summaryOffset))?.id
             var partsChanged = false
             val updatedParts = message.parts.mapIndexed { partIndex, part ->
                 if (part !is UIMessagePart.Tool) return@mapIndexed part
@@ -373,7 +450,8 @@ object MicroCompact {
                 val outputTokens = estimatePartsTokens(part.output)
                 if (outputTokens < minTokens) return@mapIndexed part
 
-                val stubPart = buildToolStub(part, outputTokens)
+                val recallId = nodeId?.let { buildMicroCompactRecordId(it, part.toolCallId) }
+                val stubPart = buildToolStub(part, outputTokens, recallId)
                 val stubTokens = estimatePartTokens(stubPart).toInt()
                 if (outputTokens <= stubTokens) return@mapIndexed part
 
@@ -384,6 +462,7 @@ object MicroCompact {
             }
             if (partsChanged) {
                 anyMessageChanged = true
+                modifiedIds += message.id
                 message.copy(parts = updatedParts)
             } else {
                 message
@@ -394,19 +473,26 @@ object MicroCompact {
             messages = if (anyMessageChanged) updatedMessages else messages,
             prunedToolCount = prunedCount,
             savedTokensEstimate = savedTokens.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            modifiedMessageIds = modifiedIds,
         )
     }
 
     private fun buildToolStub(
         part: UIMessagePart.Tool,
         outputTokens: Int,
+        recallId: String? = null,
     ): UIMessagePart.Text {
         val compactArgsPreview = extractCompactArgsPreview(part.input)
         val statusHint = inferStatusHint(part)
+        val recallSuffix = if (!recallId.isNullOrBlank()) {
+            "ref=\"$recallId\"; call conversation_history(record_id=\"$recallId\") to read the original output from history"
+        } else {
+            "call ${part.toolName} again if full detail is needed"
+        }
         val stub = "[MicroCompacted: pruned $outputTokens tokens; " +
             "tool=${part.toolName}($compactArgsPreview); " +
             "status=$statusHint; " +
-            "call ${part.toolName} again if full detail is needed]"
+            "$recallSuffix]"
         return UIMessagePart.Text(stub)
     }
 

@@ -192,6 +192,8 @@ val appModule = module {
             // Bridge for the repo to notify the engine on delete so the engine's per-workflow
             // lock map doesn't leak. Lazy because both singletons have to exist first.
             get<me.rerere.rikkahub.workflow.repository.WorkflowRepository>().bindEngine(engine)
+            // P1-11: Wire real workflow coroutine cancellation into TaskSessionEngine.
+            me.rerere.rikkahub.data.bot.TaskExecutionRegistry.registerWorkflowCanceller(engine::cancelWorkflowRun)
         }
     }
     single {

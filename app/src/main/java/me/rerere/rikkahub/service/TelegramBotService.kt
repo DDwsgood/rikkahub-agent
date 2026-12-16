@@ -18,7 +18,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -109,6 +111,7 @@ class TelegramBotService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
     private var externalGenPumpJob: Job? = null
+    private var configUnbindWatcherJob: Job? = null
     // Phase 24 — the periodic poll-stall checker coroutine. Launched alongside the poll
     // loop in onStartCommand, cancelled with the service scope.
     private var pollStallCheckerJob: Job? = null
@@ -122,6 +125,20 @@ class TelegramBotService : Service() {
      */
     private val chatMutexes = java.util.concurrent.ConcurrentHashMap<Long, Mutex>()
     internal fun mutexFor(chatId: Long): Mutex = chatMutexes.getOrPut(chatId) { Mutex() }
+
+    /**
+     * P0-05: Per-conversation mutex so two whitelisted chats sharing [MAIN_BOT_CONVERSATION_ID]
+     * never interleave turns on the same underlying conversation.
+     */
+    private val conversationMutexes = java.util.concurrent.ConcurrentHashMap<Uuid, Mutex>()
+    private fun conversationMutexFor(convId: Uuid): Mutex =
+        conversationMutexes.getOrPut(convId) { Mutex() }
+
+    private fun allowedArtifactRoots(): List<java.io.File> = listOf(
+        java.io.File(applicationContext.filesDir, "task_artifacts"),
+        java.io.File(applicationContext.filesDir, "upload"),
+        java.io.File(applicationContext.cacheDir, "telegram_outbox"),
+    )
 
     /**
      * Per-toolCallId mutex used to serialise inline-keyboard tap callbacks for the SAME
@@ -232,6 +249,9 @@ class TelegramBotService : Service() {
         // gets N duplicate replies for one sub-agent wake.
         if (externalGenPumpJob?.isActive != true) {
             externalGenPumpJob = scope.launch { listenForExternalGenerationCompletions() }
+        }
+        if (configUnbindWatcherJob?.isActive != true) {
+            configUnbindWatcherJob = scope.launch { watchConfigChangesForImmediateUnbind() }
         }
         isRunning = true
         // START_NOT_STICKY: don't auto-revive; revival without a fresh foreground ticket would
@@ -493,15 +513,78 @@ class TelegramBotService : Service() {
      * The listener stays alive for the lifetime of the foreground service. Errors are
      * logged but do not break the loop — a single bad emit shouldn't kill our pump.
      */
+    /**
+     * P0-05: Immediately unbinds stale Telegram -> Main Bot mappings when the user disables
+     * [Settings.telegramUnifiedMainThread] or revokes a chat ID from the Telegram whitelist,
+     * so no further background outputs can leak into revoked or disconnected chats.
+     */
+    private suspend fun watchConfigChangesForImmediateUnbind() {
+        kotlinx.coroutines.coroutineScope {
+            launch {
+                settingsStore.settingsFlow
+                    .map { it.telegramUnifiedMainThread }
+                    .distinctUntilChanged()
+                    .collect { unified ->
+                        if (!unified) {
+                            runCatching {
+                                chatRepo.deleteByConversationId(MAIN_BOT_CONVERSATION_ID.toString())
+                            }.onFailure { err ->
+                                android.util.Log.w(TAG, "config-unbind: failed to clear main-bot mappings", err)
+                            }
+                        }
+                    }
+            }
+            launch {
+                prefs.flow
+                    .map { it.whitelist }
+                    .distinctUntilChanged()
+                    .collect { whitelist ->
+                        runCatching {
+                            val allMappings = chatRepo.listAll()
+                            for (row in allMappings) {
+                                if (row.chatId !in whitelist) {
+                                    chatRepo.deleteByChatId(row.chatId)
+                                    isolatedScratchpadChats.remove(row.chatId)
+                                    ApprovalPromptRegistry.clearChat(row.chatId)
+                                }
+                            }
+                        }.onFailure { err ->
+                            android.util.Log.w(TAG, "config-unbind: failed to prune revoked chats", err)
+                        }
+                    }
+            }
+        }
+    }
+
     private suspend fun listenForExternalGenerationCompletions() {
-        chatService.generationDoneFlow.collect { convId ->
+        chatService.generationCompletionEvents.collect { event ->
+            val convId = event.conversationId
             // Skip if handleIncoming is driving this turn — it streams + finalises the
             // assistant text to Telegram on its own.
             if (convId in activeHandleIncomingConvs) return@collect
-            // Find the chat this conv is bound to. If none, the conv isn't a Telegram
-            // conv; nothing to do.
-            val mapping = runCatching { chatRepo.getByConversationId(convId.toString()) }
-                .getOrNull() ?: return@collect
+            val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return@collect
+            if (!cfg.enabled || cfg.whitelist.isEmpty()) return@collect
+            val settings = runCatching { settingsStore.awaitLoadedSettings() }
+                .getOrDefault(settingsStore.settingsFlow.value)
+            val isMainBotConv = convId == MAIN_BOT_CONVERSATION_ID
+
+            val candidateRows = runCatching { chatRepo.listByConversationId(convId.toString()) }
+                .getOrDefault(emptyList())
+            if (candidateRows.isEmpty()) return@collect
+
+            val eligibleChatIds = candidateRows
+                .map { it.chatId }
+                .distinct()
+                .filter { chatId ->
+                    shouldForwardCompletionToTelegram(
+                        event = event,
+                        isMainBotConv = isMainBotConv,
+                        unifiedMainThread = settings.telegramUnifiedMainThread,
+                        chatId = chatId,
+                        whitelist = cfg.whitelist,
+                    )
+                }
+            if (eligibleChatIds.isEmpty()) return@collect
 
             // Harvest the most-recent assistant text. Mirrors SubAgentEngine.harvestFinalText
             // but pulls from the live in-memory state when available so we get whatever the
@@ -521,18 +604,23 @@ class TelegramBotService : Service() {
                 android.util.Log.i(TAG, "external-gen-pump: convId=$convId → empty assistant text, skipping")
                 return@collect
             }
-            runCatching {
-                val prepared = prepareTelegramReplyWithArtifacts(text) { id ->
-                    runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+            val prepared = prepareTelegramReplyWithArtifacts(
+                rawText = text,
+                allowedRoots = allowedArtifactRoots(),
+            ) { id ->
+                runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+            }
+            for (targetChatId in eligibleChatIds) {
+                runCatching {
+                    sendChunked(targetChatId, prepared.text, replyTo = null)
+                    deliverArtifactMedia(targetChatId, prepared.mediaAttachments)
+                    android.util.Log.i(
+                        TAG,
+                        "external-gen-pump: convId=$convId origin=${event.origin} → pushed ${prepared.text.length} chars (+${prepared.mediaAttachments.size} media) to Telegram chat $targetChatId",
+                    )
+                }.onFailure {
+                    android.util.Log.w(TAG, "external-gen-pump: send failed for convId=$convId chat=$targetChatId", it)
                 }
-                sendChunked(mapping.chatId, prepared.text, replyTo = null)
-                deliverArtifactMedia(mapping.chatId, prepared.mediaAttachments)
-                android.util.Log.i(
-                    TAG,
-                    "external-gen-pump: convId=$convId → pushed ${prepared.text.length} chars (+${prepared.mediaAttachments.size} media) to Telegram chat ${mapping.chatId}",
-                )
-            }.onFailure {
-                android.util.Log.w(TAG, "external-gen-pump: send failed for convId=$convId", it)
             }
         }
     }
@@ -699,6 +787,17 @@ class TelegramBotService : Service() {
         m: TelegramIncomingMessage,
     ) {
         val (convId, wasCreated) = lookupOrCreateConversation(cfg, m.chatId)
+        conversationMutexFor(convId).withLock {
+            handleLlmTurnLocked(cfg, m, convId, wasCreated)
+        }
+    }
+
+    private suspend fun handleLlmTurnLocked(
+        cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
+        m: TelegramIncomingMessage,
+        convId: Uuid,
+        wasCreated: Boolean,
+    ) {
         android.util.Log.i(TAG, "handleIncoming: routing to conv=$convId wasCreated=$wasCreated text='${m.text.take(80)}' photos=${m.photoFileIds.size}")
         // UX: tell Telegram "the bot is typing" so the user sees activity while we generate.
         try { client.sendChatAction(m.chatId, "typing") } catch (_: Throwable) {}
@@ -761,7 +860,12 @@ class TelegramBotService : Service() {
         val baselineMessageCount = conversationRepo.getConversationById(convId)
             ?.currentMessages?.size ?: 0
 
-        chatService.sendMessage(convId, parts)
+        chatService.sendMessage(
+            conversationId = convId,
+            content = parts,
+            origin = ChatService.TurnOrigin.TELEGRAM,
+            telegramChatId = m.chatId,
+        )
 
         // Phase 24 — open a cross-pillar ledger row for THIS Telegram turn. kind=telegram,
         // domain_id=conversation id; one row per turn (a fresh row each inbound message).
@@ -997,7 +1101,10 @@ class TelegramBotService : Service() {
 
         val rawFinalReply = renderAssistantStream(convId, finalizing = true, baselineMessageCount)
         val preparedFinal = if (rawFinalReply.isNotBlank()) {
-            prepareTelegramReplyWithArtifacts(rawFinalReply) { id ->
+            prepareTelegramReplyWithArtifacts(
+                rawText = rawFinalReply,
+                allowedRoots = allowedArtifactRoots(),
+            ) { id ->
                 runCatching { taskArtifactRepo.getById(id) }.getOrNull()
             }
         } else {
@@ -2456,10 +2563,42 @@ internal fun shouldRouteTelegramToMainBot(
 }
 
 /**
- * Resolves a local file path or `file://` URI to an existing regular [java.io.File],
- * returning `null` for remote URLs, `content://` URIs, missing paths, or directories.
+ * P0-05: Pure forwarding policy deciding whether an external generation completion event
+ * may be pushed to Telegram [chatId].
+ *
+ * Strict guarantees:
+ * - In-app user turns ([TurnOrigin.APP]) are NEVER pushed to Telegram (prevents private phone chats
+ *   from leaking into external Telegram threads).
+ * - Direct Telegram turns ([TurnOrigin.TELEGRAM]) are already handled by [TelegramBotService.handleLlmTurn].
+ * - Only background automation / task briefings ([TurnOrigin.TASK], [TurnOrigin.CRON]) are eligible.
+ * - For [MAIN_BOT_CONVERSATION_ID], [unifiedMainThread] MUST still be enabled.
+ * - Target [chatId] MUST currently be in [whitelist].
  */
-internal fun resolveLocalArtifactFile(uriOrPath: String?): java.io.File? {
+internal fun shouldForwardCompletionToTelegram(
+    event: ChatService.GenerationCompletionEvent,
+    isMainBotConv: Boolean,
+    unifiedMainThread: Boolean,
+    chatId: Long,
+    whitelist: Set<Long>,
+): Boolean {
+    if (whitelist.isEmpty() || chatId !in whitelist) return false
+    if (isMainBotConv && !unifiedMainThread) return false
+    return when (event.origin) {
+        ChatService.TurnOrigin.TASK, ChatService.TurnOrigin.CRON -> true
+        ChatService.TurnOrigin.APP, ChatService.TurnOrigin.TELEGRAM, ChatService.TurnOrigin.EXTERNAL -> false
+    }
+}
+
+/**
+ * P0-06: Resolves a local file path or `file://` URI to an existing regular [java.io.File]
+ * strictly contained within one of [allowedRoots] (after canonical path resolution so `..`
+ * and symlinks cannot escape into app databases, preferences, or arbitrary files).
+ */
+internal fun resolveLocalArtifactFile(
+    uriOrPath: String?,
+    allowedRoots: List<java.io.File>,
+): java.io.File? {
+    if (allowedRoots.isEmpty()) return null
     val raw = uriOrPath?.trim().orEmpty()
     if (raw.isEmpty()) return null
     val candidate = when {
@@ -2470,16 +2609,25 @@ internal fun resolveLocalArtifactFile(uriOrPath: String?): java.io.File? {
         raw.contains("://") -> return null
         else -> java.io.File(raw)
     }
-    return candidate.takeIf { it.exists() && it.isFile }
+    if (!candidate.exists() || !candidate.isFile) return null
+    val canonicalTarget = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+    val targetPath = canonicalTarget.path
+    val allowed = allowedRoots.any { root ->
+        val rootCanonical = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
+        val rootPath = rootCanonical.path.trimEnd(java.io.File.separatorChar)
+        targetPath == rootPath || targetPath.startsWith(rootPath + java.io.File.separatorChar)
+    }
+    return canonicalTarget.takeIf { allowed }
 }
 
 /**
  * Degrades `<artifact id="..." />` tags in an assistant reply into Telegram-safe plain text
  * via [degradeArtifactTagsForPlainText], and extracts any referenced local media/file artifacts
- * (`IMAGE` -> photo, `VIDEO`/`FILE` -> document) for native Telegram delivery.
+ * (`IMAGE` -> photo, `VIDEO`/`FILE` -> document) whose canonical path lies inside [allowedRoots].
  */
 internal suspend fun prepareTelegramReplyWithArtifacts(
     rawText: String,
+    allowedRoots: List<java.io.File> = emptyList(),
     resolveArtifact: suspend (String) -> TaskArtifact?,
 ): PreparedTelegramReply {
     if (!rawText.contains("<artifact", ignoreCase = true)) {
@@ -2510,8 +2658,8 @@ internal suspend fun prepareTelegramReplyWithArtifacts(
                 ArtifactType.VIDEO, ArtifactType.FILE -> TelegramArtifactDeliveryKind.DOCUMENT
                 ArtifactType.URL, ArtifactType.TEXT, ArtifactType.RIKKA_UI -> null
             } ?: continue
-            val localFile = resolveLocalArtifactFile(artifact.uriOrPath) ?: continue
-            val dedupKey = runCatching { localFile.canonicalPath }.getOrDefault(localFile.absolutePath)
+            val localFile = resolveLocalArtifactFile(artifact.uriOrPath, allowedRoots) ?: continue
+            val dedupKey = localFile.path
             if (!seenPaths.add(dedupKey)) continue
             add(
                 TelegramArtifactMedia(

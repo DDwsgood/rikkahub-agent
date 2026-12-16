@@ -40,7 +40,10 @@ val repositoryModule = module {
     }
 
     single {
-        TaskArtifactRepository(get())
+        TaskArtifactRepository(
+            dao = get(),
+            managedArtifactsRoot = java.io.File(get<android.content.Context>().filesDir, "task_artifacts"),
+        )
     }
 
     single {

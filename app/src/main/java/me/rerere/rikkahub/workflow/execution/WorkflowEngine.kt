@@ -101,6 +101,20 @@ class WorkflowEngine(
         resolveTaskSessionRepoFromKoinOrNull()
     }
 
+    /**
+     * P1-11: Live executing coroutine per workflow task-session conversation ID, enabling
+     * real cancellation from `task_cancel` and the Task Detail / Drawer Stop button.
+     */
+    private val activeWorkflowJobs = java.util.concurrent.ConcurrentHashMap<Uuid, kotlinx.coroutines.Job>()
+    private val cancelledTaskSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
+
+    fun cancelWorkflowRun(taskConversationId: Uuid): Boolean {
+        val job = activeWorkflowJobs.remove(taskConversationId) ?: return false
+        cancelledTaskSessionIds.add(taskConversationId)
+        job.cancel(kotlinx.coroutines.CancellationException("Cancelled by user"))
+        return true
+    }
+
     private val perWorkflowLocks = mutableMapOf<String, Mutex>()
     private val locksMutex = Mutex()
 
@@ -277,9 +291,38 @@ class WorkflowEngine(
 
         // Execute the action sequence. ActionRunner enforces per-action timeout + HARDLINE.
         beforeActions?.invoke()
-        val result = actionRunner.run(def.actions, tools)
-        val status = if (result.success) WorkflowRunStatus.SUCCESS else WorkflowRunStatus.FAILED
-        return persistAndReturn(workflowId, firedAtMs, started, status, result.error, result.summary, ledgerId, taskSession)
+        val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+        if (taskSession != null && currentJob != null) {
+            activeWorkflowJobs[taskSession.conversationId] = currentJob
+        }
+        return try {
+            val result = actionRunner.run(def.actions, tools)
+            val status = if (result.success) WorkflowRunStatus.SUCCESS else WorkflowRunStatus.FAILED
+            persistAndReturn(workflowId, firedAtMs, started, status, result.error, result.summary, ledgerId, taskSession)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            val wasUserCancelled = taskSession != null && cancelledTaskSessionIds.remove(taskSession.conversationId)
+            if (wasUserCancelled) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    persistAndReturn(
+                        workflowId = workflowId,
+                        firedAtMs = firedAtMs,
+                        startedNanos = started,
+                        status = WorkflowRunStatus.FAILED,
+                        error = "cancelled_by_user",
+                        summary = "工作流已手动取消",
+                        ledgerId = ledgerId,
+                        taskSession = taskSession,
+                        overrideTaskStatus = TaskSessionStatus.CANCELLED,
+                    )
+                }
+            }
+            throw ce
+        } finally {
+            if (taskSession != null && currentJob != null) {
+                activeWorkflowJobs.remove(taskSession.conversationId, currentJob)
+                cancelledTaskSessionIds.remove(taskSession.conversationId)
+            }
+        }
     }
 
     /**
@@ -346,6 +389,7 @@ class WorkflowEngine(
         summary: String,
         ledgerId: String,
         taskSession: TaskSession? = null,
+        overrideTaskStatus: TaskSessionStatus? = null,
     ): FireOutcome {
         val durationMs = (System.nanoTime() - startedNanos) / 1_000_000L
         runCatching {
@@ -357,13 +401,10 @@ class WorkflowEngine(
                 errorMessage = error,
             )
         }.onFailure { Log.w(TAG, "recordFire failed for $workflowId", it) }
-        // Phase 24 — mirror the terminal outcome into the cross-pillar ledger. Every
-        // WorkflowRunStatus is terminal from the ledger's point of view: SUCCESS →
-        // succeeded; FAILED → failed; every SKIPPED_* variant → cancelled (the fire was
-        // accepted but a gate stopped it — not a failure, not a success).
-        val ledgerStatus = when (status) {
-            WorkflowRunStatus.SUCCESS -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.succeeded
-            WorkflowRunStatus.FAILED -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.failed
+        val ledgerStatus = when {
+            overrideTaskStatus == TaskSessionStatus.CANCELLED -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled
+            status == WorkflowRunStatus.SUCCESS -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.succeeded
+            status == WorkflowRunStatus.FAILED -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.failed
             else -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled
         }
         agentRunRepo.markTerminal(
@@ -372,13 +413,18 @@ class WorkflowEngine(
             lastError = error ?: if (ledgerStatus == me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled) status.name else null,
         )
         if (taskSession != null) {
-            val terminalSession = completeWorkflowTaskSession(
+            val baseTerminal = completeWorkflowTaskSession(
                 session = taskSession,
                 status = status,
                 error = error,
                 summary = summary,
                 finishedAtMs = System.currentTimeMillis(),
             )
+            val terminalSession = if (overrideTaskStatus != null) {
+                baseTerminal.copy(status = overrideTaskStatus)
+            } else {
+                baseTerminal
+            }
             upsertWorkflowTaskSessionBestEffort(taskSessionRepo, terminalSession)
         }
         return FireOutcome(status, error, summary)

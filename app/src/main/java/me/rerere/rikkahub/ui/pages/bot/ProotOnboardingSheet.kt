@@ -28,6 +28,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -102,7 +103,7 @@ fun ProotOnboardingSheet(
         settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }?.workspaceId?.toString()
     }
     val targetWorkspace = remember(defaultBoundId, workspaces) {
-        workspaces.firstOrNull { it.id == defaultBoundId } ?: workspaces.firstOrNull()
+        if (defaultBoundId == null) null else workspaces.firstOrNull { it.id == defaultBoundId }
     }
     val shellStatus = remember(targetWorkspace?.shellStatus) {
         targetWorkspace?.shellStatus?.let {
@@ -223,7 +224,7 @@ fun ProotOnboardingSheet(
                         }
 
                         Text(
-                            text = "Bot 的所有代码执行、文件处理、检索与自动化脚本均运行在隔离的 PRoot Linux 沙箱内，保护宿主手机数据安全。",
+                            text = "所有代码执行、文件处理与自动化脚本均运行在隔离的 Linux 沙箱内，保护手机数据安全。首次下载仅包含基础 Alpine Linux 运行环境，初始化后可在工作区中心按需一键补齐以下常用工具：",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -462,12 +463,12 @@ fun ProotOnboardingSheet(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 val modeName = when (permissionMode) {
-                                    ChatPermissionMode.AUTO_REVIEW -> "智能托管 (AUTO_REVIEW)"
-                                    ChatPermissionMode.MANUAL -> "手动确认 (MANUAL)"
-                                    ChatPermissionMode.FULL_ACCESS -> "完全托管 (FULL_ACCESS)"
+                                    ChatPermissionMode.AUTO_REVIEW -> "智能托管"
+                                    ChatPermissionMode.MANUAL -> "逐步确认"
+                                    ChatPermissionMode.FULL_ACCESS -> "完全放行"
                                 }
                                 Text(
-                                    text = "当前安全策略：$modeName。高权限能力按任务最小授权，危险命令始终受硬底线防护拦截，可随时在设置中调整。",
+                                    text = "当前安全策略：$modeName。高权限能力按任务最小授权，危险命令始终拦截，可随时在设置中调整。",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -487,13 +488,6 @@ fun ProotOnboardingSheet(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (!isReady && !isInstalling) {
-                    Text(
-                        text = "推荐先完成 PRoot 初始化，也可稍后在工作区中心一键安装",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 Button(
                     onClick = {
                         onUpdateSettings { it.copy(prootSetupCompleted = true) }
@@ -506,10 +500,18 @@ fun ProotOnboardingSheet(
                     shape = RoundedCornerShape(14.dp),
                 ) {
                     Text(
-                        text = "完成并进入 Bot",
+                        text = if (isReady) "完成并进入" else "开始使用（稍后配置工作区）",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
+                }
+                if (!isReady) {
+                    TextButton(
+                        onClick = onDismiss,
+                        enabled = !isInstalling,
+                    ) {
+                        Text("本次跳过，下次再提醒")
+                    }
                 }
             }
         }

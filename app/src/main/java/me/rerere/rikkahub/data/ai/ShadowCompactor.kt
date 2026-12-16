@@ -159,7 +159,7 @@ object ShadowCompactor {
         val targetSourceEndIndex = latestNodes.size - keepRecent - 1
         if (targetSourceEndIndex < 0) return false
 
-        val activeSourceEndIndex = if (existing != null && existing.summary.isNotBlank()) {
+        val activeSourceEndIndex = if (existing != null && existing.hasActiveSummary) {
             latestNodes.indexOfFirst { it.id == existing.sourceEndNodeId }
         } else {
             -1
@@ -215,9 +215,9 @@ object ShadowCompactor {
         if (sourceEndIndex < 0) return null
 
         // Refuse to regress behind an already-active compaction that covers a longer prefix.
-        if (compaction.summary.isNotBlank()) {
+        if (compaction.hasActiveSummary) {
             val activeSourceEndIndex = nodes.indexOfFirst { it.id == compaction.sourceEndNodeId }
-            if (activeSourceEndIndex >= 0 && sourceEndIndex < activeSourceEndIndex) {
+            if (activeSourceEndIndex >= 0 && sourceEndIndex <= activeSourceEndIndex) {
                 return null
             }
         }

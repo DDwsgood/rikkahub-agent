@@ -43,53 +43,57 @@ class RootfsInstaller(
         val backupDir = File(tempDir, "rootfs-old")
         val linuxDir = manager.linuxDir(root)
 
-        manager.withProcessLifecycleLock {
-            manager.killAllForeground(root)
-            manager.killAllBackground(root)
-            manager.closeAllManagedProcesses(root)
-            try {
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
-                stagingDir.mkdirs()
-                if (bundled != null) {
-                    archive.parentFile?.mkdirs()
-                    bundled.use { input ->
-                        archive.outputStream().use { output ->
-                            val buffer = ByteArray(BUFFER_SIZE)
-                            var bytesRead = 0L
-                            var lastReport = 0L
-                            while (true) {
-                                checkInterrupted()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                                bytesRead += read
-                                if (bytesRead - lastReport >= PROGRESS_STEP_BYTES) {
-                                    lastReport = bytesRead
-                                    onProgress(
-                                        RootfsInstallProgress(
-                                            stage = RootfsInstallStage.DOWNLOADING,
-                                            bytesRead = bytesRead,
-                                            totalBytes = null,
-                                        )
+        // P1-18: Download, verify SHA-256, and unpack into stagingDir BEFORE acquiring the
+        // lifecycle lock or killing running workspace processes — a failed download or bad hash
+        // never disrupts an active workspace or deletes the existing rootfs!
+        try {
+            WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+            stagingDir.mkdirs()
+            if (bundled != null) {
+                archive.parentFile?.mkdirs()
+                bundled.use { input ->
+                    archive.outputStream().use { output ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        var bytesRead = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            checkInterrupted()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            bytesRead += read
+                            if (bytesRead - lastReport >= PROGRESS_STEP_BYTES) {
+                                lastReport = bytesRead
+                                onProgress(
+                                    RootfsInstallProgress(
+                                        stage = RootfsInstallStage.DOWNLOADING,
+                                        bytesRead = bytesRead,
+                                        totalBytes = null,
                                     )
-                                }
+                                )
                             }
                         }
                     }
-                } else {
-                    download(url!!, archive, onProgress)
                 }
-                val normalizedExpected = expectedSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                if (normalizedExpected.isNotEmpty()) {
-                    val actual = sha256Hex(archive)
-                    require(actual == normalizedExpected) {
-                        "Rootfs SHA-256 mismatch: expected $normalizedExpected, got $actual"
-                    }
+            } else {
+                download(url!!, archive, onProgress)
+            }
+            val normalizedExpected = expectedSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (normalizedExpected.isNotEmpty()) {
+                val actual = sha256Hex(archive)
+                require(actual == normalizedExpected) {
+                    "Rootfs SHA-256 mismatch: expected $normalizedExpected, got $actual"
                 }
-                extractTar(archive, stagingDir, format, onProgress)
-                require(hasUsableRootfsDir(stagingDir)) {
-                    "Rootfs archive does not contain a usable bin/sh"
-                }
+            }
+            extractTar(archive, stagingDir, format, onProgress)
+            require(hasUsableRootfsDir(stagingDir)) {
+                "Rootfs archive does not contain a usable bin/sh"
+            }
+
+            manager.withProcessLifecycleLock {
+                manager.killAllForeground(root)
+                manager.killAllBackground(root)
+                manager.closeAllManagedProcesses(root)
                 WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
                 if (linuxDir.exists() && !linuxDir.renameTo(backupDir)) {
                     throw IOException("Failed to preserve existing rootfs before replacement")
@@ -105,11 +109,11 @@ class RootfsInstaller(
                 WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
                 patcher.patch(linuxDir)
                 onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
-            } finally {
-                archive.delete()
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
             }
+        } finally {
+            archive.delete()
+            WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+            WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
         }
     }
 

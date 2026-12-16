@@ -20,6 +20,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
@@ -249,6 +250,7 @@ fun taskDispatchTool(
                 workspaceCwd = obj["workspace_cwd"]?.jsonPrimitive?.contentOrNull,
                 runInBackground = runInBackground,
                 maxTrips = obj["max_trips"]?.jsonPrimitive?.intOrNull,
+                timeoutSeconds = obj["timeout_seconds"]?.jsonPrimitive?.intOrNull,
                 contextSlice = obj["context_slice"]?.jsonPrimitive?.contentOrNull,
             )
 
@@ -466,15 +468,27 @@ fun taskAnswerTool(escalationCoordinator: TaskEscalationCoordinator): Tool = Too
             ?.takeIf { it.isNotEmpty() }
             ?: return@Tool toolError("invalid_answer", "answer must not be blank")
 
+        val expectedEscalationId = obj["escalation_id"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        val pending = escalationCoordinator.getPending(taskId)
+        if (pending != null && pending.kind == TaskEscalationCoordinator.KIND_CLARIFICATION && !pending.canParentAnswer) {
+            return@Tool toolError(
+                error = "user_decision_required",
+                detail = "This clarification explicitly requires the user's direct answer (can_parent_answer=false); Main Bot cannot answer on the user's behalf.",
+            )
+        }
+
         val resolved = escalationCoordinator.resolveAnswer(
             taskConversationId = taskId,
             answer = answer,
             answeredByParent = true,
+            expectedEscalationId = expectedEscalationId,
         )
         if (!resolved) {
             return@Tool toolError(
                 error = "no_pending_clarification",
-                detail = "Task $rawId is not currently awaiting a clarification answer.",
+                detail = "Task $rawId is not currently awaiting a matching parent-answerable clarification.",
             )
         }
         toolJson(buildJsonObject {
@@ -880,10 +894,14 @@ fun taskReportTool(
             ?: return@Tool toolError("invalid_summary", "summary is required and must not be blank")
 
         val now = System.currentTimeMillis()
-        val artifacts = parseArtifacts(
+        val rawArtifacts = parseArtifacts(
             raw = obj["artifacts"],
             taskConversationId = taskConversationId,
             nowMs = now,
+        )
+        val artifacts = stageAndSanitizeArtifacts(
+            artifacts = rawArtifacts,
+            taskConversationId = taskConversationId,
         )
         val suggestedMemories = parseSuggestedMemories(obj["suggested_memories"])
 
@@ -1079,15 +1097,34 @@ internal fun parseArtifacts(
     nowMs: Long = System.currentTimeMillis(),
 ): List<TaskArtifact> {
     val array = raw as? JsonArray ?: return emptyList()
+    val taskPrefix = taskConversationId.toString().replace("-", "").take(6)
+    val seenIds = HashSet<String>()
     return array.mapNotNull { elem ->
         val obj = elem as? JsonObject ?: return@mapNotNull null
         val typeWire = obj["type"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: return@mapNotNull null
-        val explicitId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-        val id = explicitId ?: "art_${Uuid.random().toString().replace("-", "").take(8)}"
+        // P1-15: App-minted task-namespaced artifact IDs guarantee two tasks reporting the same
+        // label (e.g. "report") NEVER collide or overwrite each other in `task_artifacts`.
+        val explicitRaw = obj["id"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            ?.take(24)
+            ?.takeIf { it.isNotEmpty() }
+        val baseId = if (explicitRaw != null && explicitRaw.startsWith("art_${taskPrefix}_")) {
+            explicitRaw
+        } else if (explicitRaw != null) {
+            "art_${taskPrefix}_$explicitRaw"
+        } else {
+            "art_${taskPrefix}_${Uuid.random().toString().replace("-", "").take(6)}"
+        }
+        var uniqueId = baseId
+        var suffix = 2
+        while (!seenIds.add(uniqueId)) {
+            uniqueId = "${baseId}_$suffix"
+            suffix++
+        }
         TaskArtifact(
-            id = id,
+            id = uniqueId,
             taskConversationId = taskConversationId,
             type = ArtifactType.fromWire(typeWire),
             title = title,
@@ -1097,6 +1134,116 @@ internal fun parseArtifacts(
             mimeType = obj["mime_type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
             createdAtMs = nowMs,
         )
+    }
+}
+
+private val SENSITIVE_ARTIFACT_PATH_REGEX = Regex(
+    "(?:^|[/\\\\])(?:\\.env(?:\\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|\\.ssh|\\.gnupg)(?:$|[/\\\\])",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * P0-06: Validates artifact `uriOrPath` ownership and safely resolves PRoot `/workspace/...`
+ * files into app-managed `files/task_artifacts/<taskId>/` storage so Telegram & UI never read
+ * unverified arbitrary host files, while legitimate PRoot deliverables work seamlessly.
+ */
+internal suspend fun stageAndSanitizeArtifacts(
+    artifacts: List<TaskArtifact>,
+    taskConversationId: Uuid,
+): List<TaskArtifact> {
+    if (artifacts.isEmpty()) return emptyList()
+    val koin = runCatching { org.koin.java.KoinJavaComponent.getKoin() }.getOrNull()
+    val appContext = runCatching { koin?.get<android.content.Context>() }.getOrNull()
+    val workspaceRepo = runCatching { koin?.get<me.rerere.rikkahub.data.repository.WorkspaceRepository>() }.getOrNull()
+    val settingsStore = runCatching { koin?.get<me.rerere.rikkahub.data.datastore.SettingsStore>() }.getOrNull()
+
+    return artifacts.map { artifact ->
+        val rawPath = artifact.uriOrPath?.trim()?.takeIf { it.isNotEmpty() } ?: return@map artifact
+        when (artifact.type) {
+            ArtifactType.URL -> {
+                val safeUrl = if (rawPath.startsWith("http://", ignoreCase = true) ||
+                    rawPath.startsWith("https://", ignoreCase = true)
+                ) rawPath else null
+                artifact.copy(uriOrPath = safeUrl)
+            }
+
+            ArtifactType.RIKKA_UI, ArtifactType.TEXT -> artifact
+
+            ArtifactType.IMAGE, ArtifactType.VIDEO, ArtifactType.FILE -> {
+                if (rawPath.startsWith("http://", ignoreCase = true) ||
+                    rawPath.startsWith("https://", ignoreCase = true)
+                ) {
+                    return@map artifact
+                }
+                if (SENSITIVE_ARTIFACT_PATH_REGEX.containsMatchIn(rawPath)) {
+                    return@map artifact.copy(uriOrPath = null)
+                }
+                // In pure JVM tests without Android Context, keep non-sensitive path untouched
+                // unless it attempts directory traversal.
+                if (appContext == null) {
+                    return@map if (rawPath.contains("..")) artifact.copy(uriOrPath = null) else artifact
+                }
+
+                val allowedManagedRoots = listOf(
+                    java.io.File(appContext.filesDir, "task_artifacts"),
+                    java.io.File(appContext.filesDir, "chat_files"),
+                    java.io.File(appContext.cacheDir, "workspace_share"),
+                ).mapNotNull { runCatching { it.canonicalPath }.getOrNull() }
+
+                // Case 1: PRoot `/workspace/...` path -> export safely from bound workspace into managed staging dir.
+                val normalizedRootfs = runCatching {
+                    me.rerere.rikkahub.data.files.WorkspacePublicExport.normalizeRootfsPath(rawPath)
+                }.getOrNull()
+                if (normalizedRootfs != null &&
+                    (normalizedRootfs == "/workspace" || normalizedRootfs.startsWith("/workspace/")) &&
+                    workspaceRepo != null &&
+                    settingsStore != null
+                ) {
+                    val relPath = normalizedRootfs.removePrefix("/workspace").removePrefix("/")
+                    val workspaceId = runCatching {
+                        settingsStore.awaitLoadedSettings().getCurrentAssistant().workspaceId?.toString()
+                    }.getOrNull()
+                    if (workspaceId != null && relPath.isNotEmpty() && !SENSITIVE_ARTIFACT_PATH_REGEX.containsMatchIn(relPath)) {
+                        val safeName = relPath.substringAfterLast('/')
+                            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                            .take(64)
+                            .ifBlank { "deliverable.bin" }
+                        val targetDir = java.io.File(appContext.filesDir, "task_artifacts/$taskConversationId").apply { mkdirs() }
+                        val stagedFile = java.io.File(targetDir, "${artifact.id}_$safeName")
+                        val exported = runCatching {
+                            stagedFile.outputStream().use { out ->
+                                workspaceRepo.exportFile(
+                                    id = workspaceId,
+                                    area = me.rerere.workspace.WorkspaceStorageArea.FILES,
+                                    path = relPath,
+                                    outputStream = out,
+                                )
+                            }
+                            stagedFile.takeIf { it.exists() && it.isFile }?.canonicalPath
+                        }.getOrNull()
+                        if (exported != null) {
+                            return@map artifact.copy(uriOrPath = exported)
+                        }
+                    }
+                    return@map artifact.copy(uriOrPath = null)
+                }
+
+                // Case 2: Local host file -> ONLY allow files already inside app-managed artifact/chat dirs.
+                val localFile = runCatching {
+                    if (rawPath.startsWith("file:", ignoreCase = true)) {
+                        java.io.File(java.net.URI(rawPath))
+                    } else {
+                        java.io.File(rawPath)
+                    }
+                }.getOrNull()
+                val canonical = runCatching { localFile?.canonicalPath }.getOrNull()
+                val insideManaged = canonical != null &&
+                    localFile?.exists() == true &&
+                    localFile.isFile &&
+                    allowedManagedRoots.any { root -> canonical.startsWith(root + java.io.File.separator) }
+                artifact.copy(uriOrPath = if (insideManaged) canonical else null)
+            }
+        }
     }
 }
 

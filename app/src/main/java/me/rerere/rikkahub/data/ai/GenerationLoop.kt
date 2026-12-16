@@ -561,6 +561,9 @@ class GenerationLoop(
         // request is built. The callback may return a compacted request history; the returned
         // list is request-only and does not replace the conversation's original messages.
         onAfterToolExecution: suspend (List<UIMessage>) -> List<UIMessage>? = { null },
+        // P0-03: Invoked when a background Task Session tool pauses in ToolApprovalState.Pending
+        // so the coordinator can pause the task's timeout clock and surface a Main Bot approval card.
+        onBackgroundToolPending: (suspend (UIMessagePart.Tool) -> Unit)? = null,
         // Called immediately before every model request, including the request after a tool
         // result. ChatService uses this to reassert the foreground service before a background
         // continuation opens a new socket.
@@ -631,8 +634,21 @@ class GenerationLoop(
         var loopGuardTripCount = 0
         var userIntent = trustedUserIntent
 
+        val convUuidForLimits = invocationContext?.callerConversationId?.let {
+            runCatching { Uuid.parse(it) }.getOrNull()
+        }
+        val taskStepCap = invocationContext?.maxToolStepsOverride
+            ?: convUuidForLimits?.let { me.rerere.rikkahub.data.bot.TaskExecutionRegistry.maxStepsFor(it) }
+        val effectiveMaxSteps = when {
+            taskStepCap != null && taskStepCap > 0 && maxSteps > 0 -> minOf(taskStepCap, maxSteps)
+            taskStepCap != null && taskStepCap > 0 -> taskStepCap
+            else -> maxSteps
+        }
+        var cumulativePromptTokens = 0L
+        var cumulativeCompletionTokens = 0L
+
         var stepIndex = 0
-        while (hasToolStepBudgetRemaining(stepIndex, maxSteps)) {
+        while (hasToolStepBudgetRemaining(stepIndex, effectiveMaxSteps)) {
             // Repeated loop-guard trips mean the model is flailing: it bumps into the
             // guard, picks a different tool, that one also gets guarded, and so on. After
             // N trips we just stop — the model is not going to recover, and every extra
@@ -922,7 +938,26 @@ class GenerationLoop(
                 messages = messages.withUpdatedTools(authorizedTools)
                 emit(GenerationChunk.Messages(messages))
             }
-            if (messages.last().getTools().any { it.isPending }) break
+            val newlyPendingTool = messages.last().getTools().firstOrNull { it.isPending }
+            if (newlyPendingTool != null) {
+                onBackgroundToolPending?.invoke(newlyPendingTool)
+                break
+            }
+
+            // Live task progress telemetry (step count & cumulative tokens).
+            if (convUuidForLimits != null) {
+                val lastUsage = messages.lastOrNull()?.usage
+                if (lastUsage != null) {
+                    cumulativePromptTokens += lastUsage.promptTokens.toLong().coerceAtLeast(0L)
+                    cumulativeCompletionTokens += lastUsage.completionTokens.toLong().coerceAtLeast(0L)
+                }
+                me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportStepProgress(
+                    conversationId = convUuidForLimits,
+                    steps = stepIndex + 1,
+                    tokensIn = cumulativePromptTokens,
+                    tokensOut = cumulativeCompletionTokens,
+                )
+            }
 
             // Handle tools (execute approved tools, handle denied tools)
             val executedTools = arrayListOf<UIMessagePart.Tool>()

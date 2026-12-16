@@ -25,11 +25,14 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.FakeAgentRunDao
+import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
+import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
+import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
@@ -241,7 +244,7 @@ class TaskEngineAndEscalationTest {
     }
 
     @Test
-    fun `CapabilityPackCatalog migrateLegacyLocalTools maps legacy options accurately`() {
+    fun `CapabilityPackCatalog migrateLegacyLocalTools is conservative and never auto-enables high-risk packs`() {
         val emptyPacks = CapabilityPackCatalog.migrateLegacyLocalTools(emptyList(), hasMcp = false)
         assertEquals(setOf(CapabilityPack.WORKSPACE), emptyPacks)
 
@@ -253,16 +256,126 @@ class TaskEngineAndEscalationTest {
             ),
             hasMcp = true,
         )
+        // P1-16: Migration conservatively carries WORKSPACE, BROWSER_INTERACT, PHONE_DAILY,
+        // and NEVER silently auto-grants SCREEN_AUTO or PRIVACY_EXTERNAL.
         assertEquals(
             setOf(
                 CapabilityPack.WORKSPACE,
                 CapabilityPack.BROWSER_INTERACT,
                 CapabilityPack.PHONE_DAILY,
-                CapabilityPack.SCREEN_AUTO,
-                CapabilityPack.PRIVACY_EXTERNAL,
             ),
             richPacks,
         )
+    }
+
+    @Test
+    fun `P0-03 HeadlessConversations browserHeadless does not auto-approve and toolApprovalWait pauses timeout`() = runBlocking {
+        val convId = Uuid.random()
+        try {
+            HeadlessConversations.markBrowserHeadless(convId)
+            assertTrue(HeadlessConversations.isHeadless(convId))
+            assertFalse("Background TaskSession must NOT auto-approve tools", HeadlessConversations.shouldAutoApprove(convId))
+        } finally {
+            HeadlessConversations.unmark(convId)
+        }
+
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val coordinator = TaskEscalationCoordinator(taskRepo)
+        taskRepo.upsert(sampleTaskSession(convId))
+        assertFalse(coordinator.isPausedFlow(convId).first())
+
+        coordinator.registerToolApprovalWait(
+            taskConversationId = convId,
+            toolCallId = "tc_rm_1",
+            toolName = "workspace_shell",
+            argsPreview = "rm -rf /workspace/old",
+        )
+        assertTrue(coordinator.isPausedFlow(convId).first())
+        assertEquals(TaskEscalationCoordinator.KIND_TOOL_APPROVAL, coordinator.getPending(convId)?.kind)
+        assertEquals(TaskSessionStatus.AWAITING_APPROVAL, taskRepo.getById(convId)?.status)
+
+        coordinator.clearToolApprovalWait(convId, "tc_rm_1")
+        assertFalse(coordinator.isPausedFlow(convId).first())
+        assertNull(coordinator.getPending(convId))
+        assertEquals(TaskSessionStatus.RUNNING, taskRepo.getById(convId)?.status)
+    }
+
+    @Test
+    fun `P1-08 resolveAnswer enforces canParentAnswer false and expectedEscalationId`() = runBlocking {
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val coordinator = TaskEscalationCoordinator(taskRepo)
+        val taskId = Uuid.random()
+        taskRepo.upsert(sampleTaskSession(taskId))
+
+        val waiter = async(Dispatchers.Default) {
+            coordinator.awaitClarification(
+                taskConversationId = taskId,
+                escalation = PendingTaskEscalation(
+                    id = "esc_user_only",
+                    kind = TaskEscalationCoordinator.KIND_CLARIFICATION,
+                    question = "Confirm payment of $50?",
+                    blockingReason = "Requires explicit user confirmation",
+                    canParentAnswer = false,
+                ),
+            )
+        }
+        coordinator.pendingEscalations.first { taskId in it }
+
+        // Parent LLM must be rejected when canParentAnswer == false.
+        assertFalse(coordinator.resolveAnswer(taskId, "Yes go ahead", answeredByParent = true, expectedEscalationId = "esc_user_only"))
+        // Wrong escalation ID must also be rejected.
+        assertFalse(coordinator.resolveAnswer(taskId, "Yes", answeredByParent = false, expectedEscalationId = "wrong_id"))
+        assertTrue(waiter.isActive)
+
+        // Direct user answer with matching ID succeeds.
+        assertTrue(coordinator.resolveAnswer(taskId, "Confirmed", answeredByParent = false, expectedEscalationId = "esc_user_only"))
+        val res = waiter.await() as EscalationResolution.Answered
+        assertEquals("Confirmed", res.answer)
+        assertFalse(res.answeredByParent)
+    }
+
+    @Test
+    fun `P1-09 web_fetch requires approval for POST, body, or auth headers while plain GET passes`() {
+        assertFalse(ToolApprovalDefaults.requiresApproval("web_fetch", buildJsonObject {
+            put("url", "https://example.com")
+            put("method", "GET")
+        }))
+        assertTrue(ToolApprovalDefaults.requiresApproval("web_fetch", buildJsonObject {
+            put("url", "https://api.example.com/submit")
+            put("method", "POST")
+        }))
+        assertTrue(ToolApprovalDefaults.requiresApproval("web_fetch", buildJsonObject {
+            put("url", "https://api.example.com/item")
+            put("body", """{"x":1}""")
+        }))
+        assertTrue(ToolApprovalDefaults.requiresApproval("web_fetch", buildJsonObject {
+            put("url", "https://api.example.com/me")
+            put("headers", buildJsonObject { put("Authorization", "Bearer secret") })
+        }))
+    }
+
+    @Test
+    fun `P1-15 TaskArtifactRepository deleteForTask cleans managed disk artifacts directory`() = runBlocking {
+        val managedRoot = tempFolder.newFolder("managed_artifacts")
+        val taskId = Uuid.random()
+        val taskDir = File(managedRoot, taskId.toString()).apply { mkdirs() }
+        val artifactFile = File(taskDir, "chart.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        assertTrue(artifactFile.exists())
+
+        val repo = TaskArtifactRepository(FakeTaskArtifactDao(), managedArtifactsRoot = managedRoot)
+        repo.save(
+            TaskArtifact(
+                id = "art_${taskId.toString().take(8)}_chart",
+                taskConversationId = taskId,
+                type = ArtifactType.IMAGE,
+                title = "Chart",
+                description = "Quarterly chart",
+                uriOrPath = artifactFile.absolutePath,
+            )
+        )
+        repo.deleteForTask(taskId)
+        assertTrue(repo.listForTask(taskId).isEmpty())
+        assertFalse("Disk directory for deleted task must be removed", taskDir.exists())
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -614,14 +727,16 @@ class TaskEngineAndEscalationTest {
         val researcherTpl = migrated.subAgents.first { it.name == "Researcher" }
         assertEquals(researcherModelId, researcherTpl.modelId)
         assertEquals("Deep web researcher.\nCite all sources.", researcherTpl.systemPrompt)
+        // P1-16: Legacy migration never silently grants PRIVACY_EXTERNAL.
         assertEquals(
-            setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT, CapabilityPack.PRIVACY_EXTERNAL),
+            setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT),
             researcherTpl.capabilityPacks,
         )
 
         val coderTpl = migrated.subAgents.first { it.name == "Coder" }
+        // P1-16: Legacy migration never silently grants SCREEN_AUTO either.
         assertEquals(
-            setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY, CapabilityPack.SCREEN_AUTO),
+            setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY),
             coderTpl.capabilityPacks,
         )
 
@@ -713,6 +828,26 @@ class TaskEngineAndEscalationTest {
 
         override fun observeScratchpadsFlow(limit: Int): Flow<List<TaskSessionEntity>> =
             flow.map { list -> list.filter { it.sessionKind == "scratchpad" }.take(limit) }
+
+        override suspend fun listScratchpadIds(): List<String> =
+            rows.values.filter { it.sessionKind == "scratchpad" }.map { it.conversationId }
+
+        override suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long): Int {
+            var count = 0
+            rows.entries.forEach { (id, old) ->
+                if (old.sessionKind == "task" && old.status in setOf("queued", "running", "awaiting_user", "awaiting_approval")) {
+                    rows[id] = old.copy(status = "failed", summary = reason, pendingRequestJson = null, updatedAtMs = nowMs, finishedAtMs = nowMs)
+                    count++
+                }
+            }
+            if (count > 0) publish()
+            return count
+        }
+
+        override suspend fun updateTitle(conversationId: String, title: String, updatedAtMs: Long) {
+            rows.computeIfPresent(conversationId) { _, old -> old.copy(title = title, updatedAtMs = updatedAtMs) }
+            publish()
+        }
 
         override suspend fun updateStatus(conversationId: String, status: String, updatedAtMs: Long, finishedAtMs: Long?) {
             rows.computeIfPresent(conversationId) { _, old ->
@@ -808,6 +943,22 @@ class TaskEngineAndEscalationTest {
 
         override fun observeRecent(limit: Int): Flow<List<TaskArtifactEntity>> =
             flow.map { it.take(limit) }
+
+        override fun observeRecentMeta(limit: Int): Flow<List<TaskArtifactMetaRow>> =
+            flow.map { list ->
+                list.take(limit).map {
+                    TaskArtifactMetaRow(
+                        id = it.id,
+                        taskConversationId = it.taskConversationId,
+                        type = it.type,
+                        title = it.title,
+                        description = it.description,
+                        uriOrPath = it.uriOrPath,
+                        mimeType = it.mimeType,
+                        createdAtMs = it.createdAtMs,
+                    )
+                }
+            }
 
         override suspend fun deleteForTask(taskConversationId: String) {
             rows.entries.removeIf { it.value.taskConversationId == taskConversationId }

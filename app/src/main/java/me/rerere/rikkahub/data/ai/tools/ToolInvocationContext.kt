@@ -48,6 +48,9 @@ data class ToolInvocationContext(
     val callerWorkspaceId: String? = null,
     val isHeadless: Boolean = false,
     val modelCanSeeImages: Boolean = true,
+    val isTaskSession: Boolean = false,
+    val allowBrowserInteract: Boolean = true,
+    val maxToolStepsOverride: Int? = null,
     val dynamicToolsProvider: (() -> List<Tool>)? = null,
     val resolvableToolsProvider: (() -> List<Tool>)? = null,
 ) {

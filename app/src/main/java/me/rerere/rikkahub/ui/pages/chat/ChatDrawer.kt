@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,6 +67,7 @@ import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.InLove
+import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.Robot01
 import me.rerere.hugeicons.stroke.Search01
@@ -79,13 +82,17 @@ import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
+import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.components.ui.UpdateCard
 import me.rerere.rikkahub.ui.components.ui.Tooltip
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
+import com.dokar.sonner.ToastType
 import me.rerere.rikkahub.ui.hooks.rememberIsPlayStoreVersion
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.navigateToMainBot
@@ -117,6 +124,7 @@ fun ChatDrawerContent(
     onOpenWorkspaceHub: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val toaster = LocalToaster.current
     val isPlayStore = rememberIsPlayStoreVersion()
     val activity = context as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
@@ -134,6 +142,7 @@ fun ChatDrawerContent(
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0=进行中, 1=全部任务, 2=例行/定时
     var scratchpadExpanded by rememberSaveable { mutableStateOf(false) }
+    var deleteConfirmTarget by remember { mutableStateOf<TaskSession?>(null) }
 
     val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
     var updateChecksEnabled by remember(updateCheckDisabledUntil) {
@@ -153,7 +162,7 @@ fun ChatDrawerContent(
 
     val boundWorkspace = remember(workspaces, settings.assistantId) {
         val id = settings.getCurrentAssistant().workspaceId?.toString()
-        workspaces.firstOrNull { it.id == id } ?: workspaces.firstOrNull()
+        if (id == null) null else workspaces.firstOrNull { it.id == id }
     }
     val workspaceReady = boundWorkspace?.shellStatus == WorkspaceShellStatus.READY.name
     val awaitingTasks = remember(activeTasks, pendingEscalations) {
@@ -161,6 +170,7 @@ fun ChatDrawerContent(
     }
     val isInMainBot = current.id == MAIN_BOT_CONVERSATION_ID
     val botDisplayName = settings.botName.ifBlank { "Rikka" }
+    val currentModelName = settings.getCurrentChatModel()?.displayName
 
     ModalDrawerSheet(
         modifier = Modifier.width(320.dp),
@@ -219,20 +229,11 @@ fun ChatDrawerContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Robot01,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
+                        UIAvatar(
+                            name = botDisplayName,
+                            value = settings.getCurrentAssistant().avatar,
+                            modifier = Modifier.size(38.dp),
+                        )
                         Column(modifier = Modifier.weight(1f)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -250,7 +251,7 @@ fun ChatDrawerContent(
                                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
                                 ) {
                                     Text(
-                                        text = "主脑",
+                                        text = "主会话",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -258,10 +259,10 @@ fun ChatDrawerContent(
                                 }
                             }
                             Text(
-                                text = if (activeTasks.isNotEmpty()) {
-                                    "${activeTasks.size} 个任务执行中 · 统一长期记忆"
-                                } else {
-                                    "随时待命 · 统一记忆与任务编排"
+                                text = when {
+                                    activeTasks.isNotEmpty() -> "${activeTasks.size} 个后台任务运行中"
+                                    !currentModelName.isNullOrBlank() -> currentModelName
+                                    else -> "暂无运行中的任务"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -298,8 +299,12 @@ fun ChatDrawerContent(
             ) {
                 DrawerStatusCapsule(
                     modifier = Modifier.weight(1f),
-                    title = "Workspace",
-                    subtitle = if (workspaceReady) "就绪" else "待初始化",
+                    title = "工作区",
+                    subtitle = when {
+                        boundWorkspace == null -> "未绑定"
+                        workspaceReady -> "就绪"
+                        else -> "待配置"
+                    },
                     dotColor = if (workspaceReady) Color(0xFF22C55E) else Color(0xFFF59E0B),
                     onClick = {
                         onCloseDrawer()
@@ -336,7 +341,7 @@ fun ChatDrawerContent(
                 )
             }
 
-            // 3. Pinned Amber Pending Escalation Alert
+            // 3. Pinned Pending Escalation Alert (M3 tertiaryContainer for light/dark readability)
             if (awaitingTasks.isNotEmpty()) {
                 val topTask = awaitingTasks.first()
                 Surface(
@@ -345,10 +350,15 @@ fun ChatDrawerContent(
                         navController.navigate(Screen.TaskDetail(topTask.conversationId.toString()))
                     },
                     shape = RoundedCornerShape(14.dp),
-                    color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f), RoundedCornerShape(14.dp)),
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f),
+                            RoundedCornerShape(14.dp),
+                        ),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -358,7 +368,7 @@ fun ChatDrawerContent(
                         Icon(
                             imageVector = HugeIcons.Alert01,
                             contentDescription = null,
-                            tint = Color(0xFFD97706),
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.size(18.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -366,13 +376,14 @@ fun ChatDrawerContent(
                                 text = "待你处理 (${awaitingTasks.size})",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFFB45309),
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
                             Text(
                                 text = topTask.pendingEscalation?.question?.takeIf { it.isNotBlank() }
                                     ?: topTask.pendingEscalation?.blockingReason?.takeIf { it.isNotBlank() }
-                                    ?: topTask.title.ifBlank { "子任务等待决策或授权" },
+                                    ?: topTask.title.ifBlank { "后台任务等待你的决策或授权" },
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.9f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -380,7 +391,7 @@ fun ChatDrawerContent(
                         Icon(
                             imageVector = HugeIcons.ArrowRight01,
                             contentDescription = null,
-                            tint = Color(0xFFD97706),
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -482,7 +493,7 @@ fun ChatDrawerContent(
                                     },
                                     onCancelOrDelete = {
                                         if (task.status.isTerminal) {
-                                            drawerVm.deleteTaskSession(task.conversationId)
+                                            deleteConfirmTarget = task
                                         } else {
                                             drawerVm.cancelTask(task.conversationId)
                                         }
@@ -513,7 +524,11 @@ fun ChatDrawerContent(
                                 items(scheduledJobs, key = { "job_${it.id}" }) { job ->
                                     DrawerScheduledJobRow(
                                         job = job,
-                                        onToggle = { drawerVm.toggleScheduledJob(job, it) },
+                                        onToggle = { enabled ->
+                                            drawerVm.toggleScheduledJob(job, enabled) {
+                                                toaster.show("更新定时调度失败，请前往例行页重试", type = ToastType.Error)
+                                            }
+                                        },
                                         onClick = {
                                             onCloseDrawer()
                                             navController.navigate(Screen.ScheduledJobDetail(job.id))
@@ -627,6 +642,7 @@ fun ChatDrawerContent(
                                 )
                             } else {
                                 scratchpads.take(5).forEach { pad ->
+                                    var padMenuExpanded by remember(pad.conversationId) { mutableStateOf(false) }
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -642,9 +658,9 @@ fun ChatDrawerContent(
                                                 onCloseDrawer()
                                                 navigateToChatPage(navController, pad.conversationId)
                                             }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                            .padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
                                         Text(
                                             text = pad.title.ifBlank { "临时对话" },
@@ -653,14 +669,63 @@ fun ChatDrawerContent(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        Icon(
-                                            imageVector = HugeIcons.Delete01,
-                                            contentDescription = "删除",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                            modifier = Modifier
-                                                .size(15.dp)
-                                                .clickable { drawerVm.deleteTaskSession(pad.conversationId) },
-                                        )
+                                        Box {
+                                            IconButton(
+                                                onClick = { padMenuExpanded = true },
+                                                modifier = Modifier.size(32.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = HugeIcons.MoreVertical,
+                                                    contentDescription = "更多操作",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = padMenuExpanded,
+                                                onDismissRequest = { padMenuExpanded = false },
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("打开对话") },
+                                                    onClick = {
+                                                        padMenuExpanded = false
+                                                        onCloseDrawer()
+                                                        navigateToChatPage(navController, pad.conversationId)
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            "删除",
+                                                            color = MaterialTheme.colorScheme.error,
+                                                        )
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            HugeIcons.Delete01,
+                                                            null,
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        padMenuExpanded = false
+                                                        deleteConfirmTarget = pad
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (scratchpads.size > 5) {
+                                    TextButton(
+                                        onClick = {
+                                            onCloseDrawer()
+                                            navController.navigate(Screen.History)
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("查看全部 ${scratchpads.size} 条临时对话")
                                     }
                                 }
                             }
@@ -749,6 +814,38 @@ fun ChatDrawerContent(
             },
             dismissButton = {
                 TextButton(onClick = { drawerVm.dismissRenameConversation() }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    deleteConfirmTarget?.let { target ->
+        val isScratchpad = target.sessionKind == me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            title = { Text(if (isScratchpad) "删除临时对话？" else "删除任务记录？") },
+            text = {
+                Text(
+                    if (isScratchpad) {
+                        "将永久删除「${target.title.ifBlank { "临时对话" }}」及其聊天记录，操作不可恢复。"
+                    } else {
+                        "将永久删除任务「${target.title.ifBlank { "未命名任务" }}」及其执行过程和产物，操作不可恢复。"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteConfirmTarget = null
+                        drawerVm.deleteTaskSession(target.conversationId)
+                    },
+                ) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTarget = null }) {
                     Text(stringResource(R.string.cancel))
                 }
             },
@@ -885,20 +982,55 @@ private fun DrawerTaskRow(
                 ) {
                     Text(
                         text = tierLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
-                IconButton(
-                    onClick = onCancelOrDelete,
-                    modifier = Modifier.size(22.dp),
-                ) {
-                    Icon(
-                        imageVector = if (task.status.isTerminal) HugeIcons.Delete01 else HugeIcons.Cancel01,
-                        contentDescription = if (task.status.isTerminal) "删除" else "停止",
-                        modifier = Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                var menuExpanded by remember(task.conversationId) { mutableStateOf(false) }
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.MoreVertical,
+                            contentDescription = "任务操作",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("查看详情") },
+                            onClick = {
+                                menuExpanded = false
+                                onClick()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (task.status.isTerminal) "删除记录" else "停止任务",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (task.status.isTerminal) HugeIcons.Delete01 else HugeIcons.Cancel01,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onCancelOrDelete()
+                            },
+                        )
+                    }
                 }
             }
             if (!task.summary.isNullOrBlank()) {
@@ -917,12 +1049,12 @@ private fun DrawerTaskRow(
             ) {
                 Text(
                     text = "$statusLabel · $triggerLabel · ${task.tripCount}/${task.maxTrips}步",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    style = MaterialTheme.typography.labelSmall,
                     color = statusColor,
                 )
                 Text(
                     text = timeStr,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

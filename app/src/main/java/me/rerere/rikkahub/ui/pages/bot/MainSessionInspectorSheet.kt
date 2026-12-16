@@ -18,9 +18,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -67,6 +68,7 @@ import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Book01
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
 import me.rerere.hugeicons.stroke.Settings03
@@ -78,6 +80,7 @@ import me.rerere.rikkahub.data.bot.MemoryCategory
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getCompactionContextLength
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.model.Conversation
@@ -102,6 +105,7 @@ import org.koin.compose.koinInject
 fun MainSessionInspectorSheet(
     conversation: Conversation,
     settings: Settings,
+    isMainBot: Boolean = true,
     onCompressNow: () -> Unit,
     onDismissRequest: () -> Unit,
 ) {
@@ -138,7 +142,7 @@ fun MainSessionInspectorSheet(
     val estimatedActiveTokens = remember(conversation.messageNodes, compaction) {
         val activeCompaction = compaction
         val allMessages = conversation.currentMessages
-        if (activeCompaction == null) {
+        if (activeCompaction == null || !activeCompaction.hasActiveSummary) {
             ContextBudgetPlanner.estimateInputTokens(allMessages)
         } else {
             val tailIndex = activeCompaction.tailStartNodeId?.let { tailId ->
@@ -154,6 +158,7 @@ fun MainSessionInspectorSheet(
 
     var selectedCategory by remember { mutableStateOf<MemoryCategory?>(null) }
     var showAddMemoryDialog by remember { mutableStateOf(false) }
+    var editingMemory by remember { mutableStateOf<AssistantMemory?>(null) }
 
     val sortedMemories = remember(memories, selectedCategory) {
         memories
@@ -179,393 +184,408 @@ fun MainSessionInspectorSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         ),
     ) {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.86f)
-                .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState()),
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // Sheet Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.AiBrain01,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "主会话检查器",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+            item(key = "header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.AiBrain01,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp),
                     )
-                    Text(
-                        text = "${conversation.messageNodes.size} 条对话节点 · ${activeTasks.size} 个活跃后台任务",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isMainBot) "对话上下文与长期笔记" else "本次临时对话上下文",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (isMainBot) {
+                                "${conversation.messageNodes.size} 条消息 · ${activeTasks.size} 个运行中的任务"
+                            } else {
+                                "${conversation.messageNodes.size} 条消息 · 独立会话，不读写全局长期笔记"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
-            // Section 1: Context & 4-Tier Compaction
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CustomColors.cardColorsOnSurfaceContainer,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+            // Section 1: Context & Auto Compaction
+            item(key = "compaction_card") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CustomColors.cardColorsOnSurfaceContainer,
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Icon(
-                                imageVector = HugeIcons.Sparkles,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Sparkles,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "上下文容量与自动整理",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                             Text(
-                                text = "上下文与无感压缩",
-                                style = MaterialTheme.typography.titleSmall,
+                                text = "${formatTokenCount(estimatedActiveTokens.toLong())} / ${formatTokenCount(effectiveContextLength.toLong())} ($utilizationPercent%)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = progressColor,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
-                        Text(
-                            text = "${formatTokenCount(estimatedActiveTokens.toLong())} / ${formatTokenCount(effectiveContextLength.toLong())} ($utilizationPercent%)",
-                            style = MaterialTheme.typography.labelMedium,
+
+                        LinearProgressIndicator(
+                            progress = { utilization },
+                            modifier = Modifier.fillMaxWidth(),
                             color = progressColor,
-                            fontWeight = FontWeight.SemiBold,
                         )
-                    }
 
-                    LinearProgressIndicator(
-                        progress = { utilization },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = progressColor,
-                    )
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        InspectorMetricPill(
-                            text = "微压缩节省 ${formatTokenCount((microMetric?.savedTokensEstimate ?: 0).toLong())} tok",
-                            highlighted = (microMetric?.savedTokensEstimate ?: 0) > 0,
-                        )
-                        InspectorMetricPill(
-                            text = "已裁剪 ${microMetric?.prunedToolCount ?: 0} 个工具载荷",
-                            highlighted = (microMetric?.prunedToolCount ?: 0) > 0,
-                        )
-                        val shadowReady = !compaction?.pendingSummary.isNullOrBlank()
-                        InspectorMetricPill(
-                            text = if (shadowReady) "后台预压缩：已就绪" else "后台预压缩：待机",
-                            highlighted = shadowReady,
-                        )
-                    }
-
-                    val activeSummary = compaction?.summary?.takeIf { it.isNotBlank() }
-                    if (activeSummary != null) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { summaryExpanded = !summaryExpanded },
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(
-                                1.dp,
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                            ),
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Column(
+                            InspectorMetricPill(
+                                text = "已自动精简节省 ${formatTokenCount((microMetric?.savedTokensEstimate ?: 0).toLong())} tok",
+                                highlighted = (microMetric?.savedTokensEstimate ?: 0) > 0,
+                            )
+                            InspectorMetricPill(
+                                text = "已精简 ${microMetric?.prunedToolCount ?: 0} 条工具结果（原件可回查）",
+                                highlighted = (microMetric?.prunedToolCount ?: 0) > 0,
+                            )
+                            val shadowReady = compaction?.hasPendingSummary == true
+                            InspectorMetricPill(
+                                text = if (shadowReady) "后台摘要：已就绪" else "后台摘要：待机",
+                                highlighted = shadowReady,
+                            )
+                        }
+
+                        val activeSummary = compaction?.summary?.takeIf { it.isNotBlank() }
+                        if (activeSummary != null) {
+                            Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    .clickable { summaryExpanded = !summaryExpanded },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                ),
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(
-                                        text = "查看当前会话压缩摘要",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                    Icon(
-                                        imageVector = if (summaryExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                AnimatedVisibility(visible = summaryExpanded) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        HorizontalDivider()
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
                                         Text(
-                                            text = activeSummary,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            text = "查看当前会话整理摘要",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.primary,
                                         )
+                                        Icon(
+                                            imageVector = if (summaryExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    AnimatedVisibility(visible = summaryExpanded) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            HorizontalDivider()
+                                            Text(
+                                                text = activeSummary,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        FilledTonalButton(
-                            onClick = {
-                                onCompressNow()
-                                toaster.show("已触发会话整理压缩", type = ToastType.Success)
-                                scope.launch {
-                                    delay(1_500L)
-                                    compactionRefreshTick++
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
                         ) {
-                            Icon(
-                                imageVector = HugeIcons.Clean,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("立即整理压缩")
+                            FilledTonalButton(
+                                onClick = {
+                                    onCompressNow()
+                                    toaster.show("已触发上下文整理", type = ToastType.Success)
+                                    scope.launch {
+                                        delay(1_500L)
+                                        compactionRefreshTick++
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Clean,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("立即整理上下文")
+                            }
                         }
                     }
                 }
             }
 
-            // Section 2: Unified L1 Bot Notes (4 Categories)
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CustomColors.cardColorsOnSurfaceContainer,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
+            // Section 2: Unified Long-Term Notes (only for Main Bot; hidden for isolated Scratchpads)
+            if (isMainBot) {
+                item(key = "notes_header") {
+                    Card(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CustomColors.cardColorsOnSurfaceContainer,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.Book01,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = "长期记忆笔记 (${memories.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = { showAddMemoryDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.Add01,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("新增笔记", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = selectedCategory == null,
+                                    onClick = { selectedCategory = null },
+                                    label = { Text("全部 (${memories.size})") },
+                                )
+                                MemoryCategory.entries.forEach { cat ->
+                                    val count = memories.count { MemoryCategory.fromWire(it.category) == cat }
+                                    FilterChip(
+                                        selected = selectedCategory == cat,
+                                        onClick = { selectedCategory = if (selectedCategory == cat) null else cat },
+                                        label = { Text("${cat.displayLabel()} ($count)") },
+                                    )
+                                }
+                            }
+
+                            if (sortedMemories.isEmpty()) {
+                                val currentCategory = selectedCategory
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (currentCategory == null) {
+                                            "还没有长期记忆笔记，点击右上角即可添加个人偏好或项目背景"
+                                        } else {
+                                            "「${currentCategory.displayLabel()}」分类下暂无笔记"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                items(sortedMemories, key = { "mem_${it.id}" }) { note ->
+                    BotMemoryNoteRow(
+                        memory = note,
+                        onEdit = { editingMemory = note },
+                        onTogglePin = {
+                            scope.launch {
+                                runCatching {
+                                    memoryRepository.updateContent(
+                                        id = note.id,
+                                        content = note.content,
+                                        pinned = !note.pinned,
+                                    )
+                                }
+                            }
+                        },
+                        onDelete = {
+                            scope.launch {
+                                runCatching { memoryRepository.deleteMemory(note.id) }
+                                    .onSuccess { toaster.show("已删除记忆笔记", type = ToastType.Success) }
+                            }
+                        },
+                    )
+                }
+            }
+
+            // Section 3: Model Roster & Capability Summary
+            item(key = "roster_card") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CustomColors.cardColorsOnSurfaceContainer,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = HugeIcons.Book01,
+                                imageVector = HugeIcons.Settings03,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "Bot 长期记忆 (${memories.size})",
+                                text = "模型分工与能力范围",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
-                        FilledTonalButton(
-                            onClick = { showAddMemoryDialog = true },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Add01,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("新增笔记", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        FilterChip(
-                            selected = selectedCategory == null,
-                            onClick = { selectedCategory = null },
-                            label = { Text("全部 (${memories.size})") },
-                        )
-                        MemoryCategory.entries.forEach { cat ->
-                            val count = memories.count { MemoryCategory.fromWire(it.category) == cat }
-                            FilterChip(
-                                selected = selectedCategory == cat,
-                                onClick = { selectedCategory = if (selectedCategory == cat) null else cat },
-                                label = { Text("${cat.displayLabel()} ($count)") },
-                            )
-                        }
-                    }
+                        val activeMainModelId = settings.getCurrentAssistant().chatModelId ?: settings.chatModelId
+                        val mainModelName = settings.findModelById(activeMainModelId)
+                            ?.let { it.displayName.ifBlank { it.modelId } } ?: "未配置"
+                        val fastModelName = settings.findModelById(settings.fastModelId)
+                            ?.let { it.displayName.ifBlank { it.modelId } } ?: "跟随主力模型"
+                        val deepModelName = settings.findModelById(settings.deepModelId)
+                            ?.let { it.displayName.ifBlank { it.modelId } } ?: "跟随主力模型"
 
-                    if (sortedMemories.isEmpty()) {
-                        val currentCategory = selectedCategory
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 16.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                        ModelRosterRow(tierLabel = "主力模型", modelName = mainModelName)
+                        ModelRosterRow(tierLabel = "轻量模型", modelName = fastModelName)
+                        ModelRosterRow(tierLabel = "深度模型", modelName = deepModelName)
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = if (currentCategory == null) {
-                                    "尚无 Bot 长期记忆，点击右上角添加偏好或项目笔记"
-                                } else {
-                                    "「${currentCategory.displayLabel()}」分类下暂无笔记"
-                                },
+                                text = "已开启能力包：${settings.enabledCapabilityPacks.size} / ${CapabilityPack.entries.size}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            sortedMemories.forEach { note ->
-                                BotMemoryNoteRow(
-                                    memory = note,
-                                    onTogglePin = {
-                                        scope.launch {
-                                            runCatching {
-                                                memoryRepository.updateContent(
-                                                    id = note.id,
-                                                    content = note.content,
-                                                    pinned = !note.pinned,
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onDelete = {
-                                        scope.launch {
-                                            runCatching { memoryRepository.deleteMemory(note.id) }
-                                                .onSuccess { toaster.show("已删除记忆笔记", type = ToastType.Success) }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Section 3: Model Roster & Capability Summary
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CustomColors.cardColorsOnSurfaceContainer,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Settings03,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = "主脑模型池与能力摘要",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-
-                    val mainModelName = settings.findModelById(settings.chatModelId)
-                        ?.let { it.displayName.ifBlank { it.modelId } } ?: "未配置"
-                    val fastModelName = settings.findModelById(settings.fastModelId)
-                        ?.let { it.displayName.ifBlank { it.modelId } } ?: "跟随主脑"
-                    val deepModelName = settings.findModelById(settings.deepModelId)
-                        ?.let { it.displayName.ifBlank { it.modelId } } ?: "跟随主脑"
-
-                    ModelRosterRow(tierLabel = "主脑 (Main)", modelName = mainModelName)
-                    ModelRosterRow(tierLabel = "轻量 (Fast)", modelName = fastModelName)
-                    ModelRosterRow(tierLabel = "深度 (Deep)", modelName = deepModelName)
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "已开启能力包：${settings.enabledCapabilityPacks.size} / ${CapabilityPack.entries.size}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (settings.enabledCapabilityPacks.isNotEmpty()) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                settings.enabledCapabilityPacks.forEach { pack ->
-                                    CapabilityPackPill(pack = pack)
+                            if (settings.enabledCapabilityPacks.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    settings.enabledCapabilityPacks.forEach { pack ->
+                                        CapabilityPackPill(pack = pack)
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                onDismissRequest()
-                                navController.navigate(Screen.SettingModels)
-                            },
-                            modifier = Modifier.weight(1f),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text("模型池设置", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                onDismissRequest()
-                                navController.navigate(Screen.SettingCapabilities)
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("能力与权限", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            OutlinedButton(
+                                onClick = {
+                                    onDismissRequest()
+                                    navController.navigate(Screen.SettingModels)
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("模型与压缩", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onDismissRequest()
+                                    navController.navigate(Screen.SettingCapabilities)
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("能力与权限", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                 }
             }
-
-            Spacer(Modifier.height(20.dp))
         }
     }
 
     if (showAddMemoryDialog) {
         AddBotMemoryDialog(
+            dialogTitle = "新增长期记忆笔记",
             initialCategory = selectedCategory ?: MemoryCategory.PREFERENCES,
+            initialContent = "",
+            initialPinned = false,
             onDismiss = { showAddMemoryDialog = false },
             onSave = { category, content, pinned ->
                 showAddMemoryDialog = false
@@ -578,9 +598,36 @@ fun MainSessionInspectorSheet(
                             pinned = pinned,
                         )
                     }.onSuccess {
-                        toaster.show("已保存 Bot 长期记忆", type = ToastType.Success)
+                        toaster.show("已保存记忆笔记", type = ToastType.Success)
                     }.onFailure { err ->
                         toaster.show(err.message ?: "保存失败", type = ToastType.Error)
+                    }
+                }
+            },
+        )
+    }
+
+    editingMemory?.let { target ->
+        AddBotMemoryDialog(
+            dialogTitle = "编辑长期记忆笔记",
+            initialCategory = MemoryCategory.fromWire(target.category),
+            initialContent = target.content,
+            initialPinned = target.pinned,
+            onDismiss = { editingMemory = null },
+            onSave = { category, content, pinned ->
+                editingMemory = null
+                scope.launch {
+                    runCatching {
+                        memoryRepository.updateContent(
+                            id = target.id,
+                            content = content,
+                            category = category.wire,
+                            pinned = pinned,
+                        )
+                    }.onSuccess {
+                        toaster.show("已更新记忆笔记", type = ToastType.Success)
+                    }.onFailure { err ->
+                        toaster.show(err.message ?: "更新失败", type = ToastType.Error)
                     }
                 }
             },
@@ -617,6 +664,7 @@ private fun InspectorMetricPill(
 @Composable
 private fun BotMemoryNoteRow(
     memory: AssistantMemory,
+    onEdit: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -672,6 +720,17 @@ private fun BotMemoryNoteRow(
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(
+                onClick = onEdit,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.PencilEdit01,
+                    contentDescription = "编辑",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp),
                 )
             }
             IconButton(
@@ -734,17 +793,20 @@ private fun ModelRosterRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddBotMemoryDialog(
+    dialogTitle: String = "新增长期记忆笔记",
     initialCategory: MemoryCategory,
+    initialContent: String = "",
+    initialPinned: Boolean = false,
     onDismiss: () -> Unit,
     onSave: (MemoryCategory, String, Boolean) -> Unit,
 ) {
-    var category by remember { mutableStateOf(initialCategory) }
-    var content by remember { mutableStateOf("") }
-    var pinned by remember { mutableStateOf(false) }
+    var category by remember(initialCategory, initialContent) { mutableStateOf(initialCategory) }
+    var content by remember(initialContent) { mutableStateOf(initialContent) }
+    var pinned by remember(initialPinned) { mutableStateOf(initialPinned) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("新增 Bot 长期记忆") },
+        title = { Text(dialogTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 FlowRow(

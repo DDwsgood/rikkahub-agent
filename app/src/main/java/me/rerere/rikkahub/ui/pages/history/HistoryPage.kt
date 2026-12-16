@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -66,6 +67,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
     var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     val conversations by vm.conversations.collectAsStateWithLifecycle()
+    val showAllHistory by vm.showAllHistory.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
@@ -107,6 +109,23 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
             contentPadding = contentPadding + PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item(key = "history_scope_filter") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = showAllHistory,
+                        onClick = { vm.setShowAllHistory(true) },
+                        label = { Text("全部历史会话") },
+                    )
+                    FilterChip(
+                        selected = !showAllHistory,
+                        onClick = { vm.setShowAllHistory(false) },
+                        label = { Text("当前默认归属") },
+                    )
+                }
+            }
             items(conversations, key = { it.id }) { conversation ->
                 SwipeableConversationItem(
                     conversation = conversation,

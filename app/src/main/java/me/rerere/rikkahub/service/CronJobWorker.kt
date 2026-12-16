@@ -222,9 +222,9 @@ internal fun formatCronMainBotBriefing(
 ): String {
     val isSuccess = outcome.trim().equals("success", ignoreCase = true)
     val header = if (isSuccess) {
-        "📌 [定时任务简报] $jobName"
+        "[定时任务简报] $jobName"
     } else {
-        "⚠️ [定时任务失败] $jobName ($outcome)"
+        "[定时任务失败] $jobName ($outcome)"
     }
     val cleanedBody = summary.trim()
         .replace(Regex("""^(\[BRIEFING\]|\[重要\])\s*""", RegexOption.IGNORE_CASE), "")
@@ -503,7 +503,7 @@ class CronJobWorker(
             val (outcome, errorMessage, convIdMaybe) = when (job.mode) {
                 "llm"    -> runLlm(job, ledgerId)
                 "direct" -> {
-                    val (o, e, summaries) = runDirectWithSummaries(job)
+                    val (o, e, summaries) = runDirectWithSummaries(job, ledgerId)
                     directStepSummaries = summaries
                     Triple(o, e, null)
                 }
@@ -883,6 +883,15 @@ class CronJobWorker(
         conversationRepo.insertConversation(conv)
 
         val loadedSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
+        val jobAssistant = loadedSettings?.findAssistantById(assistantUuid)
+        // P0-03: Derive conservative packs from the job's own assistant config intersected with global
+        // settings — NEVER silently widen legacy scheduled jobs to all enabledCapabilityPacks.
+        val conservativePacks = if (loadedSettings != null && jobAssistant != null) {
+            CapabilityPackCatalog.migrateLegacyLocalTools(jobAssistant.localTools) intersect
+                loadedSettings.enabledCapabilityPacks
+        } else {
+            setOf(CapabilityPack.WORKSPACE) intersect (loadedSettings?.enabledCapabilityPacks ?: emptySet())
+        }
         val now = System.currentTimeMillis()
         val runningSession = buildCronTaskSession(
             conversationId = conv.id,
@@ -891,7 +900,7 @@ class CronJobWorker(
             resolvedModelId = loadedSettings?.let {
                 CapabilityPackCatalog.resolveModelId(it, ModelTier.BALANCED)
             },
-            grantedPacks = loadedSettings?.enabledCapabilityPacks ?: emptySet(),
+            grantedPacks = conservativePacks,
             nowMs = now,
         )
         runCatching { taskSessionRepo.upsert(runningSession) }
@@ -900,39 +909,38 @@ class CronJobWorker(
         chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
         HeadlessConversations.mark(conv.id)
         try {
-            val turn = chatService.startMessageTurn(conv.id, listOf(UIMessagePart.Text(prompt)))
+            val turn = chatService.startMessageTurn(
+                conversationId = conv.id,
+                content = listOf(UIMessagePart.Text(prompt)),
+                origin = ChatService.TurnOrigin.CRON,
+            )
             val result = awaitLlmTurn(turn)
             val doneAtMs = System.currentTimeMillis()
-            return if (result.success) {
+            // P1-14: Reload latest persisted TaskSession so live progress counters (tripCount/tokens)
+            // and explicit `task_report(status="failed")` are preserved instead of overwritten.
+            val latestSession = runCatching { taskSessionRepo.getById(conv.id) }.getOrNull() ?: runningSession
+            val reportedFailed = latestSession.status == TaskSessionStatus.FAILED
+            return if (result.success && !reportedFailed) {
                 val replyText = extractLlmAssistantReply(conv.id)
-                val conciseSummary = replyText.ifBlank { "Scheduled job completed" }.take(1000)
+                val conciseSummary = latestSession.summary?.takeIf { it.isNotBlank() }
+                    ?: replyText.ifBlank { "定时任务已完成" }.take(1000)
                 runCatching {
-                    taskSessionRepo.upsert(
-                        runningSession.copy(
-                            status = TaskSessionStatus.SUCCEEDED,
-                            summary = conciseSummary,
-                            updatedAtMs = doneAtMs,
-                            finishedAtMs = doneAtMs,
-                        ),
-                    )
+                    taskSessionRepo.markFinished(conv.id, TaskSessionStatus.SUCCEEDED, conciseSummary)
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize succeeded TaskSession for ${job.id}", it) }
                 maybePostCronBriefingToMainBot(
                     jobName = job.name,
                     outcome = "success",
-                    summary = replyText,
+                    summary = conciseSummary,
                 )
                 Triple("success", null, conv.id)
             } else {
-                val errMsg = result.errorMessage ?: "llm send failed"
+                val errMsg = if (reportedFailed) {
+                    latestSession.summary?.takeIf { it.isNotBlank() } ?: "任务主动报告失败"
+                } else {
+                    result.errorMessage ?: "llm send failed"
+                }
                 runCatching {
-                    taskSessionRepo.upsert(
-                        runningSession.copy(
-                            status = TaskSessionStatus.FAILED,
-                            summary = errMsg.take(1000),
-                            updatedAtMs = doneAtMs,
-                            finishedAtMs = doneAtMs,
-                        ),
-                    )
+                    taskSessionRepo.markFinished(conv.id, TaskSessionStatus.FAILED, errMsg.take(1000))
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize failed TaskSession for ${job.id}", it) }
                 maybePostCronBriefingToMainBot(
                     jobName = job.name,
@@ -942,34 +950,16 @@ class CronJobWorker(
                 Triple("failed", errMsg, conv.id)
             }
         } catch (c: CancellationException) {
-            // WorkManager cancellation (deadline, replacement, system preemption) must
-            // retain its structured-concurrency semantics so the work can be replayed.
             withContext(NonCancellable) {
-                val cancelledAtMs = System.currentTimeMillis()
                 runCatching {
-                    taskSessionRepo.upsert(
-                        runningSession.copy(
-                            status = TaskSessionStatus.CANCELLED,
-                            summary = "Cancelled",
-                            updatedAtMs = cancelledAtMs,
-                            finishedAtMs = cancelledAtMs,
-                        ),
-                    )
+                    taskSessionRepo.markFinished(conv.id, TaskSessionStatus.CANCELLED, "定时任务已取消")
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize cancelled TaskSession for ${job.id}", it) }
             }
             throw c
         } catch (t: Throwable) {
             val errMsg = "${t::class.simpleName}: ${t.message.orEmpty()}"
-            val failedAtMs = System.currentTimeMillis()
             runCatching {
-                taskSessionRepo.upsert(
-                    runningSession.copy(
-                        status = TaskSessionStatus.FAILED,
-                        summary = errMsg.take(1000),
-                        updatedAtMs = failedAtMs,
-                        finishedAtMs = failedAtMs,
-                    ),
-                )
+                taskSessionRepo.markFinished(conv.id, TaskSessionStatus.FAILED, errMsg.take(1000))
             }.onFailure { Log.w(TAG, "runLlm: failed to finalize exception TaskSession for ${job.id}", it) }
             maybePostCronBriefingToMainBot(
                 jobName = job.name,
@@ -1040,7 +1030,10 @@ class CronJobWorker(
         }
     }
 
-    private suspend fun runDirectWithSummaries(job: ScheduledJobEntity): Triple<String, String?, List<String>> {
+    private suspend fun runDirectWithSummaries(
+        job: ScheduledJobEntity,
+        ledgerId: String? = null,
+    ): Triple<String, String?, List<String>> {
         val actionsJson = job.actionsJson ?: return Triple("failed", "missing_actions_for_direct_mode", emptyList())
         val parsed = DirectModeActionRunner.parse(actionsJson).getOrElse {
             return Triple("failed", "actions_parse:${(it as? DirectModeActionRunner.ParseError)?.code ?: it.message}", emptyList())
@@ -1050,6 +1043,20 @@ class CronJobWorker(
         val settings = settingsStore.awaitLoadedSettings()
         val assistant = settings.findAssistantById(assistantUuid)
             ?: return Triple("failed", "assistant_not_found", emptyList())
+        // P1-11: Track direct-mode scheduled job runs in `task_sessions` too so they appear in the feed.
+        val directTaskId = Uuid.random()
+        runCatching {
+            taskSessionRepo.upsert(
+                buildCronTaskSession(
+                    conversationId = directTaskId,
+                    jobName = job.name,
+                    ledgerId = ledgerId,
+                    resolvedModelId = null,
+                    grantedPacks = emptySet(),
+                    nowMs = System.currentTimeMillis(),
+                )
+            )
+        }
         val tools = localTools.getTools(
             assistant.localTools,
             me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
@@ -1060,6 +1067,9 @@ class CronJobWorker(
             ),
         )
         val seq = directRunner.run(parsed, tools)
+        val finalStatus = if (seq.finalOutcome == "success") TaskSessionStatus.SUCCEEDED else TaskSessionStatus.FAILED
+        val directSummary = (seq.stepSummaries.joinToString("\n").ifBlank { seq.errorMessage ?: "直接模式执行完成" }).take(1000)
+        runCatching { taskSessionRepo.markFinished(directTaskId, finalStatus, directSummary) }
         return Triple(seq.finalOutcome, seq.errorMessage, seq.stepSummaries)
     }
 

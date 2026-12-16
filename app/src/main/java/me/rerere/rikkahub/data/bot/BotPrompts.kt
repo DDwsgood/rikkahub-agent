@@ -23,36 +23,61 @@ object BotPrompts {
         RegexOption.IGNORE_CASE,
     )
 
+    const val DEFAULT_MEMORY_PROMPT_MAX_CHARS = 4_500
+
     /**
      * Formats L1 Bot Notes grouped into the four canonical categories
-     * (`preferences`, `projects`, `routines`, `decisions`), placing pinned items first
+     * (`preferences`, `projects`, `routines`, `decisions`), placing pinned items first,
+     * enforcing [maxChars] (~1.5k tokens) so unbounded notes never bloat the prompt prefix,
      * and exposing numeric IDs for `memory_tool` edits, merges, and deletions.
      */
-    fun buildCategorizedMemoryPrompt(memories: List<AssistantMemory>): String {
+    fun buildCategorizedMemoryPrompt(
+        memories: List<AssistantMemory>,
+        maxChars: Int = DEFAULT_MEMORY_PROMPT_MAX_CHARS,
+    ): String {
         if (memories.isEmpty()) return ""
-        val grouped = memories.groupBy { MemoryCategory.fromWire(it.category) }
-        return buildString {
+        val budget = maxChars.coerceAtLeast(256)
+        // Prioritize pinned notes globally, then newest updatedAtMs, then lowest id.
+        val prioritized = memories.sortedWith(
+            compareByDescending<AssistantMemory> { it.pinned }
+                .thenByDescending { it.updatedAtMs }
+                .thenBy { it.id },
+        )
+        val header = buildString {
             appendLine("<bot_notes>")
             appendLine(
                 "Long-term L1 Bot Notes (managed exclusively by the Main Bot via `memory_tool`; " +
                     "categories: preferences | projects | routines | decisions). " +
                     "Reference naturally; use `id` when editing, merging, or deleting.",
             )
+        }
+        val footerReserve = 120
+        val selected = mutableListOf<AssistantMemory>()
+        var usedChars = header.length + footerReserve
+        for (memory in prioritized) {
+            val lineLen = memory.content.trim().length + 32
+            if (selected.isNotEmpty() && usedChars + lineLen > budget) break
+            selected += memory
+            usedChars += lineLen
+        }
+        val omittedCount = (prioritized.size - selected.size).coerceAtLeast(0)
+        val grouped = selected.groupBy { MemoryCategory.fromWire(it.category) }
+        return buildString {
+            append(header)
             MemoryCategory.entries.forEach { category ->
                 val items = grouped[category].orEmpty()
                 if (items.isEmpty()) return@forEach
-                val sorted = items.sortedWith(
-                    compareByDescending<AssistantMemory> { it.pinned }
-                        .thenByDescending { it.updatedAtMs }
-                        .thenBy { it.id },
-                )
                 appendLine()
                 appendLine("### ${category.wire}")
-                sorted.forEach { memory ->
+                items.forEach { memory ->
                     val normalizedContent = memory.content.trim().replace(Regex("""\s*\n\s*"""), " ")
                     val pinTag = if (memory.pinned) " [pinned]" else ""
                     appendLine("- [id=${memory.id}]$pinTag $normalizedContent")
                 }
+            }
+            if (omittedCount > 0) {
+                appendLine()
+                appendLine("... (+$omittedCount older notes omitted to fit prompt budget; call `memory_recall` to search them)")
             }
             append("</bot_notes>")
         }
@@ -142,6 +167,12 @@ object BotPrompts {
             "- Organize notes into `preferences`, `projects`, `routines`, and `decisions`. Edit or merge " +
                 "existing notes by `id` rather than duplicating. Vet worker `suggested_memories` before saving " +
                 "and discard ephemeral task details. Never store secrets, credentials, tokens, or sensitive personal data.",
+        )
+        appendLine()
+        appendLine(
+            "- **Original History Recall**: If older tool outputs were pruned as `[MicroCompacted ... ref=\"mc:...\"]` " +
+                "or earlier turns were compacted into a summary, call `conversation_history(record_id=\"mc:...\")` " +
+                "or `conversation_history(mode=\"compacted\")` to read the exact unmodified record from the database.",
         )
         appendLine()
         appendLine("# Presentation: Layer 1 Rich UI & `<artifact id=\"...\" />` References")

@@ -256,4 +256,35 @@ object ToolApprovalDefaults {
      */
     fun requiresApproval(toolName: String): Boolean =
         toolName in ALWAYS_ASK || toolName.startsWith("mcp__")
+
+    /**
+     * Parameter-aware approval check (P1-09). Enforces that `web_fetch` is only auto-allowed as
+     * a baseline read when doing a body-less GET/HEAD without sensitive auth headers; POST/body
+     * or auth-header requests ALWAYS require approval in MANUAL, AUTO_REVIEW, and CodeMode.
+     */
+    fun requiresApproval(toolName: String, args: kotlinx.serialization.json.JsonObject?): Boolean {
+        if (toolName == "web_fetch") {
+            if (args == null) return false
+            val method = (args["method"] as? kotlinx.serialization.json.JsonPrimitive)
+                ?.takeIf { it.isString }?.content?.trim()?.uppercase()
+            if (method != null && method.isNotEmpty() && method != "GET" && method != "HEAD") {
+                return true
+            }
+            val body = (args["body"] as? kotlinx.serialization.json.JsonPrimitive)
+                ?.takeIf { it.isString }?.content
+            if (!body.isNullOrBlank()) return true
+            val headers = args["headers"] as? kotlinx.serialization.json.JsonObject
+            if (headers != null && headers.keys.any { k ->
+                    k.equals("authorization", ignoreCase = true) ||
+                        k.equals("cookie", ignoreCase = true) ||
+                        k.contains("api-key", ignoreCase = true) ||
+                        k.contains("token", ignoreCase = true)
+                }
+            ) {
+                return true
+            }
+            return false
+        }
+        return requiresApproval(toolName)
+    }
 }

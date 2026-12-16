@@ -16,7 +16,17 @@ data class CompactedMessageView(
     val rawTailStartIndex: Int,
     /** Present only for the request that created a new automatic compaction. */
     val newlyCreatedAutoCompaction: ConversationCompaction? = null,
-)
+    /**
+     * IDs of historical messages modified only inside the request view by [MicroCompact]
+     * (stripped reasoning or pruned verbose tool payloads). [ContextCompactionView.mergeGeneratedMessages]
+     * strictly refuses to overwrite any message in this set so authoritative Room history stays intact.
+     */
+    val microCompactedMessageIds: Set<Uuid> = emptySet(),
+) {
+    /** True only when [compaction] carries a promoted non-blank summary prepended to [messages]. */
+    val hasActiveSummary: Boolean
+        get() = compaction?.hasActiveSummary == true
+}
 
 object ContextCompactionView {
     /**
@@ -27,20 +37,35 @@ object ContextCompactionView {
      * - and so the whole request prefix - would change on every request, defeating provider
      * prompt caching after compaction (RC3).
      */
-    internal fun summaryMessage(compaction: ConversationCompaction): UIMessage =
-        UIMessage.user(compaction.summary).copy(
+    internal fun summaryMessage(compaction: ConversationCompaction): UIMessage {
+        val body = buildString {
+            append(compaction.summary.trimEnd())
+            append("\n\n[CompactedHistory compacted_through_node=\"")
+            append(compaction.sourceEndNodeId)
+            append("\" | Call conversation_history(mode=\"compacted\", before_node_id=\"")
+            append(compaction.sourceEndNodeId)
+            append("\") to inspect original messages before this summary]")
+        }
+        return UIMessage.user(body).copy(
             createdAt = compaction.createdAt.toKotlinInstant()
                 .toLocalDateTime(TimeZone.currentSystemDefault()),
             // sourceEndNodeId is a MessageNode id, never a message id, so reusing it as this
             // synthetic message's id cannot collide with a real message's id.
             id = compaction.sourceEndNodeId,
         )
+    }
 
     fun build(
         conversation: Conversation,
         compaction: ConversationCompaction?,
     ): CompactedMessageView {
         if (compaction == null) return rawView(conversation)
+        // A pending-only shadow checkpoint (`summary.isBlank()`) has NOT been promoted yet.
+        // Keep the full raw message list visible and preserve `compaction` metadata so
+        // ShadowCompactor.tryAtomicSwap can evaluate thresholds against real raw tokens.
+        if (!compaction.hasActiveSummary) {
+            return rawView(conversation).copy(compaction = compaction)
+        }
 
         val sourceEndIndex = conversation.messageNodes.indexOfFirst {
             it.id == compaction.sourceEndNodeId
@@ -81,7 +106,8 @@ object ContextCompactionView {
         endExclusive: Int,
     ): CompactedMessageView? {
         val view = build(conversation, compaction)
-        if (view.compaction == null) return null
+        if (!view.hasActiveSummary) return null
+        val activeCompaction = view.compaction ?: return null
         // rawTailStartIndex > endExclusive means the regenerated node sits inside the compacted
         // prefix; clearCompactionIfPrefixChanged already clears the compaction in that case, so
         // this check is only a defensive fallback.
@@ -89,30 +115,26 @@ object ContextCompactionView {
 
         return view.copy(
             messages = ContextCompactionPresentation.stripDisplayTools(
-                listOf(summaryMessage(view.compaction)) +
+                listOf(summaryMessage(activeCompaction)) +
                     conversation.currentMessages.subList(view.rawTailStartIndex, endExclusive),
             ),
         )
     }
 
     /**
-     * Merges a generation result produced from a compacted context back into the complete
-     * conversation. The synthetic summary is request-only and must never become a message node.
+     * Merges a generation result produced from a request view (compacted, micro-compacted, or raw)
+     * back into the authoritative [conversation]. The synthetic summary and any request-only
+     * [MicroCompact] mutations ([CompactedMessageView.microCompactedMessageIds]) are NEVER
+     * written back over stored Room messages.
      */
     fun mergeGeneratedMessages(
         conversation: Conversation,
         view: CompactedMessageView,
         generatedMessages: List<UIMessage>,
     ): Conversation {
-        require(view.compaction != null) { "A compacted view is required" }
-
+        val summaryOffset = if (view.hasActiveSummary) 1 else 0
         val inputSize = view.messages.size
         val nodes = conversation.messageNodes.toMutableList()
-        // message id -> (nodeIndex, messageIndex), built once instead of the nested
-        // `nodes.indexOfFirst { node -> node.messages.any { ... } }` scan this replaced (O(tail
-        // x totalNodes) per streamed chunk, issue #109). First occurrence wins, matching
-        // indexOfFirst. Kept in sync below whenever a node gains a message or a node is appended,
-        // so a later generated message in this same call can still resolve against it.
         val locationByMessageId = HashMap<Uuid, Pair<Int, Int>>()
         nodes.forEachIndexed { nodeIndex, node ->
             node.messages.forEachIndexed { messageIndex, storedMessage ->
@@ -120,6 +142,11 @@ object ContextCompactionView {
             }
         }
         generatedMessages.forEachIndexed { index, message ->
+            if (index < summaryOffset) return@forEachIndexed
+            // Authoritative history guard: never overwrite historical messages that were only
+            // pruned/stripped inside the request view by MicroCompact.
+            if (message.id in view.microCompactedMessageIds) return@forEachIndexed
+
             val location = locationByMessageId[message.id]
             if (location != null) {
                 val (nodeIndex, messageIndex) = location
@@ -136,12 +163,7 @@ object ContextCompactionView {
                     )
                 }
             } else if (index >= inputSize) {
-                // The generated list is [summary] + tail, so generated index i >= 1 corresponds
-                // to node view.rawTailStartIndex + i - 1. On the normal (non-regenerate) path the
-                // view's tail always runs to the end of the conversation, so this always lands
-                // past the last node and falls through to the append below - byte-identical to
-                // before this was made positional for the regenerate case.
-                val boundaryNodeIndex = view.rawTailStartIndex + index - 1
+                val boundaryNodeIndex = view.rawTailStartIndex + index - summaryOffset
                 if (boundaryNodeIndex <= nodes.lastIndex) {
                     val node = nodes[boundaryNodeIndex]
                     val newMessages = node.messages + message

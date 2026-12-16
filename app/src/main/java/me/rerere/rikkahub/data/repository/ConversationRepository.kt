@@ -81,6 +81,12 @@ class ConversationRepository(
         }
     }
 
+    fun getAllConversationsLight(): Flow<List<Conversation>> {
+        return conversationDAO.getAllLight().map { list ->
+            list.map { conversationSummaryToConversation(it) }
+        }
+    }
+
     fun getConversationsOfAssistant(assistantId: Uuid): Flow<List<Conversation>> {
         return conversationDAO
             .getConversationsOfAssistant(assistantId.toString())
@@ -410,6 +416,13 @@ class ConversationRepository(
         messageFtsManager.deleteConversation(conversation.id.toString())
         filesManager.deleteChatFiles(fullConversation.files)
         draftStore?.discard(conversation.id)
+        // P1-15: Cascade-clean any matching TaskSession & TaskArtifacts (plus staged files)
+        // when a conversation is deleted from HistoryPage or elsewhere.
+        runCatching {
+            val koin = org.koin.core.context.GlobalContext.getOrNull()
+            koin?.getOrNull<TaskArtifactRepository>()?.deleteForTask(conversation.id)
+            koin?.getOrNull<TaskSessionRepository>()?.delete(conversation.id)
+        }
     }
 
     suspend fun searchMessages(

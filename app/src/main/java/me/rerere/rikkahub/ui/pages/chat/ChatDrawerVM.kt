@@ -8,6 +8,7 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.insertSeparators
 import androidx.paging.map
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,6 +47,7 @@ import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.CronJobScheduler
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.workflow.repository.WorkflowRepository
 import java.time.LocalDate
@@ -63,6 +65,7 @@ class ChatDrawerVM(
     private val taskSessionEngine: TaskSessionEngine,
     private val memoryRepo: MemoryRepository,
     private val scheduledJobRepo: ScheduledJobRepository,
+    private val cronJobScheduler: CronJobScheduler,
     private val workflowRepo: WorkflowRepository,
     private val workspaceRepo: WorkspaceRepository,
     private val toolApprovalPrefs: ToolApprovalPreferences,
@@ -240,20 +243,25 @@ class ChatDrawerVM(
         }
     }
 
-    fun toggleScheduledJob(job: ScheduledJobEntity, enabled: Boolean) {
-        viewModelScope.launch {
-            scheduledJobRepo.update(job.copy(enabled = enabled))
+    fun toggleScheduledJob(
+        job: ScheduledJobEntity,
+        enabled: Boolean,
+        onError: ((Throwable) -> Unit)? = null,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                cronJobScheduler.setEnabled(job.id, enabled)
+            }.onFailure { err ->
+                onError?.invoke(err)
+            }
         }
     }
 
     fun toggleWorkflow(loaded: WorkflowRepository.Loaded, enabled: Boolean) {
-        viewModelScope.launch {
-            workflowRepo.upsert(
-                loaded.definition.copy(
-                    enabled = enabled,
-                    updatedAtMs = System.currentTimeMillis(),
-                ),
-            )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                workflowRepo.setEnabled(loaded.entity.id, enabled)
+            }
         }
     }
 

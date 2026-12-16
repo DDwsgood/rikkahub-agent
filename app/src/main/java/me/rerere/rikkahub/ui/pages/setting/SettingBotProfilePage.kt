@@ -105,6 +105,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
     val currentAssistant = settings.getCurrentAssistant()
     val persistedName = settings.botName.trim().ifEmpty { "Rikka" }
     val persistedSoul = settings.botSoulPrompt
+    val persistedUserNickname = settings.displaySetting.userNickname
 
     var botNameDraft by remember(settings.init, persistedName) {
         mutableStateOf(persistedName)
@@ -112,9 +113,13 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
     var soulPromptDraft by remember(settings.init, persistedSoul) {
         mutableStateOf(persistedSoul)
     }
+    var userNicknameDraft by remember(settings.init, persistedUserNickname) {
+        mutableStateOf(persistedUserNickname)
+    }
 
     val isDirty = botNameDraft.trim().ifEmpty { "Rikka" } != persistedName ||
         soulPromptDraft.trim() != persistedSoul.trim()
+    val isUserProfileDirty = userNicknameDraft.trim() != persistedUserNickname.trim()
 
     val memoryCountsByCategory = remember(globalMemories) {
         globalMemories.groupingBy { MemoryCategory.fromWire(it.category) }.eachCount()
@@ -292,6 +297,82 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
+            item(key = "userProfile") {
+                CardGroup(
+                    title = { Text("我的资料") },
+                ) {
+                    item(
+                        leadingContent = {
+                            UIAvatar(
+                                name = userNicknameDraft.trim().ifEmpty { "我" },
+                                value = settings.displaySetting.userAvatar,
+                                onUpdate = { avatar ->
+                                    vm.updateSettings { latest ->
+                                        latest.copy(
+                                            displaySetting = latest.displaySetting.copy(
+                                                userAvatar = avatar,
+                                            ),
+                                        )
+                                    }
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("已更新我的头像")
+                                    }
+                                },
+                                modifier = Modifier.size(56.dp),
+                            )
+                        },
+                        headlineContent = { Text("我的头像") },
+                        supportingContent = {
+                            Text("点击左侧头像更改聊天界面中展示的个人头像")
+                        },
+                    )
+
+                    item(
+                        headlineContent = { Text("我的称呼 / 昵称") },
+                        supportingContent = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = userNicknameDraft,
+                                    onValueChange = { userNicknameDraft = it },
+                                    placeholder = { Text("设置聊天时显示的个人昵称") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            val nextNick = userNicknameDraft.trim()
+                                            userNicknameDraft = nextNick
+                                            vm.updateSettings { latest ->
+                                                latest.copy(
+                                                    displaySetting = latest.displaySetting.copy(
+                                                        userNickname = nextNick,
+                                                    ),
+                                                )
+                                            }
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("已保存个人称呼")
+                                            }
+                                        },
+                                        enabled = isUserProfileDirty && !settings.init,
+                                    ) {
+                                        Text("保存称呼")
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+
             item(key = "memoryAndContext") {
                 val prefCount = memoryCountsByCategory[MemoryCategory.PREFERENCES] ?: 0
                 val projCount = memoryCountsByCategory[MemoryCategory.PROJECTS] ?: 0
@@ -306,7 +387,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                             navController.navigate(Screen.AssistantMemory(settings.assistantId.toString()))
                         },
                         leadingContent = { Icon(HugeIcons.Book01, null) },
-                        headlineContent = { Text("统一 L1 长期记忆") },
+                        headlineContent = { Text("统一长期记忆") },
                         supportingContent = {
                             Text("偏好 $prefCount · 项目 $projCount · 例行 $routineCount · 决策 $decisionCount")
                         },
@@ -330,9 +411,9 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingModels) },
                         leadingContent = { Icon(HugeIcons.AiMagic, null) },
-                        headlineContent = { Text("模型池与上下文压缩") },
+                        headlineContent = { Text("模型分工与长对话整理") },
                         supportingContent = {
-                            Text("管理主脑 / 快速 / 深度三档模型池与 4 层无感压缩阈值")
+                            Text("管理主力 / 轻量 / 深度三档模型与长对话自动整理阈值")
                         },
                         trailingContent = {
                             Icon(

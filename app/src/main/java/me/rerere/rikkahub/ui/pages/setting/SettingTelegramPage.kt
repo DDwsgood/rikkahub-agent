@@ -50,6 +50,7 @@ import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.telegram.TelegramBotConfig
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.service.TelegramBotService
@@ -70,7 +71,9 @@ import org.koin.compose.koinInject
 @Composable
 fun SettingTelegramPage() {
     val prefs: TelegramBotPreferences = koinInject()
+    val settingsStore: SettingsStore = koinInject()
     val cfg by prefs.flow.collectAsStateWithLifecycle(initialValue = TelegramBotConfig())
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -243,6 +246,24 @@ fun SettingTelegramPage() {
                                     unfocusedIndicatorColor = Color.Transparent,
                                     disabledIndicatorColor = Color.Transparent,
                                 ),
+                            )
+                        },
+                    )
+                    item(
+                        headlineContent = { Text("直连主会话统一线程") },
+                        supportingContent = {
+                            Text("开启后，白名单内的 Telegram 聊天将汇入主会话共享上下文；手机端本地聊天不会自动推送到 Telegram，关闭后立即解绑主会话映射")
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.telegramUnifiedMainThread,
+                                onCheckedChange = { enabled ->
+                                    scope.launch {
+                                        settingsStore.update { latest ->
+                                            latest.copy(telegramUnifiedMainThread = enabled)
+                                        }
+                                    }
+                                },
                             )
                         },
                     )

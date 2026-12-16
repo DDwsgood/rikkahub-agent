@@ -41,6 +41,19 @@ interface TaskSessionDao {
     @Query("SELECT * FROM task_sessions WHERE session_kind = 'scratchpad' ORDER BY updated_at_ms DESC LIMIT :limit")
     fun observeScratchpadsFlow(limit: Int = 50): Flow<List<TaskSessionEntity>>
 
+    @Query("SELECT conversation_id FROM task_sessions WHERE session_kind = 'scratchpad'")
+    suspend fun listScratchpadIds(): List<String>
+
+    @Query(
+        "UPDATE task_sessions SET status = 'failed', summary = :reason, pending_request_json = NULL, " +
+            "updated_at_ms = :nowMs, finished_at_ms = :nowMs " +
+            "WHERE session_kind = 'task' AND status IN ('queued', 'running', 'awaiting_user', 'awaiting_approval')"
+    )
+    suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long): Int
+
+    @Query("UPDATE task_sessions SET title = :title, updated_at_ms = :updatedAtMs WHERE conversation_id = :conversationId")
+    suspend fun updateTitle(conversationId: String, title: String, updatedAtMs: Long)
+
     @Query("UPDATE task_sessions SET status = :status, updated_at_ms = :updatedAtMs, finished_at_ms = :finishedAtMs WHERE conversation_id = :conversationId")
     suspend fun updateStatus(conversationId: String, status: String, updatedAtMs: Long, finishedAtMs: Long?)
 

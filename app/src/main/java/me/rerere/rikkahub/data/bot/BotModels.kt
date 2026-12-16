@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import kotlin.uuid.Uuid
 
 /**
@@ -235,6 +236,9 @@ data class PendingTaskEscalation(
     val requestedPack: CapabilityPack? = null,
     val targetScope: String? = null,
     val missingSystemPermission: String? = null,
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val toolArgsPreview: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -315,11 +319,12 @@ object CapabilityPackCatalog {
         "browser_network_requests",
         "browser_scroll",
         "browser_done",
-        // Worker lifecycle & memory read tools
+        // Worker lifecycle & memory / history read tools
         "task_report",
         "task_ask_clarification",
         "task_request_capability",
         "memory_recall",
+        "conversation_history",
     )
 
     val BROWSER_INTERACT_TOOLS: Set<String> = setOf(
@@ -506,7 +511,10 @@ object CapabilityPackCatalog {
     }
 
     /**
-     * Infers CapabilityPacks from legacy per-assistant `localTools` during one-time Bot migration.
+     * Conservatively infers low-risk CapabilityPacks from legacy per-assistant `localTools`
+     * during one-time Bot migration. High-risk packs ([CapabilityPack.SCREEN_AUTO] and
+     * [CapabilityPack.PRIVACY_EXTERNAL]) are NEVER silently auto-granted from legacy configs
+     * (e.g. a single MCP binding or clipboard tool) — the user explicitly enables them in Settings.
      */
     fun migrateLegacyLocalTools(options: Collection<LocalToolOption>, hasMcp: Boolean = false): Set<CapabilityPack> {
         val result = linkedSetOf(CapabilityPack.WORKSPACE)
@@ -516,29 +524,11 @@ object CapabilityPackCatalog {
             LocalToolOption.Files in set ||
             LocalToolOption.ExternalStorage in set ||
             LocalToolOption.Termux in set ||
-            LocalToolOption.Clipboard in set ||
             LocalToolOption.Notification in set ||
             LocalToolOption.NotificationListener in set ||
-            LocalToolOption.AppLauncher in set ||
             LocalToolOption.Nfc in set
         ) {
             result += CapabilityPack.PHONE_DAILY
-        }
-        if (LocalToolOption.ScreenAutomation in set || LocalToolOption.KeyboardControl in set) {
-            result += CapabilityPack.SCREEN_AUTO
-        }
-        if (
-            hasMcp ||
-            LocalToolOption.Contacts in set ||
-            LocalToolOption.SmsInbox in set ||
-            LocalToolOption.SmsSend in set ||
-            LocalToolOption.CallLog in set ||
-            LocalToolOption.Location in set ||
-            LocalToolOption.CameraPhoto in set ||
-            LocalToolOption.MicRecorder in set ||
-            LocalToolOption.TelegramBot in set
-        ) {
-            result += CapabilityPack.PRIVACY_EXTERNAL
         }
         return result
     }
@@ -572,7 +562,8 @@ object CapabilityPackCatalog {
         if (overrideModelId != null) {
             validOrNull(overrideModelId)?.let { return it }
         }
-        val mainFallback = validOrNull(settings.chatModelId)
+        val activeAssistantModelId = runCatching { settings.getCurrentAssistant().chatModelId }.getOrNull()
+        val mainFallback = validOrNull(activeAssistantModelId) ?: validOrNull(settings.chatModelId)
         return when (tier) {
             ModelTier.FAST -> validOrNull(settings.fastModelId) ?: mainFallback
             ModelTier.DEEP -> validOrNull(settings.deepModelId) ?: mainFallback

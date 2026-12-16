@@ -5,11 +5,14 @@ import kotlinx.coroutines.flow.map
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
+import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+import java.io.File
 import kotlin.uuid.Uuid
 
 class TaskArtifactRepository(
     private val dao: TaskArtifactDao,
+    private val managedArtifactsRoot: File? = null,
 ) {
     suspend fun save(artifact: TaskArtifact) {
         dao.upsert(artifact.toEntity())
@@ -35,8 +38,15 @@ class TaskArtifactRepository(
     fun observeRecent(limit: Int = 40): Flow<List<TaskArtifact>> =
         dao.observeRecent(limit).map { list -> list.map { it.toModel() } }
 
+    /** Lightweight recent list omitting large HTML/text `content` blobs. */
+    fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifact>> =
+        dao.observeRecentMeta(limit).map { list -> list.map { it.toModel() } }
+
     suspend fun deleteForTask(taskConversationId: Uuid) {
         dao.deleteForTask(taskConversationId.toString())
+        managedArtifactsRoot?.let { root ->
+            runCatching { File(root, taskConversationId.toString()).deleteRecursively() }
+        }
     }
 
     private fun TaskArtifact.toEntity(): TaskArtifactEntity = TaskArtifactEntity(
@@ -59,6 +69,18 @@ class TaskArtifactRepository(
         description = description,
         uriOrPath = uriOrPath,
         content = content,
+        mimeType = mimeType,
+        createdAtMs = createdAtMs,
+    )
+
+    private fun TaskArtifactMetaRow.toModel(): TaskArtifact = TaskArtifact(
+        id = id,
+        taskConversationId = Uuid.parse(taskConversationId),
+        type = ArtifactType.fromWire(type),
+        title = title,
+        description = description,
+        uriOrPath = uriOrPath,
+        content = null,
         mimeType = mimeType,
         createdAtMs = createdAtMs,
     )

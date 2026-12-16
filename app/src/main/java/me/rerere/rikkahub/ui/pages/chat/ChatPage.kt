@@ -8,7 +8,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DrawerState
@@ -97,7 +101,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
-import me.rerere.rikkahub.ui.pages.bot.BotLiveTaskBanner
+import me.rerere.rikkahub.ui.pages.bot.BotCompactTaskStrip
 import me.rerere.rikkahub.ui.pages.bot.MainSessionInspectorSheet
 import me.rerere.rikkahub.ui.pages.bot.ProotOnboardingSheet
 import me.rerere.rikkahub.ui.pages.bot.WorkspaceHubSheet
@@ -111,6 +115,7 @@ import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
 import me.rerere.rikkahub.ui.components.ai.useCropLauncher
 import me.rerere.rikkahub.ui.components.ui.LocalBackgroundHazeState
+import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
@@ -338,6 +343,7 @@ private fun ChatPageContent(
     val assistant = setting.getCurrentAssistant()
     var showFilesSheet by remember { mutableStateOf(false) }
     var showMainInspector by remember { mutableStateOf(false) }
+    var expandTasksSheetRequest by remember { mutableStateOf(false) }
     var onboardingDismissedThisSession by rememberSaveable { mutableStateOf(false) }
     val activeTasks by taskSessionRepo.observeActiveTasks().collectAsStateWithLifecycle(initialValue = emptyList())
     val pendingEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
@@ -372,12 +378,17 @@ private fun ChatPageContent(
             onConsumeExternalOpenWorkspaceHub()
         }
     }
-    val boundWorkspaceId = assistant.workspaceId?.toString() ?: workspaces.firstOrNull()?.id
+    // Do not fall back to an unrelated workspace when the assistant is explicitly unbound.
+    val boundWorkspaceId = assistant.workspaceId?.toString()
     val workspaceReady = remember(workspaces, boundWorkspaceId) {
-        workspaces.firstOrNull { it.id == boundWorkspaceId }?.shellStatus == WorkspaceShellStatus.READY.name
+        boundWorkspaceId != null &&
+            workspaces.firstOrNull { it.id == boundWorkspaceId }?.shellStatus == WorkspaceShellStatus.READY.name
     }
     val awaitingCount = remember(activeTasks, pendingEscalations) {
-        activeTasks.count { it.status.isAwaiting || it.conversationId in pendingEscalations }
+        val ids = linkedSetOf<Uuid>()
+        pendingEscalations.keys.forEach { ids += it }
+        activeTasks.forEach { if (it.status.isAwaiting) ids += it.conversationId }
+        ids.size
     }
     val browserSessionState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
     var showBrowserViewer by remember { mutableStateOf(false) }
@@ -406,7 +417,14 @@ private fun ChatPageContent(
                     awaitingCount = awaitingCount,
                     workspaceReady = workspaceReady,
                     navController = navController,
-                    onClickBotStatus = { showMainInspector = true },
+                    onClickBotStatus = {
+                        if (isMainBot && awaitingCount > 0) {
+                            expandTasksSheetRequest = true
+                        } else {
+                            showMainInspector = true
+                        }
+                    },
+                    onClickContextInspector = { showMainInspector = true },
                     onClickWorkspaceFiles = { showWorkspaceFilesSheet = true },
                     onClickTogglePreview = { previewMode = !previewMode },
                 )
@@ -535,102 +553,113 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
+            val layoutDirection = LocalLayoutDirection.current
+            val showTaskStrip = isMainBot && (activeTasks.isNotEmpty() || awaitingCount > 0)
+            val chatListInnerPadding = if (showTaskStrip) {
+                PaddingValues(
+                    start = innerPadding.calculateStartPadding(layoutDirection),
+                    top = 4.dp,
+                    end = innerPadding.calculateEndPadding(layoutDirection),
+                    bottom = innerPadding.calculateBottomPadding(),
+                )
+            } else {
+                innerPadding
+            }
             Box(modifier = Modifier.fillMaxSize()) {
-                CompositionLocalProvider(LocalBackgroundHazeState provides backgroundHazeState) {
-                    ChatList(
-                        innerPadding = innerPadding,
-                        conversation = conversation,
-                        state = chatListState,
-                        loading = loadingJob != null,
-                        processingStatus = processingStatus,
-                        previewMode = previewMode,
-                        settings = setting,
-                        hazeState = hazeState,
-                        errors = errors,
-                        onDismissError = onDismissError,
-                        onClearAllErrors = onClearAllErrors,
-                        onRegenerate = {
-                            vm.regenerateAtMessage(it)
-                        },
-                        onEdit = {
-                            inputState.editingMessage = it.id
-                            inputState.setContents(it.parts)
-                        },
-                        onForkMessage = {
-                            scope.launch {
-                                val fork = vm.forkMessage(message = it)
-                                navigateToChatPage(navController, chatId = fork.id)
-                            }
-                        },
-                        onDelete = {
-                            if (loadingJob != null) {
-                                vm.showDeleteBlockedWhileGeneratingError()
-                            } else {
-                                vm.deleteMessage(it)
-                            }
-                        },
-                        onUpdateMessage = { newNode ->
-                            vm.updateConversation(
-                                conversation.copy(
-                                    messageNodes = conversation.messageNodes.map { node ->
-                                        if (node.id == newNode.id) {
-                                            newNode
-                                        } else {
-                                            node
-                                        }
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (showTaskStrip) {
+                        BotCompactTaskStrip(
+                            onOpenTaskDetail = { taskId ->
+                                navController.navigate(Screen.TaskDetail(taskId.toString()))
+                            },
+                            externalExpandRequest = expandTasksSheetRequest,
+                            onConsumeExpandRequest = { expandTasksSheetRequest = false },
+                            modifier = Modifier.padding(top = innerPadding.calculateTopPadding() + 2.dp),
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        CompositionLocalProvider(LocalBackgroundHazeState provides backgroundHazeState) {
+                            ChatList(
+                                innerPadding = chatListInnerPadding,
+                                conversation = conversation,
+                                state = chatListState,
+                                loading = loadingJob != null,
+                                processingStatus = processingStatus,
+                                previewMode = previewMode,
+                                settings = setting,
+                                hazeState = hazeState,
+                                errors = errors,
+                                onDismissError = onDismissError,
+                                onClearAllErrors = onClearAllErrors,
+                                onRegenerate = {
+                                    vm.regenerateAtMessage(it)
+                                },
+                                onEdit = {
+                                    inputState.editingMessage = it.id
+                                    inputState.setContents(it.parts)
+                                },
+                                onForkMessage = {
+                                    scope.launch {
+                                        val fork = vm.forkMessage(message = it)
+                                        navigateToChatPage(navController, chatId = fork.id)
                                     }
-                                ))
-                            vm.saveConversationAsync()
-                        },
-                        onClickSuggestion = { suggestion ->
-                            inputState.editingMessage = null
-                            inputState.setMessageText(suggestion)
-                        },
-                        onTranslate = { message, locale ->
-                            vm.translateMessage(message, locale)
-                        },
-                        onClearTranslation = { message ->
-                            vm.clearTranslationField(message.id)
-                        },
-                        onJumpToMessage = { index ->
-                            previewMode = false
-                            val nodes = conversation.messageNodes
-                            nodes.getOrNull(index)?.let { target ->
-                                chatListState.requestScrollToItem(nodes.displayIndexOf(target.id))
-                            }
-                        },
-                        onToolApproval = { toolCallId, approved, reason, scope, toolName ->
-                            vm.handleToolApproval(toolCallId, approved, reason, scope, toolName)
-                        },
-                        onToolAnswer = { toolCallId, answer ->
-                            vm.handleToolAnswer(toolCallId, answer)
-                        },
-                        onRerunTool = { toolCallId ->
-                            vm.rerunTool(toolCallId)
-                        },
-                        onToggleFavorite = { node ->
-                            vm.toggleMessageFavorite(node)
-                        },
-                        onConversationSystemPromptChange = { newPrompt ->
-                            vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
-                            vm.saveConversationAsync()
-                        },
-                    )
-                }
-
-                if (isMainBot) {
-                    BotLiveTaskBanner(
-                        onOpenTaskDetail = { taskId ->
-                            navController.navigate(Screen.TaskDetail(taskId.toString()))
-                        },
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(
-                                top = innerPadding.calculateTopPadding() + 4.dp,
-                                start = 12.dp,
-                                end = 12.dp,
-                            ),
-                    )
+                                },
+                                onDelete = {
+                                    if (loadingJob != null) {
+                                        vm.showDeleteBlockedWhileGeneratingError()
+                                    } else {
+                                        vm.deleteMessage(it)
+                                    }
+                                },
+                                onUpdateMessage = { newNode ->
+                                    vm.updateConversation(
+                                        conversation.copy(
+                                            messageNodes = conversation.messageNodes.map { node ->
+                                                if (node.id == newNode.id) {
+                                                    newNode
+                                                } else {
+                                                    node
+                                                }
+                                            }
+                                        ))
+                                    vm.saveConversationAsync()
+                                },
+                                onClickSuggestion = { suggestion ->
+                                    inputState.editingMessage = null
+                                    inputState.setMessageText(suggestion)
+                                },
+                                onTranslate = { message, locale ->
+                                    vm.translateMessage(message, locale)
+                                },
+                                onClearTranslation = { message ->
+                                    vm.clearTranslationField(message.id)
+                                },
+                                onJumpToMessage = { index ->
+                                    previewMode = false
+                                    val nodes = conversation.messageNodes
+                                    nodes.getOrNull(index)?.let { target ->
+                                        chatListState.requestScrollToItem(nodes.displayIndexOf(target.id))
+                                    }
+                                },
+                                onToolApproval = { toolCallId, approved, reason, scope, toolName ->
+                                    vm.handleToolApproval(toolCallId, approved, reason, scope, toolName)
+                                },
+                                onToolAnswer = { toolCallId, answer ->
+                                    vm.handleToolAnswer(toolCallId, answer)
+                                },
+                                onRerunTool = { toolCallId ->
+                                    vm.rerunTool(toolCallId)
+                                },
+                                onToggleFavorite = { node ->
+                                    vm.toggleMessageFavorite(node)
+                                },
+                                onConversationSystemPromptChange = { newPrompt ->
+                                    vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
+                                    vm.saveConversationAsync()
+                                },
+                            )
+                        }
+                    }
                 }
 
                 // Bottom-right browser corner icon when AI has an active browser session.
@@ -667,6 +696,7 @@ private fun ChatPageContent(
             MainSessionInspectorSheet(
                 conversation = conversation,
                 settings = setting,
+                isMainBot = isMainBot,
                 onCompressNow = {
                     scope.launch {
                         vm.handleCompressContext("", 1200, 12)
@@ -793,6 +823,7 @@ private fun TopBar(
     workspaceReady: Boolean,
     navController: Navigator,
     onClickBotStatus: () -> Unit,
+    onClickContextInspector: () -> Unit,
     onClickWorkspaceFiles: () -> Unit,
     onClickTogglePreview: () -> Unit,
 ) {
@@ -815,21 +846,30 @@ private fun TopBar(
                         Icon(HugeIcons.Menu03, stringResource(R.string.menu))
                     }
                     if (awaitingCount > 0 || activeTaskCount > 0) {
-                        val badgeColor = if (awaitingCount > 0) Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary
+                        val badgeColor = if (awaitingCount > 0) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                        val badgeTextColor = if (awaitingCount > 0) {
+                            MaterialTheme.colorScheme.onTertiary
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        }
                         val badgeCount = if (awaitingCount > 0) awaitingCount else activeTaskCount
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .padding(top = 6.dp, end = 6.dp)
-                                .size(16.dp)
+                                .padding(top = 5.dp, end = 5.dp)
+                                .size(18.dp)
                                 .clip(CircleShape)
                                 .background(badgeColor),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = if (badgeCount > 9) "9+" else badgeCount.toString(),
-                                color = Color.White,
-                                fontSize = 9.sp,
+                                color = badgeTextColor,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 fontWeight = FontWeight.Bold,
                             )
                         }
@@ -860,20 +900,11 @@ private fun TopBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (isMainBot) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Robot01,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
+                        UIAvatar(
+                            name = botName,
+                            value = settings.getCurrentAssistant().avatar,
+                            modifier = Modifier.size(28.dp),
+                        )
                     }
                     Column(modifier = Modifier.weight(1f, fill = false)) {
                         Row(
@@ -894,28 +925,29 @@ private fun TopBar(
                                 ) {
                                     Text(
                                         text = "临时",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                                     )
                                 }
                             }
                         }
                         val statusText = when {
                             !isMainBot -> model?.displayName ?: "临时独立会话"
-                            awaitingCount > 0 -> "待审批/回复 ($awaitingCount) · 点击查看详情"
-                            activeTaskCount > 0 -> "$activeTaskCount 个后台任务运行中 · ${model?.displayName.orEmpty()}"
-                            else -> "就绪 · ${model?.displayName ?: "未选择模型"}"
+                            awaitingCount > 0 -> "待你确认 ($awaitingCount) · 点击处理"
+                            activeTaskCount > 0 -> "$activeTaskCount 个任务运行中 · ${model?.displayName.orEmpty()}"
+                            else -> model?.displayName ?: "未选择模型"
                         }
                         Text(
                             text = statusText,
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
                             color = if (awaitingCount > 0 && isMainBot) {
-                                Color(0xFFD97706)
+                                MaterialTheme.colorScheme.tertiary
                             } else {
-                                LocalContentColor.current.copy(0.68f)
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            style = MaterialTheme.typography.labelSmall,
                         )
                     }
                 }
@@ -955,11 +987,11 @@ private fun TopBar(
                     onDismissRequest = { showOverflowMenu = false },
                 ) {
                     DropdownMenuItem(
-                        text = { Text("主会话上下文与记忆") },
+                        text = { Text(if (isMainBot) "对话上下文与笔记" else "本次对话上下文") },
                         leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
                         onClick = {
                             showOverflowMenu = false
-                            onClickBotStatus()
+                            onClickContextInspector()
                         },
                     )
                     DropdownMenuItem(

@@ -202,17 +202,17 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingBotProfile) },
                         leadingContent = { Icon(HugeIcons.LookTop, null) },
-                        headlineContent = { Text("Bot 档案与人设") },
+                        headlineContent = { Text("Bot 档案与我的资料") },
                         supportingContent = {
                             val displayName = settings.botName.trim().ifEmpty { "Rikka" }
-                            Text("$displayName · SOUL.md 人设、头像与统一记忆入口")
+                            Text("$displayName · 名称、头像、行为风格与个人称呼")
                         },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingModels) },
                         leadingContent = { Icon(HugeIcons.AiMagic, null) },
                         headlineContent = { Text("模型与推理") },
-                        supportingContent = { Text("三档模型池（主脑 / 快速 / 深度）、4 层无感压缩与提示词") },
+                        supportingContent = { Text("主力 / 轻量 / 深度模型分工与长对话自动整理") },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingProvider) },
@@ -226,7 +226,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         },
                         leadingContent = { Icon(HugeIcons.Book01, null) },
                         headlineContent = { Text("记忆与知识") },
-                        supportingContent = { Text("统一 L1 四分类长期笔记（偏好 / 项目 / 例行 / 决策）") },
+                        supportingContent = { Text("统一长期记忆笔记（偏好 / 项目 / 例行 / 决策）") },
                     )
                 }
             }
@@ -262,25 +262,20 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.Extensions) },
                         leadingContent = { Icon(HugeIcons.Package, null) },
-                        headlineContent = { Text("扩展与连接") },
-                        supportingContent = {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Skills、快捷消息、世界书、MCP 服务与联网搜索")
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    AssistChip(
-                                        onClick = { navController.navigate(Screen.SettingMcp) },
-                                        label = { Text("MCP 服务") },
-                                    )
-                                    AssistChip(
-                                        onClick = { navController.navigate(Screen.SettingSearch) },
-                                        label = { Text("联网搜索") },
-                                    )
-                                }
-                            }
-                        },
+                        headlineContent = { Text("扩展与技能") },
+                        supportingContent = { Text("Skills 技能包、快捷消息与提示词世界书") },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingMcp) },
+                        leadingContent = { Icon(HugeIcons.ServerStack01, null) },
+                        headlineContent = { Text("MCP 外部工具服务") },
+                        supportingContent = { Text("连接远程或本地 MCP 服务扩展工具能力") },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingSearch) },
+                        leadingContent = { Icon(HugeIcons.GlobalSearch, null) },
+                        headlineContent = { Text("联网搜索引擎") },
+                        supportingContent = { Text("配置公开网页搜索提供方与接口密钥") },
                     )
                 }
             }

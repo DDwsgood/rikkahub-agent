@@ -17,4 +17,12 @@ data class ConversationCompaction(
     val pendingSourceEndNodeId: Uuid? = null,
     val pendingTailStartNodeId: Uuid? = null,
     val pendingSourceTokenEstimate: Int = 0,
-)
+) {
+    /** True when a formal summary has been promoted and is actively replacing the compacted prefix. */
+    val hasActiveSummary: Boolean
+        get() = summary.isNotBlank()
+
+    /** True when a background shadow summary is staged and awaiting atomic promotion. */
+    val hasPendingSummary: Boolean
+        get() = !pendingSummary.isNullOrBlank() && pendingSourceEndNodeId != null
+}

@@ -31,11 +31,12 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             descriptionRes = R.string.setting_page_assistant_desc,
             groupRes = R.string.setting_page_assistant,
             route = Screen.SettingBotProfile,
-            customTitle = "Bot 档案与人设",
-            customDescription = "Bot 名称、头像、SOUL.md 人设偏好与统一 L1 长期记忆入口",
+            customTitle = "Bot 档案与我的资料",
+            customDescription = "Bot 名称、头像、行为风格、个人称呼与我的头像",
             keywords = listOf(
                 "我的 Bot", "bot", "档案", "人设", "SOUL", "SOUL.md", "头像", "名称",
-                "长期记忆", "记忆", "profile", "persona", "identity", "memory",
+                "我的资料", "我的称呼", "昵称", "用户头像", "个人资料",
+                "长期记忆", "记忆", "profile", "persona", "identity", "memory", "nickname", "user avatar",
             ),
         ),
         SettingsSearchEntry(
@@ -43,12 +44,12 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             descriptionRes = R.string.setting_page_default_model_desc,
             groupRes = R.string.setting_page_model_and_services,
             route = Screen.SettingModels,
-            customTitle = "模型与推理（三档模型池）",
-            customDescription = "主脑平衡 / 快速 / 深度三档模型池、4 层无感压缩与系统提示词",
+            customTitle = "模型与推理",
+            customDescription = "主力 / 轻量 / 深度模型分工、长对话自动整理与系统提示词",
             keywords = listOf(
-                "我的 Bot", "默认模型", "三档", "模型池", "主脑", "平衡", "快速", "深度",
-                "无感压缩", "自动压缩", "MicroCompact", "Shadow Compaction", "翻译模型", "OCR",
-                "model", "roster", "fast", "balanced", "deep", "compaction",
+                "我的 Bot", "默认模型", "三档", "模型池", "主力", "主脑", "平衡", "轻量", "快速", "深度",
+                "长对话整理", "自动压缩", "上下文压缩", "微压缩", "翻译模型", "OCR",
+                "model", "roster", "fast", "balanced", "deep", "compaction", "microcompact",
             ),
         ),
         SettingsSearchEntry(
@@ -78,9 +79,9 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             groupRes = R.string.setting_page_permissions,
             route = Screen.SettingCapabilities,
             customTitle = "能力包与系统权限",
-            customDescription = "5 大能力包开关、常驻公开联网基线（GuardedDns）与系统权限引导",
+            customDescription = "5 大能力包开关、公开网页只读基线与系统权限引导",
             keywords = listOf(
-                "能力与安全", "能力包", "联网基线", "GuardedDns", "Workspace", "浏览器交互",
+                "能力与安全", "能力包", "联网基线", "Workspace", "工作区", "浏览器交互",
                 "手机日常", "屏幕自动化", "隐私与外部", "capability", "pack", "permissions",
             ),
         ),
@@ -90,10 +91,10 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             groupRes = R.string.setting_page_permissions,
             route = Screen.SettingToolApprovals,
             customTitle = "信任模式与审批",
-            customDescription = "智能托管 / 逐步确认 / 完全放行、始终允许工具与 SystemOne 审查",
+            customDescription = "智能托管 / 逐步确认 / 完全放行、始终允许工具与高风险操作审查",
             keywords = listOf(
                 "能力与安全", "信任模式", "智能托管", "逐步确认", "完全放行", "授权", "审批",
-                "YOLO", "始终允许", "SystemOne", "approval", "permission", "security",
+                "始终允许", "approval", "permission", "security",
             ),
         ),
         SettingsSearchEntry(
@@ -220,7 +221,11 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             descriptionRes = R.string.setting_page_telegram_desc,
             groupRes = R.string.setting_page_workflows,
             route = Screen.SettingTelegram,
-            keywords = listOf("自动化与通道", "多端接入", "Telegram", "电报", "机器人", "bot", "token"),
+            customDescription = "Telegram 机器人令牌、白名单与直连主会话统一线程开关",
+            keywords = listOf(
+                "自动化与通道", "多端接入", "Telegram", "电报", "机器人", "白名单",
+                "直连主会话", "统一线程", "bot", "token", "whitelist",
+            ),
         ),
         SettingsSearchEntry(
             titleRes = R.string.setting_page_web_server,
@@ -276,8 +281,8 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             groupRes = R.string.setting_page_preferences,
             route = Screen.SettingPreferencesGeneral,
             keywords = listOf(
-                "外观与系统", "回车发送", "音量键", "滚动", "粘贴", "自动压缩", "上下文", "语速", "启动新对话", "震动",
-                "enter", "volume", "scroll", "paste", "compaction", "tts speed", "haptic",
+                "外观与系统", "回车发送", "音量键", "滚动", "粘贴", "语速", "震动",
+                "enter", "volume", "scroll", "paste", "tts speed", "haptic",
             ),
         ),
         SettingsSearchEntry(

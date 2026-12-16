@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,6 +44,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -126,32 +130,40 @@ fun WorkspaceHubSheet(
 
     val workspaces by workspaceRepo.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
-    val recentArtifacts by taskArtifactRepo.observeRecent(16)
+    // Perf #4: Lightweight metadata-only recent artifact query (never pulls HTML/text blobs).
+    val recentArtifacts by taskArtifactRepo.observeRecentMeta(16)
         .collectAsStateWithLifecycle(initialValue = emptyList())
 
     val defaultBoundId = remember(settings) {
         settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }?.workspaceId?.toString()
     }
+    // Never silently borrow an unrelated workspace when the assistant is explicitly unbound.
     val activeWorkspace = remember(workspaceId, defaultBoundId, workspaces) {
-        workspaces.firstOrNull { it.id == workspaceId }
-            ?: workspaces.firstOrNull { it.id == defaultBoundId }
-            ?: workspaces.firstOrNull()
+        val targetId = workspaceId ?: defaultBoundId
+        if (targetId == null) null else workspaces.firstOrNull { it.id == targetId }
     }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
 
-    // Tab 1 state: mount mode & core rootfs installation
+    // Tab 1 state: mount mode, truthful tool probe, non-destructive install & confirmed rebuild
     var sdcardMode by remember(activeWorkspace?.id) { mutableStateOf(WorkspaceSdcardMode.NONE) }
     var sharedDirEnabled by remember(activeWorkspace?.id) { mutableStateOf(false) }
+    var toolProbe by remember(activeWorkspace?.id) { mutableStateOf<WorkspaceRepository.CoreToolsProbeResult?>(null) }
+    var isProbing by remember { mutableStateOf(false) }
+    var isInstallingToolchain by remember { mutableStateOf(false) }
     var isInstallingCore by remember { mutableStateOf(false) }
     var installProgress by remember { mutableStateOf<RootfsInstallProgress?>(null) }
     var installError by remember { mutableStateOf<String?>(null) }
+    var showConfirmRebuildDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(activeWorkspace?.id, activeWorkspace?.sdcardMode, refreshTick) {
+    LaunchedEffect(activeWorkspace?.id, activeWorkspace?.sdcardMode, activeWorkspace?.shellStatus, refreshTick) {
         val ws = activeWorkspace ?: return@LaunchedEffect
         sdcardMode = runCatching { workspaceRepo.effectiveSdcardMode(ws) }.getOrDefault(ws.sdcardModeEnum())
         sharedDirEnabled = runCatching { workspaceRepo.isSharedDirEnabled(ws.id) }.getOrDefault(false)
+        isProbing = true
+        toolProbe = runCatching { workspaceRepo.probeCoreTools(ws.id) }.getOrNull()
+        isProbing = false
     }
 
     // Tab 2 state: `/workspace` directory browser
@@ -232,6 +244,44 @@ fun WorkspaceHubSheet(
         processesLoading = true
         backgroundProcesses = runCatching { workspaceRepo.listBackground(ws.id) }.getOrDefault(emptyList())
         processesLoading = false
+    }
+
+    fun triggerProbeCheck() {
+        val ws = activeWorkspace ?: return
+        if (isProbing || isInstallingCore || isInstallingToolchain) return
+        scope.launch {
+            isProbing = true
+            installError = null
+            toolProbe = runCatching { workspaceRepo.probeCoreTools(ws.id) }.getOrNull()
+            isProbing = false
+            val missing = toolProbe?.missingTools.orEmpty()
+            toaster.show(
+                when {
+                    toolProbe?.rootfsReady != true -> "Linux 基础环境尚未就绪"
+                    missing.isEmpty() -> "环境检查通过，核心工具均已安装"
+                    else -> "检测到缺失 ${missing.size} 项常用工具：${missing.joinToString(", ")}"
+                },
+                type = if (toolProbe?.rootfsReady == true && missing.isEmpty()) ToastType.Success else ToastType.Normal,
+            )
+        }
+    }
+
+    fun triggerInstallMissingToolchain() {
+        val ws = activeWorkspace ?: return
+        if (isInstallingToolchain || isInstallingCore) return
+        scope.launch {
+            isInstallingToolchain = true
+            installError = null
+            val res = workspaceRepo.installMissingToolchain(ws.id)
+            res.onSuccess { msg ->
+                toaster.show(msg, type = ToastType.Success)
+                refreshTick++
+            }.onFailure { err ->
+                installError = err.message ?: "补齐工具失败，请检查网络连接"
+                toaster.show("补齐常用工具失败", type = ToastType.Error)
+            }
+            isInstallingToolchain = false
+        }
     }
 
     fun triggerCoreInstallOrRepair() {
@@ -341,10 +391,16 @@ fun WorkspaceHubSheet(
                     workspace = activeWorkspace,
                     sdcardMode = sdcardMode,
                     sharedDirEnabled = sharedDirEnabled,
+                    toolProbe = toolProbe,
+                    isProbing = isProbing,
+                    isInstallingToolchain = isInstallingToolchain,
                     isInstalling = isInstallingCore,
                     installProgress = installProgress,
                     installError = installError,
-                    onInstallOrRepair = ::triggerCoreInstallOrRepair,
+                    onProbeCheck = ::triggerProbeCheck,
+                    onInstallMissingToolchain = ::triggerInstallMissingToolchain,
+                    onInstallFresh = ::triggerCoreInstallOrRepair,
+                    onRequestRebuild = { showConfirmRebuildDialog = true },
                     onOpenAllWorkspaces = {
                         onDismissRequest()
                         navController.navigate(Screen.Workspaces)
@@ -466,17 +522,49 @@ fun WorkspaceHubSheet(
             onDismissRequest = { previewImageUri = null },
         )
     }
+
+    if (showConfirmRebuildDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmRebuildDialog = false },
+            title = { Text("确认重建 Linux 根目录？") },
+            text = {
+                Text("此操作会停止当前工作区内正在运行的终端和后台进程，并重新解压替换 Linux 系统目录；你的 /workspace 项目文件会保留，但自行通过 apk/pip 安装的系统软件包需要重新安装。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmRebuildDialog = false
+                        triggerCoreInstallOrRepair()
+                    },
+                ) {
+                    Text("确认重建")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmRebuildDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkspaceHubStatusTab(
     workspace: WorkspaceEntity?,
     sdcardMode: WorkspaceSdcardMode,
     sharedDirEnabled: Boolean,
+    toolProbe: WorkspaceRepository.CoreToolsProbeResult?,
+    isProbing: Boolean,
+    isInstallingToolchain: Boolean,
     isInstalling: Boolean,
     installProgress: RootfsInstallProgress?,
     installError: String?,
-    onInstallOrRepair: () -> Unit,
+    onProbeCheck: () -> Unit,
+    onInstallMissingToolchain: () -> Unit,
+    onInstallFresh: () -> Unit,
+    onRequestRebuild: () -> Unit,
     onOpenAllWorkspaces: () -> Unit,
     onOpenWorkspaceDetail: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -579,9 +667,55 @@ private fun WorkspaceHubStatusTab(
                     value = if (sharedDirEnabled) "已启用" else "未启用",
                 )
 
+                if (toolProbe != null && workspace != null) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Text(
+                        text = if (toolProbe.rootfsReady) {
+                            "已检测工具 (${toolProbe.installedTools.size} / ${toolProbe.installedTools.size + toolProbe.missingTools.size})"
+                        } else {
+                            "Linux 根目录尚未安装"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        toolProbe.installedTools.forEach { bin ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                            ) {
+                                Text(
+                                    text = "$bin · 已装",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        toolProbe.missingTools.forEach { bin ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            ) {
+                                Text(
+                                    text = "$bin · 未装",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (isInstalling && installProgress != null) {
                     CoreRootfsProgressBar(progress = installProgress)
-                } else if (isInstalling) {
+                } else if (isInstalling || isInstallingToolchain || isProbing) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
@@ -593,24 +727,65 @@ private fun WorkspaceHubStatusTab(
                     )
                 }
 
-                Button(
-                    onClick = onInstallOrRepair,
-                    enabled = !isInstalling,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.Bash,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = when {
-                            isInstalling -> "正在安装 PRoot 核心环境..."
-                            shellStatus == WorkspaceShellStatus.READY -> "修复 / 重装核心环境"
-                            else -> "一键安装 PRoot 核心环境"
-                        },
-                    )
+                if (shellStatus == WorkspaceShellStatus.READY && workspace != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onProbeCheck,
+                            enabled = !isInstalling && !isInstallingToolchain && !isProbing,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("检查环境", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (toolProbe?.missingTools?.isNotEmpty() == true) {
+                            Button(
+                                onClick = onInstallMissingToolchain,
+                                enabled = !isInstalling && !isInstallingToolchain && !isProbing,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = if (isInstallingToolchain) "补齐中..." else "补齐常用工具",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onRequestRebuild,
+                        enabled = !isInstalling && !isInstallingToolchain,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Bash,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isInstalling) "正在重建 Linux 根目录..." else "重建 Linux 根目录（保留 /workspace）")
+                    }
+                } else {
+                    Button(
+                        onClick = onInstallFresh,
+                        enabled = !isInstalling && !isInstallingToolchain,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Bash,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                isInstalling -> "正在安装 Linux 基础环境..."
+                                workspace == null -> "创建并初始化默认工作区"
+                                else -> "一键安装 Linux 基础环境"
+                            },
+                        )
+                    }
                 }
             }
         }

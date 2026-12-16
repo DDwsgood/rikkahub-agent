@@ -380,6 +380,77 @@ class WorkspaceRepository(
     }
 
     /**
+     * P1-17 / P1-18: Non-destructive probe of core Linux binaries currently installed inside the
+     * workspace's PRoot rootfs. Never stops running processes or modifies files.
+     */
+    data class CoreToolsProbeResult(
+        val rootfsReady: Boolean,
+        val installedTools: List<String>,
+        val missingTools: List<String>,
+    )
+
+    suspend fun probeCoreTools(id: String): CoreToolsProbeResult = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext CoreToolsProbeResult(
+            rootfsReady = false,
+            installedTools = emptyList(),
+            missingTools = CORE_PROBE_BINARIES,
+        )
+        val hasRootfs = manager.hasRootfs(workspace.root)
+        if (!hasRootfs) {
+            return@withContext CoreToolsProbeResult(
+                rootfsReady = false,
+                installedTools = emptyList(),
+                missingTools = CORE_PROBE_BINARIES,
+            )
+        }
+        val linuxDir = manager.linuxDir(workspace.root)
+        val searchDirs = listOf("bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin")
+        val installed = mutableListOf<String>()
+        val missing = mutableListOf<String>()
+        for (bin in CORE_PROBE_BINARIES) {
+            val found = searchDirs.any { rel ->
+                java.io.File(linuxDir, "$rel/$bin").exists()
+            }
+            if (found) installed += bin else missing += bin
+        }
+        CoreToolsProbeResult(
+            rootfsReady = true,
+            installedTools = installed,
+            missingTools = missing,
+        )
+    }
+
+    /**
+     * P1-17: Non-destructively installs missing core utilities inside an already-ready Alpine PRoot
+     * rootfs via `apk add`, preserving user packages and `/workspace` files.
+     */
+    suspend fun installMissingToolchain(id: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val probe = probeCoreTools(id)
+            if (!probe.rootfsReady) error("PRoot Linux 基础环境尚未安装")
+            val apkPackages = buildList {
+                if ("bash" in probe.missingTools) add("bash")
+                if ("rg" in probe.missingTools) add("ripgrep")
+                if ("fd" in probe.missingTools) add("fd")
+                if ("jq" in probe.missingTools) add("jq")
+                if ("git" in probe.missingTools) add("git")
+                if ("ssh" in probe.missingTools) add("openssh-client")
+                if ("curl" in probe.missingTools) add("curl")
+                if ("zip" in probe.missingTools) add("zip")
+                if ("node" in probe.missingTools) add("nodejs")
+                if ("python3" in probe.missingTools) add("python3")
+            }
+            if (apkPackages.isEmpty()) return@runCatching "常用工具均已就绪"
+            val cmd = "apk update && apk add --no-cache ${apkPackages.joinToString(" ")}"
+            val res = executeCommand(id = id, command = cmd, cwd = "", timeoutMillis = 240_000L)
+            if (res.exitCode != 0) {
+                error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(300)}")
+            }
+            "已补齐工具：${apkPackages.joinToString(", ")}"
+        }
+    }
+
+    /**
      * Dual-mode core PRoot rootfs installer for the mandatory Bot workspace base.
      * Unpacks bundled `assets/workspace/rootfs-{arch}.tar.xz` when present, otherwise
      * downloads from the configured core rootfs URL with optional SHA-256 verification.
@@ -888,6 +959,9 @@ class WorkspaceRepository(
     }
 
     companion object {
+        private val CORE_PROBE_BINARIES = listOf(
+            "sh", "bash", "rg", "fd", "jq", "git", "ssh", "curl", "zip", "node", "python3", "uv",
+        )
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
 

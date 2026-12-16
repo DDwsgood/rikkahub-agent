@@ -32,6 +32,7 @@ class ConversationPrefixCache(
         val initialToolNames: List<String>,
         val enabledSkillsSorted: List<String>,
         val localeTag: String,
+        val memoryVersion: Long = 0L,
     )
 
     class Snapshot(

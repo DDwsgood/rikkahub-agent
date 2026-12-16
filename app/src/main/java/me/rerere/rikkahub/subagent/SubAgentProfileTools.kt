@@ -165,6 +165,10 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
                 } else {
                     existing?.defaultMaxTrips
                 },
+                capabilityPacks = existing?.capabilityPacks ?: setOf(me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE),
+                modelTier = existing?.modelTier ?: me.rerere.rikkahub.data.bot.ModelTier.BALANCED,
+                workspaceCwd = existing?.workspaceCwd,
+                presentationMode = existing?.presentationMode ?: me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT,
             )
             savedProfile = target
             wasUpdated = existing != null

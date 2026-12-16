@@ -5,8 +5,14 @@ import kotlinx.coroutines.flow.map
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
 import me.rerere.rikkahub.data.model.AssistantMemory
+import java.util.concurrent.atomic.AtomicLong
 
 class MemoryRepository(private val memoryDAO: MemoryDAO) {
+    private val versionCounter = AtomicLong(0L)
+
+    /** Monotonic counter bumped on every mutation so prefix caches invalidate immediately. */
+    fun currentVersion(): Long = versionCounter.get()
+
     companion object {
         const val GLOBAL_MEMORY_ID = "__global__"
     }
@@ -36,6 +42,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
 
     suspend fun deleteMemoriesOfAssistant(assistantId: String) {
         memoryDAO.deleteMemoriesOfAssistant(assistantId)
+        versionCounter.incrementAndGet()
     }
 
     suspend fun updateContent(
@@ -52,6 +59,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
             updatedAtMs = System.currentTimeMillis(),
         )
         memoryDAO.updateMemory(newMemory)
+        versionCounter.incrementAndGet()
         return newMemory.toModel()
     }
 
@@ -72,11 +80,13 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
             sourceTaskId = sourceTaskId,
         )
         val newId = memoryDAO.insertMemory(entity).toInt()
+        versionCounter.incrementAndGet()
         return entity.copy(id = newId).toModel()
     }
 
     suspend fun deleteMemory(id: Int) {
         memoryDAO.deleteMemory(id)
+        versionCounter.incrementAndGet()
     }
 
     /**
@@ -104,6 +114,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
                 memoryDAO.deleteMemory(legacy.id)
             }
         }
+        versionCounter.incrementAndGet()
         return migrated
     }
 }

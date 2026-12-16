@@ -218,9 +218,14 @@ class TaskEscalationCoordinator(
         taskConversationId: Uuid,
         answer: String,
         answeredByParent: Boolean,
+        expectedEscalationId: String? = null,
     ): Boolean {
         val pending = _pendingEscalations.value[taskConversationId]
         if (pending != null && pending.kind != KIND_CLARIFICATION) return false
+        if (pending != null && expectedEscalationId != null && pending.id != expectedEscalationId) return false
+        // Server-side enforcement (P1-08): when the worker explicitly requested a direct user
+        // decision (canParentAnswer == false), Main Bot cannot hijack or auto-answer on the user's behalf.
+        if (answeredByParent && pending != null && !pending.canParentAnswer) return false
         val deferred = deferreds[taskConversationId] ?: return false
         val resolution = EscalationResolution.Answered(
             answer = answer,
@@ -238,6 +243,70 @@ class TaskEscalationCoordinator(
             }
         }
         return completed
+    }
+
+    /**
+     * Registers a real per-tool execution approval wait for a background Task Session.
+     * Pauses [isPausedFlow] (so [awaitWithPausableTimeout] stops counting active execution time),
+     * persists [TaskSessionStatus.AWAITING_APPROVAL] in Room, and exposes an actionable approval
+     * card in Main Bot & Task Detail.
+     */
+    suspend fun registerToolApprovalWait(
+        taskConversationId: Uuid,
+        toolCallId: String,
+        toolName: String,
+        argsPreview: String,
+        reason: String = "",
+    ) {
+        val escalation = PendingTaskEscalation(
+            id = "tool_$toolCallId",
+            kind = KIND_TOOL_APPROVAL,
+            question = "允许此任务执行工具「$toolName」吗？",
+            blockingReason = reason.ifBlank { "需要确认后再执行具体操作" },
+            toolCallId = toolCallId,
+            toolName = toolName,
+            toolArgsPreview = argsPreview.take(400),
+            createdAtMs = System.currentTimeMillis(),
+        )
+        runCatching {
+            taskSessionRepo.setPendingEscalation(
+                conversationId = taskConversationId,
+                status = TaskSessionStatus.AWAITING_APPROVAL,
+                escalation = escalation,
+            )
+        }.onFailure { err ->
+            logSafe { Log.w(ESCALATION_TAG, "failed to persist tool approval wait for $taskConversationId", err) }
+        }
+        _pendingEscalations.update { it + (taskConversationId to escalation) }
+    }
+
+    /** Clears a pending per-tool approval wait and restores [TaskSessionStatus.RUNNING] in Room. */
+    suspend fun clearToolApprovalWait(
+        taskConversationId: Uuid,
+        toolCallId: String,
+    ) {
+        val expectedId = "tool_$toolCallId"
+        _pendingEscalations.update { current ->
+            if (current[taskConversationId]?.id == expectedId) {
+                current - taskConversationId
+            } else {
+                current
+            }
+        }
+        runCatching {
+            val existing = taskSessionRepo.getById(taskConversationId)
+            if (existing != null && existing.status == TaskSessionStatus.AWAITING_APPROVAL &&
+                existing.pendingEscalation?.id == expectedId
+            ) {
+                taskSessionRepo.setPendingEscalation(
+                    conversationId = taskConversationId,
+                    status = TaskSessionStatus.RUNNING,
+                    escalation = null,
+                )
+            }
+        }.onFailure { err ->
+            logSafe { Log.w(ESCALATION_TAG, "failed to clear tool approval wait for $taskConversationId", err) }
+        }
     }
 
     fun resolveCapability(
@@ -353,6 +422,7 @@ class TaskEscalationCoordinator(
     companion object {
         const val KIND_CLARIFICATION = "clarification"
         const val KIND_CAPABILITY_REQUEST = "capability_request"
+        const val KIND_TOOL_APPROVAL = "tool_approval"
     }
 }
 

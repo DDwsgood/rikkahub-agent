@@ -1,0 +1,101 @@
+name: Android Emulator Bot UI Screenshots & Migration Check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/bot-architecture
+
+permissions:
+  contents: read
+
+jobs:
+  bot-emulator-screenshots:
+    name: Android 34 Emulator (Bot UI + Room v32->v33)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Prepare Android SDK 37 and KVM
+        run: |
+          sudo chown "$(id -un)" /dev/kvm
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --channel=3 'platforms;android-37.0' 'build-tools;36.0.0'
+
+      - name: Compile debug app and androidTest APK
+        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-configuration-cache --max-workers=4
+
+      - name: Run Bot UI Screenshot & Room Migration v32->v33 tests on Android 34 Emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            bash -c '
+              adb shell rm -rf /sdcard/Pictures/RikkaHubBotEmu || true
+              test_rc=0
+              ./gradlew :app:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 \
+                -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.data.db.migrations.Migration_32_33_Test,me.rerere.rikkahub.bot.BotUiScreenshotTest \
+                || test_rc=$?
+              mkdir -p bot-emulator-screenshots
+              adb pull /sdcard/Pictures/RikkaHubBotEmu/. bot-emulator-screenshots/ || true
+              if [ "$test_rc" -ne 0 ]; then
+                adb logcat -d -t 500 > bot-emulator-screenshots/logcat-tail.txt || true
+              fi
+              ls -la bot-emulator-screenshots/
+              exit "$test_rc"
+            '
+
+      - name: Verify Room migration test and captured PNG screenshots
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          cases = [c for f in Path('app/build/outputs/androidTest-results').rglob('TEST-*.xml') for c in ET.parse(f).iter('testcase')]
+          for case in cases:
+              status = [child.tag for child in case]
+              print(f"{case.get('classname')}.{case.get('name')}: {status or 'PASS'}")
+              for child in case:
+                  if child.tag in ('failure', 'error'):
+                      print(child.text)
+          print(f"Total device tests: {len(cases)}")
+          shots = sorted(Path('bot-emulator-screenshots').glob('*.png'))
+          print("Captured screenshots:", [(s.name, s.stat().st_size) for s in shots])
+          assert len(cases) >= 2, f"Expected >=2 instrumented test cases, got {len(cases)}"
+          assert all(c.find('skipped') is None and c.find('failure') is None and c.find('error') is None for c in cases)
+          assert len(shots) >= 10, f"Expected >=10 real emulator screenshots, got {len(shots)}"
+          PY
+
+      - name: Upload Android Emulator Bot UI screenshots & test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-bot-screenshots
+          path: |
+            bot-emulator-screenshots/
+            app/build/outputs/androidTest-results/
+          if-no-files-found: warn
+          retention-days: 14

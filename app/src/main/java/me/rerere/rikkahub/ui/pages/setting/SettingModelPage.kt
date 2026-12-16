@@ -60,6 +60,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ReasoningButton
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
@@ -125,6 +126,8 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
 @Composable
 private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding: PaddingValues) {
     val navController = LocalNavController.current
+    val currentAssistant = settings.getCurrentAssistant()
+    val effectiveBalancedModelId = currentAssistant.chatModelId ?: settings.chatModelId
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding + PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -145,11 +148,11 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "Bot 三档模型池（Model Roster）",
+                        text = "三档任务模型分工",
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
-                        text = "主 Bot 按任务复杂度在 平衡 / 快速 / 深度 三档之间自动路由并在失败时逐级升档；未单独配置快速档或深度档时自动回退至主脑模型。",
+                        text = "派发后台任务时可按难度在主力 / 轻量 / 深度三档之间自动选择；若未单独指定轻量或深度模型，将自动跟随主力模型。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
                     )
@@ -175,12 +178,21 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
         }
         item(key = "tierBalanced") {
             ModelSettingItem(
-                title = "主脑 / 平衡档 (Balanced)",
-                description = "主会话日常对话、任务编排与中等复杂度任务（也是快速档 / 深度档未配置时的默认回退模型）",
-                modelId = settings.chatModelId,
+                title = "主力模型（日常与平衡任务）",
+                description = "用于主会话聊天、任务编排与常规后台任务；也是轻量档和深度档未设置时的默认回退模型",
+                modelId = effectiveBalancedModelId,
                 providers = settings.providers,
-                onSelect = { model -> vm.updateSettings { it.copy(chatModelId = model.id) } },
-                tierBadge = "主脑 · Bal",
+                onSelect = { model ->
+                    vm.updateSettings { latest ->
+                        latest.copy(
+                            chatModelId = model.id,
+                            assistants = latest.assistants.map { asst ->
+                                if (asst.id == latest.assistantId) asst.copy(chatModelId = model.id) else asst
+                            },
+                        )
+                    }
+                },
+                tierBadge = "主力",
                 tierBadgeType = TagType.INFO,
                 reasoningTitle = stringResource(R.string.default_chat_reasoning),
                 reasoningHint = stringResource(R.string.default_chat_reasoning_hint),
@@ -190,14 +202,15 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
         }
         item(key = "tierFast") {
             ModelSettingItem(
-                title = "轻量 / 快速档 (Fast)",
-                description = "简单检索、摘要、格式整理与低成本子任务，未配置或不可用时自动回退主脑模型",
+                title = "轻量模型（简单检索与摘要）",
+                description = "适合快速查阅、摘要整理与低成本任务；清空后自动跟随主力模型",
                 modelId = settings.fastModelId,
                 providers = settings.providers,
                 onSelect = { model -> vm.updateSettings { it.copy(fastModelId = model.id) } },
-                tierBadge = "快速 · Fast",
+                onClear = { vm.updateSettings { it.copy(fastModelId = Uuid.NIL) } },
+                tierBadge = "轻量",
                 tierBadgeType = TagType.SUCCESS,
-                unsetLabel = "自动回退主脑模型",
+                unsetLabel = "跟随主力模型",
                 reasoningLevel = settings.fastModelReasoningLevel,
                 onUpdateReasoningLevel = { level ->
                     vm.updateSettings { it.copy(fastModelReasoningLevel = level) }
@@ -206,15 +219,15 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
         }
         item(key = "tierDeep") {
             ModelSettingItem(
-                title = "重度 / 深度档 (Deep)",
-                description = "复杂编码、深度调研、多步推理与高难度任务，未配置时自动回退主脑模型",
+                title = "深度模型（复杂编码与推理）",
+                description = "适合复杂编码、深度调研与长链路分析；清空后自动跟随主力模型",
                 modelId = settings.deepModelId,
                 providers = settings.providers,
                 onSelect = { model -> vm.updateSettings { it.copy(deepModelId = model.id) } },
                 onClear = { vm.updateSettings { it.copy(deepModelId = null) } },
-                tierBadge = "深度 · Deep",
+                tierBadge = "深度",
                 tierBadgeType = TagType.WARNING,
-                unsetLabel = "自动回退主脑模型",
+                unsetLabel = "跟随主力模型",
             )
         }
         item {
@@ -337,7 +350,7 @@ private fun AutoCompactionSettingItem(
     }
 
     CardGroup(
-        title = { Text("4 层无感上下文压缩") },
+        title = { Text("长对话自动整理") },
     ) {
         item(
             headlineContent = {
@@ -345,7 +358,7 @@ private fun AutoCompactionSettingItem(
             },
             supportingContent = {
                 Text(
-                    "启用 4 层无感压缩管线：MicroCompact 工具输出微压缩 + Shadow Compaction 后台影子压缩 + 自动回退摘要与紧急截断，保持长对话流畅且不中断推理。"
+                    "对话变长时自动精简早期工具输出并在后台准备摘要（原始记录完整保留在本地，可随时按需回查）；后台生成摘要会消耗额外模型额度。"
                 )
             },
             trailingContent = {
@@ -608,7 +621,7 @@ private fun ModelSettingItem(
         ) {
             item(
                 onClick = { state.open() },
-                headlineContent = { Text(title) },
+                headlineContent = { Text("当前模型") },
                 trailingContent = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

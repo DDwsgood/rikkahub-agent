@@ -4,8 +4,12 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -26,8 +30,22 @@ class HistoryVM(
         .map { it.getCurrentAssistant() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val conversations = assistant.flatMapLatest { assistant ->
-        conversationRepo.getConversationsOfAssistant(assistant?.id ?: Uuid.random())
+    /** Show conversations across all assistants/folders by default so legacy migrated chats remain accessible. */
+    private val _showAllHistory = MutableStateFlow(true)
+    val showAllHistory: StateFlow<Boolean> = _showAllHistory.asStateFlow()
+
+    fun setShowAllHistory(showAll: Boolean) {
+        _showAllHistory.value = showAll
+    }
+
+    val conversations = combine(assistant, _showAllHistory) { currentAssistant, showAll ->
+        currentAssistant to showAll
+    }.flatMapLatest { (currentAssistant, showAll) ->
+        if (showAll) {
+            conversationRepo.getAllConversationsLight()
+        } else {
+            conversationRepo.getConversationsOfAssistant(currentAssistant?.id ?: Uuid.random())
+        }
     }.catch {
         Log.e(TAG, "Error: ${it.message}")
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())

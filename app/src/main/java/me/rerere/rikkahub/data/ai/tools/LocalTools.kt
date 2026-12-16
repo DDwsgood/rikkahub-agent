@@ -880,6 +880,13 @@ class LocalTools(
         return tools.map { t ->
             val withApproval = if (ToolApprovalDefaults.requiresApproval(t.name)) {
                 t.copy(needsApproval = { true })
+            } else if (t.name == "web_fetch") {
+                t.copy(needsApproval = { input ->
+                    ToolApprovalDefaults.requiresApproval(
+                        "web_fetch",
+                        input as? kotlinx.serialization.json.JsonObject,
+                    )
+                })
             } else {
                 t
             }

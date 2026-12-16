@@ -13,11 +13,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -30,12 +33,14 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -92,6 +97,7 @@ import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -100,8 +106,157 @@ import java.util.Locale
 import kotlin.uuid.Uuid
 
 /**
- * Floating live status banner rendered inside the Main Bot chat thread whenever background
- * Task Sessions are active or awaiting user clarification / capability authorization.
+ * Single-line non-overlapping status strip placed in layout flow ABOVE [ChatList] in the Main Bot
+ * conversation. Replaces the floating overlay stack so chat messages are never obscured; tapping
+ * opens a scrollable bottom sheet with all active tasks and pending approvals / clarifications.
+ */
+@Composable
+fun BotCompactTaskStrip(
+    onOpenTaskDetail: (Uuid) -> Unit,
+    externalExpandRequest: Boolean = false,
+    onConsumeExpandRequest: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val taskSessionRepo = koinInject<TaskSessionRepository>()
+    val escalationCoordinator = koinInject<TaskEscalationCoordinator>()
+
+    val activeTasks by taskSessionRepo.observeActiveTasks()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val liveEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
+
+    val awaitingCount = remember(activeTasks, liveEscalations) {
+        val ids = linkedSetOf<Uuid>()
+        liveEscalations.keys.forEach { ids += it }
+        activeTasks.forEach { task ->
+            if (task.status.isAwaiting && task.pendingEscalation != null) ids += task.conversationId
+        }
+        ids.size
+    }
+    var showSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(externalExpandRequest) {
+        if (externalExpandRequest) {
+            if (activeTasks.isNotEmpty() || awaitingCount > 0) {
+                showSheet = true
+            }
+            onConsumeExpandRequest()
+        }
+    }
+
+    if (activeTasks.isEmpty() && awaitingCount == 0) {
+        if (showSheet) showSheet = false
+        return
+    }
+
+    val hasAwaiting = awaitingCount > 0
+    val containerColor = if (hasAwaiting) {
+        MaterialTheme.colorScheme.tertiaryContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val contentColor = if (hasAwaiting) {
+        MaterialTheme.colorScheme.onTertiaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+
+    val summaryText = when {
+        hasAwaiting && activeTasks.size > awaitingCount ->
+            "${awaitingCount} 项待确认 · ${activeTasks.size} 个后台任务运行中"
+        hasAwaiting ->
+            "${awaitingCount} 项后台任务等待你的确认或授权"
+        activeTasks.size == 1 ->
+            "任务执行中：${activeTasks.first().title.ifBlank { "后台任务" }}"
+        else ->
+            "${activeTasks.size} 个后台任务正在执行"
+    }
+
+    Surface(
+        onClick = { showSheet = true },
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        contentColor = contentColor,
+        tonalElevation = 1.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (hasAwaiting) {
+                Icon(
+                    imageVector = HugeIcons.Alert01,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp),
+                )
+            } else {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = contentColor,
+                )
+            }
+            Text(
+                text = summaryText,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = if (hasAwaiting) "去处理" else "查看",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor,
+            )
+            Icon(
+                imageVector = HugeIcons.ArrowRight01,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+
+    if (showSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+            ) {
+                Text(
+                    text = if (hasAwaiting) "待处理与运行中的任务" else "运行中的后台任务",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+                BotLiveTaskBanner(
+                    onOpenTaskDetail = { taskId ->
+                        showSheet = false
+                        onOpenTaskDetail(taskId)
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Live task & escalation list rendered inside [BotCompactTaskStrip]'s expandable sheet
+ * (and reusable anywhere a full live task & approval panel is needed).
  */
 @Composable
 fun BotLiveTaskBanner(
@@ -111,6 +266,7 @@ fun BotLiveTaskBanner(
     val taskSessionRepo = koinInject<TaskSessionRepository>()
     val escalationCoordinator = koinInject<TaskEscalationCoordinator>()
     val taskSessionEngine = koinInject<TaskSessionEngine>()
+    val chatService = koinInject<ChatService>()
     val settingsStore = koinInject<SettingsStore>()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
@@ -161,6 +317,7 @@ fun BotLiveTaskBanner(
                                 taskConversationId = taskId,
                                 answer = cleaned,
                                 answeredByParent = false,
+                                expectedEscalationId = escalation.id,
                             )
                             if (!resolvedLive) {
                                 runCatching {
@@ -232,14 +389,30 @@ fun BotLiveTaskBanner(
                         )
                     }
                 },
+                onResolveToolApproval = { approved, approvalScope ->
+                    val toolCallId = escalation.toolCallId
+                    if (!toolCallId.isNullOrBlank()) {
+                        chatService.handleToolApproval(
+                            conversationId = taskId,
+                            toolCallId = toolCallId,
+                            approved = approved,
+                            reason = if (approved) "" else "用户拒绝执行工具",
+                            scope = approvalScope,
+                            toolName = escalation.toolName,
+                        )
+                        toaster.show(
+                            if (approved) "已允许执行 ${escalation.toolName.orEmpty()}" else "已拒绝执行工具",
+                            type = if (approved) ToastType.Success else ToastType.Warning,
+                        )
+                    }
+                },
                 onOpenTaskDetail = { onOpenTaskDetail(taskId) },
                 onTakeoverBrowser = if (escalation.requestedPack == CapabilityPack.BROWSER_INTERACT) {
                     {
+                        // P1-08: Strict conversation binding — never attach to another session's tab.
                         val targetId = taskId.toString()
                         if (browserState.isVisibleForConversation(targetId)) {
                             browserTakeoverConversationId = targetId
-                        } else if (browserState.hasLiveTabs && !browserState.conversationId.isNullOrBlank()) {
-                            browserTakeoverConversationId = browserState.conversationId
                         } else {
                             toaster.show("当前任务尚未打开浏览器标签页", type = ToastType.Warning)
                         }
@@ -331,24 +504,27 @@ fun ActionEscalationCard(
     escalation: PendingTaskEscalation,
     onResolveClarification: (String) -> Unit,
     onResolveCapability: (approved: Boolean, grantGlobally: Boolean) -> Unit,
+    onResolveToolApproval: ((approved: Boolean, scope: ChatService.ApprovalScope) -> Unit)? = null,
     onOpenTaskDetail: (() -> Unit)? = null,
     onTakeoverBrowser: (() -> Unit)? = null,
     onOpenCapabilitiesSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val amberAccent = if (isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
-    val amberContainer = if (isDark) Color(0xFF2B2111) else Color(0xFFFFFBEB)
-    val amberBadgeBg = amberAccent.copy(alpha = if (isDark) 0.22f else 0.14f)
+    val containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f)
+    val accentColor = MaterialTheme.colorScheme.onTertiaryContainer
+    val borderColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
+    val badgeBg = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
 
     val isCapability = escalation.kind == TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST
+    val isToolApproval = escalation.kind == TaskEscalationCoordinator.KIND_TOOL_APPROVAL
     var customReply by remember(escalation.id, taskId) { mutableStateOf("") }
+    var confirmGlobalGrant by remember(escalation.id, taskId) { mutableStateOf(false) }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = amberContainer,
-        border = BorderStroke(1.dp, amberAccent.copy(alpha = 0.65f)),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
         tonalElevation = 1.dp,
     ) {
         Column(
@@ -374,13 +550,16 @@ fun ActionEscalationCard(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .background(amberBadgeBg),
+                        .background(badgeBg),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = if (isCapability) HugeIcons.Alert01 else HugeIcons.BubbleChatQuestion,
+                        imageVector = when {
+                            isCapability || isToolApproval -> HugeIcons.Alert01
+                            else -> HugeIcons.BubbleChatQuestion
+                        },
                         contentDescription = null,
-                        tint = amberAccent,
+                        tint = accentColor,
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -390,10 +569,14 @@ fun ActionEscalationCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = if (isCapability) "需要能力授权" else "任务等待你的确认",
+                            text = when {
+                                isToolApproval -> "需要确认执行操作"
+                                isCapability -> "需要能力授权"
+                                else -> "任务等待你的确认"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = amberAccent,
+                            color = accentColor,
                         )
                         Text(
                             text = "·",
@@ -439,6 +622,25 @@ fun ActionEscalationCard(
                 )
             }
 
+            if (!escalation.toolArgsPreview.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.8f),
+                ) {
+                    Text(
+                        text = escalation.toolArgsPreview,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
             if (!escalation.targetScope.isNullOrBlank()) {
                 Text(
                     text = "作用范围：${escalation.targetScope}",
@@ -451,7 +653,7 @@ fun ActionEscalationCard(
             if (!escalation.missingSystemPermission.isNullOrBlank()) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
                 ) {
                     Text(
                         text = "缺少系统权限：${escalation.missingSystemPermission}",
@@ -462,7 +664,44 @@ fun ActionEscalationCard(
                 }
             }
 
-            if (isCapability) {
+            if (isToolApproval) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            onResolveToolApproval?.invoke(true, ChatService.ApprovalScope.Once)
+                        },
+                        enabled = onResolveToolApproval != null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("仅本次允许", style = MaterialTheme.typography.labelMedium)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            onResolveToolApproval?.invoke(true, ChatService.ApprovalScope.ChatScope)
+                        },
+                        enabled = onResolveToolApproval != null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("本任务内允许", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onResolveToolApproval?.invoke(false, ChatService.ApprovalScope.Once)
+                        },
+                        enabled = onResolveToolApproval != null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("拒绝", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            } else if (isCapability) {
                 val requestedPack = escalation.requestedPack
                 if (requestedPack != null) {
                     Row(
@@ -486,14 +725,15 @@ fun ActionEscalationCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    FilledTonalButton(
+                    // Principle of least privilege: one-time grant is the primary filled action.
+                    Button(
                         onClick = { onResolveCapability(true, false) },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text("仅本次授权", style = MaterialTheme.typography.labelMedium)
                     }
-                    Button(
-                        onClick = { onResolveCapability(true, true) },
+                    OutlinedButton(
+                        onClick = { confirmGlobalGrant = true },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Text("全局开启", style = MaterialTheme.typography.labelMedium)
@@ -532,7 +772,7 @@ fun ActionEscalationCard(
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("系统权限", style = MaterialTheme.typography.labelMedium)
+                            Text("权限设置", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -600,6 +840,32 @@ fun ActionEscalationCard(
                 }
             }
         }
+    }
+
+    if (confirmGlobalGrant) {
+        val packLabel = escalation.requestedPack?.displayLabel() ?: "该能力"
+        AlertDialog(
+            onDismissRequest = { confirmGlobalGrant = false },
+            title = { Text("确认全局开启「$packLabel」？") },
+            text = {
+                Text("全局开启后，后续派发的后台任务均可直接申请并使用该能力，无需每次授权。若仅希望放行当前任务，建议点击“仅本次授权”。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmGlobalGrant = false
+                        onResolveCapability(true, true)
+                    },
+                ) {
+                    Text("确认全局开启")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmGlobalGrant = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 

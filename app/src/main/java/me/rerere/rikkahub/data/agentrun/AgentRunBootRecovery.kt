@@ -64,6 +64,18 @@ class AgentRunBootRecovery(
             .getOrDefault(0)
     }
 
+    suspend fun recoverStaleTaskSessions(
+        taskSessionRepo: me.rerere.rikkahub.data.repository.TaskSessionRepository,
+        reason: String = "应用重启后中断，可进入详情页继续追问",
+    ): Int = runCatching {
+        val count = taskSessionRepo.markStaleActiveTasksInterrupted(reason)
+        if (count > 0) {
+            logSafe { Log.w(TAG, "recoverStaleTaskSessions: reconciled $count ghost task_sessions row(s)") }
+        }
+        count
+    }.onFailure { logSafe { Log.w(TAG, "recoverStaleTaskSessions failed", it) } }
+        .getOrDefault(0)
+
     companion object {
         // Channel importance is immutable once created — the recovery alert moved to a
         // new IMPORTANCE_HIGH channel id so an interrupted-run warning is a heads-up

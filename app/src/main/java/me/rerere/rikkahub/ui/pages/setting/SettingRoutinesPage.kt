@@ -104,9 +104,9 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                     )
                     item(
                         leadingContent = { Icon(HugeIcons.Telegram, null) },
-                        headlineContent = { Text("Telegram 直连主脑统一线程") },
+                        headlineContent = { Text("Telegram 直连主会话统一线程") },
                         supportingContent = {
-                            Text("开启后，Telegram 消息直接汇入主 Bot 连续线程，共享上下文与长期记忆")
+                            Text("开启后，白名单内的 Telegram 消息汇入主会话共享上下文；手机端本地对话不会自动推送到 Telegram，关闭后立即解绑")
                         },
                         trailingContent = {
                             Switch(

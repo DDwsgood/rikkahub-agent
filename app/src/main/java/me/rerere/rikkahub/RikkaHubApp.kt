@@ -158,12 +158,19 @@ class RikkaHubApp : Application() {
         initEmbeddedTermux()
 
         // One-time Bot architecture migration (legacy assistants -> TaskTemplates,
-        // per-assistant memories -> unified L1 global memory, ensure MAIN_BOT_CONVERSATION_ID).
+        // per-assistant memories -> unified L1 global memory, ensure MAIN_BOT_CONVERSATION_ID)
+        // + P1-14 cold-boot reconciliation of ghost running/awaiting `task_sessions` rows.
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 get<me.rerere.rikkahub.data.bot.BotLegacyMigrator>().migrateIfNeeded()
             }.onFailure {
                 Log.w(TAG, "BotLegacyMigrator failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkahub.data.agentrun.AgentRunBootRecovery>()
+                    .recoverStaleTaskSessions(get())
+            }.onFailure {
+                Log.w(TAG, "recoverStaleTaskSessions failed", it)
             }
         }
 

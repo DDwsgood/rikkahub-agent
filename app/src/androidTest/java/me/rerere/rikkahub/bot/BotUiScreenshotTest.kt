@@ -586,11 +586,26 @@ class BotUiScreenshotTest {
     private fun waitForNodeBounds(query: String, timeoutMs: Long = 10_000L): Rect {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
+            dismissSystemAnrIfPresent()
             findVisibleNodeBounds(query)?.let { return it }
             SystemClock.sleep(250L)
         }
+        runCatching { captureDeviceScreenshot("99_timeout_debug.png") }
         val dump = collectVisibleLabels().take(40).joinToString(" | ")
         throw AssertionError("Timed out (${timeoutMs}ms) waiting for visible node matching '$query'. Visible labels: [$dump]")
+    }
+
+    private fun dismissSystemAnrIfPresent() {
+        val hasAnr = findVisibleNodeBounds("isn't responding") != null ||
+            findVisibleNodeBounds("keeps stopping") != null
+        if (hasAnr) {
+            val closeBtn = findVisibleNodeBounds("Close app") ?: findVisibleNodeBounds("Wait")
+            if (closeBtn != null) {
+                Log.w(TAG, "Dismissing Android system dialog via tap on $closeBtn")
+                tapBoundsCenter(closeBtn)
+                SystemClock.sleep(600L)
+            }
+        }
     }
 
     private fun findVisibleNodeBounds(query: String): Rect? {
@@ -722,6 +737,7 @@ class BotUiScreenshotTest {
     }
 
     private fun captureDeviceScreenshot(fileName: String) {
+        dismissSystemAnrIfPresent()
         val bmp = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
         assertNotNull("UiAutomation.takeScreenshot() returned null for $fileName", bmp)
         val out = File(screenshotDir, fileName)

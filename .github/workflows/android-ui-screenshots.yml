@@ -52,7 +52,7 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: bash -c 'adb shell rm -rf /sdcard/Pictures/RikkaHubBotEmu || true; test_rc=0; ./gradlew :app:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.data.db.migrations.Migration_32_33_Test,me.rerere.rikkahub.bot.BotUiScreenshotTest || test_rc=$?; mkdir -p bot-emulator-screenshots; adb pull /sdcard/Pictures/RikkaHubBotEmu/. bot-emulator-screenshots/ || true; if [ "$test_rc" -ne 0 ]; then adb logcat -d -t 500 > bot-emulator-screenshots/logcat-tail.txt || true; fi; ls -la bot-emulator-screenshots/; exit "$test_rc"'
+          script: bash -c 'adb shell rm -rf /sdcard/Pictures/RikkaHubBotEmu || true; test_rc=0; timeout 300 ./gradlew :app:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.data.db.migrations.Migration_32_33_Test,me.rerere.rikkahub.bot.BotUiScreenshotTest || test_rc=$?; mkdir -p bot-emulator-screenshots; adb pull /sdcard/Pictures/RikkaHubBotEmu/. bot-emulator-screenshots/ || true; if [ "$test_rc" -ne 0 ]; then adb logcat -d -t 500 > bot-emulator-screenshots/logcat-tail.txt || true; fi; ls -la bot-emulator-screenshots/; exit "$test_rc"'
 
       - name: Verify Room migration test and captured PNG screenshots
         if: always()

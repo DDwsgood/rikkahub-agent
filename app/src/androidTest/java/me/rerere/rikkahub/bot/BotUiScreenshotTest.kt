@@ -2,20 +2,15 @@ package me.rerere.rikkahub.bot
 
 import android.content.ContentValues
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
+import android.view.InputDevice
 import android.view.KeyEvent
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasScrollAction
-import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onFirst
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -56,7 +51,6 @@ import org.junit.After
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.koin.core.context.GlobalContext
@@ -65,19 +59,21 @@ import java.io.FileOutputStream
 import java.time.Instant
 import kotlin.uuid.Uuid
 
+private const val TAG = "BotUiScreenshotTest"
+
 /**
  * Real Android 34 Emulator E2E screenshot verification for RikkaHub Bot Architecture.
  *
+ * Uses native [android.app.UiAutomation] accessibility tree lookup + [MotionEvent] touch injection
+ * (never Compose `waitForIdle()`), so live `CircularProgressIndicator` spinners, timer coroutines,
+ * and `<artifact>` WebView cards NEVER stall the test runner.
+ *
  * Launches the REAL [RouteActivity] backed by real Room + DataStore + Koin DI seeded with
- * realistic Bot state, drives navigation through genuine Compose UI interactions, and exports
- * 10 real device PNG screenshots via MediaStore into `/sdcard/Pictures/RikkaHubBotEmu/` so
- * GitHub Actions can upload them for human and visual inspection.
+ * realistic Bot state, drives navigation through genuine touch taps across 10 key surfaces, and
+ * exports PNG screenshots via MediaStore into `/sdcard/Pictures/RikkaHubBotEmu/`.
  */
 @RunWith(AndroidJUnit4::class)
 class BotUiScreenshotTest {
-
-    @get:Rule
-    val composeRule = createEmptyComposeRule()
 
     private lateinit var screenshotDir: File
     private var scenario: ActivityScenario<RouteActivity>? = null
@@ -472,109 +468,250 @@ class BotUiScreenshotTest {
         }
     }
 
-    @Test
+    @Test(timeout = 180_000L)
     fun captureAllRealBotScreensOnAndroidEmulator() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         scenario = ActivityScenario.launch(RouteActivity::class.java)
 
-        // Wait for Main Bot ChatPage + non-overlapping compact task strip to render
-        waitForText("去处理", timeoutMs = 15_000L)
-        SystemClock.sleep(1_200L)
+        // 1. Main Bot Home (ChatPage with non-overlapping BotCompactTaskStrip ABOVE ChatList)
+        val stripBounds = waitForNodeBounds("去处理", timeoutMs = 20_000L)
+        SystemClock.sleep(1_400L)
         captureDeviceScreenshot("01_main_bot_home.png")
 
-        // 2. Tap compact task strip ("去处理") -> expandable bottom sheet with escalation card
-        composeRule.onNodeWithText("去处理", substring = true).performClick()
-        waitForText("仅本次授权", timeoutMs = 8_000L)
-        SystemClock.sleep(800L)
+        // 2. Tap compact task strip -> expandable bottom sheet with ActionEscalationCard
+        tapBoundsCenter(stripBounds)
+        waitForNodeBounds("仅本次授权", timeoutMs = 10_000L)
+        SystemClock.sleep(900L)
         captureDeviceScreenshot("02_task_escalation_sheet.png")
 
         // Dismiss escalation sheet
         injectBackKey()
-        SystemClock.sleep(700L)
+        SystemClock.sleep(800L)
 
         // 3. Open Right-Swipe Bot Command Center Drawer
-        composeRule.onNodeWithContentDescription(ctx.getString(R.string.menu)).performClick()
-        waitForText("进行中", timeoutMs = 8_000L)
+        tapNode(ctx.getString(R.string.menu), timeoutMs = 10_000L)
+        waitForNodeBounds("全部任务", timeoutMs = 10_000L)
         SystemClock.sleep(800L)
         captureDeviceScreenshot("03_bot_command_drawer.png")
 
         // 4. Inside drawer, switch to "全部任务" and open completed TaskSessionDetailPage
-        composeRule.onNodeWithText("全部任务").performClick()
-        waitForText("分析 Q4 营收与增长趋势", timeoutMs = 8_000L)
-        composeRule.onAllNodesWithText("分析 Q4 营收与增长趋势").onFirst().performClick()
-        waitForText("流程时间线", timeoutMs = 10_000L)
-        SystemClock.sleep(800L)
+        tapNode("全部任务", timeoutMs = 8_000L)
+        SystemClock.sleep(600L)
+        tapNode("分析 Q4 营收与增长趋势", timeoutMs = 8_000L)
+        waitForNodeBounds("流程时间线", timeoutMs = 12_000L)
+        SystemClock.sleep(900L)
         captureDeviceScreenshot("04_task_detail_timeline.png")
 
         // 5. Switch to "完整对话" tab inside TaskSessionDetailPage
-        composeRule.onNodeWithText("完整对话").performClick()
-        waitForText("任务派发指令", timeoutMs = 8_000L)
-        SystemClock.sleep(700L)
+        tapNode("完整对话", timeoutMs = 8_000L)
+        waitForNodeBounds("任务派发指令", timeoutMs = 8_000L)
+        SystemClock.sleep(800L)
         captureDeviceScreenshot("05_task_detail_transcript.png")
 
         // Navigate back to Main Bot
         injectBackKey()
-        waitForText("去处理", timeoutMs = 10_000L)
-        SystemClock.sleep(600L)
+        waitForNodeBounds("去处理", timeoutMs = 12_000L)
+        SystemClock.sleep(700L)
 
         // 6. Open Main Session Inspector via overflow menu -> "对话上下文与笔记"
-        composeRule.onNodeWithContentDescription(ctx.getString(R.string.accessibility_chat_options)).performClick()
-        waitForText("对话上下文与笔记", timeoutMs = 8_000L)
-        composeRule.onNodeWithText("对话上下文与笔记").performClick()
-        waitForText("上下文容量与自动整理", timeoutMs = 8_000L)
-        SystemClock.sleep(800L)
+        tapNode(ctx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
+        SystemClock.sleep(500L)
+        tapNode("对话上下文与笔记", timeoutMs = 8_000L)
+        waitForNodeBounds("上下文容量与自动整理", timeoutMs = 10_000L)
+        SystemClock.sleep(900L)
         captureDeviceScreenshot("06_main_session_inspector.png")
 
         // Dismiss inspector
         injectBackKey()
-        SystemClock.sleep(700L)
+        SystemClock.sleep(800L)
 
         // 7. Open Workspace Hub Sheet via TopBar Folder icon
-        composeRule.onNodeWithContentDescription(ctx.getString(R.string.chat_workspace_files_title)).performClick()
-        waitForText("工作区中心", timeoutMs = 8_000L)
-        SystemClock.sleep(900L)
+        tapNode(ctx.getString(R.string.chat_workspace_files_title), timeoutMs = 10_000L)
+        waitForNodeBounds("工作区中心", timeoutMs = 10_000L)
+        SystemClock.sleep(1_000L)
         captureDeviceScreenshot("07_workspace_hub.png")
 
         // Dismiss workspace hub
         injectBackKey()
-        SystemClock.sleep(700L)
+        SystemClock.sleep(800L)
 
         // 8. Navigate to 4-Group Bot Settings page via overflow menu
-        composeRule.onNodeWithContentDescription(ctx.getString(R.string.accessibility_chat_options)).performClick()
-        val settingsLabel = ctx.getString(R.string.settings)
-        waitForText(settingsLabel, timeoutMs = 8_000L)
-        composeRule.onNodeWithText(settingsLabel).performClick()
-        waitForText("我的 Bot", timeoutMs = 10_000L)
-        SystemClock.sleep(800L)
+        tapNode(ctx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
+        SystemClock.sleep(500L)
+        tapNode(ctx.getString(R.string.settings), timeoutMs = 8_000L)
+        waitForNodeBounds("我的 Bot", timeoutMs = 12_000L)
+        SystemClock.sleep(900L)
         captureDeviceScreenshot("08_settings_4group.png")
 
-        // 9. Open "Bot 档案与我的资料" (verifies restored "我的资料" user avatar & nickname!)
-        composeRule.onNodeWithText("Bot 档案与我的资料").performClick()
-        waitForText("我的资料", timeoutMs = 10_000L)
-        SystemClock.sleep(800L)
+        // 9. Open "Bot 档案与我的资料" -> scroll down slightly so "我的资料" is visible too
+        tapNode("Bot 档案与我的资料", timeoutMs = 8_000L)
+        waitForNodeBounds("身份设定", timeoutMs = 10_000L)
+        SystemClock.sleep(700L)
+        scrollDown()
+        waitForNodeBounds("我的资料", timeoutMs = 8_000L)
+        SystemClock.sleep(700L)
         captureDeviceScreenshot("09_settings_bot_profile.png")
 
-        // Back to Settings -> open "能力包与系统权限"
+        // 10. Back to Settings -> scroll to & open "能力包与系统权限"
         injectBackKey()
-        waitForText("我的 Bot", timeoutMs = 8_000L)
-        SystemClock.sleep(500L)
-        runCatching {
-            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("能力包与系统权限"))
-        }
-        composeRule.onNodeWithText("能力包与系统权限").performClick()
-        waitForText("公开网页只读基线", timeoutMs = 10_000L)
-        SystemClock.sleep(800L)
+        waitForNodeBounds("我的 Bot", timeoutMs = 10_000L)
+        SystemClock.sleep(600L)
+        val capBounds = findOrScrollToNode("能力包与系统权限", maxScrolls = 4)
+        tapBoundsCenter(capBounds)
+        waitForNodeBounds("公开网页只读基线", timeoutMs = 10_000L)
+        SystemClock.sleep(900L)
         captureDeviceScreenshot("10_settings_capabilities.png")
     }
 
-    private fun waitForText(text: String, timeoutMs: Long = 10_000L) {
-        composeRule.waitUntil(timeoutMillis = timeoutMs) {
-            runCatching {
-                composeRule.onAllNodesWithText(text, substring = true)
-                    .fetchSemanticsNodes().isNotEmpty()
-            }.getOrDefault(false)
+    // =========================================================================
+    // Non-blocking UiAutomation helpers (immune to infinite Compose animations)
+    // =========================================================================
+
+    private fun tapNode(query: String, timeoutMs: Long = 10_000L) {
+        val bounds = waitForNodeBounds(query, timeoutMs)
+        tapBoundsCenter(bounds)
+    }
+
+    private fun findOrScrollToNode(query: String, maxScrolls: Int = 4): Rect {
+        repeat(maxScrolls + 1) { attempt ->
+            findVisibleNodeBounds(query)?.let { return it }
+            if (attempt < maxScrolls) {
+                scrollDown()
+                SystemClock.sleep(500L)
+            }
         }
-        composeRule.onAllNodesWithText(text, substring = true).onFirst().assertIsDisplayed()
+        return waitForNodeBounds(query, timeoutMs = 4_000L)
+    }
+
+    private fun waitForNodeBounds(query: String, timeoutMs: Long = 10_000L): Rect {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            findVisibleNodeBounds(query)?.let { return it }
+            SystemClock.sleep(250L)
+        }
+        val dump = collectVisibleLabels().take(40).joinToString(" | ")
+        throw AssertionError("Timed out (${timeoutMs}ms) waiting for visible node matching '$query'. Visible labels: [$dump]")
+    }
+
+    private fun findVisibleNodeBounds(query: String): Rect? {
+        val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val roots = buildList {
+            runCatching { uiAuto.windows }.getOrNull()
+                ?.sortedByDescending { it.layer }
+                ?.mapNotNullTo(this) { runCatching { it.root }.getOrNull() }
+            runCatching { uiAuto.rootInActiveWindow }.getOrNull()?.let { add(it) }
+        }
+        val rect = Rect()
+        for (root in roots) {
+            val found = searchTree(root, query, rect)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun searchTree(node: AccessibilityNodeInfo?, query: String, outRect: Rect): Rect? {
+        if (node == null) return null
+        val text = node.text?.toString().orEmpty()
+        val desc = node.contentDescription?.toString().orEmpty()
+        val matches = text.contains(query, ignoreCase = true) || desc.contains(query, ignoreCase = true)
+        if (matches && node.isVisibleToUser) {
+            node.getBoundsInScreen(outRect)
+            if (!outRect.isEmpty && outRect.width() > 2 && outRect.height() > 2) {
+                return Rect(outRect)
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val hit = searchTree(child, query, outRect)
+            if (hit != null) return hit
+        }
+        return null
+    }
+
+    private fun collectVisibleLabels(): List<String> {
+        val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val out = linkedSetOf<String>()
+        val roots = buildList {
+            runCatching { uiAuto.windows }.getOrNull()?.mapNotNullTo(this) { runCatching { it.root }.getOrNull() }
+            runCatching { uiAuto.rootInActiveWindow }.getOrNull()?.let { add(it) }
+        }
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            if (node.isVisibleToUser) {
+                node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out += it.take(40) }
+                node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out += "[cd:${it.take(40)}]" }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+        roots.forEach(::walk)
+        return out.toList()
+    }
+
+    private fun tapBoundsCenter(bounds: Rect) {
+        val cx = bounds.exactCenterX()
+        val cy = bounds.exactCenterY()
+        Log.i(TAG, "injectTap($cx, $cy) bounds=$bounds")
+        injectTap(cx, cy)
+    }
+
+    private fun injectTap(x: Float, y: Float) {
+        val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        val up = MotionEvent.obtain(downTime, downTime + 45, MotionEvent.ACTION_UP, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        try {
+            uiAuto.injectInputEvent(down, true)
+            SystemClock.sleep(45L)
+            uiAuto.injectInputEvent(up, true)
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
+    }
+
+    private fun scrollDown() {
+        val metrics = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics
+        val x = metrics.widthPixels * 0.5f
+        val startY = metrics.heightPixels * 0.78f
+        val endY = metrics.heightPixels * 0.28f
+        val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val downTime = SystemClock.uptimeMillis()
+        val steps = 10
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        try {
+            uiAuto.injectInputEvent(down, true)
+            for (i in 1..steps) {
+                val t = downTime + i * 25L
+                val y = startY + (endY - startY) * (i.toFloat() / steps)
+                val move = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, x, y, 0).apply {
+                    source = InputDevice.SOURCE_TOUCHSCREEN
+                }
+                try {
+                    uiAuto.injectInputEvent(move, true)
+                } finally {
+                    move.recycle()
+                }
+                SystemClock.sleep(20L)
+            }
+            val up = MotionEvent.obtain(downTime, downTime + (steps + 1) * 25L, MotionEvent.ACTION_UP, x, endY, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            try {
+                uiAuto.injectInputEvent(up, true)
+            } finally {
+                up.recycle()
+            }
+        } finally {
+            down.recycle()
+        }
     }
 
     private fun injectBackKey() {
@@ -594,6 +731,7 @@ class BotUiScreenshotTest {
         bmp!!.recycle()
         assertTrue("Screenshot $fileName was empty", out.exists() && out.length() > 4_000L)
         exportToPublicPictures(fileName, out.readBytes())
+        Log.i(TAG, "Captured real emulator screenshot: $fileName (${out.length()} bytes)")
     }
 
     private fun exportToPublicPictures(fileName: String, pngBytes: ByteArray) {

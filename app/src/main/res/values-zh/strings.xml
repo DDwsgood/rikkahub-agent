@@ -3344,7 +3344,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_sub_agents_bot_empty_hint">点击下方按钮新建任务模板，可预设模型档位、最小能力包权限与交付方式，供主 Bot 按需自动派发</string>
   <string name="setting_sub_agents_bot_add">新建任务模板</string>
   <string name="setting_sub_agents_tier_fast_short">快速</string>
-  <string name="setting_sub_agents_tier_balanced_short">平衡</string>
+  <string name="setting_sub_agents_tier_balanced_short">主力</string>
   <string name="setting_sub_agents_tier_deep_short">深度</string>
   <string name="setting_sub_agents_tier_custom_short">自定义</string>
   <string name="setting_sub_agents_presentation_direct">直出交付</string>
@@ -3419,7 +3419,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="bot_pack_privacy_desc">通讯录、短信、通话记录、位置、相机录音以及 Telegram / MCP 外部通道</string>
   <string name="bot_memory_cat_preferences">偏好</string>
   <string name="bot_memory_cat_projects">项目</string>
-  <string name="bot_memory_cat_routines">习惯</string>
+  <string name="bot_memory_cat_routines">例行</string>
   <string name="bot_memory_cat_decisions">决策</string>
   <string name="bot_artifact_type_image">图片</string>
   <string name="bot_artifact_type_video">视频</string>
@@ -3898,4 +3898,5 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="workspace_hub_progress_extracting">正在解压环境：已解压 %1$d 项%2$s</string>
   <string name="workspace_hub_progress_installed">核心环境安装完成</string>
   <string name="workspace_hub_refresh">刷新</string>
+  <string name="debug_mode_banner">[开发模式]</string>
 </resources>

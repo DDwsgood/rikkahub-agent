@@ -3342,7 +3342,7 @@
   <string name="setting_sub_agents_bot_empty_hint">點擊下方按鈕建立任務範本，可預設模型檔位、最小能力包權限與交付方式，供主 Bot 依需求自動派發</string>
   <string name="setting_sub_agents_bot_add">新增任務範本</string>
   <string name="setting_sub_agents_tier_fast_short">快速</string>
-  <string name="setting_sub_agents_tier_balanced_short">平衡</string>
+  <string name="setting_sub_agents_tier_balanced_short">主力</string>
   <string name="setting_sub_agents_tier_deep_short">深度</string>
   <string name="setting_sub_agents_tier_custom_short">自訂</string>
   <string name="setting_sub_agents_presentation_direct">直接交付</string>
@@ -3417,7 +3417,7 @@
   <string name="bot_pack_privacy_desc">聯絡人、簡訊、通話記錄、位置、相機錄音以及 Telegram / MCP 外部通道</string>
   <string name="bot_memory_cat_preferences">偏好</string>
   <string name="bot_memory_cat_projects">專案</string>
-  <string name="bot_memory_cat_routines">習慣</string>
+  <string name="bot_memory_cat_routines">例行</string>
   <string name="bot_memory_cat_decisions">決策</string>
   <string name="bot_artifact_type_image">圖片</string>
   <string name="bot_artifact_type_video">影片</string>
@@ -3896,4 +3896,5 @@
   <string name="workspace_hub_progress_extracting">正在解壓環境：已解壓 %1$d 項%2$s</string>
   <string name="workspace_hub_progress_installed">核心環境安裝完成</string>
   <string name="workspace_hub_refresh">重新整理</string>
+  <string name="debug_mode_banner">[開發模式]</string>
 </resources>

@@ -3910,4 +3910,5 @@
   <string name="workspace_hub_progress_extracting">Extracting environment: %1$d items extracted%2$s</string>
   <string name="workspace_hub_progress_installed">Core environment installed</string>
   <string name="workspace_hub_refresh">Refresh</string>
+  <string name="debug_mode_banner">[DEV MODE]</string>
 </resources>

@@ -3447,4 +3447,5 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="workspace_hub_progress_extracting">環境を展開中：%1$d 件展開済み%2$s</string>
   <string name="workspace_hub_progress_installed">コア環境のインストールが完了しました</string>
   <string name="workspace_hub_refresh">更新</string>
+  <string name="debug_mode_banner">[開発モード]</string>
 </resources>

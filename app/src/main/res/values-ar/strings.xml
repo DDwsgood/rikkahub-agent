@@ -2983,4 +2983,5 @@
   <string name="workspace_hub_progress_extracting">جارٍ استخراج البيئة: تم استخراج %1$d عنصر%2$s</string>
   <string name="workspace_hub_progress_installed">اكتمل تثبيت البيئة الأساسية</string>
   <string name="workspace_hub_refresh">تحديث</string>
+  <string name="debug_mode_banner">[وضع التطوير]</string>
 </resources>

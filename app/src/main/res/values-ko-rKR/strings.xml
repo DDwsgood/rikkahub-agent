@@ -3447,4 +3447,5 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="workspace_hub_progress_extracting">환경 압축 해제 중: %1$d개 완료%2$s</string>
   <string name="workspace_hub_progress_installed">핵심 환경 설치 완료</string>
   <string name="workspace_hub_refresh">새로 고침</string>
+  <string name="debug_mode_banner">[개발 모드]</string>
 </resources>

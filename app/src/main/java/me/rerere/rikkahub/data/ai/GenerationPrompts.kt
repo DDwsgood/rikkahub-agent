@@ -9,24 +9,8 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalDate
 
-internal fun buildMemoryPrompt(memories: List<AssistantMemory>) =
-    buildString {
-        appendLine()
-        append("**Memories**")
-        appendLine()
-        append("These are memories stored via the memory_tool that you can reference in future conversations.")
-        appendLine()
-        val json = buildJsonArray {
-            memories.forEach { memory ->
-                add(buildJsonObject {
-                    put("id", memory.id)
-                    put("content", memory.content)
-                })
-            }
-        }
-        append(JsonInstantPretty.encodeToString(json))
-        appendLine()
-    }
+internal fun buildMemoryPrompt(memories: List<AssistantMemory>): String =
+    me.rerere.rikkahub.data.bot.BotPrompts.buildCategorizedMemoryPrompt(memories)
 
 internal suspend fun buildRecentChatsPrompt(
     assistant: Assistant,

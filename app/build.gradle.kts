@@ -50,6 +50,41 @@ android {
             "TERMUX_BOOTSTRAP_X86_64_SHA256",
             buildConfigString(providers.gradleProperty("termuxBootstrapX8664Sha256").orNull.orEmpty()),
         )
+        // Dual-mode mandatory PRoot Core Rootfs delivery:
+        // When `bundleCoreRootfs=true`, release/offline APKs bundle a compact ~50MB core rootfs
+        // under `assets/workspace/rootfs-{arch}.tar.xz` (bash/rg/fd/jq/git/curl/ssh/zip/node/python3/uv).
+        // Otherwise first-run onboarding downloads the prebuilt core rootfs from the URL below.
+        buildConfigField(
+            "boolean",
+            "BUNDLE_CORE_ROOTFS",
+            (providers.gradleProperty("bundleCoreRootfs").orNull?.toBooleanStrictOrNull() ?: false).toString(),
+        )
+        buildConfigField(
+            "String",
+            "CORE_ROOTFS_AARCH64_URL",
+            buildConfigString(
+                providers.gradleProperty("coreRootfsAarch64Url").orNull
+                    ?: "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz"
+            ),
+        )
+        buildConfigField(
+            "String",
+            "CORE_ROOTFS_X86_64_URL",
+            buildConfigString(
+                providers.gradleProperty("coreRootfsX8664Url").orNull
+                    ?: "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz"
+            ),
+        )
+        buildConfigField(
+            "String",
+            "CORE_ROOTFS_AARCH64_SHA256",
+            buildConfigString(providers.gradleProperty("coreRootfsAarch64Sha256").orNull.orEmpty()),
+        )
+        buildConfigField(
+            "String",
+            "CORE_ROOTFS_X86_64_SHA256",
+            buildConfigString(providers.gradleProperty("coreRootfsX8664Sha256").orNull.orEmpty()),
+        )
     }
 
     splits {

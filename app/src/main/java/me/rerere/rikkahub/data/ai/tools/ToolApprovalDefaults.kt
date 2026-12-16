@@ -27,25 +27,13 @@ object ToolApprovalDefaults {
 
     /** Tool names that ALWAYS require approval unless the user has granted an exception. */
     val ALWAYS_ASK: Set<String> = setOf(
-        // Shell / arbitrary code execution
+        // Shell execution
         "termux_run_command",
         "transcribe_audio_file",  // shells out to whisper-cli via Termux; reads arbitrary audio files
-        "eval_javascript",
+        "eval_javascript",        // defense-in-depth even after tool removal
 
-
-        // Remote shell (SSH)
-        "ssh_exec",
-        "ssh_exec_saved",
-        "ssh_upload",
-        "ssh_download",
-        "ssh_forget_host_key",
-        "save_ssh_host",
-        "delete_ssh_host",
-
-        // Filesystem / network writes
+        // Filesystem writes
         "write_text_file",
-        "download_file",
-        "scan_media",
 
         // Cron mutations (read is free; mutate asks)
         "schedule_job",
@@ -73,11 +61,8 @@ object ToolApprovalDefaults {
         "take_photo",
         "record_audio",
         "speech_to_text",    // activates the microphone + uploads audio to recognizer
-        "verify_fingerprint",
         "share",
         "share_file",         // exfiltrates a file from the device via Sharesheet — NO_ALWAYS_ALLOW below
-        "set_torch",
-        "vibrate",
         "set_brightness",
         "set_volume",
         "play_media",
@@ -195,47 +180,23 @@ object ToolApprovalDefaults {
         "open_wifi_settings",
         "show_location_on_map",
 
-        // In-app browser write tools (Phase 21 / Pass 2). The browser can carry auth tokens
-        // in cookies, so anything that mutates page state OR runs JS is approval-gated. Read
-        // tools (open, current_url, screenshot, get_text, get_dom, get_links, back, forward,
-        // wait_for) are NOT in this set — reading text out of a page is the same trust level
-        // as taking a screenshot or reading any other LLM context. browser_done is the
-        // loop-control sentinel and never side-effects.
+        // In-app browser write / auth tools. The browser can carry auth tokens in cookies,
+        // so anything that mutates page state, runs JS, or reads cookies is approval-gated.
+        // Public web read (`web_fetch`, `web_extract`, read-only `browser_*`) is baseline auto-allowed.
         "browser_click",
         "browser_type",
-        "browser_scroll",
         "browser_submit",
         "browser_select",
         "browser_press_key",
         "browser_eval_js",
-        // Composite click+read added in the token-cost optimisation pass — its click
-        // side carries the same trust footprint as plain browser_click, so it
-        // inherits the same approval gate.
+        "browser_get_cookies",
         "browser_click_and_read",
 
-        // web_fetch (item 1.2) — network egress. A bare HTTP GET/POST can exfiltrate
-        // anything the LLM puts in the URL / body / headers, so it gets the same
-        // approval gate as every other outbound call.
-        "web_fetch",
-        // web_extract performs the same outbound GET as web_fetch, so it carries the same
-        // trust footprint and inherits the same approval gate.
-        "web_extract",
-
-        // Phase 25 — Phase 3 second cut. Every mutating tool is approval-gated; the
-        // read-only tools (keystore_verify, keystore_list_keys, list_storage_volumes,
-        // list_granted_directories, list_zip_contents) are deliberately NOT in this set.
+        // SMS send, NFC write, SAF grant.
         "send_sms",                 // sends a real SMS — costs money / leaves the device
-        "set_wallpaper",            // changes a visible device setting
-        "keystore_generate_key",    // creates a hardware key (NO_ALWAYS_ALLOW below)
-        "keystore_sign",            // signs arbitrary data with the user's key
-        "keystore_encrypt",         // encrypts with the user's key
-        "keystore_decrypt",         // decrypts ciphertext (NO_ALWAYS_ALLOW below)
-        "keystore_delete_key",      // destroys a key
         "nfc_read_tag",             // opens a foreground reader session
         "nfc_write_tag",            // writes NDEF to a physical tag (NO_ALWAYS_ALLOW below)
         "grant_directory_access",   // persistent read+write to a whole tree (NO_ALWAYS_ALLOW below)
-        "zip_files",                // writes an archive to disk / a granted tree
-        "unzip_file",               // writes extracted files to disk / a granted tree
 
         // agent-keyboard control — every tool that mutates the focused text field or cursor
         // is side-effecting and approval-gated. The two read tools (keyboard_read_field,
@@ -270,39 +231,14 @@ object ToolApprovalDefaults {
     val NO_ALWAYS_ALLOW: Set<String> = setOf(
         "mcp_add",
         "mcp_update",
-        // eval_javascript runs arbitrary code in the QuickJS engine. Even with a wall-clock
-        // timeout + a bounded native heap/stack, the code itself is attacker-controllable, so
-        // a blanket "Always Allow" would hand unattended cron / Telegram paths a standing
-        // arbitrary-code primitive. Require a per-call confirmation every time.
-        "eval_javascript",
-        // Phase 16 — skill_install_from_url + skill_install_from_text. The skill body is
-        // fetched from an arbitrary URL (or supplied as raw text via any other tool, e.g.
-        // ssh_exec / termux_run_command for authenticated servers) and installed against
-        // the assistant's tool surface. We require per-call approval every single time so
-        // the user reviews the URL / source-label + skill name.
         "skill_install_from_url",
         "skill_install_from_text",
-        // Phase 21 / Pass 2 — browser_eval_js runs arbitrary JavaScript in a real WebView
-        // with the user's cookies, localStorage, and authenticated fetch surface. Even
-        // after HARDLINE filters out shell-shaped strings + obvious dynamic-eval patterns,
-        // the residual surface is too broad to ever blanket-allow. Every invocation gets
-        // an explicit per-call approval card, no exceptions.
         "browser_eval_js",
-        // Phase 25 — privilege-escalation surfaces that must confirm every single call:
-        //  - keystore_generate_key: mints a hardware key that later sign/encrypt calls trust
-        //  - keystore_decrypt: turns ciphertext back into plaintext the model then reads
-        //  - nfc_write_tag: permanently rewrites a physical tag's contents
-        //  - grant_directory_access: persistent read+write to an entire storage tree,
-        //    possibly cloud / Downloads / Pictures
-        "keystore_generate_key",
-        "keystore_decrypt",
+        "browser_get_cookies",
+        "eval_javascript",
         "nfc_write_tag",
         "grant_directory_access",
-        // share_file exfiltrates a file from the device to an arbitrary target app chosen
-        // by the user at share time. The file may contain PII / secrets / credentials, so
-        // every invocation gets a per-call confirmation — no blanket "Always Allow".
         "share_file",
-        // App config, assistant, and provider mutations require fresh human confirmation each call.
         "app_config_patch",
         "app_assistant_upsert",
         "app_provider_update",

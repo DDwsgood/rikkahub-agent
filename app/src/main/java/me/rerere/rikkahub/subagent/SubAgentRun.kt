@@ -155,4 +155,15 @@ data class SubAgentProfile(
     val defaultTimeoutSeconds: Int? = null,
     /** Optional default max-trips override for this specialist profile. */
     val defaultMaxTrips: Int? = null,
+    /** Optional default capability packs granted when dispatching this template. */
+    val capabilityPacks: Set<me.rerere.rikkahub.data.bot.CapabilityPack>? = null,
+    /** Optional semantic model tier (`fast` | `balanced` | `deep`). */
+    val modelTier: me.rerere.rikkahub.data.bot.ModelTier? = null,
+    /** Optional default workspace working directory for this template. */
+    val workspaceCwd: String? = null,
+    /** Default deliverable presentation mode (`internal_report` | `direct_deliverable`). */
+    val presentationMode: me.rerere.rikkahub.data.bot.TaskPresentationMode =
+        me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT,
 )
+
+typealias TaskTemplate = SubAgentProfile

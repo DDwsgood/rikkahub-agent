@@ -55,36 +55,27 @@ object AppConfigSession {
         conversationId == SETUP_CONVERSATION_ID
 
     /**
-     * Opens the dedicated Setup conversation (or creates it if it doesn't exist yet).
-     * Never mutates the user's normal assistant selection or overwrites `customSystemPrompt`.
+     * Opens the unified Main Bot conversation (retiring the legacy split setup conversation
+     * so configuration happens directly inside the single persistent Main Bot thread).
      */
     suspend fun ensureSetupConversation(
         conversationRepo: ConversationRepository,
         settingsStore: SettingsStore,
         reset: Boolean = false,
     ): Uuid {
-        val existing = conversationRepo.getConversationById(SETUP_CONVERSATION_ID)
-        if (existing != null && !reset) {
-            // Clean up any legacy marker written by older builds so it doesn't shadow assistant prompt.
-            if (existing.customSystemPrompt?.trim() == "[RIKKAHUB_APP_SETUP_SESSION]") {
-                conversationRepo.updateConversation(
-                    existing.copy(customSystemPrompt = null),
-                    updateSearchIndex = false,
-                )
-            }
+        val mainId = me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+        val existing = conversationRepo.getConversationById(mainId)
+        if (existing != null) {
             return existing.id
-        }
-        if (existing != null && reset) {
-            conversationRepo.deleteConversation(existing)
         }
         val settings = settingsStore.settingsFlow.first()
         val assistantId = settings.getCurrentAssistant().id
         val fresh = Conversation.ofId(
-            id = SETUP_CONVERSATION_ID,
+            id = mainId,
             assistantId = assistantId,
             newConversation = false,
         ).copy(
-            title = "AI 配置助手 / App Setup",
+            title = settings.botName.ifBlank { "Rikka Bot" },
             customSystemPrompt = null,
             chatSuggestions = STARTER_SUGGESTIONS,
             isPinned = true,

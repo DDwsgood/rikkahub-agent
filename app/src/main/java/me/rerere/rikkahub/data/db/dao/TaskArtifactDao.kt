@@ -1,0 +1,35 @@
+package me.rerere.rikkahub.data.db.dao
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+
+@Dao
+interface TaskArtifactDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(artifact: TaskArtifactEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(artifacts: List<TaskArtifactEntity>)
+
+    @Query("SELECT * FROM task_artifacts WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): TaskArtifactEntity?
+
+    @Query("SELECT * FROM task_artifacts WHERE id = :id LIMIT 1")
+    fun observeById(id: String): Flow<TaskArtifactEntity?>
+
+    @Query("SELECT * FROM task_artifacts WHERE task_conversation_id = :taskConversationId ORDER BY created_at_ms ASC")
+    suspend fun listForTask(taskConversationId: String): List<TaskArtifactEntity>
+
+    @Query("SELECT * FROM task_artifacts WHERE task_conversation_id = :taskConversationId ORDER BY created_at_ms ASC")
+    fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>>
+
+    @Query("SELECT * FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 40): Flow<List<TaskArtifactEntity>>
+
+    @Query("DELETE FROM task_artifacts WHERE task_conversation_id = :taskConversationId")
+    suspend fun deleteForTask(taskConversationId: String)
+}

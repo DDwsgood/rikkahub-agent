@@ -31,6 +31,8 @@ internal sealed interface RichBlock {
         val source: String,
         val thumb: String,
     ) : RichBlock
+
+    data class ArtifactRef(val id: String) : RichBlock
 }
 
 internal data class KpiItem(
@@ -48,7 +50,7 @@ internal data class GalleryPhoto(
 
 internal object RichContentParser {
     private val QUICK_MARKER_REGEX = Regex(
-        """```rikka-ui|<kpi-grid\b|<media-card\b|<gallery\b|<link-card\b|<video-card\b|<citation\b""",
+        """```rikka-ui|<kpi-grid\b|<media-card\b|<gallery\b|<link-card\b|<video-card\b|<artifact\b|<citation\b""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -60,7 +62,12 @@ internal object RichContentParser {
     private val FENCE_START_REGEX = Regex("""^(`{3,}|~{3,})([^\n]*)$""")
 
     private val BLOCK_OPEN_REGEX = Regex(
-        """^<(kpi-grid|media-card|gallery|link-card|video-card)\b([^>]*?)(/?)>(.*)$""",
+        """^<(kpi-grid|media-card|gallery|link-card|video-card|artifact)\b([^>]*?)(/?)>(.*)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val INLINE_ARTIFACT_REGEX = Regex(
+        """<artifact\b([^>]*?)(?:/>|>\s*</artifact>)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -197,6 +204,44 @@ internal object RichContentParser {
             mdBuf.setLength(0)
         }
 
+        fun appendLineWithInlineArtifacts(rawLine: String) {
+            if (!rawLine.contains("<artifact", ignoreCase = true)) {
+                mdBuf.append(rawLine).append('\n')
+                return
+            }
+            val codeSpans = findInlineCodeSpans(rawLine)
+            val matches = INLINE_ARTIFACT_REGEX.findAll(rawLine).filter { match ->
+                codeSpans.none { span -> match.range.first in span }
+            }.toList()
+            if (matches.isEmpty()) {
+                mdBuf.append(rawLine).append('\n')
+                return
+            }
+
+            var cursor = 0
+            var emittedArtifact = false
+            for (match in matches) {
+                val artifact = buildArtifactRef(parseAttrs(match.groupValues[1])) ?: continue
+                val before = rawLine.substring(cursor, match.range.first)
+                if (before.isNotBlank()) {
+                    mdBuf.append(before.trimEnd()).append('\n')
+                }
+                flushMarkdown()
+                blocks.add(artifact)
+                emittedArtifact = true
+                cursor = match.range.last + 1
+            }
+
+            if (!emittedArtifact) {
+                mdBuf.append(rawLine).append('\n')
+                return
+            }
+            val after = rawLine.substring(cursor)
+            if (after.isNotBlank()) {
+                mdBuf.append(after.trimStart()).append('\n')
+            }
+        }
+
         var idx = 0
         while (idx < lines.size) {
             val line = lines[idx]
@@ -255,24 +300,42 @@ internal object RichContentParser {
                 val tail = openMatch.groupValues[4]
                 val attrs = parseAttrs(rawAttrs)
 
-                if (selfClosing || tag == "link-card" || tag == "video-card") {
+                if (selfClosing || tag == "link-card" || tag == "video-card" || tag == "artifact") {
                     val closingTag = "</$tag>"
-                    val hasInlineClose = tail.contains(closingTag, ignoreCase = true)
+                    val closePos = tail.indexOf(closingTag, ignoreCase = true)
+                    val hasInlineClose = closePos >= 0
                     var extraIdx = idx + 1
-                    if (!selfClosing && !hasInlineClose && (tag == "link-card" || tag == "video-card")) {
-                        // Consume optional closing tag on next line if present
-                        if (extraIdx < lines.size && lines[extraIdx].trim().equals(closingTag, ignoreCase = true)) {
-                            extraIdx++
+                    if (!selfClosing && !hasInlineClose && (tag == "link-card" || tag == "video-card" || tag == "artifact")) {
+                        // Consume optional closing tag on next line (skipping blank lines for paired <artifact>)
+                        var probeIdx = extraIdx
+                        if (tag == "artifact") {
+                            while (probeIdx < lines.size && lines[probeIdx].isBlank()) {
+                                probeIdx++
+                            }
+                        }
+                        if (probeIdx < lines.size && lines[probeIdx].trim().equals(closingTag, ignoreCase = true)) {
+                            extraIdx = probeIdx + 1
                         }
                     }
                     val block = when (tag) {
                         "link-card" -> buildLinkCard(attrs)
                         "video-card" -> buildVideoCard(attrs)
+                        "artifact" -> buildArtifactRef(attrs)
                         else -> null
                     }
                     if (block != null) {
                         flushMarkdown()
                         blocks.add(block)
+                        if (tag == "artifact") {
+                            val remainingTail = when {
+                                selfClosing -> tail
+                                hasInlineClose -> tail.substring(closePos + closingTag.length)
+                                else -> ""
+                            }
+                            if (remainingTail.isNotBlank()) {
+                                appendLineWithInlineArtifacts(remainingTail.trimStart())
+                            }
+                        }
                         idx = extraIdx
                         continue
                     }
@@ -325,7 +388,7 @@ internal object RichContentParser {
                 }
             }
 
-            mdBuf.append(line).append('\n')
+            appendLineWithInlineArtifacts(line)
             idx++
         }
 
@@ -405,5 +468,45 @@ internal object RichContentParser {
             source = source,
             thumb = thumb,
         )
+    }
+
+    private fun buildArtifactRef(attrs: Map<String, String>): RichBlock.ArtifactRef? {
+        val id = attrs["id"]?.trim().orEmpty()
+        if (id.isEmpty()) return null
+        return RichBlock.ArtifactRef(id = id)
+    }
+
+    private fun findInlineCodeSpans(line: String): List<IntRange> {
+        val spans = mutableListOf<IntRange>()
+        var i = 0
+        val n = line.length
+        while (i < n) {
+            if (line[i] != '`') {
+                i++
+                continue
+            }
+            val openStart = i
+            while (i < n && line[i] == '`') i++
+            val tickCount = i - openStart
+            var j = i
+            var foundClose = -1
+            while (j < n) {
+                if (line[j] == '`') {
+                    val runStart = j
+                    while (j < n && line[j] == '`') j++
+                    if (j - runStart == tickCount) {
+                        foundClose = j - 1
+                        break
+                    }
+                } else {
+                    j++
+                }
+            }
+            if (foundClose >= 0) {
+                spans.add(openStart..foundClose)
+                i = foundClose + 1
+            }
+        }
+        return spans
     }
 }

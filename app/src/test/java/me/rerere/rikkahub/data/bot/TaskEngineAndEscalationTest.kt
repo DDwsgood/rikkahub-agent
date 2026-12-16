@@ -1,0 +1,862 @@
+package me.rerere.rikkahub.data.bot
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.agentrun.AgentRunRepository
+import me.rerere.rikkahub.data.agentrun.FakeAgentRunDao
+import me.rerere.rikkahub.data.ai.tools.LocalToolOption
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.db.dao.MemoryDAO
+import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
+import me.rerere.rikkahub.data.db.dao.TaskSessionDao
+import me.rerere.rikkahub.data.db.entity.MemoryEntity
+import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.preferences.ChatPermissionMode
+import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.TaskArtifactRepository
+import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.subagent.SubAgentProfile
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.uuid.Uuid
+
+class TaskEngineAndEscalationTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    // ---------------------------------------------------------------------------------------------
+    // 1. TaskEscalationCoordinator & Pause-Aware Timeout
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun `PauseAwareClock stops advancing while paused and resumes cleanly`() {
+        val virtualNow = AtomicLong(1_000L)
+        val clock = PauseAwareClock(nowMs = { virtualNow.get() })
+
+        virtualNow.addAndGet(50L)
+        assertEquals(50L, clock.elapsedActiveMs())
+
+        clock.pause()
+        virtualNow.addAndGet(10_000L) // Long human wait must not count against active time
+        assertEquals(50L, clock.elapsedActiveMs())
+        assertEquals(150L, clock.remainingMs(200L))
+
+        clock.resume()
+        virtualNow.addAndGet(75L)
+        assertEquals(125L, clock.elapsedActiveMs())
+        assertEquals(75L, clock.remainingMs(200L))
+    }
+
+    @Test
+    fun `awaitWithPausableTimeout does not expire while suspended awaiting user clarification`() = runBlocking {
+        val taskDao = FakeTaskSessionDao()
+        val taskRepo = TaskSessionRepository(taskDao)
+        val coordinator = TaskEscalationCoordinator(taskRepo)
+        val taskId = Uuid.random()
+        taskRepo.upsert(sampleTaskSession(taskId))
+
+        val escalation = PendingTaskEscalation(
+            id = "esc_clarify_1",
+            kind = TaskEscalationCoordinator.KIND_CLARIFICATION,
+            question = "Which chart theme should I use?",
+            options = listOf("Light", "Dark"),
+            blockingReason = "User preference is unspecified",
+            canParentAnswer = false,
+        )
+
+        // Execution timeout is only 180ms, but we pause waiting for a human for 360ms (2x timeout).
+        val worker = async(Dispatchers.Default) {
+            awaitWithPausableTimeout(
+                timeoutMs = 180L,
+                isPausedFlow = coordinator.isPausedFlow(taskId),
+            ) {
+                delay(30L)
+                val resolution = coordinator.awaitClarification(taskId, escalation)
+                delay(30L)
+                resolution
+            }
+        }
+
+        // Wait until the escalation is registered and persisted in Room as AWAITING_USER.
+        coordinator.pendingEscalations.first { taskId in it }
+        val awaitingSession = taskRepo.getById(taskId)
+        assertNotNull(awaitingSession)
+        assertEquals(TaskSessionStatus.AWAITING_USER, awaitingSession?.status)
+        assertEquals("esc_clarify_1", awaitingSession?.pendingEscalation?.id)
+
+        // Hold longer than the entire 180ms active execution budget while paused.
+        delay(360L)
+        assertTrue("Worker must remain alive while paused awaiting user", worker.isActive)
+
+        val resolved = coordinator.resolveAnswer(
+            taskConversationId = taskId,
+            answer = "Dark",
+            answeredByParent = false,
+        )
+        assertTrue(resolved)
+
+        val result = worker.await()
+        assertNotNull("Task must NOT time out while paused awaiting human input", result)
+        val answered = result as EscalationResolution.Answered
+        assertEquals("Dark", answered.answer)
+        assertFalse(answered.answeredByParent)
+
+        // Coordinator clears in-memory state and restores RUNNING in Room.
+        assertNull(coordinator.getPending(taskId))
+        val resumedSession = taskRepo.getById(taskId)
+        assertEquals(TaskSessionStatus.RUNNING, resumedSession?.status)
+        assertNull(resumedSession?.pendingEscalation)
+    }
+
+    @Test
+    fun `awaitWithPausableTimeout expires when active execution exceeds budget`() = runBlocking {
+        val paused = MutableStateFlow(false)
+        val result = awaitWithPausableTimeout(
+            timeoutMs = 100L,
+            isPausedFlow = paused,
+        ) {
+            delay(500L)
+            "should_never_finish"
+        }
+        assertNull("Unpaused work exceeding timeout must return null", result)
+    }
+
+    @Test
+    fun `cancelAllForTask unblocks suspended escalation with Cancelled resolution`() = runBlocking {
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val coordinator = TaskEscalationCoordinator(taskRepo)
+        val taskId = Uuid.random()
+        taskRepo.upsert(sampleTaskSession(taskId))
+
+        val waiter = async(Dispatchers.Default) {
+            coordinator.awaitCapabilityGrant(
+                taskConversationId = taskId,
+                escalation = PendingTaskEscalation(
+                    id = "esc_cap_1",
+                    kind = TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST,
+                    blockingReason = "Need browser click",
+                    requestedPack = CapabilityPack.BROWSER_INTERACT,
+                ),
+            )
+        }
+
+        coordinator.pendingEscalations.first { taskId in it }
+        coordinator.cancelAllForTask(taskId, reason = "user_cancelled")
+
+        val resolution = waiter.await()
+        assertTrue(resolution is EscalationResolution.Cancelled)
+        assertEquals("user_cancelled", (resolution as EscalationResolution.Cancelled).reason)
+        assertNull(coordinator.getPending(taskId))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 2. CapabilityPackCatalog Attenuation, Baseline, Denylist & Legacy Tool Migration
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun `CapabilityPackCatalog enforces global intersect task attenuation, baseline allow, and cookie deny`() {
+        val globalEnabled = setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY)
+        val taskRequested = setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT)
+        val effective = globalEnabled intersect taskRequested
+
+        assertEquals(setOf(CapabilityPack.WORKSPACE), effective)
+
+        // Always-on baseline web-read + worker lifecycle tools work even with empty packs.
+        val baselineSamples = listOf(
+            "search_web",
+            "web_fetch",
+            "web_extract",
+            "browser_open",
+            "browser_get_text",
+            "code_mode",
+            "task_report",
+            "task_ask_clarification",
+            "task_request_capability",
+            "memory_recall",
+        )
+        baselineSamples.forEach { tool ->
+            assertTrue("Baseline tool $tool must always be allowed", CapabilityPackCatalog.isToolAllowedForPacks(tool, emptySet()))
+        }
+
+        // browser_get_cookies is unconditionally denied even when ALL packs are enabled.
+        assertFalse(
+            "browser_get_cookies must ALWAYS be denied",
+            CapabilityPackCatalog.isToolAllowedForPacks("browser_get_cookies", CapabilityPack.entries.toSet()),
+        )
+
+        // Effective attenuation checks:
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("workspace_shell", effective))
+        assertFalse(
+            "browser_click must be denied when BROWSER_INTERACT is not in globalEnabled",
+            CapabilityPackCatalog.isToolAllowedForPacks("browser_click", effective),
+        )
+        assertFalse(
+            "sdcard_read must be denied when PHONE_DAILY was not granted to this task",
+            CapabilityPackCatalog.isToolAllowedForPacks("sdcard_read", effective),
+        )
+        assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("tap", effective))
+        assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("list_contacts", effective))
+
+        // Explicit grants unlock each pack accurately.
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("browser_click", setOf(CapabilityPack.BROWSER_INTERACT)))
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("termux_run_command", setOf(CapabilityPack.PHONE_DAILY)))
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("read_screen", setOf(CapabilityPack.SCREEN_AUTO)))
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("mcp__github__list_issues", setOf(CapabilityPack.PRIVACY_EXTERNAL)))
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("telegram_send_message", setOf(CapabilityPack.PRIVACY_EXTERNAL)))
+    }
+
+    @Test
+    fun `CapabilityPackCatalog migrateLegacyLocalTools maps legacy options accurately`() {
+        val emptyPacks = CapabilityPackCatalog.migrateLegacyLocalTools(emptyList(), hasMcp = false)
+        assertEquals(setOf(CapabilityPack.WORKSPACE), emptyPacks)
+
+        val richPacks = CapabilityPackCatalog.migrateLegacyLocalTools(
+            options = listOf(
+                LocalToolOption.Browser,
+                LocalToolOption.Files,
+                LocalToolOption.ScreenAutomation,
+            ),
+            hasMcp = true,
+        )
+        assertEquals(
+            setOf(
+                CapabilityPack.WORKSPACE,
+                CapabilityPack.BROWSER_INTERACT,
+                CapabilityPack.PHONE_DAILY,
+                CapabilityPack.SCREEN_AUTO,
+                CapabilityPack.PRIVACY_EXTERNAL,
+            ),
+            richPacks,
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 3. ModelTier Resolution & Fallbacks
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun `ModelTier resolves fast, balanced, deep and gracefully falls back to chatModelId`() {
+        val fastModel = Model(id = Uuid.random(), modelId = "gemini-flash", displayName = "Fast", type = ModelType.CHAT)
+        val mainModel = Model(id = Uuid.random(), modelId = "claude-sonnet", displayName = "Balanced", type = ModelType.CHAT)
+        val deepModel = Model(id = Uuid.random(), modelId = "o3-pro", displayName = "Deep", type = ModelType.CHAT)
+        val overrideModel = Model(id = Uuid.random(), modelId = "gpt-5", displayName = "Override", type = ModelType.CHAT)
+        val disabledModel = Model(id = Uuid.random(), modelId = "disabled", displayName = "Disabled", type = ModelType.CHAT)
+
+        val providers = listOf(
+            ProviderSetting.OpenAI(
+                name = "Enabled",
+                enabled = true,
+                models = listOf(fastModel, mainModel, deepModel, overrideModel),
+            ),
+            ProviderSetting.OpenAI(
+                name = "Disabled",
+                enabled = false,
+                models = listOf(disabledModel),
+            ),
+        )
+
+        val configuredSettings = Settings(
+            providers = providers,
+            chatModelId = mainModel.id,
+            fastModelId = fastModel.id,
+            deepModelId = deepModel.id,
+        )
+        assertEquals(fastModel.id, CapabilityPackCatalog.resolveModelId(configuredSettings, ModelTier.FAST))
+        assertEquals(mainModel.id, CapabilityPackCatalog.resolveModelId(configuredSettings, ModelTier.BALANCED))
+        assertEquals(deepModel.id, CapabilityPackCatalog.resolveModelId(configuredSettings, ModelTier.DEEP))
+        assertEquals(
+            overrideModel.id,
+            CapabilityPackCatalog.resolveModelId(configuredSettings, ModelTier.FAST, overrideModelId = overrideModel.id),
+        )
+
+        // When fastModelId points to a disabled provider and deepModelId is null, both fall back to chatModelId.
+        val fallbackSettings = Settings(
+            providers = providers,
+            chatModelId = mainModel.id,
+            fastModelId = disabledModel.id,
+            deepModelId = null,
+        )
+        assertEquals(mainModel.id, CapabilityPackCatalog.resolveModelId(fallbackSettings, ModelTier.FAST))
+        assertEquals(mainModel.id, CapabilityPackCatalog.resolveModelId(fallbackSettings, ModelTier.BALANCED))
+        assertEquals(mainModel.id, CapabilityPackCatalog.resolveModelId(fallbackSettings, ModelTier.DEEP))
+        assertEquals(
+            mainModel.id,
+            CapabilityPackCatalog.resolveModelId(fallbackSettings, ModelTier.DEEP, overrideModelId = disabledModel.id),
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 4. task_report Artifact Creation, Metadata-Only Parent Handoff, Hot-Reload & Runaway Guard
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun `task_report persists artifacts and parent handoff + task_inspect never leak raw HTML`() = runBlocking {
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val artifactRepo = TaskArtifactRepository(FakeTaskArtifactDao())
+        val agentRunRepo = AgentRunRepository(FakeAgentRunDao())
+        val coordinator = TaskEscalationCoordinator(taskRepo)
+        val settingsState = MutableStateFlow(
+            Settings(enabledCapabilityPacks = setOf(CapabilityPack.WORKSPACE))
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val engine = TaskSessionEngine(
+                taskSessionRepo = taskRepo,
+                taskArtifactRepo = artifactRepo,
+                insertConversation = {},
+                getConversationById = { null },
+                readSettings = { settingsState.value },
+                updateSettings = { fn -> settingsState.value = fn(settingsState.value) },
+                agentRunRepo = agentRunRepo,
+                escalationCoordinator = coordinator,
+                scope = scope,
+                permissionModeProvider = { ChatPermissionMode.AUTO_REVIEW },
+            )
+
+            val taskId = Uuid.random()
+            val session = sampleTaskSession(taskId, title = "Build Portfolio Chart")
+            taskRepo.upsert(session)
+
+            val rawHtmlSecret = "<div class=\"secret-widget\"><script>window.__RAW_HTML_LEAK__ = true;</script></div>"
+            val reportTool = taskReportTool(engine, artifactRepo, taskId)
+            val resultParts = reportTool.execute(
+                buildJsonObject {
+                    put("status", "succeeded")
+                    put("summary", "Generated interactive Q3 portfolio breakdown chart.")
+                    put("artifacts", buildJsonArray {
+                        addJsonObject {
+                            put("type", "rikka_ui")
+                            put("title", "Q3 Portfolio Chart")
+                            put("description", "Interactive stacked bar breakdown of Q3 holdings.")
+                            put("content", rawHtmlSecret)
+                            put("mime_type", "text/html")
+                        }
+                    })
+                    put("suggested_memories", buildJsonArray {
+                        addJsonObject {
+                            put("content", "User tracks tech ETF allocations quarterly")
+                            put("category", "projects")
+                            put("pinned", true)
+                        }
+                    })
+                }
+            )
+
+            val toolResponseText = (resultParts.single() as UIMessagePart.Text).text
+            val responseJson = Json.parseToJsonElement(toolResponseText).jsonObject
+            assertEquals("true", responseJson["ok"]?.jsonPrimitive?.content)
+            val generatedId = responseJson["artifact_ids"]!!.jsonArray.single().jsonPrimitive.content
+            assertTrue("Auto-generated artifact ID should use art_ prefix", generatedId.startsWith("art_"))
+
+            // Persisted in TaskArtifactRepository with full raw HTML intact for WebView rendering.
+            val persisted = artifactRepo.getById(generatedId)
+            assertNotNull(persisted)
+            assertEquals(ArtifactType.RIKKA_UI, persisted?.type)
+            assertEquals(rawHtmlSecret, persisted?.content)
+
+            // Recorded in engine payload.
+            val recorded = engine.getRecordedReport(taskId)
+            assertNotNull(recorded)
+            assertEquals(1, recorded?.artifacts?.size)
+            assertEquals(1, recorded?.suggestedMemories?.size)
+            assertEquals(MemoryCategory.PROJECTS, recorded?.suggestedMemories?.single()?.category)
+
+            // Parent completion event contains metadata + summary + suggested_memories, NEVER raw HTML!
+            val handoffEvent = TaskSessionEngine.buildParentCompletionEvent(
+                session = session,
+                finalStatus = TaskSessionStatus.SUCCEEDED,
+                summary = recorded!!.summary,
+                artifacts = recorded.artifacts,
+                suggestedMemories = recorded.suggestedMemories,
+            )
+            assertTrue(handoffEvent.contains(generatedId))
+            assertTrue(handoffEvent.contains("Q3 Portfolio Chart"))
+            assertTrue(handoffEvent.contains("type=rikka_ui"))
+            assertTrue(handoffEvent.contains("User tracks tech ETF allocations quarterly"))
+            assertFalse("Raw HTML must NEVER leak into parent completion event", handoffEvent.contains("__RAW_HTML_LEAK__"))
+            assertFalse("Raw script tag must NEVER leak into parent completion event", handoffEvent.contains("<script>"))
+
+            // task_inspect also returns metadata ONLY (no raw HTML content).
+            val inspectTool = taskInspectTool(taskRepo, artifactRepo)
+            val inspectOut = (inspectTool.execute(buildJsonObject { put("task_id", taskId.toString()) }).single() as UIMessagePart.Text).text
+            assertTrue(inspectOut.contains(generatedId))
+            assertTrue(inspectOut.contains("Q3 Portfolio Chart"))
+            assertFalse("task_inspect must NEVER dump raw artifact HTML content", inspectOut.contains("__RAW_HTML_LEAK__"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `guardRunawaySummary preserves normal summaries and offloads summaries over 40000 chars`() {
+        val taskId = Uuid.random()
+        val normalSummary = "A".repeat(15_000)
+        assertEquals(
+            "Normal 15k summary must stay completely intact",
+            normalSummary,
+            TaskSessionEngine.guardRunawaySummary(taskId, normalSummary, outputDir = tempFolder.root),
+        )
+
+        val runaway = "HEAD_MARKER_" + "X".repeat(45_000) + "_TAIL_MARKER"
+        val guarded = TaskSessionEngine.guardRunawaySummary(
+            taskConversationId = taskId,
+            rawSummary = runaway,
+            outputDir = tempFolder.root,
+            nowMs = 123456789L,
+        )
+        assertTrue(guarded.startsWith("HEAD_MARKER_"))
+        assertTrue(guarded.endsWith("_TAIL_MARKER"))
+        assertTrue(guarded.contains("40000-char guard"))
+        assertTrue(guarded.length < runaway.length)
+
+        val expectedFile = File(tempFolder.root, "task-${taskId.toString().take(8)}-123456789.txt")
+        assertTrue("Full runaway report must be saved to disk", expectedFile.exists())
+        assertEquals(runaway, expectedFile.readText(Charsets.UTF_8))
+    }
+
+    @Test
+    fun `handleCapabilityEscalation hot-adds approved packs and persists global grant`() = runBlocking {
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val artifactRepo = TaskArtifactRepository(FakeTaskArtifactDao())
+        val agentRunRepo = AgentRunRepository(FakeAgentRunDao())
+        val coordinator = TaskEscalationCoordinator(taskRepo)
+        val settingsState = MutableStateFlow(
+            Settings(enabledCapabilityPacks = setOf(CapabilityPack.WORKSPACE))
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val engine = TaskSessionEngine(
+                taskSessionRepo = taskRepo,
+                taskArtifactRepo = artifactRepo,
+                insertConversation = {},
+                getConversationById = { null },
+                readSettings = { settingsState.value },
+                updateSettings = { fn -> settingsState.value = fn(settingsState.value) },
+                agentRunRepo = agentRunRepo,
+                escalationCoordinator = coordinator,
+                scope = scope,
+                permissionModeProvider = { ChatPermissionMode.AUTO_REVIEW },
+            )
+
+            val taskId = Uuid.random()
+            taskRepo.upsert(sampleTaskSession(taskId, grantedPacks = emptySet()))
+
+            // 1. Low-risk pack already enabled globally -> auto-approved and immediately hot-added.
+            val autoRes = engine.handleCapabilityEscalation(
+                taskConversationId = taskId,
+                requestedPack = CapabilityPack.WORKSPACE,
+                reason = "Run python analysis script",
+                targetScope = "/workspace/report",
+            )
+            assertTrue(autoRes is EscalationResolution.CapabilityDecision && autoRes.approved)
+            assertTrue(CapabilityPack.WORKSPACE in engine.effectivePacksFor(taskId))
+            assertTrue(CapabilityPack.WORKSPACE in taskRepo.getById(taskId)!!.grantedPacks)
+
+            // 2. High-risk pack not enabled globally -> suspends awaiting human decision.
+            val pendingDecision = async(Dispatchers.Default) {
+                engine.handleCapabilityEscalation(
+                    taskConversationId = taskId,
+                    requestedPack = CapabilityPack.BROWSER_INTERACT,
+                    reason = "Click export button on dashboard",
+                    targetScope = "https://example.com/dashboard",
+                )
+            }
+            coordinator.pendingEscalations.first { taskId in it }
+            assertEquals(TaskSessionStatus.AWAITING_APPROVAL, taskRepo.getById(taskId)?.status)
+
+            assertTrue(
+                coordinator.resolveCapability(
+                    taskConversationId = taskId,
+                    approved = true,
+                    grantGlobally = true,
+                    note = "approved_by_user",
+                )
+            )
+            val decision = pendingDecision.await() as EscalationResolution.CapabilityDecision
+            assertTrue(decision.approved)
+            assertTrue(decision.grantGlobally)
+            // Hot-reloaded for next step AND persisted globally in settings!
+            assertTrue(CapabilityPack.BROWSER_INTERACT in engine.effectivePacksFor(taskId))
+            assertTrue(CapabilityPack.BROWSER_INTERACT in settingsState.value.enabledCapabilityPacks)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 5. BotLegacyMigrator: Assistants -> TaskTemplates, Global Packs, Unified Deduplicated Memories
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun `BotLegacyMigrator converts legacy assistants, deduplicates memories, and is idempotent`() = runBlocking {
+        val researcherModelId = Uuid.random()
+        val mcpId = Uuid.random()
+        val researcherId = Uuid.random()
+        val duplicateResearcherId = Uuid.random()
+        val coderId = Uuid.random()
+
+        val initialSettings = Settings(
+            botModeMigrated = false,
+            botName = "My Rikka",
+            enabledCapabilityPacks = setOf(CapabilityPack.WORKSPACE),
+            subAgents = listOf(
+                SubAgentProfile(name = "Existing Template", systemPrompt = "Keep me"),
+            ),
+            assistants = listOf(
+                Assistant(
+                    id = DEFAULT_ASSISTANT_ID,
+                    name = "Default",
+                    enableMemory = false,
+                    useGlobalMemory = false,
+                    enableRecentChatsReference = false,
+                    localTools = listOf(LocalToolOption.TimeInfo, LocalToolOption.Files, LocalToolOption.Browser),
+                ),
+                Assistant(
+                    id = researcherId,
+                    name = "Researcher",
+                    systemPrompt = "Deep web researcher.\nCite all sources.",
+                    chatModelId = researcherModelId,
+                    localTools = listOf(LocalToolOption.Browser),
+                    mcpServers = setOf(mcpId),
+                ),
+                Assistant(
+                    id = duplicateResearcherId,
+                    name = "researcher", // case-insensitive duplicate name should be deduped
+                    systemPrompt = "Duplicate should be skipped",
+                ),
+                Assistant(
+                    id = coderId,
+                    name = "Coder",
+                    systemPrompt = "Android & Python coder.",
+                    localTools = listOf(LocalToolOption.Termux, LocalToolOption.ScreenAutomation),
+                ),
+            ),
+        )
+
+        val settingsState = MutableStateFlow(initialSettings)
+        val memoryDao = FakeMemoryDao()
+        val memoryRepo = MemoryRepository(memoryDao)
+        memoryRepo.addMemory(MemoryRepository.GLOBAL_MEMORY_ID, "User prefers concise answers")
+        memoryRepo.addMemory(researcherId.toString(), "  user prefers concise answers  ") // exact duplicate ignoring case/trim
+        memoryRepo.addMemory(researcherId.toString(), "Project uses Kotlin 2")
+        memoryRepo.addMemory(coderId.toString(), "Project uses Kotlin 2") // duplicate across assistants
+        memoryRepo.addMemory(coderId.toString(), "Primary device is Pixel")
+
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val mainBotConversationEnsured = AtomicInteger(0)
+        val migrator = BotLegacyMigrator(
+            readSettings = { settingsState.value },
+            updateSettings = { fn -> settingsState.value = fn(settingsState.value) },
+            memoryRepo = memoryRepo,
+            ensureMainBotConversationRow = { mainBotConversationEnsured.incrementAndGet() },
+            taskSessionRepo = taskRepo,
+        )
+
+        // First run performs full one-time migration.
+        migrator.migrateIfNeeded()
+
+        val migrated = settingsState.value
+        assertTrue(migrated.botModeMigrated)
+        assertEquals(DEFAULT_ASSISTANT_ID, migrated.assistantId)
+
+        // Default assistant memory & recent chats flags enabled.
+        val defaultAssistant = migrated.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
+        assertTrue(defaultAssistant.enableMemory)
+        assertTrue(defaultAssistant.useGlobalMemory)
+        assertTrue(defaultAssistant.enableRecentChatsReference)
+
+        // Global enabledCapabilityPacks inferred from default assistant + WORKSPACE.
+        assertEquals(
+            setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY, CapabilityPack.BROWSER_INTERACT),
+            migrated.enabledCapabilityPacks,
+        )
+
+        // Non-default assistants converted to deduped TaskTemplates with inferred capability packs.
+        assertEquals(3, migrated.subAgents.size)
+        val names = migrated.subAgents.map { it.name }
+        assertEquals(listOf("Existing Template", "Researcher", "Coder"), names)
+
+        val researcherTpl = migrated.subAgents.first { it.name == "Researcher" }
+        assertEquals(researcherModelId, researcherTpl.modelId)
+        assertEquals("Deep web researcher.\nCite all sources.", researcherTpl.systemPrompt)
+        assertEquals(
+            setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT, CapabilityPack.PRIVACY_EXTERNAL),
+            researcherTpl.capabilityPacks,
+        )
+
+        val coderTpl = migrated.subAgents.first { it.name == "Coder" }
+        assertEquals(
+            setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY, CapabilityPack.SCREEN_AUTO),
+            coderTpl.capabilityPacks,
+        )
+
+        // Memories unified into __global__ with exact-text deduplication.
+        val globalMemories = memoryRepo.getGlobalMemories().map { it.content }
+        assertEquals(3, globalMemories.size)
+        assertTrue("User prefers concise answers" in globalMemories)
+        assertTrue("Project uses Kotlin 2" in globalMemories)
+        assertTrue("Primary device is Pixel" in globalMemories)
+        assertTrue(memoryRepo.getMemoriesOfAssistant(researcherId.toString()).isEmpty())
+        assertTrue(memoryRepo.getMemoriesOfAssistant(coderId.toString()).isEmpty())
+
+        // Main Bot conversation & task_sessions row bootstrapped.
+        assertEquals(1, mainBotConversationEnsured.get())
+        val mainSession = taskRepo.getById(MAIN_BOT_CONVERSATION_ID)
+        assertNotNull(mainSession)
+        assertEquals(SessionKind.MAIN_BOT, mainSession?.sessionKind)
+        assertEquals("My Rikka", mainSession?.title)
+
+        // Second run is strictly idempotent: ensures Main Bot exists, does NOT duplicate templates.
+        migrator.migrateIfNeeded()
+        assertEquals(3, settingsState.value.subAgents.size)
+        assertEquals(3, memoryRepo.getGlobalMemories().size)
+        assertEquals(2, mainBotConversationEnsured.get())
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Test helpers & lightweight in-memory DAOs
+    // ---------------------------------------------------------------------------------------------
+
+    private fun sampleTaskSession(
+        conversationId: Uuid,
+        title: String = "Sample Task",
+        grantedPacks: Set<CapabilityPack> = setOf(CapabilityPack.WORKSPACE),
+    ): TaskSession {
+        val now = System.currentTimeMillis()
+        return TaskSession(
+            conversationId = conversationId,
+            parentConversationId = MAIN_BOT_CONVERSATION_ID,
+            agentRunId = null,
+            sessionKind = SessionKind.TASK,
+            triggerSource = TaskTriggerSource.USER_DISPATCH,
+            title = title,
+            modelTier = ModelTier.BALANCED,
+            resolvedModelId = null,
+            grantedPacks = grantedPacks,
+            presentationMode = TaskPresentationMode.INTERNAL_REPORT,
+            status = TaskSessionStatus.RUNNING,
+            createdAtMs = now,
+            updatedAtMs = now,
+        )
+    }
+
+    private class FakeTaskSessionDao : TaskSessionDao {
+        private val rows = ConcurrentHashMap<String, TaskSessionEntity>()
+        private val flow = MutableStateFlow<List<TaskSessionEntity>>(emptyList())
+
+        private fun publish() {
+            flow.value = rows.values.sortedByDescending { it.updatedAtMs }
+        }
+
+        override suspend fun upsert(entity: TaskSessionEntity) {
+            rows[entity.conversationId] = entity
+            publish()
+        }
+
+        override suspend fun getById(conversationId: String): TaskSessionEntity? = rows[conversationId]
+
+        override fun observeById(conversationId: String): Flow<TaskSessionEntity?> =
+            flow.map { rows[conversationId] }
+
+        override fun observeTasksFlow(limit: Int): Flow<List<TaskSessionEntity>> =
+            flow.map { list -> list.filter { it.sessionKind == "task" }.take(limit) }
+
+        override suspend fun listTasks(limit: Int): List<TaskSessionEntity> =
+            rows.values.filter { it.sessionKind == "task" }.sortedByDescending { it.updatedAtMs }.take(limit)
+
+        override fun observeActiveTasksFlow(): Flow<List<TaskSessionEntity>> =
+            flow.map { list ->
+                list.filter {
+                    it.sessionKind == "task" && it.status in setOf("queued", "running", "awaiting_user", "awaiting_approval")
+                }
+            }
+
+        override fun observeAwaitingTasksFlow(): Flow<List<TaskSessionEntity>> =
+            flow.map { list ->
+                list.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
+            }
+
+        override fun observeScratchpadsFlow(limit: Int): Flow<List<TaskSessionEntity>> =
+            flow.map { list -> list.filter { it.sessionKind == "scratchpad" }.take(limit) }
+
+        override suspend fun updateStatus(conversationId: String, status: String, updatedAtMs: Long, finishedAtMs: Long?) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(status = status, updatedAtMs = updatedAtMs, finishedAtMs = finishedAtMs)
+            }
+            publish()
+        }
+
+        override suspend fun updatePendingRequest(
+            conversationId: String,
+            status: String,
+            pendingRequestJson: String?,
+            updatedAtMs: Long,
+        ) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(status = status, pendingRequestJson = pendingRequestJson, updatedAtMs = updatedAtMs)
+            }
+            publish()
+        }
+
+        override suspend fun updateGrantedPacks(conversationId: String, grantedPacksJson: String, updatedAtMs: Long) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(grantedPacksJson = grantedPacksJson, updatedAtMs = updatedAtMs)
+            }
+            publish()
+        }
+
+        override suspend fun updateProgress(
+            conversationId: String,
+            tripCount: Int,
+            tokensIn: Long,
+            tokensOut: Long,
+            updatedAtMs: Long,
+        ) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(tripCount = tripCount, tokensIn = tokensIn, tokensOut = tokensOut, updatedAtMs = updatedAtMs)
+            }
+            publish()
+        }
+
+        override suspend fun markFinished(
+            conversationId: String,
+            status: String,
+            summary: String?,
+            updatedAtMs: Long,
+            finishedAtMs: Long,
+        ) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(
+                    status = status,
+                    summary = summary,
+                    pendingRequestJson = null,
+                    updatedAtMs = updatedAtMs,
+                    finishedAtMs = finishedAtMs,
+                )
+            }
+            publish()
+        }
+
+        override suspend fun deleteById(conversationId: String) {
+            rows.remove(conversationId)
+            publish()
+        }
+    }
+
+    private class FakeTaskArtifactDao : TaskArtifactDao {
+        private val rows = ConcurrentHashMap<String, TaskArtifactEntity>()
+        private val flow = MutableStateFlow<List<TaskArtifactEntity>>(emptyList())
+
+        private fun publish() {
+            flow.value = rows.values.sortedByDescending { it.createdAtMs }
+        }
+
+        override suspend fun upsert(artifact: TaskArtifactEntity) {
+            rows[artifact.id] = artifact
+            publish()
+        }
+
+        override suspend fun upsertAll(artifacts: List<TaskArtifactEntity>) {
+            artifacts.forEach { rows[it.id] = it }
+            publish()
+        }
+
+        override suspend fun getById(id: String): TaskArtifactEntity? = rows[id]
+
+        override fun observeById(id: String): Flow<TaskArtifactEntity?> = flow.map { rows[id] }
+
+        override suspend fun listForTask(taskConversationId: String): List<TaskArtifactEntity> =
+            rows.values.filter { it.taskConversationId == taskConversationId }.sortedBy { it.createdAtMs }
+
+        override fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>> =
+            flow.map { list -> list.filter { it.taskConversationId == taskConversationId }.sortedBy { it.createdAtMs } }
+
+        override fun observeRecent(limit: Int): Flow<List<TaskArtifactEntity>> =
+            flow.map { it.take(limit) }
+
+        override suspend fun deleteForTask(taskConversationId: String) {
+            rows.entries.removeIf { it.value.taskConversationId == taskConversationId }
+            publish()
+        }
+    }
+
+    private class FakeMemoryDao : MemoryDAO {
+        private val idGen = AtomicInteger(0)
+        private val rows = ConcurrentHashMap<Int, MemoryEntity>()
+        private val flow = MutableStateFlow<List<MemoryEntity>>(emptyList())
+
+        private fun publish() {
+            flow.value = rows.values.sortedBy { it.id }
+        }
+
+        override fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<MemoryEntity>> =
+            flow.map { list -> list.filter { it.assistantId == assistantId } }
+
+        override suspend fun getMemoriesOfAssistant(assistantId: String): List<MemoryEntity> =
+            rows.values.filter { it.assistantId == assistantId }.sortedBy { it.id }
+
+        override fun getAllMemoriesFlow(): Flow<List<MemoryEntity>> = flow
+
+        override suspend fun getAllMemories(): List<MemoryEntity> =
+            rows.values.sortedBy { it.id }
+
+        override suspend fun getMemoryById(id: Int): MemoryEntity? = rows[id]
+
+        override suspend fun insertMemory(memory: MemoryEntity): Long {
+            val id = if (memory.id > 0) memory.id else idGen.incrementAndGet()
+            rows[id] = memory.copy(id = id)
+            publish()
+            return id.toLong()
+        }
+
+        override suspend fun updateMemory(memory: MemoryEntity) {
+            rows[memory.id] = memory
+            publish()
+        }
+
+        override suspend fun deleteMemory(id: Int) {
+            rows.remove(id)
+            publish()
+        }
+
+        override suspend fun deleteMemoriesOfAssistant(assistantId: String) {
+            rows.entries.removeIf { it.value.assistantId == assistantId }
+            publish()
+        }
+    }
+}

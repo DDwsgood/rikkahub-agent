@@ -157,6 +157,16 @@ class RikkaHubApp : Application() {
         // 内嵌 Termux bootstrap 检查与安装
         initEmbeddedTermux()
 
+        // One-time Bot architecture migration (legacy assistants -> TaskTemplates,
+        // per-assistant memories -> unified L1 global memory, ensure MAIN_BOT_CONVERSATION_ID).
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                get<me.rerere.rikkahub.data.bot.BotLegacyMigrator>().migrateIfNeeded()
+            }.onFailure {
+                Log.w(TAG, "BotLegacyMigrator failed", it)
+            }
+        }
+
         // Increment launch count
         incrementLaunchCount()
 

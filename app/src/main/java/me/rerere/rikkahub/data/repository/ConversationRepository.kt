@@ -326,6 +326,11 @@ class ConversationRepository(
                 isAuto = entity.isAuto,
                 sourceTokenEstimate = entity.sourceTokenEstimate,
                 createdAt = Instant.ofEpochMilli(entity.createdAt),
+                microCompactWatermarkNodeId = entity.microCompactWatermarkNodeId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                pendingSummary = entity.pendingSummary,
+                pendingSourceEndNodeId = entity.pendingSourceEndNodeId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                pendingTailStartNodeId = entity.pendingTailStartNodeId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                pendingSourceTokenEstimate = entity.pendingSourceTokenEstimate,
             )
         }
 
@@ -340,6 +345,11 @@ class ConversationRepository(
                 isAuto = compaction.isAuto,
                 sourceTokenEstimate = compaction.sourceTokenEstimate,
                 createdAt = compaction.createdAt.toEpochMilli(),
+                microCompactWatermarkNodeId = compaction.microCompactWatermarkNodeId?.toString(),
+                pendingSummary = compaction.pendingSummary,
+                pendingSourceEndNodeId = compaction.pendingSourceEndNodeId?.toString(),
+                pendingTailStartNodeId = compaction.pendingTailStartNodeId?.toString(),
+                pendingSourceTokenEstimate = compaction.pendingSourceTokenEstimate,
             )
         )
     }

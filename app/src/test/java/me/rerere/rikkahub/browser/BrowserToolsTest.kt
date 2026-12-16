@@ -221,16 +221,18 @@ class BrowserToolsTest {
         // a typo, so we check both directions.
         assertEquals(29, BrowserToolDefaults.ALL_TOOLS.size)
         assertEquals(18, BrowserToolDefaults.READ_TOOLS.size)
-        assertEquals(10, BrowserToolDefaults.WRITE_TOOLS.size)
+        assertEquals(9, BrowserToolDefaults.WRITE_TOOLS.size)
+        assertEquals(1, BrowserToolDefaults.SENSITIVE_TOOLS.size)
         assertEquals(BrowserToolDefaults.ALL_TOOLS.toSet(), BrowserToolDefaults.DEFAULT_ENABLED.keys)
         // Read tools default ON
         for (n in BrowserToolDefaults.READ_TOOLS) {
             assertEquals("$n should default ON", true, BrowserToolDefaults.DEFAULT_ENABLED[n])
         }
-        // Write tools default OFF
-        for (n in BrowserToolDefaults.WRITE_TOOLS) {
+        // Write and sensitive tools default OFF
+        for (n in BrowserToolDefaults.WRITE_TOOLS + BrowserToolDefaults.SENSITIVE_TOOLS) {
             assertEquals("$n should default OFF", false, BrowserToolDefaults.DEFAULT_ENABLED[n])
         }
+        assertEquals(false, BrowserToolDefaults.DEFAULT_ENABLED[BrowserToolDefaults.GET_COOKIES])
         // browser_click_and_read in particular MUST default OFF — it carries the same
         // trust as plain browser_click and we never auto-enable a write tool.
         assertEquals(false, BrowserToolDefaults.DEFAULT_ENABLED[BrowserToolDefaults.CLICK_AND_READ])

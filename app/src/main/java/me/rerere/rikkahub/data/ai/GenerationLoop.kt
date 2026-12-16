@@ -654,11 +654,11 @@ class GenerationLoop(
                     }
                     buildMemoryTools(
                         json = json,
-                        onCreation = { content ->
-                            memoryRepo.addMemory(memoryAssistantId, content)
+                        onCreation = { content, category, pinned ->
+                            memoryRepo.addMemory(memoryAssistantId, content, category = category, pinned = pinned)
                         },
-                        onUpdate = { id, content ->
-                            memoryRepo.updateContent(id, content)
+                        onUpdate = { id, content, category, pinned ->
+                            memoryRepo.updateContent(id, content, category = category, pinned = pinned)
                         },
                         onDelete = { id ->
                             memoryRepo.deleteMemory(id)

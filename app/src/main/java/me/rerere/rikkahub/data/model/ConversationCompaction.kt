@@ -12,4 +12,9 @@ data class ConversationCompaction(
     val isAuto: Boolean,
     val sourceTokenEstimate: Int,
     val createdAt: Instant,
+    val microCompactWatermarkNodeId: Uuid? = null,
+    val pendingSummary: String? = null,
+    val pendingSourceEndNodeId: Uuid? = null,
+    val pendingTailStartNodeId: Uuid? = null,
+    val pendingSourceTokenEstimate: Int = 0,
 )

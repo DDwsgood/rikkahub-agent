@@ -52,14 +52,17 @@ object BrowserToolDefaults {
     const val DONE = "browser_done"
 
     val READ_TOOLS: Set<String> = setOf(
-        OPEN, CURRENT_URL, GET_TEXT, GET_DOM, GET_LINKS, GET_COOKIES, BACK, FORWARD, WAIT_FOR,
+        OPEN, CURRENT_URL, GET_TEXT, GET_DOM, GET_LINKS, BACK, FORWARD, WAIT_FOR, SCROLL,
         LIST_TABS, NEW_TAB, SELECT_TAB, CLOSE_TAB, SET_USER_AGENT, SCREENSHOT, SNAPSHOT,
         CONSOLE_MESSAGES, NETWORK_REQUESTS,
     )
 
     val WRITE_TOOLS: Set<String> = setOf(
-        CLICK, TYPE, SCROLL, SUBMIT, SELECT, PRESS_KEY, EVAL_JS, HANDLE_DIALOG, SET_VIEWPORT, CLICK_AND_READ,
+        CLICK, TYPE, SUBMIT, SELECT, PRESS_KEY, EVAL_JS, HANDLE_DIALOG, SET_VIEWPORT, CLICK_AND_READ,
     )
+
+    /** High-sensitivity auth-state exfiltration surface — intentionally excluded from READ_TOOLS and disabled by default. */
+    val SENSITIVE_TOOLS: Set<String> = setOf(GET_COOKIES)
 
     val LOOP_CONTROL_TOOLS: Set<String> = setOf(DONE)
 
@@ -81,6 +84,7 @@ object BrowserToolDefaults {
         READ_TOOLS.forEach { put(it, true) }
         LOOP_CONTROL_TOOLS.forEach { put(it, true) }
         WRITE_TOOLS.forEach { put(it, false) }
+        SENSITIVE_TOOLS.forEach { put(it, false) }
     }
 
     enum class Category { READ, WRITE, LOOP_CONTROL }

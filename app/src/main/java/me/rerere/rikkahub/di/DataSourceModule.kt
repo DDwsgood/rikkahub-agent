@@ -118,6 +118,14 @@ val dataSourceModule = module {
     }
 
     single {
+        get<AppDatabase>().taskSessionDao()
+    }
+
+    single {
+        get<AppDatabase>().taskArtifactDao()
+    }
+
+    single {
         MessageFtsManager(get())
     }
 

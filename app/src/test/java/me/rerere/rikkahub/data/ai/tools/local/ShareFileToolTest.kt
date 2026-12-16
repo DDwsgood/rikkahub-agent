@@ -587,20 +587,12 @@ class ShareFileToolTest {
         assertFalse(ToolApprovalDefaults.allowsAlwaysAllow("share_file"))
     }
 
-    @Test fun `LocalToolOption ShareFile serializes with stable serial name`() {
-        val json = Json { encodeDefaults = true }
-        val encoded = json.encodeToString(LocalToolOption.serializer(), LocalToolOption.ShareFile)
-        assertTrue("expected serial name 'share_file' in: $encoded", encoded.contains("\"share_file\""))
-        val decoded = json.decodeFromString(LocalToolOption.serializer(), encoded)
-        assertEquals(LocalToolOption.ShareFile, decoded)
-    }
-
-    @Test fun `ShareFile survives lenient list round-trip`() {
+    @Test fun `legacy ShareFile entry is dropped leniently while Share survives`() {
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
         val input = """[{"type":"share"},{"type":"share_file"},{"type":"time_info"}]"""
         val decoded = json.decodeFromString(LenientLocalToolListSerializer, input)
         assertEquals(
-            listOf(LocalToolOption.Share, LocalToolOption.ShareFile, LocalToolOption.TimeInfo),
+            listOf(LocalToolOption.Share, LocalToolOption.TimeInfo),
             decoded,
         )
     }

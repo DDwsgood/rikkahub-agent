@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import org.tukaani.xz.XZInputStream
@@ -16,6 +17,115 @@ class RootfsInstaller(
     private val manager: WorkspaceManager,
     private val patcher: RootfsPatcher = RootfsPatcher(),
 ) {
+    /**
+     * Dual-mode rootfs installer: tries a pre-bundled asset stream first (zero-network offline
+     * unpack when built with `bundleCoreRootfs=true`), falling back to downloading from [url].
+     * When [expectedSha256] is non-blank, the archive digest is verified before extraction.
+     */
+    fun installFromAssetOrUrl(
+        root: String,
+        assetName: String,
+        openBundledAsset: (String) -> InputStream?,
+        url: String?,
+        expectedSha256: String? = null,
+        onProgress: (RootfsInstallProgress) -> Unit = {},
+    ) {
+        manager.ensureWorkspace(root)
+        val bundled = runCatching { openBundledAsset(assetName) }.getOrNull()
+        val formatSource = if (bundled != null) assetName else url.orEmpty()
+        require(bundled != null || !url.isNullOrBlank()) {
+            "Neither bundled rootfs asset '$assetName' nor download url is available"
+        }
+        val format = ArchiveFormat.fromUrl(formatSource)
+        val tempDir = manager.tempDir(root)
+        val archive = File(tempDir, "rootfs.${format.extension}")
+        val stagingDir = File(tempDir, "rootfs-staging")
+        val backupDir = File(tempDir, "rootfs-old")
+        val linuxDir = manager.linuxDir(root)
+
+        manager.withProcessLifecycleLock {
+            manager.killAllForeground(root)
+            manager.killAllBackground(root)
+            manager.closeAllManagedProcesses(root)
+            try {
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+                stagingDir.mkdirs()
+                if (bundled != null) {
+                    archive.parentFile?.mkdirs()
+                    bundled.use { input ->
+                        archive.outputStream().use { output ->
+                            val buffer = ByteArray(BUFFER_SIZE)
+                            var bytesRead = 0L
+                            var lastReport = 0L
+                            while (true) {
+                                checkInterrupted()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                bytesRead += read
+                                if (bytesRead - lastReport >= PROGRESS_STEP_BYTES) {
+                                    lastReport = bytesRead
+                                    onProgress(
+                                        RootfsInstallProgress(
+                                            stage = RootfsInstallStage.DOWNLOADING,
+                                            bytesRead = bytesRead,
+                                            totalBytes = null,
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    download(url!!, archive, onProgress)
+                }
+                val normalizedExpected = expectedSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (normalizedExpected.isNotEmpty()) {
+                    val actual = sha256Hex(archive)
+                    require(actual == normalizedExpected) {
+                        "Rootfs SHA-256 mismatch: expected $normalizedExpected, got $actual"
+                    }
+                }
+                extractTar(archive, stagingDir, format, onProgress)
+                require(hasUsableRootfsDir(stagingDir)) {
+                    "Rootfs archive does not contain a usable bin/sh"
+                }
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
+                if (linuxDir.exists() && !linuxDir.renameTo(backupDir)) {
+                    throw IOException("Failed to preserve existing rootfs before replacement")
+                }
+                if (!stagingDir.renameTo(linuxDir)) {
+                    val restored = backupDir.exists() && backupDir.renameTo(linuxDir)
+                    throw IOException(
+                        "Failed to move rootfs into workspace" +
+                            if (restored) " (previous rootfs restored)"
+                            else " (previous rootfs could not be restored)"
+                    )
+                }
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
+                patcher.patch(linuxDir)
+                onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
+            } finally {
+                archive.delete()
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
+            }
+        }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(BUFFER_SIZE)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun install(
         root: String,
         url: String,

@@ -171,6 +171,7 @@ class SettingsStore internal constructor(
         val FAVORITE_MODELS = stringPreferencesKey("favorite_models")
         val SELECT_MODEL = stringPreferencesKey("chat_model")
         val FAST_MODEL = stringPreferencesKey("fast_model")
+        val DEEP_MODEL = stringPreferencesKey("deep_model")
         val FAST_MODEL_REASONING_LEVEL = stringPreferencesKey("fast_model_reasoning_level")
         val DEFAULT_CHAT_REASONING = stringPreferencesKey("default_chat_reasoning")
         val MODEL_REASONING_LEVELS = stringPreferencesKey("model_reasoning_levels")
@@ -267,6 +268,15 @@ class SettingsStore internal constructor(
         // 赞助提醒
         val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
 
+        // Bot 单主会话架构配置
+        val BOT_MODE_MIGRATED = booleanPreferencesKey("bot_mode_migrated")
+        val BOT_NAME = stringPreferencesKey("bot_name")
+        val BOT_SOUL_PROMPT = stringPreferencesKey("bot_soul_prompt")
+        val ENABLED_CAPABILITY_PACKS = stringPreferencesKey("enabled_capability_packs")
+        val PROOT_SETUP_COMPLETED = booleanPreferencesKey("proot_setup_completed")
+        val TELEGRAM_UNIFIED_MAIN_THREAD = booleanPreferencesKey("telegram_unified_main_thread")
+        val CRON_PROACTIVE_BRIEFING_ONLY = booleanPreferencesKey("cron_proactive_briefing_only")
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
@@ -296,6 +306,9 @@ class SettingsStore internal constructor(
             preferences[FAVORITE_MODELS] = JsonInstant.encodeToString(settings.favoriteModels)
             preferences[SELECT_MODEL] = settings.chatModelId.toString()
             preferences[FAST_MODEL] = settings.fastModelId.toString()
+            settings.deepModelId?.let {
+                preferences[DEEP_MODEL] = it.toString()
+            } ?: preferences.remove(DEEP_MODEL)
             preferences[FAST_MODEL_REASONING_LEVEL] = settings.fastModelReasoningLevel.name
             preferences[DEFAULT_CHAT_REASONING] = settings.defaultChatReasoning.name
             preferences[MODEL_REASONING_LEVELS] = JsonInstant.encodeToString(settings.modelReasoningLevels)
@@ -374,6 +387,15 @@ class SettingsStore internal constructor(
             preferences[BACKUP_REMINDER_CONFIG] = JsonInstant.encodeToString(settings.backupReminderConfig)
             preferences[LAUNCH_COUNT] = settings.launchCount
             preferences[SPONSOR_ALERT_DISMISSED_AT] = settings.sponsorAlertDismissedAt
+            preferences[BOT_MODE_MIGRATED] = settings.botModeMigrated
+            preferences[BOT_NAME] = settings.botName
+            preferences[BOT_SOUL_PROMPT] = settings.botSoulPrompt
+            preferences[ENABLED_CAPABILITY_PACKS] = JsonInstant.encodeToString(
+                settings.enabledCapabilityPacks.map { it.wire }.sorted()
+            )
+            preferences[PROOT_SETUP_COMPLETED] = settings.prootSetupCompleted
+            preferences[TELEGRAM_UNIFIED_MAIN_THREAD] = settings.telegramUnifiedMainThread
+            preferences[CRON_PROACTIVE_BRIEFING_ONLY] = settings.cronProactiveBriefingOnly
         }
     }
 
@@ -389,6 +411,7 @@ class SettingsStore internal constructor(
                     ?: DEFAULT_AUTO_MODEL_ID,
                 fastModelId = preferences[FAST_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     ?: DEFAULT_AUTO_MODEL_ID,
+                deepModelId = preferences[DEEP_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                 fastModelReasoningLevel = preferences[FAST_MODEL_REASONING_LEVEL]
                     ?.let { value -> ReasoningLevel.entries.find { it.name == value } }
                     ?: ReasoningLevel.AUTO,
@@ -414,7 +437,7 @@ class SettingsStore internal constructor(
                 compressPrompt = preferences[COMPRESS_PROMPT] ?: DEFAULT_COMPRESS_PROMPT,
                 assistantId = preferences[SELECT_ASSISTANT]?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     ?: DEFAULT_ASSISTANT_ID,
-                enableAutoCompaction = preferences[ENABLE_AUTO_COMPACTION] == true,
+                enableAutoCompaction = preferences[ENABLE_AUTO_COMPACTION] != false,
                 autoCompactionThresholdMode = preferences[AUTO_COMPACTION_THRESHOLD_MODE]
                     ?.let { value -> runCatching { AutoCompactionThresholdMode.valueOf(value) }.getOrNull() }
                     ?: AutoCompactionThresholdMode.PERCENT,
@@ -566,6 +589,19 @@ class SettingsStore internal constructor(
                 } ?: BackupReminderConfig(),
                 launchCount = preferences[LAUNCH_COUNT] ?: 0,
                 sponsorAlertDismissedAt = preferences[SPONSOR_ALERT_DISMISSED_AT] ?: 0,
+                botModeMigrated = preferences[BOT_MODE_MIGRATED] == true,
+                botName = preferences[BOT_NAME]?.takeIf { it.isNotBlank() } ?: "Rikka Bot",
+                botSoulPrompt = preferences[BOT_SOUL_PROMPT] ?: "",
+                enabledCapabilityPacks = preferences[ENABLED_CAPABILITY_PACKS]?.let { rawPacks ->
+                    runCatching {
+                        JsonInstant.decodeFromString<List<String>>(rawPacks)
+                            .mapNotNull(me.rerere.rikkahub.data.bot.CapabilityPack::fromWire)
+                            .toSet()
+                    }.getOrNull()
+                } ?: setOf(me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE),
+                prootSetupCompleted = preferences[PROOT_SETUP_COMPLETED] == true,
+                telegramUnifiedMainThread = preferences[TELEGRAM_UNIFIED_MAIN_THREAD] != false,
+                cronProactiveBriefingOnly = preferences[CRON_PROACTIVE_BRIEFING_ONLY] != false,
             )
 
         val deletedDefaultIds = raw.deletedBuiltInProviderIds
@@ -953,6 +989,7 @@ data class Settings(
     val favoriteModels: List<Uuid> = emptyList(),
     val chatModelId: Uuid = Uuid.random(),
     val fastModelId: Uuid = Uuid.random(),
+    val deepModelId: Uuid? = null,
     val fastModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val defaultChatReasoning: ReasoningLevel = ReasoningLevel.AUTO,
     val modelReasoningLevels: Map<Uuid, ReasoningLevel> = emptyMap(),
@@ -968,7 +1005,7 @@ data class Settings(
     val ocrPrompt: String = DEFAULT_OCR_PROMPT,
     val compressModelId: Uuid = Uuid.random(),
     val compressPrompt: String = DEFAULT_COMPRESS_PROMPT,
-    val enableAutoCompaction: Boolean = false,
+    val enableAutoCompaction: Boolean = true,
     val autoCompactionThresholdMode: AutoCompactionThresholdMode = AutoCompactionThresholdMode.PERCENT,
     val autoCompactionThresholdPercent: Int = 80,
     val autoCompactionThresholdTokensK: Int = 8,
@@ -1048,6 +1085,16 @@ data class Settings(
      */
     val scheduledJobWakeOnLockScreen: Boolean = false,
     val initialExposedTools: Set<String>? = null,
+    // Bot architecture (single persistent Main Bot + isolated Task Sessions)
+    val botModeMigrated: Boolean = false,
+    val botName: String = "Rikka Bot",
+    val botSoulPrompt: String = "",
+    val enabledCapabilityPacks: Set<me.rerere.rikkahub.data.bot.CapabilityPack> = setOf(
+        me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE,
+    ),
+    val prootSetupCompleted: Boolean = false,
+    val telegramUnifiedMainThread: Boolean = true,
+    val cronProactiveBriefingOnly: Boolean = true,
     val launchCount: Int = 0,
     val sponsorAlertDismissedAt: Int = 0,
 ) {

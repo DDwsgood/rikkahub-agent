@@ -61,8 +61,8 @@ object ImportedDatabaseReconciler {
      * newer *shared* conversation columns were added) or this reconciliation will silently stop
      * matching. `internal` so a JVM test can assert these stay in sync with the schema export.
      */
-    internal const val EXPECTED_VERSION = 32
-    internal const val EXPECTED_IDENTITY_HASH = "1f46f01ce1ce4d75043c3f4df046847a"
+    internal const val EXPECTED_VERSION = 33
+    internal const val EXPECTED_IDENTITY_HASH = "cb02aade560fd2798b3aa912a4b3a4ee"
 
     /**
      * Columns that a restored file must already have for its shared schema to be considered
@@ -75,7 +75,7 @@ object ImportedDatabaseReconciler {
     private val MODERN_COLUMN_SENTINELS = listOf("custom_system_prompt", "workspace_cwd", "folder_id")
 
     private const val CONTEXT_COMPACTION_DDL =
-        "CREATE TABLE IF NOT EXISTS `conversation_compaction` (`conversation_id` TEXT NOT NULL, `summary` TEXT NOT NULL, `tail_start_node_id` TEXT, `source_end_node_id` TEXT NOT NULL, `summary_model_id` TEXT NOT NULL, `is_auto` INTEGER NOT NULL, `source_token_estimate` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, PRIMARY KEY(`conversation_id`), FOREIGN KEY(`conversation_id`) REFERENCES `ConversationEntity`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )"
+        "CREATE TABLE IF NOT EXISTS `conversation_compaction` (`conversation_id` TEXT NOT NULL, `summary` TEXT NOT NULL, `tail_start_node_id` TEXT, `source_end_node_id` TEXT NOT NULL, `summary_model_id` TEXT NOT NULL, `is_auto` INTEGER NOT NULL, `source_token_estimate` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, `micro_compact_watermark_node_id` TEXT, `pending_summary` TEXT, `pending_source_end_node_id` TEXT, `pending_tail_start_node_id` TEXT, `pending_source_token_estimate` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`conversation_id`), FOREIGN KEY(`conversation_id`) REFERENCES `ConversationEntity`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )"
 
     /**
      * v32 merges upstream v31, which adds this column to `workspaces` via [me.rerere.rikkahub.data.db.migrations.Migration_31_32].
@@ -112,6 +112,14 @@ object ImportedDatabaseReconciler {
         "CREATE INDEX IF NOT EXISTS `idx_runs_kind_dom` ON `agent_runs` (`kind`, `domain_id`)",
         "CREATE INDEX IF NOT EXISTS `idx_runs_parent` ON `agent_runs` (`parent_run_id`)",
         "CREATE INDEX IF NOT EXISTS `idx_runs_updated_at` ON `agent_runs` (`updated_at_ms`)",
+        "CREATE TABLE IF NOT EXISTS `task_sessions` (`conversation_id` TEXT NOT NULL, `parent_conversation_id` TEXT, `agent_run_id` TEXT, `session_kind` TEXT NOT NULL DEFAULT 'task', `trigger_source` TEXT NOT NULL DEFAULT 'user_dispatch', `title` TEXT NOT NULL DEFAULT '', `model_tier` TEXT NOT NULL DEFAULT 'balanced', `resolved_model_id` TEXT, `granted_packs_json` TEXT NOT NULL DEFAULT '[]', `presentation_mode` TEXT NOT NULL DEFAULT 'internal_report', `status` TEXT NOT NULL DEFAULT 'queued', `pending_request_json` TEXT, `summary` TEXT, `workspace_cwd` TEXT, `trip_count` INTEGER NOT NULL DEFAULT 0, `max_trips` INTEGER NOT NULL DEFAULT 15, `tokens_in` INTEGER NOT NULL DEFAULT 0, `tokens_out` INTEGER NOT NULL DEFAULT 0, `created_at_ms` INTEGER NOT NULL, `updated_at_ms` INTEGER NOT NULL, `finished_at_ms` INTEGER, PRIMARY KEY(`conversation_id`))",
+        "CREATE INDEX IF NOT EXISTS `index_task_sessions_session_kind_updated_at_ms` ON `task_sessions` (`session_kind`, `updated_at_ms`)",
+        "CREATE INDEX IF NOT EXISTS `index_task_sessions_status_updated_at_ms` ON `task_sessions` (`status`, `updated_at_ms`)",
+        "CREATE INDEX IF NOT EXISTS `index_task_sessions_parent_conversation_id` ON `task_sessions` (`parent_conversation_id`)",
+        "CREATE INDEX IF NOT EXISTS `index_task_sessions_agent_run_id` ON `task_sessions` (`agent_run_id`)",
+        "CREATE TABLE IF NOT EXISTS `task_artifacts` (`id` TEXT NOT NULL, `task_conversation_id` TEXT NOT NULL, `type` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `uri_or_path` TEXT, `content` TEXT, `mime_type` TEXT, `created_at_ms` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "CREATE INDEX IF NOT EXISTS `index_task_artifacts_task_conversation_id_created_at_ms` ON `task_artifacts` (`task_conversation_id`, `created_at_ms`)",
+        "CREATE INDEX IF NOT EXISTS `index_task_artifacts_created_at_ms` ON `task_artifacts` (`created_at_ms`)",
     )
 
     /**
@@ -210,6 +218,38 @@ object ImportedDatabaseReconciler {
                             !hasColumn(db, "workspaces", "sdcard_mode")
                         ) {
                             db.execSQL(SDCARD_MODE_DDL)
+                        }
+                        // v33 adds Bot memory metadata and micro/shadow compaction columns.
+                        if (tableExists(db, "MemoryEntity")) {
+                            if (!hasColumn(db, "MemoryEntity", "category")) {
+                                db.execSQL("ALTER TABLE `MemoryEntity` ADD COLUMN `category` TEXT NOT NULL DEFAULT 'preferences'")
+                            }
+                            if (!hasColumn(db, "MemoryEntity", "pinned")) {
+                                db.execSQL("ALTER TABLE `MemoryEntity` ADD COLUMN `pinned` INTEGER NOT NULL DEFAULT 0")
+                            }
+                            if (!hasColumn(db, "MemoryEntity", "updated_at_ms")) {
+                                db.execSQL("ALTER TABLE `MemoryEntity` ADD COLUMN `updated_at_ms` INTEGER NOT NULL DEFAULT 0")
+                            }
+                            if (!hasColumn(db, "MemoryEntity", "source_task_id")) {
+                                db.execSQL("ALTER TABLE `MemoryEntity` ADD COLUMN `source_task_id` TEXT")
+                            }
+                        }
+                        if (tableExists(db, "conversation_compaction")) {
+                            if (!hasColumn(db, "conversation_compaction", "micro_compact_watermark_node_id")) {
+                                db.execSQL("ALTER TABLE `conversation_compaction` ADD COLUMN `micro_compact_watermark_node_id` TEXT")
+                            }
+                            if (!hasColumn(db, "conversation_compaction", "pending_summary")) {
+                                db.execSQL("ALTER TABLE `conversation_compaction` ADD COLUMN `pending_summary` TEXT")
+                            }
+                            if (!hasColumn(db, "conversation_compaction", "pending_source_end_node_id")) {
+                                db.execSQL("ALTER TABLE `conversation_compaction` ADD COLUMN `pending_source_end_node_id` TEXT")
+                            }
+                            if (!hasColumn(db, "conversation_compaction", "pending_tail_start_node_id")) {
+                                db.execSQL("ALTER TABLE `conversation_compaction` ADD COLUMN `pending_tail_start_node_id` TEXT")
+                            }
+                            if (!hasColumn(db, "conversation_compaction", "pending_source_token_estimate")) {
+                                db.execSQL("ALTER TABLE `conversation_compaction` ADD COLUMN `pending_source_token_estimate` INTEGER NOT NULL DEFAULT 0")
+                            }
                         }
                         // No migration should run: the file is either already stamped at the
                         // fork's version, or it is an upstream file whose shared schema already

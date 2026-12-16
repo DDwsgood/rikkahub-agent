@@ -83,6 +83,10 @@ data class QuickMessage(
 data class AssistantMemory(
     val id: Int,
     val content: String = "",
+    val category: String = "preferences",
+    val pinned: Boolean = false,
+    val updatedAtMs: Long = 0L,
+    val sourceTaskId: String? = null,
 )
 
 @Serializable

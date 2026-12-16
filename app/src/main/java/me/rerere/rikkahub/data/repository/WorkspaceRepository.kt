@@ -379,6 +379,57 @@ class WorkspaceRepository(
         }
     }
 
+    /**
+     * Dual-mode core PRoot rootfs installer for the mandatory Bot workspace base.
+     * Unpacks bundled `assets/workspace/rootfs-{arch}.tar.xz` when present, otherwise
+     * downloads from the configured core rootfs URL with optional SHA-256 verification.
+     */
+    suspend fun installCoreRootfs(
+        id: String,
+        context: android.content.Context,
+        onProgress: (RootfsInstallProgress) -> Unit = {},
+    ): Boolean {
+        val workspace = dao.getById(id) ?: return false
+        val isX8664 = android.os.Build.SUPPORTED_ABIS.firstOrNull()?.contains("x86_64") == true
+        val arch = if (isX8664) "x86_64" else "aarch64"
+        val assetPath = "workspace/rootfs-$arch.tar.xz"
+        val fallbackUrl = if (isX8664) {
+            me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_X86_64_URL
+        } else {
+            me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_AARCH64_URL
+        }
+        val expectedSha256 = if (isX8664) {
+            me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_X86_64_SHA256
+        } else {
+            me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_AARCH64_SHA256
+        }
+        updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
+        try {
+            runInterruptible(Dispatchers.IO) {
+                rootfsInstaller.installFromAssetOrUrl(
+                    root = workspace.root,
+                    assetName = assetPath,
+                    openBundledAsset = { name -> runCatching { context.assets.open(name) }.getOrNull() },
+                    url = fallbackUrl,
+                    expectedSha256 = expectedSha256.takeIf { it.isNotBlank() },
+                    onProgress = onProgress,
+                )
+            }
+            updateShellState(workspace, WorkspaceShellStatus.READY.name)
+            return true
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) { restoreShellState(workspace) }
+            throw e
+        } catch (e: InterruptedException) {
+            withContext(NonCancellable) { restoreShellState(workspace) }
+            throw CancellationException("Core rootfs install cancelled").also { it.initCause(e) }
+        } catch (e: Throwable) {
+            Log.e(TAG, "installCoreRootfs failed: workspace=${workspace.id}, arch=$arch", e)
+            updateShellState(workspace, WorkspaceShellStatus.BROKEN.name)
+            throw e
+        }
+    }
+
     suspend fun installRootfs(
         id: String,
         url: String,

@@ -13,11 +13,11 @@ package me.rerere.rikkahub.data.ai.tools
  */
 internal val NON_CODEMODE_EXACT_TOOLS: Set<String> = setOf(
     "memory_tool",
+    "memory_recall",
     "termux_run_command",
     "transcribe_audio_file",
     "whisper_status",
     "ask_user",
-    "eval_javascript",
     "search_tools",
     CODE_MODE_TOOL_NAME,
     "search_web",
@@ -25,6 +25,18 @@ internal val NON_CODEMODE_EXACT_TOOLS: Set<String> = setOf(
     "search_media",
     "use_skill",
     "skill_get_content",
+    // Bot task orchestration & worker lifecycle tools
+    "task_dispatch",
+    "task_list",
+    "task_inspect",
+    "task_steer",
+    "task_answer",
+    "task_cancel",
+    "task_report",
+    "task_ask_clarification",
+    "task_request_capability",
+    "workspace_status",
+    "workspace_manage",
 )
 
 /**

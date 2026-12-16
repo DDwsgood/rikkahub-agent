@@ -110,7 +110,7 @@ val appModule = module {
     single { me.rerere.rikkahub.reliability.GitHubReleaseChecker(get()) }
     single { me.rerere.rikkahub.reliability.BugReportBuilder(get()) }
 
-    // Phase 11: Sub-agents
+    // Phase 11: Sub-agents + Unified Bot Task Engine
     single { me.rerere.rikkahub.subagent.SubAgentRegistry() }
     single {
         me.rerere.rikkahub.subagent.SubAgentEngine(
@@ -123,6 +123,31 @@ val appModule = module {
             // Phase 24 — unified AgentRun ledger writer. No DI cycle: AgentRunRepository
             // depends only on its DAO.
             agentRunRepo = get(),
+        )
+    }
+    single {
+        me.rerere.rikkahub.data.bot.TaskEscalationCoordinator(
+            taskSessionRepo = get(),
+        )
+    }
+    single {
+        me.rerere.rikkahub.data.bot.BotLegacyMigrator(
+            settingsStore = get(),
+            memoryRepo = get(),
+            conversationRepo = get(),
+            taskSessionRepo = get(),
+        )
+    }
+    single {
+        me.rerere.rikkahub.data.bot.TaskSessionEngine(
+            taskSessionRepo = get(),
+            taskArtifactRepo = get(),
+            conversationRepo = get(),
+            settingsStore = get(),
+            agentRunRepo = get(),
+            escalationCoordinator = get(),
+            appScope = get(),
+            toolApprovalPreferences = get(),
         )
     }
 
@@ -288,7 +313,11 @@ val appModule = module {
             toolApprovalPreferences = get(),
             autoApprovalPolicy = get(),
             workspaceRepository = get(),
-            folderRepository = get()
+            folderRepository = get(),
+            taskSessionRepository = get(),
+            taskArtifactRepository = get(),
+            taskSessionEngine = get(),
+            taskEscalationCoordinator = get(),
         )
     }
 

@@ -46,6 +46,9 @@ class AutoApprovalPolicy(
         if (toolName in CODE_MODE_AUTO_ALLOWED_TOOLS) {
             return ToolReviewResult.allow("code_mode_auto_allowed")
         }
+        if (isBaselinePublicWebRead(toolName, args)) {
+            return ToolReviewResult.allow("baseline_web_read_auto_allowed")
+        }
         if (!needsApproval && isOrdinaryWorkspaceFileCall(toolName, args)) {
             return ToolReviewResult.allow("ordinary_workspace_file_operation")
         }
@@ -59,6 +62,18 @@ class AutoApprovalPolicy(
         } catch (_: Exception) {
             ToolReviewResult.askUser("decision_model_failed")
         }
+    }
+
+    private fun isBaselinePublicWebRead(toolName: String, args: JsonObject): Boolean {
+        if (toolName !in BASELINE_WEB_READ_AUTO_ALLOWED_TOOLS) return false
+        if (containsSensitiveMaterial(args)) return false
+        if (toolName == "web_fetch") {
+            val method = (args["method"] as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase()
+            if (method != null && method.isNotEmpty() && method !in SAFE_WEB_FETCH_METHODS) return false
+            val body = (args["body"] as? JsonPrimitive)?.contentOrNull
+            if (!body.isNullOrBlank()) return false
+        }
+        return true
     }
 
     private fun isOrdinaryWorkspaceFileCall(toolName: String, args: JsonObject): Boolean {
@@ -87,6 +102,33 @@ class AutoApprovalPolicy(
             "code_mode",
             "eval_javascript",
         )
+        val SAFE_WEB_FETCH_METHODS = setOf("GET", "HEAD")
+        val BASELINE_WEB_READ_AUTO_ALLOWED_TOOLS = setOf(
+            "search_web",
+            "scrape_web",
+            "search_media",
+            "web_fetch",
+            "web_extract",
+            "browser_open",
+            "browser_current_url",
+            "browser_get_text",
+            "browser_get_dom",
+            "browser_get_links",
+            "browser_back",
+            "browser_forward",
+            "browser_wait_for",
+            "browser_scroll",
+            "browser_list_tabs",
+            "browser_new_tab",
+            "browser_select_tab",
+            "browser_close_tab",
+            "browser_set_user_agent",
+            "browser_screenshot",
+            "browser_snapshot",
+            "browser_console_messages",
+            "browser_network_requests",
+            "browser_done",
+        )
         val WORKSPACE_FILE_TOOLS = setOf(
             "workspace_read_file",
             "workspace_write_file",
@@ -94,6 +136,7 @@ class AutoApprovalPolicy(
         )
         val WORKSPACE_ROOTS = setOf("/workspace", "/tmp")
         val ALWAYS_REVIEWED_TOOLS = setOf(
+            "web_fetch", // GET/HEAD without body fast-path in isBaselinePublicWebRead; POST/body always reviewed.
             "termux_run_command",
             "get_location",
             "get_contacts",
@@ -110,14 +153,10 @@ class AutoApprovalPolicy(
         )
         val ALWAYS_REVIEWED_PREFIXES = setOf(
             "workspace_", // Only the argument-aware fast path can skip review for workspace tools.
-            "browser_",
+            "browser_",   // Baseline read tools fast-path above; stateful browser writes & cookies always reviewed.
             "mcp__",
             "telegram_",
-            "web_",
-            "search_web",
-            "download_",
             "share",
-            "ssh_",
         )
         val SENSITIVE_KEY_REGEX = Regex(
             "(?:pass(?:word)?|secret|token|credential|cookie|authorization|api[_-]?key|private[_-]?key)",

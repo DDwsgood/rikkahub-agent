@@ -8,6 +8,8 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.bot.CapabilityPack
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.model.Assistant
@@ -41,50 +43,75 @@ class ChatToolFactory(
         assistant: Assistant,
         model: Model,
         workspaceCwd: String? = null,
-    ): List<Tool> = buildList {
-        if (assistant.enableMemory) {
-            val memoryAssistantId = if (assistant.useGlobalMemory) {
-                MemoryRepository.GLOBAL_MEMORY_ID
-            } else {
-                assistant.id.toString()
+        effectiveCapabilityPacks: Set<CapabilityPack>? = null,
+        isTaskWorker: Boolean = false,
+    ): List<Tool> {
+        val raw = buildList {
+            if (isTaskWorker) {
+                // Workers are read-only on L1 memory (Single-Writer: Main Bot only).
+                add(buildMemoryRecallTool { memoryRepository.getGlobalMemories() })
+            } else if (assistant.enableMemory) {
+                val memoryAssistantId = MemoryRepository.GLOBAL_MEMORY_ID
+                addAll(
+                    buildMemoryTools(
+                        json = json,
+                        onCreation = { content, category, pinned ->
+                            memoryRepository.addMemory(memoryAssistantId, content, category = category, pinned = pinned)
+                        },
+                        onUpdate = { id, content, category, pinned ->
+                            memoryRepository.updateContent(id, content, category = category, pinned = pinned)
+                        },
+                        onDelete = { id -> memoryRepository.deleteMemory(id) },
+                    )
+                )
             }
-            addAll(
-                buildMemoryTools(
-                    json = json,
-                    onCreation = { content -> memoryRepository.addMemory(memoryAssistantId, content) },
-                    onUpdate = { id, content -> memoryRepository.updateContent(id, content) },
-                    onDelete = { id -> memoryRepository.deleteMemory(id) },
+            if (shouldUseExternalWebSearch(assistant, model) || isTaskWorker) {
+                if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
+                    addAll(createSearchTools(settings))
+                }
+            }
+            val options = if (effectiveCapabilityPacks != null) {
+                CapabilityPackCatalog.localToolOptionsFor(effectiveCapabilityPacks)
+            } else {
+                assistant.localTools
+            }
+            addAll(localTools.getTools(options))
+            if (!isTaskWorker && assistant.enableRecentChatsReference) {
+                addAll(createConversationTools(conversationRepository, assistant.id))
+            }
+            val allowWorkspace = effectiveCapabilityPacks == null || CapabilityPack.WORKSPACE in effectiveCapabilityPacks
+            if (allowWorkspace) {
+                addAll(createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), workspaceCwd))
+            }
+            if (assistant.enabledSkills.isNotEmpty()) {
+                addAll(
+                    createSkillTools(
+                        enabledSkills = assistant.enabledSkills,
+                        allSkills = skillManager.listSkills(),
+                    )
                 )
-            )
-        }
-        if (shouldUseExternalWebSearch(assistant, model)) {
-            addAll(createSearchTools(settings))
-        }
-        addAll(localTools.getTools(assistant.localTools))
-        if (assistant.enableRecentChatsReference) {
-            addAll(createConversationTools(conversationRepository, assistant.id))
-        }
-        addAll(createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), workspaceCwd))
-        if (assistant.enabledSkills.isNotEmpty()) {
-            addAll(
-                createSkillTools(
-                    enabledSkills = assistant.enabledSkills,
-                    allSkills = skillManager.listSkills(),
-                )
-            )
-        }
+            }
 
-        val mcpTools = validateMcpServerNames()
-        mcpTools.forEach { (serverId, serverName, tool) ->
-            add(
-                Tool(
-                    name = "mcp__${serverName}__${tool.name}",
-                    description = tool.description ?: "",
-                    parameters = { tool.inputSchema },
-                    needsApproval = { tool.needsApproval },
-                    execute = { mcpManager.callTool(assistant.id, serverId, tool.name, it.jsonObject) },
-                )
-            )
+            val allowMcp = effectiveCapabilityPacks == null || CapabilityPack.PRIVACY_EXTERNAL in effectiveCapabilityPacks
+            if (allowMcp) {
+                val mcpTools = validateMcpServerNames()
+                mcpTools.forEach { (serverId, serverName, tool) ->
+                    add(
+                        Tool(
+                            name = "mcp__${serverName}__${tool.name}",
+                            description = tool.description ?: "",
+                            parameters = { tool.inputSchema },
+                            needsApproval = { tool.needsApproval },
+                            execute = { mcpManager.callTool(assistant.id, serverId, tool.name, it.jsonObject) },
+                        )
+                    )
+                }
+            }
+        }
+        return if (effectiveCapabilityPacks != null) {
+            raw.filter { CapabilityPackCatalog.isToolAllowedForPacks(it.name, effectiveCapabilityPacks) }
+        } else {
+            raw.filterNot { it.name == "browser_get_cookies" }
         }
     }
 

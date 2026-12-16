@@ -33,4 +33,14 @@ data class ConversationCompactionEntity(
     val sourceTokenEstimate: Int,
     @ColumnInfo("created_at")
     val createdAt: Long,
+    @ColumnInfo("micro_compact_watermark_node_id")
+    val microCompactWatermarkNodeId: String? = null,
+    @ColumnInfo("pending_summary")
+    val pendingSummary: String? = null,
+    @ColumnInfo("pending_source_end_node_id")
+    val pendingSourceEndNodeId: String? = null,
+    @ColumnInfo("pending_tail_start_node_id")
+    val pendingTailStartNodeId: String? = null,
+    @ColumnInfo("pending_source_token_estimate", defaultValue = "0")
+    val pendingSourceTokenEstimate: Int = 0,
 )

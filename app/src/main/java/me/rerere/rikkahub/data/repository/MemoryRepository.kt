@@ -11,61 +11,99 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         const val GLOBAL_MEMORY_ID = "__global__"
     }
 
+    private fun MemoryEntity.toModel(): AssistantMemory = AssistantMemory(
+        id = id,
+        content = content,
+        category = category.ifBlank { "preferences" },
+        pinned = pinned,
+        updatedAtMs = updatedAtMs,
+        sourceTaskId = sourceTaskId,
+    )
+
     fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<AssistantMemory>> =
         memoryDAO.getMemoriesOfAssistantFlow(assistantId)
-            .map { entities ->
-                entities.map { AssistantMemory(it.id, it.content) }
-            }
+            .map { entities -> entities.map { it.toModel() } }
 
-    suspend fun getMemoriesOfAssistant(assistantId: String): List<AssistantMemory> {
-        return memoryDAO.getMemoriesOfAssistant(assistantId)
-            .map { AssistantMemory(it.id, it.content) }
-    }
+    suspend fun getMemoriesOfAssistant(assistantId: String): List<AssistantMemory> =
+        memoryDAO.getMemoriesOfAssistant(assistantId).map { it.toModel() }
 
     fun getGlobalMemoriesFlow(): Flow<List<AssistantMemory>> =
         memoryDAO.getMemoriesOfAssistantFlow(GLOBAL_MEMORY_ID)
-            .map { entities ->
-                entities.map { AssistantMemory(it.id, it.content) }
-            }
+            .map { entities -> entities.map { it.toModel() } }
 
-    suspend fun getGlobalMemories(): List<AssistantMemory> {
-        return memoryDAO.getMemoriesOfAssistant(GLOBAL_MEMORY_ID)
-            .map { AssistantMemory(it.id, it.content) }
-    }
+    suspend fun getGlobalMemories(): List<AssistantMemory> =
+        memoryDAO.getMemoriesOfAssistant(GLOBAL_MEMORY_ID).map { it.toModel() }
 
     suspend fun deleteMemoriesOfAssistant(assistantId: String) {
         memoryDAO.deleteMemoriesOfAssistant(assistantId)
     }
 
-    suspend fun updateContent(id: Int, content: String): AssistantMemory {
+    suspend fun updateContent(
+        id: Int,
+        content: String,
+        category: String? = null,
+        pinned: Boolean? = null,
+    ): AssistantMemory {
         val old = memoryDAO.getMemoryById(id) ?: error("Memory record #$id not found")
         val newMemory = old.copy(
-            content = content
+            content = content,
+            category = category?.takeIf { it.isNotBlank() } ?: old.category,
+            pinned = pinned ?: old.pinned,
+            updatedAtMs = System.currentTimeMillis(),
         )
         memoryDAO.updateMemory(newMemory)
-        return AssistantMemory(
-            id = newMemory.id,
-            content = newMemory.content,
-        )
+        return newMemory.toModel()
     }
 
-    suspend fun addMemory(assistantId: String, content: String): AssistantMemory {
-        val memory = AssistantMemory(
-            id = 0,
+    suspend fun addMemory(
+        assistantId: String,
+        content: String,
+        category: String = "preferences",
+        pinned: Boolean = false,
+        sourceTaskId: String? = null,
+    ): AssistantMemory {
+        val now = System.currentTimeMillis()
+        val entity = MemoryEntity(
+            assistantId = assistantId,
             content = content,
+            category = category.ifBlank { "preferences" },
+            pinned = pinned,
+            updatedAtMs = now,
+            sourceTaskId = sourceTaskId,
         )
-        val newMemory = memory.copy(
-            id = memoryDAO.insertMemory(
-                MemoryEntity(
-                    assistantId = assistantId,
-                    content = memory.content
-                )
-            ).toInt()
-        )
-        return newMemory
+        val newId = memoryDAO.insertMemory(entity).toInt()
+        return entity.copy(id = newId).toModel()
     }
 
     suspend fun deleteMemory(id: Int) {
         memoryDAO.deleteMemory(id)
+    }
+
+    /**
+     * One-time Bot migration: merges all per-assistant memories into [GLOBAL_MEMORY_ID]
+     * with exact-text deduplication while preserving existing global entries.
+     */
+    suspend fun unifyAllMemoriesToGlobal(): Int {
+        val all = memoryDAO.getAllMemories()
+        val globalNormalized = all
+            .filter { it.assistantId == GLOBAL_MEMORY_ID }
+            .map { it.content.trim().lowercase() }
+            .toMutableSet()
+        var migrated = 0
+        all.filter { it.assistantId != GLOBAL_MEMORY_ID }.forEach { legacy ->
+            val key = legacy.content.trim().lowercase()
+            if (key.isNotEmpty() && globalNormalized.add(key)) {
+                memoryDAO.updateMemory(
+                    legacy.copy(
+                        assistantId = GLOBAL_MEMORY_ID,
+                        updatedAtMs = legacy.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    )
+                )
+                migrated++
+            } else {
+                memoryDAO.deleteMemory(legacy.id)
+            }
+        }
+        return migrated
     }
 }

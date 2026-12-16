@@ -242,20 +242,6 @@ internal fun AssistantLocalToolContent(
         CardGroup {
             item(
                 headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_javascript_engine_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_javascript_engine_desc))
-                },
-                trailingContent = {
-                    Switch(
-                        checked = assistant.localTools.contains(LocalToolOption.JavascriptEngine),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.JavascriptEngine, it) }
-                    )
-                }
-            )
-            item(
-                headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_time_info_title))
                 },
                 supportingContent = {
@@ -335,35 +321,6 @@ internal fun AssistantLocalToolContent(
             )
             item(
                 headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_audio_info_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_audio_info_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.AudioInfo),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.AudioInfo, it) }
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_telephony_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_telephony_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.TelephonyInfo),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.TelephonyInfo, it) },
-                        requiredRuntimePerms = listOf(Manifest.permission.READ_PHONE_STATE),
-                    )
-                }
-            )
-            item(
-                headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_wifi_title))
                 },
                 supportingContent = {
@@ -377,20 +334,6 @@ internal fun AssistantLocalToolContent(
                             Manifest.permission.ACCESS_FINE_LOCATION,
                             Manifest.permission.ACCESS_COARSE_LOCATION,
                         ),
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_sensors_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_sensors_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Sensors),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Sensors, it) }
                     )
                 }
             )
@@ -417,20 +360,6 @@ internal fun AssistantLocalToolContent(
             modifier = Modifier.padding(start = 16.dp, top = 8.dp)
         )
         CardGroup {
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_toast_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_toast_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Toast),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Toast, it) }
-                    )
-                }
-            )
             item(
                 headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_notification_title))
@@ -460,20 +389,6 @@ internal fun AssistantLocalToolContent(
                     )
                 }
             )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_share_file_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_share_file_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.ShareFile),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.ShareFile, it) }
-                    )
-                }
-            )
         }
 
         // Hardware control section
@@ -483,34 +398,6 @@ internal fun AssistantLocalToolContent(
             modifier = Modifier.padding(start = 16.dp, top = 8.dp)
         )
         CardGroup {
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_torch_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_torch_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Torch),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Torch, it) }
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_vibrate_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_vibrate_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Vibrate),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Vibrate, it) }
-                    )
-                }
-            )
             item(
                 headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_brightness_title))
@@ -660,21 +547,6 @@ internal fun AssistantLocalToolContent(
             )
             item(
                 headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_fingerprint_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_fingerprint_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Fingerprint),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Fingerprint, it) },
-                        requiredRuntimePerms = listOf(Manifest.permission.USE_BIOMETRIC),
-                    )
-                }
-            )
-            item(
-                headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_notifications_title))
                 },
                 supportingContent = {
@@ -708,34 +580,6 @@ internal fun AssistantLocalToolContent(
                     PermissionedSwitch(
                         checked = assistant.localTools.contains(LocalToolOption.MediaPlayer),
                         onCheckedChange = { toggleLocalTool(LocalToolOption.MediaPlayer, it) }
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_media_scanner_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_media_scanner_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.MediaScanner),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.MediaScanner, it) }
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_download_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_download_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Download),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Download, it) }
                     )
                 }
             )
@@ -801,29 +645,6 @@ internal fun AssistantLocalToolContent(
             modifier = Modifier.padding(start = 16.dp, top = 8.dp)
         )
         CardGroup {
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_ssh_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_ssh_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Ssh),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Ssh, it) },
-                        // Android 17 (API 37) blocks LAN socket access without
-                        // ACCESS_LOCAL_NETWORK. SSH is the canonical case — every
-                        // saved host lives on someone's WiFi/VPN. On older API
-                        // levels the permission doesn't exist; the request silently
-                        // no-ops since the manifest-declared permission isn't
-                        // dangerous-protection there.
-                        requiredRuntimePerms = if (Build.VERSION.SDK_INT >= 37) {
-                            listOf(android.Manifest.permission.ACCESS_LOCAL_NETWORK)
-                        } else emptyList(),
-                    )
-                }
-            )
             item(
                 headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_telegram_title))
@@ -1034,34 +855,6 @@ internal fun AssistantLocalToolContent(
             )
             item(
                 headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_wallpaper_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_wallpaper_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Wallpaper),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Wallpaper, it) },
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_keystore_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_keystore_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Keystore),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Keystore, it) },
-                    )
-                }
-            )
-            item(
-                headlineContent = {
                     Text(stringResource(R.string.assistant_page_local_tools_nfc_title))
                 },
                 supportingContent = {
@@ -1091,20 +884,6 @@ internal fun AssistantLocalToolContent(
                     PermissionedSwitch(
                         checked = assistant.localTools.contains(LocalToolOption.ExternalStorage),
                         onCheckedChange = { toggleLocalTool(LocalToolOption.ExternalStorage, it) },
-                    )
-                }
-            )
-            item(
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_archive_title))
-                },
-                supportingContent = {
-                    Text(stringResource(R.string.assistant_page_local_tools_archive_desc))
-                },
-                trailingContent = {
-                    PermissionedSwitch(
-                        checked = assistant.localTools.contains(LocalToolOption.Archive),
-                        onCheckedChange = { toggleLocalTool(LocalToolOption.Archive, it) },
                     )
                 }
             )

@@ -71,7 +71,6 @@ private object Capability {
     val Termux: Set<LocalToolOption> = setOf(
         LocalToolOption.Termux,
         LocalToolOption.SpeechToText,        // transcribe_audio_file uses Termux + whisper.cpp
-        LocalToolOption.Ssh,                 // ssh_exec calls into termux ssh
     )
     val BatteryWhitelist: Set<LocalToolOption> = setOf(
         LocalToolOption.TelegramBot,         // long-poll loop
@@ -120,7 +119,6 @@ private fun LocalToolOption.shortName(ctx: Context): String = when (this) {
     LocalToolOption.ScreenAutomation -> ctx.getString(R.string.tool_name_screen_automation)
     LocalToolOption.Termux -> ctx.getString(R.string.tool_name_termux)
     LocalToolOption.SpeechToText -> ctx.getString(R.string.tool_name_stt)
-    LocalToolOption.Ssh -> ctx.getString(R.string.tool_name_ssh)
     LocalToolOption.TelegramBot -> ctx.getString(R.string.tool_name_tg_bot)
     LocalToolOption.CronJobs -> ctx.getString(R.string.tool_name_cron)
     LocalToolOption.Workflows -> ctx.getString(R.string.tool_name_workflows)
@@ -128,11 +126,8 @@ private fun LocalToolOption.shortName(ctx: Context): String = when (this) {
     LocalToolOption.Files -> ctx.getString(R.string.tool_name_files)
     LocalToolOption.Browser -> ctx.getString(R.string.tool_name_browser)
     LocalToolOption.SmsSend -> ctx.getString(R.string.tool_name_sms_send)
-    LocalToolOption.Wallpaper -> ctx.getString(R.string.tool_name_wallpaper)
-    LocalToolOption.Keystore -> ctx.getString(R.string.tool_name_keystore)
     LocalToolOption.Nfc -> ctx.getString(R.string.tool_name_nfc)
     LocalToolOption.ExternalStorage -> ctx.getString(R.string.tool_name_ext_storage)
-    LocalToolOption.Archive -> ctx.getString(R.string.tool_name_archive)
     LocalToolOption.AppLauncher -> ctx.getString(R.string.tool_name_app_launcher)
     LocalToolOption.KeyboardControl -> ctx.getString(R.string.tool_name_keyboard)
     else -> this::class.simpleName ?: "?"

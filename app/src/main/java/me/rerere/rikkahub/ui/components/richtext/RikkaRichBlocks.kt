@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.components.richtext
 
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,6 +25,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,15 +47,30 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import kotlinx.coroutines.flow.flowOf
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.File02
+import me.rerere.rikkahub.data.bot.ArtifactType
+import me.rerere.rikkahub.data.bot.TaskArtifact
+import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.utils.openUrl
+import org.koin.compose.koinInject
+import org.koin.core.context.GlobalContext
+import java.io.File
 
 /**
  * Unified two-layer glassmorphic renderer for assistant messages:
@@ -97,6 +119,10 @@ internal fun RichMarkdownContent(
                 )
                 is RichBlock.LinkCard -> GlassLinkCard(card = block)
                 is RichBlock.VideoCard -> GlassVideoCard(card = block)
+                is RichBlock.ArtifactRef -> GlassArtifactCard(
+                    artifactId = block.id,
+                    renderMarkdown = renderMarkdown,
+                )
             }
         }
     }
@@ -637,5 +663,482 @@ private fun GlassSourcePill(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+private fun GlassArtifactCard(
+    artifactId: String,
+    renderMarkdown: @Composable (String) -> Unit,
+) {
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val canInjectRepo = remember {
+        runCatching { GlobalContext.getOrNull()?.get<TaskArtifactRepository>() != null }.getOrDefault(false)
+    }
+    val artifactRepo: TaskArtifactRepository? = if (canInjectRepo) koinInject() else null
+    val artifactFlow = remember(artifactRepo, artifactId) {
+        artifactRepo?.observeById(artifactId) ?: flowOf(null)
+    }
+    val artifact by artifactFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    val resolved = artifact
+    if (resolved == null) {
+        GlassArtifactFallbackPill(artifactId = artifactId, dark = dark)
+        return
+    }
+
+    when (resolved.type) {
+        ArtifactType.RIKKA_UI -> GlassRikkaUiArtifactCard(artifact = resolved, dark = dark)
+        ArtifactType.IMAGE -> GlassImageArtifactCard(artifact = resolved, dark = dark)
+        ArtifactType.VIDEO -> GlassVideoArtifactCard(artifact = resolved, dark = dark)
+        ArtifactType.URL -> {
+            val normalizedUrl = RichContentParser.normalizeExternalUrl(resolved.uriOrPath ?: resolved.content)
+            if (normalizedUrl.isNotEmpty()) {
+                GlassLinkCard(
+                    card = RichBlock.LinkCard(
+                        url = normalizedUrl,
+                        title = resolved.title.ifBlank { RichContentParser.extractDomain(normalizedUrl) },
+                        desc = resolved.description,
+                        img = "",
+                    ),
+                )
+            } else {
+                GlassTextOrFileArtifactCard(
+                    artifact = resolved,
+                    dark = dark,
+                    renderMarkdown = renderMarkdown,
+                )
+            }
+        }
+
+        ArtifactType.TEXT, ArtifactType.FILE -> GlassTextOrFileArtifactCard(
+            artifact = resolved,
+            dark = dark,
+            renderMarkdown = renderMarkdown,
+        )
+    }
+}
+
+@Composable
+private fun GlassArtifactFallbackPill(
+    artifactId: String,
+    dark: Boolean,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(glassSubSurfaceColor(dark))
+            .border(1.dp, glassBorderColor(dark), RoundedCornerShape(999.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "产物 #$artifactId",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun GlassRikkaUiArtifactCard(
+    artifact: TaskArtifact,
+    dark: Boolean,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (artifact.title.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(glassSurfaceColor(dark))
+                    .border(1.dp, glassBorderColor(dark), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = artifact.title,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "UI",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(glassSubSurfaceColor(dark))
+                            .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 7.dp, vertical = 1.dp),
+                    )
+                }
+                if (artifact.description.isNotBlank()) {
+                    Text(
+                        text = artifact.description,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        RikkaWidgetCard(
+            html = artifact.content.orEmpty(),
+            complete = true,
+        )
+    }
+}
+
+@Composable
+private fun GlassImageArtifactCard(
+    artifact: TaskArtifact,
+    dark: Boolean,
+) {
+    val context = LocalContext.current
+    val model = remember(artifact.uriOrPath) { resolveArtifactImageModel(artifact.uriOrPath) }
+    var imageFailed by remember(artifact.uriOrPath) { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(glassSurfaceColor(dark))
+            .border(1.dp, glassBorderColor(dark), RoundedCornerShape(16.dp)),
+    ) {
+        if (model != null && !imageFailed) {
+            AsyncImage(
+                model = model,
+                contentDescription = artifact.title.ifBlank { artifact.id },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 320.dp)
+                    .background(glassSubSurfaceColor(dark))
+                    .clickable {
+                        openArtifactUriOrPath(context, artifact.uriOrPath, artifact.mimeType ?: "image/*")
+                    },
+                contentScale = ContentScale.Fit,
+                onState = { if (it is AsyncImagePainter.State.Error) imageFailed = true },
+            )
+        }
+        if (artifact.title.isNotBlank() || artifact.description.isNotBlank() || imageFailed) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                if (artifact.title.isNotBlank()) {
+                    Text(
+                        text = artifact.title,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (artifact.description.isNotBlank()) {
+                    Text(
+                        text = artifact.description,
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val uriOrPath = artifact.uriOrPath
+                if ((imageFailed || model == null) && !uriOrPath.isNullOrBlank()) {
+                    Text(
+                        text = uriOrPath,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassVideoArtifactCard(
+    artifact: TaskArtifact,
+    dark: Boolean,
+) {
+    val normalizedWebUrl = remember(artifact.uriOrPath) {
+        RichContentParser.normalizeExternalUrl(artifact.uriOrPath)
+    }
+    if (normalizedWebUrl.isNotEmpty()) {
+        GlassVideoCard(
+            card = RichBlock.VideoCard(
+                url = normalizedWebUrl,
+                title = artifact.title.ifBlank { RichContentParser.extractDomain(normalizedWebUrl) },
+                source = RichContentParser.extractDomain(normalizedWebUrl).ifEmpty { "Video" },
+                thumb = RichContentParser.resolveVideoThumb(normalizedWebUrl, null),
+            ),
+        )
+        return
+    }
+
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(glassSurfaceColor(dark))
+            .border(1.dp, glassBorderColor(dark), RoundedCornerShape(16.dp))
+            .clickable(enabled = !artifact.uriOrPath.isNullOrBlank()) {
+                openArtifactUriOrPath(context, artifact.uriOrPath, artifact.mimeType ?: "video/*")
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            Color(0xFF13263E),
+                            Color(0xFF1B2340),
+                        ),
+                    ),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.52f))
+                    .border(1.5.dp, Color.White.copy(alpha = 0.55f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(modifier = Modifier.size(18.dp)) {
+                    val path = Path().apply {
+                        moveTo(size.width * 0.25f, size.height * 0.12f)
+                        lineTo(size.width * 0.88f, size.height * 0.5f)
+                        lineTo(size.width * 0.25f, size.height * 0.88f)
+                        close()
+                    }
+                    drawPath(path, color = Color.White)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = "VIDEO",
+                    fontSize = 11.sp,
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = artifact.title.ifBlank { "产物 #${artifact.id}" },
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (artifact.description.isNotBlank()) {
+                Text(
+                    text = artifact.description,
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val uriOrPath = artifact.uriOrPath
+            if (!uriOrPath.isNullOrBlank()) {
+                Text(
+                    text = uriOrPath,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassTextOrFileArtifactCard(
+    artifact: TaskArtifact,
+    dark: Boolean,
+    renderMarkdown: @Composable (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var expanded by remember(artifact.id) { mutableStateOf(false) }
+    val hasContent = !artifact.content.isNullOrBlank()
+    val path = artifact.uriOrPath?.trim().orEmpty()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(glassSurfaceColor(dark))
+            .border(1.dp, glassBorderColor(dark), RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = hasContent || path.isNotEmpty()) {
+                    if (hasContent) {
+                        expanded = !expanded
+                    } else if (path.isNotEmpty()) {
+                        openArtifactUriOrPath(context, path, artifact.mimeType)
+                    }
+                },
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = HugeIcons.File02,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = artifact.title.ifBlank { "产物 #${artifact.id}" },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (artifact.description.isNotBlank()) {
+                    Text(
+                        text = artifact.description,
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = if (expanded) 4 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (hasContent) {
+                Icon(
+                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        if (path.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(glassSubSurfaceColor(dark))
+                    .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(8.dp))
+                    .clickable { openArtifactUriOrPath(context, path, artifact.mimeType) }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = path,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded && hasContent) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HorizontalDivider(color = glassBorderColor(dark))
+                renderMarkdown(artifact.content.orEmpty())
+            }
+        }
+    }
+}
+
+private fun resolveArtifactImageModel(uriOrPath: String?): Any? {
+    val raw = uriOrPath?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    return if (raw.startsWith("/")) File(raw) else raw
+}
+
+private fun openArtifactUriOrPath(
+    context: Context,
+    uriOrPath: String?,
+    mimeType: String?,
+) {
+    val raw = uriOrPath?.trim().orEmpty()
+    if (raw.isEmpty()) return
+    val normalizedWeb = RichContentParser.normalizeExternalUrl(raw)
+    if (normalizedWeb.isNotEmpty()) {
+        context.openUrl(normalizedWeb)
+        return
+    }
+    runCatching {
+        val uri = when {
+            raw.startsWith("content://") -> raw.toUri()
+            raw.startsWith("file://") -> {
+                val filePath = raw.toUri().path ?: return@runCatching
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
+            }
+            raw.startsWith("/") -> {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(raw))
+            }
+            else -> raw.toUri()
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            if (!mimeType.isNullOrBlank()) {
+                setDataAndType(uri, mimeType)
+            } else {
+                data = uri
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(
+            Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }.onFailure {
+        Toast.makeText(context, raw, Toast.LENGTH_SHORT).show()
     }
 }

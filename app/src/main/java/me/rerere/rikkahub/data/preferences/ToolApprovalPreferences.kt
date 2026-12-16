@@ -28,7 +28,7 @@ enum class ChatPermissionMode {
 
     companion object {
         fun fromStored(value: String?, legacyYolo: Boolean): ChatPermissionMode {
-            if (value == null) return if (legacyYolo) FULL_ACCESS else MANUAL
+            if (value == null) return if (legacyYolo) FULL_ACCESS else AUTO_REVIEW
             return entries.firstOrNull { it.name == value } ?: MANUAL
         }
     }

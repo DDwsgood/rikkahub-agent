@@ -1,10 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
-import com.whl.quickjs.wrapper.QuickJSContext
-import com.whl.quickjs.wrapper.QuickJSObject
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -36,18 +32,14 @@ import me.rerere.rikkahub.data.ai.tools.local.batteryTool
 import me.rerere.rikkahub.data.ai.tools.local.callLogTool
 import me.rerere.rikkahub.data.ai.tools.local.cameraPhotoTool
 import me.rerere.rikkahub.data.ai.tools.local.clickNodeTool
-import me.rerere.rikkahub.data.ai.tools.local.downloadTool
-import me.rerere.rikkahub.data.ai.tools.local.fingerprintTool
 import me.rerere.rikkahub.data.ai.tools.local.findNodeTool
 import me.rerere.rikkahub.data.ai.tools.local.getBrightnessTool
 import me.rerere.rikkahub.data.ai.tools.local.getVolumeTool
 import me.rerere.rikkahub.data.ai.tools.local.globalActionTool
 import me.rerere.rikkahub.data.ai.tools.local.listContactsTool
-import me.rerere.rikkahub.data.ai.tools.local.listSensorsTool
 import me.rerere.rikkahub.data.ai.tools.local.listSmsInboxTool
 import me.rerere.rikkahub.data.ai.tools.local.locationTool
 import me.rerere.rikkahub.data.ai.tools.local.longPressTool
-import me.rerere.rikkahub.data.ai.tools.local.mediaScannerTool
 import me.rerere.rikkahub.data.ai.tools.local.micRecorderTool
 import me.rerere.rikkahub.data.ai.tools.local.notificationTool
 import me.rerere.rikkahub.data.ai.tools.local.getMediaStatusTool
@@ -55,7 +47,6 @@ import me.rerere.rikkahub.data.ai.tools.local.pauseMediaTool
 import me.rerere.rikkahub.data.ai.tools.local.playMediaTool
 import me.rerere.rikkahub.data.ai.tools.local.resumeMediaTool
 import me.rerere.rikkahub.data.ai.tools.local.seekMediaTool
-import me.rerere.rikkahub.data.ai.tools.local.readSensorTool
 import me.rerere.rikkahub.data.ai.tools.local.readWindowTreeTool
 import me.rerere.rikkahub.data.ai.tools.local.scrollTool
 import me.rerere.rikkahub.data.ai.tools.local.searchContactsTool
@@ -69,14 +60,7 @@ import me.rerere.rikkahub.data.ai.tools.local.stopMediaTool
 import me.rerere.rikkahub.data.ai.tools.local.storageTool
 import me.rerere.rikkahub.data.ai.tools.local.swipeTool
 import me.rerere.rikkahub.data.ai.tools.local.tapTool
-import me.rerere.rikkahub.data.ai.tools.local.telephonyInfoTool
-import me.rerere.rikkahub.data.ai.tools.local.toastTool
-import me.rerere.rikkahub.data.ai.tools.local.torchTool
-import me.rerere.rikkahub.data.ai.tools.local.vibrateTool
 import me.rerere.rikkahub.data.ai.tools.local.wifiInfoTool
-import me.rerere.rikkahub.data.ai.tools.local.deleteSshHostTool
-import me.rerere.rikkahub.data.ai.tools.local.forgetSshHostKeyTool
-import me.rerere.rikkahub.data.ai.tools.local.listSshHostsTool
 import me.rerere.rikkahub.data.ai.tools.local.telegramAddWhitelistTool
 import me.rerere.rikkahub.data.ai.tools.local.telegramDeleteCommandsTool
 import me.rerere.rikkahub.data.ai.tools.local.telegramDisableTool
@@ -91,11 +75,6 @@ import me.rerere.rikkahub.data.ai.tools.local.telegramSetCommandsTool
 import me.rerere.rikkahub.data.ai.tools.local.telegramSetDefaultChatTool
 import me.rerere.rikkahub.data.ai.tools.local.telegramSetTokenTool
 import me.rerere.rikkahub.data.ai.tools.local.telegramStatusTool
-import me.rerere.rikkahub.data.ai.tools.local.saveSshHostTool
-import me.rerere.rikkahub.data.ai.tools.local.sshDownloadTool
-import me.rerere.rikkahub.data.ai.tools.local.sshExecSavedTool
-import me.rerere.rikkahub.data.ai.tools.local.sshExecTool
-import me.rerere.rikkahub.data.ai.tools.local.sshUploadTool
 import me.rerere.rikkahub.data.ai.tools.local.writeTextFileTool
 import me.rerere.rikkahub.data.ai.tools.local.showImageTool
 import me.rerere.rikkahub.data.ai.tools.local.openFileTool
@@ -132,10 +111,6 @@ import java.util.Locale
 @Serializable
 sealed class LocalToolOption {
     @Serializable
-    @SerialName("javascript_engine")
-    data object JavascriptEngine : LocalToolOption()
-
-    @Serializable
     @SerialName("time_info")
     data object TimeInfo : LocalToolOption()
 
@@ -152,22 +127,13 @@ sealed class LocalToolOption {
     data object AskUser : LocalToolOption()
 
     @Serializable @SerialName("battery")        data object Battery        : LocalToolOption()
-    @Serializable @SerialName("audio_info")     data object AudioInfo      : LocalToolOption()
-    @Serializable @SerialName("telephony_info") data object TelephonyInfo  : LocalToolOption()
     @Serializable @SerialName("wifi_info")      data object WifiInfo       : LocalToolOption()
-    @Serializable @SerialName("sensors")        data object Sensors        : LocalToolOption()
     @Serializable @SerialName("storage_info")   data object StorageInfo    : LocalToolOption()
-    @Serializable @SerialName("toast")          data object Toast          : LocalToolOption()
     @Serializable @SerialName("notification")   data object Notification   : LocalToolOption()
     @Serializable @SerialName("share")          data object Share          : LocalToolOption()
-    @Serializable @SerialName("share_file")     data object ShareFile      : LocalToolOption()
-    @Serializable @SerialName("torch")          data object Torch          : LocalToolOption()
-    @Serializable @SerialName("vibrate")        data object Vibrate        : LocalToolOption()
     @Serializable @SerialName("brightness")     data object Brightness     : LocalToolOption()
     @Serializable @SerialName("volume")         data object Volume         : LocalToolOption()
     @Serializable @SerialName("media_player")   data object MediaPlayer    : LocalToolOption()
-    @Serializable @SerialName("media_scanner")  data object MediaScanner   : LocalToolOption()
-    @Serializable @SerialName("download")       data object Download       : LocalToolOption()
 
     @Serializable @SerialName("location")        data object Location       : LocalToolOption()
     @Serializable @SerialName("contacts")        data object Contacts       : LocalToolOption()
@@ -176,9 +142,7 @@ sealed class LocalToolOption {
     @Serializable @SerialName("camera_photo")    data object CameraPhoto    : LocalToolOption()
     @Serializable @SerialName("mic_recorder")    data object MicRecorder    : LocalToolOption()
     @Serializable @SerialName("speech_to_text")  data object SpeechToText   : LocalToolOption()
-    @Serializable @SerialName("fingerprint")     data object Fingerprint    : LocalToolOption()
     @Serializable @SerialName("cron_jobs")       data object CronJobs       : LocalToolOption()
-    @Serializable @SerialName("ssh")             data object Ssh            : LocalToolOption()
     @Serializable @SerialName("telegram_bot")    data object TelegramBot    : LocalToolOption()
     @Serializable @SerialName("screen_automation") data object ScreenAutomation : LocalToolOption()
     @Serializable @SerialName("app_launcher")      data object AppLauncher       : LocalToolOption()
@@ -196,13 +160,9 @@ sealed class LocalToolOption {
     @Serializable @SerialName("system_intents")      data object SystemIntents      : LocalToolOption()
     @Serializable @SerialName("browser")             data object Browser            : LocalToolOption()
 
-    // Phase 25 — Phase 3 second cut + ExternalStorage + Archive.
     @Serializable @SerialName("sms_send")             data object SmsSend             : LocalToolOption()
-    @Serializable @SerialName("wallpaper")            data object Wallpaper           : LocalToolOption()
-    @Serializable @SerialName("keystore")             data object Keystore            : LocalToolOption()
     @Serializable @SerialName("nfc")                  data object Nfc                 : LocalToolOption()
     @Serializable @SerialName("external_storage")     data object ExternalStorage     : LocalToolOption()
-    @Serializable @SerialName("archive")              data object Archive             : LocalToolOption()
     @Serializable @SerialName("keyboard_control")     data object KeyboardControl     : LocalToolOption()
 }
 
@@ -322,11 +282,6 @@ private fun humanizeToolError(jsonObject: JsonObject): String {
 
 private val STANDARD_ERROR_KEYS = setOf("error", "detail", "reason", "recovery", "human_error")
 
-// Wall-clock cap for eval_javascript. QuickJS has no internal interrupt hook we can use here,
-// so this is enforced from the coroutine side: past this the turn returns a structured timeout
-// error and the isolated worker thread is left to wind down on its own.
-private const val EVAL_JS_TIMEOUT_MS = 5_000L
-
 class LocalTools(
     private val context: Context,
     private val eventBus: AppEventBus,
@@ -392,121 +347,6 @@ class LocalTools(
 
     val embeddedTermuxTool by lazy {
         me.rerere.rikkahub.data.ai.tools.local.termuxRunCommandTool(context, embeddedTermuxRunner)
-    }
-
-    val javascriptTool by lazy {
-        Tool(
-            name = "eval_javascript",
-            description = """
-                Execute JavaScript with the QuickJS engine (ES2020). Returns the value of
-                the last expression; console output is captured in 'logs'. No DOM or
-                Node.js APIs.
-            """.trimIndent().replace("\n", " "),
-            parameters = {
-                InputSchema.Obj(
-                    properties = buildJsonObject {
-                        put("code", buildJsonObject {
-                            put("type", "string")
-                            put("description", "The JavaScript code to execute")
-                        })
-                    },
-                    required = listOf("code")
-                )
-            },
-            execute = {
-                val code = it.jsonObject["code"]?.jsonPrimitive?.contentOrNull
-
-                // QuickJSContext is thread-affine: the native context must be created, used,
-                // and destroyed on the same thread, and evaluate() blocks in native code that
-                // a coroutine cancellation cannot interrupt. So we run the whole lifecycle on a
-                // dedicated single-use daemon thread (NOT a shared dispatcher — an infinite loop
-                // there would starve every other coroutine), build the entire result payload on
-                // that thread (stringify() is also a native, thread-affine call), and hand back a
-                // finished String. The suspend body then awaits that String under a wall-clock
-                // timeout: if the script spins forever the turn still returns instead of hanging.
-                val done = CompletableDeferred<String>()
-                Thread {
-                    val logs = arrayListOf<String>()
-                    var context: QuickJSContext? = null
-                    try {
-                        context = QuickJSContext.create()
-                        // Sane bounds so a runaway script can't OOM or blow the native stack
-                        // before the wall-clock timeout fires. 64 MiB heap / 512 KiB stack.
-                        context.setMemoryLimit(64 * 1024 * 1024)
-                        context.setMaxStackSize(512 * 1024)
-                        context.setConsole(object : QuickJSContext.Console {
-                            override fun log(info: String?) {
-                                logs.add("[LOG] $info")
-                            }
-
-                            override fun info(info: String?) {
-                                logs.add("[INFO] $info")
-                            }
-
-                            override fun warn(info: String?) {
-                                logs.add("[WARN] $info")
-                            }
-
-                            override fun error(info: String?) {
-                                logs.add("[ERROR] $info")
-                            }
-                        })
-                        val result = context.evaluate(code)
-                        val payload = buildJsonObject {
-                            if (logs.isNotEmpty()) {
-                                put("logs", JsonPrimitive(logs.joinToString("\n")))
-                            }
-                            put(
-                                key = "result",
-                                element = when (result) {
-                                    null -> JsonNull
-                                    is QuickJSObject -> JsonPrimitive(result.stringify())
-                                    else -> JsonPrimitive(result.toString())
-                                }
-                            )
-                        }
-                        done.complete(payload.toString())
-                    } catch (e: Throwable) {
-                        // Surface the JS/engine error as a structured payload rather than
-                        // crashing the worker thread silently.
-                        val payload = buildJsonObject {
-                            if (logs.isNotEmpty()) {
-                                put("logs", JsonPrimitive(logs.joinToString("\n")))
-                            }
-                            put("error", JsonPrimitive(e.message ?: e.toString()))
-                        }
-                        done.complete(payload.toString())
-                    } finally {
-                        // Always tear down the native context, on every path, on the same
-                        // thread that created it. destroy() is idempotent (guards on a
-                        // `destroyed` flag), so calling it after a failed create() is safe.
-                        try {
-                            context?.destroy()
-                        } catch (_: Throwable) {
-                            // Best-effort cleanup; nothing actionable if teardown itself fails.
-                        }
-                    }
-                }.apply {
-                    name = "eval-js-${System.nanoTime()}"
-                    isDaemon = true
-                    start()
-                }
-
-                val payload = withTimeoutOrNull(EVAL_JS_TIMEOUT_MS) { done.await() }
-                    ?: buildJsonObject {
-                        put(
-                            "error",
-                            JsonPrimitive(
-                                "JavaScript execution exceeded ${EVAL_JS_TIMEOUT_MS}ms and was abandoned. " +
-                                    "Avoid infinite loops or long-running computations."
-                            )
-                        )
-                    }.toString()
-                // On timeout the daemon thread is left running until the script finishes; it is
-                // isolated (its own thread, bounded heap/stack) and cannot block the dispatcher.
-                listOf(UIMessagePart.Text(payload))
-            }
-        )
     }
 
     val timeTool by lazy {
@@ -736,9 +576,6 @@ class LocalTools(
         invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     ): List<Tool> {
         val tools = mutableListOf<Tool>()
-        if (options.contains(LocalToolOption.JavascriptEngine)) {
-            tools.add(javascriptTool)
-        }
         if (options.contains(LocalToolOption.TimeInfo)) {
             tools.add(timeTool)
         }
@@ -754,39 +591,18 @@ class LocalTools(
         if (options.contains(LocalToolOption.Battery)) {
             tools.add(batteryTool(context))
         }
-        if (options.contains(LocalToolOption.AudioInfo)) {
-            tools.add(audioInfoTool(context))
-        }
-        if (options.contains(LocalToolOption.TelephonyInfo)) {
-            tools.add(telephonyInfoTool(context))
-        }
         if (options.contains(LocalToolOption.WifiInfo)) {
             tools.add(wifiInfoTool(context))
         }
-        if (options.contains(LocalToolOption.Sensors)) {
-            tools.add(listSensorsTool(context))
-            tools.add(readSensorTool(context))
-        }
         if (options.contains(LocalToolOption.StorageInfo)) {
             tools.add(storageTool(context))
-        }
-        if (options.contains(LocalToolOption.Toast)) {
-            tools.add(toastTool(context, invocationContext, interactiveToolStreamer))
         }
         if (options.contains(LocalToolOption.Notification)) {
             tools.add(notificationTool(context, invocationContext, interactiveToolStreamer))
         }
         if (options.contains(LocalToolOption.Share)) {
             tools.add(shareTool(context, invocationContext, interactiveToolStreamer))
-        }
-        if (options.contains(LocalToolOption.ShareFile)) {
             tools.add(shareFileTool(context, workspaceRepository, termuxEnvironment, invocationContext))
-        }
-        if (options.contains(LocalToolOption.Torch)) {
-            tools.add(torchTool(context))
-        }
-        if (options.contains(LocalToolOption.Vibrate)) {
-            tools.add(vibrateTool(context))
         }
         if (options.contains(LocalToolOption.Brightness)) {
             tools.add(getBrightnessTool(context))
@@ -795,6 +611,7 @@ class LocalTools(
         if (options.contains(LocalToolOption.Volume)) {
             tools.add(getVolumeTool(context))
             tools.add(setVolumeTool(context, invocationContext, interactiveToolStreamer))
+            tools.add(audioInfoTool(context))
         }
         if (options.contains(LocalToolOption.MediaPlayer)) {
             tools.add(playMediaTool(context, invocationContext, interactiveToolStreamer))
@@ -803,13 +620,6 @@ class LocalTools(
             tools.add(resumeMediaTool(context))
             tools.add(seekMediaTool(context))
             tools.add(getMediaStatusTool())
-        }
-        if (options.contains(LocalToolOption.MediaScanner)) {
-            tools.add(mediaScannerTool(context))
-        }
-        if (options.contains(LocalToolOption.Download)) {
-            tools.add(downloadTool(context))
-            tools.add(writeTextFileTool(context))
         }
         if (options.contains(LocalToolOption.Location)) {
             tools.add(locationTool(context))
@@ -833,19 +643,6 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.SpeechToText)) {
             tools.add(speechToTextTool(context))
-        }
-        if (options.contains(LocalToolOption.Fingerprint)) {
-            tools.add(fingerprintTool(context, biometricResultBuffer))
-        }
-        if (options.contains(LocalToolOption.Ssh)) {
-            tools.add(sshExecTool(context))
-            tools.add(saveSshHostTool(sshHostRepository))
-            tools.add(listSshHostsTool(sshHostRepository))
-            tools.add(deleteSshHostTool(sshHostRepository))
-            tools.add(sshExecSavedTool(context, sshHostRepository))
-            tools.add(sshUploadTool(context, sshHostRepository))
-            tools.add(sshDownloadTool(context, sshHostRepository))
-            tools.add(forgetSshHostKeyTool(context))
         }
         if (options.contains(LocalToolOption.TelegramBot)) {
             tools.add(telegramSetTokenTool(telegramBotPreferences, telegramBotClient))
@@ -913,6 +710,7 @@ class LocalTools(
         if (options.contains(LocalToolOption.Files)) {
             tools.add(listFilesTool())
             tools.add(readFileTool())
+            tools.add(writeTextFileTool(context))
             tools.add(writeBinaryFileTool())
             tools.add(deleteFileTool())
             tools.add(moveFileTool())
@@ -1033,21 +831,9 @@ class LocalTools(
             tools.add(webFetchTool(okHttpClient))
             tools.add(webExtractTool(okHttpClient))
         }
-        // Phase 25 — Phase 3 second cut + ExternalStorage + Archive.
+        // Phase 25 — SMS send, NFC (retained), ExternalStorage. Wallpaper/Keystore/Archive removed in Bot slimming.
         if (options.contains(LocalToolOption.SmsSend)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.smsSendTool(context))
-        }
-        if (options.contains(LocalToolOption.Wallpaper)) {
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.setWallpaperTool(context))
-        }
-        if (options.contains(LocalToolOption.Keystore)) {
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreGenerateKeyTool())
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreSignTool())
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreVerifyTool())
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreEncryptTool())
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreDecryptTool())
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreDeleteKeyTool())
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.keystoreListKeysTool())
         }
         if (options.contains(LocalToolOption.Nfc)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.nfcReadTagTool(context, nfcResultBuffer, invocationContext))
@@ -1059,11 +845,6 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.data.ai.tools.local.grantDirectoryAccessTool(
                 context, storageVolumeGrantStore, safPickerResultBuffer, invocationContext,
             ))
-        }
-        if (options.contains(LocalToolOption.Archive)) {
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.zipFilesTool(context))
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.unzipFileTool(context))
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.listZipContentsTool(context))
         }
         if (options.contains(LocalToolOption.KeyboardControl)) {
             // Drives the active text field through the co-signed agent-keyboard IME.

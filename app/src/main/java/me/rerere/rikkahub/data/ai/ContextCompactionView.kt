@@ -188,23 +188,54 @@ object ContextCompactionView {
         rawTailStartIndex = 0,
     )
 
-    /** (node id, selected message id) for every node up to and including the compaction's source-end node, or null if that node is absent. */
-    fun compactedPrefixSignature(
+    /** (node id, selected message id) for every node up to and including [endNodeId], or null if absent. */
+    fun prefixSignatureUpTo(
         nodes: List<MessageNode>,
-        compaction: ConversationCompaction,
+        endNodeId: Uuid,
     ): List<Pair<Uuid, Uuid>>? {
-        val end = nodes.indexOfFirst { it.id == compaction.sourceEndNodeId }
+        val end = nodes.indexOfFirst { it.id == endNodeId }
         if (end < 0) return null
         return nodes.take(end + 1).map { it.id to it.currentMessage.id }
     }
 
-    /** True when [after] still carries the exact compacted prefix that [before] had. */
-    fun compactedPrefixUnchanged(
+    /** (node id, selected message id) for every node up to and including the compaction's source-end node, or null if that node is absent. */
+    fun compactedPrefixSignature(
+        nodes: List<MessageNode>,
+        compaction: ConversationCompaction,
+    ): List<Pair<Uuid, Uuid>>? = prefixSignatureUpTo(nodes, compaction.sourceEndNodeId)
+
+    /** True when the active summary's covered prefix in [after] matches [before]. */
+    fun activePrefixUnchanged(
         compaction: ConversationCompaction,
         before: List<MessageNode>,
         after: List<MessageNode>,
     ): Boolean {
-        val expected = compactedPrefixSignature(before, compaction) ?: return false
-        return compactedPrefixSignature(after, compaction) == expected
+        if (!compaction.hasActiveSummary) return true
+        val expected = prefixSignatureUpTo(before, compaction.sourceEndNodeId) ?: return false
+        return prefixSignatureUpTo(after, compaction.sourceEndNodeId) == expected
     }
+
+    /** True when any staged pending shadow summary's covered prefix in [after] matches [before]. */
+    fun pendingPrefixUnchanged(
+        compaction: ConversationCompaction,
+        before: List<MessageNode>,
+        after: List<MessageNode>,
+    ): Boolean {
+        val pendingEnd = compaction.pendingSourceEndNodeId
+        if (!compaction.hasPendingSummary || pendingEnd == null) return true
+        val expected = prefixSignatureUpTo(before, pendingEnd) ?: return false
+        return prefixSignatureUpTo(after, pendingEnd) == expected
+    }
+
+    /**
+     * P1-06: True ONLY when BOTH the active compacted prefix AND any staged pending shadow
+     * candidate prefix in [after] still match [before] verbatim. Deleting/editing a node inside
+     * the pending candidate's range invalidates the candidate immediately.
+     */
+    fun compactedPrefixUnchanged(
+        compaction: ConversationCompaction,
+        before: List<MessageNode>,
+        after: List<MessageNode>,
+    ): Boolean = activePrefixUnchanged(compaction, before, after) &&
+        pendingPrefixUnchanged(compaction, before, after)
 }

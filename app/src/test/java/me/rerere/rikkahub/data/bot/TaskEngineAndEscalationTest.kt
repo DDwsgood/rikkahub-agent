@@ -707,11 +707,11 @@ class TaskEngineAndEscalationTest {
         assertTrue(migrated.botModeMigrated)
         assertEquals(DEFAULT_ASSISTANT_ID, migrated.assistantId)
 
-        // Default assistant memory & recent chats flags enabled.
+        // UI-P1: Preserve existing user opt-out flags on the default assistant instead of silently flipping them ON.
         val defaultAssistant = migrated.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
-        assertTrue(defaultAssistant.enableMemory)
-        assertTrue(defaultAssistant.useGlobalMemory)
-        assertTrue(defaultAssistant.enableRecentChatsReference)
+        assertFalse(defaultAssistant.enableMemory)
+        assertFalse(defaultAssistant.useGlobalMemory)
+        assertFalse(defaultAssistant.enableRecentChatsReference)
 
         // Global enabledCapabilityPacks inferred from default assistant + WORKSPACE.
         assertEquals(
@@ -832,10 +832,13 @@ class TaskEngineAndEscalationTest {
         override suspend fun listScratchpadIds(): List<String> =
             rows.values.filter { it.sessionKind == "scratchpad" }.map { it.conversationId }
 
-        override suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long): Int {
+        override suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long, createdBeforeMs: Long): Int {
             var count = 0
             rows.entries.forEach { (id, old) ->
-                if (old.sessionKind == "task" && old.status in setOf("queued", "running", "awaiting_user", "awaiting_approval")) {
+                if (old.sessionKind == "task" &&
+                    old.status in setOf("queued", "running", "awaiting_user", "awaiting_approval") &&
+                    old.createdAtMs < createdBeforeMs
+                ) {
                     rows[id] = old.copy(status = "failed", summary = reason, pendingRequestJson = null, updatedAtMs = nowMs, finishedAtMs = nowMs)
                     count++
                 }

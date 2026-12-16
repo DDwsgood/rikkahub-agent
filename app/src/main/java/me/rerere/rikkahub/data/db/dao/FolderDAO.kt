@@ -11,6 +11,9 @@ import me.rerere.rikkahub.data.db.entity.FolderEntity
 
 @Dao
 interface FolderDAO {
+    @Query("SELECT * FROM conversation_folder ORDER BY sort_index ASC, create_at ASC")
+    fun getAllFolders(): Flow<List<FolderEntity>>
+
     @Query("SELECT * FROM conversation_folder WHERE assistant_id = :assistantId ORDER BY sort_index ASC, create_at ASC")
     fun getFoldersOfAssistant(assistantId: String): Flow<List<FolderEntity>>
 

@@ -200,7 +200,12 @@ fun WorkspaceFileEditorPage(
                     }
                     if (supportsPreview && !loading && loadError == null) {
                         TextButton(onClick = { showPreview = !showPreview }) {
-                            Text(if (showPreview) "源码" else "预览")
+                            Text(
+                                stringResource(
+                                    if (showPreview) R.string.workspace_file_editor_source
+                                    else R.string.code_block_preview
+                                )
+                            )
                         }
                     }
                     if (editable && !loading && loadError == null) {

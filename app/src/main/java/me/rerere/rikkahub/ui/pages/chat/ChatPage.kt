@@ -417,13 +417,7 @@ private fun ChatPageContent(
                     awaitingCount = awaitingCount,
                     workspaceReady = workspaceReady,
                     navController = navController,
-                    onClickBotStatus = {
-                        if (isMainBot && awaitingCount > 0) {
-                            expandTasksSheetRequest = true
-                        } else {
-                            showMainInspector = true
-                        }
-                    },
+                    onClickBotStatus = { showMainInspector = true },
                     onClickContextInspector = { showMainInspector = true },
                     onClickWorkspaceFiles = { showWorkspaceFilesSheet = true },
                     onClickTogglePreview = { previewMode = !previewMode },
@@ -900,9 +894,12 @@ private fun TopBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (isMainBot) {
+                        val mainBotAssistant = settings.assistants.firstOrNull {
+                            it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+                        } ?: settings.getCurrentAssistant()
                         UIAvatar(
                             name = botName,
-                            value = settings.getCurrentAssistant().avatar,
+                            value = mainBotAssistant.avatar,
                             modifier = Modifier.size(28.dp),
                         )
                     }
@@ -912,7 +909,7 @@ private fun TopBar(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Text(
-                                text = if (isMainBot) botName else conversation.title.ifBlank { "临时对话" },
+                                text = if (isMainBot) botName else conversation.title.ifBlank { stringResource(R.string.bot_scratchpad_title) },
                                 maxLines = 1,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
@@ -924,7 +921,7 @@ private fun TopBar(
                                     color = MaterialTheme.colorScheme.secondaryContainer,
                                 ) {
                                     Text(
-                                        text = "临时",
+                                        text = stringResource(R.string.bot_scratchpad_badge),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -932,21 +929,18 @@ private fun TopBar(
                                 }
                             }
                         }
+                        // UI-P2: Avoid duplicating the pending-approval entry between TopBar and
+                        // BotCompactTaskStrip — TopBar cleanly displays model/session status while
+                        // BotCompactTaskStrip acts as the single pending-task action bar.
                         val statusText = when {
-                            !isMainBot -> model?.displayName ?: "临时独立会话"
-                            awaitingCount > 0 -> "待你确认 ($awaitingCount) · 点击处理"
-                            activeTaskCount > 0 -> "$activeTaskCount 个任务运行中 · ${model?.displayName.orEmpty()}"
-                            else -> model?.displayName ?: "未选择模型"
+                            !isMainBot -> model?.displayName ?: stringResource(R.string.bot_scratchpad_subtitle)
+                            else -> model?.displayName ?: stringResource(R.string.chat_bot_no_model_selected)
                         }
                         Text(
                             text = statusText,
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
-                            color = if (awaitingCount > 0 && isMainBot) {
-                                MaterialTheme.colorScheme.tertiary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.labelSmall,
                         )
                     }
@@ -956,7 +950,7 @@ private fun TopBar(
         actions = {
             if (!isMainBot) {
                 IconButton(onClick = { navigateToMainBot(navController) }) {
-                    Icon(HugeIcons.Robot01, contentDescription = "返回主脑")
+                    Icon(HugeIcons.Robot01, contentDescription = stringResource(R.string.chat_bot_back_to_main))
                 }
             }
             Box {
@@ -987,7 +981,14 @@ private fun TopBar(
                     onDismissRequest = { showOverflowMenu = false },
                 ) {
                     DropdownMenuItem(
-                        text = { Text(if (isMainBot) "对话上下文与笔记" else "本次对话上下文") },
+                        text = {
+                            Text(
+                                stringResource(
+                                    if (isMainBot) R.string.chat_bot_menu_context_notes
+                                    else R.string.chat_bot_menu_context_only
+                                )
+                            )
+                        },
                         leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
                         onClick = {
                             showOverflowMenu = false
@@ -995,7 +996,14 @@ private fun TopBar(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text(if (previewMode) "退出大纲预览" else "对话大纲预览") },
+                        text = {
+                            Text(
+                                stringResource(
+                                    if (previewMode) R.string.chat_bot_menu_exit_outline
+                                    else R.string.chat_bot_menu_enter_outline
+                                )
+                            )
+                        },
                         leadingIcon = { Icon(HugeIcons.LeftToRightListBullet, null, Modifier.size(18.dp)) },
                         onClick = {
                             showOverflowMenu = false
@@ -1003,7 +1011,7 @@ private fun TopBar(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("全局搜索记录") },
+                        text = { Text(stringResource(R.string.chat_bot_menu_global_search)) },
                         leadingIcon = { Icon(HugeIcons.Search01, null, Modifier.size(18.dp)) },
                         onClick = {
                             showOverflowMenu = false
@@ -1011,7 +1019,7 @@ private fun TopBar(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("例行与工作流") },
+                        text = { Text(stringResource(R.string.setting_routines_title)) },
                         leadingIcon = { Icon(HugeIcons.Clock02, null, Modifier.size(18.dp)) },
                         onClick = {
                             showOverflowMenu = false

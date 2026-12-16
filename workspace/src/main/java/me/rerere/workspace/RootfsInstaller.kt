@@ -10,17 +10,34 @@ import java.net.URL
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.GZIPInputStream
+import kotlin.concurrent.withLock
 import org.tukaani.xz.XZInputStream
 
 class RootfsInstaller(
     private val manager: WorkspaceManager,
     private val patcher: RootfsPatcher = RootfsPatcher(),
+    private val patchAction: (File) -> Unit = { patcher.patch(it) },
 ) {
+    private val workspaceInstallLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    private fun lockForWorkspace(root: String): ReentrantLock =
+        workspaceInstallLocks.computeIfAbsent(root) { ReentrantLock() }
+
     /**
      * Dual-mode rootfs installer: tries a pre-bundled asset stream first (zero-network offline
      * unpack when built with `bundleCoreRootfs=true`), falling back to downloading from [url].
      * When [expectedSha256] is non-blank, the archive digest is verified before extraction.
+     *
+     * P1-15 safety guarantees:
+     * - Serializes the ENTIRE install flow per workspace via [lockForWorkspace] (no temp/archive clashes).
+     * - Uses unique per-invocation archive/staging/backup names.
+     * - Downloads, verifies SHA-256, and extracts BEFORE taking the process lifecycle lock or stopping processes.
+     * - Keeps the previous rootfs backup until AFTER [patcher.patch] AND post-patch validation succeed.
+     * - If replacement or patching fails, attempts rollback and NEVER deletes the backup if rollback fails.
      */
     fun installFromAssetOrUrl(
         root: String,
@@ -30,90 +47,114 @@ class RootfsInstaller(
         expectedSha256: String? = null,
         onProgress: (RootfsInstallProgress) -> Unit = {},
     ) {
-        manager.ensureWorkspace(root)
-        val bundled = runCatching { openBundledAsset(assetName) }.getOrNull()
-        val formatSource = if (bundled != null) assetName else url.orEmpty()
-        require(bundled != null || !url.isNullOrBlank()) {
-            "Neither bundled rootfs asset '$assetName' nor download url is available"
-        }
-        val format = ArchiveFormat.fromUrl(formatSource)
-        val tempDir = manager.tempDir(root)
-        val archive = File(tempDir, "rootfs.${format.extension}")
-        val stagingDir = File(tempDir, "rootfs-staging")
-        val backupDir = File(tempDir, "rootfs-old")
-        val linuxDir = manager.linuxDir(root)
+        lockForWorkspace(root).withLock {
+            manager.ensureWorkspace(root)
+            val bundled = runCatching { openBundledAsset(assetName) }.getOrNull()
+            val formatSource = if (bundled != null) assetName else url.orEmpty()
+            require(bundled != null || !url.isNullOrBlank()) {
+                "Neither bundled rootfs asset '$assetName' nor download url is available"
+            }
+            val format = ArchiveFormat.fromUrl(formatSource)
+            val tempDir = manager.tempDir(root)
+            val nonce = UUID.randomUUID().toString().replace("-", "").take(8)
+            val archive = File(tempDir, "rootfs-$nonce.${format.extension}")
+            val stagingDir = File(tempDir, "rootfs-staging-$nonce")
+            val backupDir = File(tempDir, "rootfs-old-$nonce")
+            val failedNewDir = File(tempDir, "rootfs-failed-$nonce")
+            val linuxDir = manager.linuxDir(root)
+            var keepBackupForRecovery = false
 
-        // P1-18: Download, verify SHA-256, and unpack into stagingDir BEFORE acquiring the
-        // lifecycle lock or killing running workspace processes — a failed download or bad hash
-        // never disrupts an active workspace or deletes the existing rootfs!
-        try {
-            WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
-            stagingDir.mkdirs()
-            if (bundled != null) {
-                archive.parentFile?.mkdirs()
-                bundled.use { input ->
-                    archive.outputStream().use { output ->
-                        val buffer = ByteArray(BUFFER_SIZE)
-                        var bytesRead = 0L
-                        var lastReport = 0L
-                        while (true) {
-                            checkInterrupted()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            bytesRead += read
-                            if (bytesRead - lastReport >= PROGRESS_STEP_BYTES) {
-                                lastReport = bytesRead
-                                onProgress(
-                                    RootfsInstallProgress(
-                                        stage = RootfsInstallStage.DOWNLOADING,
-                                        bytesRead = bytesRead,
-                                        totalBytes = null,
+            try {
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+                stagingDir.mkdirs()
+                if (bundled != null) {
+                    archive.parentFile?.mkdirs()
+                    bundled.use { input ->
+                        archive.outputStream().use { output ->
+                            val buffer = ByteArray(BUFFER_SIZE)
+                            var bytesRead = 0L
+                            var lastReport = 0L
+                            while (true) {
+                                checkInterrupted()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                bytesRead += read
+                                if (bytesRead - lastReport >= PROGRESS_STEP_BYTES) {
+                                    lastReport = bytesRead
+                                    onProgress(
+                                        RootfsInstallProgress(
+                                            stage = RootfsInstallStage.DOWNLOADING,
+                                            bytesRead = bytesRead,
+                                            totalBytes = null,
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
+                } else {
+                    download(url!!, archive, onProgress)
                 }
-            } else {
-                download(url!!, archive, onProgress)
-            }
-            val normalizedExpected = expectedSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (normalizedExpected.isNotEmpty()) {
-                val actual = sha256Hex(archive)
-                require(actual == normalizedExpected) {
-                    "Rootfs SHA-256 mismatch: expected $normalizedExpected, got $actual"
+                val normalizedExpected = expectedSha256?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (normalizedExpected.isNotEmpty()) {
+                    val actual = sha256Hex(archive)
+                    require(actual == normalizedExpected) {
+                        "Rootfs SHA-256 mismatch: expected $normalizedExpected, got $actual"
+                    }
                 }
-            }
-            extractTar(archive, stagingDir, format, onProgress)
-            require(hasUsableRootfsDir(stagingDir)) {
-                "Rootfs archive does not contain a usable bin/sh"
-            }
+                extractTar(archive, stagingDir, format, onProgress)
+                require(hasUsableRootfsDir(stagingDir)) {
+                    "Rootfs archive does not contain a usable bin/sh"
+                }
 
-            manager.withProcessLifecycleLock {
-                manager.killAllForeground(root)
-                manager.killAllBackground(root)
-                manager.closeAllManagedProcesses(root)
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
-                if (linuxDir.exists() && !linuxDir.renameTo(backupDir)) {
-                    throw IOException("Failed to preserve existing rootfs before replacement")
+                manager.withProcessLifecycleLock {
+                    manager.killAllForeground(root)
+                    manager.killAllBackground(root)
+                    manager.closeAllManagedProcesses(root)
+                    WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
+                    val hadOldRootfs = linuxDir.exists()
+                    if (hadOldRootfs && !linuxDir.renameTo(backupDir)) {
+                        throw IOException("Failed to preserve existing rootfs before replacement")
+                    }
+                    if (!stagingDir.renameTo(linuxDir)) {
+                        val restored = !hadOldRootfs || (backupDir.exists() && backupDir.renameTo(linuxDir))
+                        if (!restored && backupDir.exists()) {
+                            keepBackupForRecovery = true
+                        }
+                        throw IOException(
+                            "Failed to move rootfs into workspace" +
+                                if (restored) " (previous rootfs restored)"
+                                else " (previous rootfs preserved at ${backupDir.name})"
+                        )
+                    }
+                    try {
+                        patchAction(linuxDir)
+                        require(hasUsableRootfsDir(linuxDir)) {
+                            "Patched rootfs validation failed (missing bin/sh)"
+                        }
+                    } catch (patchErr: Throwable) {
+                        if (hadOldRootfs && backupDir.exists()) {
+                            val movedAside = !linuxDir.exists() || linuxDir.renameTo(failedNewDir)
+                            val restored = movedAside && backupDir.renameTo(linuxDir)
+                            if (!restored && backupDir.exists()) {
+                                keepBackupForRecovery = true
+                            }
+                        }
+                        throw patchErr
+                    }
+                    // Only remove the last known-good backup AFTER replacement + patch + validation all passed.
+                    WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
+                    onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
                 }
-                if (!stagingDir.renameTo(linuxDir)) {
-                    val restored = backupDir.exists() && backupDir.renameTo(linuxDir)
-                    throw IOException(
-                        "Failed to move rootfs into workspace" +
-                            if (restored) " (previous rootfs restored)"
-                            else " (previous rootfs could not be restored)"
-                    )
+            } finally {
+                archive.delete()
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(failedNewDir)
+                if (!keepBackupForRecovery) {
+                    WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
                 }
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
-                patcher.patch(linuxDir)
-                onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
             }
-        } finally {
-            archive.delete()
-            WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
-            WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
         }
     }
 
@@ -136,54 +177,14 @@ class RootfsInstaller(
         onProgress: (RootfsInstallProgress) -> Unit = {},
     ) {
         require(url.isNotBlank()) { "Rootfs download url is required" }
-        manager.ensureWorkspace(root)
-        val format = ArchiveFormat.fromUrl(url)
-        val tempDir = manager.tempDir(root)
-        val archive = File(tempDir, "rootfs.${format.extension}")
-        val stagingDir = File(tempDir, "rootfs-staging")
-        val backupDir = File(tempDir, "rootfs-old")
-        val linuxDir = manager.linuxDir(root)
-
-        // 全程持有 workspace 进程生命周期锁: 与 startBackground / startManagedProcess /
-        // deleteWorkspace / closeAllManagedProcesses 互斥。先杀掉该 workspace 的全部
-        // 后台与托管进程(它们持有即将被替换的旧 rootfs fd), 再解压替换; 否则安装中途
-        // 目录可能被并发删除, 或残留进程仍指向已移除的 rootfs。
-        manager.withProcessLifecycleLock {
-            manager.killAllForeground(root)
-            manager.killAllBackground(root)
-            manager.closeAllManagedProcesses(root)
-            try {
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
-                stagingDir.mkdirs()
-                download(url, archive, onProgress)
-                extractTar(archive, stagingDir, format, onProgress)
-                // 校验解压结果真是可用的 rootfs(存在 bin/sh)再替换旧目录,
-                // 避免一个内容错误的归档把可用的旧 rootfs 一起带走
-                require(hasUsableRootfsDir(stagingDir)) {
-                    "Rootfs archive does not contain a usable bin/sh"
-                }
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
-                if (linuxDir.exists() && !linuxDir.renameTo(backupDir)) {
-                    throw IOException("Failed to preserve existing rootfs before replacement")
-                }
-                if (!stagingDir.renameTo(linuxDir)) {
-                    // 新 rootfs 就位失败: 尽力恢复旧 rootfs, 不让 workspace 停留在无 rootfs 状态
-                    val restored = backupDir.exists() && backupDir.renameTo(linuxDir)
-                    throw IOException(
-                        "Failed to move rootfs into workspace" +
-                            if (restored) " (previous rootfs restored)"
-                            else " (previous rootfs could not be restored)"
-                    )
-                }
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
-                patcher.patch(linuxDir)
-                onProgress(RootfsInstallProgress(stage = RootfsInstallStage.INSTALLED))
-            } finally {
-                archive.delete()
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
-                WorkspaceSafeFiles.deleteRecursivelyNoFollow(backupDir)
-            }
-        }
+        installFromAssetOrUrl(
+            root = root,
+            assetName = "",
+            openBundledAsset = { null },
+            url = url,
+            expectedSha256 = null,
+            onProgress = onProgress,
+        )
     }
 
     private fun download(

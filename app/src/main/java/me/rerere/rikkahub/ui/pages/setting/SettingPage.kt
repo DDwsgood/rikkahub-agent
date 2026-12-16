@@ -108,9 +108,9 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
         .collectAsStateWithLifecycle(initialValue = ChatPermissionMode.AUTO_REVIEW)
 
     val trustModeLabel = when (permissionMode) {
-        ChatPermissionMode.AUTO_REVIEW -> "智能托管"
-        ChatPermissionMode.MANUAL -> "逐步确认"
-        ChatPermissionMode.FULL_ACCESS -> "完全放行"
+        ChatPermissionMode.AUTO_REVIEW -> stringResource(R.string.bot_trust_mode_auto_review)
+        ChatPermissionMode.MANUAL -> stringResource(R.string.bot_trust_mode_manual)
+        ChatPermissionMode.FULL_ACCESS -> stringResource(R.string.bot_trust_mode_full_access)
     }
 
     if (settings.launchCount > 100 && (settings.launchCount - settings.sponsorAlertDismissedAt) >= 50) {
@@ -193,26 +193,26 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            // Group 1 — 我的 Bot
+            // Group 1 — My Bot
             item(key = "groupMyBot") {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = 8.dp),
-                    title = { Text("我的 Bot") },
+                    title = { Text(stringResource(R.string.setting_group_my_bot)) },
                 ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingBotProfile) },
                         leadingContent = { Icon(HugeIcons.LookTop, null) },
-                        headlineContent = { Text("Bot 档案与我的资料") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_row_title)) },
                         supportingContent = {
                             val displayName = settings.botName.trim().ifEmpty { "Rikka" }
-                            Text("$displayName · 名称、头像、行为风格与个人称呼")
+                            Text(stringResource(R.string.setting_bot_profile_row_desc, displayName))
                         },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingModels) },
                         leadingContent = { Icon(HugeIcons.AiMagic, null) },
-                        headlineContent = { Text("模型与推理") },
-                        supportingContent = { Text("主力 / 轻量 / 深度模型分工与长对话自动整理") },
+                        headlineContent = { Text(stringResource(R.string.setting_models_reasoning_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_models_reasoning_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingProvider) },
@@ -225,78 +225,84 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             navController.navigate(Screen.AssistantMemory(settings.assistantId.toString()))
                         },
                         leadingContent = { Icon(HugeIcons.Book01, null) },
-                        headlineContent = { Text("记忆与知识") },
-                        supportingContent = { Text("统一长期记忆笔记（偏好 / 项目 / 例行 / 决策）") },
+                        headlineContent = { Text(stringResource(R.string.setting_memory_knowledge_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_memory_knowledge_desc)) },
                     )
                 }
             }
 
-            // Group 2 — 能力与安全
+            // Group 2 — Capabilities & Security
             item(key = "groupCapabilitiesSecurity") {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = 8.dp),
-                    title = { Text("能力与安全") },
+                    title = { Text(stringResource(R.string.setting_group_capabilities_security)) },
                 ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingCapabilities) },
                         leadingContent = { Icon(HugeIcons.Shield01, null) },
-                        headlineContent = { Text("能力包与系统权限") },
+                        headlineContent = { Text(stringResource(R.string.setting_capabilities_title)) },
                         supportingContent = {
                             Text(
-                                "5 大能力包开关（已开启 ${settings.enabledCapabilityPacks.size}/${CapabilityPack.entries.size}）与系统权限引导"
+                                stringResource(
+                                    R.string.setting_capabilities_row_desc,
+                                    settings.enabledCapabilityPacks.size,
+                                    CapabilityPack.entries.size,
+                                )
                             )
                         },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingToolApprovals) },
                         leadingContent = { Icon(HugeIcons.Tick01, null) },
-                        headlineContent = { Text("信任模式与审批") },
-                        supportingContent = { Text("当前：$trustModeLabel · 智能托管 / 逐步确认 / 完全放行") },
+                        headlineContent = { Text(stringResource(R.string.setting_trust_approvals_title)) },
+                        supportingContent = {
+                            Text(stringResource(R.string.setting_trust_approvals_row_desc, trustModeLabel))
+                        },
                     )
                     item(
                         onClick = { navController.navigate(Screen.Workspaces) },
                         leadingContent = { Icon(HugeIcons.Console, null) },
-                        headlineContent = { Text("Workspace 与环境") },
-                        supportingContent = { Text("PRoot 底座、沙箱文件与 SDCard 挂载") },
+                        headlineContent = { Text(stringResource(R.string.setting_workspace_env_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_workspace_env_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.Extensions) },
                         leadingContent = { Icon(HugeIcons.Package, null) },
-                        headlineContent = { Text("扩展与技能") },
-                        supportingContent = { Text("Skills 技能包、快捷消息与提示词世界书") },
+                        headlineContent = { Text(stringResource(R.string.setting_extensions_skills_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_extensions_skills_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingMcp) },
                         leadingContent = { Icon(HugeIcons.ServerStack01, null) },
-                        headlineContent = { Text("MCP 外部工具服务") },
-                        supportingContent = { Text("连接远程或本地 MCP 服务扩展工具能力") },
+                        headlineContent = { Text(stringResource(R.string.setting_mcp_external_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_mcp_external_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingSearch) },
                         leadingContent = { Icon(HugeIcons.GlobalSearch, null) },
-                        headlineContent = { Text("联网搜索引擎") },
-                        supportingContent = { Text("配置公开网页搜索提供方与接口密钥") },
+                        headlineContent = { Text(stringResource(R.string.setting_web_search_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_web_search_desc)) },
                     )
                 }
             }
 
-            // Group 3 — 自动化与通道
+            // Group 3 — Automation & Channels
             item(key = "groupAutomationChannels") {
                 CardGroup(
                     modifier = Modifier.padding(horizontal = 8.dp),
-                    title = { Text("自动化与通道") },
+                    title = { Text(stringResource(R.string.setting_group_automation_channels)) },
                 ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingSubAgents) },
                         leadingContent = { Icon(HugeIcons.Robot01, null) },
-                        headlineContent = { Text("任务模板与限额") },
-                        supportingContent = { Text("模板能力包、模型档位、交付模式与并发步数限额") },
+                        headlineContent = { Text(stringResource(R.string.setting_sub_agents_bot_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_task_templates_row_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingRoutines) },
                         leadingContent = { Icon(HugeIcons.Clock02, null) },
-                        headlineContent = { Text("例行与工作流") },
-                        supportingContent = { Text("定时任务与事件驱动工作流统一面板") },
+                        headlineContent = { Text(stringResource(R.string.setting_routines_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_routines_row_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingTelegram) },
@@ -337,7 +343,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
 
                 CardGroup(
                     modifier = Modifier.padding(horizontal = 8.dp),
-                    title = { Text("外观与系统") },
+                    title = { Text(stringResource(R.string.setting_group_appearance_system)) },
                 ) {
                     item(
                         leadingContent = { Icon(HugeIcons.Sun01, null) },
@@ -369,13 +375,13 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingPreferences) },
                         leadingContent = { Icon(HugeIcons.Settings03, null) },
-                        headlineContent = { Text("外观与交互") },
+                        headlineContent = { Text(stringResource(R.string.setting_appearance_interaction_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_page_preferences_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.Backup) },
                         leadingContent = { Icon(HugeIcons.Database02, null) },
-                        headlineContent = { Text("备份与恢复") },
+                        headlineContent = { Text(stringResource(R.string.setting_backup_restore_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_page_data_backup_desc)) },
                     )
                     item(
@@ -399,8 +405,8 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingDoctor) },
                         leadingContent = { Icon(HugeIcons.ShieldEnergy, null) },
-                        headlineContent = { Text("体检与保活") },
-                        supportingContent = { Text("运行诊断 · 后台保活 · 权限清单 · 无障碍 · 通知监听") },
+                        headlineContent = { Text(stringResource(R.string.setting_doctor_keepalive_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_doctor_keepalive_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.Log) },
@@ -517,12 +523,12 @@ private fun AiAppSetupCard(
                     contentDescription = null,
                 )
                 Text(
-                    text = "用对话直接配置 $botName",
+                    text = stringResource(R.string.setting_ai_setup_card_title, botName),
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
             Text(
-                text = "直接回到主 Bot 线程，用自然语言配置人设、模型档位、能力包、例行任务、工作流和外观偏好",
+                text = stringResource(R.string.setting_ai_setup_card_desc),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
             )
@@ -532,7 +538,7 @@ private fun AiAppSetupCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FilledTonalButton(onClick = onOpen) {
-                    Text("对话配置")
+                    Text(stringResource(R.string.setting_ai_setup_card_button))
                 }
             }
         }

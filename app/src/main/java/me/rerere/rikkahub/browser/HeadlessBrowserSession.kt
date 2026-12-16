@@ -18,9 +18,14 @@ import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.LinearLayout
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -30,14 +35,49 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.CookieJar
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 private const val TAG = "HeadlessBrowserSession"
+private const val ANONYMOUS_WEBVIEW_PROFILE = "rikka_anon_readonly"
 private const val MAX_TABS = 12
 private const val MAX_CONSOLE_ENTRIES = 100
 private const val MAX_NETWORK_ENTRIES = 100
+
+internal enum class BrowserIsolationStrategy {
+    /** Interactive authenticated browsing on the Default WebView profile. */
+    DEFAULT_AUTHENTICATED,
+
+    /** Anonymous read-only browsing on a dedicated AndroidX WebKit multi-profile jar (zero Default cookie access). */
+    ISOLATED_MULTI_PROFILE,
+
+    /** Fallback when WebView lacks MULTI_PROFILE: intercept HTTP(S) via cookieless OkHttp without touching global CookieManager. */
+    COOKIELESS_INTERCEPT_FALLBACK,
+}
+
+internal fun determineBrowserIsolationStrategy(
+    allowCookies: Boolean,
+    multiProfileSupported: Boolean,
+): BrowserIsolationStrategy = when {
+    allowCookies -> BrowserIsolationStrategy.DEFAULT_AUTHENTICATED
+    multiProfileSupported -> BrowserIsolationStrategy.ISOLATED_MULTI_PROFILE
+    else -> BrowserIsolationStrategy.COOKIELESS_INTERCEPT_FALLBACK
+}
+
+private val cookielessFallbackClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .cookieJar(CookieJar.NO_COOKIES)
+        .followRedirects(true)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+}
 
 data class BrowserTabInfo(
     val id: String,
@@ -138,8 +178,13 @@ class HeadlessBrowserSession(private val context: Context) {
 
     /**
      * Ensure at least one tab exists and return the active tab's WebView. Must be called on Main.
-     * When [allowCookies] is false (public read-only baseline without `BROWSER_INTERACT`),
-     * cookies are disabled on the WebView so read-only tasks never inherit logged-in sessions.
+     *
+     * P0-05: NEVER mutates process-global `CookieManager.getInstance().setAcceptCookie(false)`,
+     * which would break concurrent logged-in interactive sessions / BrowserActivity. Instead,
+     * anonymous (`allowCookies == false`) sessions run in a dedicated AndroidX WebKit
+     * [ANONYMOUS_WEBVIEW_PROFILE] (separate cookie jar & WebStorage) with a cookieless OkHttp
+     * intercept fallback on older WebViews. Switching isolation modes tears down existing tabs
+     * so an authenticated page is never reused for an anonymous task.
      */
     fun start(
         callerConvId: String,
@@ -148,8 +193,17 @@ class HeadlessBrowserSession(private val context: Context) {
         allowCookies: Boolean = true,
     ): WebView {
         ownerConvId = callerConvId
+        val modeChanged = acceptCookiesForSession != allowCookies
         acceptCookiesForSession = allowCookies
-        runCatching { CookieManager.getInstance().setAcceptCookie(allowCookies) }
+        if (modeChanged) {
+            val staleTabs = synchronized(tabsLock) {
+                val copy = tabs.toList()
+                tabs.clear()
+                activeTabId = null
+                copy
+            }
+            staleTabs.forEach { destroyTabOnMain(it) }
+        }
         synchronized(tabsLock) {
             activeTabLocked()?.let { return it.webView }
         }
@@ -481,7 +535,12 @@ class HeadlessBrowserSession(private val context: Context) {
         select: Boolean,
     ): BrowserTab {
         val cookiesAllowed = acceptCookiesForSession
-        runCatching { CookieManager.getInstance().setAcceptCookie(cookiesAllowed) }
+        val strategy = determineBrowserIsolationStrategy(
+            allowCookies = cookiesAllowed,
+            multiProfileSupported = runCatching {
+                WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+            }.getOrDefault(false),
+        )
         val tabId = "tab-${++tabSeq}"
         val appCtx = context.applicationContext ?: context
         val ctxWrapper = MutableContextWrapper(appCtx)
@@ -492,7 +551,32 @@ class HeadlessBrowserSession(private val context: Context) {
         val wv = WebView(ctxWrapper).apply {
             configureWebViewForRikka(this)
             setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, cookiesAllowed) }
+            when (strategy) {
+                BrowserIsolationStrategy.DEFAULT_AUTHENTICATED -> {
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
+                }
+                BrowserIsolationStrategy.ISOLATED_MULTI_PROFILE -> {
+                    runCatching {
+                        WebViewCompat.setProfile(this, ANONYMOUS_WEBVIEW_PROFILE)
+                        val anonProfile = ProfileStore.getInstance().getOrCreateProfile(ANONYMOUS_WEBVIEW_PROFILE)
+                        anonProfile.cookieManager.setAcceptCookie(false)
+                        anonProfile.cookieManager.removeAllCookies(null)
+                        anonProfile.cookieManager.setAcceptThirdPartyCookies(this, false)
+                        anonProfile.webStorage.deleteAllData()
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed to bind isolated anonymous WebView profile", err)
+                    }
+                    settings.domStorageEnabled = false
+                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    settings.saveFormData = false
+                }
+                BrowserIsolationStrategy.COOKIELESS_INTERCEPT_FALLBACK -> {
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
+                    settings.domStorageEnabled = false
+                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    settings.saveFormData = false
+                }
+            }
         }
         val defaultUa = wv.settings.userAgentString.orEmpty()
         val resolvedUa = BrowserUserAgentPresets.resolve(userAgent, defaultUa)
@@ -509,6 +593,51 @@ class HeadlessBrowserSession(private val context: Context) {
             currentUrl = initialUrl ?: "about:blank",
         )
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                if (strategy != BrowserIsolationStrategy.COOKIELESS_INTERCEPT_FALLBACK) {
+                    return super.shouldInterceptRequest(view, request)
+                }
+                val reqUrl = request?.url?.toString() ?: return null
+                if (!reqUrl.startsWith("http://", ignoreCase = true) &&
+                    !reqUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    return null
+                }
+                if (!request.method.equals("GET", ignoreCase = true)) {
+                    return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                }
+                return runCatching {
+                    val builder = Request.Builder().url(reqUrl).get()
+                    request.requestHeaders?.forEach { (k, v) ->
+                        if (!k.equals("Cookie", ignoreCase = true) &&
+                            !k.equals("Authorization", ignoreCase = true)
+                        ) {
+                            builder.header(k, v)
+                        }
+                    }
+                    cookielessFallbackClient.newCall(builder.build()).execute().use { resp ->
+                        val bodyBytes = resp.body?.bytes() ?: ByteArray(0)
+                        val contentType = resp.body?.contentType()
+                        val mime = contentType?.let { "${it.type}/${it.subtype}" } ?: "text/html"
+                        val charset = contentType?.charset(Charsets.UTF_8)?.name() ?: "utf-8"
+                        val safeHeaders = resp.headers.toMultimap()
+                            .filterKeys { !it.equals("Set-Cookie", ignoreCase = true) }
+                            .mapValues { (_, values) -> values.joinToString(", ") }
+                        WebResourceResponse(
+                            mime,
+                            charset,
+                            resp.code,
+                            resp.message.ifBlank { "OK" },
+                            safeHeaders,
+                            ByteArrayInputStream(bodyBytes),
+                        )
+                    }
+                }.getOrNull()
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?,

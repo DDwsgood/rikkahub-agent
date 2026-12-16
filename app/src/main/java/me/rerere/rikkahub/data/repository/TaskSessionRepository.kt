@@ -48,8 +48,13 @@ class TaskSessionRepository(
     suspend fun listScratchpadIds(): List<Uuid> =
         dao.listScratchpadIds().mapNotNull { raw -> runCatching { Uuid.parse(raw) }.getOrNull() }
 
-    suspend fun markStaleActiveTasksInterrupted(reason: String): Int =
-        dao.markStaleActiveTasksInterrupted(reason, System.currentTimeMillis())
+    suspend fun markStaleActiveTasksInterrupted(
+        reason: String,
+        createdBeforeMs: Long = System.currentTimeMillis(),
+    ): Int {
+        val now = System.currentTimeMillis()
+        return dao.markStaleActiveTasksInterrupted(reason, now, createdBeforeMs)
+    }
 
     suspend fun updateTitle(conversationId: Uuid, title: String) {
         dao.updateTitle(conversationId.toString(), title, System.currentTimeMillis())

@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -53,6 +54,7 @@ import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Globe
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
@@ -156,12 +158,15 @@ fun ProotOnboardingSheet(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "初始化 ${settings.botName.ifBlank { "Rikka Bot" }}",
+                        text = stringResource(
+                            R.string.proot_onboarding_title,
+                            settings.botName.ifBlank { "Rikka Bot" },
+                        ),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "两步完成统一沙箱底座与能力边界配置",
+                        text = stringResource(R.string.proot_onboarding_subtitle),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -198,7 +203,7 @@ fun ProotOnboardingSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "1. PRoot 核心执行底座",
+                                text = stringResource(R.string.proot_onboarding_step1_title),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -214,7 +219,7 @@ fun ProotOnboardingSheet(
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Text(
-                                        text = "已就绪",
+                                        text = stringResource(R.string.proot_onboarding_ready),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = readyColor,
                                         fontWeight = FontWeight.SemiBold,
@@ -224,7 +229,7 @@ fun ProotOnboardingSheet(
                         }
 
                         Text(
-                            text = "所有代码执行、文件处理与自动化脚本均运行在隔离的 Linux 沙箱内，保护手机数据安全。首次下载仅包含基础 Alpine Linux 运行环境，初始化后可在工作区中心按需一键补齐以下常用工具：",
+                            text = stringResource(R.string.proot_onboarding_step1_desc),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -264,47 +269,65 @@ fun ProotOnboardingSheet(
                             )
                         }
 
+                        var showConfirmRebuild by remember { mutableStateOf(false) }
+
+                        fun launchCoreRootfsInstall() {
+                            if (isInstalling) return
+                            scope.launch {
+                                isInstalling = true
+                                installError = null
+                                installProgress = null
+                                try {
+                                    val ws = targetWorkspace ?: workspaceRepo.create("Bot Workspace")
+                                    val wsUuid = runCatching { Uuid.parse(ws.id) }.getOrNull()
+                                    if (wsUuid != null) {
+                                        onUpdateSettings { cur ->
+                                            cur.copy(
+                                                assistants = cur.assistants.map { assistant ->
+                                                    if (assistant.id == DEFAULT_ASSISTANT_ID &&
+                                                        assistant.workspaceId == null
+                                                    ) {
+                                                        assistant.copy(workspaceId = wsUuid)
+                                                    } else {
+                                                        assistant
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                    val ok = workspaceRepo.installCoreRootfs(
+                                        id = ws.id,
+                                        context = context,
+                                        onProgress = { installProgress = it },
+                                    )
+                                    if (ok) {
+                                        toaster.show(
+                                            context.getString(R.string.proot_onboarding_toast_done),
+                                            type = ToastType.Success,
+                                        )
+                                    } else {
+                                        installError = context.getString(R.string.proot_onboarding_error_no_ws)
+                                    }
+                                } catch (e: Throwable) {
+                                    installError = e.message
+                                        ?: context.getString(R.string.proot_onboarding_error_download)
+                                    toaster.show(
+                                        context.getString(R.string.proot_onboarding_toast_failed),
+                                        type = ToastType.Error,
+                                    )
+                                } finally {
+                                    isInstalling = false
+                                }
+                            }
+                        }
+
                         FilledTonalButton(
                             onClick = {
                                 if (!isInstalling) {
-                                    scope.launch {
-                                        isInstalling = true
-                                        installError = null
-                                        installProgress = null
-                                        try {
-                                            val ws = targetWorkspace ?: workspaceRepo.create("Bot Workspace")
-                                            val wsUuid = runCatching { Uuid.parse(ws.id) }.getOrNull()
-                                            if (wsUuid != null) {
-                                                onUpdateSettings { cur ->
-                                                    cur.copy(
-                                                        assistants = cur.assistants.map { assistant ->
-                                                            if (assistant.id == DEFAULT_ASSISTANT_ID &&
-                                                                assistant.workspaceId == null
-                                                            ) {
-                                                                assistant.copy(workspaceId = wsUuid)
-                                                            } else {
-                                                                assistant
-                                                            }
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                            val ok = workspaceRepo.installCoreRootfs(
-                                                id = ws.id,
-                                                context = context,
-                                                onProgress = { installProgress = it },
-                                            )
-                                            if (ok) {
-                                                toaster.show("PRoot 底座初始化完成", type = ToastType.Success)
-                                            } else {
-                                                installError = "初始化失败：无法定位工作区"
-                                            }
-                                        } catch (e: Throwable) {
-                                            installError = e.message ?: "下载或解压失败，请检查网络后重试"
-                                            toaster.show("PRoot 初始化失败", type = ToastType.Error)
-                                        } finally {
-                                            isInstalling = false
-                                        }
+                                    if (isReady) {
+                                        showConfirmRebuild = true
+                                    } else {
+                                        launchCoreRootfsInstall()
                                     }
                                 }
                             },
@@ -318,10 +341,37 @@ fun ProotOnboardingSheet(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = when {
-                                    isInstalling -> "正在初始化 PRoot 底座..."
-                                    isReady -> "已初始化 · 点击可修复重装"
-                                    else -> "一键初始化 PRoot 底座"
+                                text = stringResource(
+                                    when {
+                                        isInstalling -> R.string.proot_onboarding_btn_installing
+                                        isReady -> R.string.proot_onboarding_btn_rebuild
+                                        else -> R.string.proot_onboarding_btn_init
+                                    },
+                                ),
+                            )
+                        }
+
+                        if (showConfirmRebuild) {
+                            androidx.compose.material3.AlertDialog(
+                                onDismissRequest = { showConfirmRebuild = false },
+                                title = { Text(stringResource(R.string.proot_rebuild_confirm_title)) },
+                                text = {
+                                    Text(stringResource(R.string.proot_rebuild_confirm_body_onboarding))
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            showConfirmRebuild = false
+                                            launchCoreRootfsInstall()
+                                        },
+                                    ) {
+                                        Text(stringResource(R.string.proot_rebuild_confirm_button))
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { showConfirmRebuild = false }) {
+                                        Text(stringResource(R.string.cancel))
+                                    }
                                 },
                             )
                         }
@@ -341,7 +391,7 @@ fun ProotOnboardingSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "2. 选择开放的 5 大能力包",
+                            text = stringResource(R.string.proot_onboarding_step2_title),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -364,7 +414,7 @@ fun ProotOnboardingSheet(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
-                                    text = "基础公开网页只读（搜索 / 抓取 / 只读浏览 / 纯 JS 计算）始终默认可用，无需单独授权。",
+                                    text = stringResource(R.string.proot_onboarding_baseline_pill),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 )
@@ -415,7 +465,7 @@ fun ProotOnboardingSheet(
                                                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
                                             ) {
                                                 Text(
-                                                    text = "高权限",
+                                                    text = stringResource(R.string.proot_onboarding_high_priv_badge),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -462,13 +512,15 @@ fun ProotOnboardingSheet(
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(16.dp),
                                 )
-                                val modeName = when (permissionMode) {
-                                    ChatPermissionMode.AUTO_REVIEW -> "智能托管"
-                                    ChatPermissionMode.MANUAL -> "逐步确认"
-                                    ChatPermissionMode.FULL_ACCESS -> "完全放行"
-                                }
+                                val modeName = stringResource(
+                                    when (permissionMode) {
+                                        ChatPermissionMode.AUTO_REVIEW -> R.string.bot_trust_mode_auto_review
+                                        ChatPermissionMode.MANUAL -> R.string.bot_trust_mode_manual
+                                        ChatPermissionMode.FULL_ACCESS -> R.string.bot_trust_mode_full_access
+                                    },
+                                )
                                 Text(
-                                    text = "当前安全策略：$modeName。高权限能力按任务最小授权，危险命令始终拦截，可随时在设置中调整。",
+                                    text = stringResource(R.string.proot_onboarding_policy_note, modeName),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -500,7 +552,9 @@ fun ProotOnboardingSheet(
                     shape = RoundedCornerShape(14.dp),
                 ) {
                     Text(
-                        text = if (isReady) "完成并进入" else "开始使用（稍后配置工作区）",
+                        text = stringResource(
+                            if (isReady) R.string.proot_onboarding_cta_done else R.string.proot_onboarding_cta_later,
+                        ),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -510,7 +564,7 @@ fun ProotOnboardingSheet(
                         onClick = onDismiss,
                         enabled = !isInstalling,
                     ) {
-                        Text("本次跳过，下次再提醒")
+                        Text(stringResource(R.string.proot_onboarding_skip))
                     }
                 }
             }

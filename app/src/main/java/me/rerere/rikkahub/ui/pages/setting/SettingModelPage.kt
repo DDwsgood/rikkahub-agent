@@ -148,11 +148,11 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "三档任务模型分工",
+                        text = stringResource(R.string.setting_model_roster_banner_title),
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Text(
-                        text = "派发后台任务时可按难度在主力 / 轻量 / 深度三档之间自动选择；若未单独指定轻量或深度模型，将自动跟随主力模型。",
+                        text = stringResource(R.string.setting_model_roster_banner_desc),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
                     )
@@ -164,8 +164,8 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 item(
                     onClick = { navController.navigate(Screen.SettingProvider) },
                     leadingContent = { Icon(HugeIcons.Brain02, null) },
-                    headlineContent = { Text("模型服务商与 API Key") },
-                    supportingContent = { Text("添加服务商、配置密钥并拉取可用模型列表") },
+                    headlineContent = { Text(stringResource(R.string.setting_model_providers_quick_title)) },
+                    supportingContent = { Text(stringResource(R.string.setting_model_providers_quick_desc)) },
                     trailingContent = {
                         Icon(
                             HugeIcons.ArrowRight01,
@@ -178,8 +178,8 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
         }
         item(key = "tierBalanced") {
             ModelSettingItem(
-                title = "主力模型（日常与平衡任务）",
-                description = "用于主会话聊天、任务编排与常规后台任务；也是轻量档和深度档未设置时的默认回退模型",
+                title = stringResource(R.string.setting_model_tier_main_title),
+                description = stringResource(R.string.setting_model_tier_main_desc),
                 modelId = effectiveBalancedModelId,
                 providers = settings.providers,
                 onSelect = { model ->
@@ -192,7 +192,7 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                         )
                     }
                 },
-                tierBadge = "主力",
+                tierBadge = stringResource(R.string.setting_model_tier_main_badge),
                 tierBadgeType = TagType.INFO,
                 reasoningTitle = stringResource(R.string.default_chat_reasoning),
                 reasoningHint = stringResource(R.string.default_chat_reasoning_hint),
@@ -202,15 +202,15 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
         }
         item(key = "tierFast") {
             ModelSettingItem(
-                title = "轻量模型（简单检索与摘要）",
-                description = "适合快速查阅、摘要整理与低成本任务；清空后自动跟随主力模型",
+                title = stringResource(R.string.setting_model_tier_fast_title),
+                description = stringResource(R.string.setting_model_tier_fast_desc),
                 modelId = settings.fastModelId,
                 providers = settings.providers,
                 onSelect = { model -> vm.updateSettings { it.copy(fastModelId = model.id) } },
                 onClear = { vm.updateSettings { it.copy(fastModelId = Uuid.NIL) } },
-                tierBadge = "轻量",
+                tierBadge = stringResource(R.string.setting_model_tier_fast_badge),
                 tierBadgeType = TagType.SUCCESS,
-                unsetLabel = "跟随主力模型",
+                unsetLabel = stringResource(R.string.setting_model_follow_main),
                 reasoningLevel = settings.fastModelReasoningLevel,
                 onUpdateReasoningLevel = { level ->
                     vm.updateSettings { it.copy(fastModelReasoningLevel = level) }
@@ -219,15 +219,15 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
         }
         item(key = "tierDeep") {
             ModelSettingItem(
-                title = "深度模型（复杂编码与推理）",
-                description = "适合复杂编码、深度调研与长链路分析；清空后自动跟随主力模型",
+                title = stringResource(R.string.setting_model_tier_deep_title),
+                description = stringResource(R.string.setting_model_tier_deep_desc),
                 modelId = settings.deepModelId,
                 providers = settings.providers,
                 onSelect = { model -> vm.updateSettings { it.copy(deepModelId = model.id) } },
                 onClear = { vm.updateSettings { it.copy(deepModelId = null) } },
-                tierBadge = "深度",
+                tierBadge = stringResource(R.string.setting_model_tier_deep_badge),
                 tierBadgeType = TagType.WARNING,
-                unsetLabel = "跟随主力模型",
+                unsetLabel = stringResource(R.string.setting_model_follow_main),
             )
         }
         item {
@@ -350,16 +350,14 @@ private fun AutoCompactionSettingItem(
     }
 
     CardGroup(
-        title = { Text("长对话自动整理") },
+        title = { Text(stringResource(R.string.setting_model_auto_compaction_section)) },
     ) {
         item(
             headlineContent = {
                 Text(stringResource(R.string.setting_model_page_enable_auto_compaction))
             },
             supportingContent = {
-                Text(
-                    "对话变长时自动精简早期工具输出并在后台准备摘要（原始记录完整保留在本地，可随时按需回查）；后台生成摘要会消耗额外模型额度。"
-                )
+                Text(stringResource(R.string.setting_model_auto_compaction_desc))
             },
             trailingContent = {
                 Switch(
@@ -621,7 +619,7 @@ private fun ModelSettingItem(
         ) {
             item(
                 onClick = { state.open() },
-                headlineContent = { Text("当前模型") },
+                headlineContent = { Text(stringResource(R.string.setting_model_current_model)) },
                 trailingContent = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

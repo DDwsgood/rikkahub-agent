@@ -576,6 +576,7 @@ fun ScheduledJobsScreen(vm: ScheduledJobsViewModel = koinViewModel()) {
     }
 }
 
+@Composable
 private fun webhookPresetLabel(preset: ScheduleWebhookPreset): String = when (preset) {
     ScheduleWebhookPreset.WECOM -> "WeCom"
     ScheduleWebhookPreset.FEISHU -> "Feishu"
@@ -584,7 +585,7 @@ private fun webhookPresetLabel(preset: ScheduleWebhookPreset): String = when (pr
     ScheduleWebhookPreset.PUSHPLUS -> "PushPlus"
     ScheduleWebhookPreset.WXPUSHER -> "WxPusher"
     ScheduleWebhookPreset.ONEBOT_QQ -> "OneBot QQ"
-    ScheduleWebhookPreset.CUSTOM -> "Custom JSON"
+    ScheduleWebhookPreset.CUSTOM -> stringResource(R.string.setting_page_scheduled_jobs_webhook_preset_custom)
 }
 
 @Composable

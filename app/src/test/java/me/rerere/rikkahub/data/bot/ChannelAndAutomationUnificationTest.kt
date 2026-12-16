@@ -246,10 +246,20 @@ class ChannelAndAutomationUnificationTest {
                 whitelist = whitelist,
             )
         )
-        // Background task/cron completions forward ONLY when whitelisted and unifiedMainThread is on.
+        // P0-03: Phone-initiated tasks (telegramChatId == null) MUST NOT broadcast to Telegram chats!
+        assertFalse(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK, telegramChatId = null),
+                isMainBotConv = true,
+                unifiedMainThread = true,
+                chatId = 1001L,
+                whitelist = whitelist,
+            )
+        )
+        // Background task/cron completions on MAIN_BOT forward ONLY to the explicit target chat when whitelisted & unified.
         assertTrue(
             shouldForwardCompletionToTelegram(
-                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK),
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK, telegramChatId = 1001L),
                 isMainBotConv = true,
                 unifiedMainThread = true,
                 chatId = 1001L,
@@ -258,7 +268,16 @@ class ChannelAndAutomationUnificationTest {
         )
         assertFalse(
             shouldForwardCompletionToTelegram(
-                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK),
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK, telegramChatId = 1001L),
+                isMainBotConv = true,
+                unifiedMainThread = true,
+                chatId = 2002L, // different chat must never receive 1001L's task
+                whitelist = setOf(1001L, 2002L),
+            )
+        )
+        assertFalse(
+            shouldForwardCompletionToTelegram(
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.TASK, telegramChatId = 1001L),
                 isMainBotConv = true,
                 unifiedMainThread = false,
                 chatId = 1001L,
@@ -267,7 +286,7 @@ class ChannelAndAutomationUnificationTest {
         )
         assertFalse(
             shouldForwardCompletionToTelegram(
-                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.CRON),
+                event = ChatService.GenerationCompletionEvent(convId, ChatService.TurnOrigin.CRON, telegramChatId = 9999L),
                 isMainBotConv = true,
                 unifiedMainThread = true,
                 chatId = 9999L, // revoked / not in whitelist
@@ -533,10 +552,13 @@ class ChannelAndAutomationUnificationTest {
         override suspend fun listScratchpadIds(): List<String> =
             rows.values.filter { it.sessionKind == "scratchpad" }.map { it.conversationId }
 
-        override suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long): Int {
+        override suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long, createdBeforeMs: Long): Int {
             var count = 0
             rows.entries.forEach { (id, old) ->
-                if (old.sessionKind == "task" && old.status in setOf("queued", "running", "awaiting_user", "awaiting_approval")) {
+                if (old.sessionKind == "task" &&
+                    old.status in setOf("queued", "running", "awaiting_user", "awaiting_approval") &&
+                    old.createdAtMs < createdBeforeMs
+                ) {
                     rows[id] = old.copy(status = "failed", summary = reason, pendingRequestJson = null, updatedAtMs = nowMs, finishedAtMs = nowMs)
                     count++
                 }

@@ -47,9 +47,14 @@ interface TaskSessionDao {
     @Query(
         "UPDATE task_sessions SET status = 'failed', summary = :reason, pending_request_json = NULL, " +
             "updated_at_ms = :nowMs, finished_at_ms = :nowMs " +
-            "WHERE session_kind = 'task' AND status IN ('queued', 'running', 'awaiting_user', 'awaiting_approval')"
+            "WHERE session_kind = 'task' AND status IN ('queued', 'running', 'awaiting_user', 'awaiting_approval') " +
+            "AND created_at_ms < :createdBeforeMs"
     )
-    suspend fun markStaleActiveTasksInterrupted(reason: String, nowMs: Long): Int
+    suspend fun markStaleActiveTasksInterrupted(
+        reason: String,
+        nowMs: Long,
+        createdBeforeMs: Long = nowMs,
+    ): Int
 
     @Query("UPDATE task_sessions SET title = :title, updated_at_ms = :updatedAtMs WHERE conversation_id = :conversationId")
     suspend fun updateTitle(conversationId: String, title: String, updatedAtMs: Long)

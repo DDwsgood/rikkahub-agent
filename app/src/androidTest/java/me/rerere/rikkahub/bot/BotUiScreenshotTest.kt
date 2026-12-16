@@ -468,9 +468,27 @@ class BotUiScreenshotTest {
         }
     }
 
+    private fun applyAppLocale(ctx: android.content.Context, languageTag: String) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val lm = ctx.getSystemService(android.app.LocaleManager::class.java)
+                lm?.applicationLocales = android.os.LocaleList.forLanguageTags(languageTag)
+            }
+            SystemClock.sleep(600L)
+        }
+    }
+
+    private fun localizedContext(ctx: android.content.Context, languageTag: String): android.content.Context {
+        val cfg = android.content.res.Configuration(ctx.resources.configuration)
+        cfg.setLocales(android.os.LocaleList.forLanguageTags(languageTag))
+        return ctx.createConfigurationContext(cfg)
+    }
+
     @Test(timeout = 180_000L)
     fun captureAllRealBotScreensOnAndroidEmulator() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        applyAppLocale(ctx, "zh-CN")
+        val zhCtx = localizedContext(ctx, "zh-CN")
         scenario = ActivityScenario.launch(RouteActivity::class.java)
 
         // 1. Main Bot Home (ChatPage with non-overlapping BotCompactTaskStrip ABOVE ChatList)
@@ -489,13 +507,13 @@ class BotUiScreenshotTest {
         SystemClock.sleep(800L)
 
         // 3. Open Right-Swipe Bot Command Center Drawer
-        tapNode(ctx.getString(R.string.menu), timeoutMs = 10_000L)
-        waitForNodeBounds("全部任务", timeoutMs = 10_000L)
+        tapNode(zhCtx.getString(R.string.menu), timeoutMs = 10_000L)
+        waitForNodeBounds("最近任务", timeoutMs = 10_000L)
         SystemClock.sleep(800L)
         captureDeviceScreenshot("03_bot_command_drawer.png")
 
-        // 4. Inside drawer, switch to "全部任务" and open completed TaskSessionDetailPage
-        tapNode("全部任务", timeoutMs = 8_000L)
+        // 4. Inside drawer, switch to "最近任务" and open completed TaskSessionDetailPage
+        tapNode("最近任务", timeoutMs = 8_000L)
         SystemClock.sleep(600L)
         tapNode("分析 Q4 营收与增长趋势", timeoutMs = 8_000L)
         waitForNodeBounds("流程时间线", timeoutMs = 12_000L)
@@ -514,7 +532,7 @@ class BotUiScreenshotTest {
         SystemClock.sleep(700L)
 
         // 6. Open Main Session Inspector via overflow menu -> "对话上下文与笔记"
-        tapNode(ctx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
+        tapNode(zhCtx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
         SystemClock.sleep(500L)
         tapNode("对话上下文与笔记", timeoutMs = 8_000L)
         waitForNodeBounds("上下文容量与自动整理", timeoutMs = 10_000L)
@@ -526,7 +544,7 @@ class BotUiScreenshotTest {
         SystemClock.sleep(800L)
 
         // 7. Open Workspace Hub Sheet via TopBar Folder icon
-        tapNode(ctx.getString(R.string.chat_workspace_files_title), timeoutMs = 10_000L)
+        tapNode(zhCtx.getString(R.string.chat_workspace_files_title), timeoutMs = 10_000L)
         waitForNodeBounds("工作区中心", timeoutMs = 10_000L)
         SystemClock.sleep(1_000L)
         captureDeviceScreenshot("07_workspace_hub.png")
@@ -536,9 +554,9 @@ class BotUiScreenshotTest {
         SystemClock.sleep(800L)
 
         // 8. Navigate to 4-Group Bot Settings page via overflow menu
-        tapNode(ctx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
+        tapNode(zhCtx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
         SystemClock.sleep(500L)
-        tapNode(ctx.getString(R.string.settings), timeoutMs = 8_000L)
+        tapNode(zhCtx.getString(R.string.settings), timeoutMs = 8_000L)
         waitForNodeBounds("我的 Bot", timeoutMs = 12_000L)
         SystemClock.sleep(900L)
         captureDeviceScreenshot("08_settings_4group.png")
@@ -561,6 +579,27 @@ class BotUiScreenshotTest {
         waitForNodeBounds("公开网页只读基线", timeoutMs = 10_000L)
         SystemClock.sleep(900L)
         captureDeviceScreenshot("10_settings_capabilities.png")
+    }
+
+    @Test(timeout = 120_000L)
+    fun captureEnglishLocaleBotScreensOnAndroidEmulator() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        applyAppLocale(ctx, "en-US")
+        val enCtx = localizedContext(ctx, "en-US")
+        scenario = ActivityScenario.launch(RouteActivity::class.java)
+
+        // 11. Main Bot Home in pure English (verify Bot UI i18n with zero Chinese chrome)
+        waitForNodeBounds(enCtx.getString(R.string.accessibility_chat_options), timeoutMs = 20_000L)
+        SystemClock.sleep(1_200L)
+        captureDeviceScreenshot("11_main_bot_home_en.png")
+
+        // 12. 4-Group Settings in pure English
+        tapNode(enCtx.getString(R.string.accessibility_chat_options), timeoutMs = 10_000L)
+        SystemClock.sleep(500L)
+        tapNode(enCtx.getString(R.string.settings), timeoutMs = 8_000L)
+        waitForNodeBounds(enCtx.getString(R.string.setting_page_providers), timeoutMs = 12_000L)
+        SystemClock.sleep(900L)
+        captureDeviceScreenshot("12_settings_4group_en.png")
     }
 
     // =========================================================================

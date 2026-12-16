@@ -62,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +86,7 @@ import me.rerere.hugeicons.stroke.Idea01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
 import me.rerere.rikkahub.browser.ChatBrowserCornerFab
@@ -136,6 +138,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
 
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     DisposableEffect(conversationId) {
@@ -171,7 +174,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     val effectiveTitle = taskSession?.title?.ifBlank { null }
         ?: conversation.title.ifBlank { null }
         ?: fallbackTitle.ifBlank { null }
-        ?: "任务 #${conversationId.toString().take(8)}"
+        ?: stringResource(R.string.bot_task_id_fallback, conversationId.toString().take(8))
 
     val isActive = taskSession?.status?.isActive == true
     val activeEscalation = pendingEscalations[conversationId]
@@ -235,9 +238,10 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                             .background(statusColor),
                                     )
                                 }
+                                val statusLabel = session.status.displayLabel()
                                 Text(
                                     text = buildString {
-                                        append(session.status.displayLabel())
+                                        append(statusLabel)
                                         if (!processingStatus.isNullOrBlank() && session.status.isActive) {
                                             append(" · ")
                                             append(processingStatus)
@@ -257,8 +261,18 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                         TextButton(
                             onClick = {
                                 scope.launch {
-                                    taskSessionEngine.cancelTask(conversationId)
-                                    toaster.show("已停止任务", type = ToastType.Warning)
+                                    val stopped = taskSessionEngine.cancelTask(conversationId)
+                                    if (stopped) {
+                                        toaster.show(
+                                            context.getString(R.string.task_detail_toast_stopped),
+                                            type = ToastType.Warning,
+                                        )
+                                    } else {
+                                        toaster.show(
+                                            context.getString(R.string.bot_toast_task_cannot_stop),
+                                            type = ToastType.Warning,
+                                        )
+                                    }
                                 }
                             },
                         ) {
@@ -269,7 +283,10 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("停止", color = MaterialTheme.colorScheme.error)
+                            Text(
+                                stringResource(R.string.task_detail_stop),
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
                 },
@@ -291,7 +308,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "此记录由自动化规则直接执行，不支持在此页直接对话追问。",
+                            text = stringResource(R.string.task_detail_non_interactive_hint),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -314,11 +331,13 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                             shape = RoundedCornerShape(18.dp),
                             placeholder = {
                                 Text(
-                                    text = if (isActive) {
-                                        "向运行中的任务发送纠偏指令..."
-                                    } else {
-                                        "继续追问或补充指示..."
-                                    },
+                                    text = stringResource(
+                                        if (isActive) {
+                                            R.string.task_detail_placeholder_steer
+                                        } else {
+                                            R.string.task_detail_placeholder_resume
+                                        },
+                                    ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -340,14 +359,26 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                             if (ok) {
                                                 inputText = ""
                                                 toaster.show(
-                                                    if (isActive) "已注入纠偏指令" else "已继续该任务",
+                                                    context.getString(
+                                                        if (isActive) {
+                                                            R.string.bot_toast_steer_sent
+                                                        } else {
+                                                            R.string.task_detail_toast_resumed
+                                                        },
+                                                    ),
                                                     type = ToastType.Success,
                                                 )
                                             } else {
-                                                toaster.show("当前任务无法接收指令，输入内容已保留", type = ToastType.Warning)
+                                                toaster.show(
+                                                    context.getString(R.string.task_detail_toast_cannot_accept),
+                                                    type = ToastType.Warning,
+                                                )
                                             }
                                         } catch (e: Throwable) {
-                                            toaster.show(e.message ?: "发送失败，输入内容已保留", type = ToastType.Error)
+                                            toaster.show(
+                                                e.message ?: context.getString(R.string.task_detail_toast_send_failed),
+                                                type = ToastType.Error,
+                                            )
                                         } finally {
                                             submitting = false
                                         }
@@ -358,7 +389,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                         ) {
                             Icon(
                                 imageVector = HugeIcons.ArrowUp02,
-                                contentDescription = "发送",
+                                contentDescription = stringResource(R.string.task_detail_send_cd),
                                 modifier = Modifier.size(20.dp),
                             )
                         }
@@ -414,7 +445,10 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                                 taskSessionEngine.steerTask(conversationId, cleaned)
                                             }
                                         }
-                                        toaster.show("已发送回复", type = ToastType.Success)
+                                        toaster.show(
+                                            context.getString(R.string.task_detail_toast_reply_sent),
+                                            type = ToastType.Success,
+                                        )
                                     }
                                 }
                             },
@@ -424,44 +458,25 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                         taskConversationId = conversationId,
                                         approved = approved,
                                         grantGlobally = grantGlobally,
+                                        expectedEscalationId = activeEscalation.id,
+                                        expectedPack = activeEscalation.requestedPack,
                                     )
                                     if (!resolved) {
-                                        val pack = activeEscalation.requestedPack
-                                        runCatching {
-                                            if (approved && pack != null) {
-                                                if (grantGlobally) {
-                                                    settingsStore.update { cur ->
-                                                        cur.copy(
-                                                            enabledCapabilityPacks = cur.enabledCapabilityPacks + pack,
-                                                        )
-                                                    }
-                                                }
-                                                val updated = (taskSession?.grantedPacks.orEmpty()) + pack
-                                                taskSessionRepo.updateGrantedPacks(conversationId, updated)
-                                                taskSessionRepo.setPendingEscalation(
-                                                    conversationId = conversationId,
-                                                    status = TaskSessionStatus.RUNNING,
-                                                    escalation = null,
-                                                )
-                                                taskSessionEngine.steerTask(
-                                                    conversationId,
-                                                    "Capability pack '${pack.wire}' has been granted. Continue.",
-                                                )
-                                            } else {
-                                                taskSessionRepo.setPendingEscalation(
-                                                    conversationId = conversationId,
-                                                    status = TaskSessionStatus.CANCELLED,
-                                                    escalation = null,
-                                                )
-                                            }
-                                        }
+                                        // P1-12: Expired/stale card must never directly mutate global packs or task status.
+                                        toaster.show(
+                                            context.getString(R.string.bot_toast_escalation_expired),
+                                            type = ToastType.Warning,
+                                        )
+                                        return@launch
                                     }
                                     toaster.show(
-                                        when {
-                                            !approved -> "已拒绝能力授权"
-                                            grantGlobally -> "已全局开启能力包"
-                                            else -> "已仅本次授权"
-                                        },
+                                        context.getString(
+                                            when {
+                                                !approved -> R.string.bot_toast_capability_denied
+                                                grantGlobally -> R.string.task_detail_toast_pack_enabled_globally
+                                                else -> R.string.task_detail_toast_pack_granted_once
+                                            },
+                                        ),
                                         type = if (approved) ToastType.Success else ToastType.Warning,
                                     )
                                 }
@@ -473,12 +488,23 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                         conversationId = conversationId,
                                         toolCallId = toolCallId,
                                         approved = approved,
-                                        reason = if (approved) "" else "用户拒绝执行工具",
+                                        reason = if (approved) {
+                                            ""
+                                        } else {
+                                            context.getString(R.string.bot_toast_tool_denied_reason)
+                                        },
                                         scope = approvalScope,
                                         toolName = activeEscalation.toolName,
                                     )
                                     toaster.show(
-                                        if (approved) "已允许执行 ${activeEscalation.toolName.orEmpty()}" else "已拒绝执行工具",
+                                        if (approved) {
+                                            context.getString(
+                                                R.string.bot_toast_tool_allowed,
+                                                activeEscalation.toolName.orEmpty(),
+                                            )
+                                        } else {
+                                            context.getString(R.string.bot_toast_tool_denied)
+                                        },
                                         type = if (approved) ToastType.Success else ToastType.Warning,
                                     )
                                 }
@@ -488,7 +514,10 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                     if (showBrowserFab) {
                                         showBrowserViewer = true
                                     } else {
-                                        toaster.show("当前任务尚未打开浏览器会话", type = ToastType.Warning)
+                                        toaster.show(
+                                            context.getString(R.string.task_detail_toast_no_browser_session),
+                                            type = ToastType.Warning,
+                                        )
                                     }
                                 }
                             } else {
@@ -502,7 +531,11 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                 }
 
                 item(key = "segmented_tabs") {
-                    val tabTitles = listOf("流程时间线", "完整对话", "产物 (${artifacts.size})")
+                    val tabTitles = listOf(
+                        stringResource(R.string.task_detail_tab_timeline),
+                        stringResource(R.string.task_detail_tab_transcript),
+                        stringResource(R.string.task_detail_tab_artifacts, artifacts.size),
+                    )
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         tabTitles.forEachIndexed { index, label ->
                             SegmentedButton(
@@ -527,7 +560,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                     0 -> {
                         if (messages.isEmpty()) {
                             item(key = "empty_timeline") {
-                                EmptyTaskTabHint("任务刚刚启动，尚无执行步骤记录")
+                                EmptyTaskTabHint(stringResource(R.string.task_detail_empty_timeline))
                             }
                         } else {
                             itemsIndexed(
@@ -550,7 +583,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                     1 -> {
                         if (messages.isEmpty()) {
                             item(key = "empty_transcript") {
-                                EmptyTaskTabHint("暂无对话内容")
+                                EmptyTaskTabHint(stringResource(R.string.task_detail_empty_transcript))
                             }
                         } else {
                             itemsIndexed(
@@ -565,7 +598,11 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                             conversationId = conversationId,
                                             toolCallId = toolCallId,
                                             approved = approved,
-                                            reason = if (approved) "" else "用户拒绝执行工具",
+                                            reason = if (approved) {
+                                                ""
+                                            } else {
+                                                context.getString(R.string.bot_toast_tool_denied_reason)
+                                            },
                                             scope = approvalScope,
                                             toolName = toolName,
                                         )
@@ -579,7 +616,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                     2 -> {
                         if (artifacts.isEmpty()) {
                             item(key = "empty_artifacts") {
-                                EmptyTaskTabHint("此任务尚未产生可预览的产物文件或卡片")
+                                EmptyTaskTabHint(stringResource(R.string.task_detail_empty_artifacts))
                             }
                         } else {
                             items(
@@ -617,7 +654,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                     ) {
                         Icon(
                             imageVector = HugeIcons.ArrowDown01,
-                            contentDescription = "跳到最新",
+                            contentDescription = stringResource(R.string.task_detail_jump_latest),
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -722,7 +759,7 @@ private fun TaskMetadataHeaderCard(
                 }
             } else {
                 Text(
-                    text = "能力边界：仅基础网页只读",
+                    text = stringResource(R.string.task_detail_boundary_readonly),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -758,7 +795,7 @@ private fun TaskMetadataHeaderCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "步数 ${session.tripCount}/${session.maxTrips}",
+                    text = stringResource(R.string.task_detail_steps_label, session.tripCount, session.maxTrips),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -768,7 +805,7 @@ private fun TaskMetadataHeaderCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "耗时 ${formatDurationMs(durationMs)}",
+                    text = stringResource(R.string.task_detail_duration_label, formatDurationMs(durationMs)),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -840,12 +877,14 @@ private fun TimelineStepCard(
                         )
                     }
                     Text(
-                        text = when {
-                            isUser && stepNumber == 1 -> "任务指令"
-                            isUser -> "用户追问 / 纠偏"
-                            tools.isNotEmpty() || serverTools.isNotEmpty() -> "工具执行步骤"
-                            else -> "助手推理与回复"
-                        },
+                        text = stringResource(
+                            when {
+                                isUser && stepNumber == 1 -> R.string.task_detail_step_instruction
+                                isUser -> R.string.task_detail_step_followup
+                                tools.isNotEmpty() || serverTools.isNotEmpty() -> R.string.task_detail_step_tool_call
+                                else -> R.string.task_detail_step_assistant
+                            },
+                        ),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -940,13 +979,15 @@ private fun TranscriptMessageBubble(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = when {
-                            isInitialDispatchBrief -> "任务派发指令"
-                            message.role == MessageRole.USER -> "用户"
-                            message.role == MessageRole.ASSISTANT -> "任务助手"
-                            message.role == MessageRole.SYSTEM -> "系统"
-                            else -> "工具"
-                        },
+                        text = stringResource(
+                            when {
+                                isInitialDispatchBrief -> R.string.task_detail_role_dispatch
+                                message.role == MessageRole.USER -> R.string.task_detail_role_user
+                                message.role == MessageRole.ASSISTANT -> R.string.task_detail_role_assistant
+                                message.role == MessageRole.SYSTEM -> R.string.task_detail_role_system
+                                else -> R.string.task_detail_role_tool
+                            },
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = contentColor.copy(alpha = 0.8f),
@@ -1008,7 +1049,11 @@ private fun TranscriptMessageBubble(
                                                 color = contentColor,
                                             )
                                             Text(
-                                                text = if (briefExpanded) "收起派发说明" else "展开完整派发说明 (${trimmed.length} 字)",
+                                                text = if (briefExpanded) {
+                                                    stringResource(R.string.task_detail_collapse_brief)
+                                                } else {
+                                                    stringResource(R.string.task_detail_expand_brief, trimmed.length)
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.primary,
                                                 fontWeight = FontWeight.Medium,
@@ -1022,11 +1067,19 @@ private fun TranscriptMessageBubble(
                                         color = contentColor,
                                     )
                                 } else {
+                                    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
                                     RichMarkdownContent(
                                         content = trimmed,
                                         loading = false,
                                         allowMediaQueryNetwork = true,
-                                        onClickCitation = {},
+                                        onClickCitation = { citation ->
+                                            val url = citation.trim()
+                                            if (url.startsWith("http://", ignoreCase = true) ||
+                                                url.startsWith("https://", ignoreCase = true)
+                                            ) {
+                                                runCatching { uriHandler.openUri(url) }
+                                            }
+                                        },
                                         renderMarkdown = { md ->
                                             MarkdownBlock(
                                                 content = md,
@@ -1047,7 +1100,10 @@ private fun TranscriptMessageBubble(
                                     .clickable { onPreviewImage?.invoke(part.url) },
                             ) {
                                 Text(
-                                    text = "图片附件：${part.url.substringAfterLast('/')}",
+                                    text = stringResource(
+                                        R.string.task_detail_attachment_image,
+                                        part.url.substringAfterLast('/'),
+                                    ),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1056,45 +1112,69 @@ private fun TranscriptMessageBubble(
                         }
 
                         is UIMessagePart.Video -> {
+                            val attachContext = LocalContext.current
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { openTranscriptAttachment(attachContext, part.url, "video/*") },
                             ) {
                                 Text(
-                                    text = "视频附件：${part.url.substringAfterLast('/')}",
+                                    text = stringResource(
+                                        R.string.task_detail_attachment_video,
+                                        part.url.substringAfterLast('/'),
+                                    ),
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                 )
                             }
                         }
 
                         is UIMessagePart.Audio -> {
+                            val attachContext = LocalContext.current
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { openTranscriptAttachment(attachContext, part.url, "audio/*") },
                             ) {
                                 Text(
-                                    text = "音频附件：${part.url.substringAfterLast('/')}",
+                                    text = stringResource(
+                                        R.string.task_detail_attachment_audio,
+                                        part.url.substringAfterLast('/'),
+                                    ),
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                 )
                             }
                         }
 
                         is UIMessagePart.Document -> {
+                            val attachContext = LocalContext.current
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        openTranscriptAttachment(
+                                            attachContext,
+                                            part.url,
+                                            part.mime.ifBlank { "*/*" },
+                                        )
+                                    },
                             ) {
                                 Text(
-                                    text = "文档附件：${part.fileName.ifBlank { part.url.substringAfterLast('/') }}",
+                                    text = stringResource(
+                                        R.string.task_detail_attachment_document,
+                                        part.fileName.ifBlank { part.url.substringAfterLast('/') },
+                                    ),
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                 )
                             }
@@ -1134,7 +1214,7 @@ private fun ExpandableReasoningPill(reasoningText: String) {
                     modifier = Modifier.size(14.dp),
                 )
                 Text(
-                    text = "思考过程 (${reasoningText.length} 字)",
+                    text = stringResource(R.string.task_detail_reasoning_pill, reasoningText.length),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -1169,24 +1249,26 @@ private fun ExpandableToolCallPill(
     var showFullOutput by remember(tool.toolCallId) { mutableStateOf(false) }
     val friendlyName = remember(tool.toolName) { toolDisplayName(context, tool.toolName) }
     val argsPreview = remember(tool.input) { MicroCompact.extractCompactArgsPreview(tool.input, 80) }
-    val outputPreview = remember(tool.output) {
+    val outputPreview = remember(tool.output, context) {
         tool.output.joinToString("\n") { part ->
             when (part) {
                 is UIMessagePart.Text -> part.text
-                is UIMessagePart.Image -> "[图片: ${part.url}]"
-                is UIMessagePart.Video -> "[视频: ${part.url}]"
-                is UIMessagePart.Audio -> "[音频: ${part.url}]"
-                is UIMessagePart.Document -> "[文档: ${part.fileName}]"
+                is UIMessagePart.Image -> context.getString(R.string.task_detail_output_image_ref, part.url)
+                is UIMessagePart.Video -> context.getString(R.string.task_detail_output_video_ref, part.url)
+                is UIMessagePart.Audio -> context.getString(R.string.task_detail_output_audio_ref, part.url)
+                is UIMessagePart.Document -> context.getString(R.string.task_detail_output_doc_ref, part.fileName)
                 else -> ""
             }
         }.trim()
     }
-    val statusText = when {
-        tool.approvalState is ToolApprovalState.Denied -> "已拒绝"
-        tool.isPending -> "待确认"
-        tool.isExecuted -> "已完成"
-        else -> "执行中"
-    }
+    val statusText = stringResource(
+        when {
+            tool.approvalState is ToolApprovalState.Denied -> R.string.bot_task_status_denied
+            tool.isPending -> R.string.bot_task_status_pending
+            tool.isExecuted -> R.string.bot_task_status_succeeded
+            else -> R.string.bot_task_status_running
+        },
+    )
 
     Surface(
         modifier = Modifier
@@ -1252,14 +1334,14 @@ private fun ExpandableToolCallPill(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     if (tool.input.isNotBlank()) {
                         Text(
-                            text = "参数 (${tool.toolName})",
+                            text = stringResource(R.string.task_detail_tool_args_label, tool.toolName),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         val inputDisplay = if (showFullInput || tool.input.length <= 2_000) {
                             tool.input
                         } else {
-                            tool.input.take(2_000) + "\n…（已折叠，共 ${tool.input.length} 字）"
+                            tool.input.take(2_000) + stringResource(R.string.task_detail_folded_suffix, tool.input.length)
                         }
                         Text(
                             text = inputDisplay,
@@ -1272,20 +1354,31 @@ private fun ExpandableToolCallPill(
                                 onClick = { showFullInput = !showFullInput },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                             ) {
-                                Text(if (showFullInput) "收起参数" else "展开全部参数")
+                                Text(
+                                    stringResource(
+                                        if (showFullInput) {
+                                            R.string.task_detail_collapse_args
+                                        } else {
+                                            R.string.task_detail_expand_args
+                                        },
+                                    ),
+                                )
                             }
                         }
                     }
                     if (outputPreview.isNotBlank()) {
                         Text(
-                            text = "输出",
+                            text = stringResource(R.string.task_detail_tool_output_label),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         val outputDisplay = if (showFullOutput || outputPreview.length <= 3_000) {
                             outputPreview
                         } else {
-                            outputPreview.take(3_000) + "\n…（已折叠，共 ${outputPreview.length} 字）"
+                            outputPreview.take(3_000) + stringResource(
+                                R.string.task_detail_folded_suffix,
+                                outputPreview.length,
+                            )
                         }
                         Text(
                             text = outputDisplay,
@@ -1298,7 +1391,15 @@ private fun ExpandableToolCallPill(
                                 onClick = { showFullOutput = !showFullOutput },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                             ) {
-                                Text(if (showFullOutput) "收起输出" else "展开全部输出")
+                                Text(
+                                    stringResource(
+                                        if (showFullOutput) {
+                                            R.string.task_detail_collapse_output
+                                        } else {
+                                            R.string.task_detail_expand_output
+                                        },
+                                    ),
+                                )
                             }
                         }
                     }
@@ -1314,7 +1415,7 @@ private fun ExpandableToolCallPill(
                                 },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text("仅本次允许", style = MaterialTheme.typography.labelMedium)
+                                Text(stringResource(R.string.bot_approval_allow_once), style = MaterialTheme.typography.labelMedium)
                             }
                             FilledTonalButton(
                                 onClick = {
@@ -1322,7 +1423,7 @@ private fun ExpandableToolCallPill(
                                 },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text("本任务内允许", style = MaterialTheme.typography.labelMedium)
+                                Text(stringResource(R.string.bot_approval_allow_task), style = MaterialTheme.typography.labelMedium)
                             }
                             OutlinedButton(
                                 onClick = {
@@ -1333,7 +1434,7 @@ private fun ExpandableToolCallPill(
                                     contentColor = MaterialTheme.colorScheme.error,
                                 ),
                             ) {
-                                Text("拒绝", style = MaterialTheme.typography.labelMedium)
+                                Text(stringResource(R.string.bot_approval_deny), style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
@@ -1346,11 +1447,13 @@ private fun ExpandableToolCallPill(
 @Composable
 private fun ExpandableServerToolPill(tool: UIMessagePart.ServerTool) {
     var expanded by remember(tool.toolCallId) { mutableStateOf(false) }
-    val statusText = when (tool.status) {
-        ServerToolStatus.IN_PROGRESS -> "执行中"
-        ServerToolStatus.COMPLETED -> "已完成"
-        ServerToolStatus.FAILED -> "失败"
-    }
+    val statusText = stringResource(
+        when (tool.status) {
+            ServerToolStatus.IN_PROGRESS -> R.string.bot_task_status_running
+            ServerToolStatus.COMPLETED -> R.string.bot_task_status_succeeded
+            ServerToolStatus.FAILED -> R.string.bot_task_status_failed_short
+        },
+    )
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1387,26 +1490,79 @@ private fun ExpandableServerToolPill(tool: UIMessagePart.ServerTool) {
                 )
             }
             AnimatedVisibility(visible = expanded) {
+                var showFullInput by remember { mutableStateOf(false) }
+                var showFullOutput by remember { mutableStateOf(false) }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    tool.input?.let {
+                    tool.input?.toString()?.takeIf { it.isNotBlank() }?.let { rawIn ->
+                        val clippedIn = !showFullInput && rawIn.length > 1_500
                         Text(
-                            text = it.toString().take(1_500),
+                            text = if (clippedIn) rawIn.take(1_500) + "…" else rawIn,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (rawIn.length > 1_500) {
+                            TextButton(onClick = { showFullInput = !showFullInput }) {
+                                Text(
+                                    if (showFullInput) {
+                                        stringResource(R.string.task_detail_collapse_full_args)
+                                    } else {
+                                        stringResource(R.string.task_detail_expand_full_args, rawIn.length)
+                                    },
+                                )
+                            }
+                        }
                     }
-                    tool.output?.let {
+                    tool.output?.toString()?.takeIf { it.isNotBlank() }?.let { rawOut ->
+                        val clippedOut = !showFullOutput && rawOut.length > 2_000
                         Text(
-                            text = it.toString().take(2_000),
+                            text = if (clippedOut) rawOut.take(2_000) + "…" else rawOut,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (rawOut.length > 2_000) {
+                            TextButton(onClick = { showFullOutput = !showFullOutput }) {
+                                Text(
+                                    if (showFullOutput) {
+                                        stringResource(R.string.task_detail_collapse_full_result)
+                                    } else {
+                                        stringResource(R.string.task_detail_expand_full_result, rawOut.length)
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+private fun openTranscriptAttachment(context: android.content.Context, rawUrl: String, mimeType: String) {
+    runCatching {
+        val uri = when {
+            rawUrl.startsWith("http://", ignoreCase = true) ||
+                rawUrl.startsWith("https://", ignoreCase = true) ||
+                rawUrl.startsWith("content://", ignoreCase = true) -> android.net.Uri.parse(rawUrl)
+            else -> {
+                val file = if (rawUrl.startsWith("file:", ignoreCase = true)) {
+                    java.io.File(java.net.URI(rawUrl))
+                } else {
+                    java.io.File(rawUrl)
+                }
+                androidx.core.content.FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file,
+                )
+            }
+        }
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
     }
 }
 
@@ -1435,7 +1591,7 @@ private fun TaskFinalSummaryCard(summary: String) {
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "任务结案报告",
+                    text = stringResource(R.string.task_detail_final_summary_title),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )

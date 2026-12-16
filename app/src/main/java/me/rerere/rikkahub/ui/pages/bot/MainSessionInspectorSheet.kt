@@ -53,6 +53,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,6 +75,7 @@ import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Sparkles
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.ContextBudgetPlanner
 import me.rerere.rikkahub.data.bot.CapabilityPack
@@ -115,6 +118,7 @@ fun MainSessionInspectorSheet(
     val taskSessionRepo = koinInject<TaskSessionRepository>()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val microMetricsMap by chatService.microCompactMetrics.collectAsStateWithLifecycle()
@@ -140,18 +144,10 @@ fun MainSessionInspectorSheet(
     }
 
     val estimatedActiveTokens = remember(conversation.messageNodes, compaction) {
-        val activeCompaction = compaction
-        val allMessages = conversation.currentMessages
-        if (activeCompaction == null || !activeCompaction.hasActiveSummary) {
-            ContextBudgetPlanner.estimateInputTokens(allMessages)
-        } else {
-            val tailIndex = activeCompaction.tailStartNodeId?.let { tailId ->
-                conversation.messageNodes.indexOfFirst { it.id == tailId }.takeIf { it >= 0 }
-            } ?: 0
-            val tailMessages = allMessages.drop(tailIndex)
-            val summaryEstimate = (activeCompaction.summary.length / 3).coerceAtLeast(1)
-            ContextBudgetPlanner.estimateContextTokens(tailMessages) + summaryEstimate
-        }
+        // UI-P2: Share the exact ContextCompactionView used by model requests so capacity matches
+        // what is actually sent (never falling back to index 0 when summary covers all messages).
+        val view = me.rerere.rikkahub.data.ai.ContextCompactionView.build(conversation, compaction)
+        ContextBudgetPlanner.estimateContextTokens(view.messages)
     }
     val utilization = (estimatedActiveTokens.toFloat() / effectiveContextLength.toFloat()).coerceIn(0f, 1f)
     val utilizationPercent = (utilization * 100f).toInt().coerceIn(0, 100)
@@ -207,15 +203,24 @@ fun MainSessionInspectorSheet(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isMainBot) "对话上下文与长期笔记" else "本次临时对话上下文",
+                            text = stringResource(
+                                if (isMainBot) R.string.inspector_header_main else R.string.inspector_header_scratchpad,
+                            ),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
                             text = if (isMainBot) {
-                                "${conversation.messageNodes.size} 条消息 · ${activeTasks.size} 个运行中的任务"
+                                stringResource(
+                                    R.string.inspector_subtitle_main,
+                                    conversation.messageNodes.size,
+                                    activeTasks.size,
+                                )
                             } else {
-                                "${conversation.messageNodes.size} 条消息 · 独立会话，不读写全局长期笔记"
+                                stringResource(
+                                    R.string.inspector_subtitle_scratchpad,
+                                    conversation.messageNodes.size,
+                                )
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -253,7 +258,7 @@ fun MainSessionInspectorSheet(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = "上下文容量与自动整理",
+                                    text = stringResource(R.string.inspector_compaction_title),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -278,16 +283,28 @@ fun MainSessionInspectorSheet(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             InspectorMetricPill(
-                                text = "已自动精简节省 ${formatTokenCount((microMetric?.savedTokensEstimate ?: 0).toLong())} tok",
+                                text = stringResource(
+                                    R.string.inspector_pill_saved_tokens,
+                                    formatTokenCount((microMetric?.savedTokensEstimate ?: 0).toLong()),
+                                ),
                                 highlighted = (microMetric?.savedTokensEstimate ?: 0) > 0,
                             )
                             InspectorMetricPill(
-                                text = "已精简 ${microMetric?.prunedToolCount ?: 0} 条工具结果（原件可回查）",
+                                text = stringResource(
+                                    R.string.inspector_pill_pruned_tools,
+                                    microMetric?.prunedToolCount ?: 0,
+                                ),
                                 highlighted = (microMetric?.prunedToolCount ?: 0) > 0,
                             )
                             val shadowReady = compaction?.hasPendingSummary == true
                             InspectorMetricPill(
-                                text = if (shadowReady) "后台摘要：已就绪" else "后台摘要：待机",
+                                text = stringResource(
+                                    if (shadowReady) {
+                                        R.string.inspector_pill_shadow_ready
+                                    } else {
+                                        R.string.inspector_pill_shadow_idle
+                                    },
+                                ),
                                 highlighted = shadowReady,
                             )
                         }
@@ -317,7 +334,7 @@ fun MainSessionInspectorSheet(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Text(
-                                            text = "查看当前会话整理摘要",
+                                            text = stringResource(R.string.inspector_view_summary),
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = FontWeight.Medium,
                                             color = MaterialTheme.colorScheme.primary,
@@ -350,7 +367,10 @@ fun MainSessionInspectorSheet(
                             FilledTonalButton(
                                 onClick = {
                                     onCompressNow()
-                                    toaster.show("已触发上下文整理", type = ToastType.Success)
+                                    toaster.show(
+                                        context.getString(R.string.inspector_toast_compaction_triggered),
+                                        type = ToastType.Success,
+                                    )
                                     scope.launch {
                                         delay(1_500L)
                                         compactionRefreshTick++
@@ -364,7 +384,7 @@ fun MainSessionInspectorSheet(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("立即整理上下文")
+                                Text(stringResource(R.string.inspector_compact_now))
                             }
                         }
                     }
@@ -401,7 +421,7 @@ fun MainSessionInspectorSheet(
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Text(
-                                        text = "长期记忆笔记 (${memories.size})",
+                                        text = stringResource(R.string.inspector_notes_header, memories.size),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
@@ -416,7 +436,10 @@ fun MainSessionInspectorSheet(
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Spacer(Modifier.width(4.dp))
-                                    Text("新增笔记", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        stringResource(R.string.inspector_add_note),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
                                 }
                             }
 
@@ -429,7 +452,9 @@ fun MainSessionInspectorSheet(
                                 FilterChip(
                                     selected = selectedCategory == null,
                                     onClick = { selectedCategory = null },
-                                    label = { Text("全部 (${memories.size})") },
+                                    label = {
+                                        Text(stringResource(R.string.inspector_filter_all_notes, memories.size))
+                                    },
                                 )
                                 MemoryCategory.entries.forEach { cat ->
                                     val count = memories.count { MemoryCategory.fromWire(it.category) == cat }
@@ -451,9 +476,12 @@ fun MainSessionInspectorSheet(
                                 ) {
                                     Text(
                                         text = if (currentCategory == null) {
-                                            "还没有长期记忆笔记，点击右上角即可添加个人偏好或项目背景"
+                                            stringResource(R.string.inspector_notes_empty_all)
                                         } else {
-                                            "「${currentCategory.displayLabel()}」分类下暂无笔记"
+                                            stringResource(
+                                                R.string.inspector_notes_empty_category,
+                                                currentCategory.displayLabel(),
+                                            )
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -482,7 +510,12 @@ fun MainSessionInspectorSheet(
                         onDelete = {
                             scope.launch {
                                 runCatching { memoryRepository.deleteMemory(note.id) }
-                                    .onSuccess { toaster.show("已删除记忆笔记", type = ToastType.Success) }
+                                    .onSuccess {
+                                        toaster.show(
+                                            context.getString(R.string.inspector_toast_note_deleted),
+                                            type = ToastType.Success,
+                                        )
+                                    }
                             }
                         },
                     )
@@ -513,7 +546,7 @@ fun MainSessionInspectorSheet(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "模型分工与能力范围",
+                                text = stringResource(R.string.inspector_roster_title),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -521,21 +554,37 @@ fun MainSessionInspectorSheet(
 
                         val activeMainModelId = settings.getCurrentAssistant().chatModelId ?: settings.chatModelId
                         val mainModelName = settings.findModelById(activeMainModelId)
-                            ?.let { it.displayName.ifBlank { it.modelId } } ?: "未配置"
+                            ?.let { it.displayName.ifBlank { it.modelId } }
+                            ?: stringResource(R.string.inspector_model_not_configured)
                         val fastModelName = settings.findModelById(settings.fastModelId)
-                            ?.let { it.displayName.ifBlank { it.modelId } } ?: "跟随主力模型"
+                            ?.let { it.displayName.ifBlank { it.modelId } }
+                            ?: stringResource(R.string.setting_model_follow_main)
                         val deepModelName = settings.findModelById(settings.deepModelId)
-                            ?.let { it.displayName.ifBlank { it.modelId } } ?: "跟随主力模型"
+                            ?.let { it.displayName.ifBlank { it.modelId } }
+                            ?: stringResource(R.string.setting_model_follow_main)
 
-                        ModelRosterRow(tierLabel = "主力模型", modelName = mainModelName)
-                        ModelRosterRow(tierLabel = "轻量模型", modelName = fastModelName)
-                        ModelRosterRow(tierLabel = "深度模型", modelName = deepModelName)
+                        ModelRosterRow(
+                            tierLabel = stringResource(R.string.inspector_tier_main),
+                            modelName = mainModelName,
+                        )
+                        ModelRosterRow(
+                            tierLabel = stringResource(R.string.inspector_tier_fast),
+                            modelName = fastModelName,
+                        )
+                        ModelRosterRow(
+                            tierLabel = stringResource(R.string.inspector_tier_deep),
+                            modelName = deepModelName,
+                        )
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "已开启能力包：${settings.enabledCapabilityPacks.size} / ${CapabilityPack.entries.size}",
+                                text = stringResource(
+                                    R.string.inspector_enabled_packs_count,
+                                    settings.enabledCapabilityPacks.size,
+                                    CapabilityPack.entries.size,
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -562,7 +611,11 @@ fun MainSessionInspectorSheet(
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("模型与压缩", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    stringResource(R.string.inspector_btn_models_compaction),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             OutlinedButton(
                                 onClick = {
@@ -571,7 +624,11 @@ fun MainSessionInspectorSheet(
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("能力与权限", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    stringResource(R.string.inspector_btn_capabilities),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -582,7 +639,7 @@ fun MainSessionInspectorSheet(
 
     if (showAddMemoryDialog) {
         AddBotMemoryDialog(
-            dialogTitle = "新增长期记忆笔记",
+            dialogTitle = stringResource(R.string.inspector_dialog_add_note_title),
             initialCategory = selectedCategory ?: MemoryCategory.PREFERENCES,
             initialContent = "",
             initialPinned = false,
@@ -598,9 +655,15 @@ fun MainSessionInspectorSheet(
                             pinned = pinned,
                         )
                     }.onSuccess {
-                        toaster.show("已保存记忆笔记", type = ToastType.Success)
+                        toaster.show(
+                            context.getString(R.string.inspector_toast_note_saved),
+                            type = ToastType.Success,
+                        )
                     }.onFailure { err ->
-                        toaster.show(err.message ?: "保存失败", type = ToastType.Error)
+                        toaster.show(
+                            err.message ?: context.getString(R.string.inspector_toast_save_failed),
+                            type = ToastType.Error,
+                        )
                     }
                 }
             },
@@ -609,7 +672,7 @@ fun MainSessionInspectorSheet(
 
     editingMemory?.let { target ->
         AddBotMemoryDialog(
-            dialogTitle = "编辑长期记忆笔记",
+            dialogTitle = stringResource(R.string.inspector_dialog_edit_note_title),
             initialCategory = MemoryCategory.fromWire(target.category),
             initialContent = target.content,
             initialPinned = target.pinned,
@@ -625,9 +688,15 @@ fun MainSessionInspectorSheet(
                             pinned = pinned,
                         )
                     }.onSuccess {
-                        toaster.show("已更新记忆笔记", type = ToastType.Success)
+                        toaster.show(
+                            context.getString(R.string.inspector_toast_note_updated),
+                            type = ToastType.Success,
+                        )
                     }.onFailure { err ->
-                        toaster.show(err.message ?: "更新失败", type = ToastType.Error)
+                        toaster.show(
+                            err.message ?: context.getString(R.string.inspector_toast_update_failed),
+                            type = ToastType.Error,
+                        )
                     }
                 }
             },
@@ -707,7 +776,7 @@ private fun BotMemoryNoteRow(
                     }
                     if (memory.pinned) {
                         Text(
-                            text = "已置顶",
+                            text = stringResource(R.string.inspector_note_pinned),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Medium,
@@ -728,7 +797,7 @@ private fun BotMemoryNoteRow(
             ) {
                 Icon(
                     imageVector = HugeIcons.PencilEdit01,
-                    contentDescription = "编辑",
+                    contentDescription = stringResource(R.string.edit),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(17.dp),
                 )
@@ -739,7 +808,9 @@ private fun BotMemoryNoteRow(
             ) {
                 Icon(
                     imageVector = if (memory.pinned) HugeIcons.Pin else HugeIcons.PinOff,
-                    contentDescription = if (memory.pinned) "取消置顶" else "置顶",
+                    contentDescription = stringResource(
+                        if (memory.pinned) R.string.history_page_unpin else R.string.history_page_pin,
+                    ),
                     tint = if (memory.pinned) {
                         MaterialTheme.colorScheme.primary
                     } else {
@@ -754,7 +825,7 @@ private fun BotMemoryNoteRow(
             ) {
                 Icon(
                     imageVector = HugeIcons.Delete01,
-                    contentDescription = "删除",
+                    contentDescription = stringResource(R.string.delete),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(18.dp),
                 )
@@ -793,7 +864,7 @@ private fun ModelRosterRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddBotMemoryDialog(
-    dialogTitle: String = "新增长期记忆笔记",
+    dialogTitle: String = stringResource(R.string.inspector_dialog_add_note_title),
     initialCategory: MemoryCategory,
     initialContent: String = "",
     initialPinned: Boolean = false,
@@ -827,7 +898,7 @@ private fun AddBotMemoryDialog(
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 3,
                     maxLines = 6,
-                    placeholder = { Text("记录你的偏好、在研项目、固定习惯或重要决策...") },
+                    placeholder = { Text(stringResource(R.string.inspector_note_placeholder)) },
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -835,7 +906,7 @@ private fun AddBotMemoryDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "置顶到每次对话核心上下文",
+                        text = stringResource(R.string.inspector_note_pin_core),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -854,12 +925,12 @@ private fun AddBotMemoryDialog(
                 },
                 enabled = content.isNotBlank(),
             ) {
-                Text("保存")
+                Text(stringResource(R.string.common_save))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.cancel))
             }
         },
     )

@@ -95,12 +95,13 @@ import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import kotlin.math.roundToInt
 
+@Composable
 private fun CapabilityPack.shortLabel(): String = when (this) {
-    CapabilityPack.WORKSPACE -> "Workspace"
-    CapabilityPack.BROWSER_INTERACT -> "浏览器交互"
-    CapabilityPack.PHONE_DAILY -> "手机日常"
-    CapabilityPack.SCREEN_AUTO -> "屏幕自动化"
-    CapabilityPack.PRIVACY_EXTERNAL -> "隐私与外部"
+    CapabilityPack.WORKSPACE -> stringResource(R.string.capability_pack_short_workspace)
+    CapabilityPack.BROWSER_INTERACT -> stringResource(R.string.capability_pack_short_browser)
+    CapabilityPack.PHONE_DAILY -> stringResource(R.string.capability_pack_short_phone)
+    CapabilityPack.SCREEN_AUTO -> stringResource(R.string.capability_pack_short_screen)
+    CapabilityPack.PRIVACY_EXTERNAL -> stringResource(R.string.capability_pack_short_privacy)
 }
 
 /**
@@ -127,14 +128,15 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
         }
     }
     val currentAssistant = settings.getCurrentAssistant()
-    val assistantNames = remember(settings.assistants) {
-        settings.assistants.associate { it.id to it.name.ifBlank { "Assistant" } }
+    val defaultAssistantName = stringResource(R.string.setting_sub_agents_default_assistant)
+    val assistantNames = remember(settings.assistants, defaultAssistantName) {
+        settings.assistants.associate { it.id to it.name.ifBlank { defaultAssistantName } }
     }
 
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("任务模板与限额") },
+                title = { Text(stringResource(R.string.setting_sub_agents_bot_title)) },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
@@ -164,14 +166,21 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                         mutableFloatStateOf(cap.toFloat())
                     }
                     CardGroup(
-                        title = { Text("任务执行并发限额") },
+                        title = { Text(stringResource(R.string.setting_sub_agents_concurrency_section)) },
                     ) {
                         item(
-                            headlineContent = { Text("最大并发后台任务数：${sliderCap.roundToInt()}") },
+                            headlineContent = {
+                                Text(
+                                    stringResource(
+                                        R.string.setting_sub_agents_concurrency_headline,
+                                        sliderCap.roundToInt(),
+                                    )
+                                )
+                            },
                             supportingContent = {
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        text = "控制主 Bot 同时可并行运行的隔离 Task Session 数量上限，平衡响应速度与令牌开销。",
+                                        text = stringResource(R.string.setting_sub_agents_concurrency_desc),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -214,12 +223,12 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                             verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                         ) {
                             Text(
-                                text = "暂无任务模板",
+                                text = stringResource(R.string.setting_sub_agents_bot_empty),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = "点击下方按钮新建任务模板，可预设模型档位、最小能力包权限与交付方式，供主 Bot 按需自动派发",
+                                text = stringResource(R.string.setting_sub_agents_bot_empty_hint),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                             )
@@ -255,7 +264,7 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                         Icon(HugeIcons.Add01, null)
                         AnimatedVisibility(expanded) {
                             Row {
-                                Text("新建任务模板")
+                                Text(stringResource(R.string.setting_sub_agents_bot_add))
                             }
                         }
                     }
@@ -333,10 +342,10 @@ private fun SubAgentProfileCard(
                     val effectiveTier = profile.modelTier
                         ?: if (profile.modelId != null) ModelTier.CUSTOM else ModelTier.BALANCED
                     val (tierLabel, tierType) = when (effectiveTier) {
-                        ModelTier.FAST -> "Fast" to TagType.SUCCESS
-                        ModelTier.BALANCED -> "Bal" to TagType.INFO
-                        ModelTier.DEEP -> "Deep" to TagType.WARNING
-                        ModelTier.CUSTOM -> "Custom" to TagType.DEFAULT
+                        ModelTier.FAST -> stringResource(R.string.setting_sub_agents_tier_fast_short) to TagType.SUCCESS
+                        ModelTier.BALANCED -> stringResource(R.string.setting_sub_agents_tier_balanced_short) to TagType.INFO
+                        ModelTier.DEEP -> stringResource(R.string.setting_sub_agents_tier_deep_short) to TagType.WARNING
+                        ModelTier.CUSTOM -> stringResource(R.string.setting_sub_agents_tier_custom_short) to TagType.DEFAULT
                     }
 
                     Row(
@@ -355,7 +364,7 @@ private fun SubAgentProfileCard(
                         }
                         if (profile.presentationMode == TaskPresentationMode.DIRECT_DELIVERABLE) {
                             Tag(type = TagType.SUCCESS) {
-                                Text("直出交付")
+                                Text(stringResource(R.string.setting_sub_agents_presentation_direct))
                             }
                         }
                     }
@@ -377,7 +386,7 @@ private fun SubAgentProfileCard(
                         val packs = profile.capabilityPacks.orEmpty()
                         if (packs.isEmpty()) {
                             Tag(type = TagType.DEFAULT) {
-                                Text("公开联网基线")
+                                Text(stringResource(R.string.setting_sub_agents_baseline_web))
                             }
                         } else {
                             CapabilityPack.entries
@@ -392,7 +401,7 @@ private fun SubAgentProfileCard(
                         }
                         if (profile.defaultMaxTrips != null) {
                             Tag(type = TagType.DEFAULT) {
-                                Text("≤${profile.defaultMaxTrips}步")
+                                Text(stringResource(R.string.setting_sub_agents_max_trips_tag, profile.defaultMaxTrips))
                             }
                         }
                         if (!profile.workspaceCwd.isNullOrBlank()) {
@@ -402,7 +411,7 @@ private fun SubAgentProfileCard(
                         }
                         if (linkedAssistantName != null) {
                             Tag(type = TagType.INFO) {
-                                Text("兼容助手: $linkedAssistantName")
+                                Text(stringResource(R.string.setting_sub_agents_linked_assistant, linkedAssistantName))
                             }
                         }
                         if (!profile.enabled) {
@@ -465,7 +474,7 @@ private fun SubAgentProfileEditSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = "编辑任务模板",
+                text = stringResource(R.string.setting_sub_agents_bot_edit_title),
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
@@ -507,15 +516,15 @@ private fun SubAgentProfileEditSheet(
                 )
 
                 FormItem(
-                    label = { Text("模型档位 (Model Tier)") },
+                    label = { Text(stringResource(R.string.setting_sub_agents_model_tier_label)) },
                     description = {
-                        Text("按复杂度从三档模型池解析模型；若下方设置了指定模型，将优先使用指定模型。")
+                        Text(stringResource(R.string.setting_sub_agents_model_tier_desc))
                     },
                     content = {
                         val tiers = listOf(
-                            ModelTier.FAST to "Fast 快速",
-                            ModelTier.BALANCED to "Bal 平衡",
-                            ModelTier.DEEP to "Deep 深度",
+                            ModelTier.FAST to stringResource(R.string.setting_sub_agents_tier_fast_short),
+                            ModelTier.BALANCED to stringResource(R.string.setting_sub_agents_tier_balanced_short),
+                            ModelTier.DEEP to stringResource(R.string.setting_sub_agents_tier_deep_short),
                         )
                         val selectedTier = profile.modelTier ?: ModelTier.BALANCED
                         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -533,9 +542,9 @@ private fun SubAgentProfileEditSheet(
                 )
 
                 FormItem(
-                    label = { Text("授权能力包 (Capability Packs)") },
+                    label = { Text(stringResource(R.string.setting_sub_agents_capability_packs_label)) },
                     description = {
-                        Text("常驻公开联网基线始终可用；勾选此模板运行所需的最小能力包集合。")
+                        Text(stringResource(R.string.setting_sub_agents_capability_packs_desc))
                     },
                     content = {
                         val selectedPacks = profile.capabilityPacks.orEmpty()
@@ -563,14 +572,14 @@ private fun SubAgentProfileEditSheet(
                 )
 
                 FormItem(
-                    label = { Text("交付模式 (Presentation)") },
+                    label = { Text(stringResource(R.string.setting_sub_agents_presentation_label)) },
                     description = {
-                        Text("汇总回报：任务完成后返回摘要，由主 Bot 综合回复；直出交付：直接向用户呈现可交互交付物。")
+                        Text(stringResource(R.string.setting_sub_agents_presentation_desc))
                     },
                     content = {
                         val modes = listOf(
-                            TaskPresentationMode.INTERNAL_REPORT to "汇总回报",
-                            TaskPresentationMode.DIRECT_DELIVERABLE to "直出交付",
+                            TaskPresentationMode.INTERNAL_REPORT to stringResource(R.string.setting_sub_agents_presentation_report),
+                            TaskPresentationMode.DIRECT_DELIVERABLE to stringResource(R.string.setting_sub_agents_presentation_direct),
                         )
                         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                             modes.forEachIndexed { index, (mode, label) ->
@@ -589,9 +598,9 @@ private fun SubAgentProfileEditSheet(
                 OutlinedTextField(
                     value = profile.workspaceCwd.orEmpty(),
                     onValueChange = { onEdit(profile.copy(workspaceCwd = it.ifBlank { null })) },
-                    label = { Text("默认工作目录 (可选)") },
+                    label = { Text(stringResource(R.string.setting_sub_agents_workspace_cwd_label)) },
                     placeholder = { Text("/workspace/project") },
-                    supportingText = { Text("启用 Workspace 能力包时默认进入的工作路径") },
+                    supportingText = { Text(stringResource(R.string.setting_sub_agents_workspace_cwd_hint)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -606,24 +615,26 @@ private fun SubAgentProfileEditSheet(
                         val parsed = digits.toIntOrNull()?.coerceIn(1, SubAgentDefaults.MAX_MAX_TRIPS)
                         onEdit(profile.copy(defaultMaxTrips = parsed))
                     },
-                    label = { Text("单次最大工具步数限额 (可选)") },
-                    placeholder = { Text("默认 $defaultTripsForTier 步") },
-                    supportingText = { Text("留空则按所选模型档位自动使用默认步数上限（1~${SubAgentDefaults.MAX_MAX_TRIPS}）") },
+                    label = { Text(stringResource(R.string.setting_sub_agents_max_trips_label)) },
+                    placeholder = { Text(stringResource(R.string.setting_sub_agents_max_trips_placeholder, defaultTripsForTier)) },
+                    supportingText = { Text(stringResource(R.string.setting_sub_agents_max_trips_hint, SubAgentDefaults.MAX_MAX_TRIPS)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 FormItem(
-                    label = { Text("Bound Assistant Profile") },
+                    label = { Text(stringResource(R.string.setting_sub_agents_bound_assistant_label)) },
                     description = {
-                        Text("Optional: run this sub-agent using a full Assistant profile (inherits its tools, MCP servers, skills, and workspace).")
+                        Text(stringResource(R.string.setting_sub_agents_bound_assistant_desc))
                     },
                     content = {
                         var asstMenuExpanded by remember { mutableStateOf(false) }
+                        val inheritCallerLabel = stringResource(R.string.setting_sub_agents_inherit_caller_assistant)
+                        val defaultAssistantLabel = stringResource(R.string.setting_sub_agents_default_assistant)
                         val boundName = profile.assistantId
-                            ?.let { id -> assistants.firstOrNull { it.id == id }?.name?.ifBlank { "Assistant" } }
-                            ?: "Inherit caller assistant"
+                            ?.let { id -> assistants.firstOrNull { it.id == id }?.name?.ifBlank { defaultAssistantLabel } }
+                            ?: inheritCallerLabel
                         Box {
                             OutlinedButton(
                                 onClick = { asstMenuExpanded = true },
@@ -636,7 +647,7 @@ private fun SubAgentProfileEditSheet(
                                 onDismissRequest = { asstMenuExpanded = false },
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Inherit caller assistant") },
+                                    text = { Text(inheritCallerLabel) },
                                     onClick = {
                                         asstMenuExpanded = false
                                         onEdit(profile.copy(assistantId = null))
@@ -644,7 +655,7 @@ private fun SubAgentProfileEditSheet(
                                 )
                                 assistants.forEach { assistant ->
                                     DropdownMenuItem(
-                                        text = { Text(assistant.name.ifBlank { "Default Assistant" }) },
+                                        text = { Text(assistant.name.ifBlank { defaultAssistantLabel }) },
                                         onClick = {
                                             asstMenuExpanded = false
                                             onEdit(profile.copy(assistantId = assistant.id))

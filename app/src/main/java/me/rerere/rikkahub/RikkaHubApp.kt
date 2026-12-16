@@ -157,20 +157,23 @@ class RikkaHubApp : Application() {
         // 内嵌 Termux bootstrap 检查与安装
         initEmbeddedTermux()
 
+        // Capture process boot epoch synchronously BEFORE any async startup work or schedulers
+        // can create fresh TaskSessions (P1-10).
+        val processBootEpochMs = System.currentTimeMillis()
         // One-time Bot architecture migration (legacy assistants -> TaskTemplates,
         // per-assistant memories -> unified L1 global memory, ensure MAIN_BOT_CONVERSATION_ID)
-        // + P1-14 cold-boot reconciliation of ghost running/awaiting `task_sessions` rows.
+        // + P1-10/P1-14 cold-boot reconciliation of ghost running/awaiting `task_sessions` rows.
         get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                get<me.rerere.rikkahub.data.agentrun.AgentRunBootRecovery>()
+                    .recoverStaleTaskSessions(get(), bootEpochMs = processBootEpochMs)
+            }.onFailure {
+                Log.w(TAG, "recoverStaleTaskSessions failed", it)
+            }
             runCatching {
                 get<me.rerere.rikkahub.data.bot.BotLegacyMigrator>().migrateIfNeeded()
             }.onFailure {
                 Log.w(TAG, "BotLegacyMigrator failed", it)
-            }
-            runCatching {
-                get<me.rerere.rikkahub.data.agentrun.AgentRunBootRecovery>()
-                    .recoverStaleTaskSessions(get())
-            }.onFailure {
-                Log.w(TAG, "recoverStaleTaskSessions failed", it)
             }
         }
 

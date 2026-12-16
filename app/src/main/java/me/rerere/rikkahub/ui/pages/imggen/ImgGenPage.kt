@@ -714,11 +714,12 @@ private fun ImageGalleryScreen(
                                         }
 
                                         if (!selectionMode) Row {
+                                            val promptCopiedMsg = stringResource(R.string.imggen_page_prompt_copied)
                                             IconButton(
                                                 onClick = {
                                                     clipboardManager.setText(AnnotatedString(it.prompt))
                                                     toaster.show(
-                                                        message = "Prompt copied to clipboard",
+                                                        message = promptCopiedMsg,
                                                         type = ToastType.Success
                                                     )
                                                 },

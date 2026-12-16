@@ -15,6 +15,7 @@ import me.rerere.rikkahub.data.ai.MicroCompact
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalDate
@@ -59,10 +60,11 @@ fun createConversationTools(
                 execute = {
                     val limit = (it.jsonObject["limit"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 30)
                     val excluded = excludedConversationIdsProvider?.invoke().orEmpty()
-                    val recent = conversationRepo.getRecentConversations(
+                    val recent = conversationRepo.getRecentConversationSummaries(
                         assistantId = assistantId,
-                        limit = (limit + excluded.size).coerceAtMost(60),
-                    ).filterNot { conv -> conv.id in excluded }.take(limit)
+                        limit = limit,
+                        excludeIds = excluded,
+                    )
                     val payload = buildJsonArray {
                         recent.forEach { conversation ->
                             add(buildJsonObject {
@@ -313,9 +315,10 @@ internal fun createConversationHistoryToolWithLoader(
             return@Tool listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
         }
 
-        // List modes: "compacted" (original messages before full compaction) or "recent"
+        // List modes: "compacted" (original messages before full compaction) or "recent" (tail-sliced).
         val nodes = conversation.messageNodes
-        val selectedNodes = if (mode == "compacted") {
+        val isRecentMode = mode != "compacted"
+        val selectedNodes = if (!isRecentMode) {
             val beforeNodeId = obj["before_node_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                 ?: loadCompaction(targetConvId)
@@ -332,23 +335,55 @@ internal fun createConversationHistoryToolWithLoader(
         }
 
         val query = obj["query"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-        val filtered = if (query != null) {
-            selectedNodes.filter { node ->
-                renderMessageNodeFullText(node.currentMessage.parts).contains(query, ignoreCase = true)
-            }
-        } else {
-            selectedNodes
-        }
-
         val offset = (obj["offset"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
         val limit = (obj["limit"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 30)
-        val page = filtered.drop(offset).take(limit)
+
+        // Lazy traversal avoids rendering the entire multi-thousand-node history when only a small
+        // page is requested. For mode="recent", walk from the tail (newest) so offset=0, limit=1
+        // returns the latest node, then present the returned page in chronological order.
+        val sourceSequence = if (isRecentMode) {
+            selectedNodes.asReversed().asSequence()
+        } else {
+            selectedNodes.asSequence()
+        }
+        val renderedPairs = mutableListOf<Pair<MessageNode, String>>()
+        var skipped = 0
+        var hasMore = false
+        for (node in sourceSequence) {
+            if (query != null) {
+                val fullText = renderMessageNodeFullText(node.currentMessage.parts)
+                if (!fullText.contains(query, ignoreCase = true)) continue
+                if (skipped < offset) {
+                    skipped++
+                    continue
+                }
+                if (renderedPairs.size < limit) {
+                    renderedPairs.add(node to fullText)
+                } else {
+                    hasMore = true
+                    break
+                }
+            } else {
+                if (skipped < offset) {
+                    skipped++
+                    continue
+                }
+                if (renderedPairs.size < limit) {
+                    renderedPairs.add(node to renderMessageNodeFullText(node.currentMessage.parts))
+                } else {
+                    hasMore = true
+                    break
+                }
+            }
+        }
+        if (isRecentMode) {
+            renderedPairs.reverse()
+        }
         var remainingChars = maxChars
         val itemsJson = buildJsonArray {
-            for (node in page) {
+            for ((node, full) in renderedPairs) {
                 if (remainingChars <= 0) break
                 val msg = node.currentMessage
-                val full = renderMessageNodeFullText(msg.parts)
                 val clipped = if (full.length > remainingChars) {
                     full.take(remainingChars) + "\n...[truncated; call conversation_history(record_id=\"${node.id}\") for full text]"
                 } else {
@@ -366,10 +401,11 @@ internal fun createConversationHistoryToolWithLoader(
             put("status", "ok")
             put("mode", mode)
             put("conversation_id", targetConvId.toString())
-            put("total_matched_nodes", filtered.size)
+            put("order", "chronological")
+            put("sliced_from", if (isRecentMode) "tail" else "head")
             put("offset", offset)
             put("returned_count", itemsJson.size)
-            put("has_more", offset + itemsJson.size < filtered.size)
+            put("has_more", hasMore)
             put("messages", itemsJson)
         }
         listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))

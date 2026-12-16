@@ -137,7 +137,7 @@ fun SettingsSearchPage(vm: SettingVM = koinViewModel()) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         FilledTonalButton(onClick = ::openAiSetup) {
-                            Text("让 AI 配置助手帮你找并修改")
+                            Text(stringResource(R.string.settings_search_ai_setup_action))
                         }
                     }
                 } else {

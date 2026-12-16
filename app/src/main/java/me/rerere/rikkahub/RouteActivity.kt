@@ -381,8 +381,8 @@ class RouteActivity : ComponentActivity() {
                                 )
                             }
 
-                            entry<Screen.History> {
-                                HistoryPage()
+                            entry<Screen.History> { key ->
+                                HistoryPage(initialFilter = key.initialFilter)
                             }
 
                             entry<Screen.Favorite> {
@@ -726,7 +726,7 @@ sealed interface Screen : NavKey {
     data class ShareHandler(val text: String, val streamUri: String? = null) : Screen
 
     @Serializable
-    data object History : Screen
+    data class History(val initialFilter: String = "all") : Screen
 
     @Serializable
     data object Favorite : Screen

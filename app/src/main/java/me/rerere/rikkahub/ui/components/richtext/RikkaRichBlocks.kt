@@ -47,7 +47,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import me.rerere.rikkahub.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -734,7 +736,7 @@ private fun GlassArtifactFallbackPill(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "产物 #$artifactId",
+            text = stringResource(R.string.rich_block_artifact_id, artifactId),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -962,7 +964,7 @@ private fun GlassVideoArtifactCard(
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             Text(
-                text = artifact.title.ifBlank { "产物 #${artifact.id}" },
+                text = artifact.title.ifBlank { stringResource(R.string.rich_block_artifact_id, artifact.id) },
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -1037,7 +1039,7 @@ private fun GlassTextOrFileArtifactCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = artifact.title.ifBlank { "产物 #${artifact.id}" },
+                    text = artifact.title.ifBlank { stringResource(R.string.rich_block_artifact_id, artifact.id) },
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,

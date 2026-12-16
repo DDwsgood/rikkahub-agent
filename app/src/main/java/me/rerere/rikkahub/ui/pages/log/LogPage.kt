@@ -321,13 +321,14 @@ private fun RequestLogDetail(log: LogEntry.RequestLog) {
 
             log.requestBody?.let { body ->
                 item {
+                    val requestBodyLabel = stringResource(R.string.log_page_request_body)
                     HorizontalDivider()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Request Body",
+                            text = requestBodyLabel,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 8.dp)
@@ -336,7 +337,7 @@ private fun RequestLogDetail(log: LogEntry.RequestLog) {
                             onClick = {
                                 scope.launch {
                                     clipboard.setClipEntry(
-                                        ClipEntry(ClipData.newPlainText("Request Body", body))
+                                        ClipEntry(ClipData.newPlainText(requestBodyLabel, body))
                                     )
                                 }
                             }

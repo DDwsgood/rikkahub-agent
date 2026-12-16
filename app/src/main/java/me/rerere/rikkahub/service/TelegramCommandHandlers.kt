@@ -154,27 +154,30 @@ internal suspend fun TelegramBotService.handleResetCommand(chatId: Long) {
     // Otherwise the stuck turn keeps burning tokens even after /new — the user thinks
     // they got a clean slate while the model is still churning on the previous prompt.
     val existing = chatRepo.getByChatId(chatId)
+    activeGenerationJobsByChat.remove(chatId)?.cancel()
     if (existing != null) {
         runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
-            runCatching { chatService.stopGeneration(convId) }
-            // /new also drops the old conversation's "Allow for this chat" grants so
-            // a fresh conversation starts with a clean approval slate. "Always Allow"
-            // grants persist (they live in DataStore, scoped globally — the user
-            // revokes them via Settings → Tool approvals).
-            me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(convId)
-            // Drop the system-prompt addendum too; the next inbound message rebuilds
-            // it with the firstTurnOfChat hint set, matching a true fresh chat.
-            me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
-            // Drop the in-memory ChatService session entry so a straggler can't
-            // resurrect the conversation by writing back via getOrCreateSession.
-            chatService.dropSession(convId)
-            // Release any headless browser session held for this conv — browser_done no
-            // longer auto-releases (so sessions persist across LLM turns), so /new is
-            // the user's explicit close signal. Releases ~30 MB and unbinds the
-            // BrowserController so the next browser_open starts fresh.
-            runCatching {
-                me.rerere.rikkahub.browser.BrowserController.unbindHeadless(convId.toString())
-                me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(convId.toString())
+            if (convId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
+                runCatching { chatService.stopGeneration(convId) }
+                // /new also drops the old conversation's "Allow for this chat" grants so
+                // a fresh conversation starts with a clean approval slate. "Always Allow"
+                // grants persist (they live in DataStore, scoped globally — the user
+                // revokes them via Settings → Tool approvals).
+                me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(convId)
+                // Drop the system-prompt addendum too; the next inbound message rebuilds
+                // it with the firstTurnOfChat hint set, matching a true fresh chat.
+                me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
+                // Drop the in-memory ChatService session entry so a straggler can't
+                // resurrect the conversation by writing back via getOrCreateSession.
+                chatService.dropSession(convId)
+                // Release any headless browser session held for this conv — browser_done no
+                // longer auto-releases (so sessions persist across LLM turns), so /new is
+                // the user's explicit close signal. Releases ~30 MB and unbinds the
+                // BrowserController so the next browser_open starts fresh.
+                runCatching {
+                    me.rerere.rikkahub.browser.BrowserController.unbindHeadless(convId.toString())
+                    me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(convId.toString())
+                }
             }
         }
     }
@@ -207,7 +210,10 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
         try { client.sendMessage(chatId, "🛑 Could not resolve the conversation id. Try /new.") } catch (_: Throwable) {}
         return
     }
-    chatService.stopGeneration(convId)
+    activeGenerationJobsByChat.remove(chatId)?.cancel()
+    if (convId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
+        chatService.stopGeneration(convId)
+    }
     // ALSO cancel the handleLlmTurn coroutine if it's parked waiting for a new
     // generation that won't come (typical when /stop is sent during the gap between
     // approval iterations). Without this, the per-chat mutex stays held forever.
@@ -506,7 +512,10 @@ internal suspend fun TelegramBotService.hasInFlightApprovedTool(chatId: Long): B
 internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
     val mapping = chatRepo.getByChatId(chatId) ?: return
     val convId = runCatching { Uuid.parse(mapping.conversationId) }.getOrNull() ?: return
-    chatService.stopGeneration(convId)
+    activeGenerationJobsByChat.remove(chatId)?.cancel()
+    if (convId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
+        chatService.stopGeneration(convId)
+    }
     turnJobs.remove(chatId)?.let { runCatching { it.cancelAndJoin() } }
     cancelStaleApprovalKeyboards(chatId, reason = "auto-cancelled by new message")
     runCatching {

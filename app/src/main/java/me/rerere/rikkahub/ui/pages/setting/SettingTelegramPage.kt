@@ -250,9 +250,9 @@ fun SettingTelegramPage() {
                         },
                     )
                     item(
-                        headlineContent = { Text("直连主会话统一线程") },
+                        headlineContent = { Text(stringResource(R.string.setting_telegram_unified_title)) },
                         supportingContent = {
-                            Text("开启后，白名单内的 Telegram 聊天将汇入主会话共享上下文；手机端本地聊天不会自动推送到 Telegram，关闭后立即解绑主会话映射")
+                            Text(stringResource(R.string.setting_telegram_unified_desc))
                         },
                         trailingContent = {
                             Switch(

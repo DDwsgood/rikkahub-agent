@@ -95,10 +95,15 @@ fun ChatMessageNerdLine(
                         val miss = usage.promptTokens - hit
                         val rate = hit * 100 / usage.promptTokens
                         item(
-                            headlineContent = { Text("Prompt Cache") },
+                            headlineContent = { Text(stringResource(R.string.nerd_line_prompt_cache)) },
                             trailingContent = {
                                 Text(
-                                    text = "${hit.formatNumber()} hit / ${miss.formatNumber()} miss ($rate%)",
+                                    text = stringResource(
+                                        R.string.nerd_line_cache_detail,
+                                        hit.formatNumber(),
+                                        miss.formatNumber(),
+                                        rate,
+                                    ),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                 )
                             },
@@ -114,7 +119,7 @@ fun ChatMessageNerdLine(
                         },
                     )
                     item(
-                        headlineContent = { Text("Total Tokens") },
+                        headlineContent = { Text(stringResource(R.string.nerd_line_total_tokens)) },
                         trailingContent = {
                             Text(
                                 text = (usage.promptTokens + usage.completionTokens).formatNumber(),
@@ -201,8 +206,12 @@ fun ChatMessageNerdLine(
                                 val miss = usage.promptTokens - hit
                                 val rate = hit * 100 / usage.promptTokens
                                 Text(
-                                    text = "(${hit.formatNumber()} hit / " +
-                                        "${miss.formatNumber()} miss / $rate%)"
+                                    text = stringResource(
+                                        R.string.nerd_line_cache_inline,
+                                        hit.formatNumber(),
+                                        miss.formatNumber(),
+                                        rate,
+                                    )
                                 )
                             }
                         }

@@ -14,11 +14,13 @@ internal fun buildMemoryPrompt(memories: List<AssistantMemory>): String =
 
 internal suspend fun buildRecentChatsPrompt(
     assistant: Assistant,
-    conversationRepo: ConversationRepository
+    conversationRepo: ConversationRepository,
+    excludeIds: Set<kotlin.uuid.Uuid> = emptySet(),
 ): String {
-    val recentConversations = conversationRepo.getRecentConversations(
+    val recentConversations = conversationRepo.getRecentConversationSummaries(
         assistantId = assistant.id,
         limit = 10,
+        excludeIds = excludeIds,
     )
     if (recentConversations.isNotEmpty()) {
         return buildString {

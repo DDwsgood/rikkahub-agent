@@ -23,6 +23,7 @@ data class ShadowCompactionCandidate(
     val sourceEndNodeId: Uuid,
     val tailStartNodeId: Uuid?,
     val sourceTokenEstimate: Int,
+    val sourceFingerprint: String? = null,
 )
 
 /**
@@ -53,6 +54,36 @@ object ShadowCompactor {
         "^```(?:json)?\\s*(.*?)\\s*```$",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
     )
+
+    private val SHADOW_FP_HEADER_REGEX = Regex("^<!--shadow_fp:([0-9a-f]{16,64})-->\\n?")
+
+    /**
+     * Deterministic fingerprint over every `(node.id, currentMessage.id)` from index 0 through
+     * [sourceEndIndex] inclusive. Used to reject stale shadow checkpoints after any mid-prefix
+     * deletion, edit, or branch switch (P1-06).
+     */
+    fun computePrefixFingerprint(nodes: List<MessageNode>, sourceEndIndex: Int): String? {
+        if (sourceEndIndex !in nodes.indices) return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for (i in 0..sourceEndIndex) {
+            val node = nodes[i]
+            digest.update(node.id.toString().toByteArray(Charsets.UTF_8))
+            digest.update(':'.code.toByte())
+            digest.update(node.currentMessage.id.toString().toByteArray(Charsets.UTF_8))
+            digest.update('\n'.code.toByte())
+        }
+        return digest.digest().take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun encodeSummaryWithFingerprint(summary: String, fingerprint: String?): String =
+        if (!fingerprint.isNullOrBlank()) "<!--shadow_fp:$fingerprint-->\n$summary" else summary
+
+    private fun extractFingerprintAndSummary(rawPendingSummary: String): Pair<String?, String> {
+        val match = SHADOW_FP_HEADER_REGEX.find(rawPendingSummary) ?: return null to rawPendingSummary
+        val fp = match.groupValues[1]
+        val body = rawPendingSummary.removeRange(match.range).trimStart('\n')
+        return fp to body
+    }
 
     /**
      * Builds the structured 5-section session memory compaction prompt plus optional
@@ -207,12 +238,21 @@ object ShadowCompactor {
         val swapTriggerTokens = (contextLength.toLong() * swapPercent / 100L).coerceAtLeast(1L)
         if (estimatedTokens.toLong() < swapTriggerTokens) return null
 
-        val pendingSummary = compaction.pendingSummary?.takeIf { it.isNotBlank() } ?: return null
+        val rawPendingSummary = compaction.pendingSummary?.takeIf { it.isNotBlank() } ?: return null
+        val (expectedFingerprint, pendingSummary) = extractFingerprintAndSummary(rawPendingSummary)
+        if (pendingSummary.isBlank()) return null
         val pendingSourceEndNodeId = compaction.pendingSourceEndNodeId ?: return null
 
         val nodes = conversation.messageNodes
         val sourceEndIndex = nodes.indexOfFirst { it.id == pendingSourceEndNodeId }
         if (sourceEndIndex < 0) return null
+
+        // P1-06: Reject stale shadow candidates if ANY node in 0..sourceEndIndex was edited,
+        // deleted, or branch-switched after the shadow summary was computed.
+        if (expectedFingerprint != null) {
+            val currentFingerprint = computePrefixFingerprint(nodes, sourceEndIndex)
+            if (currentFingerprint != expectedFingerprint) return null
+        }
 
         // Refuse to regress behind an already-active compaction that covers a longer prefix.
         if (compaction.hasActiveSummary) {
@@ -264,9 +304,13 @@ object ShadowCompactor {
         candidate: ShadowCompactionCandidate,
         summaryModelId: Uuid,
     ): ConversationCompaction {
+        val encodedPendingSummary = encodeSummaryWithFingerprint(
+            summary = candidate.summary,
+            fingerprint = candidate.sourceFingerprint,
+        )
         if (existing != null) {
             return existing.copy(
-                pendingSummary = candidate.summary,
+                pendingSummary = encodedPendingSummary,
                 pendingSourceEndNodeId = candidate.sourceEndNodeId,
                 pendingTailStartNodeId = candidate.tailStartNodeId,
                 pendingSourceTokenEstimate = candidate.sourceTokenEstimate,
@@ -282,7 +326,7 @@ object ShadowCompactor {
             sourceTokenEstimate = 0,
             createdAt = Instant.now(),
             microCompactWatermarkNodeId = null,
-            pendingSummary = candidate.summary,
+            pendingSummary = encodedPendingSummary,
             pendingSourceEndNodeId = candidate.sourceEndNodeId,
             pendingTailStartNodeId = candidate.tailStartNodeId,
             pendingSourceTokenEstimate = candidate.sourceTokenEstimate,

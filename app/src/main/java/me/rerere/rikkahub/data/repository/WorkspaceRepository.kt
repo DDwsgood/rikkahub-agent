@@ -387,6 +387,7 @@ class WorkspaceRepository(
         val rootfsReady: Boolean,
         val installedTools: List<String>,
         val missingTools: List<String>,
+        val manualOnlyMissingTools: List<String> = emptyList(),
     )
 
     suspend fun probeCoreTools(id: String): CoreToolsProbeResult = withContext(Dispatchers.IO) {
@@ -394,6 +395,7 @@ class WorkspaceRepository(
             rootfsReady = false,
             installedTools = emptyList(),
             missingTools = CORE_PROBE_BINARIES,
+            manualOnlyMissingTools = MANUAL_ONLY_PROBE_BINARIES,
         )
         val hasRootfs = manager.hasRootfs(workspace.root)
         if (!hasRootfs) {
@@ -401,28 +403,38 @@ class WorkspaceRepository(
                 rootfsReady = false,
                 installedTools = emptyList(),
                 missingTools = CORE_PROBE_BINARIES,
+                manualOnlyMissingTools = MANUAL_ONLY_PROBE_BINARIES,
             )
         }
         val linuxDir = manager.linuxDir(workspace.root)
         val searchDirs = listOf("bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin")
         val installed = mutableListOf<String>()
-        val missing = mutableListOf<String>()
+        val autoMissing = mutableListOf<String>()
+        val manualMissing = mutableListOf<String>()
         for (bin in CORE_PROBE_BINARIES) {
             val found = searchDirs.any { rel ->
                 java.io.File(linuxDir, "$rel/$bin").exists()
             }
-            if (found) installed += bin else missing += bin
+            if (found) {
+                installed += bin
+            } else if (bin in MANUAL_ONLY_PROBE_BINARIES) {
+                manualMissing += bin
+            } else {
+                autoMissing += bin
+            }
         }
         CoreToolsProbeResult(
             rootfsReady = true,
             installedTools = installed,
-            missingTools = missing,
+            missingTools = autoMissing + manualMissing,
+            manualOnlyMissingTools = manualMissing,
         )
     }
 
     /**
-     * P1-17: Non-destructively installs missing core utilities inside an already-ready Alpine PRoot
-     * rootfs via `apk add`, preserving user packages and `/workspace` files.
+     * P1-17: Non-destructively installs missing auto-installable core utilities inside an
+     * already-ready Alpine PRoot rootfs via `apk add`, preserving user packages and `/workspace`
+     * files, and honestly reporting any manual-only tools (such as `uv`).
      */
     suspend fun installMissingToolchain(id: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -440,13 +452,22 @@ class WorkspaceRepository(
                 if ("node" in probe.missingTools) add("nodejs")
                 if ("python3" in probe.missingTools) add("python3")
             }
-            if (apkPackages.isEmpty()) return@runCatching "常用工具均已就绪"
+            if (apkPackages.isEmpty()) {
+                return@runCatching if (probe.manualOnlyMissingTools.isNotEmpty()) {
+                    "可自动补齐的核心工具均已就绪；以下工具需在终端手动安装：${probe.manualOnlyMissingTools.joinToString(", ")}"
+                } else {
+                    "常用工具均已就绪"
+                }
+            }
             val cmd = "apk update && apk add --no-cache ${apkPackages.joinToString(" ")}"
             val res = executeCommand(id = id, command = cmd, cwd = "", timeoutMillis = 240_000L)
             if (res.exitCode != 0) {
                 error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(300)}")
             }
-            "已补齐工具：${apkPackages.joinToString(", ")}"
+            val manualSuffix = if (probe.manualOnlyMissingTools.isNotEmpty()) {
+                "；另需手动安装：${probe.manualOnlyMissingTools.joinToString(", ")}"
+            } else ""
+            "已补齐工具：${apkPackages.joinToString(", ")}$manualSuffix"
         }
     }
 
@@ -496,7 +517,14 @@ class WorkspaceRepository(
             throw CancellationException("Core rootfs install cancelled").also { it.initCause(e) }
         } catch (e: Throwable) {
             Log.e(TAG, "installCoreRootfs failed: workspace=${workspace.id}, arch=$arch", e)
-            updateShellState(workspace, WorkspaceShellStatus.BROKEN.name)
+            // P1-15: If download/hash/staging failed BEFORE modifying an intact existing rootfs,
+            // keep READY instead of falsely marking a working environment BROKEN.
+            val fallbackStatus = if (manager.hasRootfs(workspace.root)) {
+                WorkspaceShellStatus.READY.name
+            } else {
+                WorkspaceShellStatus.BROKEN.name
+            }
+            updateShellState(workspace, fallbackStatus)
             throw e
         }
     }
@@ -531,7 +559,12 @@ class WorkspaceRepository(
             throw CancellationException("Rootfs install cancelled").also { it.initCause(e) }
         } catch (e: Throwable) {
             Log.e(TAG, "installRootfs failed: workspace=${workspace.id}, root=${workspace.root}, url=$url", e)
-            updateShellState(workspace, WorkspaceShellStatus.BROKEN.name)
+            val fallbackStatus = if (manager.hasRootfs(workspace.root)) {
+                WorkspaceShellStatus.READY.name
+            } else {
+                WorkspaceShellStatus.BROKEN.name
+            }
+            updateShellState(workspace, fallbackStatus)
             throw e
         }
     }
@@ -962,6 +995,7 @@ class WorkspaceRepository(
         private val CORE_PROBE_BINARIES = listOf(
             "sh", "bash", "rg", "fd", "jq", "git", "ssh", "curl", "zip", "node", "python3", "uv",
         )
+        private val MANUAL_ONLY_PROBE_BINARIES = listOf("uv")
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
 

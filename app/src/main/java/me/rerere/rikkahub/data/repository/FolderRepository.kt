@@ -13,6 +13,11 @@ class FolderRepository(
     private val folderDAO: FolderDAO,
     private val conversationDAO: ConversationDAO,
 ) {
+    fun getAllFolders(): Flow<List<Folder>> {
+        return folderDAO.getAllFolders()
+            .map { list -> list.map { it.toFolder() } }
+    }
+
     fun getFoldersOfAssistant(assistantId: Uuid): Flow<List<Folder>> {
         return folderDAO.getFoldersOfAssistant(assistantId.toString())
             .map { list -> list.map { it.toFolder() } }

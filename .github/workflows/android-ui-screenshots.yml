@@ -70,9 +70,9 @@ jobs:
           print(f"Total device tests: {len(cases)}")
           shots = sorted(Path('bot-emulator-screenshots').glob('*.png'))
           print("Captured screenshots:", [(s.name, s.stat().st_size) for s in shots])
-          assert len(cases) >= 2, f"Expected >=2 instrumented test cases, got {len(cases)}"
+          assert len(cases) >= 3, f"Expected >=3 instrumented test cases, got {len(cases)}"
           assert all(c.find('skipped') is None and c.find('failure') is None and c.find('error') is None for c in cases)
-          assert len(shots) >= 10, f"Expected >=10 real emulator screenshots, got {len(shots)}"
+          assert len(shots) >= 12, f"Expected >=12 real emulator screenshots, got {len(shots)}"
           PY
 
       - name: Upload Android Emulator Bot UI screenshots & test reports

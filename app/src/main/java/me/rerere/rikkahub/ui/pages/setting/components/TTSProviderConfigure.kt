@@ -639,8 +639,8 @@ private fun QwenTTSConfiguration(
     val sampleRates = listOf(8000, 16000, 22050, 24000, 44100, 48000)
 
     FormItem(
-        label = { Text("Sample Rate") },
-        description = { Text("Audio sample rate in Hz") }
+        label = { Text(stringResource(R.string.setting_tts_configure_sample_rate)) },
+        description = { Text(stringResource(R.string.setting_tts_configure_sample_rate_desc)) }
     ) {
         SelectTextField(
             value = setting.sampleRate.toString(),

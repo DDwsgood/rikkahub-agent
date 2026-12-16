@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -165,6 +167,24 @@ suspend fun <T> awaitWithPausableTimeout(
 }
 
 /**
+ * Suspends until BOTH the conversation's active generation job has become `null` AND no
+ * escalation / per-tool approval wait is currently paused for the task.
+ *
+ * This prevents premature task finalization when a background tool pauses for human approval:
+ * the initial generation job exits while `isPausedFlow` is `true`, stays paused across multiple
+ * sequential tool approvals, and only satisfies `job == null && !isPaused` once the final
+ * approval continuation job finishes with zero remaining pending approvals.
+ */
+suspend fun awaitGenerationAndApprovalsIdle(
+    generationJobFlow: Flow<Job?>,
+    isPausedFlow: Flow<Boolean>,
+) {
+    combine(generationJobFlow, isPausedFlow) { job, isPaused ->
+        job == null && !isPaused
+    }.first { it }
+}
+
+/**
  * Coordinates Suspend-Route-Resume escalations for isolated Task Sessions.
  *
  * When a running worker invokes `task_ask_clarification` or `task_request_capability`, the
@@ -220,12 +240,12 @@ class TaskEscalationCoordinator(
         answeredByParent: Boolean,
         expectedEscalationId: String? = null,
     ): Boolean {
-        val pending = _pendingEscalations.value[taskConversationId]
-        if (pending != null && pending.kind != KIND_CLARIFICATION) return false
-        if (pending != null && expectedEscalationId != null && pending.id != expectedEscalationId) return false
+        val pending = _pendingEscalations.value[taskConversationId] ?: return false
+        if (pending.kind != KIND_CLARIFICATION) return false
+        if (expectedEscalationId != null && pending.id != expectedEscalationId) return false
         // Server-side enforcement (P1-08): when the worker explicitly requested a direct user
         // decision (canParentAnswer == false), Main Bot cannot hijack or auto-answer on the user's behalf.
-        if (answeredByParent && pending != null && !pending.canParentAnswer) return false
+        if (answeredByParent && !pending.canParentAnswer) return false
         val deferred = deferreds[taskConversationId] ?: return false
         val resolution = EscalationResolution.Answered(
             answer = answer,
@@ -235,7 +255,7 @@ class TaskEscalationCoordinator(
         if (completed) {
             deferreds.remove(taskConversationId, deferred)
             _pendingEscalations.update { current ->
-                if (pending == null || current[taskConversationId]?.id == pending.id) {
+                if (current[taskConversationId]?.id == pending.id) {
                     current - taskConversationId
                 } else {
                     current
@@ -247,9 +267,9 @@ class TaskEscalationCoordinator(
 
     /**
      * Registers a real per-tool execution approval wait for a background Task Session.
-     * Pauses [isPausedFlow] (so [awaitWithPausableTimeout] stops counting active execution time),
-     * persists [TaskSessionStatus.AWAITING_APPROVAL] in Room, and exposes an actionable approval
-     * card in Main Bot & Task Detail.
+     * Updates the in-memory [pendingEscalations] state immediately so [isPausedFlow] becomes `true`
+     * before the current generation job exits, persists [TaskSessionStatus.AWAITING_APPROVAL] in
+     * Room, and exposes an actionable approval card in Main Bot & Task Detail.
      */
     suspend fun registerToolApprovalWait(
         taskConversationId: Uuid,
@@ -268,6 +288,9 @@ class TaskEscalationCoordinator(
             toolArgsPreview = argsPreview.take(400),
             createdAtMs = System.currentTimeMillis(),
         )
+        // Update live state FIRST so isPausedFlow turns true synchronously before the
+        // generation job finishes and sets _generationJob = null.
+        _pendingEscalations.update { it + (taskConversationId to escalation) }
         runCatching {
             taskSessionRepo.setPendingEscalation(
                 conversationId = taskConversationId,
@@ -277,7 +300,32 @@ class TaskEscalationCoordinator(
         }.onFailure { err ->
             logSafe { Log.w(ESCALATION_TAG, "failed to persist tool approval wait for $taskConversationId", err) }
         }
-        _pendingEscalations.update { it + (taskConversationId to escalation) }
+    }
+
+    /**
+     * Atomically advances a pending tool-approval wait to the next pending tool in the same turn
+     * (keeping [isPausedFlow] continuously `true` with zero gap), or clears it when [nextToolCallId]
+     * is null and restores [TaskSessionStatus.RUNNING] in Room.
+     */
+    suspend fun replaceOrClearToolApprovalWait(
+        taskConversationId: Uuid,
+        resolvedToolCallId: String,
+        nextToolCallId: String? = null,
+        nextToolName: String? = null,
+        nextArgsPreview: String = "",
+        nextReason: String = "",
+    ) {
+        if (nextToolCallId != null && nextToolName != null) {
+            registerToolApprovalWait(
+                taskConversationId = taskConversationId,
+                toolCallId = nextToolCallId,
+                toolName = nextToolName,
+                argsPreview = nextArgsPreview,
+                reason = nextReason,
+            )
+            return
+        }
+        clearToolApprovalWait(taskConversationId, resolvedToolCallId)
     }
 
     /** Clears a pending per-tool approval wait and restores [TaskSessionStatus.RUNNING] in Room. */
@@ -287,7 +335,8 @@ class TaskEscalationCoordinator(
     ) {
         val expectedId = "tool_$toolCallId"
         _pendingEscalations.update { current ->
-            if (current[taskConversationId]?.id == expectedId) {
+            val active = current[taskConversationId]
+            if (active != null && (active.id == expectedId || active.kind == KIND_TOOL_APPROVAL)) {
                 current - taskConversationId
             } else {
                 current
@@ -296,7 +345,7 @@ class TaskEscalationCoordinator(
         runCatching {
             val existing = taskSessionRepo.getById(taskConversationId)
             if (existing != null && existing.status == TaskSessionStatus.AWAITING_APPROVAL &&
-                existing.pendingEscalation?.id == expectedId
+                existing.pendingEscalation?.let { it.id == expectedId || it.kind == KIND_TOOL_APPROVAL } == true
             ) {
                 taskSessionRepo.setPendingEscalation(
                     conversationId = taskConversationId,
@@ -314,9 +363,13 @@ class TaskEscalationCoordinator(
         approved: Boolean,
         grantGlobally: Boolean = false,
         note: String? = null,
+        expectedEscalationId: String? = null,
+        expectedPack: CapabilityPack? = null,
     ): Boolean {
-        val pending = _pendingEscalations.value[taskConversationId]
-        if (pending != null && pending.kind != KIND_CAPABILITY_REQUEST) return false
+        val pending = _pendingEscalations.value[taskConversationId] ?: return false
+        if (pending.kind != KIND_CAPABILITY_REQUEST) return false
+        if (expectedEscalationId != null && pending.id != expectedEscalationId) return false
+        if (expectedPack != null && pending.requestedPack != expectedPack) return false
         val deferred = deferreds[taskConversationId] ?: return false
         val resolution = EscalationResolution.CapabilityDecision(
             approved = approved,
@@ -327,7 +380,7 @@ class TaskEscalationCoordinator(
         if (completed) {
             deferreds.remove(taskConversationId, deferred)
             _pendingEscalations.update { current ->
-                if (pending == null || current[taskConversationId]?.id == pending.id) {
+                if (current[taskConversationId]?.id == pending.id) {
                     current - taskConversationId
                 } else {
                     current

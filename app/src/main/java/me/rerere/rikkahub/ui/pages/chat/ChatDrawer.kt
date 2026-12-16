@@ -251,7 +251,7 @@ fun ChatDrawerContent(
                                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
                                 ) {
                                     Text(
-                                        text = "主会话",
+                                        text = stringResource(R.string.bot_main_session_badge),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -260,9 +260,9 @@ fun ChatDrawerContent(
                             }
                             Text(
                                 text = when {
-                                    activeTasks.isNotEmpty() -> "${activeTasks.size} 个后台任务运行中"
+                                    activeTasks.isNotEmpty() -> stringResource(R.string.drawer_active_tasks_running, activeTasks.size)
                                     !currentModelName.isNullOrBlank() -> currentModelName
-                                    else -> "暂无运行中的任务"
+                                    else -> stringResource(R.string.drawer_no_running_tasks)
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -299,11 +299,11 @@ fun ChatDrawerContent(
             ) {
                 DrawerStatusCapsule(
                     modifier = Modifier.weight(1f),
-                    title = "工作区",
+                    title = stringResource(R.string.drawer_capsule_workspace),
                     subtitle = when {
-                        boundWorkspace == null -> "未绑定"
-                        workspaceReady -> "就绪"
-                        else -> "待配置"
+                        boundWorkspace == null -> stringResource(R.string.drawer_capsule_unbound)
+                        workspaceReady -> stringResource(R.string.drawer_capsule_ready)
+                        else -> stringResource(R.string.drawer_capsule_setup_needed)
                     },
                     dotColor = if (workspaceReady) Color(0xFF22C55E) else Color(0xFFF59E0B),
                     onClick = {
@@ -313,8 +313,8 @@ fun ChatDrawerContent(
                 )
                 DrawerStatusCapsule(
                     modifier = Modifier.weight(1f),
-                    title = "长期记忆",
-                    subtitle = "$memoryCount 条",
+                    title = stringResource(R.string.drawer_capsule_memory),
+                    subtitle = stringResource(R.string.bot_count_items, memoryCount),
                     dotColor = MaterialTheme.colorScheme.primary,
                     onClick = {
                         onCloseDrawer()
@@ -323,11 +323,11 @@ fun ChatDrawerContent(
                 )
                 DrawerStatusCapsule(
                     modifier = Modifier.weight(1f),
-                    title = "能力权限",
+                    title = stringResource(R.string.drawer_capsule_capabilities),
                     subtitle = when (permissionMode) {
-                        ChatPermissionMode.AUTO_REVIEW -> "智能托管"
-                        ChatPermissionMode.MANUAL -> "逐步确认"
-                        ChatPermissionMode.FULL_ACCESS -> "完全放行"
+                        ChatPermissionMode.AUTO_REVIEW -> stringResource(R.string.bot_trust_mode_auto_review)
+                        ChatPermissionMode.MANUAL -> stringResource(R.string.bot_trust_mode_manual)
+                        ChatPermissionMode.FULL_ACCESS -> stringResource(R.string.bot_trust_mode_full_access)
                     },
                     dotColor = when (permissionMode) {
                         ChatPermissionMode.AUTO_REVIEW -> Color(0xFF3B82F6)
@@ -373,7 +373,7 @@ fun ChatDrawerContent(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "待你处理 (${awaitingTasks.size})",
+                                text = stringResource(R.string.drawer_awaiting_you, awaitingTasks.size),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -381,7 +381,7 @@ fun ChatDrawerContent(
                             Text(
                                 text = topTask.pendingEscalation?.question?.takeIf { it.isNotBlank() }
                                     ?: topTask.pendingEscalation?.blockingReason?.takeIf { it.isNotBlank() }
-                                    ?: topTask.title.ifBlank { "后台任务等待你的决策或授权" },
+                                    ?: topTask.title.ifBlank { stringResource(R.string.drawer_awaiting_fallback) },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.9f),
                                 maxLines = 1,
@@ -408,9 +408,9 @@ fun ChatDrawerContent(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 val tabs = listOf(
-                    "进行中" to activeTasks.size,
-                    "全部任务" to allTasks.size,
-                    "例行/定时" to (scheduledJobs.size + workflows.size),
+                    stringResource(R.string.drawer_tab_active) to activeTasks.size,
+                    stringResource(R.string.drawer_tab_recent) to allTasks.size,
+                    stringResource(R.string.drawer_tab_routines) to (scheduledJobs.size + workflows.size),
                 )
                 tabs.forEachIndexed { idx, (label, count) ->
                     val selected = selectedTab == idx
@@ -442,6 +442,7 @@ fun ChatDrawerContent(
                 }
             }
 
+            val scheduleToggleErrorMsg = stringResource(R.string.drawer_toggle_schedule_failed)
             // Task Feed Content Area
             LazyColumn(
                 modifier = Modifier
@@ -455,8 +456,8 @@ fun ChatDrawerContent(
                         if (activeTasks.isEmpty()) {
                             item("empty_active") {
                                 DrawerEmptyState(
-                                    title = "暂无运行中的任务",
-                                    subtitle = "直接向主脑发消息，复杂任务会自动隔离派发到这里跟踪进度。",
+                                    title = stringResource(R.string.drawer_no_running_tasks),
+                                    subtitle = stringResource(R.string.drawer_empty_active_subtitle),
                                 )
                             }
                         } else {
@@ -478,8 +479,8 @@ fun ChatDrawerContent(
                         if (allTasks.isEmpty()) {
                             item("empty_all") {
                                 DrawerEmptyState(
-                                    title = "还没有历史任务记录",
-                                    subtitle = "主脑派发、定时任务和工作流的执行记录都会归档在此。",
+                                    title = stringResource(R.string.drawer_empty_all_title),
+                                    subtitle = stringResource(R.string.drawer_empty_all_subtitle),
                                 )
                             }
                         } else {
@@ -507,15 +508,15 @@ fun ChatDrawerContent(
                         if (scheduledJobs.isEmpty() && workflows.isEmpty()) {
                             item("empty_routines") {
                                 DrawerEmptyState(
-                                    title = "未配置定时或工作流",
-                                    subtitle = "可直接对主脑说“每天早上8点帮我汇总新闻”快速创建例行任务。",
+                                    title = stringResource(R.string.drawer_empty_routines_title),
+                                    subtitle = stringResource(R.string.drawer_empty_routines_subtitle),
                                 )
                             }
                         } else {
                             if (scheduledJobs.isNotEmpty()) {
                                 item("hdr_jobs") {
                                     Text(
-                                        text = "定时任务 (${scheduledJobs.size})",
+                                        text = stringResource(R.string.setting_routines_scheduled_jobs_header, scheduledJobs.size),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -526,7 +527,7 @@ fun ChatDrawerContent(
                                         job = job,
                                         onToggle = { enabled ->
                                             drawerVm.toggleScheduledJob(job, enabled) {
-                                                toaster.show("更新定时调度失败，请前往例行页重试", type = ToastType.Error)
+                                                toaster.show(scheduleToggleErrorMsg, type = ToastType.Error)
                                             }
                                         },
                                         onClick = {
@@ -539,7 +540,7 @@ fun ChatDrawerContent(
                             if (workflows.isNotEmpty()) {
                                 item("hdr_wf") {
                                     Text(
-                                        text = "事件工作流 (${workflows.size})",
+                                        text = stringResource(R.string.setting_routines_workflows_header, workflows.size),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
@@ -565,14 +566,15 @@ fun ChatDrawerContent(
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("管理全部例行与工作流")
+                                Text(stringResource(R.string.drawer_manage_all_routines))
                             }
                         }
                     }
                 }
             }
 
-            // 5. Collapsible Scratchpad ("临时独立对话") Fallback Section
+            val scratchpadDefaultTitle = stringResource(R.string.bot_scratchpad_title)
+            // 5. Collapsible Scratchpad Fallback Section
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -593,14 +595,14 @@ fun ChatDrawerContent(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            text = "临时独立对话 (${scratchpads.size})",
+                            text = stringResource(R.string.drawer_scratchpads_header, scratchpads.size),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                         )
                         Surface(
                             onClick = {
-                                drawerVm.createScratchpad { newId ->
+                                drawerVm.createScratchpad(defaultTitle = scratchpadDefaultTitle) { newId ->
                                     onCloseDrawer()
                                     navigateToChatPage(navController, newId)
                                 }
@@ -619,7 +621,7 @@ fun ChatDrawerContent(
                                     modifier = Modifier.size(13.dp),
                                 )
                                 Text(
-                                    text = "新建",
+                                    text = stringResource(R.string.drawer_scratchpad_new),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Medium,
                                 )
@@ -635,7 +637,7 @@ fun ChatDrawerContent(
                         ) {
                             if (scratchpads.isEmpty()) {
                                 Text(
-                                    text = "不写入主脑记忆的一次性草稿会话",
+                                    text = stringResource(R.string.drawer_scratchpad_empty),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
@@ -663,7 +665,7 @@ fun ChatDrawerContent(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
                                         Text(
-                                            text = pad.title.ifBlank { "临时对话" },
+                                            text = pad.title.ifBlank { scratchpadDefaultTitle },
                                             style = MaterialTheme.typography.bodySmall,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -676,7 +678,7 @@ fun ChatDrawerContent(
                                             ) {
                                                 Icon(
                                                     imageVector = HugeIcons.MoreVertical,
-                                                    contentDescription = "更多操作",
+                                                    contentDescription = stringResource(R.string.drawer_more_actions),
                                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.size(16.dp),
                                                 )
@@ -686,7 +688,7 @@ fun ChatDrawerContent(
                                                 onDismissRequest = { padMenuExpanded = false },
                                             ) {
                                                 DropdownMenuItem(
-                                                    text = { Text("打开对话") },
+                                                    text = { Text(stringResource(R.string.drawer_open_chat)) },
                                                     onClick = {
                                                         padMenuExpanded = false
                                                         onCloseDrawer()
@@ -696,7 +698,7 @@ fun ChatDrawerContent(
                                                 DropdownMenuItem(
                                                     text = {
                                                         Text(
-                                                            "删除",
+                                                            stringResource(R.string.delete),
                                                             color = MaterialTheme.colorScheme.error,
                                                         )
                                                     },
@@ -721,11 +723,11 @@ fun ChatDrawerContent(
                                     TextButton(
                                         onClick = {
                                             onCloseDrawer()
-                                            navController.navigate(Screen.History)
+                                            navController.navigate(Screen.History(initialFilter = "scratchpad"))
                                         },
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text("查看全部 ${scratchpads.size} 条临时对话")
+                                        Text(stringResource(R.string.drawer_view_all_scratchpads, scratchpads.size))
                                     }
                                 }
                             }
@@ -746,8 +748,8 @@ fun ChatDrawerContent(
             ) {
                 DrawerAction(
                     icon = { Icon(HugeIcons.Package, null) },
-                    label = { Text("Skills") },
-                    contentDescription = "Skills",
+                    label = { Text(stringResource(R.string.assistant_extensions_page_tab_skills)) },
+                    contentDescription = stringResource(R.string.assistant_extensions_page_tab_skills),
                     onClick = {
                         onCloseDrawer()
                         navController.navigate(Screen.Skills)
@@ -777,7 +779,7 @@ fun ChatDrawerContent(
                     contentDescription = stringResource(R.string.chat_page_history),
                     onClick = {
                         onCloseDrawer()
-                        navController.navigate(Screen.History)
+                        navController.navigate(Screen.History())
                     },
                 )
                 DrawerAction(
@@ -798,7 +800,7 @@ fun ChatDrawerContent(
         var text by remember(target.id) { mutableStateOf(target.title) }
         AlertDialog(
             onDismissRequest = { drawerVm.dismissRenameConversation() },
-            title = { Text("重命名对话") },
+            title = { Text(stringResource(R.string.drawer_rename_chat_title)) },
             text = {
                 OutlinedTextField(
                     value = text,
@@ -824,13 +826,26 @@ fun ChatDrawerContent(
         val isScratchpad = target.sessionKind == me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD
         AlertDialog(
             onDismissRequest = { deleteConfirmTarget = null },
-            title = { Text(if (isScratchpad) "删除临时对话？" else "删除任务记录？") },
+            title = {
+                Text(
+                    stringResource(
+                        if (isScratchpad) R.string.drawer_delete_scratchpad_title
+                        else R.string.drawer_delete_task_title
+                    )
+                )
+            },
             text = {
                 Text(
                     if (isScratchpad) {
-                        "将永久删除「${target.title.ifBlank { "临时对话" }}」及其聊天记录，操作不可恢复。"
+                        stringResource(
+                            R.string.drawer_delete_scratchpad_body,
+                            target.title.ifBlank { stringResource(R.string.bot_scratchpad_title) },
+                        )
                     } else {
-                        "将永久删除任务「${target.title.ifBlank { "未命名任务" }}」及其执行过程和产物，操作不可恢复。"
+                        stringResource(
+                            R.string.drawer_delete_task_body,
+                            target.title.ifBlank { stringResource(R.string.bot_unnamed_task) },
+                        )
                     }
                 )
             },
@@ -841,7 +856,7 @@ fun ChatDrawerContent(
                         drawerVm.deleteTaskSession(target.conversationId)
                     },
                 ) {
-                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.drawer_confirm_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
@@ -919,26 +934,26 @@ private fun DrawerTaskRow(
         TaskSessionStatus.CANCELLED -> Color(0xFF94A3B8)
     }
     val statusLabel = when (task.status) {
-        TaskSessionStatus.QUEUED -> "排队"
-        TaskSessionStatus.RUNNING -> "执行中"
-        TaskSessionStatus.AWAITING_USER -> "待回复"
-        TaskSessionStatus.AWAITING_APPROVAL -> "待审批"
-        TaskSessionStatus.SUCCEEDED -> "已完成"
-        TaskSessionStatus.FAILED -> "失败"
-        TaskSessionStatus.CANCELLED -> "已取消"
+        TaskSessionStatus.QUEUED -> stringResource(R.string.bot_task_status_queued_short)
+        TaskSessionStatus.RUNNING -> stringResource(R.string.bot_task_status_running)
+        TaskSessionStatus.AWAITING_USER -> stringResource(R.string.bot_task_status_awaiting_user)
+        TaskSessionStatus.AWAITING_APPROVAL -> stringResource(R.string.bot_task_status_awaiting_approval_short)
+        TaskSessionStatus.SUCCEEDED -> stringResource(R.string.bot_task_status_succeeded)
+        TaskSessionStatus.FAILED -> stringResource(R.string.bot_task_status_failed_short)
+        TaskSessionStatus.CANCELLED -> stringResource(R.string.bot_task_status_cancelled_alt)
     }
     val tierLabel = when (task.modelTier) {
-        ModelTier.FAST -> "Fast"
-        ModelTier.BALANCED -> "Bal"
-        ModelTier.DEEP -> "Deep"
-        ModelTier.CUSTOM -> "Custom"
+        ModelTier.FAST -> stringResource(R.string.setting_sub_agents_tier_fast_short)
+        ModelTier.BALANCED -> stringResource(R.string.setting_model_tier_main_badge)
+        ModelTier.DEEP -> stringResource(R.string.setting_sub_agents_tier_deep_short)
+        ModelTier.CUSTOM -> stringResource(R.string.setting_sub_agents_tier_custom_short)
     }
     val triggerLabel = when (task.triggerSource) {
-        TaskTriggerSource.USER_DISPATCH -> "主脑"
-        TaskTriggerSource.CRON -> "定时"
-        TaskTriggerSource.WORKFLOW -> "工作流"
+        TaskTriggerSource.USER_DISPATCH -> stringResource(R.string.bot_trigger_user_dispatch_short)
+        TaskTriggerSource.CRON -> stringResource(R.string.bot_trigger_cron_short)
+        TaskTriggerSource.WORKFLOW -> stringResource(R.string.bot_trigger_workflow)
         TaskTriggerSource.TELEGRAM -> "TG"
-        TaskTriggerSource.EXTERNAL -> "外部"
+        TaskTriggerSource.EXTERNAL -> stringResource(R.string.bot_trigger_external_short)
     }
     val timeStr = remember(task.updatedAtMs) {
         SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(task.updatedAtMs))
@@ -969,7 +984,7 @@ private fun DrawerTaskRow(
                         .background(statusColor),
                 )
                 Text(
-                    text = task.title.ifBlank { "未命名任务" },
+                    text = task.title.ifBlank { stringResource(R.string.bot_unnamed_task) },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -994,7 +1009,7 @@ private fun DrawerTaskRow(
                     ) {
                         Icon(
                             imageVector = HugeIcons.MoreVertical,
-                            contentDescription = "任务操作",
+                            contentDescription = stringResource(R.string.drawer_task_actions),
                             modifier = Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1004,7 +1019,7 @@ private fun DrawerTaskRow(
                         onDismissRequest = { menuExpanded = false },
                     ) {
                         DropdownMenuItem(
-                            text = { Text("查看详情") },
+                            text = { Text(stringResource(R.string.drawer_view_details)) },
                             onClick = {
                                 menuExpanded = false
                                 onClick()
@@ -1013,7 +1028,10 @@ private fun DrawerTaskRow(
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    text = if (task.status.isTerminal) "删除记录" else "停止任务",
+                                    text = stringResource(
+                                        if (task.status.isTerminal) R.string.drawer_delete_record
+                                        else R.string.drawer_stop_task
+                                    ),
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             },
@@ -1048,7 +1066,13 @@ private fun DrawerTaskRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "$statusLabel · $triggerLabel · ${task.tripCount}/${task.maxTrips}步",
+                    text = stringResource(
+                        R.string.drawer_task_meta_line,
+                        statusLabel,
+                        triggerLabel,
+                        task.tripCount,
+                        task.maxTrips,
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                     color = statusColor,
                 )
@@ -1142,8 +1166,8 @@ private fun DrawerWorkflowRow(
                 )
                 Text(
                     text = loaded.entity.description?.takeIf { it.isNotBlank() }
-                        ?: loaded.entity.lastRunStatus?.let { "上次状态: $it" }
-                        ?: "事件驱动工作流",
+                        ?: loaded.entity.lastRunStatus?.let { stringResource(R.string.drawer_workflow_last_status, it) }
+                        ?: stringResource(R.string.drawer_workflow_default_desc),
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

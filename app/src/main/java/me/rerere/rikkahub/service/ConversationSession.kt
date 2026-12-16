@@ -40,6 +40,23 @@ class ConversationSession(
     var submittingMessage: QueuedMessage? = null
         internal set
 
+    /** Per-turn channel context & system addendum (scoped to the active turn, never leaked across turns). */
+    @Volatile
+    var activeTurnOrigin: ChatService.TurnOrigin = ChatService.TurnOrigin.APP
+        internal set
+
+    @Volatile
+    var activeTurnTelegramChatId: Long? = null
+        internal set
+
+    @Volatile
+    var activeTurnReplyToMessageId: Long? = null
+        internal set
+
+    @Volatile
+    var activeTurnAddendum: String? = null
+        internal set
+
     /**
      * Explicit hydration marker: `false` until this session has been loaded from Room or
      * explicitly created via `initializeConversation`/`saveConversation`. Prevents cold-session

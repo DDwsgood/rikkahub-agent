@@ -55,6 +55,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +84,7 @@ import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.hugeicons.stroke.Zap
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
 import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
@@ -162,13 +165,16 @@ fun BotCompactTaskStrip(
 
     val summaryText = when {
         hasAwaiting && activeTasks.size > awaitingCount ->
-            "${awaitingCount} 项待确认 · ${activeTasks.size} 个后台任务运行中"
+            stringResource(R.string.bot_strip_awaiting_and_running, awaitingCount, activeTasks.size)
         hasAwaiting ->
-            "${awaitingCount} 项后台任务等待你的确认或授权"
+            stringResource(R.string.bot_strip_awaiting_only, awaitingCount)
         activeTasks.size == 1 ->
-            "任务执行中：${activeTasks.first().title.ifBlank { "后台任务" }}"
+            stringResource(
+                R.string.bot_strip_single_running,
+                activeTasks.first().title.ifBlank { stringResource(R.string.bot_background_task) },
+            )
         else ->
-            "${activeTasks.size} 个后台任务正在执行"
+            stringResource(R.string.bot_strip_multi_running, activeTasks.size)
     }
 
     Surface(
@@ -211,7 +217,9 @@ fun BotCompactTaskStrip(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = if (hasAwaiting) "去处理" else "查看",
+                text = stringResource(
+                    if (hasAwaiting) R.string.bot_strip_action_handle else R.string.bot_strip_action_view,
+                ),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = contentColor,
@@ -238,7 +246,9 @@ fun BotCompactTaskStrip(
                     .padding(bottom = 24.dp),
             ) {
                 Text(
-                    text = if (hasAwaiting) "待处理与运行中的任务" else "运行中的后台任务",
+                    text = stringResource(
+                        if (hasAwaiting) R.string.bot_sheet_title_awaiting else R.string.bot_sheet_title_running,
+                    ),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -270,6 +280,7 @@ fun BotLiveTaskBanner(
     val settingsStore = koinInject<SettingsStore>()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val activeTasks by taskSessionRepo.observeActiveTasks()
@@ -303,7 +314,7 @@ fun BotLiveTaskBanner(
     ) {
         escalationEntries.forEach { (taskId, escalation) ->
             val taskTitle = tasksById[taskId]?.title?.ifBlank { null }
-                ?: "任务 #${taskId.toString().take(8)}"
+                ?: stringResource(R.string.bot_task_id_fallback, taskId.toString().take(8))
 
             ActionEscalationCard(
                 taskId = taskId,
@@ -329,7 +340,10 @@ fun BotLiveTaskBanner(
                                     taskSessionEngine.steerTask(taskId, cleaned)
                                 }
                             }
-                            toaster.show("已回复任务：$taskTitle", type = ToastType.Success)
+                            toaster.show(
+                                context.getString(R.string.bot_toast_replied_task, taskTitle),
+                                type = ToastType.Success,
+                            )
                         }
                     }
                 },
@@ -344,44 +358,22 @@ fun BotLiveTaskBanner(
                                 grantGlobally -> "granted_globally_by_user"
                                 else -> "granted_once_by_user"
                             },
+                            expectedEscalationId = escalation.id,
+                            expectedPack = escalation.requestedPack,
                         )
                         if (!resolvedLive) {
-                            // Fallback for persisted escalations after process restart.
-                            val requestedPack = escalation.requestedPack
-                            runCatching {
-                                if (approved && requestedPack != null) {
-                                    if (grantGlobally) {
-                                        settingsStore.update { current ->
-                                            current.copy(
-                                                enabledCapabilityPacks = current.enabledCapabilityPacks + requestedPack,
-                                            )
-                                        }
-                                    }
-                                    val existing = taskSessionRepo.getById(taskId)
-                                    val updatedPacks = (existing?.grantedPacks.orEmpty()) + requestedPack
-                                    taskSessionRepo.updateGrantedPacks(taskId, updatedPacks)
-                                    taskSessionRepo.setPendingEscalation(
-                                        conversationId = taskId,
-                                        status = TaskSessionStatus.RUNNING,
-                                        escalation = null,
-                                    )
-                                    taskSessionEngine.steerTask(
-                                        taskId,
-                                        "Capability pack '${requestedPack.wire}' has been granted. Please continue.",
-                                    )
-                                } else {
-                                    taskSessionRepo.setPendingEscalation(
-                                        conversationId = taskId,
-                                        status = TaskSessionStatus.CANCELLED,
-                                        escalation = null,
-                                    )
-                                }
-                            }
+                            // P1-12: Never fall back to mutating global packs or task status on a
+                            // stale/expired card — refresh state and inform the user honestly.
+                            toaster.show(
+                                context.getString(R.string.bot_toast_escalation_expired),
+                                type = ToastType.Warning,
+                            )
+                            return@launch
                         }
                         val toastText = when {
-                            !approved -> "已拒绝能力授权"
-                            grantGlobally -> "已全局开启并继续任务"
-                            else -> "已仅本次授权并继续任务"
+                            !approved -> context.getString(R.string.bot_toast_capability_denied)
+                            grantGlobally -> context.getString(R.string.bot_toast_capability_global_continue)
+                            else -> context.getString(R.string.bot_toast_capability_once_continue)
                         }
                         toaster.show(
                             toastText,
@@ -396,12 +388,16 @@ fun BotLiveTaskBanner(
                             conversationId = taskId,
                             toolCallId = toolCallId,
                             approved = approved,
-                            reason = if (approved) "" else "用户拒绝执行工具",
+                            reason = if (approved) "" else context.getString(R.string.bot_toast_tool_denied_reason),
                             scope = approvalScope,
                             toolName = escalation.toolName,
                         )
                         toaster.show(
-                            if (approved) "已允许执行 ${escalation.toolName.orEmpty()}" else "已拒绝执行工具",
+                            if (approved) {
+                                context.getString(R.string.bot_toast_tool_allowed, escalation.toolName.orEmpty())
+                            } else {
+                                context.getString(R.string.bot_toast_tool_denied)
+                            },
                             type = if (approved) ToastType.Success else ToastType.Warning,
                         )
                     }
@@ -414,7 +410,10 @@ fun BotLiveTaskBanner(
                         if (browserState.isVisibleForConversation(targetId)) {
                             browserTakeoverConversationId = targetId
                         } else {
-                            toaster.show("当前任务尚未打开浏览器标签页", type = ToastType.Warning)
+                            toaster.show(
+                                context.getString(R.string.bot_toast_no_browser_tab),
+                                type = ToastType.Warning,
+                            )
                         }
                     }
                 } else {
@@ -435,8 +434,18 @@ fun BotLiveTaskBanner(
                     onSteerClick = { steerTarget = task },
                     onCancelClick = {
                         scope.launch {
-                            taskSessionEngine.cancelTask(task.conversationId)
-                            toaster.show("已停止任务：${task.title}", type = ToastType.Warning)
+                            val stopped = taskSessionEngine.cancelTask(task.conversationId)
+                            if (stopped) {
+                                toaster.show(
+                                    context.getString(R.string.bot_toast_task_stopped_named, task.title),
+                                    type = ToastType.Warning,
+                                )
+                            } else {
+                                toaster.show(
+                                    context.getString(R.string.bot_toast_task_cannot_stop),
+                                    type = ToastType.Warning,
+                                )
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -454,8 +463,18 @@ fun BotLiveTaskBanner(
                             onSteerClick = { steerTarget = task },
                             onCancelClick = {
                                 scope.launch {
-                                    taskSessionEngine.cancelTask(task.conversationId)
-                                    toaster.show("已停止任务：${task.title}", type = ToastType.Warning)
+                                    val stopped = taskSessionEngine.cancelTask(task.conversationId)
+                                    if (stopped) {
+                                        toaster.show(
+                                            context.getString(R.string.bot_toast_task_stopped_named, task.title),
+                                            type = ToastType.Warning,
+                                        )
+                                    } else {
+                                        toaster.show(
+                                            context.getString(R.string.bot_toast_task_cannot_stop),
+                                            type = ToastType.Warning,
+                                        )
+                                    }
                                 }
                             },
                             modifier = Modifier.width(304.dp),
@@ -468,16 +487,22 @@ fun BotLiveTaskBanner(
 
     steerTarget?.let { target ->
         SteerTaskDialog(
-            taskTitle = target.title.ifBlank { "后台任务" },
+            taskTitle = target.title.ifBlank { stringResource(R.string.bot_background_task) },
             onDismiss = { steerTarget = null },
             onSubmit = { text ->
                 steerTarget = null
                 scope.launch {
                     val sent = taskSessionEngine.steerTask(target.conversationId, text)
                     if (sent) {
-                        toaster.show("已发送纠偏指令", type = ToastType.Success)
+                        toaster.show(
+                            context.getString(R.string.bot_toast_steer_sent),
+                            type = ToastType.Success,
+                        )
                     } else {
-                        toaster.show("任务当前不可接收指令", type = ToastType.Warning)
+                        toaster.show(
+                            context.getString(R.string.bot_toast_steer_unavailable),
+                            type = ToastType.Warning,
+                        )
                     }
                 }
             },
@@ -569,11 +594,13 @@ fun ActionEscalationCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = when {
-                                isToolApproval -> "需要确认执行操作"
-                                isCapability -> "需要能力授权"
-                                else -> "任务等待你的确认"
-                            },
+                            text = stringResource(
+                                when {
+                                    isToolApproval -> R.string.bot_escalation_title_tool
+                                    isCapability -> R.string.bot_escalation_title_capability
+                                    else -> R.string.bot_escalation_title_question
+                                },
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = accentColor,
@@ -643,7 +670,7 @@ fun ActionEscalationCard(
 
             if (!escalation.targetScope.isNullOrBlank()) {
                 Text(
-                    text = "作用范围：${escalation.targetScope}",
+                    text = stringResource(R.string.bot_escalation_target_scope, escalation.targetScope),
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -656,7 +683,10 @@ fun ActionEscalationCard(
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
                 ) {
                     Text(
-                        text = "缺少系统权限：${escalation.missingSystemPermission}",
+                        text = stringResource(
+                            R.string.bot_escalation_missing_permission,
+                            escalation.missingSystemPermission,
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -677,7 +707,7 @@ fun ActionEscalationCard(
                         enabled = onResolveToolApproval != null,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("仅本次允许", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.bot_approval_allow_once), style = MaterialTheme.typography.labelMedium)
                     }
                     FilledTonalButton(
                         onClick = {
@@ -686,7 +716,7 @@ fun ActionEscalationCard(
                         enabled = onResolveToolApproval != null,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("本任务内允许", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.bot_approval_allow_task), style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
                         onClick = {
@@ -698,7 +728,7 @@ fun ActionEscalationCard(
                             contentColor = MaterialTheme.colorScheme.error,
                         ),
                     ) {
-                        Text("拒绝", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.bot_approval_deny), style = MaterialTheme.typography.labelMedium)
                     }
                 }
             } else if (isCapability) {
@@ -711,7 +741,7 @@ fun ActionEscalationCard(
                         CapabilityPackPill(pack = requestedPack, highlightHighRisk = true)
                         if (requestedPack in CapabilityPack.HIGH_RISK) {
                             Text(
-                                text = "高权限能力",
+                                text = stringResource(R.string.bot_escalation_high_risk_label),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
                                 fontWeight = FontWeight.Medium,
@@ -730,13 +760,13 @@ fun ActionEscalationCard(
                         onClick = { onResolveCapability(true, false) },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("仅本次授权", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.bot_approval_grant_once), style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
                         onClick = { confirmGlobalGrant = true },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("全局开启", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.bot_approval_enable_globally), style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
                         onClick = { onResolveCapability(false, false) },
@@ -745,7 +775,7 @@ fun ActionEscalationCard(
                             contentColor = MaterialTheme.colorScheme.error,
                         ),
                     ) {
-                        Text("拒绝", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.bot_approval_deny), style = MaterialTheme.typography.labelMedium)
                     }
                     if (requestedPack == CapabilityPack.BROWSER_INTERACT && onTakeoverBrowser != null) {
                         OutlinedButton(
@@ -758,7 +788,7 @@ fun ActionEscalationCard(
                                 modifier = Modifier.size(15.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("接管浏览器", style = MaterialTheme.typography.labelMedium)
+                            Text(stringResource(R.string.bot_escalation_takeover_browser), style = MaterialTheme.typography.labelMedium)
                         }
                     }
                     if (onOpenCapabilitiesSettings != null) {
@@ -772,7 +802,7 @@ fun ActionEscalationCard(
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("权限设置", style = MaterialTheme.typography.labelMedium)
+                            Text(stringResource(R.string.bot_escalation_permission_settings), style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -809,10 +839,13 @@ fun ActionEscalationCard(
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         placeholder = {
+                            val suggested = escalation.suggestedDefault?.takeIf { it.isNotBlank() }
                             Text(
-                                text = escalation.suggestedDefault?.takeIf { it.isNotBlank() }
-                                    ?.let { "自定义回复（建议：$it）" }
-                                    ?: "输入自定义回复...",
+                                text = if (suggested != null) {
+                                    stringResource(R.string.bot_escalation_custom_reply_suggested, suggested)
+                                } else {
+                                    stringResource(R.string.bot_escalation_custom_reply_placeholder)
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -833,7 +866,7 @@ fun ActionEscalationCard(
                     ) {
                         Icon(
                             imageVector = HugeIcons.ArrowUp02,
-                            contentDescription = "发送回复",
+                            contentDescription = stringResource(R.string.bot_escalation_send_reply),
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -843,12 +876,13 @@ fun ActionEscalationCard(
     }
 
     if (confirmGlobalGrant) {
-        val packLabel = escalation.requestedPack?.displayLabel() ?: "该能力"
+        val packLabel = escalation.requestedPack?.displayLabel()
+            ?: stringResource(R.string.bot_escalation_capability_fallback)
         AlertDialog(
             onDismissRequest = { confirmGlobalGrant = false },
-            title = { Text("确认全局开启「$packLabel」？") },
+            title = { Text(stringResource(R.string.bot_escalation_confirm_global_title, packLabel)) },
             text = {
-                Text("全局开启后，后续派发的后台任务均可直接申请并使用该能力，无需每次授权。若仅希望放行当前任务，建议点击“仅本次授权”。")
+                Text(stringResource(R.string.bot_escalation_confirm_global_body))
             },
             confirmButton = {
                 Button(
@@ -857,12 +891,12 @@ fun ActionEscalationCard(
                         onResolveCapability(true, true)
                     },
                 ) {
-                    Text("确认全局开启")
+                    Text(stringResource(R.string.bot_escalation_confirm_global_button))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmGlobalGrant = false }) {
-                    Text("取消")
+                    Text(stringResource(R.string.cancel))
                 }
             },
         )
@@ -933,7 +967,9 @@ fun InlineTaskCard(
                     )
                 }
                 Text(
-                    text = task.title.ifBlank { "后台任务 #${task.conversationId.toString().take(6)}" },
+                    text = task.title.ifBlank {
+                        stringResource(R.string.bot_bg_task_id_fallback, task.conversationId.toString().take(6))
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -948,11 +984,13 @@ fun InlineTaskCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val statusLabel = task.status.displayLabel()
+                val stepsText = stringResource(R.string.bot_task_steps_ratio, task.tripCount, task.maxTrips)
                 Text(
                     text = buildString {
-                        append(task.status.displayLabel())
+                        append(statusLabel)
                         append(" · ")
-                        append("${task.tripCount}/${task.maxTrips} 步")
+                        append(stepsText)
                         if (totalTokens > 0L) {
                             append(" · ")
                             append(formatTokenCount(totalTokens))
@@ -985,7 +1023,7 @@ fun InlineTaskCard(
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                             Text(
-                                text = "纠偏",
+                                text = stringResource(R.string.bot_task_steer_button),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 fontWeight = FontWeight.Medium,
@@ -1001,7 +1039,7 @@ fun InlineTaskCard(
                     ) {
                         Icon(
                             imageVector = HugeIcons.StopCircle,
-                            contentDescription = "停止任务",
+                            contentDescription = stringResource(R.string.drawer_stop_task),
                             tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(18.dp),
                         )
@@ -1021,11 +1059,11 @@ internal fun SteerTaskDialog(
     var input by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("向任务发送纠偏指令") },
+        title = { Text(stringResource(R.string.bot_steer_dialog_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "目标任务：$taskTitle",
+                    text = stringResource(R.string.bot_steer_dialog_target, taskTitle),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
@@ -1037,7 +1075,7 @@ internal fun SteerTaskDialog(
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     maxLines = 5,
-                    placeholder = { Text("例如：改用更简洁的格式，或跳过某一步骤...") },
+                    placeholder = { Text(stringResource(R.string.bot_steer_dialog_placeholder)) },
                 )
             }
         },
@@ -1049,12 +1087,12 @@ internal fun SteerTaskDialog(
                 },
                 enabled = input.isNotBlank(),
             ) {
-                Text("注入指令")
+                Text(stringResource(R.string.bot_steer_dialog_submit))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.cancel))
             }
         },
     )
@@ -1147,45 +1185,50 @@ internal fun taskStatusColor(status: TaskSessionStatus): Color {
     }
 }
 
+@Composable
 internal fun ModelTier.shortLabel(): String = when (this) {
-    ModelTier.FAST -> "Fast"
-    ModelTier.BALANCED -> "Bal"
-    ModelTier.DEEP -> "Deep"
-    ModelTier.CUSTOM -> "Custom"
+    ModelTier.FAST -> stringResource(R.string.setting_sub_agents_tier_fast_short)
+    ModelTier.BALANCED -> stringResource(R.string.setting_sub_agents_tier_balanced_short)
+    ModelTier.DEEP -> stringResource(R.string.setting_sub_agents_tier_deep_short)
+    ModelTier.CUSTOM -> stringResource(R.string.setting_sub_agents_tier_custom_short)
 }
 
+@Composable
 internal fun TaskSessionStatus.displayLabel(): String = when (this) {
-    TaskSessionStatus.QUEUED -> "排队中"
-    TaskSessionStatus.RUNNING -> "执行中"
-    TaskSessionStatus.AWAITING_USER -> "待回复"
-    TaskSessionStatus.AWAITING_APPROVAL -> "待授权"
-    TaskSessionStatus.SUCCEEDED -> "已完成"
-    TaskSessionStatus.FAILED -> "已失败"
-    TaskSessionStatus.CANCELLED -> "已停止"
+    TaskSessionStatus.QUEUED -> stringResource(R.string.bot_task_status_queued)
+    TaskSessionStatus.RUNNING -> stringResource(R.string.bot_task_status_running)
+    TaskSessionStatus.AWAITING_USER -> stringResource(R.string.bot_task_status_awaiting_user)
+    TaskSessionStatus.AWAITING_APPROVAL -> stringResource(R.string.bot_task_status_awaiting_approval)
+    TaskSessionStatus.SUCCEEDED -> stringResource(R.string.bot_task_status_succeeded)
+    TaskSessionStatus.FAILED -> stringResource(R.string.bot_task_status_failed)
+    TaskSessionStatus.CANCELLED -> stringResource(R.string.bot_task_status_cancelled)
 }
 
+@Composable
 internal fun TaskTriggerSource.displayLabel(): String = when (this) {
-    TaskTriggerSource.USER_DISPATCH -> "主脑派发"
-    TaskTriggerSource.CRON -> "定时任务"
-    TaskTriggerSource.WORKFLOW -> "工作流"
+    TaskTriggerSource.USER_DISPATCH -> stringResource(R.string.bot_trigger_user_dispatch)
+    TaskTriggerSource.CRON -> stringResource(R.string.bot_trigger_cron)
+    TaskTriggerSource.WORKFLOW -> stringResource(R.string.bot_trigger_workflow)
     TaskTriggerSource.TELEGRAM -> "Telegram"
-    TaskTriggerSource.EXTERNAL -> "外部触发"
+    TaskTriggerSource.EXTERNAL -> stringResource(R.string.bot_trigger_external)
 }
 
+@Composable
 internal fun CapabilityPack.displayLabel(): String = when (this) {
-    CapabilityPack.WORKSPACE -> "沙箱工作区"
-    CapabilityPack.BROWSER_INTERACT -> "浏览器交互"
-    CapabilityPack.PHONE_DAILY -> "日常手机工具"
-    CapabilityPack.SCREEN_AUTO -> "屏幕与键盘控制"
-    CapabilityPack.PRIVACY_EXTERNAL -> "隐私与外部通道"
+    CapabilityPack.WORKSPACE -> stringResource(R.string.bot_pack_workspace_label)
+    CapabilityPack.BROWSER_INTERACT -> stringResource(R.string.bot_pack_browser_label)
+    CapabilityPack.PHONE_DAILY -> stringResource(R.string.bot_pack_phone_label)
+    CapabilityPack.SCREEN_AUTO -> stringResource(R.string.bot_pack_screen_label)
+    CapabilityPack.PRIVACY_EXTERNAL -> stringResource(R.string.bot_pack_privacy_label)
 }
 
+@Composable
 internal fun CapabilityPack.descriptionText(): String = when (this) {
-    CapabilityPack.WORKSPACE -> "独立 PRoot Linux 沙箱（/workspace），支持脚本、代码、文件构建与数据处理"
-    CapabilityPack.BROWSER_INTERACT -> "共享登录态的浏览器点击、输入、表单提交与 JS 执行（支持随时人工接管）"
-    CapabilityPack.PHONE_DAILY -> "SDCard/SAF 文件、内嵌 Termux、通知管理、应用启动、剪贴板与系统控制"
-    CapabilityPack.SCREEN_AUTO -> "无障碍屏幕节点读取、点击滑动操作与代理输入法键盘控制"
-    CapabilityPack.PRIVACY_EXTERNAL -> "通讯录、短信、通话记录、位置、相机录音以及 Telegram / MCP 外部通道"
+    CapabilityPack.WORKSPACE -> stringResource(R.string.bot_pack_workspace_desc)
+    CapabilityPack.BROWSER_INTERACT -> stringResource(R.string.bot_pack_browser_desc)
+    CapabilityPack.PHONE_DAILY -> stringResource(R.string.bot_pack_phone_desc)
+    CapabilityPack.SCREEN_AUTO -> stringResource(R.string.bot_pack_screen_desc)
+    CapabilityPack.PRIVACY_EXTERNAL -> stringResource(R.string.bot_pack_privacy_desc)
 }
 
 internal fun CapabilityPack.icon(): ImageVector = when (this) {
@@ -1196,20 +1239,22 @@ internal fun CapabilityPack.icon(): ImageVector = when (this) {
     CapabilityPack.PRIVACY_EXTERNAL -> HugeIcons.McpServer
 }
 
+@Composable
 internal fun MemoryCategory.displayLabel(): String = when (this) {
-    MemoryCategory.PREFERENCES -> "偏好"
-    MemoryCategory.PROJECTS -> "项目"
-    MemoryCategory.ROUTINES -> "习惯"
-    MemoryCategory.DECISIONS -> "决策"
+    MemoryCategory.PREFERENCES -> stringResource(R.string.bot_memory_cat_preferences)
+    MemoryCategory.PROJECTS -> stringResource(R.string.bot_memory_cat_projects)
+    MemoryCategory.ROUTINES -> stringResource(R.string.bot_memory_cat_routines)
+    MemoryCategory.DECISIONS -> stringResource(R.string.bot_memory_cat_decisions)
 }
 
+@Composable
 internal fun ArtifactType.displayLabel(): String = when (this) {
-    ArtifactType.IMAGE -> "图片"
-    ArtifactType.VIDEO -> "视频"
-    ArtifactType.URL -> "链接"
-    ArtifactType.TEXT -> "文本"
-    ArtifactType.FILE -> "文件"
-    ArtifactType.RIKKA_UI -> "交互卡片"
+    ArtifactType.IMAGE -> stringResource(R.string.bot_artifact_type_image)
+    ArtifactType.VIDEO -> stringResource(R.string.bot_artifact_type_video)
+    ArtifactType.URL -> stringResource(R.string.bot_artifact_type_url)
+    ArtifactType.TEXT -> stringResource(R.string.bot_artifact_type_text)
+    ArtifactType.FILE -> stringResource(R.string.bot_artifact_type_file)
+    ArtifactType.RIKKA_UI -> stringResource(R.string.bot_artifact_type_rikka_ui)
 }
 
 internal fun ArtifactType.icon(): ImageVector = when (this) {

@@ -525,8 +525,7 @@ object CapabilityPackCatalog {
             LocalToolOption.ExternalStorage in set ||
             LocalToolOption.Termux in set ||
             LocalToolOption.Notification in set ||
-            LocalToolOption.NotificationListener in set ||
-            LocalToolOption.Nfc in set
+            LocalToolOption.NotificationListener in set
         ) {
             result += CapabilityPack.PHONE_DAILY
         }
@@ -562,8 +561,11 @@ object CapabilityPackCatalog {
         if (overrideModelId != null) {
             validOrNull(overrideModelId)?.let { return it }
         }
-        val activeAssistantModelId = runCatching { settings.getCurrentAssistant().chatModelId }.getOrNull()
-        val mainFallback = validOrNull(activeAssistantModelId) ?: validOrNull(settings.chatModelId)
+        val pinnedMainAssistantModelId = settings.assistants
+            .firstOrNull { it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID }
+            ?.chatModelId
+            ?: runCatching { settings.getCurrentAssistant().chatModelId }.getOrNull()
+        val mainFallback = validOrNull(pinnedMainAssistantModelId) ?: validOrNull(settings.chatModelId)
         return when (tier) {
             ModelTier.FAST -> validOrNull(settings.fastModelId) ?: mainFallback
             ModelTier.DEEP -> validOrNull(settings.deepModelId) ?: mainFallback

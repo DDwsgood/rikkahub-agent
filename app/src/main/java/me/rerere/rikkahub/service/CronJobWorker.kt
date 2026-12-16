@@ -197,6 +197,38 @@ internal fun isCronRunActiveInCurrentProcess(runId: String): Boolean =
     CronJobRunningTracker.isRunActive(runId)
 
 /**
+ * P1-08: Process-scoped live cancellation registry for active CronJobWorker runs (both LLM-mode
+ * and direct-mode) keyed by their `task_sessions.conversation_id`. Registered with
+ * [me.rerere.rikkahub.data.bot.TaskExecutionRegistry.registerCronCanceller] so Stop controls in
+ * Main Bot / Task Detail genuinely terminate running scheduled executions.
+ */
+object ActiveCronRunRegistry {
+    private data class Handle(
+        val job: Job?,
+        val onCancel: () -> Unit,
+    )
+
+    private val active = ConcurrentHashMap<Uuid, Handle>()
+
+    fun register(taskId: Uuid, job: Job?, onCancel: () -> Unit = {}) {
+        active[taskId] = Handle(job = job, onCancel = onCancel)
+    }
+
+    fun unregister(taskId: Uuid) {
+        active.remove(taskId)
+    }
+
+    fun isControllable(taskId: Uuid): Boolean = active.containsKey(taskId)
+
+    fun cancel(taskId: Uuid): Boolean {
+        val handle = active.remove(taskId) ?: return false
+        runCatching { handle.onCancel() }
+        handle.job?.cancel(CancellationException("Cron task cancelled by user"))
+        return true
+    }
+}
+
+/**
  * Decides whether a completed scheduled LLM run should post a proactive briefing note
  * into [MAIN_BOT_CONVERSATION_ID].
  *
@@ -266,6 +298,9 @@ class CronJobWorker(
     private val chatService: ChatService by inject()
     private val conversationRepo: ConversationRepository by inject()
     private val taskSessionRepo: TaskSessionRepository by inject()
+    private val taskSessionEngine: me.rerere.rikkahub.data.bot.TaskSessionEngine by inject()
+    private val escalationCoordinator: me.rerere.rikkahub.data.bot.TaskEscalationCoordinator by inject()
+    private val toolApprovalPreferences: me.rerere.rikkahub.data.preferences.ToolApprovalPreferences by inject()
     private val settingsStore: SettingsStore by inject()
     private val localTools: LocalTools by inject()
     private val directRunner: DirectModeActionRunner by inject()
@@ -907,25 +942,60 @@ class CronJobWorker(
             .onFailure { Log.w(TAG, "runLlm: failed to insert running TaskSession for ${job.id}", it) }
 
         chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
-        HeadlessConversations.mark(conv.id)
+        // P1-09: Respect user permission mode for scheduled runs. In MANUAL mode, require real
+        // per-tool approval (markBrowserHeadless + pause-aware approval wait) instead of blindly
+        // auto-approving. In AUTO_REVIEW / FULL_ACCESS, unattended schedules stay pre-authorized
+        // within their conservative capability pack scope.
+        val isManualMode = runCatching {
+            toolApprovalPreferences.currentPermissionMode() ==
+                me.rerere.rikkahub.data.preferences.ChatPermissionMode.MANUAL
+        }.getOrDefault(false)
+        if (isManualMode) {
+            HeadlessConversations.markBrowserHeadless(conv.id)
+        } else {
+            HeadlessConversations.mark(conv.id)
+        }
+        var activeTurnJob: Job? = null
+        ActiveCronRunRegistry.register(
+            taskId = conv.id,
+            job = kotlinx.coroutines.currentCoroutineContext()[Job],
+            onCancel = {
+                escalationCoordinator.cancelAllForTask(conv.id, "cron_cancelled")
+                activeTurnJob?.cancel(CancellationException("Cron task cancelled by user"))
+            },
+        )
         try {
             val turn = chatService.startMessageTurn(
                 conversationId = conv.id,
                 content = listOf(UIMessagePart.Text(prompt)),
                 origin = ChatService.TurnOrigin.CRON,
             )
+            activeTurnJob = turn.job
             val result = awaitLlmTurn(turn)
-            val doneAtMs = System.currentTimeMillis()
-            // P1-14: Reload latest persisted TaskSession so live progress counters (tripCount/tokens)
-            // and explicit `task_report(status="failed")` are preserved instead of overwritten.
+            if (isManualMode) {
+                me.rerere.rikkahub.data.bot.awaitWithPausableTimeout(
+                    timeoutMs = 10L * 60L * 1_000L,
+                    isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
+                ) {
+                    me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdle(
+                        generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
+                        isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
+                    )
+                }
+            }
+            // P1-09: Consume structured `task_report` from TaskSessionEngine (avoiding memory leaks
+            // AND honoring explicit `task_report(status="failed")` even when LLM generation itself succeeded).
+            val submittedReport = taskSessionEngine.consumeTaskReport(conv.id)
             val latestSession = runCatching { taskSessionRepo.getById(conv.id) }.getOrNull() ?: runningSession
-            val reportedFailed = latestSession.status == TaskSessionStatus.FAILED
+            val reportedFailed = submittedReport?.status == TaskSessionStatus.FAILED ||
+                latestSession.status == TaskSessionStatus.FAILED
             return if (result.success && !reportedFailed) {
                 val replyText = extractLlmAssistantReply(conv.id)
-                val conciseSummary = latestSession.summary?.takeIf { it.isNotBlank() }
+                val conciseSummary = submittedReport?.summary?.takeIf { it.isNotBlank() }
+                    ?: latestSession.summary?.takeIf { it.isNotBlank() }
                     ?: replyText.ifBlank { "定时任务已完成" }.take(1000)
                 runCatching {
-                    taskSessionRepo.markFinished(conv.id, TaskSessionStatus.SUCCEEDED, conciseSummary)
+                    taskSessionRepo.markFinished(conv.id, TaskSessionStatus.SUCCEEDED, conciseSummary.take(1000))
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize succeeded TaskSession for ${job.id}", it) }
                 maybePostCronBriefingToMainBot(
                     jobName = job.name,
@@ -935,7 +1005,9 @@ class CronJobWorker(
                 Triple("success", null, conv.id)
             } else {
                 val errMsg = if (reportedFailed) {
-                    latestSession.summary?.takeIf { it.isNotBlank() } ?: "任务主动报告失败"
+                    submittedReport?.summary?.takeIf { it.isNotBlank() }
+                        ?: latestSession.summary?.takeIf { it.isNotBlank() }
+                        ?: "任务主动报告失败"
                 } else {
                     result.errorMessage ?: "llm send failed"
                 }
@@ -951,6 +1023,8 @@ class CronJobWorker(
             }
         } catch (c: CancellationException) {
             withContext(NonCancellable) {
+                escalationCoordinator.cancelAllForTask(conv.id, "cron_cancelled")
+                runCatching { chatService.stopGeneration(conv.id) }
                 runCatching {
                     taskSessionRepo.markFinished(conv.id, TaskSessionStatus.CANCELLED, "定时任务已取消")
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize cancelled TaskSession for ${job.id}", it) }
@@ -968,6 +1042,8 @@ class CronJobWorker(
             )
             return Triple("failed", errMsg, conv.id)
         } finally {
+            ActiveCronRunRegistry.unregister(conv.id)
+            taskSessionEngine.consumeTaskReport(conv.id)
             HeadlessConversations.unmark(conv.id)
         }
     }
@@ -1066,11 +1142,24 @@ class CronJobWorker(
                 isHeadless = true,
             ),
         )
-        val seq = directRunner.run(parsed, tools)
-        val finalStatus = if (seq.finalOutcome == "success") TaskSessionStatus.SUCCEEDED else TaskSessionStatus.FAILED
-        val directSummary = (seq.stepSummaries.joinToString("\n").ifBlank { seq.errorMessage ?: "直接模式执行完成" }).take(1000)
-        runCatching { taskSessionRepo.markFinished(directTaskId, finalStatus, directSummary) }
-        return Triple(seq.finalOutcome, seq.errorMessage, seq.stepSummaries)
+        ActiveCronRunRegistry.register(
+            taskId = directTaskId,
+            job = kotlinx.coroutines.currentCoroutineContext()[Job],
+        )
+        return try {
+            val seq = directRunner.run(parsed, tools)
+            val finalStatus = if (seq.finalOutcome == "success") TaskSessionStatus.SUCCEEDED else TaskSessionStatus.FAILED
+            val directSummary = (seq.stepSummaries.joinToString("\n").ifBlank { seq.errorMessage ?: "直接模式执行完成" }).take(1000)
+            runCatching { taskSessionRepo.markFinished(directTaskId, finalStatus, directSummary) }
+            Triple(seq.finalOutcome, seq.errorMessage, seq.stepSummaries)
+        } catch (c: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { taskSessionRepo.markFinished(directTaskId, TaskSessionStatus.CANCELLED, "定时任务已取消") }
+            }
+            throw c
+        } finally {
+            ActiveCronRunRegistry.unregister(directTaskId)
+        }
     }
 
     private suspend fun recordRun(

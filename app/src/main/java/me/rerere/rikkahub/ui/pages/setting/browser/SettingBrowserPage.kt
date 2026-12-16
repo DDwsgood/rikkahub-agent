@@ -292,15 +292,15 @@ private fun toolDisplayTitle(toolName: String): String = when (toolName) {
     BrowserToolDefaults.SET_VIEWPORT -> stringResource(R.string.setting_browser_tool_set_viewport_title)
     BrowserToolDefaults.CLICK_AND_READ -> stringResource(R.string.setting_browser_tool_click_and_read_title)
     BrowserToolDefaults.DONE -> stringResource(R.string.setting_browser_tool_done_title)
-    BrowserToolDefaults.LIST_TABS -> "标签页列表 (List Tabs)"
-    BrowserToolDefaults.NEW_TAB -> "新建标签页 (New Tab)"
-    BrowserToolDefaults.SELECT_TAB -> "切换标签页 (Select Tab)"
-    BrowserToolDefaults.CLOSE_TAB -> "关闭标签页 (Close Tab)"
-    BrowserToolDefaults.SET_USER_AGENT -> "设置 User-Agent"
-    BrowserToolDefaults.SCREENSHOT -> "页面截图 (Screenshot)"
-    BrowserToolDefaults.SNAPSHOT -> "交互元素快照 (Snapshot @eN)"
-    BrowserToolDefaults.CONSOLE_MESSAGES -> "控制台日志 (Console)"
-    BrowserToolDefaults.NETWORK_REQUESTS -> "网络请求记录 (Network)"
+    BrowserToolDefaults.LIST_TABS -> stringResource(R.string.setting_browser_tool_list_tabs_title)
+    BrowserToolDefaults.NEW_TAB -> stringResource(R.string.setting_browser_tool_new_tab_title)
+    BrowserToolDefaults.SELECT_TAB -> stringResource(R.string.setting_browser_tool_select_tab_title)
+    BrowserToolDefaults.CLOSE_TAB -> stringResource(R.string.setting_browser_tool_close_tab_title)
+    BrowserToolDefaults.SET_USER_AGENT -> stringResource(R.string.setting_browser_tool_set_user_agent_title)
+    BrowserToolDefaults.SCREENSHOT -> stringResource(R.string.setting_browser_tool_screenshot_title)
+    BrowserToolDefaults.SNAPSHOT -> stringResource(R.string.setting_browser_tool_snapshot_title)
+    BrowserToolDefaults.CONSOLE_MESSAGES -> stringResource(R.string.setting_browser_tool_console_messages_title)
+    BrowserToolDefaults.NETWORK_REQUESTS -> stringResource(R.string.setting_browser_tool_network_requests_title)
     else -> toolName
 }
 
@@ -326,14 +326,14 @@ private fun toolDisplayDesc(toolName: String): String = when (toolName) {
     BrowserToolDefaults.SET_VIEWPORT -> stringResource(R.string.setting_browser_tool_set_viewport_desc)
     BrowserToolDefaults.CLICK_AND_READ -> stringResource(R.string.setting_browser_tool_click_and_read_desc)
     BrowserToolDefaults.DONE -> stringResource(R.string.setting_browser_tool_done_desc)
-    BrowserToolDefaults.LIST_TABS -> "列出当前浏览器会话的所有打开标签页"
-    BrowserToolDefaults.NEW_TAB -> "新建并切换到一个新的浏览器标签页"
-    BrowserToolDefaults.SELECT_TAB -> "按 tabId 切换到指定标签页"
-    BrowserToolDefaults.CLOSE_TAB -> "关闭指定或当前标签页"
-    BrowserToolDefaults.SET_USER_AGENT -> "切换桌面端/移动端或自定义 User-Agent"
-    BrowserToolDefaults.SCREENSHOT -> "截取当前标签页画面（支持画布合成）并返回路径"
-    BrowserToolDefaults.SNAPSHOT -> "生成带 @eN 引用的交互元素树快照，供精准点击与输入"
-    BrowserToolDefaults.CONSOLE_MESSAGES -> "读取页面 console 日志与未捕获错误"
-    BrowserToolDefaults.NETWORK_REQUESTS -> "查看当前标签页的近期资源与请求记录"
+    BrowserToolDefaults.LIST_TABS -> stringResource(R.string.setting_browser_tool_list_tabs_desc)
+    BrowserToolDefaults.NEW_TAB -> stringResource(R.string.setting_browser_tool_new_tab_desc)
+    BrowserToolDefaults.SELECT_TAB -> stringResource(R.string.setting_browser_tool_select_tab_desc)
+    BrowserToolDefaults.CLOSE_TAB -> stringResource(R.string.setting_browser_tool_close_tab_desc)
+    BrowserToolDefaults.SET_USER_AGENT -> stringResource(R.string.setting_browser_tool_set_user_agent_desc)
+    BrowserToolDefaults.SCREENSHOT -> stringResource(R.string.setting_browser_tool_screenshot_desc)
+    BrowserToolDefaults.SNAPSHOT -> stringResource(R.string.setting_browser_tool_snapshot_desc)
+    BrowserToolDefaults.CONSOLE_MESSAGES -> stringResource(R.string.setting_browser_tool_console_messages_desc)
+    BrowserToolDefaults.NETWORK_REQUESTS -> stringResource(R.string.setting_browser_tool_network_requests_desc)
     else -> ""
 }

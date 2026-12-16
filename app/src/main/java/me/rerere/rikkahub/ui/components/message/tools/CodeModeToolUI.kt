@@ -133,7 +133,10 @@ object CodeModeToolUI : ToolUIRenderer {
                 }
                 if (calls.size > MAX_INLINE_CALL_ROWS) {
                     Text(
-                        text = "… +${calls.size - MAX_INLINE_CALL_ROWS} more",
+                        text = stringResource(
+                            R.string.tool_ui_code_mode_more_calls,
+                            calls.size - MAX_INLINE_CALL_ROWS,
+                        ),
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
@@ -183,7 +186,7 @@ object CodeModeToolUI : ToolUIRenderer {
                 if (calls.isNotEmpty()) {
                     val allOk = calls.all { it.ok }
                     Text(
-                        text = "${calls.size} calls",
+                        text = stringResource(R.string.tool_ui_code_mode_call_count, calls.size),
                         style = MaterialTheme.typography.labelMedium,
                         color = if (allOk) DiffAddedColor else MaterialTheme.colorScheme.error,
                     )
@@ -234,7 +237,7 @@ object CodeModeToolUI : ToolUIRenderer {
 
             if (!logs.isNullOrBlank()) {
                 Text(
-                    text = "logs",
+                    text = stringResource(R.string.tool_ui_code_mode_logs),
                     style = MaterialTheme.typography.labelMedium,
                 )
                 HighlightCodeBlock(
@@ -246,7 +249,7 @@ object CodeModeToolUI : ToolUIRenderer {
 
             if (!error.isNullOrBlank()) {
                 Text(
-                    text = "error",
+                    text = stringResource(R.string.tool_ui_code_mode_error),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -259,7 +262,7 @@ object CodeModeToolUI : ToolUIRenderer {
 
             if (resultElement != null) {
                 Text(
-                    text = "result",
+                    text = stringResource(R.string.tool_ui_code_mode_result),
                     style = MaterialTheme.typography.labelMedium,
                 )
                 HighlightCodeBlock(

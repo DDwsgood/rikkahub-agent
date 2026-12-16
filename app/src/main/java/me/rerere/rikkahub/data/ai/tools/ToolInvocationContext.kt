@@ -53,6 +53,8 @@ data class ToolInvocationContext(
     val maxToolStepsOverride: Int? = null,
     val dynamicToolsProvider: (() -> List<Tool>)? = null,
     val resolvableToolsProvider: (() -> List<Tool>)? = null,
+    /** Live authorization predicate checked before declaring AND before executing any tool. */
+    val isToolAuthorized: ((String) -> Boolean)? = null,
 ) {
     companion object {
         /** No-knowledge fallback. Factories that depend on context MUST handle this. */

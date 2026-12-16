@@ -711,21 +711,29 @@ private fun RenderMessagePartBlocks(
                             role != MessageRole.USER && SkillWebviewCardOrNull(part)
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
-                                Surface(
-                                    modifier = Modifier.animateContentSize(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                    onClick = { onUserMessageClick?.invoke() },
-                                ) {
-                                    Column(modifier = Modifier.padding(8.dp)) {
-                                        MarkdownBlock(
-                                            content = part.text.replaceRegexes(
-                                                assistant = assistant,
-                                                scope = AssistantAffectScope.USER,
-                                                visual = true,
-                                            ),
-                                            onClickCitation = handleClickCitation
-                                        )
+                                val trimmedText = part.text.trimStart()
+                                val isBackgroundTaskEvent =
+                                    trimmedText.startsWith("[Task Completed]") ||
+                                        trimmedText.startsWith("[系统事件 · 子任务请求澄清]")
+                                if (isBackgroundTaskEvent) {
+                                    CollapsibleTaskEventCard(rawText = trimmedText)
+                                } else {
+                                    Surface(
+                                        modifier = Modifier.animateContentSize(),
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = settings.displaySetting.bubbleOpacity),
+                                        onClick = { onUserMessageClick?.invoke() },
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp)) {
+                                            MarkdownBlock(
+                                                content = part.text.replaceRegexes(
+                                                    assistant = assistant,
+                                                    scope = AssistantAffectScope.USER,
+                                                    visual = true,
+                                                ),
+                                                onClickCitation = handleClickCitation
+                                            )
+                                        }
                                     }
                                 }
                             } else {
@@ -937,6 +945,129 @@ private fun RenderMessagePartBlocks(
                         // Skip unknown part types (e.g., deprecated ToolCall, ToolResult, Search)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleTaskEventCard(rawText: String) {
+    var expanded by remember { mutableStateOf(false) }
+    val lines = remember(rawText) { rawText.lines() }
+    val isClarification = rawText.startsWith("[系统事件 · 子任务请求澄清]")
+    val clarificationFallback = stringResource(R.string.task_event_clarification_fallback)
+    val reportFallback = stringResource(R.string.task_event_report_fallback)
+    val title = remember(lines, isClarification, clarificationFallback, reportFallback) {
+        if (isClarification) {
+            lines.firstOrNull { it.startsWith("任务：") }?.removePrefix("任务：")?.substringBefore("（ID:")?.trim()
+                ?: clarificationFallback
+        } else {
+            lines.firstOrNull { it.startsWith("title:") }?.removePrefix("title:")?.trim()
+                ?: reportFallback
+        }
+    }
+    val statusWire = remember(lines) {
+        lines.firstOrNull { it.startsWith("status:") }?.removePrefix("status:")?.trim().orEmpty()
+    }
+    val summaryPreview = remember(rawText, lines, isClarification) {
+        if (isClarification) {
+            lines.firstOrNull { it.startsWith("问题：") }?.removePrefix("问题：")?.trim().orEmpty()
+        } else {
+            val summaryIdx = lines.indexOfFirst { it.trim() == "summary:" }
+            if (summaryIdx >= 0) {
+                lines.drop(summaryIdx + 1)
+                    .takeWhile {
+                        !it.startsWith("artifacts (") && !it.startsWith("suggested_memories (")
+                    }
+                    .joinToString("\n")
+                    .trim()
+            } else {
+                ""
+            }
+        }
+    }
+    val statusBadge = when {
+        isClarification -> stringResource(R.string.bot_task_status_pending)
+        statusWire.equals("failed", ignoreCase = true) -> stringResource(R.string.bot_task_status_failed_short)
+        statusWire.equals("cancelled", ignoreCase = true) -> stringResource(R.string.bot_task_status_cancelled_alt)
+        else -> stringResource(R.string.bot_task_status_succeeded)
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        ),
+        onClick = { expanded = !expanded },
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (isClarification) {
+                        stringResource(R.string.task_event_title_question, title)
+                    } else {
+                        stringResource(R.string.task_event_title_report, title)
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (statusWire.equals("failed", ignoreCase = true)) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                ) {
+                    Text(
+                        text = statusBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (statusWire.equals("failed", ignoreCase = true)) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (summaryPreview.isNotBlank()) {
+                Text(
+                    text = summaryPreview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (expanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = stringResource(
+                    if (expanded) R.string.task_event_collapse_details else R.string.task_event_expand_details
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (expanded) {
+                Text(
+                    text = rawText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

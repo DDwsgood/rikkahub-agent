@@ -67,8 +67,14 @@ class AgentRunBootRecovery(
     suspend fun recoverStaleTaskSessions(
         taskSessionRepo: me.rerere.rikkahub.data.repository.TaskSessionRepository,
         reason: String = "应用重启后中断，可进入详情页继续追问",
+        bootEpochMs: Long = System.currentTimeMillis(),
     ): Int = runCatching {
-        val count = taskSessionRepo.markStaleActiveTasksInterrupted(reason)
+        // P1-10: Scope recovery strictly to tasks created BEFORE this process booted so any new
+        // task launched during asynchronous startup migration can NEVER be falsely killed.
+        val count = taskSessionRepo.markStaleActiveTasksInterrupted(
+            reason = reason,
+            createdBeforeMs = bootEpochMs,
+        )
         if (count > 0) {
             logSafe { Log.w(TAG, "recoverStaleTaskSessions: reconciled $count ghost task_sessions row(s)") }
         }

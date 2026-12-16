@@ -222,22 +222,17 @@ class BotLegacyMigrator internal constructor(
 
         private fun ensureDefaultAssistantConfigured(assistants: List<Assistant>): List<Assistant> {
             val hasDefault = assistants.any { it.id == DEFAULT_ASSISTANT_ID }
-            val baseList = if (hasDefault) {
-                assistants
-            } else {
-                listOf(DEFAULT_ASSISTANTS.first()) + assistants
+            if (hasDefault) {
+                // Respect user's existing opt-outs (enableMemory / useGlobalMemory / enableRecentChatsReference)
+                // during migration instead of silently flipping disabled privacy toggles back ON.
+                return assistants
             }
-            return baseList.map { assistant ->
-                if (assistant.id == DEFAULT_ASSISTANT_ID) {
-                    assistant.copy(
-                        enableMemory = true,
-                        useGlobalMemory = true,
-                        enableRecentChatsReference = true,
-                    )
-                } else {
-                    assistant
-                }
-            }
+            val freshDefault = DEFAULT_ASSISTANTS.first().copy(
+                enableMemory = true,
+                useGlobalMemory = true,
+                enableRecentChatsReference = true,
+            )
+            return listOf(freshDefault) + assistants
         }
     }
 }

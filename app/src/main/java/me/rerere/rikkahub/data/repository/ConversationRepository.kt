@@ -81,6 +81,25 @@ class ConversationRepository(
         }
     }
 
+    /**
+     * Lightweight metadata-only recent conversations lookup (never loads message_node rows)
+     * that excludes [me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD] conversations in SQL
+     * plus any additional [excludeIds].
+     */
+    suspend fun getRecentConversationSummaries(
+        assistantId: Uuid,
+        limit: Int = 10,
+        excludeIds: Set<Uuid> = emptySet(),
+    ): List<Conversation> {
+        val fetchLimit = (limit + excludeIds.size).coerceIn(1, 100)
+        return conversationDAO.getRecentConversationsOfAssistantLightExcludingScratchpads(
+            assistantId = assistantId.toString(),
+            limit = fetchLimit,
+        ).map { summary ->
+            conversationSummaryToConversation(summary)
+        }.filterNot { it.id in excludeIds }.take(limit)
+    }
+
     fun getAllConversationsLight(): Flow<List<Conversation>> {
         return conversationDAO.getAllLight().map { list ->
             list.map { conversationSummaryToConversation(it) }

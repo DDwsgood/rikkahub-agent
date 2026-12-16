@@ -36,6 +36,23 @@ interface ConversationDAO {
     @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
     suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>
 
+    @Query(
+        """
+        SELECT c.id, c.assistant_id as assistantId, c.title, c.is_pinned as isPinned,
+               c.create_at as createAt, c.update_at as updateAt, c.folder_id as folderId
+        FROM conversationentity c
+        LEFT JOIN task_sessions ts ON c.id = ts.conversation_id
+        WHERE c.assistant_id = :assistantId
+          AND (ts.session_kind IS NULL OR ts.session_kind != 'scratchpad')
+        ORDER BY c.is_pinned DESC, c.update_at DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getRecentConversationsOfAssistantLightExcludingScratchpads(
+        assistantId: String,
+        limit: Int,
+    ): List<LightConversationEntity>
+
     @Query("SELECT * FROM conversationentity WHERE title LIKE '%' || :searchText || '%' ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversations(searchText: String): Flow<List<ConversationEntity>>
 

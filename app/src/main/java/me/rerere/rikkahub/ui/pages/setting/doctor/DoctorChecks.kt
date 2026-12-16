@@ -800,9 +800,11 @@ class DoctorChecks(
                     detail = if (assistants.isEmpty())
                         context.getString(R.string.doctor_detail_no_assistants)
                     else
-                        "\"${defaultAssistant.name.ifBlank { context.getString(R.string.doctor_unnamed_paren) }}\" " +
-                        "(id: ${defaultAssistant.id.toString().take(8)}…). " +
-                        context.getString(R.string.doctor_detail_default_assistant_suffix),
+                        context.getString(
+                            R.string.doctor_detail_default_assistant_2,
+                            defaultAssistant.name.ifBlank { context.getString(R.string.doctor_unnamed_paren) },
+                            defaultAssistant.id.toString().take(8),
+                        ),
                     severity = if (assistants.isEmpty()) Severity.WARN else Severity.INFO,
                     fix = FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_assistants), AppRouteKey.Assistant),
                 )
@@ -864,9 +866,12 @@ class DoctorChecks(
                         subAgentStatus.broken.isEmpty() ->
                             context.getString(R.string.doctor_detail_subagents_ok, subAgentStatus.total)
                         else ->
-                            "${subAgentStatus.total} profile(s) configured. ${subAgentStatus.broken.size} " +
-                                "reference a model that no longer resolves to a chat model of an enabled " +
-                                "provider: ${subAgentStatus.broken.joinToString(", ")}."
+                            context.getString(
+                                R.string.doctor_detail_subagents_broken,
+                                subAgentStatus.total,
+                                subAgentStatus.broken.size,
+                                subAgentStatus.broken.joinToString(", "),
+                            )
                     },
                     severity = if (subAgentStatus.broken.isEmpty()) Severity.INFO else Severity.WARN,
                     fix = if (subAgentStatus.broken.isNotEmpty())
@@ -914,7 +919,7 @@ class DoctorChecks(
             }
             val detail = buildString {
                 append(enabledBy(option))
-                append(" Relies on: ").append(reliesOn).append(".")
+                append(context.getString(R.string.doctor_detail_toolgroup_relies_on, reliesOn))
                 if (on) append(" ").append(backendDetail)
             }
             return DoctorCheck(
@@ -1338,7 +1343,7 @@ class DoctorChecks(
                 val detail = when {
                     status.total == 0 -> context.getString(R.string.doctor_detail_no_llama_models)
                     status.missing.isEmpty() ->
-                        "${status.total} model(s) installed, all present on disk."
+                        context.getString(R.string.doctor_detail_llamacpp_ok, status.total)
                     else ->
                         context.getString(R.string.doctor_detail_llamacpp_missing, status.missing.size, status.total, status.missing.joinToString(", "))
                 }
@@ -1440,10 +1445,10 @@ class DoctorChecks(
                     detail = when {
                         summary.configured == 0 -> context.getString(R.string.doctor_detail_no_mcp_servers)
                         summary.enabledNotConnected.isEmpty() ->
-                            "${summary.configured} configured, ${summary.enabled} enabled, ${summary.connected} connected."
+                            context.getString(R.string.doctor_detail_mcp_summary, summary.configured, summary.enabled, summary.connected)
                         else ->
-                            "${summary.configured} configured, ${summary.enabled} enabled, ${summary.connected} connected. " +
-                                context.getString(R.string.doctor_detail_mcp_not_connected, summary.enabledNotConnected.joinToString(", "))
+                            context.getString(R.string.doctor_detail_mcp_summary, summary.configured, summary.enabled, summary.connected) +
+                                " " + context.getString(R.string.doctor_detail_mcp_not_connected, summary.enabledNotConnected.joinToString(", "))
                     },
                     severity = if (summary.enabledNotConnected.isEmpty()) Severity.INFO else Severity.WARN,
                     fix = if (summary.configured > 0)
@@ -1481,8 +1486,8 @@ class DoctorChecks(
         if (skills == null) {
             val err = skillsResult.exceptionOrNull()
             val detail = context.getString(R.string.doctor_detail_probe_failed, err?.let { it::class.simpleName } ?: "?", err?.message ?: "?")
-            add(DoctorCheck("skills.installed", DoctorCategory.Database, "Installed skills", detail, Severity.WARN))
-            add(DoctorCheck("skills.seed", DoctorCategory.Database, "Bundled skill seed health", detail, Severity.WARN))
+            add(DoctorCheck("skills.installed", DoctorCategory.Database, context.getString(R.string.doctor_check_skills_installed), detail, Severity.WARN))
+            add(DoctorCheck("skills.seed", DoctorCategory.Database, context.getString(R.string.doctor_check_skills_seed), detail, Severity.WARN))
             return@buildList
         }
 
@@ -1607,11 +1612,11 @@ class DoctorChecks(
                     category = DoctorCategory.Database,
                     label = context.getString(R.string.doctor_check_workspace),
                     detail = when {
-                        !exists -> "${root.absolutePath} does not exist."
-                        !writable -> "${root.absolutePath} exists but is not writable."
+                        !exists -> context.getString(R.string.doctor_detail_workspace_not_exist, root.absolutePath)
+                        !writable -> context.getString(R.string.doctor_detail_workspace_not_writable, root.absolutePath)
                         else -> {
                             val fileCount = root.walkTopDown().count { it.isFile }
-                            "${root.absolutePath}: $fileCount file(s), ${humanBytes(directorySize(root))}."
+                            context.getString(R.string.doctor_detail_workspace_stats, root.absolutePath, fileCount, humanBytes(directorySize(root)))
                         }
                     },
                     severity = if (!exists || !writable) Severity.WARN else Severity.INFO,
@@ -1643,8 +1648,8 @@ class DoctorChecks(
             val settings = settingsStore.settingsFlow.first()
             val count = database.conversationCompactionDao().countAll()
             val thresholdDesc = when (settings.autoCompactionThresholdMode) {
-                AutoCompactionThresholdMode.PERCENT -> "${settings.autoCompactionThresholdPercent}% of context"
-                AutoCompactionThresholdMode.TOKENS -> "${settings.autoCompactionThresholdTokensK}k tokens"
+                AutoCompactionThresholdMode.PERCENT -> context.getString(R.string.doctor_detail_compaction_threshold_percent, settings.autoCompactionThresholdPercent)
+                AutoCompactionThresholdMode.TOKENS -> context.getString(R.string.doctor_detail_compaction_threshold_tokens, settings.autoCompactionThresholdTokensK)
             }
             add(
                 DoctorCheck(
@@ -1706,10 +1711,10 @@ class DoctorChecks(
                 category = DoctorCategory.Permissions,
                 label = context.getString(R.string.doctor_check_browser_profile),
                 detail = when {
-                    ok && browserNeeded -> "${profileDir.absolutePath} exists and is writable — cookies persist."
-                    ok -> "${profileDir.absolutePath} exists. Not required by any enabled tool."
+                    ok && browserNeeded -> context.getString(R.string.doctor_detail_browser_dir_ok, profileDir.absolutePath)
+                    ok -> context.getString(R.string.doctor_detail_browser_dir_ok_not_required, profileDir.absolutePath)
                     !exists && browserNeeded -> context.getString(R.string.doctor_detail_browser_not_exist)
-                    !exists -> "Directory does not exist. Not required by any enabled tool."
+                    !exists -> context.getString(R.string.doctor_detail_browser_dir_missing)
                     !writable && browserNeeded -> context.getString(R.string.doctor_detail_browser_not_writable)
                     else -> context.getString(R.string.doctor_detail_browser_not_writable_generic)
                 },
@@ -1819,8 +1824,8 @@ class DoctorChecks(
             id = "diag.enabled_tools",
             category = DoctorCategory.Diagnostics,
             label = context.getString(R.string.doctor_check_enabled_tools),
-            detail = if (enabled.isEmpty()) "No local tools enabled — agentic features won't work."
-            else "${enabled.size} tool group(s) enabled.",
+            detail = if (enabled.isEmpty()) context.getString(R.string.doctor_detail_tools_none)
+            else context.getString(R.string.doctor_detail_tools_some, enabled.size),
             severity = if (enabled.isEmpty()) Severity.WARN else Severity.INFO,
         ),
     )

@@ -644,10 +644,16 @@ class GenerationLoop(
             taskStepCap != null && taskStepCap > 0 -> taskStepCap
             else -> maxSteps
         }
-        var cumulativePromptTokens = 0L
-        var cumulativeCompletionTokens = 0L
+        var cumulativePromptTokens = convUuidForLimits?.let {
+            me.rerere.rikkahub.data.bot.TaskExecutionRegistry.tokensInFor(it)
+        } ?: 0L
+        var cumulativeCompletionTokens = convUuidForLimits?.let {
+            me.rerere.rikkahub.data.bot.TaskExecutionRegistry.tokensOutFor(it)
+        } ?: 0L
 
-        var stepIndex = 0
+        var stepIndex = convUuidForLimits?.let {
+            me.rerere.rikkahub.data.bot.TaskExecutionRegistry.usedStepsFor(it)
+        } ?: 0
         while (hasToolStepBudgetRemaining(stepIndex, effectiveMaxSteps)) {
             // Repeated loop-guard trips mean the model is flailing: it bumps into the
             // guard, picks a different tool, that one also gets guarded, and so on. After
@@ -660,6 +666,7 @@ class GenerationLoop(
 
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
 
+            val authCheck = invocationContext?.isToolAuthorized
             val toolsInternal = buildList {
                 Log.i(TAG, "generateInternal: build tools($assistant)")
                 if (assistant.enableMemory) {
@@ -682,17 +689,23 @@ class GenerationLoop(
                         today = prefixSnapshot?.pinnedDate ?: LocalDate.now(),
                     ).let(this::addAll)
                 }
-                addAll(tools)
+                tools.forEach { declared ->
+                    if (authCheck == null || authCheck(declared.name)) add(declared)
+                }
                 invocationContext?.dynamicToolsProvider?.invoke()?.forEach { dynamicTool ->
-                    if (none { it.name == dynamicTool.name }) add(dynamicTool)
+                    if ((authCheck == null || authCheck(dynamicTool.name)) && none { it.name == dynamicTool.name }) {
+                        add(dynamicTool)
+                    }
                 }
             }
-            fun resolveTool(name: String): Tool? =
-                toolsInternal.find { it.name == name }
+            fun resolveTool(name: String): Tool? {
+                if (authCheck != null && !authCheck(name)) return null
+                return toolsInternal.find { it.name == name }
                     ?: invocationContext?.resolvableToolsProvider?.invoke()
                         ?.find { it.name == name }
                     ?: invocationContext?.dynamicToolsProvider?.invoke()
                         ?.find { it.name == name }
+            }
 
             // Check if we have tool calls ready to continue after user interaction.
             val pendingTools = messages.lastOrNull()?.getTools()?.filter {
@@ -705,10 +718,9 @@ class GenerationLoop(
             // orphaning the Pending tool. Bail out instead and let handleToolApproval
             // re-enter when the user taps the keyboard.
             if (pendingTools.isEmpty()) {
-                val lastHasPending = messages.lastOrNull()?.parts?.any { p ->
-                    p is UIMessagePart.Tool && p.isPending
-                } == true
-                if (lastHasPending) {
+                val firstPending = messages.lastOrNull()?.getTools()?.firstOrNull { it.isPending }
+                if (firstPending != null) {
+                    onBackgroundToolPending?.invoke(firstPending)
                     Log.i(TAG, "generateText: last message has Pending tools; waiting for approval, not regenerating")
                     break
                 }
@@ -944,21 +956,6 @@ class GenerationLoop(
                 break
             }
 
-            // Live task progress telemetry (step count & cumulative tokens).
-            if (convUuidForLimits != null) {
-                val lastUsage = messages.lastOrNull()?.usage
-                if (lastUsage != null) {
-                    cumulativePromptTokens += lastUsage.promptTokens.toLong().coerceAtLeast(0L)
-                    cumulativeCompletionTokens += lastUsage.completionTokens.toLong().coerceAtLeast(0L)
-                }
-                me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportStepProgress(
-                    conversationId = convUuidForLimits,
-                    steps = stepIndex + 1,
-                    tokensIn = cumulativePromptTokens,
-                    tokensOut = cumulativeCompletionTokens,
-                )
-            }
-
             // Handle tools (execute approved tools, handle denied tools)
             val executedTools = arrayListOf<UIMessagePart.Tool>()
             var pendingTool: UIMessagePart.Tool? = null
@@ -1031,6 +1028,29 @@ class GenerationLoop(
                                                 "blocked by safety floor (hardline): $resumeHardlineReason. " +
                                                     "This command cannot run via the agent under any circumstances."
                                             ))
+                                        })
+                                    )
+                                )
+                            )
+                            return@forEach
+                        }
+
+                        // P0-05: Live runtime capability re-check immediately before execution
+                        // (covers direct tools, MCP, and already-approved/queued tools after a
+                        // capability pack is revoked mid-run).
+                        if (authCheck != null && !authCheck(tool.toolName)) {
+                            Log.w(TAG, "generateText: live capability check revoked ${tool.toolName}")
+                            executedTools += tool.copy(
+                                output = listOf(
+                                    UIMessagePart.Text(
+                                        json.encodeToString(buildJsonObject {
+                                            put("error", JsonPrimitive("capability_revoked"))
+                                            put(
+                                                "detail",
+                                                JsonPrimitive(
+                                                    "Tool '${tool.toolName}' is no longer authorized because its capability pack was revoked by the user."
+                                                ),
+                                            )
                                         })
                                     )
                                 )
@@ -1285,8 +1305,26 @@ class GenerationLoop(
                 messages = compactedMessages
             }
 
-            if (pausedTool != null) break
+            if (pausedTool != null) {
+                onBackgroundToolPending?.invoke(pausedTool)
+                break
+            }
             stepIndex += 1
+            // Live task progress telemetry (step count & cumulative tokens persisted across
+            // approval pauses so resuming retains the exact remaining step budget).
+            if (convUuidForLimits != null) {
+                val lastUsage = messages.lastOrNull()?.usage
+                if (lastUsage != null) {
+                    cumulativePromptTokens += lastUsage.promptTokens.toLong().coerceAtLeast(0L)
+                    cumulativeCompletionTokens += lastUsage.completionTokens.toLong().coerceAtLeast(0L)
+                }
+                me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportStepProgress(
+                    conversationId = convUuidForLimits,
+                    steps = stepIndex,
+                    tokensIn = cumulativePromptTokens,
+                    tokensOut = cumulativeCompletionTokens,
+                )
+            }
         }
 
     }

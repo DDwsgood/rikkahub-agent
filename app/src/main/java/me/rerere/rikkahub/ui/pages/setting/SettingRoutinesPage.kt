@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -32,6 +33,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.Telegram
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.service.CronJobScheduler
@@ -67,7 +69,7 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("例行与工作流") },
+                title = { Text(stringResource(R.string.setting_routines_title)) },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
@@ -83,13 +85,13 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
         ) {
             item(key = "automationPolicy") {
                 CardGroup(
-                    title = { Text("统一自动化策略") },
+                    title = { Text(stringResource(R.string.setting_routines_section_policy)) },
                 ) {
                     item(
                         leadingContent = { Icon(HugeIcons.Clock02, null) },
-                        headlineContent = { Text("例行任务静默归档，仅重要结果主动简报") },
+                        headlineContent = { Text(stringResource(R.string.setting_routines_briefing_only_title)) },
                         supportingContent = {
-                            Text("开启后，定时任务默认静默记录到后台任务流，仅在出现异常或重要变化时向主会话发送简报")
+                            Text(stringResource(R.string.setting_routines_briefing_only_desc))
                         },
                         trailingContent = {
                             Switch(
@@ -104,9 +106,9 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                     )
                     item(
                         leadingContent = { Icon(HugeIcons.Telegram, null) },
-                        headlineContent = { Text("Telegram 直连主会话统一线程") },
+                        headlineContent = { Text(stringResource(R.string.setting_routines_telegram_unified_title)) },
                         supportingContent = {
-                            Text("开启后，白名单内的 Telegram 消息汇入主会话共享上下文；手机端本地对话不会自动推送到 Telegram，关闭后立即解绑")
+                            Text(stringResource(R.string.setting_routines_telegram_unified_desc))
                         },
                         trailingContent = {
                             Switch(
@@ -132,14 +134,14 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "定时任务 (${jobs.size})",
+                            text = stringResource(R.string.setting_routines_scheduled_jobs_header, jobs.size),
                             style = MaterialTheme.typography.titleSmallEmphasized,
                             color = MaterialTheme.colorScheme.primary,
                         )
                         TextButton(
                             onClick = { navController.navigate(Screen.SettingScheduledJobs) },
                         ) {
-                            Text("管理全部")
+                            Text(stringResource(R.string.setting_routines_manage_all))
                         }
                     }
 
@@ -148,9 +150,9 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                             item(
                                 onClick = { navController.navigate(Screen.SettingScheduledJobs) },
                                 leadingContent = { Icon(HugeIcons.Clock02, null) },
-                                headlineContent = { Text("暂无定时任务") },
+                                headlineContent = { Text(stringResource(R.string.setting_routines_jobs_empty_title)) },
                                 supportingContent = {
-                                    Text("可以直接在主对话中告诉 Bot 创建每日简报、定时检查或一次性提醒，或点此查看调度与保活设置")
+                                    Text(stringResource(R.string.setting_routines_jobs_empty_desc))
                                 },
                             )
                         } else {
@@ -172,7 +174,10 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                                                 modifier = Modifier.weight(1f, fill = false),
                                             )
                                             Tag(type = if (isDirect) TagType.INFO else TagType.DEFAULT) {
-                                                Text(if (isDirect) "直连" else "LLM")
+                                                Text(
+                                                    if (isDirect) stringResource(R.string.setting_routines_mode_direct)
+                                                    else "LLM"
+                                                )
                                             }
                                         }
                                     },
@@ -212,32 +217,33 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "事件工作流 (${workflows.size})",
+                            text = stringResource(R.string.setting_routines_workflows_header, workflows.size),
                             style = MaterialTheme.typography.titleSmallEmphasized,
                             color = MaterialTheme.colorScheme.primary,
                         )
                         TextButton(
                             onClick = { navController.navigate(Screen.SettingWorkflows) },
                         ) {
-                            Text("管理全部")
+                            Text(stringResource(R.string.setting_routines_manage_all))
                         }
                     }
 
+                    val defaultWorkflowDesc = stringResource(R.string.setting_routines_workflow_default_desc)
                     CardGroup {
                         if (workflows.isEmpty()) {
                             item(
                                 onClick = { navController.navigate(Screen.SettingWorkflows) },
                                 leadingContent = { Icon(HugeIcons.Connect, null) },
-                                headlineContent = { Text("暂无事件工作流") },
+                                headlineContent = { Text(stringResource(R.string.setting_routines_workflows_empty_title)) },
                                 supportingContent = {
-                                    Text("事件工作流可响应通知、充电、网络或应用状态自动触发，点此进入工作流管理页")
+                                    Text(stringResource(R.string.setting_routines_workflows_empty_desc))
                                 },
                             )
                         } else {
                             workflows.forEach { loaded ->
                                 val wf = loaded.entity
                                 val desc = wf.description?.takeIf { it.isNotBlank() }
-                                    ?: "事件触发自动化工作流"
+                                    ?: defaultWorkflowDesc
                                 item(
                                     onClick = { navController.navigate(Screen.WorkflowDetail(wf.id)) },
                                     leadingContent = { Icon(HugeIcons.Connect, null) },

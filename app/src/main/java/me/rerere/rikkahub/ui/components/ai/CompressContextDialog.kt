@@ -47,11 +47,12 @@ fun CompressContextDialog(
     // complete this coroutine "normally" (Result.failure, not a thrown exception), so the
     // dialog dismissed on failure just like on success. Keep it open and show the message
     // inline instead.
+    val unknownErrorText = stringResource(R.string.common_unknown_error)
     LaunchedEffect(currentDeferred) {
         val deferred = currentDeferred ?: return@LaunchedEffect
         runCatching { deferred.await() }.getOrNull()?.fold(
             onSuccess = { onDismiss() },
-            onFailure = { errorMessage = it.message ?: "Unknown error" },
+            onFailure = { errorMessage = it.message ?: unknownErrorText },
         )
         currentDeferred = null
     }

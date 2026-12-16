@@ -420,6 +420,8 @@ fun createCodeModeTool(
     isInnerToolAutoApproved: (String) -> Boolean = { false },
     isHeadless: Boolean = false,
     allowFetch: Boolean = codemodeTools.any { it.name == "web_fetch" },
+    isToolAuthorized: (String) -> Boolean = { true },
+    dynamicToolsProvider: () -> List<Tool> = { emptyList() },
 ): Tool {
     val toolMap: Map<String, Tool> = codemodeTools.associateBy { it.name }
     val searchTool = toolSearchTool(
@@ -544,7 +546,16 @@ fun createCodeModeTool(
                     return Result.failure(SecurityException(err))
                 }
 
+                // P0-05: Live runtime capability check BEFORE execution so revoking a capability
+                // pack mid-run immediately blocks CodeMode invocations of tools from that pack.
+                if (!isToolAuthorized(toolName)) {
+                    val err = "capability_revoked: Tool '$toolName' is no longer authorized."
+                    recordCall(toolName, argsObj, ok = false, error = err)
+                    return Result.failure(SecurityException(err))
+                }
+
                 val toolDef = toolMap[toolName]
+                    ?: dynamicToolsProvider().firstOrNull { it.name == toolName }
                 if (toolDef == null) {
                     val err = "Tool '$toolName' is not available in code_mode. Call tools.search_tools({ query: \"$toolName\" }) to inspect available tools."
                     recordCall(toolName, argsObj, ok = false, error = err)

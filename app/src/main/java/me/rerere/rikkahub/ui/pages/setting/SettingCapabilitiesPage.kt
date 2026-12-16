@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -37,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -54,6 +56,7 @@ import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.hugeicons.stroke.Wrench01
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
 import me.rerere.rikkahub.data.bot.CapabilityPack
@@ -117,35 +120,35 @@ private fun launchSystemIntentSafely(context: Context, intent: Intent) {
 }
 
 private data class CapabilityPackMeta(
-    val title: String,
-    val description: String,
+    @StringRes val titleRes: Int,
+    @StringRes val descriptionRes: Int,
     val icon: ImageVector,
 )
 
 private fun CapabilityPack.displayMeta(): CapabilityPackMeta = when (this) {
     CapabilityPack.WORKSPACE -> CapabilityPackMeta(
-        title = "Workspace 沙箱工作区",
-        description = "隔离 PRoot Linux 沙箱（/workspace）、文件读写、Python / Node / Shell 研发与数据处理工具",
+        titleRes = R.string.setting_cap_pack_workspace_title,
+        descriptionRes = R.string.setting_cap_pack_workspace_desc,
         icon = HugeIcons.Console,
     )
     CapabilityPack.BROWSER_INTERACT -> CapabilityPackMeta(
-        title = "浏览器深度交互",
-        description = "共享登录态 WebView 点击、输入、表单提交、页面 JS 执行与视口控制（只读浏览已在基线常驻）",
+        titleRes = R.string.setting_cap_pack_browser_title,
+        descriptionRes = R.string.setting_cap_pack_browser_desc,
         icon = HugeIcons.Earth,
     )
     CapabilityPack.PHONE_DAILY -> CapabilityPackMeta(
-        title = "手机日常与本地工具",
-        description = "SDCard / SAF 文件、内置 Termux + Whisper 语音转写、NFC、剪贴板、日程、通知读取、应用启动与媒体控制",
+        titleRes = R.string.setting_cap_pack_phone_title,
+        descriptionRes = R.string.setting_cap_pack_phone_desc,
         icon = HugeIcons.SmartPhone01,
     )
     CapabilityPack.SCREEN_AUTO -> CapabilityPackMeta(
-        title = "屏幕自动化与输入控制",
-        description = "Android 无障碍屏幕节点读取、点击、滑动、截屏与 IME 键盘输入自动化",
+        titleRes = R.string.setting_cap_pack_screen_title,
+        descriptionRes = R.string.setting_cap_pack_screen_desc,
         icon = HugeIcons.Wrench01,
     )
     CapabilityPack.PRIVACY_EXTERNAL -> CapabilityPackMeta(
-        title = "隐私数据与外部通道",
-        description = "通讯录、短信、通话记录、位置、相机、麦克风，以及 Telegram 机器人与 MCP 外部工具服务",
+        titleRes = R.string.setting_cap_pack_privacy_title,
+        descriptionRes = R.string.setting_cap_pack_privacy_desc,
         icon = HugeIcons.Shield01,
     )
 }
@@ -160,6 +163,7 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
 
     val workspaceRepository: WorkspaceRepository = koinInject()
     val toolApprovalPrefs: ToolApprovalPreferences = koinInject()
+    val taskSessionEngine: me.rerere.rikkahub.data.bot.TaskSessionEngine = koinInject()
     val workspaces by workspaceRepository.listFlow()
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val permissionMode by toolApprovalPrefs.permissionModeFlow
@@ -177,9 +181,9 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
     }
 
     val trustModeLabel = when (permissionMode) {
-        ChatPermissionMode.AUTO_REVIEW -> "智能托管（默认）"
-        ChatPermissionMode.MANUAL -> "逐步确认"
-        ChatPermissionMode.FULL_ACCESS -> "完全放行"
+        ChatPermissionMode.AUTO_REVIEW -> stringResource(R.string.bot_trust_mode_auto_review_default)
+        ChatPermissionMode.MANUAL -> stringResource(R.string.bot_trust_mode_manual)
+        ChatPermissionMode.FULL_ACCESS -> stringResource(R.string.bot_trust_mode_full_access)
     }
 
     // Reflect actual PRoot sandbox readiness instead of onboarding-dismissed flag.
@@ -188,7 +192,7 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("能力包与系统权限") },
+                title = { Text(stringResource(R.string.setting_capabilities_title)) },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
@@ -222,12 +226,12 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                         ) {
                             Icon(HugeIcons.GlobalSearch, contentDescription = null)
                             Text(
-                                text = "公开网页只读基线（默认可用）",
+                                text = stringResource(R.string.setting_cap_baseline_title),
                                 style = MaterialTheme.typography.titleSmall,
                             )
                         }
                         Text(
-                            text = "公开网页搜索、GET 页面抓取、只读浏览（不携带已登录 Cookie）以及纯计算脚本默认放行，无需反复授权；涉及登录态交互或提交请求需要开启下方「浏览器深度交互」或单次确认。",
+                            text = stringResource(R.string.setting_cap_baseline_desc),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
                         )
@@ -238,7 +242,13 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
             item(key = "capabilityPacks") {
                 CardGroup(
                     title = {
-                        Text("5 大能力包开关（已开启 ${settings.enabledCapabilityPacks.size}/${CapabilityPack.entries.size}）")
+                        Text(
+                            stringResource(
+                                R.string.setting_cap_packs_section_title,
+                                settings.enabledCapabilityPacks.size,
+                                CapabilityPack.entries.size,
+                            )
+                        )
                     },
                 ) {
                     CapabilityPack.entries.forEach { pack ->
@@ -253,10 +263,10 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Text(meta.title)
+                                    Text(stringResource(meta.titleRes))
                                     if (isHighRisk) {
                                         Tag(type = TagType.WARNING) {
-                                            Text("高敏")
+                                            Text(stringResource(R.string.setting_cap_high_risk_tag))
                                         }
                                     }
                                 }
@@ -267,7 +277,7 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Text(
-                                        text = meta.description,
+                                        text = stringResource(meta.descriptionRes),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -279,37 +289,44 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                         when (pack) {
                                             CapabilityPack.WORKSPACE -> {
                                                 val (statusText, statusType) = when {
-                                                    hasReadyWorkspace -> "PRoot 沙箱已就绪" to TagType.SUCCESS
-                                                    workspaces.isNotEmpty() -> "已建 ${workspaces.size} 个工作区" to TagType.INFO
-                                                    else -> "未初始化工作区" to TagType.WARNING
+                                                    hasReadyWorkspace -> stringResource(R.string.setting_cap_ws_ready) to TagType.SUCCESS
+                                                    workspaces.isNotEmpty() -> stringResource(R.string.setting_cap_ws_count, workspaces.size) to TagType.INFO
+                                                    else -> stringResource(R.string.setting_cap_ws_uninit) to TagType.WARNING
                                                 }
                                                 Tag(type = statusType) { Text(statusText) }
                                             }
                                             CapabilityPack.BROWSER_INTERACT -> {
                                                 Tag(type = if (enabled) TagType.SUCCESS else TagType.INFO) {
-                                                    Text(if (enabled) "允许登录态点击与填表" else "仅允许只读浏览")
+                                                    Text(
+                                                        stringResource(
+                                                            if (enabled) R.string.setting_cap_browser_interactive
+                                                            else R.string.setting_cap_browser_readonly
+                                                        )
+                                                    )
                                                 }
                                             }
                                             CapabilityPack.PHONE_DAILY -> {
                                                 val (statusText, statusType) = when {
                                                     readiness.hasAllFilesAccess && readiness.hasNotificationListener ->
-                                                        "存储与通知权限已就绪" to TagType.SUCCESS
+                                                        stringResource(R.string.setting_cap_phone_ready) to TagType.SUCCESS
                                                     readiness.hasAllFilesAccess || readiness.hasNotificationListener ->
-                                                        "部分系统权限待授权" to TagType.WARNING
+                                                        stringResource(R.string.setting_cap_phone_partial) to TagType.WARNING
                                                     else ->
-                                                        "待授权文件 / 通知监听" to TagType.ERROR
+                                                        stringResource(R.string.setting_cap_phone_pending) to TagType.ERROR
                                                 }
                                                 Tag(type = statusType) { Text(statusText) }
                                             }
                                             CapabilityPack.SCREEN_AUTO -> {
                                                 val (statusText, statusType) = if (readiness.hasAccessibilityService) {
-                                                    "无障碍服务已开启" to TagType.SUCCESS
+                                                    stringResource(R.string.setting_cap_screen_on) to TagType.SUCCESS
                                                 } else {
-                                                    "无障碍服务未开启" to TagType.ERROR
+                                                    stringResource(R.string.setting_cap_screen_off) to TagType.ERROR
                                                 }
                                                 Tag(type = statusType) { Text(statusText) }
                                                 if (!readiness.hasOverlayPermission) {
-                                                    Tag(type = TagType.WARNING) { Text("悬浮窗未开启") }
+                                                    Tag(type = TagType.WARNING) {
+                                                        Text(stringResource(R.string.setting_cap_overlay_off))
+                                                    }
                                                 }
                                             }
                                             CapabilityPack.PRIVACY_EXTERNAL -> {
@@ -319,7 +336,13 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                                     TagType.WARNING
                                                 }
                                                 Tag(type = statusType) {
-                                                    Text("已授 ${readiness.privacyGrantedCount}/${readiness.privacyTotalCount} 项隐私权限")
+                                                    Text(
+                                                        stringResource(
+                                                            R.string.setting_cap_privacy_count,
+                                                            readiness.privacyGrantedCount,
+                                                            readiness.privacyTotalCount,
+                                                        )
+                                                    )
                                                 }
                                             }
                                         }
@@ -333,13 +356,13 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                             CapabilityPack.WORKSPACE -> {
                                                 AssistChip(
                                                     onClick = { navController.navigate(Screen.Workspaces) },
-                                                    label = { Text("管理 Workspace") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_manage_workspace)) },
                                                 )
                                             }
                                             CapabilityPack.BROWSER_INTERACT -> {
                                                 AssistChip(
                                                     onClick = { navController.navigate(Screen.SettingBrowser) },
-                                                    label = { Text("浏览器设置") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_browser_settings)) },
                                                 )
                                             }
                                             CapabilityPack.PHONE_DAILY -> {
@@ -351,7 +374,7 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                                                 PermissionHelper.allFilesAccessIntent(context),
                                                             )
                                                         },
-                                                        label = { Text("授权文件访问") },
+                                                        label = { Text(stringResource(R.string.setting_cap_action_grant_files)) },
                                                     )
                                                 }
                                                 if (!readiness.hasNotificationListener) {
@@ -362,16 +385,16 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                                                 PermissionHelper.notificationListenerSettingsIntent(),
                                                             )
                                                         },
-                                                        label = { Text("授权通知监听") },
+                                                        label = { Text(stringResource(R.string.setting_cap_action_grant_notif)) },
                                                     )
                                                 }
                                                 AssistChip(
                                                     onClick = { navController.navigate(Screen.SettingNotifications) },
-                                                    label = { Text("通知管理") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_manage_notif)) },
                                                 )
                                                 AssistChip(
                                                     onClick = { navController.navigate(Screen.SettingPermissions) },
-                                                    label = { Text("权限清单") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_permissions_list)) },
                                                 )
                                             }
                                             CapabilityPack.SCREEN_AUTO -> {
@@ -382,17 +405,17 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                                             PermissionHelper.accessibilitySettingsIntent(),
                                                         )
                                                     },
-                                                    label = { Text("系统无障碍设置") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_system_accessibility)) },
                                                 )
                                                 AssistChip(
                                                     onClick = { navController.navigate(Screen.SettingAccessibility) },
-                                                    label = { Text("无障碍诊断") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_accessibility_diag)) },
                                                 )
                                             }
                                             CapabilityPack.PRIVACY_EXTERNAL -> {
                                                 AssistChip(
                                                     onClick = { navController.navigate(Screen.SettingPermissions) },
-                                                    label = { Text("去系统权限清单") },
+                                                    label = { Text(stringResource(R.string.setting_cap_action_open_permissions_list)) },
                                                 )
                                             }
                                         }
@@ -403,6 +426,10 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                 Switch(
                                     checked = enabled,
                                     onCheckedChange = { checked ->
+                                        if (!checked) {
+                                            // P0-05: Immediately revoke pack across all running tasks (including one-time exceptions).
+                                            taskSessionEngine.revokePackForAllActiveTasks(pack)
+                                        }
                                         vm.updateSettings { latest ->
                                             val updated = if (checked) {
                                                 latest.enabledCapabilityPacks + pack
@@ -421,14 +448,14 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
 
             item(key = "fineGrainedAndApprovals") {
                 CardGroup(
-                    title = { Text("审批与细粒度配置") },
+                    title = { Text(stringResource(R.string.setting_cap_section_approvals)) },
                 ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingToolApprovals) },
                         leadingContent = { Icon(HugeIcons.Tick01, null) },
-                        headlineContent = { Text("信任模式与审批") },
+                        headlineContent = { Text(stringResource(R.string.setting_trust_approvals_title)) },
                         supportingContent = {
-                            Text("当前信任模式：$trustModeLabel · 管理始终允许工具与高风险操作审查")
+                            Text(stringResource(R.string.setting_cap_trust_row_desc, trustModeLabel))
                         },
                         trailingContent = {
                             Icon(
@@ -441,9 +468,9 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingTermux) },
                         leadingContent = { Icon(HugeIcons.Console, null) },
-                        headlineContent = { Text("Termux 与命令环境") },
+                        headlineContent = { Text(stringResource(R.string.setting_cap_termux_title)) },
                         supportingContent = {
-                            Text("配置内置 Termux 桥接、Whisper 本地转写与终端运行状态")
+                            Text(stringResource(R.string.setting_cap_termux_desc))
                         },
                         trailingContent = {
                             Icon(
@@ -456,9 +483,9 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingBrowser) },
                         leadingContent = { Icon(HugeIcons.Earth, null) },
-                        headlineContent = { Text("内置浏览器配置") },
+                        headlineContent = { Text(stringResource(R.string.setting_cap_browser_title)) },
                         supportingContent = {
-                            Text("管理浏览器标签页、UA 标识、页面截图与交互策略")
+                            Text(stringResource(R.string.setting_cap_browser_desc))
                         },
                         trailingContent = {
                             Icon(
@@ -471,9 +498,9 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingInitialTools) },
                         leadingContent = { Icon(HugeIcons.Tools, null) },
-                        headlineContent = { Text("初始暴露工具集") },
+                        headlineContent = { Text(stringResource(R.string.setting_cap_initial_tools_title)) },
                         supportingContent = {
-                            Text("自定义代码模式下默认暴露的底层工具清单")
+                            Text(stringResource(R.string.setting_cap_initial_tools_desc))
                         },
                         trailingContent = {
                             Icon(
@@ -486,9 +513,9 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingDoctor) },
                         leadingContent = { Icon(HugeIcons.ShieldEnergy, null) },
-                        headlineContent = { Text("运行诊断与系统体检") },
+                        headlineContent = { Text(stringResource(R.string.setting_cap_doctor_title)) },
                         supportingContent = {
-                            Text("一键体检 · 后台保活 · 全部系统权限 · 无障碍 · 通知监听")
+                            Text(stringResource(R.string.setting_cap_doctor_desc))
                         },
                         trailingContent = {
                             Icon(

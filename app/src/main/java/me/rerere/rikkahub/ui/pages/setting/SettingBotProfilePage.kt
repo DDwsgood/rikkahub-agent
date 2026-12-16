@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -32,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
@@ -41,6 +43,7 @@ import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Book01
 import me.rerere.hugeicons.stroke.LookTop
 import me.rerere.hugeicons.stroke.Tick01
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.bot.MemoryCategory
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -57,37 +60,22 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 
 private data class SoulTemplatePreset(
-    val label: String,
-    val content: String,
+    @StringRes val labelRes: Int,
+    @StringRes val contentRes: Int,
 )
 
 private val SOUL_PRESETS = listOf(
     SoulTemplatePreset(
-        label = "高效务实助手",
-        content = """
-            你是一个直接、清晰、结果导向的个人效率助手。
-            - 回复先给结论，再用简短要点补充步骤与依据，避免空泛套话。
-            - 复杂任务主动拆分并交给后台任务执行，只把关键结果与待确认决策汇报给我。
-            - 记住我的长期偏好、常用工具与项目上下文，减少重复沟通。
-        """.trimIndent(),
+        labelRes = R.string.setting_bot_profile_preset_pragmatic_label,
+        contentRes = R.string.setting_bot_profile_preset_pragmatic_content,
     ),
     SoulTemplatePreset(
-        label = "技术研发搭档",
-        content = """
-            你是我的资深全栈与系统架构搭档，注重工程严谨性与可验证证据。
-            - 讨论技术方案时先指出关键约束、权衡与潜在风险，代码与命令保持准确可运行。
-            - 遇到多步调试、仓库分析或脚本执行任务，优先派发给具备 Workspace 能力的后台任务完成并带回结果。
-            - 仅将经确认的架构决策、仓库规范和环境偏好写入长期记忆。
-        """.trimIndent(),
+        labelRes = R.string.setting_bot_profile_preset_engineer_label,
+        contentRes = R.string.setting_bot_profile_preset_engineer_content,
     ),
     SoulTemplatePreset(
-        label = "日常贴身管家",
-        content = """
-            你是温和周到、条理清晰的日常贴身管家。
-            - 语气自然亲切，善于整理日程、待办、资讯简报和生活备忘。
-            - 例行提醒和定时汇总保持精炼易读，只有重要变动或紧急事项才主动打扰。
-            - 尊重隐私边界，涉及敏感数据或外部发送前先简明确认。
-        """.trimIndent(),
+        labelRes = R.string.setting_bot_profile_preset_concierge_label,
+        contentRes = R.string.setting_bot_profile_preset_concierge_content,
     ),
 )
 
@@ -102,7 +90,11 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    val currentAssistant = settings.getCurrentAssistant()
+    // Pin Main Bot profile settings strictly to the Main Bot assistant so viewing an old
+    // assistant conversation from History never hijacks Bot avatar or memory management.
+    val currentAssistant = settings.assistants.firstOrNull {
+        it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+    } ?: settings.getCurrentAssistant()
     val persistedName = settings.botName.trim().ifEmpty { "Rikka" }
     val persistedSoul = settings.botSoulPrompt
     val persistedUserNickname = settings.displaySetting.userNickname
@@ -125,6 +117,12 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
         globalMemories.groupingBy { MemoryCategory.fromWire(it.category) }.eachCount()
     }
 
+    val savedProfileToast = stringResource(R.string.setting_bot_profile_saved_toast)
+    val avatarUpdatedToast = stringResource(R.string.setting_bot_profile_avatar_updated)
+    val userAvatarUpdatedToast = stringResource(R.string.setting_bot_profile_user_avatar_updated)
+    val nicknameSavedToast = stringResource(R.string.setting_bot_profile_nickname_saved)
+    val meFallback = stringResource(R.string.setting_bot_profile_me_fallback)
+
     fun saveProfile() {
         val nextName = botNameDraft.trim().ifEmpty { "Rikka" }
         val nextSoul = soulPromptDraft.trim()
@@ -137,14 +135,14 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
             )
         }
         scope.launch {
-            snackbarHostState.showSnackbar("已保存 Bot 档案与人设")
+            snackbarHostState.showSnackbar(savedProfileToast)
         }
     }
 
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("Bot 档案与人设") },
+                title = { Text(stringResource(R.string.setting_bot_profile_title)) },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
@@ -163,7 +161,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
         ) {
             item(key = "identity") {
                 CardGroup(
-                    title = { Text("身份设定") },
+                    title = { Text(stringResource(R.string.setting_bot_profile_section_identity)) },
                 ) {
                     item(
                         leadingContent = {
@@ -186,20 +184,20 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                         )
                                     }
                                     scope.launch {
-                                        snackbarHostState.showSnackbar("已更新 Bot 头像")
+                                        snackbarHostState.showSnackbar(avatarUpdatedToast)
                                     }
                                 },
                                 modifier = Modifier.size(56.dp),
                             )
                         },
-                        headlineContent = { Text("Bot 头像") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_avatar_title)) },
                         supportingContent = {
-                            Text("点击左侧头像更换图片、Emoji 或图标，将作为主 Bot 形象展示")
+                            Text(stringResource(R.string.setting_bot_profile_avatar_desc))
                         },
                     )
 
                     item(
-                        headlineContent = { Text("Bot 名称") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_name_title)) },
                         supportingContent = {
                             OutlinedTextField(
                                 value = botNameDraft,
@@ -219,14 +217,14 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("SOUL.md 人设与行为偏好")
+                                Text(stringResource(R.string.setting_bot_profile_soul_title))
                                 if (!isDirty && !settings.init) {
                                     Tag(type = TagType.SUCCESS) {
-                                        Text("已保存")
+                                        Text(stringResource(R.string.setting_bot_profile_status_saved))
                                     }
                                 } else if (isDirty) {
                                     Tag(type = TagType.WARNING) {
-                                        Text("未保存")
+                                        Text(stringResource(R.string.setting_bot_profile_status_unsaved))
                                     }
                                 }
                             }
@@ -239,7 +237,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Text(
-                                    text = "定义主 Bot 的语气风格、决策原则与长期协作习惯；内容稳定缓存，变更时自动注入系统提示词。",
+                                    text = stringResource(R.string.setting_bot_profile_soul_desc),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -249,9 +247,10 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     SOUL_PRESETS.forEach { preset ->
+                                        val presetContent = stringResource(preset.contentRes)
                                         AssistChip(
-                                            onClick = { soulPromptDraft = preset.content },
-                                            label = { Text(preset.label) },
+                                            onClick = { soulPromptDraft = presetContent },
+                                            label = { Text(stringResource(preset.labelRes)) },
                                         )
                                     }
                                 }
@@ -260,7 +259,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                     value = soulPromptDraft,
                                     onValueChange = { soulPromptDraft = it },
                                     placeholder = {
-                                        Text("例如：回答保持简洁直接；涉及代码任务先验证再给结论；每天晚上 9 点汇总待办...")
+                                        Text(stringResource(R.string.setting_bot_profile_soul_placeholder))
                                     },
                                     minLines = 6,
                                     maxLines = 14,
@@ -274,7 +273,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                 ) {
                                     if (soulPromptDraft.isNotBlank()) {
                                         TextButton(onClick = { soulPromptDraft = "" }) {
-                                            Text("清空人设")
+                                            Text(stringResource(R.string.setting_bot_profile_soul_clear))
                                         }
                                     }
                                     Button(
@@ -288,7 +287,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                                 .padding(end = 6.dp)
                                                 .size(16.dp),
                                         )
-                                        Text("保存更改")
+                                        Text(stringResource(R.string.setting_bot_profile_save_changes))
                                     }
                                 }
                             }
@@ -299,12 +298,12 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
 
             item(key = "userProfile") {
                 CardGroup(
-                    title = { Text("我的资料") },
+                    title = { Text(stringResource(R.string.setting_bot_profile_section_user)) },
                 ) {
                     item(
                         leadingContent = {
                             UIAvatar(
-                                name = userNicknameDraft.trim().ifEmpty { "我" },
+                                name = userNicknameDraft.trim().ifEmpty { meFallback },
                                 value = settings.displaySetting.userAvatar,
                                 onUpdate = { avatar ->
                                     vm.updateSettings { latest ->
@@ -315,20 +314,20 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                         )
                                     }
                                     scope.launch {
-                                        snackbarHostState.showSnackbar("已更新我的头像")
+                                        snackbarHostState.showSnackbar(userAvatarUpdatedToast)
                                     }
                                 },
                                 modifier = Modifier.size(56.dp),
                             )
                         },
-                        headlineContent = { Text("我的头像") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_user_avatar_title)) },
                         supportingContent = {
-                            Text("点击左侧头像更改聊天界面中展示的个人头像")
+                            Text(stringResource(R.string.setting_bot_profile_user_avatar_desc))
                         },
                     )
 
                     item(
-                        headlineContent = { Text("我的称呼 / 昵称") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_nickname_title)) },
                         supportingContent = {
                             Column(
                                 modifier = Modifier
@@ -339,7 +338,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                 OutlinedTextField(
                                     value = userNicknameDraft,
                                     onValueChange = { userNicknameDraft = it },
-                                    placeholder = { Text("设置聊天时显示的个人昵称") },
+                                    placeholder = { Text(stringResource(R.string.setting_bot_profile_nickname_placeholder)) },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -359,12 +358,12 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                                 )
                                             }
                                             scope.launch {
-                                                snackbarHostState.showSnackbar("已保存个人称呼")
+                                                snackbarHostState.showSnackbar(nicknameSavedToast)
                                             }
                                         },
                                         enabled = isUserProfileDirty && !settings.init,
                                     ) {
-                                        Text("保存称呼")
+                                        Text(stringResource(R.string.setting_bot_profile_save_nickname))
                                     }
                                 }
                             }
@@ -380,16 +379,24 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                 val decisionCount = memoryCountsByCategory[MemoryCategory.DECISIONS] ?: 0
 
                 CardGroup(
-                    title = { Text("长期记忆与上下文") },
+                    title = { Text(stringResource(R.string.setting_bot_profile_section_memory)) },
                 ) {
                     item(
                         onClick = {
-                            navController.navigate(Screen.AssistantMemory(settings.assistantId.toString()))
+                            navController.navigate(Screen.AssistantMemory(currentAssistant.id.toString()))
                         },
                         leadingContent = { Icon(HugeIcons.Book01, null) },
-                        headlineContent = { Text("统一长期记忆") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_unified_memory_title)) },
                         supportingContent = {
-                            Text("偏好 $prefCount · 项目 $projCount · 例行 $routineCount · 决策 $decisionCount")
+                            Text(
+                                stringResource(
+                                    R.string.setting_bot_profile_memory_counts,
+                                    prefCount,
+                                    projCount,
+                                    routineCount,
+                                    decisionCount,
+                                )
+                            )
                         },
                         trailingContent = {
                             Row(
@@ -397,7 +404,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Tag(type = TagType.INFO) {
-                                    Text("${globalMemories.size} 条")
+                                    Text(stringResource(R.string.bot_count_items, globalMemories.size))
                                 }
                                 Icon(
                                     imageVector = HugeIcons.ArrowRight01,
@@ -411,9 +418,9 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.SettingModels) },
                         leadingContent = { Icon(HugeIcons.AiMagic, null) },
-                        headlineContent = { Text("模型分工与长对话整理") },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_models_compaction_title)) },
                         supportingContent = {
-                            Text("管理主力 / 轻量 / 深度三档模型与长对话自动整理阈值")
+                            Text(stringResource(R.string.setting_bot_profile_models_compaction_desc))
                         },
                         trailingContent = {
                             Icon(
@@ -427,9 +434,9 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.Assistant) },
                         leadingContent = { Icon(HugeIcons.LookTop, null) },
-                        headlineContent = { Text("底层助手兼容配置（高级）") },
+                        headlineContent = { Text(stringResource(R.string.setting_legacy_assistant_title)) },
                         supportingContent = {
-                            Text("调整默认助手温度、请求头、注入项等传统高级参数")
+                            Text(stringResource(R.string.setting_bot_profile_legacy_assistant_desc))
                         },
                         trailingContent = {
                             Icon(

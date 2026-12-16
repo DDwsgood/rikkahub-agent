@@ -176,7 +176,10 @@ fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? 
                 // lifecycle of the WebView piggybacks on the calling FGS — when the
                 // FGS dies, the whole pool dies with it. Subsequent tool calls will
                 // see Mode.Idle and return `browser_session_lost`.
-                val allowCookies = invocationContext?.allowBrowserInteract ?: true
+                // P0-05: Re-check live BROWSER_INTERACT authorization (via isToolAuthorized when
+                // available) so revoking BROWSER_INTERACT mid-run immediately forces anonymous mode.
+                val allowCookies = invocationContext?.isToolAuthorized?.invoke("browser_click")
+                    ?: (invocationContext?.allowBrowserInteract ?: true)
                 val session = HeadlessBrowserSessionPool.getOrCreate(context, callerConvId)
                 val webView = withContext(Dispatchers.Main) {
                     session.start(callerConvId, allowCookies = allowCookies)
@@ -185,6 +188,7 @@ fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? 
                 // controller binding. Same-conv re-bind is always accepted, so the
                 // common per-task reuse path is unaffected.
                 if (!BrowserController.bindHeadless(callerConvId, webView)) {
+                    HeadlessBrowserSessionPool.release(callerConvId)
                     return@withTimeoutOrNull BrowserController.bindBusyEnvelope()
                 }
                 BrowserController.startTaskWindow()

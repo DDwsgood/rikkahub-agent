@@ -102,6 +102,43 @@ class RootfsInstallerTest {
         assertEquals("x", File(target, "payload.txt").readText())
     }
 
+    @Test
+    fun `installFromAssetOrUrl restores previous usable rootfs when patcher throws`() {
+        val wsRoot = tmp.newFolder("ws-rollback")
+        val manager = WorkspaceManager(wsRoot)
+        val root = "ws1"
+        manager.ensureWorkspace(root)
+        val linuxDir = manager.linuxDir(root)
+        File(linuxDir, "bin").mkdirs()
+        File(linuxDir, "bin/sh").writeText("#!/bin/sh\necho OLD_ROOTFS\n")
+        File(linuxDir, "marker.txt").writeText("keep-me")
+
+        val archive = tmp.newFile("new-rootfs.tar.gz")
+        GZIPOutputStream(archive.outputStream()).use { out ->
+            out.writeTarEntry("bin/", '5', ByteArray(0))
+            out.writeTarEntry("bin/sh", '0', "#!/bin/sh\necho NEW_ROOTFS\n".toByteArray())
+            out.write(ByteArray(TAR_BLOCK * 2))
+        }
+
+        val installer = RootfsInstaller(
+            manager = manager,
+            patchAction = { throw IllegalStateException("simulated patch failure") },
+        )
+        assertThrows(IllegalStateException::class.java) {
+            installer.installFromAssetOrUrl(
+                root = root,
+                assetName = "rootfs.tar.gz",
+                openBundledAsset = { archive.inputStream() },
+                url = null,
+            )
+        }
+
+        // Previous working rootfs MUST be restored completely intact!
+        assertTrue(hasUsableRootfsDir(linuxDir))
+        assertEquals("keep-me", File(linuxDir, "marker.txt").readText())
+        assertTrue(File(linuxDir, "bin/sh").readText().contains("OLD_ROOTFS"))
+    }
+
     private fun createInstaller() = RootfsInstaller(WorkspaceManager(tmp.newFolder()))
 
     private fun OutputStream.writeTarEntry(name: String, type: Char, data: ByteArray) {

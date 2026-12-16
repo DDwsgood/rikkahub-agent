@@ -1122,11 +1122,11 @@ private fun PermissionedSwitch(
                         onCheckedChange(true)
                     } else {
                         val name = when {
-                            requiresWriteSettings -> "WRITE_SETTINGS"
-                            requiresDndAccess -> "DND access"
-                            requiresAccessibilityService -> "Accessibility service"
-                            requiresNotificationListener -> "Notification access"
-                            requiresAllFilesAccess -> "All files access"
+                            requiresWriteSettings -> ctx.getString(R.string.perm_label_write_settings)
+                            requiresDndAccess -> ctx.getString(R.string.perm_label_dnd)
+                            requiresAccessibilityService -> ctx.getString(R.string.perm_label_accessibility)
+                            requiresNotificationListener -> ctx.getString(R.string.perm_label_notification_listener)
+                            requiresAllFilesAccess -> ctx.getString(R.string.doctor_label_all_files)
                             else -> ""
                         }
                         toaster.show(

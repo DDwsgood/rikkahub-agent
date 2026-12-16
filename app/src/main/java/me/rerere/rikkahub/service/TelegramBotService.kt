@@ -134,11 +134,33 @@ class TelegramBotService : Service() {
     private fun conversationMutexFor(convId: Uuid): Mutex =
         conversationMutexes.getOrPut(convId) { Mutex() }
 
-    private fun allowedArtifactRoots(): List<java.io.File> = listOf(
-        java.io.File(applicationContext.filesDir, "task_artifacts"),
-        java.io.File(applicationContext.filesDir, "upload"),
-        java.io.File(applicationContext.cacheDir, "telegram_outbox"),
-    )
+    private fun allowedArtifactRoots(sourceTaskId: Uuid? = null): List<java.io.File> = buildList {
+        if (sourceTaskId != null) {
+            add(java.io.File(applicationContext.filesDir, "task_artifacts/$sourceTaskId"))
+        } else {
+            add(java.io.File(applicationContext.filesDir, "task_artifacts"))
+        }
+        add(java.io.File(applicationContext.filesDir, "chat_files"))
+        add(java.io.File(applicationContext.filesDir, "upload"))
+        add(java.io.File(applicationContext.cacheDir, "workspace_share"))
+        add(java.io.File(applicationContext.cacheDir, "telegram_outbox"))
+    }
+
+    /** Tracks the specific ChatService generation Job launched by each Telegram chat so
+     *  /new and /stop on shared MAIN_BOT_CONVERSATION_ID never cancel an unrelated phone turn. */
+    internal val activeGenerationJobsByChat = java.util.concurrent.ConcurrentHashMap<Long, Job>()
+
+    private suspend fun isChatStillAuthorizedForConversation(chatId: Long, convId: Uuid): Boolean {
+        val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return false
+        if (!cfg.enabled || chatId !in cfg.whitelist) return false
+        if (convId == MAIN_BOT_CONVERSATION_ID) {
+            val settings = runCatching { settingsStore.awaitLoadedSettings() }
+                .getOrDefault(settingsStore.settingsFlow.value)
+            if (!settings.telegramUnifiedMainThread) return false
+        }
+        val currentMapping = runCatching { chatRepo.getByChatId(chatId) }.getOrNull() ?: return false
+        return currentMapping.conversationId == convId.toString()
+    }
 
     /**
      * Per-toolCallId mutex used to serialise inline-keyboard tap callbacks for the SAME
@@ -559,9 +581,12 @@ class TelegramBotService : Service() {
     private suspend fun listenForExternalGenerationCompletions() {
         chatService.generationCompletionEvents.collect { event ->
             val convId = event.conversationId
-            // Skip if handleIncoming is driving this turn — it streams + finalises the
-            // assistant text to Telegram on its own.
-            if (convId in activeHandleIncomingConvs) return@collect
+            // Skip if handleIncoming is driving THIS Telegram turn — it streams + finalises the
+            // assistant text to Telegram on its own. Queued TASK/CRON events are NOT driven by
+            // handleIncoming and must still route to their explicit target chat.
+            if (event.origin == ChatService.TurnOrigin.TELEGRAM && convId in activeHandleIncomingConvs) {
+                return@collect
+            }
             val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return@collect
             if (!cfg.enabled || cfg.whitelist.isEmpty()) return@collect
             val settings = runCatching { settingsStore.awaitLoadedSettings() }
@@ -586,14 +611,15 @@ class TelegramBotService : Service() {
                 }
             if (eligibleChatIds.isEmpty()) return@collect
 
-            // Harvest the most-recent assistant text. Mirrors SubAgentEngine.harvestFinalText
-            // but pulls from the live in-memory state when available so we get whatever the
-            // last gen actually produced (DB write may lag a few hundred ms behind).
+            // Extract ONLY the assistant message produced by THIS completion event (never guess
+            // by grabbing an arbitrary latest message from another turn).
             val text = runCatching {
                 val conv = chatService.getConversationFlow(convId).value
                 val selected = conv.messageNodes.mapNotNull { it.messages.getOrNull(it.selectIndex) }
-                val lastAssistant = selected.lastOrNull { it.role.name.equals("assistant", ignoreCase = true) }
-                lastAssistant?.parts
+                val targetAssistant = event.assistantMessageId?.let { targetId ->
+                    selected.lastOrNull { it.id == targetId }
+                } ?: selected.lastOrNull { it.role.name.equals("assistant", ignoreCase = true) }
+                targetAssistant?.parts
                     ?.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>()
                     ?.joinToString("\n") { it.text }
                     ?.trim()
@@ -606,13 +632,27 @@ class TelegramBotService : Service() {
             }
             val prepared = prepareTelegramReplyWithArtifacts(
                 rawText = text,
-                allowedRoots = allowedArtifactRoots(),
+                allowedRoots = allowedArtifactRoots(event.sourceTaskId),
             ) { id ->
-                runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+                // P0-04: Only permit artifacts explicitly bound to this delivery event / source task.
+                val allowedByEvent = event.deliveredArtifactIds.isEmpty() || id in event.deliveredArtifactIds
+                if (!allowedByEvent) {
+                    null
+                } else {
+                    val artifact = runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+                    if (artifact != null && event.sourceTaskId != null &&
+                        artifact.taskConversationId != event.sourceTaskId
+                    ) {
+                        null
+                    } else {
+                        artifact
+                    }
+                }
             }
             for (targetChatId in eligibleChatIds) {
+                if (!isChatStillAuthorizedForConversation(targetChatId, convId)) continue
                 runCatching {
-                    sendChunked(targetChatId, prepared.text, replyTo = null)
+                    sendChunked(targetChatId, prepared.text, replyTo = event.replyToMessageId)
                     deliverArtifactMedia(targetChatId, prepared.mediaAttachments)
                     android.util.Log.i(
                         TAG,
@@ -823,9 +863,15 @@ class TelegramBotService : Service() {
             att.kind == AttachmentKind.VIDEO_NOTE
         }
         val hasPhotoAttachment = m.photoFileIds.isNotEmpty()
-        me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.set(
-            convId,
-            buildAgentContextPreamble(cfg, m.chatId, wasCreated, hasAudioAttachment, hasPhotoAttachment),
+        // P1-07: Bind Telegram context preamble to THIS turn only (passed via startMessageTurn
+        // instead of mutating shared ConversationSystemAddendum) so subsequent phone turns on
+        // MAIN_BOT_CONVERSATION_ID NEVER inherit Telegram identity or chat_id.
+        val turnSystemAddendum = buildAgentContextPreamble(
+            cfg,
+            m.chatId,
+            wasCreated,
+            hasAudioAttachment,
+            hasPhotoAttachment,
         )
         // Download any inbound photos to the per-chat shared-storage inbox. They are attached as
         // UIMessagePart.Image for the vision pipeline (FileEncoder reads file:// only) AND their
@@ -860,12 +906,16 @@ class TelegramBotService : Service() {
         val baselineMessageCount = conversationRepo.getConversationById(convId)
             ?.currentMessages?.size ?: 0
 
-        chatService.sendMessage(
+        val turnHandle = chatService.startMessageTurn(
             conversationId = convId,
             content = parts,
             origin = ChatService.TurnOrigin.TELEGRAM,
             telegramChatId = m.chatId,
+            replyToMessageId = m.messageId,
+            systemAddendum = turnSystemAddendum,
         )
+        val anchorUserNodeId = turnHandle.userNodeId
+        turnHandle.job?.let { activeGenerationJobsByChat[m.chatId] = it }
 
         // Phase 24 — open a cross-pillar ledger row for THIS Telegram turn. kind=telegram,
         // domain_id=conversation id; one row per turn (a fresh row each inbound message).
@@ -968,14 +1018,15 @@ class TelegramBotService : Service() {
                         while (sliceWaitedMs < STREAM_EDIT_INTERVAL_MS) {
                             delay(pollSliceMs)
                             sliceWaitedMs += pollSliceMs
-                            val peek = renderAssistantStream(convId, finalizing = false, baselineMessageCount)
+                            val peek = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
                             val grew = peek.length - lastSent.length
                             if (grew >= STREAM_EDIT_BURST_THRESHOLD_CHARS) {
                                 val sinceLast = System.currentTimeMillis() - lastEditAtMs
                                 if (sinceLast >= STREAM_EDIT_MIN_GAP_MS) break
                             }
                         }
-                        val rendered = renderAssistantStream(convId, finalizing = false, baselineMessageCount)
+                        if (!isChatStillAuthorizedForConversation(m.chatId, convId)) break
+                        val rendered = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
                         if (rendered.isBlank() || rendered == lastSent) continue
                         val cappedRaw = truncateForLiveEdit(rendered, MAX_CHARS)
                         val capped = TelegramHtmlRenderer.render(cappedRaw)
@@ -1004,10 +1055,8 @@ class TelegramBotService : Service() {
                     try { editJob?.cancelAndJoin() } catch (_: Throwable) {}
                 }
 
-                // Enumerate any tool calls now sitting in Pending. Anything we haven't
-                // already sent a keyboard for gets a fresh approval prompt.
-                val pendingTools = chatService.getConversationFlow(convId).value
-                    .currentMessages.drop(baselineMessageCount)
+                // Enumerate any tool calls now sitting in Pending for THIS turn only.
+                val pendingTools = turnMessagesForAnchor(convId, baselineMessageCount, anchorUserNodeId)
                     .flatMap { it.parts.filterIsInstance<UIMessagePart.Tool>() }
                     .filter { it.isPending }
                 if (pendingTools.isEmpty()) break  // no approvals needed → done
@@ -1084,6 +1133,8 @@ class TelegramBotService : Service() {
                 removalJob
             }
             HeadlessConversations.unmark(convId)
+            turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
+            chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
             // Phase 24 — mark the ledger row terminal. cancelled (/stop or /new) →
             // cancelled; a generation error → failed; otherwise succeeded. Runs in the
             // finally so the row is closed even on the CancellationException re-throw path.
@@ -1099,13 +1150,22 @@ class TelegramBotService : Service() {
             )
         }
 
-        val rawFinalReply = renderAssistantStream(convId, finalizing = true, baselineMessageCount)
+        // P1-07: Re-verify chat whitelist, unified main-thread toggle, and active mapping right
+        // before sending the final reply so mid-turn revocation immediately stops delivery.
+        if (!isChatStillAuthorizedForConversation(m.chatId, convId)) {
+            android.util.Log.i(TAG, "handleIncoming: chat=${m.chatId} no longer authorized for conv=$convId; aborting delivery")
+            return
+        }
+
+        val rawFinalReply = renderAssistantStream(convId, finalizing = true, baselineMessageCount, anchorUserNodeId)
         val preparedFinal = if (rawFinalReply.isNotBlank()) {
             prepareTelegramReplyWithArtifacts(
                 rawText = rawFinalReply,
                 allowedRoots = allowedArtifactRoots(),
             ) { id ->
-                runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+                // Direct Telegram turn may reference artifacts created during this turn or belonging to convId.
+                val artifact = runCatching { taskArtifactRepo.getById(id) }.getOrNull()
+                artifact?.takeIf { it.taskConversationId == convId || convId == MAIN_BOT_CONVERSATION_ID }
             }
         } else {
             PreparedTelegramReply(text = rawFinalReply)
@@ -1285,19 +1345,34 @@ class TelegramBotService : Service() {
         }
     }
 
+    private fun turnMessagesForAnchor(
+        convId: kotlin.uuid.Uuid,
+        baselineMessageCount: Int,
+        anchorUserNodeId: kotlin.uuid.Uuid?,
+    ): List<me.rerere.ai.ui.UIMessage> {
+        val conv = chatService.getConversationFlow(convId).value
+        if (anchorUserNodeId != null) {
+            val idx = conv.messageNodes.indexOfFirst { it.id == anchorUserNodeId }
+            if (idx >= 0) {
+                val result = mutableListOf<me.rerere.ai.ui.UIMessage>()
+                for (i in (idx + 1) until conv.messageNodes.size) {
+                    val msg = conv.messageNodes[i].currentMessage
+                    if (msg.role == MessageRole.USER) break
+                    result += msg
+                }
+                return result
+            }
+        }
+        return conv.currentMessages.drop(baselineMessageCount)
+    }
+
     private suspend fun renderAssistantStream(
         convId: kotlin.uuid.Uuid,
         finalizing: Boolean,
         baselineMessageCount: Int,
+        anchorUserNodeId: kotlin.uuid.Uuid? = null,
     ): String {
-        // Read from the LIVE in-memory state, not the persisted DB row. The DB only gets
-        // updated when generation finishes (or at occasional checkpoints), so reading via
-        // conversationRepo.getConversationById here meant every live edit saw the same
-        // pre-generation snapshot, the "blank or unchanged" guard skipped the edit, and
-        // the placeholder only updated once at the end. The StateFlow exposed by
-        // ChatService is the same source the in-app chat already streams from.
-        val conv = chatService.getConversationFlow(convId).value
-        val turnMessages = conv.currentMessages.drop(baselineMessageCount)
+        val turnMessages = turnMessagesForAnchor(convId, baselineMessageCount, anchorUserNodeId)
         val lastAssistant = turnMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
             ?: return ""
         // Markdown is preserved here — TelegramHtmlRenderer further down the pipeline
@@ -1438,11 +1513,14 @@ class TelegramBotService : Service() {
 
     private suspend fun handleNewScratchpadCommand(chatId: Long) {
         val existing = chatRepo.getByChatId(chatId)
+        // P1-07: Cancel ONLY the generation job launched by THIS Telegram chat when mapped to
+        // shared MAIN_BOT_CONVERSATION_ID, never killing an unrelated phone user's active turn.
+        activeGenerationJobsByChat.remove(chatId)?.cancel()
         if (existing != null) {
             runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
-                runCatching { chatService.stopGeneration(convId) }
-                me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
                 if (convId != MAIN_BOT_CONVERSATION_ID) {
+                    runCatching { chatService.stopGeneration(convId) }
+                    me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
                     me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(convId)
                     chatService.dropSession(convId)
                     runCatching {
@@ -2583,8 +2661,16 @@ internal fun shouldForwardCompletionToTelegram(
 ): Boolean {
     if (whitelist.isEmpty() || chatId !in whitelist) return false
     if (isMainBotConv && !unifiedMainThread) return false
+    // P0-03: Never broadcast to unrelated chats.
+    // - If an explicit target chat is specified, ONLY that exact chat receives the message.
+    // - If no target chat is specified (phone-initiated task), NEVER forward on MAIN_BOT_CONVERSATION_ID,
+    //   and NEVER broadcast TASK completions; only dedicated per-chat CRON conversations may forward.
+    if (event.telegramChatId != null && event.telegramChatId != chatId) return false
     return when (event.origin) {
-        ChatService.TurnOrigin.TASK, ChatService.TurnOrigin.CRON -> true
+        ChatService.TurnOrigin.TASK -> event.telegramChatId == chatId
+        ChatService.TurnOrigin.CRON -> {
+            if (isMainBotConv) event.telegramChatId == chatId else true
+        }
         ChatService.TurnOrigin.APP, ChatService.TurnOrigin.TELEGRAM, ChatService.TurnOrigin.EXTERNAL -> false
     }
 }

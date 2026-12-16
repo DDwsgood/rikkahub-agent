@@ -52,34 +52,56 @@ object BotPrompts {
             )
         }
         val footerReserve = 120
-        val selected = mutableListOf<AssistantMemory>()
-        var usedChars = header.length + footerReserve
+        val categoryHeaderReserve = 64
+        val selectedLines = linkedMapOf<MemoryCategory, MutableList<String>>()
+        var usedChars = header.length + footerReserve + categoryHeaderReserve
+        var includedCount = 0
         for (memory in prioritized) {
-            val lineLen = memory.content.trim().length + 32
-            if (selected.isNotEmpty() && usedChars + lineLen > budget) break
-            selected += memory
-            usedChars += lineLen
+            val normalizedContent = memory.content.trim().replace(Regex("""\s*\n\s*"""), " ")
+            val pinTag = if (memory.pinned) " [pinned]" else ""
+            val prefix = "- [id=${memory.id}]$pinTag "
+            val fullLine = "$prefix$normalizedContent"
+            val remaining = budget - usedChars
+            if (fullLine.length + 1 <= remaining) {
+                val cat = MemoryCategory.fromWire(memory.category)
+                selectedLines.getOrPut(cat) { mutableListOf() }.add(fullLine)
+                usedChars += fullLine.length + 1
+                includedCount++
+            } else if (includedCount == 0 && remaining > prefix.length + 24) {
+                // P1-17: Strictly enforce budget even on the very first pinned/long note!
+                val suffix = "… (truncated; call `memory_recall`)"
+                val maxContentLen = (remaining - prefix.length - suffix.length - 1).coerceAtLeast(8)
+                val clipped = "$prefix${normalizedContent.take(maxContentLen)}$suffix"
+                val cat = MemoryCategory.fromWire(memory.category)
+                selectedLines.getOrPut(cat) { mutableListOf() }.add(clipped)
+                usedChars += clipped.length + 1
+                includedCount++
+                break
+            } else {
+                break
+            }
         }
-        val omittedCount = (prioritized.size - selected.size).coerceAtLeast(0)
-        val grouped = selected.groupBy { MemoryCategory.fromWire(it.category) }
-        return buildString {
+        val omittedCount = (prioritized.size - includedCount).coerceAtLeast(0)
+        val built = buildString {
             append(header)
             MemoryCategory.entries.forEach { category ->
-                val items = grouped[category].orEmpty()
-                if (items.isEmpty()) return@forEach
+                val lines = selectedLines[category].orEmpty()
+                if (lines.isEmpty()) return@forEach
                 appendLine()
                 appendLine("### ${category.wire}")
-                items.forEach { memory ->
-                    val normalizedContent = memory.content.trim().replace(Regex("""\s*\n\s*"""), " ")
-                    val pinTag = if (memory.pinned) " [pinned]" else ""
-                    appendLine("- [id=${memory.id}]$pinTag $normalizedContent")
-                }
+                lines.forEach { appendLine(it) }
             }
             if (omittedCount > 0) {
                 appendLine()
                 appendLine("... (+$omittedCount older notes omitted to fit prompt budget; call `memory_recall` to search them)")
             }
             append("</bot_notes>")
+        }
+        return if (built.length <= budget) {
+            built
+        } else {
+            val closeTag = "\n</bot_notes>"
+            built.take((budget - closeTag.length).coerceAtLeast(0)) + closeTag
         }
     }
 

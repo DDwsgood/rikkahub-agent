@@ -195,7 +195,10 @@ class ChatDrawerVM(
         }
     }
 
-    fun createScratchpad(onCreated: (Uuid) -> Unit) {
+    fun createScratchpad(
+        defaultTitle: String = "Temporary Chat",
+        onCreated: (Uuid) -> Unit,
+    ) {
         viewModelScope.launch {
             val assistantId = assistantIdFlow.first()
             val newId = Uuid.random()
@@ -204,7 +207,7 @@ class ChatDrawerVM(
                 id = newId,
                 assistantId = assistantId,
                 newConversation = true,
-            ).copy(title = "临时对话")
+            ).copy(title = defaultTitle)
             conversationRepo.insertConversation(conv)
             taskSessionRepo.upsert(
                 TaskSession(
@@ -213,7 +216,7 @@ class ChatDrawerVM(
                     agentRunId = null,
                     sessionKind = SessionKind.SCRATCHPAD,
                     triggerSource = TaskTriggerSource.USER_DISPATCH,
-                    title = "临时对话",
+                    title = defaultTitle,
                     modelTier = ModelTier.BALANCED,
                     resolvedModelId = null,
                     grantedPacks = emptySet(),

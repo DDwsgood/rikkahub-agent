@@ -325,14 +325,14 @@ fun McpPicker(
                         )
                         Text(
                             text = when (val s = status) {
-                                is McpStatus.Idle -> "Idle"
-                                is McpStatus.Connecting -> "Connecting"
-                                is McpStatus.Connected -> "Connected"
-                                is McpStatus.Reconnecting -> "Reconnecting (${s.attempt}/${s.maxAttempts})"
-                                is McpStatus.Error -> "Error: ${s.message}"
-                                is McpStatus.NeedsAuthorization -> "Needs authorization"
-                                is McpStatus.Authorizing -> "Authorizing"
-                                is McpStatus.WaitingForWorkspace -> "Waiting for workspace ready"
+                                is McpStatus.Idle -> stringResource(R.string.mcp_status_idle)
+                                is McpStatus.Connecting -> stringResource(R.string.mcp_status_connecting)
+                                is McpStatus.Connected -> stringResource(R.string.mcp_status_connected)
+                                is McpStatus.Reconnecting -> stringResource(R.string.mcp_status_reconnecting, s.attempt, s.maxAttempts)
+                                is McpStatus.Error -> stringResource(R.string.mcp_status_error, s.message)
+                                is McpStatus.NeedsAuthorization -> stringResource(R.string.mcp_status_needs_authorization)
+                                is McpStatus.Authorizing -> stringResource(R.string.mcp_status_authorizing)
+                                is McpStatus.WaitingForWorkspace -> stringResource(R.string.mcp_status_waiting_for_workspace)
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = LocalContentColor.current.copy(alpha = 0.8f),

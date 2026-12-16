@@ -51,10 +51,13 @@ class BackupManager(
                     addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
                 }
                 if (includeFiles) {
-                    for (folder in listOf(FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.IMAGES)) {
+                    for (folder in BACKUP_FILE_FOLDERS) {
                         val directory = File(context.filesDir, folder)
-                        val files = if (folder == FileFolders.SKILLS) directory.walkTopDown().asSequence()
-                        else directory.listFiles().orEmpty().asSequence()
+                        val files = if (folder in RECURSIVE_BACKUP_FOLDERS) {
+                            directory.walkTopDown().asSequence()
+                        } else {
+                            directory.listFiles().orEmpty().asSequence()
+                        }
                         for (file in files.filter { it.isFile }) {
                             currentCoroutineContext().ensureActive()
                             val relative = file.relativeTo(directory).invariantSeparatorsPath
@@ -121,6 +124,12 @@ class BackupManager(
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
                         val room = AppDatabaseFactory.create(context, stagedDatabase.absolutePath)
                         try {
+                            if (includeFiles) {
+                                DatabaseBackup.rebaseRestoredTaskArtifactPaths(
+                                    database = room.openHelper.writableDatabase,
+                                    filesDir = context.filesDir,
+                                )
+                            }
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
                         } finally {
                             room.close()
@@ -143,14 +152,7 @@ class BackupManager(
             }
         }
 
-    private fun isAttachment(name: String): Boolean {
-        val folder = name.substringBefore('/')
-        if (folder !in listOf(FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.IMAGES) || '/' !in name) return false
-        val relative = name.substringAfter('/')
-        require(relative.isNotBlank()) { "Invalid backup attachment: $name" }
-        require(folder == FileFolders.SKILLS || '/' !in relative) { "Invalid backup attachment: $name" }
-        return true
-    }
+    private fun isAttachment(name: String): Boolean = isSupportedBackupAttachment(name)
 
     private fun addFile(zip: ZipOutputStream, file: File, name: String) {
         zip.putNextEntry(ZipEntry(name))
@@ -159,6 +161,30 @@ class BackupManager(
     }
 
     companion object {
+        internal val BACKUP_FILE_FOLDERS = listOf(
+            FileFolders.UPLOAD,
+            FileFolders.SKILLS,
+            FileFolders.FONTS,
+            FileFolders.IMAGES,
+            FileFolders.TASK_ARTIFACTS,
+        )
+
+        internal val RECURSIVE_BACKUP_FOLDERS = setOf(
+            FileFolders.SKILLS,
+            FileFolders.TASK_ARTIFACTS,
+        )
+
+        internal fun isSupportedBackupAttachment(name: String): Boolean {
+            val folder = name.substringBefore('/')
+            if (folder !in BACKUP_FILE_FOLDERS || '/' !in name) return false
+            val relative = name.substringAfter('/')
+            require(relative.isNotBlank()) { "Invalid backup attachment: $name" }
+            require(folder in RECURSIVE_BACKUP_FOLDERS || '/' !in relative) {
+                "Invalid backup attachment: $name"
+            }
+            return true
+        }
+
         private fun pendingRestore(context: Context) = PendingRestore(
             root = File(context.noBackupFilesDir, "backup-restore"),
             databaseFile = context.getDatabasePath(SQLiteConfiguration.DATABASE_NAME),

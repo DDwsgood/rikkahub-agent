@@ -60,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +82,7 @@ import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Share08
 import me.rerere.hugeicons.stroke.StopCircle
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
@@ -184,7 +186,7 @@ fun WorkspaceHubSheet(
             fileEntries = list
             filesLoading = false
         }.onFailure { err ->
-            filesError = err.message ?: "无法读取目录"
+            filesError = err.message ?: context.getString(R.string.workspace_hub_err_read_dir)
             filesLoading = false
         }
     }
@@ -199,12 +201,18 @@ fun WorkspaceHubSheet(
         scope.launch {
             runCatching {
                 val out = context.contentResolver.openOutputStream(uri)
-                    ?: error("无法打开目标文件流")
+                    ?: error(context.getString(R.string.workspace_hub_err_open_stream))
                 workspaceRepo.exportFile(ws.id, WorkspaceStorageArea.FILES, entry.path, out)
             }.onSuccess {
-                toaster.show("已导出 ${entry.name}", type = ToastType.Success)
+                toaster.show(
+                    context.getString(R.string.workspace_hub_toast_exported, entry.name),
+                    type = ToastType.Success,
+                )
             }.onFailure { err ->
-                toaster.show(err.message ?: "导出失败", type = ToastType.Error)
+                toaster.show(
+                    err.message ?: context.getString(R.string.workspace_hub_toast_export_failed),
+                    type = ToastType.Error,
+                )
             }
         }
     }
@@ -220,7 +228,10 @@ fun WorkspaceHubSheet(
                     workspaceRepo.exportFile(ws.id, WorkspaceStorageArea.FILES, entry.path, out)
                 }
             }.onSuccess(onReady).onFailure { err ->
-                toaster.show(err.message ?: "无法打开文件", type = ToastType.Error)
+                toaster.show(
+                    err.message ?: context.getString(R.string.workspace_hub_toast_open_failed),
+                    type = ToastType.Error,
+                )
             }
         }
     }
@@ -257,9 +268,13 @@ fun WorkspaceHubSheet(
             val missing = toolProbe?.missingTools.orEmpty()
             toaster.show(
                 when {
-                    toolProbe?.rootfsReady != true -> "Linux 基础环境尚未就绪"
-                    missing.isEmpty() -> "环境检查通过，核心工具均已安装"
-                    else -> "检测到缺失 ${missing.size} 项常用工具：${missing.joinToString(", ")}"
+                    toolProbe?.rootfsReady != true -> context.getString(R.string.workspace_hub_probe_not_ready)
+                    missing.isEmpty() -> context.getString(R.string.workspace_hub_probe_all_ok)
+                    else -> context.getString(
+                        R.string.workspace_hub_probe_missing,
+                        missing.size,
+                        missing.joinToString(", "),
+                    )
                 },
                 type = if (toolProbe?.rootfsReady == true && missing.isEmpty()) ToastType.Success else ToastType.Normal,
             )
@@ -277,8 +292,11 @@ fun WorkspaceHubSheet(
                 toaster.show(msg, type = ToastType.Success)
                 refreshTick++
             }.onFailure { err ->
-                installError = err.message ?: "补齐工具失败，请检查网络连接"
-                toaster.show("补齐常用工具失败", type = ToastType.Error)
+                installError = err.message ?: context.getString(R.string.workspace_hub_toolchain_err_net)
+                toaster.show(
+                    context.getString(R.string.workspace_hub_toolchain_toast_failed),
+                    type = ToastType.Error,
+                )
             }
             isInstallingToolchain = false
         }
@@ -313,14 +331,20 @@ fun WorkspaceHubSheet(
                 )
                 if (ok) {
                     settingsStore.update { it.copy(prootSetupCompleted = true) }
-                    toaster.show("PRoot 核心环境已就绪", type = ToastType.Success)
+                    toaster.show(
+                        context.getString(R.string.workspace_hub_core_ready),
+                        type = ToastType.Success,
+                    )
                     refreshTick++
                 } else {
-                    installError = "找不到目标工作区"
+                    installError = context.getString(R.string.workspace_hub_err_no_target)
                 }
             } catch (e: Throwable) {
-                installError = e.message ?: "安装失败，请检查网络连接后重试"
-                toaster.show("核心环境安装失败", type = ToastType.Error)
+                installError = e.message ?: context.getString(R.string.workspace_hub_install_err_net)
+                toaster.show(
+                    context.getString(R.string.workspace_hub_core_install_failed),
+                    type = ToastType.Error,
+                )
             } finally {
                 isInstallingCore = false
             }
@@ -355,12 +379,13 @@ fun WorkspaceHubSheet(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "工作区中心",
+                        text = stringResource(R.string.workspace_hub_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = activeWorkspace?.let { "${it.name} · /workspace" } ?: "尚未创建默认工作区",
+                        text = activeWorkspace?.let { "${it.name} · /workspace" }
+                            ?: stringResource(R.string.workspace_hub_no_default),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -368,12 +393,19 @@ fun WorkspaceHubSheet(
                     )
                 }
                 IconButton(onClick = { refreshTick++ }) {
-                    Icon(HugeIcons.Refresh01, contentDescription = "刷新")
+                    Icon(
+                        HugeIcons.Refresh01,
+                        contentDescription = stringResource(R.string.workspace_hub_refresh),
+                    )
                 }
             }
 
             // 3-Tab Segmented Switcher
-            val tabs = listOf("状态", "文件与产物", "进程与终端")
+            val tabs = listOf(
+                stringResource(R.string.workspace_hub_tab_status),
+                stringResource(R.string.workspace_hub_tab_files),
+                stringResource(R.string.workspace_hub_tab_processes),
+            )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 tabs.forEachIndexed { index, label ->
                     SegmentedButton(
@@ -452,7 +484,10 @@ fun WorkspaceHubSheet(
 
                                     WorkspaceFileType.OTHER -> stageAndRun(entry) { file ->
                                         if (!WorkspacePublicExport.openCachedFileExternally(context, file)) {
-                                            toaster.show("没有可打开此文件的外部应用", type = ToastType.Warning)
+                                            toaster.show(
+                                                context.getString(R.string.workspace_hub_no_external_app),
+                                                type = ToastType.Warning,
+                                            )
                                         }
                                     }
                                 }
@@ -466,14 +501,20 @@ fun WorkspaceHubSheet(
                     onOpenExternal = { entry ->
                         stageAndRun(entry) { file ->
                             if (!WorkspacePublicExport.openCachedFileExternally(context, file)) {
-                                toaster.show("没有可打开此文件的外部应用", type = ToastType.Warning)
+                                toaster.show(
+                                    context.getString(R.string.workspace_hub_no_external_app),
+                                    type = ToastType.Warning,
+                                )
                             }
                         }
                     },
                     onShareEntry = { entry ->
                         stageAndRun(entry) { file ->
                             if (!WorkspacePublicExport.shareCachedFile(context, file)) {
-                                toaster.show("分享失败", type = ToastType.Warning)
+                                toaster.show(
+                                    context.getString(R.string.workspace_hub_share_failed),
+                                    type = ToastType.Warning,
+                                )
                             }
                         }
                     },
@@ -497,7 +538,11 @@ fun WorkspaceHubSheet(
                                 val killed = runCatching { workspaceRepo.killBackground(ws.id, taskId) }
                                     .getOrDefault(false)
                                 toaster.show(
-                                    if (killed) "已终止进程 $taskId" else "进程已退出",
+                                    if (killed) {
+                                        context.getString(R.string.workspace_hub_proc_killed, taskId)
+                                    } else {
+                                        context.getString(R.string.workspace_hub_proc_exited)
+                                    },
                                     type = if (killed) ToastType.Success else ToastType.Warning,
                                 )
                                 refreshTick++
@@ -526,9 +571,9 @@ fun WorkspaceHubSheet(
     if (showConfirmRebuildDialog) {
         AlertDialog(
             onDismissRequest = { showConfirmRebuildDialog = false },
-            title = { Text("确认重建 Linux 根目录？") },
+            title = { Text(stringResource(R.string.proot_rebuild_confirm_title)) },
             text = {
-                Text("此操作会停止当前工作区内正在运行的终端和后台进程，并重新解压替换 Linux 系统目录；你的 /workspace 项目文件会保留，但自行通过 apk/pip 安装的系统软件包需要重新安装。")
+                Text(stringResource(R.string.proot_rebuild_confirm_body_hub))
             },
             confirmButton = {
                 Button(
@@ -537,12 +582,12 @@ fun WorkspaceHubSheet(
                         triggerCoreInstallOrRepair()
                     },
                 ) {
-                    Text("确认重建")
+                    Text(stringResource(R.string.proot_rebuild_confirm_button))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showConfirmRebuildDialog = false }) {
-                    Text("取消")
+                    Text(stringResource(R.string.cancel))
                 }
             },
         )
@@ -577,25 +622,25 @@ private fun WorkspaceHubStatusTab(
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val (statusLabel, statusBg, statusFg) = when {
         isInstalling || shellStatus == WorkspaceShellStatus.INSTALLING -> Triple(
-            "安装中",
+            stringResource(R.string.workspace_hub_status_installing),
             MaterialTheme.colorScheme.tertiaryContainer,
             MaterialTheme.colorScheme.onTertiaryContainer,
         )
 
         shellStatus == WorkspaceShellStatus.READY -> Triple(
-            "已就绪",
+            stringResource(R.string.proot_onboarding_ready),
             if (isDark) Color(0xFF143824) else Color(0xFFDCFCE7),
             if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D),
         )
 
         shellStatus == WorkspaceShellStatus.BROKEN -> Triple(
-            "需修复",
+            stringResource(R.string.workspace_hub_status_broken),
             MaterialTheme.colorScheme.errorContainer,
             MaterialTheme.colorScheme.onErrorContainer,
         )
 
         else -> Triple(
-            "未安装",
+            stringResource(R.string.workspace_hub_status_not_installed),
             MaterialTheme.colorScheme.surfaceContainerHighest,
             MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -625,12 +670,13 @@ private fun WorkspaceHubStatusTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = workspace?.name ?: "未初始化工作区",
+                            text = workspace?.name ?: stringResource(R.string.setting_cap_ws_uninit),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = workspace?.let { "根目录：${it.root}" } ?: "点击下方按钮自动创建并初始化",
+                            text = workspace?.let { stringResource(R.string.workspace_hub_root_dir, it.root) }
+                                ?: stringResource(R.string.workspace_hub_tap_to_init),
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -655,25 +701,33 @@ private fun WorkspaceHubStatusTab(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
                 StatusKeyValueRow(
-                    label = "SDCard 挂载策略",
-                    value = when (sdcardMode) {
-                        WorkspaceSdcardMode.NONE -> "未挂载（严格沙箱隔离）"
-                        WorkspaceSdcardMode.READ_ONLY -> "只读挂载 (/sdcard RO)"
-                        WorkspaceSdcardMode.READ_WRITE -> "读写挂载 (/sdcard RW)"
-                    },
+                    label = stringResource(R.string.workspace_hub_sdcard_policy),
+                    value = stringResource(
+                        when (sdcardMode) {
+                            WorkspaceSdcardMode.NONE -> R.string.workspace_hub_sdcard_none
+                            WorkspaceSdcardMode.READ_ONLY -> R.string.workspace_hub_sdcard_ro
+                            WorkspaceSdcardMode.READ_WRITE -> R.string.workspace_hub_sdcard_rw
+                        },
+                    ),
                 )
                 StatusKeyValueRow(
-                    label = "共享目录 (/shared)",
-                    value = if (sharedDirEnabled) "已启用" else "未启用",
+                    label = stringResource(R.string.workspace_hub_shared_dir),
+                    value = stringResource(
+                        if (sharedDirEnabled) R.string.workspace_hub_enabled else R.string.workspace_hub_disabled,
+                    ),
                 )
 
                 if (toolProbe != null && workspace != null) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     Text(
                         text = if (toolProbe.rootfsReady) {
-                            "已检测工具 (${toolProbe.installedTools.size} / ${toolProbe.installedTools.size + toolProbe.missingTools.size})"
+                            stringResource(
+                                R.string.workspace_hub_tools_detected,
+                                toolProbe.installedTools.size,
+                                toolProbe.installedTools.size + toolProbe.missingTools.size,
+                            )
                         } else {
-                            "Linux 根目录尚未安装"
+                            stringResource(R.string.workspace_hub_rootfs_not_installed)
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -688,7 +742,7 @@ private fun WorkspaceHubStatusTab(
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
                             ) {
                                 Text(
-                                    text = "$bin · 已装",
+                                    text = stringResource(R.string.workspace_hub_tool_installed_tag, bin),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -697,12 +751,20 @@ private fun WorkspaceHubStatusTab(
                             }
                         }
                         toolProbe.missingTools.forEach { bin ->
+                            val manualOnly = bin in toolProbe.manualOnlyMissingTools
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
                             ) {
                                 Text(
-                                    text = "$bin · 未装",
+                                    text = stringResource(
+                                        if (manualOnly) {
+                                            R.string.workspace_hub_tool_manual_tag
+                                        } else {
+                                            R.string.workspace_hub_tool_installable_tag
+                                        },
+                                        bin,
+                                    ),
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -737,7 +799,11 @@ private fun WorkspaceHubStatusTab(
                             enabled = !isInstalling && !isInstallingToolchain && !isProbing,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("检查环境", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                stringResource(R.string.workspace_hub_btn_check_env),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         if (toolProbe?.missingTools?.isNotEmpty() == true) {
                             Button(
@@ -746,7 +812,13 @@ private fun WorkspaceHubStatusTab(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text(
-                                    text = if (isInstallingToolchain) "补齐中..." else "补齐常用工具",
+                                    text = stringResource(
+                                        if (isInstallingToolchain) {
+                                            R.string.workspace_hub_btn_installing_tools
+                                        } else {
+                                            R.string.workspace_hub_btn_install_tools
+                                        },
+                                    ),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -764,7 +836,15 @@ private fun WorkspaceHubStatusTab(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isInstalling) "正在重建 Linux 根目录..." else "重建 Linux 根目录（保留 /workspace）")
+                        Text(
+                            stringResource(
+                                if (isInstalling) {
+                                    R.string.workspace_hub_btn_rebuilding
+                                } else {
+                                    R.string.workspace_hub_btn_rebuild
+                                },
+                            ),
+                        )
                     }
                 } else {
                     Button(
@@ -779,11 +859,13 @@ private fun WorkspaceHubStatusTab(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = when {
-                                isInstalling -> "正在安装 Linux 基础环境..."
-                                workspace == null -> "创建并初始化默认工作区"
-                                else -> "一键安装 Linux 基础环境"
-                            },
+                            text = stringResource(
+                                when {
+                                    isInstalling -> R.string.workspace_hub_btn_installing_base
+                                    workspace == null -> R.string.workspace_hub_btn_create_default
+                                    else -> R.string.workspace_hub_btn_install_base
+                                },
+                            ),
                         )
                     }
                 }
@@ -798,14 +880,22 @@ private fun WorkspaceHubStatusTab(
                 onClick = onOpenAllWorkspaces,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("全部工作区", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    stringResource(R.string.workspace_hub_btn_all_workspaces),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (onOpenWorkspaceDetail != null) {
                 FilledTonalButton(
                     onClick = onOpenWorkspaceDetail,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("挂载与详情", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        stringResource(R.string.workspace_hub_btn_mounts_details),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -838,7 +928,7 @@ private fun WorkspaceHubFilesTab(
         if (recentArtifacts.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "近期任务产物 (${recentArtifacts.size})",
+                    text = stringResource(R.string.workspace_hub_recent_artifacts, recentArtifacts.size),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -881,7 +971,9 @@ private fun WorkspaceHubFilesTab(
                                     )
                                 }
                                 Text(
-                                    text = artifact.title.ifBlank { "产物 #${artifact.id.take(8)}" },
+                                    text = artifact.title.ifBlank {
+                                        stringResource(R.string.rich_block_artifact_id, artifact.id.take(8))
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -889,7 +981,9 @@ private fun WorkspaceHubFilesTab(
                                 )
                                 Text(
                                     text = artifact.description.ifBlank {
-                                        artifact.uriOrPath.orEmpty().ifBlank { "点击查看来源任务" }
+                                        artifact.uriOrPath.orEmpty().ifBlank {
+                                            stringResource(R.string.workspace_hub_tap_source_task)
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -916,7 +1010,7 @@ private fun WorkspaceHubFilesTab(
                 ) {
                     Icon(
                         imageVector = HugeIcons.ArrowTurnBackward,
-                        contentDescription = "上级目录",
+                        contentDescription = stringResource(R.string.workspace_hub_parent_dir),
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -946,7 +1040,7 @@ private fun WorkspaceHubFilesTab(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "请先在「状态」标签页初始化工作区",
+                    text = stringResource(R.string.workspace_hub_init_in_status_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -977,7 +1071,7 @@ private fun WorkspaceHubFilesTab(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "此目录为空",
+                    text = stringResource(R.string.workspace_hub_dir_empty),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1042,14 +1136,17 @@ private fun WorkspaceHubFilesTab(
                             if (!entry.isDirectory) {
                                 Box {
                                     IconButton(onClick = { menuExpanded = true }) {
-                                        Icon(HugeIcons.MoreVertical, contentDescription = "更多操作")
+                                        Icon(
+                                            HugeIcons.MoreVertical,
+                                            contentDescription = stringResource(R.string.drawer_more_actions),
+                                        )
                                     }
                                     DropdownMenu(
                                         expanded = menuExpanded,
                                         onDismissRequest = { menuExpanded = false },
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("导出保存 (SAF)") },
+                                            text = { Text(stringResource(R.string.workspace_hub_export_saf)) },
                                             leadingIcon = { Icon(HugeIcons.Download01, null) },
                                             onClick = {
                                                 menuExpanded = false
@@ -1057,7 +1154,7 @@ private fun WorkspaceHubFilesTab(
                                             },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("外部应用打开") },
+                                            text = { Text(stringResource(R.string.workspace_hub_open_external)) },
                                             leadingIcon = { Icon(HugeIcons.Link01, null) },
                                             onClick = {
                                                 menuExpanded = false
@@ -1065,7 +1162,7 @@ private fun WorkspaceHubFilesTab(
                                             },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("分享文件") },
+                                            text = { Text(stringResource(R.string.workspace_hub_share_file)) },
                                             leadingIcon = { Icon(HugeIcons.Share08, null) },
                                             onClick = {
                                                 menuExpanded = false
@@ -1109,7 +1206,7 @@ private fun WorkspaceHubProcessesTab(
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("打开交互式终端")
+                Text(stringResource(R.string.workspace_hub_open_terminal))
             }
         }
 
@@ -1121,7 +1218,7 @@ private fun WorkspaceHubProcessesTab(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "请先初始化工作区后再使用终端与进程管理",
+                    text = stringResource(R.string.workspace_hub_init_before_terminal),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1136,7 +1233,10 @@ private fun WorkspaceHubProcessesTab(
             ) {
                 item(key = "term_header") {
                     Text(
-                        text = "交互式终端会话 (${terminalTabsState.tabs.size})",
+                        text = stringResource(
+                            R.string.workspace_hub_terminal_sessions_header,
+                            terminalTabsState.tabs.size,
+                        ),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1150,7 +1250,7 @@ private fun WorkspaceHubProcessesTab(
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
                         ) {
                             Text(
-                                text = "暂无活跃的交互式终端标签页",
+                                text = stringResource(R.string.workspace_hub_terminal_empty),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(12.dp),
@@ -1183,13 +1283,20 @@ private fun WorkspaceHubProcessesTab(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = tab.title ?: "终端 #${tab.number}",
+                                        text = tab.title
+                                            ?: stringResource(R.string.workspace_hub_terminal_number, tab.number),
                                         style = MaterialTheme.typography.titleSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = if (tab.finished) "已结束" else "运行中",
+                                        text = stringResource(
+                                            if (tab.finished) {
+                                                R.string.workspace_hub_status_finished
+                                            } else {
+                                                R.string.workspace_hub_status_running
+                                            },
+                                        ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -1197,7 +1304,7 @@ private fun WorkspaceHubProcessesTab(
                                 IconButton(onClick = { onCloseTerminalTab(tab.id) }) {
                                     Icon(
                                         imageVector = HugeIcons.Cancel01,
-                                        contentDescription = "关闭终端",
+                                        contentDescription = stringResource(R.string.workspace_hub_close_terminal),
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
@@ -1208,7 +1315,7 @@ private fun WorkspaceHubProcessesTab(
 
                 item(key = "bg_header") {
                     Text(
-                        text = "后台命令进程 (${backgroundProcesses.size})",
+                        text = stringResource(R.string.workspace_hub_bg_procs_header, backgroundProcesses.size),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1235,7 +1342,7 @@ private fun WorkspaceHubProcessesTab(
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
                         ) {
                             Text(
-                                text = "暂无由任务启动的后台 shell 进程",
+                                text = stringResource(R.string.workspace_hub_bg_procs_empty),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(12.dp),
@@ -1268,17 +1375,21 @@ private fun WorkspaceHubProcessesTab(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val procStatusText = if (proc.running) {
+                                        stringResource(R.string.workspace_hub_status_running)
+                                    } else {
+                                        stringResource(
+                                            R.string.workspace_hub_proc_exited_code,
+                                            proc.exitCode?.toString() ?: "?",
+                                        )
+                                    }
                                     Text(
                                         text = buildString {
                                             append(proc.id)
                                             append(" · ")
                                             append(proc.cwd)
                                             append(" · ")
-                                            if (proc.running) {
-                                                append("运行中")
-                                            } else {
-                                                append("已退出 (code=${proc.exitCode ?: "?"})")
-                                            }
+                                            append(procStatusText)
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1290,7 +1401,7 @@ private fun WorkspaceHubProcessesTab(
                                     IconButton(onClick = { onKillBackgroundProcess(proc.id) }) {
                                         Icon(
                                             imageVector = HugeIcons.StopCircle,
-                                            contentDescription = "终止进程",
+                                            contentDescription = stringResource(R.string.workspace_hub_kill_proc),
                                             tint = MaterialTheme.colorScheme.error,
                                             modifier = Modifier.size(18.dp),
                                         )
@@ -1350,15 +1461,23 @@ internal fun CoreRootfsProgressBar(progress: RootfsInstallProgress) {
             text = when (progress.stage) {
                 RootfsInstallStage.DOWNLOADING -> {
                     val total = progress.totalBytes?.let { " / ${it.fileSizeToString()}" }.orEmpty()
-                    "正在下载核心包：${progress.bytesRead.fileSizeToString()}$total"
+                    stringResource(
+                        R.string.workspace_hub_progress_downloading,
+                        progress.bytesRead.fileSizeToString(),
+                        total,
+                    )
                 }
 
                 RootfsInstallStage.EXTRACTING -> {
                     val entry = progress.currentEntry?.let { " · $it" }.orEmpty()
-                    "正在解压环境：已解压 ${progress.entriesExtracted} 项$entry"
+                    stringResource(
+                        R.string.workspace_hub_progress_extracting,
+                        progress.entriesExtracted,
+                        entry,
+                    )
                 }
 
-                RootfsInstallStage.INSTALLED -> "核心环境安装完成"
+                RootfsInstallStage.INSTALLED -> stringResource(R.string.workspace_hub_progress_installed)
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

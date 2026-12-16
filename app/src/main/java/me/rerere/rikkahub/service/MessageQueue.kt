@@ -16,6 +16,14 @@ data class QueuedMessage(
     val isEditing: Boolean = false,
     // Optional in-memory observer; null result means the queued message was withdrawn.
     val reply: CompletableDeferred<String?>? = null,
+    // Routing & channel metadata preserved across queuing so background task briefings keep
+    // their exact delivery target (or stay phone-local when telegramChatId == null).
+    val origin: ChatService.TurnOrigin = ChatService.TurnOrigin.APP,
+    val telegramChatId: Long? = null,
+    val replyToMessageId: Long? = null,
+    val sourceTaskId: Uuid? = null,
+    val deliveredArtifactIds: Set<String> = emptySet(),
+    val systemAddendum: String? = null,
 )
 
 data class MessageQueueState(
@@ -42,7 +50,17 @@ class MessageQueue {
     val state = mutableState.asStateFlow()
 
     @Synchronized
-    fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, reply: CompletableDeferred<String?>? = null) {
+    fun enqueue(
+        parts: List<UIMessagePart>,
+        answer: Boolean = true,
+        reply: CompletableDeferred<String?>? = null,
+        origin: ChatService.TurnOrigin = ChatService.TurnOrigin.APP,
+        telegramChatId: Long? = null,
+        replyToMessageId: Long? = null,
+        sourceTaskId: Uuid? = null,
+        deliveredArtifactIds: Set<String> = emptySet(),
+        systemAddendum: String? = null,
+    ) {
         if (parts.isEmptyInputMessage()) {
             reply?.complete(null)
             return
@@ -52,6 +70,12 @@ class MessageQueue {
                 parts = parts.toList(),
                 answer = answer,
                 reply = reply,
+                origin = origin,
+                telegramChatId = telegramChatId,
+                replyToMessageId = replyToMessageId,
+                sourceTaskId = sourceTaskId,
+                deliveredArtifactIds = deliveredArtifactIds,
+                systemAddendum = systemAddendum,
             ),
         )
     }

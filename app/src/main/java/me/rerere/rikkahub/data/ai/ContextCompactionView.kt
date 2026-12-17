@@ -18,7 +18,7 @@ data class CompactedMessageView(
     val newlyCreatedAutoCompaction: ConversationCompaction? = null,
     /**
      * IDs of historical messages modified only inside the request view by [MicroCompact]
-     * (stripped reasoning or pruned verbose tool payloads). [ContextCompactionView.mergeGeneratedMessages]
+     * (pruned tool payloads). [ContextCompactionView.mergeGeneratedMessages]
      * strictly refuses to overwrite any message in this set so authoritative Room history stays intact.
      */
     val microCompactedMessageIds: Set<Uuid> = emptySet(),

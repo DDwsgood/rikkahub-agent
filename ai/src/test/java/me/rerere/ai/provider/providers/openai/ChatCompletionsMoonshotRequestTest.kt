@@ -44,6 +44,7 @@ class ChatCompletionsMoonshotRequestTest {
         method.isAccessible = true
         val model = Model(
             modelId = modelId,
+            supportedReasoningLevels = listOf(ReasoningLevel.OFF),
             abilities = listOf(ModelAbility.REASONING)
         )
         val params = TextGenerationParams(

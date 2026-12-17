@@ -160,6 +160,15 @@ class RikkaHubApp : Application() {
         // Capture process boot epoch synchronously BEFORE any async startup work or schedulers
         // can create fresh TaskSessions (P1-10).
         val processBootEpochMs = System.currentTimeMillis()
+        get<AppScope>().launch(Dispatchers.IO) {
+            val catalog = me.rerere.ai.provider.ModelsDevCatalog
+            catalog.load(cacheDir, refresh = false)
+            val configured = get<SettingsStore>().awaitLoadedSettings().providers.any {
+                it.enabled && it.models.isNotEmpty() && (it is me.rerere.ai.provider.ProviderSetting.OpenAI ||
+                    it is me.rerere.ai.provider.ProviderSetting.Google || it is me.rerere.ai.provider.ProviderSetting.Claude)
+            }
+            if (configured) catalog.load(cacheDir, refresh = true)
+        }
         // One-time Bot architecture migration (legacy assistants -> TaskTemplates,
         // per-assistant memories -> unified L1 global memory, ensure MAIN_BOT_CONVERSATION_ID)
         // + P1-10/P1-14 cold-boot reconciliation of ghost running/awaiting `task_sessions` rows.

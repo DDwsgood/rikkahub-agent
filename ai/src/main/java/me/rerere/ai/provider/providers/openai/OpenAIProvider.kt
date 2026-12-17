@@ -23,6 +23,7 @@ import me.rerere.ai.provider.EmbeddingGenerationResult
 import me.rerere.ai.provider.ImageEditParams
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.discovered
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationResult
@@ -128,13 +129,13 @@ class OpenAIProvider(
                 val modelObj = modelJson.jsonObject
                 if (isOpenRouter) {
                     // Rich capability + pricing detection from OpenRouter's catalog.
-                    openRouterModelFromJson(modelObj)
+                    openRouterModelFromJson(modelObj)?.discovered(providerSetting, modelObj)
                 } else {
                     val id = modelObj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                     Model(
                         modelId = id,
-                        displayName = id,
-                    )
+                        displayName = modelObj["name"]?.jsonPrimitive?.contentOrNull ?: id,
+                    ).discovered(providerSetting, modelObj)
                 }
             }
         }

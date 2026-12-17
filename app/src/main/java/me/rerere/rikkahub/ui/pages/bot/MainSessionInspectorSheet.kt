@@ -90,6 +90,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.mainMemoryOwner
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -123,7 +124,8 @@ fun MainSessionInspectorSheet(
 
     val microMetricsMap by chatService.microCompactMetrics.collectAsStateWithLifecycle()
     val microMetric = microMetricsMap[conversation.id]
-    val memories by memoryRepository.getGlobalMemoriesFlow()
+    val owner = settings.mainMemoryOwner()
+    val memories by remember(owner) { memoryRepository.getMemoriesOfAssistantFlow(owner) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val activeTasks by taskSessionRepo.observeActiveTasks()
         .collectAsStateWithLifecycle(initialValue = emptyList())
@@ -649,7 +651,7 @@ fun MainSessionInspectorSheet(
                 scope.launch {
                     runCatching {
                         memoryRepository.addMemory(
-                            assistantId = MemoryRepository.GLOBAL_MEMORY_ID,
+                            assistantId = owner,
                             content = content,
                             category = category.wire,
                             pinned = pinned,

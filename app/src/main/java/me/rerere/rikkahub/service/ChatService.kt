@@ -858,6 +858,22 @@ class ChatService(
         Log.i(TAG, "dropSession: $conversationId (remaining: ${sessions.size})")
     }
 
+    /** Drain all writers before removing the row; otherwise the next streaming save inserts it again. */
+    suspend fun deleteHistoryConversation(conversation: Conversation) {
+        val id = conversation.id
+        if (id == me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) return
+        sessions[id]?.messageQueue?.pause()
+        if (taskSessionRepository?.getById(id)?.status?.isActive == true) taskSessionEngine?.cancelTask(id)
+        auxJobs.cancelAll(id)
+        sessions[id]?.cancelJobs()?.forEach { it.join() }
+        shadowCompactionJobs.remove(id)?.cancelAndJoin()
+        persistenceMutexFor(id).withLock {
+            pendingStreamingPersistence.remove(id)
+            conversationRepo.deleteConversation(conversation)
+            dropSession(id)
+        }
+    }
+
     // ---- 引用管理 ----
 
     fun addConversationReference(conversationId: Uuid) {
@@ -1111,6 +1127,7 @@ class ChatService(
                     session.activeTurnTelegramChatId = telegramChatId
                     session.activeTurnReplyToMessageId = replyToMessageId
                     session.activeTurnAddendum = systemAddendum
+                    session.pendingDelivery = null
 
                     val currentConversation = mutexFor(conversationId).withLock {
                         if (!session.hydrated) {
@@ -1172,9 +1189,16 @@ class ChatService(
                     if (!hasPendingToolAfter) {
                         session.activeTurnAddendum = null
                     }
+                    if (emitGenerationDone && generationError == null && hasPendingToolAfter) {
+                        session.pendingDelivery = GenerationCompletionEvent(
+                            conversationId = conversationId, origin = origin, telegramChatId = telegramChatId,
+                            replyToMessageId = replyToMessageId, sourceTaskId = sourceTaskId,
+                            deliveredArtifactIds = deliveredArtifactIds,
+                        )
+                    }
                     if (emitGenerationDone && !hasPendingToolAfter) {
                         _generationDoneFlow.emit(conversationId)
-                        _generationCompletionEvents.emit(
+                        if (generationError == null && producedAssistantMessageId != null) _generationCompletionEvents.emit(
                             GenerationCompletionEvent(
                                 conversationId = conversationId,
                                 origin = origin,
@@ -1795,6 +1819,7 @@ class ChatService(
                     runCatching {
                         taskEscalationCoordinator?.clearToolApprovalWait(conversationId, toolCallId)
                     }
+                    val beforeResume = session.state.value.currentMessages.lastOrNull()
                     val resumeError = handleMessageComplete(conversationId)
                     if (resumeError != null) {
                         me.rerere.rikkahub.data.bot.TaskExecutionRegistry.recordExecutionError(
@@ -1805,7 +1830,15 @@ class ChatService(
                     val stillPendingAfterResume = session.state.value.currentMessages
                         .lastOrNull()?.getTools()?.any { it.isPending } == true
                     if (!stillPendingAfterResume) {
+                        val delivery = session.pendingDelivery
+                        session.pendingDelivery = null
+                        session.activeTurnAddendum = null
                         _generationDoneFlow.emit(conversationId)
+                        val reply = session.state.value.currentMessages.lastOrNull()
+                        if (delivery != null && resumeError == null && reply?.role == MessageRole.ASSISTANT &&
+                            reply != beforeResume) {
+                            _generationCompletionEvents.emit(delivery.copy(assistantMessageId = reply.id))
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -2207,13 +2240,8 @@ class ChatService(
             fun resolveEffectiveTaskPacks(): Set<me.rerere.rikkahub.data.bot.CapabilityPack> {
                 val liveGlobal = settingsStore.settingsFlow.value.enabledCapabilityPacks
                 val engine = taskSessionEngine
-                if (engine != null) {
-                    val live = engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
-                    if (live.isNotEmpty() || engine.effectivePacksFor(conversationId).isNotEmpty() ||
-                        engine.oneTimeExceptionPacksFor(conversationId).isNotEmpty()
-                    ) {
-                        return live
-                    }
+                if (engine != null && engine.tracksAuthorization(conversationId)) {
+                    return engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
                 }
                 val fallbackBase = activeTaskSession?.grantedPacks ?: emptySet()
                 return fallbackBase intersect liveGlobal
@@ -2709,7 +2737,8 @@ class ChatService(
                 taskSessionEngine != null &&
                 taskArtifactRepository != null
             ) {
-                val workerMemoryRecall = if (effectiveAssistant.enableMemory) {
+                // The worker copy disables memory *writes*. Read access follows its owner's policy.
+                val workerMemoryRecall = if (assistant.enableMemory) {
                     listOf(
                         me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool {
                             if (effectiveAssistant.useGlobalMemory) {
@@ -2766,7 +2795,8 @@ class ChatService(
                     // P1-11: Preserve custom template / conversation system addendum for task workers.
                     listOfNotNull(
                         workerStable,
-                        baseSystemAddendum?.takeIf { it.isNotBlank() },
+                        baseSystemAddendum?.takeIf { it.isNotBlank() }
+                            ?: conversation.customSystemPrompt?.takeIf { it.isNotBlank() && !assistant.allowConversationSystemPrompt },
                         workerDynamic,
                     ).joinToString("\n\n")
                 }
@@ -3465,7 +3495,7 @@ class ChatService(
         }
 
         // Tier 0 + Tier 1 (Deterministic Epoch-Watermarked MicroCompact — 0 LLM calls, 0ms):
-        // Strips old reasoning parts & prunes verbose tool payloads outside the protected tail
+        // Prunes only verbose or repeated tool results outside the protected tail
         // while advancing the watermark only in chunks to keep provider KV-Cache prefixes hot.
         if (!force) {
             val existingWatermark = view.compaction?.microCompactWatermarkNodeId
@@ -4733,31 +4763,27 @@ class ChatService(
 
         // P0-02: Preserve SCRATCHPAD privacy isolation on forked conversations BEFORE persisting
         // the conversation row so no concurrent reader or prompt builder can observe it as normal.
-        val sourceTaskSession = runCatching {
-            taskSessionRepository?.getById(conversationId)
-        }.getOrNull()
+        val sourceTaskSession = taskSessionRepository?.getById(conversationId)
         if (sourceTaskSession?.sessionKind == me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD) {
             val now = System.currentTimeMillis()
-            runCatching {
-                taskSessionRepository?.upsert(
-                    me.rerere.rikkahub.data.bot.TaskSession(
-                        conversationId = forkConversation.id,
-                        parentConversationId = sourceTaskSession.parentConversationId,
-                        agentRunId = null,
-                        sessionKind = me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD,
-                        triggerSource = me.rerere.rikkahub.data.bot.TaskTriggerSource.USER_DISPATCH,
-                        title = forkConversation.title.ifBlank { sourceTaskSession.title },
-                        modelTier = sourceTaskSession.modelTier,
-                        resolvedModelId = sourceTaskSession.resolvedModelId,
-                        grantedPacks = emptySet(),
-                        presentationMode = sourceTaskSession.presentationMode,
-                        status = me.rerere.rikkahub.data.bot.TaskSessionStatus.SUCCEEDED,
-                        createdAtMs = now,
-                        updatedAtMs = now,
-                        finishedAtMs = now,
-                    )
+            taskSessionRepository.upsert(
+                me.rerere.rikkahub.data.bot.TaskSession(
+                    conversationId = forkConversation.id,
+                    parentConversationId = sourceTaskSession.parentConversationId,
+                    agentRunId = null,
+                    sessionKind = me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD,
+                    triggerSource = me.rerere.rikkahub.data.bot.TaskTriggerSource.USER_DISPATCH,
+                    title = forkConversation.title.ifBlank { sourceTaskSession.title },
+                    modelTier = sourceTaskSession.modelTier,
+                    resolvedModelId = sourceTaskSession.resolvedModelId,
+                    grantedPacks = emptySet(),
+                    presentationMode = sourceTaskSession.presentationMode,
+                    status = me.rerere.rikkahub.data.bot.TaskSessionStatus.SUCCEEDED,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                    finishedAtMs = now,
                 )
-            }
+            )
         }
 
         saveConversation(forkConversation.id, forkConversation)

@@ -10,8 +10,13 @@ import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.repository.LightConversationEntity
 
+data class HistorySessionKind(val id: String, val kind: String)
+
 @Dao
 interface ConversationDAO {
+    @Query("SELECT conversation_id AS id, session_kind AS kind FROM task_sessions")
+    fun historyKinds(): Flow<List<HistorySessionKind>>
+
     @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
     fun getAll(): Flow<List<ConversationEntity>>
 

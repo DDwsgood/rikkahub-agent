@@ -48,6 +48,7 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.bot.MemoryCategory
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.mainMemoryOwner
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.Tag
@@ -84,7 +85,8 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val memoryRepository: MemoryRepository = koinInject()
-    val globalMemories by memoryRepository.getGlobalMemoriesFlow()
+    val owner = settings.mainMemoryOwner()
+    val globalMemories by remember(owner) { memoryRepository.getMemoriesOfAssistantFlow(owner) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val snackbarHostState = remember { SnackbarHostState() }

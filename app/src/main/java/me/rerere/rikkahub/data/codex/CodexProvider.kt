@@ -10,15 +10,13 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
-import me.rerere.ai.provider.CustomBody
+import me.rerere.ai.provider.modelCapabilities
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Modality
@@ -78,10 +76,13 @@ class CodexProvider(
                     }
                     ?.ifEmpty { listOf(Modality.TEXT) }
                     ?: listOf(Modality.TEXT, Modality.IMAGE)
+                val capabilities = item.modelCapabilities()
                 Model(
                     modelId = slug,
                     displayName = item["display_name"]?.jsonPrimitive?.contentOrNull ?: slug,
                     inputModalities = modalities,
+                    advertised = capabilities,
+                    contextLength = capabilities.context,
                     supportedReasoningLevels = item["supported_reasoning_levels"]?.jsonArray.orEmpty()
                         .mapNotNull { option ->
                             val effort = ((option as? JsonObject)?.get("effort") ?: option) as? JsonPrimitive
@@ -169,9 +170,7 @@ class CodexProvider(
         account: CodexAccount,
         stream: Boolean,
     ): TextGenerationParams {
-        val reasoningEffort = params.model.abilities
-            .takeIf { it.contains(ModelAbility.REASONING) }
-            ?.let { codexReasoningEffort(params.reasoningLevel) }
+        // ResponseAPI resolves the catalog and serializes the effort exactly once.
         return params.copy(
             customHeaders = params.customHeaders + buildList {
                 add(CustomHeader("ChatGPT-Account-Id", account.chatgptAccountId))
@@ -180,17 +179,6 @@ class CodexProvider(
                 add(CustomHeader("User-Agent", CODEX_USER_AGENT))
                 if (stream) add(CustomHeader("Accept", "text/event-stream"))
             },
-            customBody = params.customBody + listOfNotNull(
-                reasoningEffort?.let { effort ->
-                    CustomBody(
-                        key = "reasoning",
-                        value = buildJsonObject {
-                            put("effort", effort)
-                            put("summary", "auto")
-                        },
-                    )
-                },
-            ),
         )
     }
 

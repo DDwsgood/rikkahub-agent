@@ -25,6 +25,8 @@ data class Model(
     val priceCompletionPerToken: Double? = null,
     // Empty means the provider did not advertise discrete effort choices.
     val supportedReasoningLevels: List<ReasoningLevel> = emptyList(),
+    val advertised: ModelCapabilities? = null,
+    val capabilityScope: String? = null,
 )
 
 @Serializable
@@ -63,5 +65,4 @@ sealed class BuiltInTools {
     @SerialName("image_generation")
     data object ImageGeneration : BuiltInTools()
 }
-
 

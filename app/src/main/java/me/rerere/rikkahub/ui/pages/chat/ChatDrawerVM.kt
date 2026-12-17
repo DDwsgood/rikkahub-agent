@@ -43,6 +43,7 @@ import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.mainMemoryOwner
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -102,7 +103,9 @@ class ChatDrawerVM(
     val workflows: StateFlow<List<WorkflowRepository.Loaded>> = workflowRepo.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val globalMemoryCount: StateFlow<Int> = memoryRepo.getGlobalMemoriesFlow()
+    val globalMemoryCount: StateFlow<Int> = settingsStore.settingsFlow
+        .map { it.mainMemoryOwner() }.distinctUntilChanged()
+        .flatMapLatest { memoryRepo.getMemoriesOfAssistantFlow(it) }
         .map { it.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 

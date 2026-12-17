@@ -48,6 +48,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
+import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.reasoningChoices
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
@@ -654,12 +656,14 @@ private fun ModelSettingItem(
                     }
                 },
             )
-            if (reasoningLevel != null && onUpdateReasoningLevel != null) {
+            val choices = state.currentModel?.let { it.reasoningChoices(it.findProvider(providers)) }.orEmpty()
+            if (reasoningLevel != null && onUpdateReasoningLevel != null && choices.size > 1) {
                 item(
                     headlineContent = { Text(reasoningTitle) },
                     trailingContent = {
                         ReasoningButton(
-                            reasoningLevel = reasoningLevel,
+                            reasoningLevel = reasoningLevel.takeIf { it in choices } ?: ReasoningLevel.AUTO,
+                            levels = choices,
                             hint = reasoningHint,
                             onUpdateReasoningLevel = onUpdateReasoningLevel,
                         )

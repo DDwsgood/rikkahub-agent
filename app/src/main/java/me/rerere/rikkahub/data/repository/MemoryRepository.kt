@@ -5,7 +5,15 @@ import kotlinx.coroutines.flow.map
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
 import me.rerere.rikkahub.data.model.AssistantMemory
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import java.util.concurrent.atomic.AtomicLong
+
+fun Settings.mainMemoryOwner(): String {
+    val bot = assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID } ?: getCurrentAssistant()
+    return if (bot.useGlobalMemory) MemoryRepository.GLOBAL_MEMORY_ID else bot.id.toString()
+}
 
 class MemoryRepository(private val memoryDAO: MemoryDAO) {
     private val versionCounter = AtomicLong(0L)

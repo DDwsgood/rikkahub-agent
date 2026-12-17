@@ -563,8 +563,10 @@ class HeadlessBrowserSession(private val context: Context) {
                         anonProfile.cookieManager.removeAllCookies(null)
                         anonProfile.cookieManager.setAcceptThirdPartyCookies(this, false)
                         anonProfile.webStorage.deleteAllData()
-                    }.onFailure { err ->
+                    }.getOrElse { err ->
                         Log.w(TAG, "Failed to bind isolated anonymous WebView profile", err)
+                        destroy()
+                        throw IllegalStateException("Anonymous browser isolation unavailable", err)
                     }
                     settings.domStorageEnabled = false
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
@@ -619,7 +621,9 @@ class HeadlessBrowserSession(private val context: Context) {
                         }
                     }
                     cookielessFallbackClient.newCall(builder.build()).execute().use { resp ->
-                        val bodyBytes = resp.body?.bytes() ?: ByteArray(0)
+                        val maxResourceBytes = 8L * 1024 * 1024
+                        val bodyBytes = resp.peekBody(maxResourceBytes + 1).bytes()
+                        require(bodyBytes.size <= maxResourceBytes) { "Anonymous browser resource too large" }
                         val contentType = resp.body?.contentType()
                         val mime = contentType?.let { "${it.type}/${it.subtype}" } ?: "text/html"
                         val charset = contentType?.charset(Charsets.UTF_8)?.name() ?: "utf-8"
@@ -635,7 +639,10 @@ class HeadlessBrowserSession(private val context: Context) {
                             ByteArrayInputStream(bodyBytes),
                         )
                     }
-                }.getOrNull()
+                }.getOrElse {
+                    // null delegates to the default WebView network stack, including its cookies.
+                    WebResourceResponse("text/plain", "utf-8", 502, "Bad Gateway", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                }
             }
 
             override fun shouldOverrideUrlLoading(

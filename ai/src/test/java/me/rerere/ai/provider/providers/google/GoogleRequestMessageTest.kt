@@ -490,6 +490,7 @@ class GoogleRequestMessageTest {
             val params = TextGenerationParams(
                 model = Model(
                     modelId = "gemini-3-pro-preview",
+                    supportedReasoningLevels = expected.keys.toList(),
                     abilities = listOf(ModelAbility.REASONING)
                 ),
                 reasoningLevel = level,

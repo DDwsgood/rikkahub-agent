@@ -13,7 +13,8 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ChatModelPreferencesTest {
-    private val first = Model(modelId = "model-a", abilities = listOf(ModelAbility.REASONING))
+    private val first = Model(modelId = "model-a", abilities = listOf(ModelAbility.REASONING),
+        supportedReasoningLevels = listOf(LOW, MEDIUM, HIGH, XHIGH))
     private val second = first.copy(id = Uuid.random(), modelId = "model-b")
     private val active = Assistant(chatModelId = first.id)
     private val settings = Settings(
@@ -48,7 +49,8 @@ class ChatModelPreferencesTest {
     fun `catalog overrides provider fallback and unsupported efforts resolve to a usable choice`() {
         val limited = first.copy(supportedReasoningLevels = listOf(HIGH, LOW, LOW))
         assertEquals(listOf(AUTO, LOW, HIGH), limited.reasoningChoices(ProviderSetting.Codex()))
-        assertEquals(HIGH, settings.copy(defaultChatReasoning = MAX).chatReasoning(limited))
+        assertEquals(AUTO, settings.copy(defaultChatReasoning = MAX).chatReasoning(limited))
+        assertEquals(listOf(AUTO), first.copy(supportedReasoningLevels = emptyList()).reasoningChoices(null))
         assertEquals(AUTO, settings.copy(defaultChatReasoning = OFF).chatReasoning(limited))
         assertEquals(XHIGH, first.reasoningChoices(ProviderSetting.Codex()).last())
         assertTrue(Model().reasoningChoices(null).isEmpty())

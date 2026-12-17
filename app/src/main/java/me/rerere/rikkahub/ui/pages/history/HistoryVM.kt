@@ -24,7 +24,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
-import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.service.ChatService
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
@@ -45,7 +45,7 @@ enum class HistoryFilter(val wire: String) {
 class HistoryVM(
     private val conversationRepo: ConversationRepository,
     private val settingsStore: SettingsStore,
-    private val taskSessionRepo: TaskSessionRepository,
+    private val chatService: ChatService,
     private val folderRepo: FolderRepository,
     private val appScope: AppScope,
 ) : ViewModel() {
@@ -64,15 +64,8 @@ class HistoryVM(
     private val _pendingDeleteIds = MutableStateFlow<Set<Uuid>>(emptySet())
     private val stagedDeletes = ConcurrentHashMap<Uuid, Conversation>()
 
-    val sessionKindByConvId: StateFlow<Map<Uuid, SessionKind>> = combine(
-        taskSessionRepo.observeTasks(limit = 500),
-        taskSessionRepo.observeScratchpads(limit = 500),
-    ) { tasks, scratchpads ->
-        buildMap {
-            put(MAIN_BOT_CONVERSATION_ID, SessionKind.MAIN_BOT)
-            tasks.forEach { put(it.conversationId, SessionKind.TASK) }
-            scratchpads.forEach { put(it.conversationId, SessionKind.SCRATCHPAD) }
-        }
+    val sessionKindByConvId: StateFlow<Map<Uuid, SessionKind>> = conversationRepo.historyKinds().map {
+        it + (MAIN_BOT_CONVERSATION_ID to SessionKind.MAIN_BOT)
     }.catch {
         Log.e(TAG, "Error observing session kinds: ${it.message}")
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
@@ -131,6 +124,7 @@ class HistoryVM(
 
     /** Stage a conversation for deletion without touching DB or files until the Undo window closes. */
     fun stageDeleteConversation(conversation: Conversation) {
+        if (conversation.id == MAIN_BOT_CONVERSATION_ID) return
         stagedDeletes[conversation.id] = conversation
         _pendingDeleteIds.update { it + conversation.id }
     }
@@ -146,7 +140,7 @@ class HistoryVM(
         val target = stagedDeletes.remove(conversationId) ?: return
         appScope.launch {
             runCatching {
-                conversationRepo.deleteConversation(target)
+                chatService.deleteHistoryConversation(target)
             }.onFailure {
                 Log.e(TAG, "Failed to commit staged delete for $conversationId", it)
             }
@@ -160,7 +154,7 @@ class HistoryVM(
         if (targets.isEmpty()) return
         appScope.launch {
             targets.forEach { conv ->
-                runCatching { conversationRepo.deleteConversation(conv) }
+                runCatching { chatService.deleteHistoryConversation(conv) }
                     .onFailure { Log.e(TAG, "Failed to delete conversation ${conv.id}", it) }
             }
         }
@@ -208,7 +202,7 @@ class HistoryVM(
         remaining.forEach { id ->
             val target = stagedDeletes.remove(id) ?: return@forEach
             appScope.launch {
-                runCatching { conversationRepo.deleteConversation(target) }
+                runCatching { chatService.deleteHistoryConversation(target) }
             }
         }
     }

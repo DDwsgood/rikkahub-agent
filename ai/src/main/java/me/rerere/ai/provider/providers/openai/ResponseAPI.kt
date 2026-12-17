@@ -28,6 +28,8 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.safeReasoning
+import me.rerere.ai.provider.checkReasoningOverrides
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Modality
@@ -437,7 +439,7 @@ class ResponseAPI(
 
             // reasoning
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                val level = params.reasoningLevel
+                val level = params.model.safeReasoning(providerSetting, params.reasoningLevel)
                 put("reasoning", buildJsonObject {
                     if (capabilities.supportsReasoningSummary) {
                         put("summary", "auto")
@@ -499,7 +501,7 @@ class ResponseAPI(
                     }
                 }
             }
-        }.mergeCustomBody(params.customBody)
+        }.mergeCustomBody(params.customBody).checkReasoningOverrides(params.model, providerSetting)
     }
 
     fun buildMessages(

@@ -1,0 +1,84 @@
+package me.rerere.ai.provider
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import me.rerere.ai.core.ReasoningLevel.*
+import me.rerere.ai.provider.providers.openai.ChatCompletionsAPI
+import me.rerere.ai.provider.providers.openai.ResponseAPI
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.util.KeyRoulette
+import okhttp3.OkHttpClient
+import org.junit.Assert.*
+import org.junit.Test
+
+class ModelCapabilitiesTest {
+    private val deepseek = ProviderSetting.OpenAI(baseUrl = "https://api.deepseek.com/v1")
+    private val gateway = ProviderSetting.OpenAI(baseUrl = "https://gateway.invalid/v1")
+    private val model = Model(modelId = "deepseek-flash", abilities = listOf(ModelAbility.REASONING))
+    private fun row(text: String) = Json.parseToJsonElement(text).jsonObject
+
+    private fun chat(provider: ProviderSetting.OpenAI, params: TextGenerationParams): JsonObject {
+        val api = ChatCompletionsAPI(OkHttpClient(), KeyRoulette.default())
+        val build = api.javaClass.getDeclaredMethod("buildChatCompletionRequest", List::class.java,
+            TextGenerationParams::class.java, ProviderSetting.OpenAI::class.java, Boolean::class.javaPrimitiveType)
+        build.isAccessible = true
+        return build.invoke(api, listOf(UIMessage.user("test")), params, provider, false) as JsonObject
+    }
+
+    @Test fun `provider overrides individual catalog fields including explicit negatives`() {
+        val catalog = ModelsDevCatalog.parse("""{
+          "deepseek":{"api":"https://api.deepseek.com","models":{"deepseek-flash":{
+          "modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":1048576},
+          "tool_call":true,"reasoning":true,"reasoning_options":[{"type":"toggle"},
+          {"type":"effort","values":["low","high","max"]}]}}}}
+        """.byteInputStream()).getValue("api.deepseek.com").getValue("deepseek-flash")
+        assertEquals(listOf(LOW, HIGH, MAX), catalog.efforts)
+        assertEquals(true, catalog.toggle)
+        val limited = row("""{"input_modalities":["text"],"tool_call":false,"effort":{"supported_levels":["low"]}}""")
+            .modelCapabilities().fallback(catalog)
+        assertEquals(listOf(Modality.TEXT), limited.input)
+        assertEquals(1048576, limited.context)
+        assertEquals(false, limited.tools)
+        assertEquals(listOf(LOW), limited.efforts)
+        val off = row("""{"reasoning":false,"context_window":2048}""").modelCapabilities().fallback(catalog)
+        assertEquals(false, off.reasoning)
+        assertEquals(2048, off.context)
+        assertEquals(listOf(Modality.TEXT, Modality.IMAGE), off.input)
+    }
+
+    @Test fun `DeepSeek distinguishes toggle and real efforts and rejects stale choices before sending`() {
+        val m = model.discovered(deepseek, row("""{"effort":{"supported_levels":["low","high","max"]}}"""))
+        assertEquals(listOf(OFF, AUTO, LOW, HIGH, MAX), m.reasoningOptions(deepseek))
+        val old = TextGenerationParams(model = m, reasoningLevel = XHIGH)
+        assertFalse("reasoning_effort" in chat(deepseek, old))
+        val response = ResponseAPI(OkHttpClient(), KeyRoulette.default()).createRequestBody(deepseek, emptyList(), old, false)
+        assertFalse("effort" in response.getValue("reasoning").jsonObject)
+        assertEquals("\"max\"", chat(deepseek, old.copy(reasoningLevel = MAX))["reasoning_effort"].toString())
+        assertEquals("\"disabled\"", chat(deepseek, old.copy(reasoningLevel = OFF)).getValue("thinking").jsonObject["type"].toString())
+        assertEquals(listOf(AUTO), m.reasoningOptions(gateway))
+        assertFalse("reasoning_effort" in chat(gateway, old.copy(reasoningLevel = MAX)))
+    }
+
+    @Test fun `unknown remote never assumes low on disable and rejects unsupported custom effort`() {
+        val params = TextGenerationParams(model = model, reasoningLevel = OFF)
+        assertFalse("reasoning_effort" in chat(gateway, params))
+        val explicit = model.discovered(gateway, row("""{"supported_reasoning_levels":["none","low","high"]}"""))
+        assertEquals("\"none\"", chat(gateway, params.copy(model = explicit))["reasoning_effort"].toString())
+        assertTrue(runCatching {
+            row("""{"reasoning":{"effort":"xhigh"}}""").checkReasoningOverrides(explicit, gateway)
+        }.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test fun `catalog refresh shrinks old efforts without changing the users model identity`() {
+        val old = model.copy(displayName = "Work", supportedReasoningLevels = listOf(XHIGH, HIGH))
+        val configured = gateway.copy(models = listOf(old))
+        val incoming = model.discovered(configured, row("""{"context_window":32000,"effort":{"supported_levels":["high"]},"tool_call":false}"""))
+        val refreshed = configured.refreshAdvertisedModels(listOf(incoming)).models.single()
+        assertEquals(old.id, refreshed.id)
+        assertEquals("Work", refreshed.displayName)
+        assertEquals(32000, refreshed.contextLength)
+        assertEquals(listOf(AUTO, HIGH), refreshed.reasoningOptions(configured))
+        assertEquals(AUTO, refreshed.safeReasoning(configured, XHIGH))
+    }
+}

@@ -1,6 +1,19 @@
 package me.rerere.rikkahub.data.ai
 
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.providers.openai.ChatCompletionsAPI
+import me.rerere.ai.util.KeyRoulette
+import me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
@@ -55,7 +68,7 @@ class MicroCompactTest {
     }
 
     @Test
-    fun `stripOldReasoning removes reasoning from older assistant messages while keeping recent turns`() {
+    fun `pressure and watermark preserve all non-tool messages including historical reasoning`() {
         val oldAssistant = UIMessage(
             role = MessageRole.ASSISTANT,
             parts = listOf(
@@ -74,15 +87,59 @@ class MicroCompactTest {
         val latestUser = UIMessage.user("latest prompt")
         val messages = listOf(UIMessage.user("first"), oldAssistant, midUser, recentAssistant, latestUser)
 
-        val stripped = MicroCompact.stripOldReasoning(messages, keepRecentTurns = 2)
+        val nodes = messages.map { MessageNode.of(it) }
+        val view = CompactedMessageView(messages, null, 0)
+        for (watermark in listOf(null, nodes[2].id)) {
+            val result = MicroCompact.apply(nodes, view, 1, watermark, MicroCompactConfig(keepRecentMessages = 0))
+            assertSame(messages, result.messages)
+            assertTrue(result.modifiedMessageIds.isEmpty())
+            assertEquals(0, result.savedTokensEstimate)
+        }
+    }
 
-        assertEquals(5, stripped.size)
-        assertTrue(stripped[1].parts.none { it is UIMessagePart.Reasoning })
-        assertEquals(listOf(UIMessagePart.Text("old visible answer")), stripped[1].parts)
-        // Latest 2 messages (index 3 and 4) keep reasoning intact.
-        assertSame(recentAssistant, stripped[3])
-        assertTrue(stripped[3].parts.any { it is UIMessagePart.Reasoning })
-        assertSame(latestUser, stripped[4])
+    @Test
+    fun `DeepSeek tool requests contain every reasoning field even above watermark`() {
+        val messages = (0 until 6).flatMap { i ->
+            listOf(UIMessage.user("sample $i"), UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
+                UIMessagePart.Reasoning("marker-$i"), UIMessagePart.Text("answer $i"),
+            )))
+        } + UIMessage.user("next")
+        val nodes = messages.map { MessageNode.of(it) }
+        val compact = MicroCompact.apply(nodes, CompactedMessageView(messages, null, 0), 1, nodes[5].id)
+        val model = Model(modelId = "deepseek-flash", abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+            supportedReasoningLevels = listOf(ReasoningLevel.HIGH))
+        val params = TextGenerationParams(model = model, reasoningLevel = ReasoningLevel.HIGH,
+            tools = listOf(buildMemoryRecallTool { emptyList() }))
+        val provider = ProviderSetting.OpenAI(baseUrl = "https://api.deepseek.com", includeHistoryReasoning = false)
+        val api = ChatCompletionsAPI(OkHttpClient(), KeyRoulette.default())
+        val builder = api.javaClass.getDeclaredMethod("buildChatCompletionRequest", List::class.java,
+            TextGenerationParams::class.java, ProviderSetting.OpenAI::class.java, Boolean::class.javaPrimitiveType)
+        builder.isAccessible = true
+        val json = builder.invoke(api, compact.messages, params, provider, false) as JsonObject
+        assertTrue("tools" in json)
+        assertEquals((0 until 6).map { "marker-$it" }, json.getValue("messages").jsonArray
+            .mapNotNull { it.jsonObject["reasoning_content"]?.jsonPrimitive?.content })
+    }
+
+    @Test
+    fun `repeated outputs only change tool output and preserve reasoning and arguments`() {
+        val original = buildVerboseToolConversationNodes(10, 900).map { node ->
+            val msg = node.currentMessage
+            if (msg.role != MessageRole.ASSISTANT) node else MessageNode.of(msg.copy(
+                parts = listOf(UIMessagePart.Reasoning("r".repeat(2000))) + msg.parts,
+            ))
+        }
+        val view = CompactedMessageView(original.map { it.currentMessage }, null, 0)
+        val result = MicroCompact.apply(original, view, 1, null)
+        assertTrue(result.prunedToolCount > 0)
+        assertEquals(view.messages.take(4), result.messages.take(4))
+        result.messages.forEachIndexed { index, msg ->
+            val old = view.messages[index]
+            val restored = msg.parts.mapIndexed { i, p ->
+                if (p is UIMessagePart.Tool) p.copy(output = (old.parts[i] as UIMessagePart.Tool).output) else p
+            }
+            assertEquals(old, msg.copy(parts = restored))
+        }
     }
 
     @Test
@@ -375,7 +432,6 @@ class MicroCompactTest {
         assertNull(result.watermarkNodeId)
         assertFalse(result.watermarkAdvanced)
         assertEquals(0, result.prunedToolCount)
-        assertEquals(0, result.strippedReasoningCount)
         // Below context pressure trigger, old reasoning stays intact so short chats keep exact prefix cache.
         assertTrue(result.messages[1].parts.any { it is UIMessagePart.Reasoning })
     }

@@ -31,6 +31,8 @@ import kotlinx.serialization.json.putJsonArray
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.safeReasoning
+import me.rerere.ai.provider.checkReasoningOverrides
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
@@ -261,7 +263,8 @@ class ChatCompletionsAPI(
         val openRouterCache = isOpenRouter && providerSetting.promptCaching
         val messagesArray = buildMessages(
             messages = messages,
-            includeHistoryReasoning = providerSetting.includeHistoryReasoning,
+            includeHistoryReasoning = providerSetting.includeHistoryReasoning ||
+                (host == "api.deepseek.com" && params.tools.isNotEmpty() && ModelAbility.TOOL in params.model.abilities),
             openRouterCache = openRouterCache,
             reasoningReplayFormat = when (host) {
                 "openrouter.ai" -> ReasoningReplayFormat.OPENROUTER_DETAILS
@@ -320,7 +323,7 @@ class ChatCompletionsAPI(
             }
 
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
-                val level = params.reasoningLevel
+                val level = params.model.safeReasoning(providerSetting, params.reasoningLevel)
                 when (host) {
                     "openrouter.ai" -> {
                         // https://openrouter.ai/docs/use-cases/reasoning-tokens
@@ -426,44 +429,12 @@ class ChatCompletionsAPI(
                             put("type", if (!level.isEnabled) "disabled" else "enabled")
                         })
                         if (level.isEnabled && level != ReasoningLevel.AUTO) {
-                            val effort = when (level) {
-                                ReasoningLevel.MEDIUM, ReasoningLevel.HIGH -> "high"
-                                ReasoningLevel.MAX -> "max"
-                                else -> level.effort
-                            }
-                            put("reasoning_effort", effort)
-                        }
-                    }
-
-                    "integrate.api.nvidia.com" -> {
-                        if ("deepseek-v4" in params.model.modelId.lowercase()) {
-                            if (level != ReasoningLevel.AUTO) {
-                                val effort = when (level) {
-                                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "max"
-                                    ReasoningLevel.OFF -> "none"
-                                    else -> "high"
-                                }
-                                put("reasoning_effort", effort)
-                            }
-                        } else {
-                            if (level != ReasoningLevel.AUTO) {
-                                put("reasoning_effort", if (level.effort == "none") "low" else level.effort)
-                            }
-                        }
-                    }
-
-                    "opencode.ai" -> {
-                        if (level != ReasoningLevel.AUTO) {
                             put("reasoning_effort", level.effort)
                         }
                     }
 
                     else -> {
-                        // OpenAI 官方
-                        // 文档中，completions API 只支持 "low", "medium", "high"
-                        if (level != ReasoningLevel.AUTO) {
-                            put("reasoning_effort", if (level.effort == "none") "low" else level.effort)
-                        }
+                        if (level != ReasoningLevel.AUTO) put("reasoning_effort", level.effort)
                     }
                 }
             }
@@ -488,7 +459,7 @@ class ChatCompletionsAPI(
                     }
                 }
             }
-        }.mergeCustomBody(params.customBody)
+        }.mergeCustomBody(params.customBody).checkReasoningOverrides(params.model, providerSetting)
     }
 
     // Mirrors the native ClaudeProvider's breakpoint placement, but in OpenAI message

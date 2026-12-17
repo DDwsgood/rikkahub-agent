@@ -89,6 +89,7 @@ object TaskExecutionRegistry {
     fun tokensOutFor(conversationId: Uuid): Long = tokensOutByConv[conversationId] ?: 0L
 
     fun reportStepProgress(conversationId: Uuid, steps: Int, tokensIn: Long, tokensOut: Long) {
+        if (conversationId !in maxStepsByConv.keys) return
         usedStepsByConv[conversationId] = steps.coerceAtLeast(0)
         tokensInByConv[conversationId] = tokensIn.coerceAtLeast(0L)
         tokensOutByConv[conversationId] = tokensOut.coerceAtLeast(0L)
@@ -96,7 +97,7 @@ object TaskExecutionRegistry {
     }
 
     fun recordExecutionError(conversationId: Uuid, errorMessage: String) {
-        if (errorMessage.isNotBlank()) {
+        if (errorMessage.isNotBlank() && conversationId in maxStepsByConv.keys) {
             lastErrorByConv[conversationId] = errorMessage
         }
     }
@@ -231,12 +232,16 @@ class TaskSessionEngine internal constructor(
     private val oneTimeExceptionPacksByTask = ConcurrentHashMap<Uuid, MutableSet<CapabilityPack>>()
     private val seenGlobalPacksByTask = ConcurrentHashMap<Uuid, Set<CapabilityPack>>()
     private val deliveryTargetsByTask = ConcurrentHashMap<Uuid, Pair<Long?, Long?>>()
-    private val timeoutSecondsByTask = ConcurrentHashMap<Uuid, Int>()
+    // Resume hints are process-local; never retain a row for every task ever dispatched.
+    private val timeoutSecondsByTask = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<Uuid, Int>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, Int>?) = size > 128
+        },
+    )
     private val taskReports = ConcurrentHashMap<Uuid, TaskReportPayload>()
     private val ledgerIds = ConcurrentHashMap<Uuid, String>()
     private val dispatchMutex = Mutex()
     private val parentDeliveryMutexes = ConcurrentHashMap<Uuid, Mutex>()
-    private val deliveredCompletionKeys = ConcurrentHashMap.newKeySet<String>()
 
     /**
      * Live granted capability packs for [conversationId]. Read synchronously by
@@ -246,6 +251,22 @@ class TaskSessionEngine internal constructor(
      */
     fun effectivePacksFor(conversationId: Uuid): Set<CapabilityPack> =
         grantedPacksByTask[conversationId]?.toSet() ?: emptySet()
+
+    fun registerExternalSession(session: TaskSession) {
+        grantedPacksByTask[session.conversationId] = ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
+            addAll(session.grantedPacks)
+        }
+    }
+
+    fun finishExternalSession(id: Uuid) {
+        grantedPacksByTask.remove(id)
+        seenGlobalPacksByTask.remove(id)
+        oneTimeExceptionPacksByTask.remove(id)
+        TaskExecutionRegistry.unregisterTaskLimits(id)
+        escalationCoordinator.cancelAllForTask(id, "task_finished")
+    }
+
+    fun tracksAuthorization(id: Uuid): Boolean = grantedPacksByTask.containsKey(id)
 
     /** Packs explicitly approved by the user as a one-time exception for this task even if globally OFF. */
     fun oneTimeExceptionPacksFor(conversationId: Uuid): Set<CapabilityPack> =
@@ -508,7 +529,7 @@ class TaskSessionEngine internal constructor(
         val cleaned = message.trim()
         if (cleaned.isEmpty()) return false
         val session = taskSessionRepo.getById(taskConversationId) ?: return false
-        if (session.triggerSource == TaskTriggerSource.WORKFLOW) return false
+        if (session.sessionKind != SessionKind.TASK || session.triggerSource == TaskTriggerSource.WORKFLOW) return false
 
         if (isTaskActive(taskConversationId)) {
             chatService.steerMessage(taskConversationId, listOf(UIMessagePart.Text(cleaned)))
@@ -541,6 +562,8 @@ class TaskSessionEngine internal constructor(
             grantedPacksByTask[taskConversationId] = livePacks
             oneTimeExceptionPacksByTask.remove(taskConversationId)
             seenGlobalPacksByTask[taskConversationId] = settings.enabledCapabilityPacks
+            // A follow-up is a new, local turn. Never inherit the initial chat's delivery target.
+            deliveryTargetsByTask.remove(taskConversationId)
             taskReports.remove(taskConversationId)
 
             val resumedSession = session.copy(
@@ -862,7 +885,7 @@ class TaskSessionEngine internal constructor(
 
             // P1-14: strict outcome precedence — execution failure > explicit report > THIS turn's text only.
             val resumedExecutionError = TaskExecutionRegistry.consumeExecutionError(convId)
-            if ((sendResult?.success == false || resumedExecutionError != null) && submittedReport == null) {
+            if (sendResult?.success == false || resumedExecutionError != null) {
                 finalStatus = TaskSessionStatus.FAILED
                 rawSummary = resumedExecutionError?.takeIf { it.isNotBlank() }
                     ?: sendResult?.errorMessage?.takeIf { it.isNotBlank() }
@@ -959,6 +982,8 @@ class TaskSessionEngine internal constructor(
             grantedPacksByTask.remove(convId)
             oneTimeExceptionPacksByTask.remove(convId)
             seenGlobalPacksByTask.remove(convId)
+            deliveryTargetsByTask.remove(convId)
+            me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
             escalationCoordinator.cancelAllForTask(convId, "task_finished")
         }
     }
@@ -972,9 +997,6 @@ class TaskSessionEngine internal constructor(
     ) {
         val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
         if (isHeadlessSafe(parentId)) return
-
-        val dedupKey = "${session.conversationId}:${finalStatus.wire}:${summary.hashCode()}"
-        if (!deliveredCompletionKeys.add(dedupKey)) return
 
         val eventMessage = buildParentCompletionEvent(
             session = session,

@@ -76,6 +76,7 @@ class ResponseApiRequestMessageTest {
             model = Model(
                 modelId = "test-model",
                 displayName = "test-model",
+                supportedReasoningLevels = ReasoningLevel.entries,
                 abilities = listOf(ModelAbility.REASONING)
             ),
             reasoningLevel = reasoningLevel
@@ -414,6 +415,7 @@ class ResponseApiRequestMessageTest {
     @Test
     fun `volc response api should keep reasoning effort when non auto`() {
         val providerSetting = ProviderSetting.OpenAI(
+            useResponseApi = true,
             baseUrl = "https://ark.cn-beijing.volces.com/api/v3"
         )
         val requestBody = invokeBuildRequestBody(

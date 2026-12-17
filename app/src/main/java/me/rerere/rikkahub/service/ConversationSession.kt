@@ -57,6 +57,10 @@ class ConversationSession(
     var activeTurnAddendum: String? = null
         internal set
 
+    @Volatile
+    var pendingDelivery: ChatService.GenerationCompletionEvent? = null
+        internal set
+
     /**
      * Explicit hydration marker: `false` until this session has been loaded from Room or
      * explicitly created via `initializeConversation`/`saveConversation`. Prevents cold-session

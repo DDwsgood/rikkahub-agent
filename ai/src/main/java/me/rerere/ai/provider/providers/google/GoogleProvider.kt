@@ -30,6 +30,8 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.discovered
+import me.rerere.ai.provider.safeReasoning
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ImageGenerationParams
@@ -190,7 +192,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
                             ?.takeIf { it.isNotBlank() } ?: modelId,
                         type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
-                    )
+                    ).discovered(providerSetting, modelObject)
                 }
             } else {
                 emptyList()
@@ -202,7 +204,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult = withContext(Dispatchers.IO) {
-        val requestBody = buildCompletionRequestBody(messages, params)
+        val requestBody = buildCompletionRequestBody(messages, params, providerSetting = providerSetting)
 
         val url = buildUrl(
             providerSetting = providerSetting,
@@ -250,7 +252,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> = callbackFlow {
-        val requestBody = buildCompletionRequestBody(messages, params)
+        val requestBody = buildCompletionRequestBody(messages, params, providerSetting = providerSetting)
 
         val url = buildUrl(
             providerSetting = providerSetting,
@@ -407,10 +409,12 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         )
     }
 
+    @JvmOverloads
     fun buildCompletionRequestBody(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         safetyCategories: List<String> = GOOGLE_SAFETY_CATEGORIES,
+        providerSetting: ProviderSetting? = null,
     ): JsonObject = buildJsonObject {
         // System message if available
         val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
@@ -445,7 +449,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     val isGeminiPro =
                         params.model.modelId.contains(Regex("2\\.5.*pro", RegexOption.IGNORE_CASE))
 
-                    when (params.reasoningLevel) {
+                    val level = params.model.safeReasoning(providerSetting, params.reasoningLevel)
+                    when (level) {
                         ReasoningLevel.AUTO -> {} // 自动模式，不设置参数
 
                         ReasoningLevel.OFF -> {
@@ -459,15 +464,9 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
                         else -> {
                             if (ModelRegistry.GEMINI_3_SERIES.match(modelId = params.model.modelId)) {
-                                when (params.reasoningLevel) {
-                                    ReasoningLevel.LOW -> put("thinkingLevel", "LOW")
-                                    ReasoningLevel.MEDIUM -> put("thinkingLevel", "MEDIUM")
-                                    ReasoningLevel.HIGH -> put("thinkingLevel", "HIGH")
-                                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> put("thinkingLevel", "XHIGH")
-                                    else -> put("thinkingLevel", "HIGH")
-                                }
+                                put("thinkingLevel", level.effort.uppercase())
                             } else {
-                                put("thinkingBudget", params.reasoningLevel.budgetTokens)
+                                put("thinkingBudget", level.budgetTokens)
                             }
                         }
                     }

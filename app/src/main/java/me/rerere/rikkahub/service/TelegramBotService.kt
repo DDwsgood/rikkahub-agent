@@ -617,8 +617,8 @@ class TelegramBotService : Service() {
                 val conv = chatService.getConversationFlow(convId).value
                 val selected = conv.messageNodes.mapNotNull { it.messages.getOrNull(it.selectIndex) }
                 val targetAssistant = event.assistantMessageId?.let { targetId ->
-                    selected.lastOrNull { it.id == targetId }
-                } ?: selected.lastOrNull { it.role.name.equals("assistant", ignoreCase = true) }
+                    selected.lastOrNull { it.id == targetId && it.role == MessageRole.ASSISTANT }
+                }
                 targetAssistant?.parts
                     ?.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>()
                     ?.joinToString("\n") { it.text }
@@ -635,7 +635,7 @@ class TelegramBotService : Service() {
                 allowedRoots = allowedArtifactRoots(event.sourceTaskId),
             ) { id ->
                 // P0-04: Only permit artifacts explicitly bound to this delivery event / source task.
-                val allowedByEvent = event.deliveredArtifactIds.isEmpty() || id in event.deliveredArtifactIds
+                val allowedByEvent = event.sourceTaskId != null && id in event.deliveredArtifactIds
                 if (!allowedByEvent) {
                     null
                 } else {
@@ -1165,7 +1165,7 @@ class TelegramBotService : Service() {
             ) { id ->
                 // Direct Telegram turn may reference artifacts created during this turn or belonging to convId.
                 val artifact = runCatching { taskArtifactRepo.getById(id) }.getOrNull()
-                artifact?.takeIf { it.taskConversationId == convId || convId == MAIN_BOT_CONVERSATION_ID }
+                artifact?.takeIf { it.taskConversationId == convId }
             }
         } else {
             PreparedTelegramReply(text = rawFinalReply)
@@ -2759,4 +2759,3 @@ internal suspend fun prepareTelegramReplyWithArtifacts(
     }
     return PreparedTelegramReply(text = degradedText, mediaAttachments = media)
 }
-

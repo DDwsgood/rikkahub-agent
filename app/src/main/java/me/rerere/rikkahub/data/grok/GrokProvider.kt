@@ -13,7 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.ReasoningLevel
-import me.rerere.ai.provider.CustomBody
+import me.rerere.ai.provider.discovered
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Modality
@@ -84,7 +84,7 @@ class GrokProvider(
                         displayName = id,
                         inputModalities = listOf(Modality.TEXT, Modality.IMAGE),
                         abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
-                    )
+                    ).discovered(providerSetting, item)
                 }
             }
         }
@@ -129,19 +129,8 @@ class GrokProvider(
         )
 
     private fun withGrokParams(params: TextGenerationParams, account: GrokAccount): TextGenerationParams {
-        val reasoningEffort = params.model.abilities
-            .takeIf { it.contains(ModelAbility.REASONING) }
-            ?.let { grokReasoningEffort(params.reasoningLevel) }
         return params.copy(
             customHeaders = params.customHeaders + CustomHeader("User-Agent", GrokOAuthManager.USER_AGENT),
-            customBody = params.customBody + listOfNotNull(
-                reasoningEffort?.let { effort ->
-                    CustomBody(
-                        key = "reasoning",
-                        value = buildJsonObject { put("effort", effort) },
-                    )
-                },
-            ),
         )
     }
 

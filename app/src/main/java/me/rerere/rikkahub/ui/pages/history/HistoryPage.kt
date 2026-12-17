@@ -437,6 +437,7 @@ private fun SwipeableConversationItem(
             }
         },
         enableDismissFromStartToEnd = false,
+        enableDismissFromEndToStart = conversation.id != MAIN_BOT_CONVERSATION_ID,
         modifier = modifier
     ) {
         ConversationItem(

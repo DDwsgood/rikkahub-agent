@@ -19,6 +19,7 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import me.rerere.rikkahub.data.bot.TaskExecutionRegistry
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -949,13 +950,15 @@ class CronJobWorker(
         val isManualMode = runCatching {
             toolApprovalPreferences.currentPermissionMode() ==
                 me.rerere.rikkahub.data.preferences.ChatPermissionMode.MANUAL
-        }.getOrDefault(false)
+        }.getOrDefault(true)
         if (isManualMode) {
             HeadlessConversations.markBrowserHeadless(conv.id)
         } else {
             HeadlessConversations.mark(conv.id)
         }
         var activeTurnJob: Job? = null
+        taskSessionEngine.registerExternalSession(runningSession)
+        TaskExecutionRegistry.registerTaskLimits(conv.id, runningSession.maxTrips) { _, _, _ -> }
         ActiveCronRunRegistry.register(
             taskId = conv.id,
             job = kotlinx.coroutines.currentCoroutineContext()[Job],
@@ -972,17 +975,22 @@ class CronJobWorker(
             )
             activeTurnJob = turn.job
             val result = awaitLlmTurn(turn)
-            if (isManualMode) {
-                me.rerere.rikkahub.data.bot.awaitWithPausableTimeout(
-                    timeoutMs = 10L * 60L * 1_000L,
+            // AUTO_REVIEW can also ask for confirmation. A completed initial Job is not a
+            // completed task: approvals can start a new Job on the same conversation.
+            val finished = me.rerere.rikkahub.data.bot.awaitWithPausableTimeout(
+                timeoutMs = 10L * 60L * 1_000L,
+                isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
+            ) {
+                me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdle(
+                    generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
                     isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
-                ) {
-                    me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdle(
-                        generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
-                        isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
-                    )
-                }
+                )
             }
+            if (finished == null) {
+                chatService.stopGeneration(conv.id)
+                error("Scheduled task timed out after approval")
+            }
+            TaskExecutionRegistry.consumeExecutionError(conv.id)?.let { error(it) }
             // P1-09: Consume structured `task_report` from TaskSessionEngine (avoiding memory leaks
             // AND honoring explicit `task_report(status="failed")` even when LLM generation itself succeeded).
             val submittedReport = taskSessionEngine.consumeTaskReport(conv.id)
@@ -1043,6 +1051,7 @@ class CronJobWorker(
             return Triple("failed", errMsg, conv.id)
         } finally {
             ActiveCronRunRegistry.unregister(conv.id)
+            taskSessionEngine.finishExternalSession(conv.id)
             taskSessionEngine.consumeTaskReport(conv.id)
             HeadlessConversations.unmark(conv.id)
         }

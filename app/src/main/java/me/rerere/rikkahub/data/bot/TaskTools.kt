@@ -243,7 +243,6 @@ fun taskDispatchTool(
             )
             val runInBackground = obj["run_in_background"]?.jsonPrimitive?.booleanOrNull ?: true
             val (activeTgChatId, activeTgReplyToId) = turnRoutingProvider()
-            val explicitTargetTgChatId = obj["target_telegram_chat_id"]?.jsonPrimitive?.longOrNull
 
             val request = TaskDispatchRequest(
                 title = rawTitle,
@@ -258,8 +257,8 @@ fun taskDispatchTool(
                 maxTrips = obj["max_trips"]?.jsonPrimitive?.intOrNull,
                 timeoutSeconds = obj["timeout_seconds"]?.jsonPrimitive?.intOrNull,
                 contextSlice = obj["context_slice"]?.jsonPrimitive?.contentOrNull,
-                targetTelegramChatId = explicitTargetTgChatId ?: activeTgChatId,
-                replyToTelegramMessageId = if (explicitTargetTgChatId == null) activeTgReplyToId else null,
+                targetTelegramChatId = activeTgChatId,
+                replyToTelegramMessageId = activeTgReplyToId,
             )
 
             when (val outcome = engine.dispatch(parentConversationId, request)) {

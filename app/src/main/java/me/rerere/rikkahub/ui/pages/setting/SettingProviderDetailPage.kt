@@ -103,7 +103,9 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
-import me.rerere.ai.registry.ModelRegistry
+import me.rerere.ai.provider.ModelsDevCatalog
+import me.rerere.ai.provider.resolveCapabilities
+import me.rerere.ai.provider.refreshAdvertisedModels
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ai.ModelAbilityTag
@@ -610,12 +612,26 @@ private fun ModelList(
     val connectionKey = remember(providerSetting) {
         providerSetting.copyProvider(models = emptyList())
     }
-    val modelList by produceState(emptyList(), connectionKey) {
+    val cacheDir = LocalContext.current.cacheDir
+    val modelList by produceState<List<Model>>(emptyList(), connectionKey) {
+        if (localRuntime == null && providerSetting !is ProviderSetting.AICore) launch {
+            if (ModelsDevCatalog.load(cacheDir, refresh = true)) {
+                value = value.map { it.resolveCapabilities(providerSetting) }
+            }
+        }
         runCatching {
             value = providerManager.getProviderByType(providerSetting)
                 .listModels(providerSetting)
+                .map { it.resolveCapabilities(providerSetting) }
                 .sortedBy { it.modelId }
                 .toList()
+            val remote = value
+            if (providerSetting.refreshAdvertisedModels(remote) != providerSetting) {
+                onMutateProvider { latest ->
+                    if (latest.copyProvider(models = emptyList()) == connectionKey) latest.refreshAdvertisedModels(remote)
+                    else latest
+                }
+            }
         }.onFailure { error ->
             // runCatching catches Throwable, which includes CancellationException
             // (e.g. when the user navigates away from the Models tab mid-fetch
@@ -756,18 +772,9 @@ private fun ModelSettingsForm(
     val scope = rememberCoroutineScope()
 
     fun setModelId(id: String) {
-        val inputModality = ModelRegistry.MODEL_INPUT_MODALITIES.getData(id)
-        val outputModality = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(id)
-        val abilities = ModelRegistry.MODEL_ABILITIES.getData(id)
-        onModelChange(
-            model.copy(
-                modelId = id,
-                displayName = id,
-                inputModalities = inputModality,
-                outputModalities = outputModality,
-                abilities = abilities
-            )
-        )
+        val next = model.copy(modelId = id, displayName = id, advertised = null,
+            supportedReasoningLevels = emptyList(), capabilityScope = null)
+        onModelChange(parentProvider?.let { next.resolveCapabilities(it, newModel = true) } ?: next)
     }
 
     Column {
@@ -949,7 +956,7 @@ private fun AddModelButton(
             models = models,
             selectedModels = selectedModels,
             onModelSelected = { model ->
-                onAddModel(model.enrichCapabilities())
+                onAddModel(model)
             },
             onModelDeselected = { model ->
                 onRemoveModel(model)
@@ -959,7 +966,7 @@ private fun AddModelButton(
                     latest.copyProvider(
                         models = latest.models + selected.filter { model ->
                             latest.models.none { existing -> existing.modelId == model.modelId }
-                        }.map { model -> model.enrichCapabilities() }
+                        }
                     )
                 }
             },
@@ -1188,7 +1195,7 @@ private fun ModelPicker(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        val modelMeta = remember(it) { it.enrichCapabilities() }
+                                        val modelMeta = it
                                         ModelModalityTag(
                                             model = modelMeta,
                                         )
@@ -1909,20 +1916,3 @@ private fun ProviderOverrideSettings(
         }
     }
 }
-
-/**
- * Prefer capabilities auto-detected at fetch time (OpenRouter's /models populates
- * supportedParameters, modalities, abilities and the IMAGE model type); only fall back to
- * the static ModelRegistry lookup for providers that return bare model ids. Without this,
- * the registry lookup clobbered OpenRouter's detected image/tool/reasoning capabilities.
- */
-private fun Model.enrichCapabilities(): Model =
-    if (supportedParameters.isNotEmpty() || supportedReasoningLevels.isNotEmpty()) {
-        this
-    } else {
-        copy(
-            inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
-            outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(modelId),
-            abilities = ModelRegistry.MODEL_ABILITIES.getData(modelId),
-        )
-    }

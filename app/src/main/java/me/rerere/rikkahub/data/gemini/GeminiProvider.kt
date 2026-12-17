@@ -30,6 +30,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.modelCapabilities
+import me.rerere.ai.provider.resolveCapabilities
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
@@ -86,7 +88,7 @@ class GeminiProvider(
             if (outcome.code == 401) repository.markInvalid(account.id)
             error("Failed to list Gemini models: ${outcome.code} ${outcome.body}")
         }
-        mapAvailableModels(outcome.body, json)
+        mapAvailableModels(outcome.body, json).map { it.resolveCapabilities(providerSetting) }
     }
 
     override suspend fun generateText(
@@ -123,7 +125,7 @@ class GeminiProvider(
                     raiseThinkingBudgetToClaudeFloor(
                         stripThinkingConfigForGptOss(
                             params.model.modelId,
-                            wire.buildCompletionRequestBody(messages, params, CODE_ASSIST_SAFETY_CATEGORIES)
+                            wire.buildCompletionRequestBody(messages, params, CODE_ASSIST_SAFETY_CATEGORIES, providerSetting)
                         )
                     )
                 )
@@ -443,6 +445,7 @@ private fun mapAvailableModels(body: String, json: Json): List<Model> {
         Model(
             modelId = modelId,
             displayName = item["displayName"]?.jsonPrimitive?.contentOrNull ?: modelId,
+            advertised = item.modelCapabilities().let { if (isGptOssModelId(modelId)) it.copy(reasoning = false) else it },
             inputModalities = if (supportsImages) {
                 listOf(Modality.TEXT, Modality.IMAGE)
             } else {

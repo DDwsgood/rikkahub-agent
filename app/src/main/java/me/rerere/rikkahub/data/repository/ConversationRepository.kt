@@ -100,6 +100,10 @@ class ConversationRepository(
         }.filterNot { it.id in excludeIds }.take(limit)
     }
 
+    fun historyKinds() = conversationDAO.historyKinds().map { rows ->
+        rows.associate { Uuid.parse(it.id) to me.rerere.rikkahub.data.bot.SessionKind.fromWire(it.kind) }
+    }
+
     fun getAllConversationsLight(): Flow<List<Conversation>> {
         return conversationDAO.getAllLight().map { list ->
             list.map { conversationSummaryToConversation(it) }

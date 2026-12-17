@@ -30,6 +30,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.decodeFromJsonElement
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ModelsDevCatalog
+import me.rerere.ai.provider.resolveCapabilities
+import kotlinx.coroutines.flow.combine
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.AppScope
@@ -820,7 +823,18 @@ class SettingsStore internal constructor(
             onSettingsEmitted()
         }
 
-    val settingsFlow = settingsFlowRaw
+    val settingsFlow = settingsFlowRaw.combine(ModelsDevCatalog.revision) { settings, _ ->
+        // Resolve previously saved models too. Reading the catalog must not trigger a DataStore write.
+        settings.copy(providers = settings.providers.map { provider ->
+            val models = provider.models.map { model ->
+                val source = model.providerOverwrite ?: provider
+                if (ModelsDevCatalog.lookup(source, model.modelId) != null || model.advertised != null) {
+                    model.resolveCapabilities(source)
+                } else model
+            }
+            if (models == provider.models) provider else provider.copyProvider(models = models)
+        })
+    }
         .distinctUntilChanged()
         .toMutableStateFlow(scope, Settings.dummy())
 

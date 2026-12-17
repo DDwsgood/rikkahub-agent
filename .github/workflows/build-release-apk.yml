@@ -8,6 +8,10 @@ on:
         required: true
         default: 'auto'
         type: string
+      reuse_aarch64_run_id:
+        description: 'With auto: reuse this Bot run’s aarch64 bootstrap and build only x86_64'
+        required: false
+        type: string
 
 permissions:
   actions: read
@@ -19,6 +23,7 @@ jobs:
     uses: ./.github/workflows/build-termux-bootstraps.yml
     with:
       release_only: true
+      reuse_aarch64_run_id: ${{ inputs.reuse_aarch64_run_id }}
 
   build-release:
     name: Rikkahub Bot release APK

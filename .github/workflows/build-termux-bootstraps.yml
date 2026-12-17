@@ -7,6 +7,9 @@ on:
       release_only:
         type: boolean
         default: false
+      reuse_aarch64_run_id:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -15,7 +18,48 @@ concurrency:
   group: termux-bootstraps
   cancel-in-progress: false
 
+env:
+  TERMUX_PACKAGES_COMMIT: fb44d31f3445d7efd2cee6dada47aa19401c1329
+  TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:fa23eb4238ef8eda877cd991a06152ce76e9f274d1cae0d42f28fee3e5cd6016
+
 jobs:
+  reuse-aarch64:
+    name: Reuse validated release / aarch64
+    if: inputs.release_only && inputs.reuse_aarch64_run_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: termux-bootstrap-release-aarch64
+          path: reused-aarch64
+          run-id: ${{ inputs.reuse_aarch64_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check archive, package, architecture and pinned build inputs
+        shell: bash
+        working-directory: reused-aarch64
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+          grep -Fx "source_commit=$TERMUX_PACKAGES_COMMIT" source-state.txt
+          grep -Fx "builder_image=$TERMUX_BUILDER_IMAGE_NAME" source-state.txt
+          grep -Fx 'variant=release' source-state.txt
+          grep -Fx 'architecture=aarch64' source-state.txt
+          grep -Fx 'package_name=excp.rikkahub.bot' source-state.txt
+          bash ../.github/termux-bootstrap/validate-bootstrap.sh release aarch64 .
+      # Keep both architectures available under the new run ID for future APK builds.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termux-bootstrap-release-aarch64
+          path: reused-aarch64/
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     name: ${{ matrix.variant }} / ${{ matrix.arch }}
     runs-on: ubuntu-24.04
@@ -23,13 +67,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [aarch64, x86_64]
+        arch: ${{ fromJSON(inputs.release_only && inputs.reuse_aarch64_run_id && '["x86_64"]' || '["aarch64","x86_64"]') }}
         variant: ${{ fromJSON(inputs.release_only && '["release"]' || '["release","debug"]') }}
 
     env:
       PACKAGE_NAME: ${{ matrix.variant == 'debug' && 'excp.rikkahub.bot.debug' || 'excp.rikkahub.bot' }}
-      TERMUX_PACKAGES_COMMIT: fb44d31f3445d7efd2cee6dada47aa19401c1329
-      TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:fa23eb4238ef8eda877cd991a06152ce76e9f274d1cae0d42f28fee3e5cd6016
       CONTAINER_NAME: termux-package-builder
 
     steps:

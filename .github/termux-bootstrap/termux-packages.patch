@@ -272,6 +272,41 @@ index 3dabbb8319..9b61fd7909 100755
  		else
  			PACKAGES_LIST+=("proot")
  		fi
+diff --git a/scripts/build/termux_download.sh b/scripts/build/termux_download.sh
+--- a/scripts/build/termux_download.sh
++++ b/scripts/build/termux_download.sh
+@@ -49,7 +49,30 @@ termux_download() {
+ 	fi
+ 
+ 	echo "Downloading ${URL}"
+-	if ! curl "${CURL_OPTIONS[@]}" --output "$TMPFILE" "$URL"; then
++	# Rotate GNU mirrors promptly instead of retrying a single unavailable host for minutes.
++	if [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ && "$URL" =~ ^https?://mirrors\.kernel\.org/gnu/(.+)$ ]]; then
++		local gnu_path="${BASH_REMATCH[1]}" mirror
++		for mirror in https://ftp.gnu.org/gnu https://mirrors.ocf.berkeley.edu/gnu \
++				https://ftp.fau.de/gnu https://mirrors.kernel.org/gnu; do
++			echo "Trying $mirror/$gnu_path"
++			if ! curl --fail --location --proto '=https' --silent --show-error \
++					--connect-timeout 8 --max-time 90 --speed-limit 1000 --speed-time 20 \
++					--output "$TMPFILE" "$mirror/$gnu_path"; then
++				continue
++			fi
++			if [[ "$(sha256sum "$TMPFILE" | cut -d' ' -f1)" != "$CHECKSUM" ]]; then
++				echo "Wrong checksum from $mirror for $gnu_path" >&2
++				continue
++			fi
++			mv "$TMPFILE" "$DESTINATION"
++			return 0
++		done
++		rm -f "$TMPFILE"
++		echo "All GNU mirrors failed for $gnu_path" >&2
++		return 1
++	fi
++
++	if ! curl "${CURL_OPTIONS[@]}" --output "$TMPFILE" "$URL"; then
+ 		local error=1
+ 		local retry=2
+ 		local delay=60
 diff --git a/scripts/properties.sh b/scripts/properties.sh
 index c40fbba089..8c73b04359 100644
 --- a/scripts/properties.sh

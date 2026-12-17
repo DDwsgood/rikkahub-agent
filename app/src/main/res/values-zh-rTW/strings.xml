@@ -1978,9 +1978,6 @@
   <string name="local_llm_catalog_tag_tools">工具</string>
   <string name="local_llm_llamacpp_catalog_title">可用模型</string>
   <string name="local_llm_llamacpp_catalog_subtitle">精選的 GGUF 模型，附工具呼叫聊天範本。選擇一個即可一鍵安裝。</string>
-  <string name="setting_termux_turn_budget">單輪總時間預算（所有工具）</string>
-  <string name="setting_termux_turn_budget_desc">單一使用者回合內執行工具所能花費的總時間上限。範圍為 1 分鐘到 60 分鐘。</string>
-  <string name="setting_termux_unit_minutes">分鐘</string>
   <string name="local_llm_llamacpp_import_action">安裝你已有的 GGUF 檔案</string>
   <string name="local_llm_hf_search_title">搜尋 HuggingFace</string>
   <string name="local_llm_hf_search_placeholder">模型名稱，例如 Qwen3</string>

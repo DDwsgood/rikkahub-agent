@@ -2047,9 +2047,6 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="local_llm_llamacpp_catalog_title">可用模型</string>
   <string name="local_llm_llamacpp_catalog_subtitle">精选的 GGUF 模型，附带工具调用聊天模板。选择一个即可一键安装。</string>
   <string name="local_llm_llamacpp_import_action">安装已有的 GGUF 文件</string>
-  <string name="setting_termux_turn_budget">单轮总时间预算（所有工具）</string>
-  <string name="setting_termux_turn_budget_desc">单个用户回合内执行工具所能花费的总时间上限。范围为 1 分钟到 60 分钟。</string>
-  <string name="setting_termux_unit_minutes">分钟</string>
   <string name="local_llm_hf_search_title">搜索 HuggingFace</string>
   <string name="local_llm_hf_search_placeholder">模型名称，例如 Qwen3</string>
   <string name="local_llm_hf_search_action">搜索</string>

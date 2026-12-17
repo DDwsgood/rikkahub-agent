@@ -2007,12 +2007,9 @@
   <string name="setting_termux_section_timeouts">المهلات</string>
   <string name="setting_termux_command_timeout">مهلة الأوامر الإجمالية</string>
   <string name="setting_termux_command_timeout_desc">المدة الزمنية لانتظار إرجاع مخرجات أمر سطر الأوامر في الخلفية. النطاق من 5 ثوانٍ إلى 600 ثانية.</string>
-  <string name="setting_termux_turn_budget">ميزانية وقت الدورة</string>
-  <string name="setting_termux_turn_budget_desc">حد أقصى صارم لإجمالي الوقت الذي يمكن أن يقضيه دور مستخدم واحد في تنفيذ الأدوات. النطاق من دقيقة واحدة إلى 60 دقيقة.</string>
   <string name="setting_termux_verify_timeout">مهلة التحقق</string>
   <string name="setting_termux_verify_timeout_desc">مهلة اختبار استجابة أمر الصدى allow-external-apps. النطاق من 3 ثوانٍ إلى 30 ثانية.</string>
   <string name="setting_termux_unit_seconds">ثواني</string>
-  <string name="setting_termux_unit_minutes">دقائق</string>
   <string name="setting_termux_unit_steps">خطوات</string>
   <string name="setting_termux_unit_bytes">بايت</string>
   <string name="setting_termux_section_defaults">القيم الافتراضية</string>

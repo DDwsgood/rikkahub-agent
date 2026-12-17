@@ -158,7 +158,7 @@ jobs:
             echo "source_commit=$GITHUB_SHA"
             echo "source_branch=${{ github.ref_name }}"
             echo "bootstrap_run_id=${{ inputs.bootstrap_run_id }}"
-            echo "application_id=excp.rikkahub.debug"
+            echo "application_id=excp.rikkahub.bot.debug"
             echo "version_code=$version_code"
             echo "version_name=$version_name"
             echo "signing_cert_sha256=$cert_sha256"

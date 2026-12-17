@@ -28,6 +28,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.effectiveInitialExposedTools
 import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
@@ -312,8 +313,10 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
                 put("reliability", buildJsonObject {
                     put("keepalive_enabled", s.keepaliveEnabled)
                     put("scheduled_job_wake_on_lock_screen", s.scheduledJobWakeOnLockScreen)
-                    put("ai_log_level", s.aiLogLevel.preferenceName)
-                    put("developer_mode", s.developerMode)
+                    if (BuildConfig.DEBUG) {
+                        put("ai_log_level", s.aiLogLevel.preferenceName)
+                        put("developer_mode", s.developerMode)
+                    }
                 })
             }
             if (include("backup")) {
@@ -389,7 +392,8 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                 })
                 put("reliability", buildJsonObject {
                     put("type", "object")
-                    put("description", "keepalive_enabled, scheduled_job_wake_on_lock_screen, ai_log_level (off/info/debug), developer_mode")
+                    val debugOptions = if (BuildConfig.DEBUG) ", ai_log_level (off/info/debug), developer_mode" else ""
+                    put("description", "keepalive_enabled, scheduled_job_wake_on_lock_screen$debugOptions")
                 })
                 put("backup", buildJsonObject {
                     put("type", "object")
@@ -626,11 +630,15 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
             run {
                 relObj["keepalive_enabled"]?.jsonPrimitive?.booleanOrNull?.let { s = s.copy(keepaliveEnabled = it); changed.add("reliability.keepalive_enabled=$it") }
                 relObj["scheduled_job_wake_on_lock_screen"]?.jsonPrimitive?.booleanOrNull?.let { s = s.copy(scheduledJobWakeOnLockScreen = it); changed.add("reliability.scheduled_job_wake_on_lock_screen=$it") }
-                relObj["ai_log_level"]?.jsonPrimitive?.contentOrNull?.let { lv ->
-                    val parsed = AiLogLevel.fromPreference(lv.lowercase())
-                    s = s.copy(aiLogLevel = parsed); changed.add("reliability.ai_log_level=${parsed.preferenceName}")
+                if (BuildConfig.DEBUG) {
+                    relObj["ai_log_level"]?.jsonPrimitive?.contentOrNull?.let { lv ->
+                        val parsed = AiLogLevel.fromPreference(lv.lowercase())
+                        s = s.copy(aiLogLevel = parsed); changed.add("reliability.ai_log_level=${parsed.preferenceName}")
+                    }
+                    relObj["developer_mode"]?.jsonPrimitive?.booleanOrNull?.let { s = s.copy(developerMode = it); changed.add("reliability.developer_mode=$it") }
+                } else if ("ai_log_level" in relObj || "developer_mode" in relObj) {
+                    warnings.add("Developer settings are disabled in release builds")
                 }
-                relObj["developer_mode"]?.jsonPrimitive?.booleanOrNull?.let { s = s.copy(developerMode = it); changed.add("reliability.developer_mode=$it") }
             }
 
             // Backup

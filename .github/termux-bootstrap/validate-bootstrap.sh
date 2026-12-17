@@ -6,8 +6,8 @@ arch=${2:?usage: validate-bootstrap.sh release|debug aarch64|x86_64 artifact-dir
 artifact_dir=${3:?usage: validate-bootstrap.sh release|debug aarch64|x86_64 artifact-directory}
 
 case "$variant" in
-  release) package=excp.rikkahub ;;
-  debug) package=excp.rikkahub.debug ;;
+  release) package=excp.rikkahub.bot ;;
+  debug) package=excp.rikkahub.bot.debug ;;
   *) echo "Unknown variant: $variant" >&2; exit 2 ;;
 esac
 
@@ -74,9 +74,9 @@ if ((${#official_matches[@]} > 0)); then
 fi
 
 if [[ "$variant" == release ]]; then
-  opposite_prefix="/data/data/excp.rikkahub.debug/files/termux/usr"
+  opposite_prefix="/data/data/excp.rikkahub.bot.debug/files/termux/usr"
 else
-  opposite_prefix="/data/data/excp.rikkahub/files/termux/usr"
+  opposite_prefix="/data/data/excp.rikkahub.bot/files/termux/usr"
 fi
 if grep -aRl "$opposite_prefix" "$work_dir/root" | grep -q .; then
   echo "Opposite-variant prefix found in $archive" >&2

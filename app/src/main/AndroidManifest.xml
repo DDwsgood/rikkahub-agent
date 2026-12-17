@@ -199,7 +199,7 @@
       </intent-filter>
 
       <intent-filter>
-        <action android:name="me.rerere.rikkahub.action.TRANSLATE" />
+        <action android:name="excp.rikkahub.bot.action.TRANSLATE" />
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
 
@@ -218,7 +218,7 @@
 
         <data
           android:host="shortcut"
-          android:scheme="rikkahub" />
+          android:scheme="rikkahub-bot" />
       </intent-filter>
     </activity>
     <activity
@@ -234,7 +234,7 @@
         <data
           android:host="codex"
           android:path="/oauth"
-          android:scheme="rikkahub" />
+          android:scheme="${applicationId}" />
       </intent-filter>
     </activity>
     <activity
@@ -250,7 +250,7 @@
         <data
           android:host="gemini"
           android:path="/oauth"
-          android:scheme="rikkahub" />
+          android:scheme="${applicationId}" />
       </intent-filter>
     </activity>
     <activity

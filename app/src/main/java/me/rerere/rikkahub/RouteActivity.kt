@@ -157,7 +157,7 @@ import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
 private const val TAG = "RouteActivity"
-private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
+private const val ACTION_TRANSLATE = "excp.rikkahub.bot.action.TRANSLATE"
 
 class RouteActivity : ComponentActivity() {
     companion object {
@@ -587,12 +587,9 @@ class RouteActivity : ComponentActivity() {
                                 SettingSystemHubPage(initialTab = 2)
                             }
 
-                            entry<Screen.Developer> {
-                                DeveloperPage()
-                            }
-
-                            entry<Screen.Debug> {
-                                DebugPage()
+                            if (BuildConfig.DEBUG) {
+                                entry<Screen.Developer> { DeveloperPage() }
+                                entry<Screen.Debug> { DebugPage() }
                             }
 
                             entry<Screen.Log> {

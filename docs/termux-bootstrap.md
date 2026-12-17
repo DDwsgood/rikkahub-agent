@@ -9,8 +9,15 @@ The app therefore deliberately refuses to download an official bootstrap.
 Both bootstrap archives must be built for the exact Android
 application id and prefix used by the target variant:
 
-- release: package `excp.rikkahub`, prefix `/data/data/excp.rikkahub/files/termux/usr`
-- debug: package `excp.rikkahub.debug`, prefix `/data/data/excp.rikkahub.debug/files/termux/usr`
+- release: package `excp.rikkahub.bot`, prefix `/data/data/excp.rikkahub.bot/files/termux/usr`
+- debug: package `excp.rikkahub.bot.debug`, prefix `/data/data/excp.rikkahub.bot.debug/files/termux/usr`
+
+For Rikkahub Bot updates, dispatch **Build release APK** on the Bot branch with `bootstrap_run_id`
+set to `auto` or a valid run ID for the same Bot package and bootstrap configuration. Start a new
+run for each release; reruns keep the same `versionCode` (`193 + GITHUB_RUN_NUMBER`). Keep the
+workflow filename, package and certificate pin stable. Signing uses `BOT_SIGNING_KEYSTORE_BASE64`
+and `BOT_SIGNING_STORE_PASSWORD` (PKCS12, alias `rikkahub-bot`). Restore the original key from
+an offline backup if needed. Never generate a replacement or change the pin to bypass verification.
 
 ## Building the archives
 
@@ -27,16 +34,16 @@ cd termux-packages
 For a release bootstrap, edit `scripts/properties.sh`:
 
 ```bash
-TERMUX_APP__PACKAGE_NAME="excp.rikkahub"
+TERMUX_APP__PACKAGE_NAME="excp.rikkahub.bot"
 TERMUX__ROOTFS_SUBDIR="files/termux"
 ```
 
 The derived paths must print as:
 
 ```text
-TERMUX__ROOTFS=/data/data/excp.rikkahub/files/termux
-TERMUX__HOME=/data/data/excp.rikkahub/files/termux/home
-TERMUX__PREFIX=/data/data/excp.rikkahub/files/termux/usr
+TERMUX__ROOTFS=/data/data/excp.rikkahub.bot/files/termux
+TERMUX__HOME=/data/data/excp.rikkahub.bot/files/termux/home
+TERMUX__PREFIX=/data/data/excp.rikkahub.bot/files/termux/usr
 ```
 
 Then build only the ABIs supported by this app:
@@ -52,7 +59,7 @@ sha256sum bootstrap-aarch64.zip bootstrap-x86_64.zip
 The `infra-improvs` builder cleans by default and no longer accepts the older `-f` flag.
 Use `--no-clean` only to resume after correcting a transient download or package failure.
 
-Repeat from a clean build tree with package `excp.rikkahub.debug` for debug APKs. A release
+Repeat from a clean build tree with package `excp.rikkahub.bot.debug` for debug APKs. A release
 archive cannot be reused by a debug APK because the absolute app-data path is compiled into
 Termux packages.
 

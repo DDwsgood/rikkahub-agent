@@ -19,10 +19,10 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "excp.rikkahub"
+        applicationId = "excp.rikkahub.bot"
         minSdk = 26
         targetSdk = 37
-        versionCode = 193
+        versionCode = providers.gradleProperty("botVersionCode").orNull?.toInt() ?: 193
         versionName = "2.5.21"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -149,7 +149,9 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            isDebuggable = false
+            // CI signs the finished APKs separately; Gradle never receives the Bot private key.
+            signingConfig = signingConfigs.getByName("release").takeIf { it.storeFile != null }
             optimization {
                 enable = true
             }

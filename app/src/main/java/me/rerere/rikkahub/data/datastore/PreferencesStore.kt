@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.combine
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.gemini.DENIED_MODEL_IDS
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_COMPRESS_PROMPT
@@ -298,7 +299,7 @@ class SettingsStore internal constructor(
             preferences[DYNAMIC_COLOR] = settings.dynamicColor
             preferences[THEME_ID] = settings.themeId
             preferences[CUSTOM_THEMES] = JsonInstant.encodeToString(settings.customThemes)
-            preferences[DEVELOPER_MODE] = settings.developerMode
+            preferences[DEVELOPER_MODE] = BuildConfig.DEBUG && settings.developerMode
             preferences[DISPLAY_SETTING] = JsonInstant.encodeToString(
                 settings.displaySetting.copy(
                     pasteLongTextThreshold = settings.displaySetting.pasteLongTextThreshold.coerceIn(100, 10000)
@@ -382,7 +383,7 @@ class SettingsStore internal constructor(
             preferences[WEB_SERVER_JWT_ENABLED] = settings.webServerJwtEnabled
             preferences[WEB_SERVER_ACCESS_PASSWORD] = settings.webServerAccessPassword
             preferences[WEB_SERVER_LOCALHOST_ONLY] = settings.webServerLocalhostOnly
-            preferences[AI_LOG_LEVEL] = settings.aiLogLevel.preferenceName
+            preferences[AI_LOG_LEVEL] = (if (BuildConfig.DEBUG) settings.aiLogLevel else AiLogLevel.OFF).preferenceName
             // Fork-only reliability switches (scheduled-job keepalive); upstream's
             // persistSettings never carried these two keys.
             preferences[KEEPALIVE_ENABLED] = settings.keepaliveEnabled
@@ -489,7 +490,7 @@ class SettingsStore internal constructor(
                         emptyList()
                     }
                 } ?: emptyList(),
-                developerMode = preferences[DEVELOPER_MODE] == true,
+                developerMode = BuildConfig.DEBUG && preferences[DEVELOPER_MODE] == true,
                 displaySetting = runCatching {
                     JsonInstant.decodeFromString<DisplaySetting>(preferences[DISPLAY_SETTING] ?: "{}")
                 }.getOrElse {
@@ -581,7 +582,7 @@ class SettingsStore internal constructor(
                 webServerJwtEnabled = preferences[WEB_SERVER_JWT_ENABLED] == true,
                 webServerAccessPassword = preferences[WEB_SERVER_ACCESS_PASSWORD] ?: "",
                 webServerLocalhostOnly = preferences[WEB_SERVER_LOCALHOST_ONLY] == true,
-                aiLogLevel = AiLogLevel.fromPreference(preferences[AI_LOG_LEVEL]),
+                aiLogLevel = if (BuildConfig.DEBUG) AiLogLevel.fromPreference(preferences[AI_LOG_LEVEL]) else AiLogLevel.OFF,
                 keepaliveEnabled = preferences[KEEPALIVE_ENABLED] == true,
                 scheduledJobWakeOnLockScreen = preferences[SCHEDULED_JOB_WAKE_ON_LOCK_SCREEN] == true,
                 backupReminderConfig = preferences[BACKUP_REMINDER_CONFIG]?.let { raw ->
@@ -1084,7 +1085,7 @@ data class Settings(
     val webServerJwtEnabled: Boolean = false,
     val webServerAccessPassword: String = "",
     val webServerLocalhostOnly: Boolean = false,
-    val aiLogLevel: AiLogLevel = AiLogLevel.INFO,
+    val aiLogLevel: AiLogLevel = if (BuildConfig.DEBUG) AiLogLevel.INFO else AiLogLevel.OFF,
     /**
      * User opt-in for [me.rerere.rikkahub.service.AgentKeepaliveService] — a low-importance
      * ongoing FGS + partial WakeLock that keeps the process foreground-priority so

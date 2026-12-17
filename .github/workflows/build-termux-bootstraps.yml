@@ -2,6 +2,11 @@ name: Build Termux bootstraps
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,20 +17,17 @@ concurrency:
 
 jobs:
   build:
-    name: ${{ matrix.variant.name }} / ${{ matrix.arch }}
+    name: ${{ matrix.variant }} / ${{ matrix.arch }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         arch: [aarch64, x86_64]
-        variant:
-          - name: release
-            package_name: excp.rikkahub
-          - name: debug
-            package_name: excp.rikkahub.debug
+        variant: ${{ fromJSON(inputs.release_only && '["release"]' || '["release","debug"]') }}
 
     env:
+      PACKAGE_NAME: ${{ matrix.variant == 'debug' && 'excp.rikkahub.bot.debug' || 'excp.rikkahub.bot' }}
       TERMUX_PACKAGES_COMMIT: fb44d31f3445d7efd2cee6dada47aa19401c1329
       TERMUX_BUILDER_IMAGE_NAME: ghcr.io/termux/package-builder@sha256:fa23eb4238ef8eda877cd991a06152ce76e9f274d1cae0d42f28fee3e5cd6016
       CONTAINER_NAME: termux-package-builder
@@ -58,7 +60,7 @@ jobs:
         run: |
           set -euxo pipefail
           sed -i -E \
-            's/^TERMUX_APP__PACKAGE_NAME="[^"]+"/TERMUX_APP__PACKAGE_NAME="${{ matrix.variant.package_name }}"/' \
+            's/^TERMUX_APP__PACKAGE_NAME="[^"]+"/TERMUX_APP__PACKAGE_NAME="${{ env.PACKAGE_NAME }}"/' \
             termux-packages/scripts/properties.sh
           grep -E '^TERMUX_APP__PACKAGE_NAME=|^TERMUX__ROOTFS_SUBDIR=' \
             termux-packages/scripts/properties.sh
@@ -100,7 +102,7 @@ jobs:
           ./scripts/run-docker.sh ./scripts/build-bootstraps.sh \
             --architectures "${{ matrix.arch }}" \
             --no-build-unneeded-subpackages \
-            2>&1 | tee "$GITHUB_WORKSPACE/build-${{ matrix.variant.name }}-${{ matrix.arch }}.log"
+            2>&1 | tee "$GITHUB_WORKSPACE/build-${{ matrix.variant }}-${{ matrix.arch }}.log"
           build_status=${PIPESTATUS[0]}
           set -e
           if ((build_status != 0)); then
@@ -109,7 +111,7 @@ jobs:
             # only when both the archive and the explicit success marker exist.
             if [[ -s "bootstrap-${{ matrix.arch }}.zip" ]] && \
                 grep -Fq "Finished successfully (bootstrap-${{ matrix.arch }}.zip)." \
-                  "$GITHUB_WORKSPACE/build-${{ matrix.variant.name }}-${{ matrix.arch }}.log"; then
+                  "$GITHUB_WORKSPACE/build-${{ matrix.variant }}-${{ matrix.arch }}.log"; then
               echo "::warning::Builder returned $build_status after creating a successful archive; continuing to strict validation."
             else
               exit "$build_status"
@@ -120,11 +122,11 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          artifact_dir="$GITHUB_WORKSPACE/artifacts/${{ matrix.variant.name }}/${{ matrix.arch }}"
+          artifact_dir="$GITHUB_WORKSPACE/artifacts/${{ matrix.variant }}/${{ matrix.arch }}"
           mkdir -p "$artifact_dir"
           cp "termux-packages/bootstrap-${{ matrix.arch }}.zip" "$artifact_dir/"
           bash .github/termux-bootstrap/validate-bootstrap.sh \
-            "${{ matrix.variant.name }}" "${{ matrix.arch }}" "$artifact_dir"
+            "${{ matrix.variant }}" "${{ matrix.arch }}" "$artifact_dir"
           (
             cd "$artifact_dir"
             sha256sum "bootstrap-${{ matrix.arch }}.zip" | tee SHA256SUMS
@@ -133,8 +135,8 @@ jobs:
             echo "source_repository=https://github.com/agnostic-apollo/termux-packages.git"
             echo "source_commit=$TERMUX_PACKAGES_COMMIT"
             echo "builder_image=$TERMUX_BUILDER_IMAGE_NAME"
-            echo "variant=${{ matrix.variant.name }}"
-            echo "package_name=${{ matrix.variant.package_name }}"
+            echo "variant=${{ matrix.variant }}"
+            echo "package_name=$PACKAGE_NAME"
             echo "architecture=${{ matrix.arch }}"
             echo "runner_arch=$(uname -m)"
             echo "completed_at=$(date --utc --iso-8601=seconds)"
@@ -143,8 +145,8 @@ jobs:
       - name: Upload validated bootstrap
         uses: actions/upload-artifact@v4
         with:
-          name: termux-bootstrap-${{ matrix.variant.name }}-${{ matrix.arch }}
-          path: artifacts/${{ matrix.variant.name }}/${{ matrix.arch }}/
+          name: termux-bootstrap-${{ matrix.variant }}-${{ matrix.arch }}
+          path: artifacts/${{ matrix.variant }}/${{ matrix.arch }}/
           if-no-files-found: error
           retention-days: 14
 
@@ -161,16 +163,16 @@ jobs:
             docker system df || true
             echo '== Recent kernel messages =='
             sudo dmesg --ctime | tail -n 100 || true
-          } > diagnostics-${{ matrix.variant.name }}-${{ matrix.arch }}.log 2>&1
+          } > diagnostics-${{ matrix.variant }}-${{ matrix.arch }}.log 2>&1
 
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: termux-bootstrap-logs-${{ matrix.variant.name }}-${{ matrix.arch }}
+          name: termux-bootstrap-logs-${{ matrix.variant }}-${{ matrix.arch }}
           path: |
             setup-builder.log
-            build-${{ matrix.variant.name }}-${{ matrix.arch }}.log
-            diagnostics-${{ matrix.variant.name }}-${{ matrix.arch }}.log
+            build-${{ matrix.variant }}-${{ matrix.arch }}.log
+            diagnostics-${{ matrix.variant }}-${{ matrix.arch }}.log
           if-no-files-found: warn
           retention-days: 14

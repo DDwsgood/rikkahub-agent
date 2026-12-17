@@ -7,6 +7,14 @@ import org.junit.Test
 class WorkspacePathGuardTest {
 
     @Test
+    fun `protects both Bot packages without blocking their workspaces`() {
+        for (root in listOf("/data/data/excp.rikkahub.bot", "/data/user/0/excp.rikkahub.bot.debug")) {
+            assertNotNull(WorkspacePathGuard.checkPath("$root/files/datastore/settings.preferences_pb"))
+            assertNull(WorkspacePathGuard.checkPath("$root/files/workspaces/ws1/notes.md"))
+        }
+    }
+
+    @Test
     fun `blocks direct access to app private secret stores`() {
         assertNotNull(WorkspacePathGuard.checkShellCommand("cat /data/data/excp.rikkahub/files/datastore/settings.preferences_pb"))
         assertNotNull(WorkspacePathGuard.checkShellCommand("sqlite3 /data/user/0/excp.rikkahub.debug/databases/rikkahub.db .tables"))

@@ -281,7 +281,7 @@ index c40fbba089..8c73b04359 100644
  # Default value: `com.termux`
  ##
 -TERMUX_APP__PACKAGE_NAME="com.termux"
-+TERMUX_APP__PACKAGE_NAME="excp.rikkahub"
++TERMUX_APP__PACKAGE_NAME="excp.rikkahub.bot"
  TERMUX_APP_PACKAGE="$TERMUX_APP__PACKAGE_NAME" # Deprecated alternative variable for `TERMUX_APP__PACKAGE_NAME`
  
  __termux_build_props__add_variables_validator_actions "TERMUX_APP__PACKAGE_NAME" "app_package_name"

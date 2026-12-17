@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import me.rerere.common.http.await
+import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
@@ -201,7 +202,7 @@ class CodexOAuthManager(
 
     private fun callbackPage(success: Boolean): String {
         val status = if (success) "success" else "error"
-        val deepLink = "rikkahub://codex/oauth?status=${URLEncoder.encode(status, Charsets.UTF_8.name())}"
+        val deepLink = "${BuildConfig.APPLICATION_ID}://codex/oauth?status=${URLEncoder.encode(status, Charsets.UTF_8.name())}"
         return """
             <!doctype html>
             <html>

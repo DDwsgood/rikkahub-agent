@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       bootstrap_run_id:
-        description: Successful Build Termux bootstraps workflow run ID
+        description: 'auto builds Bot release bootstraps; or reuse a validated Bot run ID'
         required: true
+        default: 'auto'
         type: string
 
 permissions:
@@ -13,34 +14,47 @@ permissions:
   contents: read
 
 jobs:
+  bootstraps:
+    if: inputs.bootstrap_run_id == 'auto'
+    uses: ./.github/workflows/build-termux-bootstraps.yml
+    with:
+      release_only: true
+
   build-release:
-    name: Release APK
+    name: Rikkahub Bot release APK
+    needs: bootstraps
+    if: ${{ !cancelled() && (needs.bootstraps.result == 'success' || needs.bootstraps.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      BOOTSTRAP_RUN_ID: ${{ inputs.bootstrap_run_id == 'auto' && github.run_id || inputs.bootstrap_run_id }}
+      BOT_APPLICATION_ID: excp.rikkahub.bot
+      BOT_CERT_SHA256: d60c264292ce61d34f97fb2edc9f9f5003483d939bbfa5951238c9e5360cc26e
 
     steps:
       - name: Check out application source
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Validate bootstrap_run_id
         shell: bash
-        env:
-          BOOTSTRAP_RUN_ID: ${{ inputs.bootstrap_run_id }}
         run: |
           set -euo pipefail
           if [[ ! "$BOOTSTRAP_RUN_ID" =~ ^[0-9]+$ ]]; then
-            echo "::error::bootstrap_run_id must be a numeric workflow run ID (got '$BOOTSTRAP_RUN_ID')."
+            echo "::error::bootstrap_run_id must be auto or a numeric workflow run ID."
             exit 1
           fi
+          # Keep this workflow and offset stable: a fresh dispatch increments versionCode.
+          echo "BOT_VERSION_CODE=$((193 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
 
       - name: Download validated release aarch64 bootstrap
         uses: actions/download-artifact@v4
         with:
           name: termux-bootstrap-release-aarch64
           path: bootstrap-artifacts/aarch64
-          run-id: ${{ inputs.bootstrap_run_id }}
+          run-id: ${{ env.BOOTSTRAP_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download validated release x86_64 bootstrap
@@ -48,7 +62,7 @@ jobs:
         with:
           name: termux-bootstrap-release-x86_64
           path: bootstrap-artifacts/x86_64
-          run-id: ${{ inputs.bootstrap_run_id }}
+          run-id: ${{ env.BOOTSTRAP_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Revalidate embedded bootstraps (release variant)
@@ -65,8 +79,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          # Release build uses the main source set, not debug-specific.
-          asset_dir=app/src/main/assets/termux
+          asset_dir=app/src/release/assets/termux
           mkdir -p "$asset_dir"
           aarch64_zip=$(find bootstrap-artifacts -type f -name bootstrap-aarch64.zip -print -quit)
           x86_64_zip=$(find bootstrap-artifacts -type f -name bootstrap-x86_64.zip -print -quit)
@@ -106,54 +119,56 @@ jobs:
         with:
           version: 10
 
-      - name: Decode signing keystore
-        shell: bash
-        env:
-          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
-          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
-          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-        run: |
-          # No `set -x` here: it would echo the store password into the log.
-          set -euo pipefail
-          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > rikkahub-release.jks
-          test -s rikkahub-release.jks
-          keytool -list -keystore rikkahub-release.jks \
-            -storepass "$SIGNING_STORE_PASSWORD" \
-            -alias "$SIGNING_KEY_ALIAS" -v | head -5
-
-      - name: Create local.properties with signing config
-        shell: bash
-        env:
-          STORE_FILE: ${{ github.workspace }}/rikkahub-release.jks
-          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
-            "$STORE_FILE" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > local.properties
-
       - name: Build release APK
         shell: bash
         run: |
           set -euxo pipefail
-          ./gradlew :app:assembleRelease \
+          ./gradlew :app:assembleRelease --no-configuration-cache --max-workers=4 \
+            -PbotVersionCode="$BOT_VERSION_CODE" \
             -PtermuxBootstrapAarch64Sha256=${{ steps.bootstraps.outputs.aarch64_sha }} \
             -PtermuxBootstrapX8664Sha256=${{ steps.bootstraps.outputs.x86_64_sha }}
 
-      - name: Verify and describe release APK
+      - name: Sign only with the pinned Bot key and verify every APK
         shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BOT_SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.BOT_SIGNING_STORE_PASSWORD }}
         run: |
-          set -euxo pipefail
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_BASE64:?Missing Bot keystore}" "${STORE_PASSWORD:?Missing Bot password}"
+          keystore=$(mktemp "$RUNNER_TEMP/bot-signing.XXXXXXXX")
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
+          unset KEYSTORE_BASE64
+          fingerprint=$(keytool -exportcert -keystore "$keystore" -storetype PKCS12 \
+            -alias rikkahub-bot -storepass:env STORE_PASSWORD | sha256sum | cut -d' ' -f1)
+          if [[ "$fingerprint" != "$BOT_CERT_SHA256" ]]; then
+            echo '::error::Wrong Bot signing certificate. Restore the original Bot key; do not regenerate it.'
+            exit 1
+          fi
           sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          apksigner=$(find "$sdk_root/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)
-          test -n "$apksigner" && test -x "$apksigner"
+          apksigner="$sdk_root/build-tools/36.0.0/apksigner"
+          analyzer="$sdk_root/cmdline-tools/latest/bin/apkanalyzer"
           mkdir -p apk-artifact
-          # Copy all APK variants (universal + per-ABI)
-          find app/build/outputs/apk/release -type f -name '*.apk' | while read -r apk; do
-            name=$(basename "$apk")
-            cp "$apk" "apk-artifact/$name"
-            "$apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee "apk-artifact/${name}.verify.txt"
+          for abi in universal arm64-v8a x86_64; do
+            apk="app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
+            signed="apk-artifact/rikkahub-bot-$abi-release.apk"
+            test -s "$apk"
+            "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias rikkahub-bot \
+              --ks-pass env:STORE_PASSWORD --key-pass env:STORE_PASSWORD --v4-signing-enabled false \
+              --out "$signed" "$apk"
+            "$apksigner" verify --verbose --print-certs "$signed" | tee "$signed.verify.txt"
+            cert=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' "$signed.verify.txt")
+            [[ "$cert" == "$BOT_CERT_SHA256" ]] || { echo "::error::Unexpected signer on $signed"; exit 1; }
+            summary=$("$analyzer" apk summary "$signed")
+            read -r app_id version_code version_name <<< "$summary"
+            [[ "$app_id" == "$BOT_APPLICATION_ID" && "$version_code" == "$BOT_VERSION_CODE" ]] || {
+              echo "::error::Unexpected package or version: $summary"; exit 1;
+            }
+            [[ $("$analyzer" manifest debuggable "$signed") == false ]] || {
+              echo "::error::Not a non-debuggable release: $signed"; exit 1;
+            }
           done
           (
             cd apk-artifact
@@ -161,11 +176,12 @@ jobs:
           )
           {
             echo "source_commit=$GITHUB_SHA"
-            echo "source_branch=${{ github.ref_name }}"
-            echo "bootstrap_run_id=${{ inputs.bootstrap_run_id }}"
-            echo "application_id=excp.rikkahub"
-            echo "version_code=172"
-            echo "version_name=2.5.0"
+            echo "source_branch=$GITHUB_REF_NAME"
+            echo "bootstrap_run_id=$BOOTSTRAP_RUN_ID"
+            echo "application_id=$app_id"
+            echo "version_code=$version_code"
+            echo "version_name=$version_name"
+            echo "signing_cert_sha256=$cert"
             echo "aarch64_sha256=${{ steps.bootstraps.outputs.aarch64_sha }}"
             echo "x86_64_sha256=${{ steps.bootstraps.outputs.x86_64_sha }}"
             echo "completed_at=$(date --utc --iso-8601=seconds)"
@@ -174,7 +190,7 @@ jobs:
       - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
-          name: rikkahub-agent-release-apk
+          name: rikkahub-bot-release-apk
           path: apk-artifact/
           if-no-files-found: error
           retention-days: 30

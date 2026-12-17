@@ -31,6 +31,8 @@ app/google-services.json
 
 # Release signing keystore — never commit
 /rikkahub-release.jks
+*.p12
+store.pass
 
 # Local planning doc — not for the remote
 /enhance.md

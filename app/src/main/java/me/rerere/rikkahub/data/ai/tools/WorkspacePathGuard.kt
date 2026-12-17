@@ -20,7 +20,7 @@ package me.rerere.rikkahub.data.ai.tools
 object WorkspacePathGuard {
 
     private val APP_PACKAGE_ROOT_REGEX = Regex(
-        """^/data/(?:data|user/\d+)/excp\.rikkahub(?:\.debug)?(?:/(.*))?$""",
+        """^/data/(?:data|user/\d+)/excp\.rikkahub(?:\.bot)?(?:\.debug)?(?:/(.*))?$""",
         RegexOption.IGNORE_CASE,
     )
 

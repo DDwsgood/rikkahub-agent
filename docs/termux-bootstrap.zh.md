@@ -8,8 +8,14 @@ RikkaHub 的应用沙箱内。因此应用会明确拒绝下载官方 bootstrap�
 两个 bootstrap 归档都必须针对目标构建变体实际使用的 Android
 application id 和 prefix 来构建：
 
-- release：包名 `excp.rikkahub`，prefix `/data/data/excp.rikkahub/files/termux/usr`
-- debug：包名 `excp.rikkahub.debug`，prefix `/data/data/excp.rikkahub.debug/files/termux/usr`
+- release：包名 `excp.rikkahub.bot`，prefix `/data/data/excp.rikkahub.bot/files/termux/usr`
+- debug：包名 `excp.rikkahub.bot.debug`，prefix `/data/data/excp.rikkahub.bot.debug/files/termux/usr`
+
+发布 Rikkahub Bot 更新时，在 Bot 分支运行 **Build release APK**，`bootstrap_run_id` 填
+`auto`，或填同包名、同构建配置的有效 Bot 构建编号。每次发布都新建运行，不要重跑旧版：
+`versionCode` 为 `193 + GITHUB_RUN_NUMBER`。保留工作流文件名、包名和证书指纹。
+签名只使用 `BOT_SIGNING_KEYSTORE_BASE64` 和 `BOT_SIGNING_STORE_PASSWORD`（PKCS12，
+别名 `rikkahub-bot`）。密钥丢失时应从离线备份恢复原件，不要生成新密钥或修改指纹。
 
 ## 构建归档
 
@@ -26,16 +32,16 @@ cd termux-packages
 构建 release bootstrap 时，编辑 `scripts/properties.sh`：
 
 ```bash
-TERMUX_APP__PACKAGE_NAME="excp.rikkahub"
+TERMUX_APP__PACKAGE_NAME="excp.rikkahub.bot"
 TERMUX__ROOTFS_SUBDIR="files/termux"
 ```
 
 派生路径必须输出为：
 
 ```text
-TERMUX__ROOTFS=/data/data/excp.rikkahub/files/termux
-TERMUX__HOME=/data/data/excp.rikkahub/files/termux/home
-TERMUX__PREFIX=/data/data/excp.rikkahub/files/termux/usr
+TERMUX__ROOTFS=/data/data/excp.rikkahub.bot/files/termux
+TERMUX__HOME=/data/data/excp.rikkahub.bot/files/termux/home
+TERMUX__PREFIX=/data/data/excp.rikkahub.bot/files/termux/usr
 ```
 
 然后只构建本应用支持的 ABI：
@@ -51,7 +57,7 @@ sha256sum bootstrap-aarch64.zip bootstrap-x86_64.zip
 `infra-improvs` 构建器默认执行清理，不再接受旧的 `-f` 参数。
 只有在修正了临时性的下载或打包失败之后，才用 `--no-clean` 续跑。
 
-debug APK 需要用包名 `excp.rikkahub.debug` 在干净的构建树上重新构建一次。release
+debug APK 需要用包名 `excp.rikkahub.bot.debug` 在干净的构建树上重新构建一次。release
 归档不能给 debug APK 复用，因为应用数据目录的绝对路径是编译进 Termux 包里的。
 
 本地构建的归档只包含 `build-bootstraps.sh` 自带的包。要让 `apt`/`pkg` 能安装或升级

@@ -261,7 +261,6 @@ fun WorkspaceDetailPage(id: String) {
                     sharedDirEnabled = sharedDirEnabled,
                     installProgress = installProgress,
                     onInstallRootfs = { showInstallDialog = true },
-                    onToolApprovalChange = vm::setToolApproval,
                     onSdcardModeChange = vm::setSdcardMode,
                     onSharedDirToggle = vm::setSharedDirEnabled,
                     onShellCompatibilityModeChange = vm::setShellCompatibilityMode,
@@ -466,7 +465,6 @@ private fun WorkspaceBasicPage(
     sharedDirEnabled: Boolean,
     installProgress: RootfsInstallProgress?,
     onInstallRootfs: () -> Unit,
-    onToolApprovalChange: (String, Boolean) -> Unit,
     onSdcardModeChange: (WorkspaceSdcardMode) -> Unit,
     onSharedDirToggle: (Boolean) -> Unit,
     onShellCompatibilityModeChange: (Boolean) -> Unit,
@@ -560,13 +558,6 @@ private fun WorkspaceBasicPage(
         }
 
         item {
-            WorkspaceToolApprovalCard(
-                workspace = workspace,
-                onToolApprovalChange = onToolApprovalChange,
-            )
-        }
-
-        item {
             WorkspaceSdcardCard(
                 workspace = workspace,
                 effectiveMode = effectiveSdcardMode,
@@ -583,59 +574,6 @@ private fun WorkspaceBasicPage(
         }
     }
 }
-
-@Composable
-private fun WorkspaceToolApprovalCard(
-    workspace: WorkspaceEntity?,
-    onToolApprovalChange: (String, Boolean) -> Unit,
-) {
-    val overrides = workspace?.toolApprovalOverrides().orEmpty()
-    val tools = workspaceToolApprovalItems()
-
-    CardGroup(
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.workspace_detail_tool_approval))
-                Text(
-                    text = stringResource(R.string.workspace_detail_tool_approval_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-    ) {
-        tools.forEach { (toolName, label) ->
-            item(
-                headlineContent = { Text(label) },
-                supportingContent = {
-                    Text(
-                        text = toolName,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                trailingContent = {
-                    Switch(
-                        checked = resolveWorkspaceToolApproval(toolName, overrides),
-                        onCheckedChange = { onToolApprovalChange(toolName, it) },
-                        enabled = workspace != null,
-                    )
-                },
-            )
-        }
-    }
-}
-
-@Composable
-private fun workspaceToolApprovalItems() = listOf(
-    "workspace_read_file" to stringResource(R.string.workspace_detail_tool_read_file),
-    "workspace_write_file" to stringResource(R.string.workspace_detail_tool_write_file),
-    "workspace_edit_file" to stringResource(R.string.workspace_detail_tool_edit_file),
-    "workspace_export_to_downloads" to stringResource(R.string.workspace_detail_tool_export_to_downloads),
-    "workspace_create_folder" to stringResource(R.string.workspace_detail_tool_create_folder),
-    "workspace_read_folder" to stringResource(R.string.workspace_detail_tool_list_files),
-    "workspace_shell" to stringResource(R.string.workspace_detail_tool_shell),
-)
 
 @Composable
 private fun rememberAllFilesAccessGranted(): Boolean {

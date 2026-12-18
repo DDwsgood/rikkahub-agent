@@ -2,16 +2,26 @@ package me.rerere.rikkahub.data.bot
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -49,6 +59,7 @@ private const val ENGINE_TAG = "TaskSessionEngine"
  * and [me.rerere.rikkahub.service.CronJobWorker] without circular Koin dependencies.
  */
 object TaskExecutionRegistry {
+    private val trackedTasks = ConcurrentHashMap.newKeySet<Uuid>()
     private val maxStepsByConv = ConcurrentHashMap<Uuid, Int>()
     private val usedStepsByConv = ConcurrentHashMap<Uuid, Int>()
     private val tokensInByConv = ConcurrentHashMap<Uuid, Long>()
@@ -60,10 +71,11 @@ object TaskExecutionRegistry {
 
     fun registerTaskLimits(
         conversationId: Uuid,
-        maxSteps: Int,
+        maxSteps: Int = 0,
         onStepProgress: (steps: Int, tokensIn: Long, tokensOut: Long) -> Unit,
     ) {
-        maxStepsByConv[conversationId] = maxSteps.coerceAtLeast(1)
+        trackedTasks.add(conversationId)
+        maxStepsByConv[conversationId] = maxSteps.coerceAtLeast(0)
         usedStepsByConv[conversationId] = 0
         tokensInByConv[conversationId] = 0L
         tokensOutByConv[conversationId] = 0L
@@ -72,6 +84,7 @@ object TaskExecutionRegistry {
     }
 
     fun unregisterTaskLimits(conversationId: Uuid) {
+        trackedTasks.remove(conversationId)
         maxStepsByConv.remove(conversationId)
         usedStepsByConv.remove(conversationId)
         tokensInByConv.remove(conversationId)
@@ -89,7 +102,7 @@ object TaskExecutionRegistry {
     fun tokensOutFor(conversationId: Uuid): Long = tokensOutByConv[conversationId] ?: 0L
 
     fun reportStepProgress(conversationId: Uuid, steps: Int, tokensIn: Long, tokensOut: Long) {
-        if (conversationId !in maxStepsByConv.keys) return
+        if (conversationId !in trackedTasks) return
         usedStepsByConv[conversationId] = steps.coerceAtLeast(0)
         tokensInByConv[conversationId] = tokensIn.coerceAtLeast(0L)
         tokensOutByConv[conversationId] = tokensOut.coerceAtLeast(0L)
@@ -97,7 +110,7 @@ object TaskExecutionRegistry {
     }
 
     fun recordExecutionError(conversationId: Uuid, errorMessage: String) {
-        if (errorMessage.isNotBlank() && conversationId in maxStepsByConv.keys) {
+        if (errorMessage.isNotBlank() && conversationId in trackedTasks) {
             lastErrorByConv[conversationId] = errorMessage
         }
     }
@@ -155,6 +168,29 @@ data class SuggestedMemory(
     val content: String,
     val category: MemoryCategory = MemoryCategory.PREFERENCES,
     val pinned: Boolean = false,
+)
+
+data class WaitingTasksState(
+    val taskIds: List<Uuid>,
+    val taskTitles: List<String> = emptyList(),
+    val startedAtMs: Long = System.currentTimeMillis(),
+)
+
+data class TaskWaitSnapshot(
+    val taskId: Uuid,
+    val title: String,
+    val status: TaskSessionStatus,
+    val summary: String?,
+    val artifacts: List<TaskArtifact> = emptyList(),
+    val pendingEscalation: PendingTaskEscalation? = null,
+)
+
+data class TaskWaitResult(
+    /** "all_completed" | "interrupted_by_user" | "task_needs_parent_action" | "error" */
+    val reason: String,
+    val tasks: List<TaskWaitSnapshot>,
+    val error: String? = null,
+    val detail: String? = null,
 )
 
 data class TaskReportPayload(
@@ -224,6 +260,11 @@ class TaskSessionEngine internal constructor(
         org.koin.java.KoinJavaComponent.getKoin().get<ChatService>()
     }
 
+    /** Optional hook to check whether the parent conversation already has a queued user steer message. */
+    internal var hasPendingSteerProvider: (Uuid) -> Boolean = { parentId ->
+        runCatching { chatService.hasPendingSteer(parentId) }.getOrDefault(false)
+    }
+
     private val chatService: ChatService
         get() = chatServiceProvider()
 
@@ -242,6 +283,209 @@ class TaskSessionEngine internal constructor(
     private val ledgerIds = ConcurrentHashMap<Uuid, String>()
     private val dispatchMutex = Mutex()
     private val parentDeliveryMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    // Monotonic StateFlow version bumped on every task status/report/cancel/external-finish/escalation
+    // change. Snapshotting `taskStateVersion.value` BEFORE reading persistent state guarantees
+    // zero lost wakeups even if a task finishes or cancels between DB read and suspension.
+    private val taskStateVersion = MutableStateFlow(0L)
+    private val waitingStateByParent = ConcurrentHashMap<Uuid, MutableStateFlow<WaitingTasksState?>>()
+    private val awaitedTaskIdsByParent = ConcurrentHashMap<Uuid, MutableSet<Uuid>>()
+    private val userInterruptVersionByParent = ConcurrentHashMap<Uuid, MutableStateFlow<Long>>()
+
+    fun observeWaitingTasks(parentConversationId: Uuid): StateFlow<WaitingTasksState?> =
+        waitingStateByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(null) }.asStateFlow()
+
+    fun isWaitingForTasks(parentConversationId: Uuid): Boolean =
+        waitingStateByParent[parentConversationId]?.value != null
+
+    private fun userInterruptFlowFor(parentConversationId: Uuid): MutableStateFlow<Long> =
+        userInterruptVersionByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(0L) }
+
+    /**
+     * Wakes an active `task_wait` call on [parentConversationId] when a new user message arrives
+     * so the Main Bot immediately handles user corrections or new instructions.
+     */
+    fun interruptWaitForUserMessage(parentConversationId: Uuid): Boolean {
+        val wasWaiting = isWaitingForTasks(parentConversationId)
+        userInterruptFlowFor(parentConversationId).update { it + 1L }
+        return wasWaiting
+    }
+
+    internal fun isTaskBeingAwaitedByParent(parentConversationId: Uuid, taskId: Uuid): Boolean =
+        awaitedTaskIdsByParent[parentConversationId]?.contains(taskId) == true
+
+    private fun signalTaskStateChanged(@Suppress("UNUSED_PARAMETER") taskConversationId: Uuid) {
+        taskStateVersion.update { it + 1L }
+    }
+
+    /** Public hook for external task runners (e.g. CronJobWorker) to wake any active `task_wait`. */
+    fun notifyTaskStateChanged(taskConversationId: Uuid) {
+        signalTaskStateChanged(taskConversationId)
+    }
+
+    /**
+     * Blocks the calling parent conversation in an idle waiting state until either:
+     * 1. All specified [taskIds] reach a terminal status (SUCCEEDED / FAILED / CANCELLED),
+     * 2. One of the waited tasks requests parent-answerable clarification (`canParentAnswer=true`), or
+     * 3. A new user message arrives on [parentConversationId] (via pending steer queue or [interruptWaitForUserMessage]).
+     *
+     * Returns explicit errors for unknown IDs, non-TASK sessions, or repository lookup failures
+     * rather than mistaking them for completed tasks.
+     */
+    suspend fun awaitTasks(
+        parentConversationId: Uuid,
+        taskIds: List<Uuid>,
+    ): TaskWaitResult {
+        val uniqueIds = taskIds.distinct()
+        if (uniqueIds.isEmpty()) {
+            return TaskWaitResult(
+                reason = "error",
+                tasks = emptyList(),
+                error = "missing_task_ids",
+                detail = "At least one task_id is required.",
+            )
+        }
+
+        // Validate every requested ID strictly before entering idle wait.
+        val initialSessions = LinkedHashMap<Uuid, TaskSession>(uniqueIds.size)
+        for (tid in uniqueIds) {
+            val session = try {
+                taskSessionRepo.getById(tid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                return TaskWaitResult(
+                    reason = "error",
+                    tasks = emptyList(),
+                    error = "task_lookup_failed",
+                    detail = "Failed to load task $tid: ${e.message ?: e::class.simpleName}",
+                )
+            }
+            if (session == null) {
+                return TaskWaitResult(
+                    reason = "error",
+                    tasks = emptyList(),
+                    error = "unknown_task_id",
+                    detail = "No task session found with id $tid",
+                )
+            }
+            if (session.sessionKind != SessionKind.TASK) {
+                return TaskWaitResult(
+                    reason = "error",
+                    tasks = emptyList(),
+                    error = "not_a_task_session",
+                    detail = "Conversation $tid is '${session.sessionKind.wire}', not a task session.",
+                )
+            }
+            initialSessions[tid] = session
+        }
+
+        val stateFlow = waitingStateByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(null) }
+        val interruptFlow = userInterruptFlowFor(parentConversationId)
+        val entryInterruptVersion = interruptFlow.value
+        val awaitedSet = ConcurrentHashMap.newKeySet<Uuid>().apply { addAll(uniqueIds) }
+        awaitedTaskIdsByParent[parentConversationId] = awaitedSet
+        stateFlow.value = WaitingTasksState(
+            taskIds = uniqueIds,
+            taskTitles = uniqueIds.map { tid ->
+                initialSessions[tid]?.title?.takeIf { it.isNotBlank() } ?: tid.toString().take(8)
+            },
+        )
+
+        val observedSessions = LinkedHashMap<Uuid, TaskSession>(uniqueIds.size)
+        suspend fun evaluateCondition(): String? {
+            var allDone = true
+            var earlyOutcome: String? = null
+            for (tid in uniqueIds) {
+                val session = taskSessionRepo.getById(tid)
+                    ?: error("Task $tid disappeared during wait")
+                check(session.sessionKind == SessionKind.TASK) { "Session $tid is not a task session" }
+                observedSessions[tid] = session
+                val liveEscalation = escalationCoordinator.getPending(tid) ?: session.pendingEscalation
+                if (liveEscalation != null &&
+                    liveEscalation.kind == TaskEscalationCoordinator.KIND_CLARIFICATION &&
+                    liveEscalation.canParentAnswer &&
+                    session.status == TaskSessionStatus.AWAITING_USER
+                ) {
+                    earlyOutcome = "task_needs_parent_action"
+                }
+                val done = session.status.isTerminal && !isTaskActive(tid)
+                if (!done) allDone = false
+            }
+            return earlyOutcome ?: if (allDone) "all_completed" else null
+        }
+
+        try {
+            var reason: String
+            while (true) {
+                // Capture monotonic versions BEFORE inspecting persistent state so any concurrent
+                // finish, cancel, escalation, or user message arriving mid-check triggers an
+                // immediate wakeup on the next suspension point.
+                val observedTaskVersion = taskStateVersion.value
+                val observedInterruptVersion = interruptFlow.value
+
+                val outcome = evaluateCondition()
+                if (interruptFlow.value != entryInterruptVersion || hasPendingSteerProvider(parentConversationId)) {
+                    reason = "interrupted_by_user"
+                    break
+                }
+
+                if (outcome != null) {
+                    reason = outcome
+                    break
+                }
+
+                // Wait for any state mutation: engine version bump, user interrupt bump, or
+                // direct reactive repository row change differing from the snapshot we just read.
+                // Comparing against `observed` (instead of dropping the initial emission) guarantees
+                // a DB-only terminal write occurring between `getById` and `observeById` subscription
+                // wakes immediately on emission #0 without spinning when unchanged.
+                val reactiveWatchers = buildList {
+                    add(taskStateVersion.filter { it != observedTaskVersion }.map { Unit })
+                    add(interruptFlow.filter { it != observedInterruptVersion }.map { Unit })
+                    uniqueIds.forEach { tid ->
+                        val observed = observedSessions[tid]
+                        add(
+                            taskSessionRepo.observeById(tid)
+                                .filter { latest ->
+                                    latest == null ||
+                                        observed == null ||
+                                        latest.status != observed.status ||
+                                        latest.pendingEscalation != observed.pendingEscalation ||
+                                        latest.updatedAtMs != observed.updatedAtMs
+                                }
+                                .map { Unit }
+                        )
+                    }
+                }
+                merge(*reactiveWatchers.toTypedArray()).first()
+            }
+
+            // Use exactly the rows that satisfied the wait. A fresh read may already
+            // belong to a resumed turn, and the initial rows may still say RUNNING.
+            val snapshots = uniqueIds.map { tid ->
+                val session = observedSessions.getValue(tid)
+                TaskWaitSnapshot(
+                    taskId = tid,
+                    title = session.title,
+                    status = session.status,
+                    summary = session.summary?.takeIf { it.isNotBlank() },
+                    artifacts = taskArtifactRepo.listForTask(tid),
+                    pendingEscalation = escalationCoordinator.getPending(tid) ?: session.pendingEscalation,
+                )
+            }
+            snapshots.filter { it.status.isTerminal }.forEach { snapshot ->
+                runCatching { chatService.discardQueuedTaskCompletion(parentConversationId, snapshot.taskId) }
+            }
+            return TaskWaitResult(reason = reason, tasks = snapshots)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return TaskWaitResult("error", emptyList(), "task_lookup_failed", e.message ?: e::class.simpleName)
+        } finally {
+            awaitedTaskIdsByParent.remove(parentConversationId, awaitedSet)
+            stateFlow.value = null
+        }
+    }
 
     /**
      * Live granted capability packs for [conversationId]. Read synchronously by
@@ -256,6 +500,7 @@ class TaskSessionEngine internal constructor(
         grantedPacksByTask[session.conversationId] = ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
             addAll(session.grantedPacks)
         }
+        signalTaskStateChanged(session.conversationId)
     }
 
     fun finishExternalSession(id: Uuid) {
@@ -264,6 +509,7 @@ class TaskSessionEngine internal constructor(
         oneTimeExceptionPacksByTask.remove(id)
         TaskExecutionRegistry.unregisterTaskLimits(id)
         escalationCoordinator.cancelAllForTask(id, "task_finished")
+        signalTaskStateChanged(id)
     }
 
     fun tracksAuthorization(id: Uuid): Boolean = grantedPacksByTask.containsKey(id)
@@ -301,9 +547,30 @@ class TaskSessionEngine internal constructor(
         oneTimeExceptionPacksByTask.values.forEach { it.remove(pack) }
     }
 
-    fun isTaskActive(conversationId: Uuid): Boolean = activeJobs[conversationId]?.isActive == true
+    fun isTaskActive(conversationId: Uuid): Boolean = activeJobs.containsKey(conversationId)
 
-    fun activeTaskCount(): Int = activeJobs.values.count { it.isActive }
+    fun activeTaskCount(): Int = activeJobs.size
+
+    // Called under dispatchMutex. Reserve before starting, and release only after all
+    // per-turn cleanup, so a fast completion cannot re-register or erase a resumed job.
+    private fun launchTask(id: Uuid, run: suspend () -> Unit) {
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) { run() }
+        activeJobs[id] = job
+        job.invokeOnCompletion {
+            HeadlessConversations.unmark(id)
+            TaskExecutionRegistry.unregisterTaskLimits(id)
+            grantedPacksByTask.remove(id)
+            oneTimeExceptionPacksByTask.remove(id)
+            seenGlobalPacksByTask.remove(id)
+            deliveryTargetsByTask.remove(id)
+            taskReports.remove(id)
+            ConversationSystemAddendum.clear(id)
+            escalationCoordinator.cancelAllForTask(id, "task_finished")
+            activeJobs.remove(id, job)
+            signalTaskStateChanged(id)
+        }
+        job.start()
+    }
 
     fun getRecordedReport(taskConversationId: Uuid): TaskReportPayload? =
         taskReports[taskConversationId]
@@ -389,17 +656,8 @@ class TaskSessionEngine internal constructor(
         val effectiveWorkspaceCwd = request.workspaceCwd?.trim()?.takeIf { it.isNotEmpty() }
             ?: template?.workspaceCwd?.trim()?.takeIf { it.isNotEmpty() }
 
-        val effectiveMaxTrips = (
-            request.maxTrips
-                ?: template?.defaultMaxTrips
-                ?: CapabilityPackCatalog.defaultMaxTrips(effectiveTier)
-            ).coerceIn(1, MAX_TASK_TRIPS)
-
-        val effectiveTimeoutSeconds = (
-            request.timeoutSeconds?.takeIf { it > 0 }
-                ?: template?.defaultTimeoutSeconds
-                ?: DEFAULT_TIMEOUT_SECONDS
-            ).coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
+        // Tasks have no artificial step or total-duration cap (0 = unlimited).
+        val effectiveMaxTrips = 0
 
         val effectiveAssistantId = template?.assistantId
             ?.takeIf { id -> settings.assistants.any { it.id == id } }
@@ -411,7 +669,7 @@ class TaskSessionEngine internal constructor(
         val now = System.currentTimeMillis()
 
         // Atomic concurrency reservation using configured subAgentMaxConcurrent (no race).
-        val reservedJob: Job = dispatchMutex.withLock {
+        return dispatchMutex.withLock {
             if (activeTaskCount() >= concurrencyLimit) {
                 return DispatchOutcome.Rejected(
                     error = "concurrency_cap_reached",
@@ -462,7 +720,6 @@ class TaskSessionEngine internal constructor(
             oneTimeExceptionPacksByTask.remove(taskConvId)
             seenGlobalPacksByTask[taskConvId] = settings.enabledCapabilityPacks
             deliveryTargetsByTask[taskConvId] = request.targetTelegramChatId to request.replyToTelegramMessageId
-            timeoutSecondsByTask[taskConvId] = effectiveTimeoutSeconds
             taskReports.remove(taskConvId)
 
             val customPrompt = template?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
@@ -484,36 +741,16 @@ class TaskSessionEngine internal constructor(
             insertConversation(conversation)
             taskSessionRepo.upsert(initialSession)
 
-            scope.launch(Dispatchers.IO) {
+            launchTask(taskConvId) {
                 executeTask(
                     session = initialSession,
                     taskBrief = cleanedTask,
                     contextSlice = request.contextSlice,
-                    runInBackground = request.runInBackground,
+                    runInBackground = true,
                     notifyParentOnFinish = request.notifyParentOnFinish,
-                    timeoutSeconds = effectiveTimeoutSeconds,
                 )
-            }.also { job ->
-                activeJobs[taskConvId] = job
             }
-        }
-        val initialSession = taskSessionRepo.getById(taskConvId)!!
-        val job = reservedJob
-        activeJobs[taskConvId] = job
-
-        return if (request.runInBackground) {
-            DispatchOutcome.Dispatched(
-                session = taskSessionRepo.getById(taskConvId) ?: initialSession,
-            )
-        } else {
-            runCatching { job.join() }
-                .onFailure { logSafe { Log.w(ENGINE_TAG, "foreground task join failed for $taskConvId", it) } }
-            val latestSession = taskSessionRepo.getById(taskConvId) ?: initialSession
-            val report = taskReports.remove(taskConvId)
-            DispatchOutcome.Dispatched(
-                session = latestSession,
-                report = report,
-            )
+            DispatchOutcome.Dispatched(initialSession)
         }
     }
 
@@ -532,6 +769,7 @@ class TaskSessionEngine internal constructor(
         if (session.sessionKind != SessionKind.TASK || session.triggerSource == TaskTriggerSource.WORKFLOW) return false
 
         if (isTaskActive(taskConversationId)) {
+            if (session.status.isTerminal || activeJobs[taskConversationId]?.isActive != true) return false
             chatService.steerMessage(taskConversationId, listOf(UIMessagePart.Text(cleaned)))
             return true
         }
@@ -549,7 +787,6 @@ class TaskSessionEngine internal constructor(
         val concurrencyLimit = runCatching {
             settings.getCurrentAssistant().maxConcurrentSubAgents
         }.getOrDefault(MAX_CONCURRENT_TASKS).coerceIn(1, MAX_CONCURRENT_TASKS)
-        val effectiveTimeoutSeconds = timeoutSecondsByTask[taskConversationId] ?: DEFAULT_TIMEOUT_SECONDS
 
         // P1-11: Enforce the exact same atomic concurrency cap on resumeTask as on initial dispatch.
         val resumed = dispatchMutex.withLock {
@@ -575,14 +812,12 @@ class TaskSessionEngine internal constructor(
             )
             taskSessionRepo.upsert(resumedSession)
 
-            val job = scope.launch(Dispatchers.IO) {
+            launchTask(taskConversationId) {
                 executeResumedTurn(
                     session = resumedSession,
                     steerPrompt = cleaned,
-                    timeoutSeconds = effectiveTimeoutSeconds,
                 )
             }
-            activeJobs[taskConversationId] = job
             true
         }
         return resumed
@@ -611,7 +846,7 @@ class TaskSessionEngine internal constructor(
         if (hasLiveEngineJob) {
             runCatching { chatService.stopGeneration(taskConversationId) }
                 .onFailure { logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", it) } }
-            job?.cancel(CancellationException("Task cancelled"))
+            job.cancel(CancellationException("Task cancelled"))
         }
 
         taskSessionRepo.markFinished(
@@ -622,11 +857,13 @@ class TaskSessionEngine internal constructor(
         ledgerIds.remove(taskConversationId)?.let { ledgerId ->
             agentRunRepo.markTerminal(ledgerId, AgentRunStatus.cancelled, "cancelled")
         }
-        activeJobs.remove(taskConversationId)
-        grantedPacksByTask.remove(taskConversationId)
-        oneTimeExceptionPacksByTask.remove(taskConversationId)
-        seenGlobalPacksByTask.remove(taskConversationId)
-        TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
+        if (job == null) {
+            grantedPacksByTask.remove(taskConversationId)
+            oneTimeExceptionPacksByTask.remove(taskConversationId)
+            seenGlobalPacksByTask.remove(taskConversationId)
+            TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
+        }
+        signalTaskStateChanged(taskConversationId)
         return true
     }
 
@@ -753,7 +990,8 @@ class TaskSessionEngine internal constructor(
             taskConversationId = taskConversationId,
             escalation = normalized,
             onRegistered = {
-                if (normalized.canParentAnswer) {
+                signalTaskStateChanged(taskConversationId)
+                if (normalized.canParentAnswer && !isTaskBeingAwaitedByParent(parentTarget, taskConversationId)) {
                     scope.launch(Dispatchers.IO) {
                         notifyParentClarificationRequest(
                             parentConversationId = parentTarget,
@@ -780,7 +1018,6 @@ class TaskSessionEngine internal constructor(
         contextSlice: String?,
         runInBackground: Boolean,
         notifyParentOnFinish: Boolean,
-        timeoutSeconds: Int,
     ) {
         val convId = session.conversationId
         taskSessionRepo.updateStatus(convId, TaskSessionStatus.RUNNING)
@@ -791,29 +1028,23 @@ class TaskSessionEngine internal constructor(
             contextSlice = contextSlice,
             grantedPacks = effectivePacksFor(convId),
             workspaceCwd = session.workspaceCwd,
-            maxTrips = session.maxTrips,
         )
 
         runTaskTurn(
             session = session,
             promptText = initialMessage,
             shouldNotifyParent = shouldNotifyParent(runInBackground, session.triggerSource, notifyParentOnFinish),
-            timeoutSeconds = timeoutSeconds,
-            clearReportAfterRead = runInBackground,
         )
     }
 
     private suspend fun executeResumedTurn(
         session: TaskSession,
         steerPrompt: String,
-        timeoutSeconds: Int,
     ) {
         runTaskTurn(
             session = session,
             promptText = steerPrompt,
             shouldNotifyParent = true,
-            timeoutSeconds = timeoutSeconds,
-            clearReportAfterRead = true,
         )
     }
 
@@ -821,8 +1052,6 @@ class TaskSessionEngine internal constructor(
         session: TaskSession,
         promptText: String,
         shouldNotifyParent: Boolean,
-        timeoutSeconds: Int,
-        clearReportAfterRead: Boolean,
     ) {
         val convId = session.conversationId
         runCatching { chatService.initializeConversation(convId, updateGlobalAssistant = false) }
@@ -834,7 +1063,7 @@ class TaskSessionEngine internal constructor(
         HeadlessConversations.markBrowserHeadless(convId)
         TaskExecutionRegistry.registerTaskLimits(
             conversationId = convId,
-            maxSteps = session.maxTrips,
+            maxSteps = 0, // No step cap
             onStepProgress = { steps, tokensIn, tokensOut ->
                 scope.launch(Dispatchers.IO) {
                     runCatching { taskSessionRepo.updateProgress(convId, steps, tokensIn, tokensOut) }
@@ -843,39 +1072,13 @@ class TaskSessionEngine internal constructor(
         )
         try {
             val sendDeferred = chatService.sendMessage(convId, listOf(UIMessagePart.Text(promptText)))
-            var sendResult: SendMessageResult? = null
-            val completed: Unit? = awaitWithPausableTimeout(
-                timeoutMs = timeoutSeconds * 1000L,
+            val sendResult: SendMessageResult? = runCatching { sendDeferred.await() }.getOrNull()
+            awaitGenerationAndApprovalsIdle(
+                generationJobFlow = chatService.getGenerationJobStateFlow(convId),
                 isPausedFlow = escalationCoordinator.isPausedFlow(convId),
-            ) {
-                sendResult = runCatching { sendDeferred.await() }.getOrNull()
-                awaitGenerationAndApprovalsIdle(
-                    generationJobFlow = chatService.getGenerationJobStateFlow(convId),
-                    isPausedFlow = escalationCoordinator.isPausedFlow(convId),
-                )
-                Unit
-            }
+            )
 
-            if (completed == null) {
-                escalationCoordinator.cancelAllForTask(convId, "timed_out")
-                runCatching { chatService.stopGeneration(convId) }
-                    .onFailure { logSafe { Log.w(ENGINE_TAG, "timeout stopGeneration failed for $convId", it) } }
-                val timeoutSummary = "任务在活跃执行 ${timeoutSeconds} 秒后超时。"
-                taskSessionRepo.markFinished(convId, TaskSessionStatus.FAILED, timeoutSummary)
-                ledgerIds.remove(convId)?.let { agentRunRepo.markTerminal(it, AgentRunStatus.failed, timeoutSummary) }
-                if (shouldNotifyParent) {
-                    notifyParentCompletion(
-                        session = session,
-                        finalStatus = TaskSessionStatus.FAILED,
-                        summary = timeoutSummary,
-                        artifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList()),
-                        suggestedMemories = emptyList(),
-                    )
-                }
-                return
-            }
-
-            val submittedReport = if (clearReportAfterRead) taskReports.remove(convId) else taskReports[convId]
+            val submittedReport = taskReports[convId]
             val persistedArtifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList())
 
             val finalStatus: TaskSessionStatus
@@ -916,16 +1119,7 @@ class TaskSessionEngine internal constructor(
 
             val guardedSummary = guardRunawaySummary(convId, rawSummary)
 
-            // If foreground caller will read the report, store the guarded summary back so callers match.
-            if (!clearReportAfterRead) {
-                taskReports[convId] = TaskReportPayload(
-                    status = finalStatus,
-                    summary = guardedSummary,
-                    artifacts = finalArtifacts,
-                    suggestedMemories = suggestedMemories,
-                )
-            }
-
+            // The persisted terminal summary is authoritative for task_wait, even after restart.
             taskSessionRepo.markFinished(convId, finalStatus, guardedSummary)
             ledgerIds.remove(convId)?.let { ledgerId ->
                 val ledgerStatus = if (finalStatus == TaskSessionStatus.SUCCEEDED) {
@@ -940,7 +1134,8 @@ class TaskSessionEngine internal constructor(
                 )
             }
 
-            if (shouldNotifyParent) {
+            val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
+            if (shouldNotifyParent && !isTaskBeingAwaitedByParent(parentId, convId)) {
                 notifyParentCompletion(
                     session = session,
                     finalStatus = finalStatus,
@@ -965,7 +1160,8 @@ class TaskSessionEngine internal constructor(
             withContext(NonCancellable) {
                 taskSessionRepo.markFinished(convId, TaskSessionStatus.FAILED, errorText)
                 ledgerIds.remove(convId)?.let { agentRunRepo.markTerminal(it, AgentRunStatus.failed, errorText) }
-                if (shouldNotifyParent) {
+                val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
+                if (shouldNotifyParent && !isTaskBeingAwaitedByParent(parentId, convId)) {
                     notifyParentCompletion(
                         session = session,
                         finalStatus = TaskSessionStatus.FAILED,
@@ -975,16 +1171,6 @@ class TaskSessionEngine internal constructor(
                     )
                 }
             }
-        } finally {
-            HeadlessConversations.unmark(convId)
-            TaskExecutionRegistry.unregisterTaskLimits(convId)
-            activeJobs.remove(convId)
-            grantedPacksByTask.remove(convId)
-            oneTimeExceptionPacksByTask.remove(convId)
-            seenGlobalPacksByTask.remove(convId)
-            deliveryTargetsByTask.remove(convId)
-            me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
-            escalationCoordinator.cancelAllForTask(convId, "task_finished")
         }
     }
 
@@ -1102,10 +1288,10 @@ class TaskSessionEngine internal constructor(
 
     companion object {
         const val MAX_CONCURRENT_TASKS = 12
-        const val MAX_TASK_TRIPS = 40
-        const val DEFAULT_TIMEOUT_SECONDS = 600
-        const val MIN_TIMEOUT_SECONDS = 10
-        const val MAX_TIMEOUT_SECONDS = 7200
+        const val MAX_TASK_TRIPS = 0
+        const val DEFAULT_TIMEOUT_SECONDS = 0
+        const val MIN_TIMEOUT_SECONDS = 0
+        const val MAX_TIMEOUT_SECONDS = 0
         const val PARENT_IDLE_WAIT_MS = 5 * 60_000L
 
         const val RUNAWAY_SUMMARY_CHAR_LIMIT = 40_000

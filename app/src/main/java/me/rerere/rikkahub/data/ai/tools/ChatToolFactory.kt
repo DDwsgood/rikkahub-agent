@@ -47,24 +47,7 @@ class ChatToolFactory(
         isTaskWorker: Boolean = false,
     ): List<Tool> {
         val raw = buildList {
-            if (isTaskWorker) {
-                // Workers are read-only on L1 memory (Single-Writer: Main Bot only).
-                add(buildMemoryRecallTool { memoryRepository.getGlobalMemories() })
-            } else if (assistant.enableMemory) {
-                val memoryAssistantId = MemoryRepository.GLOBAL_MEMORY_ID
-                addAll(
-                    buildMemoryTools(
-                        json = json,
-                        onCreation = { content, category, pinned ->
-                            memoryRepository.addMemory(memoryAssistantId, content, category = category, pinned = pinned)
-                        },
-                        onUpdate = { id, content, category, pinned ->
-                            memoryRepository.updateContent(id, content, category = category, pinned = pinned)
-                        },
-                        onDelete = { id -> memoryRepository.deleteMemory(id) },
-                    )
-                )
-            }
+            addAll(buildAssistantMemoryTools(json, assistant, memoryRepository, isTaskWorker))
             if (shouldUseExternalWebSearch(assistant, model) || isTaskWorker) {
                 if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
                     addAll(createSearchTools(settings))

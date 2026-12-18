@@ -60,18 +60,24 @@ class BotPromptsTest {
         assertEquals(base1, base2)
         assertFalse(base1.contains("# Persona & Custom Instructions"))
 
+        assertTrue(base1.startsWith("You are Rikkahub Bot"))
         assertTrue(base1.contains("task_dispatch"))
+        assertTrue(base1.contains("task_wait"))
         assertTrue(base1.contains("`fast`"))
         assertTrue(base1.contains("`balanced`"))
         assertTrue(base1.contains("`deep`"))
-        assertTrue(base1.contains("Auto-upgrade on failure"))
-        assertTrue(base1.contains("always-on baseline"))
+        assertTrue(base1.contains("non-scientific, non-coding"))
+        assertTrue(base1.contains("extremely difficult"))
+        assertTrue(base1.contains("Never do pre-task reconnaissance"))
+        assertTrue(base1.contains("never attempt to handle the task yourself"))
         assertTrue(base1.contains("task_ask_clarification"))
-        assertTrue(base1.contains("can_parent_answer"))
         assertTrue(base1.contains("task_request_capability"))
+        assertTrue(base1.contains("memory_search"))
         assertTrue(base1.contains("memory_tool"))
+        assertTrue(base1.contains("<core_memory>"))
+        assertTrue(base1.contains("<recent_tasks>"))
         assertTrue(base1.contains("<artifact id=\"art_xxx\" />"))
-        assertTrue(base1.contains("NEVER rewrite, copy, inline, or regenerate a worker's `rikka-ui` HTML/CSS/JS"))
+        assertTrue(base1.contains("Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` HTML/CSS/JS"))
 
         val withSoul = BotPrompts.buildMainBotStablePrompt("Speak like a calm senior systems architect.")
         assertTrue(withSoul.startsWith(base1))
@@ -114,7 +120,8 @@ class BotPromptsTest {
             deepModelLabel = "",
             workspaceSummary = "",
         )
-        assertTrue(emptyPacks.contains("enabled_packs: none (baseline web-read only)"))
+        assertTrue(emptyPacks.contains("enabled_packs: none"))
+        assertFalse(emptyPacks.contains("baseline web-read"))
         assertTrue(emptyPacks.contains("workspace: not initialized"))
     }
 
@@ -125,11 +132,12 @@ class BotPromptsTest {
             webSearchEnabled = true,
         )
 
+        assertFalse(prompt.contains("Rikkahub Bot"))
         assertTrue(prompt.contains("task_ask_clarification"))
         assertTrue(prompt.contains("can_parent_answer"))
         assertTrue(prompt.contains("task_request_capability"))
-        assertTrue(prompt.contains("task_report(status, summary, artifacts, suggested_memories)"))
-        assertTrue(prompt.contains("Offload bulk payloads"))
+        assertTrue(prompt.contains("task_report(status, summary, artifacts)"))
+        assertTrue(prompt.contains("offload bulk logs/data/code"))
         assertTrue(prompt.contains("`internal_report`"))
         assertFalse(prompt.contains("## Visual & Interactive Output"))
         assertFalse(prompt.contains("### Layer 2 — Sandboxed `rikka-ui`"))
@@ -167,9 +175,10 @@ class BotPromptsTest {
         )
         assertTrue(full.contains("<task_brief>\nBenchmark SQLite query plans\n</task_brief>"))
         assertTrue(full.contains("<context_slice>\nUser targets Android API 26+.\n</context_slice>"))
-        assertTrue(full.contains("granted_packs: workspace, phone_daily (+ baseline web-read)"))
+        assertTrue(full.contains("granted_packs: workspace, phone_daily"))
+        assertFalse(full.contains("baseline web-read"))
         assertTrue(full.contains("workspace_cwd: /workspace/bench"))
-        assertTrue(full.contains("max_trips: 15"))
+        assertFalse(full.contains("max_trips:"))
 
         val minimal = BotPrompts.buildTaskWorkerDynamicContext(
             taskBrief = "Fetch weather summary",
@@ -179,9 +188,10 @@ class BotPromptsTest {
             maxTrips = 8,
         )
         assertFalse(minimal.contains("<context_slice>"))
-        assertTrue(minimal.contains("granted_packs: none (+ baseline web-read)"))
+        assertTrue(minimal.contains("granted_packs: none"))
+        assertFalse(minimal.contains("baseline web-read"))
         assertTrue(minimal.contains("workspace_cwd: none"))
-        assertTrue(minimal.contains("max_trips: 8"))
+        assertFalse(minimal.contains("max_trips:"))
     }
 
     @Test

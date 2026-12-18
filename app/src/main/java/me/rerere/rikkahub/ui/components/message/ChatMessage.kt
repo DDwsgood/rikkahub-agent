@@ -223,6 +223,9 @@ fun ChatMessage(
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String, scope: me.rerere.rikkahub.service.ChatService.ApprovalScope, toolName: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onRerunTool: (suspend (toolCallId: String) -> me.rerere.rikkahub.service.ChatService.RerunToolResult)? = null,
+    collapseAssistantProcess: Boolean = true,
+    collapseChainOfThoughtSteps: Boolean = true,
+    showActionButtons: Boolean = true,
 ) {
     // node.selectIndex can be stale (e.g. after a branch/message was removed) or the
     // node can be empty; degrade to the last message, or render nothing, instead of
@@ -284,7 +287,9 @@ fun ChatMessage(
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
                 onRerunTool = onRerunTool,
-                onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                onUserMessageClick = if (message.role == MessageRole.USER && showActionButtons) onEdit else null,
+                collapseAssistantProcess = collapseAssistantProcess,
+                collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
             )
 
             message.translation?.let { translation ->
@@ -295,32 +300,24 @@ fun ChatMessage(
             }
         }
 
-        val showActions = if (lastMessage) {
+        val showActions = showActionButtons && if (lastMessage) {
             !loading
         } else {
             message.parts.isEmptyUIMessage().not()
         }
 
-        AnimatedVisibility(
-            visible = showActions,
-            enter = slideInVertically { it / 2 } + fadeIn(),
-            exit = slideOutVertically { it / 2 } + fadeOut()
-        ) {
-            Column(
-                modifier = Modifier.animateContentSize()
-            ) {
-                ChatMessageActionButtons(
-                    message = actionMessage,
-                    onRegenerate = onRegenerate,
-                    node = node,
-                    onUpdate = onUpdate,
-                    onOpenActionSheet = {
-                        showActionsSheet = true
-                    },
-                    onTranslate = onTranslate,
-                    onClearTranslation = onClearTranslation
-                )
-            }
+        if (showActions) {
+            ChatMessageActionButtons(
+                message = actionMessage,
+                onRegenerate = onRegenerate,
+                node = node,
+                onUpdate = onUpdate,
+                onOpenActionSheet = {
+                    showActionsSheet = true
+                },
+                onTranslate = onTranslate,
+                onClearTranslation = onClearTranslation
+            )
         }
 
         EditedFilesList(
@@ -394,6 +391,8 @@ private fun MessagePartsBlock(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onRerunTool: (suspend (toolCallId: String) -> me.rerere.rikkahub.service.ChatService.RerunToolResult)? = null,
     onUserMessageClick: (() -> Unit)? = null,
+    collapseAssistantProcess: Boolean = true,
+    collapseChainOfThoughtSteps: Boolean = true,
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -443,7 +442,8 @@ private fun MessagePartsBlock(
     val hasPendingApproval = parts.any {
         it is UIMessagePart.Tool && it.approvalState is ToolApprovalState.Pending
     }
-    val shouldCollapseProcess = role == MessageRole.ASSISTANT && !loading && !hasPendingApproval
+    val shouldCollapseProcess = collapseAssistantProcess &&
+        role == MessageRole.ASSISTANT && !loading && !hasPendingApproval
     val split = remember(partsKey) { parts.splitAssistantProcess() }
 
     var processExpanded by remember(messageId) { mutableStateOf(false) }
@@ -475,7 +475,6 @@ private fun MessagePartsBlock(
 
         Column(
             modifier = Modifier
-                .animateContentSize()
                 .then(
                     if (processExpanded && stickyHost != null) {
                         Modifier.onGloballyPositioned { coords ->
@@ -523,6 +522,7 @@ private fun MessagePartsBlock(
                         model = model,
                         loading = false,
                         forceExpandThinking = true,
+                        collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
                         handleClickCitation = handleClickCitation,
                         onToolApproval = onToolApproval,
                         onToolAnswer = onToolAnswer,
@@ -542,6 +542,7 @@ private fun MessagePartsBlock(
                 model = model,
                 loading = false,
                 forceExpandThinking = false,
+                collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
                 handleClickCitation = handleClickCitation,
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
@@ -563,7 +564,8 @@ private fun MessagePartsBlock(
             role = role,
             model = model,
             loading = loading,
-            forceExpandThinking = false,
+            forceExpandThinking = !collapseChainOfThoughtSteps,
+            collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
             handleClickCitation = handleClickCitation,
             onToolApproval = onToolApproval,
             onToolAnswer = onToolAnswer,
@@ -639,6 +641,7 @@ private fun RenderMessagePartBlocks(
     model: Model?,
     loading: Boolean,
     forceExpandThinking: Boolean,
+    collapseChainOfThoughtSteps: Boolean = true,
     handleClickCitation: (String) -> Unit,
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String, scope: me.rerere.rikkahub.service.ChatService.ApprovalScope, toolName: String) -> Unit)?,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)?,
@@ -663,10 +666,10 @@ private fun RenderMessagePartBlocks(
                             it.tool.approvalState is ToolApprovalState.Pending
                     }
                     ChainOfThought(
-                        modifier = Modifier.animateContentSize(),
                         steps = block.steps,
+                        collapsedVisibleCount = if (collapseChainOfThoughtSteps) 2 else Int.MAX_VALUE,
                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
-                        forceExpanded = forceExpandThinking || hasPendingApproval,
+                        forceExpanded = !collapseChainOfThoughtSteps || forceExpandThinking || hasPendingApproval,
                         useAcrylic = true,
                     ) { step ->
                         when (step) {

@@ -105,6 +105,8 @@ class ConversationSession(
         pendingSteerMessages.add(message)
     }
 
+    fun hasPendingSteer(): Boolean = pendingSteerMessages.isNotEmpty()
+
     /** Atomic drain: returns all queued messages in FIFO order and empties the queue. */
     fun drainSteer(): List<UIMessage> {
         val drained = mutableListOf<UIMessage>()

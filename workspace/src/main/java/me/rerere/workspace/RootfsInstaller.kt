@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -192,50 +193,74 @@ class RootfsInstaller(
         target: File,
         onProgress: (RootfsInstallProgress) -> Unit,
     ) {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.connectTimeout = CONNECT_TIMEOUT_MS
-        connection.readTimeout = READ_TIMEOUT_MS
-        connection.instanceFollowRedirects = true
-        try {
-            val code = connection.responseCode
-            require(code in 200..299) { "Rootfs download failed: HTTP $code" }
-            val totalBytes = connection.contentLengthLong.takeIf { it > 0 }
-            target.parentFile?.mkdirs()
-            connection.inputStream.use { input ->
-                target.outputStream().use { output ->
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    var bytesRead = 0L
-                    var lastReportBytes = 0L
-                    while (true) {
-                        checkInterrupted()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        bytesRead += read
-                        if (bytesRead - lastReportBytes >= PROGRESS_STEP_BYTES || bytesRead == totalBytes) {
-                            lastReportBytes = bytesRead
+        var currentUrl = url
+        var redirects = 0
+        while (true) {
+            checkInterrupted()
+            val connection = URL(currentUrl).openConnection() as HttpURLConnection
+            connection.connectTimeout = CONNECT_TIMEOUT_MS
+            connection.readTimeout = READ_TIMEOUT_MS
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("User-Agent", "RikkaBot/1.0")
+            try {
+                val code = connection.responseCode
+                if (code in setOf(301, 302, 303, 307, 308)) {
+                    val location = connection.getHeaderField("Location")
+                        ?: throw IOException("Rootfs download redirect without Location header (HTTP $code)")
+                    redirects++
+                    require(redirects <= MAX_REDIRECTS) { "Rootfs download exceeded $MAX_REDIRECTS redirects" }
+                    val previousUrl = URL(currentUrl)
+                    val resolvedUrl = URL(previousUrl, location)
+                    require(
+                        resolvedUrl.protocol.equals("https", ignoreCase = true) ||
+                            (previousUrl.protocol.equals("http", ignoreCase = true) &&
+                                resolvedUrl.protocol.equals("http", ignoreCase = true))
+                    ) {
+                        "Refusing insecure rootfs download redirect from ${previousUrl.protocol} to ${resolvedUrl.protocol}"
+                    }
+                    currentUrl = resolvedUrl.toString()
+                    continue
+                }
+                require(code in 200..299) { "Rootfs download failed: HTTP $code" }
+                val totalBytes = connection.contentLengthLong.takeIf { it > 0 }
+                target.parentFile?.mkdirs()
+                connection.inputStream.use { input ->
+                    target.outputStream().use { output ->
+                        val buffer = ByteArray(BUFFER_SIZE)
+                        var bytesRead = 0L
+                        var lastReportBytes = 0L
+                        while (true) {
+                            checkInterrupted()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            bytesRead += read
+                            if (bytesRead - lastReportBytes >= PROGRESS_STEP_BYTES || bytesRead == totalBytes) {
+                                lastReportBytes = bytesRead
+                                onProgress(
+                                    RootfsInstallProgress(
+                                        stage = RootfsInstallStage.DOWNLOADING,
+                                        bytesRead = bytesRead,
+                                        totalBytes = totalBytes,
+                                    )
+                                )
+                            }
+                        }
+                        if (bytesRead == 0L) {
                             onProgress(
                                 RootfsInstallProgress(
                                     stage = RootfsInstallStage.DOWNLOADING,
-                                    bytesRead = bytesRead,
+                                    bytesRead = 0,
                                     totalBytes = totalBytes,
                                 )
                             )
                         }
                     }
-                    if (bytesRead == 0L) {
-                        onProgress(
-                            RootfsInstallProgress(
-                                stage = RootfsInstallStage.DOWNLOADING,
-                                bytesRead = 0,
-                                totalBytes = totalBytes,
-                            )
-                        )
-                    }
                 }
+                return
+            } finally {
+                connection.disconnect()
             }
-        } finally {
-            connection.disconnect()
         }
     }
 
@@ -252,16 +277,14 @@ class RootfsInstaller(
             while (true) {
                 checkInterrupted()
                 val rawHeader = input.readTarHeader() ?: break
+                val effectiveRawName = pendingName ?: rawHeader.name
                 val header = rawHeader.copy(
-                    name = pendingName ?: rawHeader.name,
+                    name = effectiveRawName,
                     linkName = pendingLinkName ?: rawHeader.linkName,
                 )
                 pendingName = null
                 pendingLinkName = null
-                if (header.name.isBlank()) {
-                    input.skipFully(header.size.paddedTarSize())
-                    continue
-                }
+
                 if (header.type == TarEntryType.LONG_NAME) {
                     pendingName = input.readExactly(header.size).toString(Charsets.UTF_8).trimEnd('\u0000', '\n')
                     input.skipFully(header.size.paddingSize())
@@ -279,31 +302,60 @@ class RootfsInstaller(
                     input.skipFully(header.size.paddingSize())
                     continue
                 }
-                val target = targetDir.safeResolve(header.name)
+                if (header.type == TarEntryType.GLOBAL_PAX) {
+                    input.skipFully(header.size.paddedTarSize())
+                    continue
+                }
+                if (header.name.isBlank()) {
+                    input.skipFully(header.size.paddedTarSize())
+                    continue
+                }
+                val normalizedPath = normalizeTarPathOrRoot(header.name)
+                if (normalizedPath.isEmpty()) {
+                    // Archive root entry such as "." or "./" (standard in Alpine/Debian rootfs tarballs).
+                    if (header.type == TarEntryType.DIRECTORY) {
+                        targetDir.mkdirs()
+                    }
+                    input.skipFully(header.size.paddedTarSize())
+                    continue
+                }
+
+                val target = targetDir.safeResolve(normalizedPath)
                 target.parentFile?.mkdirs()
                 when (header.type) {
-                    TarEntryType.DIRECTORY -> target.mkdirs()
+                    TarEntryType.DIRECTORY -> {
+                        if (Files.isSymbolicLink(target.toPath())) {
+                            Files.deleteIfExists(target.toPath())
+                        }
+                        target.mkdirs()
+                    }
                     TarEntryType.SYMLINK -> createSymlink(targetDir, target, header.linkName)
                     TarEntryType.HARDLINK -> createHardLink(targetDir, target, header.linkName)
                     TarEntryType.FILE -> {
+                        if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                            !Files.isDirectory(target.toPath(), LinkOption.NOFOLLOW_LINKS)
+                        ) {
+                            Files.deleteIfExists(target.toPath())
+                        }
                         target.outputStream().use { output ->
                             input.copyExactly(output, header.size)
                         }
                         target.applyMode(header.mode)
                     }
 
-                    // LONG_NAME/LONG_LINK/PAX 已在上方 continue, 这里只有 OTHER 可达;
-                    // 数据区统一由下方的非 FILE skip 跳过, 这里再 skip 会双重跳过导致后续 header 错位
+                    // LONG_NAME/LONG_LINK/PAX/GLOBAL_PAX handled above; only OTHER reaches here.
+                    // Non-FILE payload is skipped once below.
                     TarEntryType.LONG_NAME,
                     TarEntryType.LONG_LINK,
                     TarEntryType.PAX,
+                    TarEntryType.GLOBAL_PAX,
                     TarEntryType.OTHER -> Unit
                 }
                 if (header.type != TarEntryType.FILE) {
                     input.skipFully(header.size)
                 }
                 input.skipFully(header.size.paddingSize())
-                if (header.modTime > 0 && header.type != TarEntryType.SYMLINK) {
+                if (header.modTime > 0 && header.type != TarEntryType.SYMLINK && header.type != TarEntryType.OTHER) {
                     target.setLastModified(header.modTime * 1000)
                 }
                 entries++
@@ -311,7 +363,7 @@ class RootfsInstaller(
                     RootfsInstallProgress(
                         stage = RootfsInstallStage.EXTRACTING,
                         entriesExtracted = entries,
-                        currentEntry = header.name,
+                        currentEntry = normalizedPath,
                     )
                 )
             }
@@ -323,22 +375,25 @@ class RootfsInstaller(
         val linkTarget = if (File(linkName).isAbsolute) {
             File(linkName)
         } else {
-            val resolved = File(target.parentFile ?: root, linkName).canonicalFile
-            val rootFile = root.canonicalFile
-            require(resolved.path == rootFile.path || resolved.path.startsWith(rootFile.path + File.separator)) {
+            val rootPath = root.canonicalFile.toPath().normalize()
+            val parentPath = (target.parentFile ?: root).toPath().normalize()
+            val resolvedPath = parentPath.resolve(linkName).normalize()
+            require(resolvedPath == rootPath || resolvedPath.startsWith(rootPath)) {
                 "Symlink escapes rootfs: ${target.name}"
             }
-            (target.parentFile ?: root).toPath().relativize(resolved.toPath()).toFile()
+            parentPath.relativize(resolvedPath).toFile()
         }
-        target.delete()
+        Files.deleteIfExists(target.toPath())
         Files.createSymbolicLink(target.toPath(), linkTarget.toPath())
     }
 
     private fun createHardLink(root: File, target: File, linkName: String) {
         if (linkName.isBlank()) return
-        val source = root.safeResolve(linkName)
-        if (!source.exists()) return
-        target.delete()
+        val normalizedLink = normalizeTarPathOrRoot(linkName)
+        if (normalizedLink.isEmpty()) return
+        val source = root.safeResolve(normalizedLink)
+        if (!Files.exists(source.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        Files.deleteIfExists(target.toPath())
         runCatching {
             Files.createLink(target.toPath(), source.toPath())
         }.recoverCatching { error ->
@@ -368,7 +423,7 @@ class RootfsInstaller(
             .filter { it.isNotBlank() }
             .joinToString("/")
         return TarHeader(
-            name = normalizeTarPath(fullName),
+            name = fullName,
             mode = header.octal(100, 8).toInt(),
             size = header.octal(124, 12),
             modTime = header.octal(136, 12),
@@ -380,6 +435,7 @@ class RootfsInstaller(
                 'L' -> TarEntryType.LONG_NAME
                 'K' -> TarEntryType.LONG_LINK
                 'x' -> TarEntryType.PAX
+                'g' -> TarEntryType.GLOBAL_PAX
                 else -> TarEntryType.OTHER
             },
             linkName = header.string(157, 100),
@@ -460,13 +516,79 @@ class RootfsInstaller(
     }
 
     private fun File.safeResolve(path: String): File {
-        val normalized = normalizeTarPath(path)
-        val root = canonicalFile
-        val target = File(root, normalized).canonicalFile
-        require(target.path == root.path || target.path.startsWith(root.path + File.separator)) {
+        val normalized = normalizeTarPathOrRoot(path)
+        require(normalized.isNotBlank()) { "Rootfs entry path is blank" }
+        val rootPath = canonicalFile.toPath().normalize()
+        val segments = normalized.split('/').filter { it.isNotEmpty() }
+        require(segments.isNotEmpty()) { "Rootfs entry path is blank" }
+
+        // Walk every intermediate parent component to block tar symlink-slip attacks
+        // (e.g. symlink `a -> /outside` or `a -> ../../outside` followed by file `a/evil`).
+        // Relative internal symlinks (such as merged-/usr `bin -> usr/bin`) are followed ONLY
+        // when every hop stays strictly inside [rootPath]; absolute symlinks are never
+        // traversed during host-side extraction.
+        var currentDir = rootPath
+        for (i in 0 until segments.lastIndex) {
+            currentDir = resolveIntermediateDirInsideRoot(
+                rootPath = rootPath,
+                currentDir = currentDir,
+                segment = segments[i],
+                originalPath = path,
+                depth = 0,
+            )
+        }
+        val finalPath = currentDir.resolve(segments.last()).normalize()
+        require(finalPath == rootPath || finalPath.startsWith(rootPath)) {
             "Rootfs entry escapes target directory: $path"
         }
-        return target
+        return finalPath.toFile()
+    }
+
+    private fun resolveIntermediateDirInsideRoot(
+        rootPath: java.nio.file.Path,
+        currentDir: java.nio.file.Path,
+        segment: String,
+        originalPath: String,
+        depth: Int,
+    ): java.nio.file.Path {
+        require(depth <= MAX_SYMLINK_DEPTH) {
+            "Rootfs entry exceeded symlink depth limit: $originalPath"
+        }
+        val next = currentDir.resolve(segment).normalize()
+        require(next == rootPath || next.startsWith(rootPath)) {
+            "Rootfs entry escapes target directory: $originalPath"
+        }
+        if (Files.isSymbolicLink(next)) {
+            val linkTarget = Files.readSymbolicLink(next)
+            require(!linkTarget.isAbsolute) {
+                "Rootfs entry traverses absolute symlink: $originalPath"
+            }
+            val linkedResolved = currentDir.resolve(linkTarget).normalize()
+            require(linkedResolved == rootPath || linkedResolved.startsWith(rootPath)) {
+                "Rootfs entry traverses escaping symlink: $originalPath"
+            }
+            val relFromRoot = rootPath.relativize(linkedResolved)
+            var walked = rootPath
+            for (part in relFromRoot) {
+                val seg = part.toString()
+                if (seg.isEmpty() || seg == ".") continue
+                walked = resolveIntermediateDirInsideRoot(
+                    rootPath = rootPath,
+                    currentDir = walked,
+                    segment = seg,
+                    originalPath = originalPath,
+                    depth = depth + 1,
+                )
+            }
+            return walked
+        }
+        if (Files.exists(next, LinkOption.NOFOLLOW_LINKS)) {
+            val real = next.toRealPath()
+            require(real == rootPath || real.startsWith(rootPath)) {
+                "Rootfs entry escapes target directory via real path: $originalPath"
+            }
+        }
+        return next
     }
 
     private fun File.applyMode(mode: Int) {
@@ -475,16 +597,18 @@ class RootfsInstaller(
         setExecutable(mode and 0b001_000_000 != 0, false)
     }
 
-    private fun normalizeTarPath(path: String): String {
-        val normalized = path
-            .replace('\\', '/')
-            .trim()
-            .trimStart('/')
-            .removePrefix("./")
-        require(normalized.isNotBlank()) { "Rootfs entry path is blank" }
-        require(!normalized.contains('\u0000')) { "Rootfs entry path contains invalid character" }
-        require(normalized.split('/').none { it == ".." }) { "Rootfs entry escapes target directory: $path" }
-        return normalized
+    /**
+     * Normalizes a tar archive entry path. Returns `""` when the entry refers to the archive root
+     * itself (e.g. `.`, `./`, `/`, `./.`), which is standard in official Alpine/Debian rootfs
+     * tarballs. Rejects NUL bytes and any `..` traversal component.
+     */
+    private fun normalizeTarPathOrRoot(path: String): String {
+        val cleaned = path.replace('\\', '/').trim()
+        require(!cleaned.contains('\u0000')) { "Rootfs entry path contains invalid character" }
+        val rawSegments = cleaned.split('/')
+        require(rawSegments.none { it == ".." }) { "Rootfs entry escapes target directory: $path" }
+        val segments = rawSegments.filter { it.isNotEmpty() && it != "." }
+        return segments.joinToString("/")
     }
 
     private fun ByteArray.string(offset: Int, length: Int): String {
@@ -525,6 +649,7 @@ class RootfsInstaller(
         LONG_NAME,
         LONG_LINK,
         PAX,
+        GLOBAL_PAX,
         OTHER,
     }
 
@@ -558,6 +683,8 @@ class RootfsInstaller(
         private const val PROGRESS_STEP_BYTES = 512 * 1024
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
+        private const val MAX_REDIRECTS = 8
+        private const val MAX_SYMLINK_DEPTH = 8
     }
 }
 

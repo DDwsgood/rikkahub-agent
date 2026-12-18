@@ -482,14 +482,10 @@ object BrowserController {
     }
 
     /**
-     * Returns true if no task is in flight OR the in-flight task hasn't yet exhausted its
-     * configured single-task budget ([singleTaskTimeoutMs]). Tools call this BEFORE doing any
-     * work so a runaway loop costs at most one envelope per call after the cap.
+     * Tasks have no artificial total duration cap; individual browser tool calls retain their
+     * per-tool timeout to avoid hung WebView operations.
      */
-    fun isWithinTaskWindow(): Boolean {
-        val started = currentTaskStartedAt ?: return true
-        return System.currentTimeMillis() - started < singleTaskTimeoutMs
-    }
+    fun isWithinTaskWindow(): Boolean = true
 
     /**
      * Suspend until a bind happens or [timeoutMs] elapses. browser_open uses this after

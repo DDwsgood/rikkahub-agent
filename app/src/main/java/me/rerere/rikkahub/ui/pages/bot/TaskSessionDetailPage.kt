@@ -102,10 +102,12 @@ import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.tools.toolDisplayName
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
@@ -113,6 +115,7 @@ import me.rerere.rikkahub.ui.components.richtext.RichMarkdownContent
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.compose.koinInject
 import java.util.Locale
@@ -188,7 +191,15 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
 
     val listState = rememberLazyListState()
     val showBrowserFab = browserSessionState.isVisibleForConversation(conversationId.toString())
+    val messageNodes = conversation.messageNodes
     val messages = conversation.currentMessages
+    val lastMessageNodeId = messageNodes.lastOrNull()?.id
+    val taskAssistant = remember(settings.assistants, conversation.assistantId) {
+        settings.getAssistantById(conversation.assistantId)
+    }
+    val modelById = remember(settings.providers) {
+        settings.providers.flatMap { it.models }.associateBy { it.id }
+    }
     val isInteractiveSession = remember(taskSession?.triggerSource, messages.size) {
         when (taskSession?.triggerSource) {
             TaskTriggerSource.WORKFLOW -> false
@@ -532,14 +543,14 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
 
                 item(key = "segmented_tabs") {
                     val tabTitles = listOf(
-                        stringResource(R.string.task_detail_tab_timeline),
                         stringResource(R.string.task_detail_tab_transcript),
                         stringResource(R.string.task_detail_tab_artifacts, artifacts.size),
                     )
+                    val safeSelected = selectedTab.coerceIn(0, tabTitles.lastIndex)
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         tabTitles.forEachIndexed { index, label ->
                             SegmentedButton(
-                                selected = selectedTab == index,
+                                selected = safeSelected == index,
                                 onClick = { selectedTab = index },
                                 shape = SegmentedButtonDefaults.itemShape(
                                     index = index,
@@ -556,18 +567,59 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                     }
                 }
 
-                when (selectedTab) {
+                when (selectedTab.coerceIn(0, 1)) {
                     0 -> {
-                        if (messages.isEmpty()) {
-                            item(key = "empty_timeline") {
-                                EmptyTaskTabHint(stringResource(R.string.task_detail_empty_timeline))
+                        if (messageNodes.isEmpty()) {
+                            item(key = "empty_transcript") {
+                                EmptyTaskTabHint(stringResource(R.string.task_detail_empty_transcript))
                             }
                         } else {
                             itemsIndexed(
-                                items = messages,
-                                key = { idx, msg -> "tl_${msg.id}_$idx" },
-                            ) { idx, msg ->
-                                TimelineStepCard(stepNumber = idx + 1, message = msg)
+                                items = messageNodes,
+                                key = { _, node -> "msg_${node.id}" },
+                            ) { idx, node ->
+                                val msg = node.currentMessage
+                                ChatFontProvider(displaySetting = settings.displaySetting) {
+                                    ChatMessage(
+                                        node = node,
+                                        nodeIndex = idx,
+                                        displayMessage = msg,
+                                        model = msg.modelId?.let(modelById::get),
+                                        assistant = taskAssistant,
+                                        loading = isActive && node.id == lastMessageNodeId,
+                                        generationActive = isActive,
+                                        lastMessage = node.id == lastMessageNodeId,
+                                        onFork = {},
+                                        onRegenerate = {},
+                                        onEdit = {},
+                                        onShare = {},
+                                        onDelete = {},
+                                        onUpdate = {},
+                                        onToolApproval = { toolCallId, approved, reason, approvalScope, toolName ->
+                                            chatService.handleToolApproval(
+                                                conversationId = conversationId,
+                                                toolCallId = toolCallId,
+                                                approved = approved,
+                                                reason = reason.ifBlank {
+                                                    if (approved) "" else context.getString(R.string.bot_toast_tool_denied_reason)
+                                                },
+                                                scope = approvalScope,
+                                                toolName = toolName,
+                                            )
+                                        },
+                                        onToolAnswer = { toolCallId, answer ->
+                                            chatService.handleToolApproval(
+                                                conversationId = conversationId,
+                                                toolCallId = toolCallId,
+                                                approved = true,
+                                                answer = answer,
+                                            )
+                                        },
+                                        collapseAssistantProcess = false,
+                                        collapseChainOfThoughtSteps = false,
+                                        showActionButtons = false,
+                                    )
+                                }
                             }
                         }
                         val finalSummary = taskSession?.summary?.takeIf {
@@ -581,39 +633,6 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                     }
 
                     1 -> {
-                        if (messages.isEmpty()) {
-                            item(key = "empty_transcript") {
-                                EmptyTaskTabHint(stringResource(R.string.task_detail_empty_transcript))
-                            }
-                        } else {
-                            itemsIndexed(
-                                items = messages,
-                                key = { _, msg -> "tr_${msg.id}" },
-                            ) { idx, msg ->
-                                TranscriptMessageBubble(
-                                    message = msg,
-                                    isInitialDispatchBrief = idx == 0 && msg.role == MessageRole.USER,
-                                    onToolApproval = { toolCallId, approved, approvalScope, toolName ->
-                                        chatService.handleToolApproval(
-                                            conversationId = conversationId,
-                                            toolCallId = toolCallId,
-                                            approved = approved,
-                                            reason = if (approved) {
-                                                ""
-                                            } else {
-                                                context.getString(R.string.bot_toast_tool_denied_reason)
-                                            },
-                                            scope = approvalScope,
-                                            toolName = toolName,
-                                        )
-                                    },
-                                    onPreviewImage = { url -> previewImageUrl = url },
-                                )
-                            }
-                        }
-                    }
-
-                    2 -> {
                         if (artifacts.isEmpty()) {
                             item(key = "empty_artifacts") {
                                 EmptyTaskTabHint(stringResource(R.string.task_detail_empty_artifacts))
@@ -795,7 +814,11 @@ private fun TaskMetadataHeaderCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = stringResource(R.string.task_detail_steps_label, session.tripCount, session.maxTrips),
+                    text = if (session.maxTrips > 0) {
+                        stringResource(R.string.task_detail_steps_label, session.tripCount, session.maxTrips)
+                    } else {
+                        stringResource(R.string.task_detail_steps_count, session.tripCount)
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

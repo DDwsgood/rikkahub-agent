@@ -384,26 +384,15 @@ private fun SubAgentProfileCard(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         val packs = profile.capabilityPacks.orEmpty()
-                        if (packs.isEmpty()) {
-                            Tag(type = TagType.DEFAULT) {
-                                Text(stringResource(R.string.setting_sub_agents_baseline_web))
-                            }
-                        } else {
-                            CapabilityPack.entries
-                                .filter { it in packs }
-                                .forEach { pack ->
-                                    Tag(
-                                        type = if (pack in CapabilityPack.HIGH_RISK) TagType.WARNING else TagType.INFO
-                                    ) {
-                                        Text(pack.shortLabel())
-                                    }
+                        CapabilityPack.entries
+                            .filter { it in packs }
+                            .forEach { pack ->
+                                Tag(
+                                    type = if (pack in CapabilityPack.HIGH_RISK) TagType.WARNING else TagType.INFO
+                                ) {
+                                    Text(pack.shortLabel())
                                 }
-                        }
-                        if (profile.defaultMaxTrips != null) {
-                            Tag(type = TagType.DEFAULT) {
-                                Text(stringResource(R.string.setting_sub_agents_max_trips_tag, profile.defaultMaxTrips))
                             }
-                        }
                         if (!profile.workspaceCwd.isNullOrBlank()) {
                             Tag(type = TagType.DEFAULT) {
                                 Text(profile.workspaceCwd)
@@ -602,24 +591,6 @@ private fun SubAgentProfileEditSheet(
                     placeholder = { Text("/workspace/project") },
                     supportingText = { Text(stringResource(R.string.setting_sub_agents_workspace_cwd_hint)) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                val defaultTripsForTier = CapabilityPackCatalog.defaultMaxTrips(
-                    profile.modelTier ?: ModelTier.BALANCED
-                )
-                OutlinedTextField(
-                    value = profile.defaultMaxTrips?.toString().orEmpty(),
-                    onValueChange = { raw ->
-                        val digits = raw.filter(Char::isDigit).take(3)
-                        val parsed = digits.toIntOrNull()?.coerceIn(1, SubAgentDefaults.MAX_MAX_TRIPS)
-                        onEdit(profile.copy(defaultMaxTrips = parsed))
-                    },
-                    label = { Text(stringResource(R.string.setting_sub_agents_max_trips_label)) },
-                    placeholder = { Text(stringResource(R.string.setting_sub_agents_max_trips_placeholder, defaultTripsForTier)) },
-                    supportingText = { Text(stringResource(R.string.setting_sub_agents_max_trips_hint, SubAgentDefaults.MAX_MAX_TRIPS)) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
 

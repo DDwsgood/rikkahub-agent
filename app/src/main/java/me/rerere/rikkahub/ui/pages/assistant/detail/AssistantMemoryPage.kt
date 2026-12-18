@@ -45,15 +45,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.bot.CORE_MEMORY_MAX_TOKENS
+import me.rerere.rikkahub.data.bot.CoreMemorySnapshot
+import me.rerere.rikkahub.data.bot.CoreMemoryStore
+import me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 
 @Composable
@@ -65,6 +72,9 @@ fun AssistantMemoryPage(id: String) {
     )
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val memories by vm.memories.collectAsStateWithLifecycle()
+    val coreMemoryStore: CoreMemoryStore = koinInject()
+    val coreMemory by coreMemoryStore.flow.collectAsStateWithLifecycle(initialValue = CoreMemorySnapshot())
+    val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     Scaffold(
@@ -86,7 +96,11 @@ fun AssistantMemoryPage(id: String) {
         AssistantMemoryContent(
             innerPadding = innerPadding,
             assistant = assistant,
+            coreMemory = coreMemory,
             memories = memories,
+            onOpenCurationJob = {
+                navController.navigate(Screen.ScheduledJobDetail(SYSTEM_MEMORY_CURATION_JOB_ID))
+            },
             onUpdateAssistant = { vm.update(it) },
             onDeleteMemory = { vm.deleteMemory(it) },
             onAddMemory = { vm.addMemory(it) },
@@ -99,7 +113,9 @@ fun AssistantMemoryPage(id: String) {
 internal fun AssistantMemoryContent(
     innerPadding: PaddingValues,
     assistant: Assistant,
+    coreMemory: CoreMemorySnapshot = CoreMemorySnapshot(),
     memories: List<AssistantMemory>,
+    onOpenCurationJob: () -> Unit = {},
     onUpdateAssistant: (Assistant) -> Unit,
     onAddMemory: (AssistantMemory) -> Unit,
     onUpdateMemory: (AssistantMemory) -> Unit,
@@ -304,13 +320,52 @@ internal fun AssistantMemoryContent(
             }
         }
 
+        CardGroup(
+            title = { Text(stringResource(R.string.core_memory_section_title)) },
+        ) {
+            item(
+                headlineContent = {
+                    Text(
+                        stringResource(
+                            R.string.core_memory_token_usage,
+                            coreMemory.estimatedTokens,
+                            CORE_MEMORY_MAX_TOKENS,
+                        )
+                    )
+                },
+                supportingContent = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(R.string.core_memory_section_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = coreMemory.content.ifBlank {
+                                stringResource(R.string.core_memory_empty_placeholder)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 12,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        TextButton(
+                            onClick = onOpenCurationJob,
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            Text(stringResource(R.string.core_memory_configure_curation_job))
+                        }
+                    }
+                },
+            )
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
         ) {
             Text(
-                text = stringResource(R.string.assistant_page_manage_memory_title),
+                text = stringResource(R.string.rag_memory_section_title),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier
                     .padding(bottom = 8.dp)

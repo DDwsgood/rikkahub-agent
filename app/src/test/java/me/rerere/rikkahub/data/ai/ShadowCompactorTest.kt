@@ -28,7 +28,8 @@ class ShadowCompactorTest {
         assertTrue(prompt.contains("4. Active Entities, Paths & Workspace State"))
         assertTrue(prompt.contains("5. Recent Topic Narrative"))
         assertTrue(prompt.contains("<memory_candidates>"))
-        assertTrue(prompt.contains("preferences|projects|routines|decisions"))
+        assertTrue(prompt.contains("preferences|routines"))
+        assertTrue(prompt.contains("NEVER include what a specific task did"))
         assertTrue(prompt.contains("Prior checkpoint summary"))
         assertTrue(prompt.contains("Build tier 2 compaction"))
     }

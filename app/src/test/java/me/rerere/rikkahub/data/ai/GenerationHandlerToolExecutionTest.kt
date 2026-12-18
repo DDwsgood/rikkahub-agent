@@ -10,8 +10,8 @@ import org.junit.Test
 class GenerationHandlerToolExecutionTest {
 
     @Test
-    fun maxSteps_defaultIs500() {
-        assertEquals(500, TermuxDefaults.DEFAULT_MAX_TOOL_STEPS)
+    fun maxSteps_defaultIsZeroUnlimited() {
+        assertEquals(0, TermuxDefaults.DEFAULT_MAX_TOOL_STEPS)
         assertEquals(TermuxDefaults.DEFAULT_MAX_TOOL_STEPS, ToolRuntimeLimits.maxToolSteps)
     }
 

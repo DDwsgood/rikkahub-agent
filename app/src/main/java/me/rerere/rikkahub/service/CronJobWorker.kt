@@ -563,11 +563,17 @@ class CronJobWorker(
             withContext(NonCancellable) {
                 try {
                     val cfg = deliveryPrefs.current()
+                    val isMemoryCurationJob = jobId == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
                     val isSuccess = outcome == "success"
-                    val wantsWebhook = cfg.isWebhookUsable &&
+                    val isSkipped = outcome == "skipped"
+                    // Never send private memory curation summaries to external webhooks, and never
+                    // emit failure webhooks for an intentional skip (e.g. user disabled memory).
+                    val wantsWebhook = !isMemoryCurationJob &&
+                        !isSkipped &&
+                        cfg.isWebhookUsable &&
                         ((isSuccess && cfg.webhookNotifyOnSuccess) || (!isSuccess && cfg.webhookNotifyOnFailure))
                     if (wantsWebhook) {
-                        val resultText = extractDeliverySummary(outcome, errorMessage, convIdMaybe, directStepSummaries)
+                        val resultText = extractDeliverySummary(jobId, outcome, errorMessage, convIdMaybe, directStepSummaries)
                         val entry = me.rerere.rikkahub.data.preferences.PendingWebhookDelivery(
                             deliveryId = "$jobId-$scheduledAtMs",
                             runId = runRowId,
@@ -655,9 +661,14 @@ class CronJobWorker(
             if (!committedRun) return Result.success()
 
             ledgerId?.let { id ->
+                val ledgerStatus = when (outcome) {
+                    "success" -> AgentRunStatus.succeeded
+                    "skipped" -> AgentRunStatus.cancelled
+                    else -> AgentRunStatus.failed
+                }
                 agentRunRepo.markTerminal(
                     id = id,
-                    status = if (outcome == "success") AgentRunStatus.succeeded else AgentRunStatus.failed,
+                    status = ledgerStatus,
                     lastError = if (outcome == "success") null else "$outcome: ${errorMessage.orEmpty()}",
                 )
             }
@@ -669,7 +680,7 @@ class CronJobWorker(
             // coroutine. Furthermore, completion diagnostics are written BEFORE ScheduleWebhookWorker
             // is enqueued so a fast delivery can never race ahead and get overwritten to `queued`.
             val deliveryParts = mutableListOf<String>()
-            if (outcome != "success") {
+            if (outcome != "success" && outcome != "skipped") {
                 postFailureNotification(job.name, "$outcome: ${errorMessage.orEmpty()}")
                 deliveryParts += "local_failure_notif"
             }
@@ -911,6 +922,20 @@ class CronJobWorker(
         val assistantUuid = runCatching { Uuid.parse(job.assistantId) }.getOrNull()
             ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", null)
 
+        val loadedSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
+        val jobAssistant = loadedSettings?.findAssistantById(assistantUuid)
+        val isMemoryCuration = job.id == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
+        if (isMemoryCuration && (loadedSettings == null || jobAssistant == null || !jobAssistant.enableMemory)) {
+            // Fail closed BEFORE creating any Conversation or TaskSession when memory is disabled
+            // or assistant authorization cannot be confirmed.
+            val reason = if (jobAssistant != null && !jobAssistant.enableMemory) {
+                "记忆功能已关闭，已跳过后台定期记忆整理"
+            } else {
+                "无法确认记忆授权状态，已跳过后台定期记忆整理"
+            }
+            return Triple("skipped", reason, null)
+        }
+
         val conv = Conversation.ofId(
             id = Uuid.random(),
             assistantId = assistantUuid,
@@ -918,8 +943,6 @@ class CronJobWorker(
         ).copy(title = "[Scheduled] ${job.name}")
         conversationRepo.insertConversation(conv)
 
-        val loadedSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
-        val jobAssistant = loadedSettings?.findAssistantById(assistantUuid)
         // P0-03: Derive conservative packs from the job's own assistant config intersected with global
         // settings — NEVER silently widen legacy scheduled jobs to all enabledCapabilityPacks.
         val conservativePacks = if (loadedSettings != null && jobAssistant != null) {
@@ -951,7 +974,10 @@ class CronJobWorker(
             toolApprovalPreferences.currentPermissionMode() ==
                 me.rerere.rikkahub.data.preferences.ChatPermissionMode.MANUAL
         }.getOrDefault(true)
-        if (isManualMode) {
+        if (isMemoryCuration) {
+            me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.register(conv.id)
+            HeadlessConversations.mark(conv.id)
+        } else if (isManualMode) {
             HeadlessConversations.markBrowserHeadless(conv.id)
         } else {
             HeadlessConversations.mark(conv.id)
@@ -975,21 +1001,12 @@ class CronJobWorker(
             )
             activeTurnJob = turn.job
             val result = awaitLlmTurn(turn)
-            // AUTO_REVIEW can also ask for confirmation. A completed initial Job is not a
-            // completed task: approvals can start a new Job on the same conversation.
-            val finished = me.rerere.rikkahub.data.bot.awaitWithPausableTimeout(
-                timeoutMs = 10L * 60L * 1_000L,
+            // AUTO_REVIEW / MANUAL can pause on approval. Wait until generation and all pending
+            // approvals finish naturally without an artificial total-duration timeout.
+            me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdle(
+                generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
                 isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
-            ) {
-                me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdle(
-                    generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
-                    isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
-                )
-            }
-            if (finished == null) {
-                chatService.stopGeneration(conv.id)
-                error("Scheduled task timed out after approval")
-            }
+            )
             TaskExecutionRegistry.consumeExecutionError(conv.id)?.let { error(it) }
             // P1-09: Consume structured `task_report` from TaskSessionEngine (avoiding memory leaks
             // AND honoring explicit `task_report(status="failed")` even when LLM generation itself succeeded).
@@ -997,28 +1014,48 @@ class CronJobWorker(
             val latestSession = runCatching { taskSessionRepo.getById(conv.id) }.getOrNull() ?: runningSession
             val reportedFailed = submittedReport?.status == TaskSessionStatus.FAILED ||
                 latestSession.status == TaskSessionStatus.FAILED
-            return if (result.success && !reportedFailed) {
+            val curationStats = if (isMemoryCuration) {
+                me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.consumeStats(conv.id)
+            } else null
+            val fallbackFailureMsg = if (reportedFailed) {
+                submittedReport?.summary?.takeIf { it.isNotBlank() }
+                    ?: latestSession.summary?.takeIf { it.isNotBlank() }
+                    ?: "任务主动报告失败"
+            } else {
+                result.errorMessage ?: "llm send failed"
+            }
+            val curationEval = if (isMemoryCuration) {
+                me.rerere.rikkahub.data.bot.evaluateMemoryCurationOutcome(
+                    stats = curationStats,
+                    llmSucceeded = result.success,
+                    reportedFailed = reportedFailed,
+                    fallbackError = fallbackFailureMsg,
+                )
+            } else null
+            val overallSucceeded = if (curationEval != null) {
+                curationEval.first
+            } else {
+                result.success && !reportedFailed
+            }
+            return if (overallSucceeded) {
                 val replyText = extractLlmAssistantReply(conv.id)
+                val curationPrefix = curationEval?.second?.let { "$it " }.orEmpty()
                 val conciseSummary = submittedReport?.summary?.takeIf { it.isNotBlank() }
                     ?: latestSession.summary?.takeIf { it.isNotBlank() }
-                    ?: replyText.ifBlank { "定时任务已完成" }.take(1000)
+                    ?: (curationPrefix + replyText.ifBlank { "定时任务已完成" }).take(1000)
                 runCatching {
                     taskSessionRepo.markFinished(conv.id, TaskSessionStatus.SUCCEEDED, conciseSummary.take(1000))
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize succeeded TaskSession for ${job.id}", it) }
-                maybePostCronBriefingToMainBot(
-                    jobName = job.name,
-                    outcome = "success",
-                    summary = conciseSummary,
-                )
+                if (!isMemoryCuration) {
+                    maybePostCronBriefingToMainBot(
+                        jobName = job.name,
+                        outcome = "success",
+                        summary = conciseSummary,
+                    )
+                }
                 Triple("success", null, conv.id)
             } else {
-                val errMsg = if (reportedFailed) {
-                    submittedReport?.summary?.takeIf { it.isNotBlank() }
-                        ?: latestSession.summary?.takeIf { it.isNotBlank() }
-                        ?: "任务主动报告失败"
-                } else {
-                    result.errorMessage ?: "llm send failed"
-                }
+                val errMsg = curationEval?.second ?: fallbackFailureMsg
                 runCatching {
                     taskSessionRepo.markFinished(conv.id, TaskSessionStatus.FAILED, errMsg.take(1000))
                 }.onFailure { Log.w(TAG, "runLlm: failed to finalize failed TaskSession for ${job.id}", it) }
@@ -1050,6 +1087,10 @@ class CronJobWorker(
             )
             return Triple("failed", errMsg, conv.id)
         } finally {
+            if (isMemoryCuration) {
+                me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.unregister(conv.id)
+                me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.consumeStats(conv.id)
+            }
             ActiveCronRunRegistry.unregister(conv.id)
             taskSessionEngine.finishExternalSession(conv.id)
             taskSessionEngine.consumeTaskReport(conv.id)
@@ -1160,14 +1201,17 @@ class CronJobWorker(
             val finalStatus = if (seq.finalOutcome == "success") TaskSessionStatus.SUCCEEDED else TaskSessionStatus.FAILED
             val directSummary = (seq.stepSummaries.joinToString("\n").ifBlank { seq.errorMessage ?: "直接模式执行完成" }).take(1000)
             runCatching { taskSessionRepo.markFinished(directTaskId, finalStatus, directSummary) }
+            taskSessionEngine.notifyTaskStateChanged(directTaskId)
             Triple(seq.finalOutcome, seq.errorMessage, seq.stepSummaries)
         } catch (c: CancellationException) {
             withContext(NonCancellable) {
                 runCatching { taskSessionRepo.markFinished(directTaskId, TaskSessionStatus.CANCELLED, "定时任务已取消") }
+                taskSessionEngine.notifyTaskStateChanged(directTaskId)
             }
             throw c
         } finally {
             ActiveCronRunRegistry.unregister(directTaskId)
+            taskSessionEngine.notifyTaskStateChanged(directTaskId)
         }
     }
 
@@ -1199,11 +1243,16 @@ class CronJobWorker(
     }
 
     private suspend fun extractDeliverySummary(
+        jobId: String,
         outcome: String,
         errorMessage: String?,
         convId: Uuid?,
         directStepSummaries: List<String>,
     ): String {
+        if (jobId == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID) {
+            // Defense-in-depth: never exfiltrate personal memory curation prose externally.
+            return if (outcome == "success") "定期记忆整理已完成" else "定期记忆整理状态：$outcome"
+        }
         if (outcome != "success") {
             // Send sanitized high-level reason to external webhooks (never leak raw internal
             // exception traces/paths/credentials from errorMessage).

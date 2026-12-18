@@ -1076,6 +1076,18 @@ class CronJobScheduler(
                 }
                 "cron" -> {
                     val expr = job.cronExpression ?: return null
+                    val fixedDayIntervalMs = CronExpressionParser.parseFixedDayIntervalMs(expr)
+                    if (fixedDayIntervalMs != null) {
+                        val next = computeFixedIntervalNextRunMs(
+                            intervalMs = fixedDayIntervalMs,
+                            createdAtMs = job.createdAtMs,
+                            startAtUnixMs = job.startAtUnixMs,
+                            lastRunAtMs = job.lastRunAtMs,
+                            previousScheduledSlotMs = job.nextRunAtMs,
+                            nowMs = nowMs,
+                        )
+                        return if (job.endAtUnixMs != null && next > job.endAtUnixMs) null else next
+                    }
                     val zone = job.timezone?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
                     val cron = CronExpressionParser.parse(expr).getOrNull() ?: return null
                     val basisMs = max(nowMs, job.startAtUnixMs ?: 0L) - 1L
@@ -1086,6 +1098,43 @@ class CronJobScheduler(
                 }
                 else -> null
             }
+        }
+
+        /**
+         * Advances a fixed multi-day interval strictly by [intervalMs] from the prior scheduled
+         * slot (or creation / start anchor), so cross-month boundaries never drift or double-fire.
+         */
+        internal fun computeFixedIntervalNextRunMs(
+            intervalMs: Long,
+            createdAtMs: Long,
+            startAtUnixMs: Long?,
+            lastRunAtMs: Long?,
+            previousScheduledSlotMs: Long?,
+            nowMs: Long,
+        ): Long {
+            // If the DB already carries a valid future planned slot on the fixed grid (e.g.
+            // boot recovery pre-scheduled 02-12 00:00 before a delayed catchup run completed at
+            // 02-07 00:10), keep that exact planned grid slot instead of drifting to nowMs + N days.
+            if (previousScheduledSlotMs != null && previousScheduledSlotMs > nowMs) {
+                return previousScheduledSlotMs
+            }
+            val anchor = when {
+                lastRunAtMs != null -> {
+                    // Prefer the prior scheduled slot (when <= max(nowMs, lastRunAtMs)) so slight
+                    // execution jitter never drifts the cadence, falling back to lastRunAtMs.
+                    val upper = max(nowMs, lastRunAtMs)
+                    previousScheduledSlotMs?.takeIf { it > 0L && it <= upper } ?: lastRunAtMs
+                }
+                startAtUnixMs != null && startAtUnixMs > nowMs -> return startAtUnixMs
+                else -> {
+                    val startOrCreated = max(startAtUnixMs ?: 0L, createdAtMs.takeIf { it > 0L } ?: nowMs)
+                    if (startOrCreated > nowMs) return startOrCreated
+                    startOrCreated
+                }
+            }
+            val elapsed = (nowMs - anchor).coerceAtLeast(0L)
+            val steps = (elapsed / intervalMs) + 1L
+            return anchor + steps * intervalMs
         }
     }
 }

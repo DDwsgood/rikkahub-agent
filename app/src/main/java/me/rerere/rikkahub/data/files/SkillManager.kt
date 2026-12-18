@@ -225,6 +225,8 @@ class SkillManager(
 
     fun getSkillDir(skillName: String): File? = resolveSkillDir(skillName)
 
+    private val retiredLegacyCoreSkills = setOf("agent-core", "autonomous-agent")
+
     /**
      * Doctor support, read-only: the skill names currently bundled in
      * `assets/default-skills/`, so the Doctor can tell a "bundled" skill directory
@@ -232,7 +234,9 @@ class SkillManager(
      * logic in [seedDefaultSkillsIfNeeded].
      */
     fun bundledSkillNames(): Set<String> = runCatching {
-        context.assets.list("default-skills").orEmpty().toSet()
+        context.assets.list("default-skills").orEmpty()
+            .filterNot { it in retiredLegacyCoreSkills }
+            .toSet()
     }.getOrDefault(emptySet())
 
     /**
@@ -329,7 +333,22 @@ class SkillManager(
         // settingsFlow starts as Settings.dummy() (init = true, empty set) until DataStore
         // loads, and this runs at process start, so wait for the real value.
         val deletedBundledSkills = settingsStore.settingsFlow.first { !it.init }.deletedBundledSkills
+        // Clean up previously auto-seeded retired legacy single-agent core skills (`agent-core`),
+        // ONLY when the on-disk directory is provably unmodified from the bundled hash so user
+        // customizations are never lost on upgrade.
+        for (retired in retiredLegacyCoreSkills) {
+            val retiredDir = SkillPaths.resolveSkillDir(getSkillsDir(), retired) ?: continue
+            val sentinel = retiredDir.resolve(".seeded")
+            val hashFile = retiredDir.resolve(".core-bundled-hash")
+            if (retiredDir.exists() && sentinel.exists() && hashFile.exists()) {
+                val storedHash = runCatching { hashFile.readText().trim() }.getOrDefault("")
+                if (storedHash.isNotEmpty() && runCatching { installedSkillHash(retiredDir) }.getOrNull() == storedHash) {
+                    runCatching { retiredDir.deleteRecursively() }
+                }
+            }
+        }
         for (skillName in skillNames) {
+            if (skillName in retiredLegacyCoreSkills) continue
             val targetDir = SkillPaths.resolveSkillDir(getSkillsDir(), skillName) ?: continue
             val deletedByUser = skillName in deletedBundledSkills
 
@@ -405,20 +424,24 @@ class SkillManager(
         }
 
         // Clean up orphaned bundled skills — previously seeded from assets but no longer
-        // shipped (e.g., autonomous-agent was removed). Identified by the .seeded sentinel:
-        // user-installed skills don't have it, so this only removes skills the app itself
-        // installed and then removed.
+        // shipped (e.g., autonomous-agent was removed). Verify the on-disk hash matches the
+        // bundled `.core-bundled-hash` so user customizations inside an orphaned skill are NEVER
+        // deleted on upgrade.
         val skillsDir = getSkillsDir()
         skillsDir.listFiles()?.forEach { dir ->
             if (!dir.isDirectory) return@forEach
             if (dir.name in skillNames) return@forEach
             val sentinel = dir.resolve(".seeded")
-            if (sentinel.exists()) {
-                runCatching {
-                    dir.deleteRecursively()
-                    Log.i(TAG, "seedDefaultSkillsIfNeeded: removed orphaned bundled skill ${dir.name}")
-                }.onFailure {
-                    Log.w(TAG, "seedDefaultSkillsIfNeeded: failed to remove orphaned skill ${dir.name}", it)
+            val hashFile = dir.resolve(".core-bundled-hash")
+            if (sentinel.exists() && hashFile.exists()) {
+                val storedHash = runCatching { hashFile.readText().trim() }.getOrDefault("")
+                if (storedHash.isNotEmpty() && runCatching { installedSkillHash(dir) }.getOrNull() == storedHash) {
+                    runCatching {
+                        dir.deleteRecursively()
+                        Log.i(TAG, "seedDefaultSkillsIfNeeded: removed unmodified orphaned bundled skill ${dir.name}")
+                    }.onFailure {
+                        Log.w(TAG, "seedDefaultSkillsIfNeeded: failed to remove orphaned skill ${dir.name}", it)
+                    }
                 }
             }
         }

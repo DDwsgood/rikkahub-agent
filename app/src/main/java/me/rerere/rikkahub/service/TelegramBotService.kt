@@ -775,6 +775,56 @@ class TelegramBotService : Service() {
         val mutex = mutexFor(m.chatId)
         var acquired = mutex.tryLock()
         if (!acquired) {
+            // If the in-flight turn is idling inside `task_wait`, forward the incoming message
+            // through `steerMessage` so the wait wakes immediately with `interrupted_by_user`
+            // inside the SAME turn instead of cancelling the turn or bouncing the message.
+            val mappedConvId = runCatching {
+                chatRepo.getByChatId(m.chatId)?.conversationId?.let(Uuid::parse)
+            }.getOrNull()
+            if (mappedConvId != null && chatService.getWaitingForTasksFlow(mappedConvId).value != null) {
+                val steerParts = buildInboundMessageParts(m)
+                if (steerParts.isNotEmpty()) {
+                    // Re-verify after async photo/attachment download: only steer if the turn is
+                    // STILL idling in task_wait with an active generation job; never fall back to
+                    // headless ChatService.sendMessage (which would drop Telegram reply routing).
+                    val stillWaiting = chatService.getWaitingForTasksFlow(mappedConvId).value != null
+                    val activeJob = chatService.getGenerationJobStateFlow(mappedConvId).first()
+                    if (stillWaiting && activeJob?.isActive == true) {
+                        val steerResult = chatService.steerMessage(
+                            conversationId = mappedConvId,
+                            content = steerParts,
+                            fallbackToSend = false,
+                        ).await()
+                        if (steerResult.success || steerResult.errorMessage != "not_generating") {
+                            return
+                        }
+                    }
+                    // Prior turn finished (or exited task_wait) while downloading attachment:
+                    // acquire chat mutex (allowing brief teardown grace if LLM already ended) and
+                    // run handleLlmTurn directly on the Telegram channel.
+                    var acquiredAfterDownload = mutex.tryLock()
+                    if (!acquiredAfterDownload && activeJob?.isActive != true) {
+                        for (attempt in 0 until 10) {
+                            kotlinx.coroutines.delay(100)
+                            if (mutex.tryLock()) {
+                                acquiredAfterDownload = true
+                                break
+                            }
+                        }
+                    }
+                    if (acquiredAfterDownload) {
+                        val turnJob = currentCoroutineContext()[Job]
+                        if (turnJob != null) turnJobs[m.chatId] = turnJob
+                        try {
+                            handleLlmTurn(cfg, m, prebuiltParts = steerParts)
+                        } finally {
+                            turnJob?.let { turnJobs.remove(m.chatId, it) }
+                            mutex.unlock()
+                        }
+                        return
+                    }
+                }
+            }
             // The prior turn is parked. Two cases where a fresh user message is the
             // implicit "abandon that, do this instead" and we should auto-stop:
             //   (1) Pending approval keyboard sitting unanswered.
@@ -817,6 +867,26 @@ class TelegramBotService : Service() {
     }
 
     /**
+     * Builds the complete multimodal [UIMessagePart] list for an inbound Telegram message
+     * (photos, captions, voice/audio, documents, plain text) so BOTH normal turns and
+     * mid-`task_wait` steering preserve all attachments identically.
+     */
+    private suspend fun buildInboundMessageParts(m: TelegramIncomingMessage): List<UIMessagePart> {
+        val (imageParts, photoPaths) = downloadInboundPhotos(client, m.chatId, m.photoFileIds)
+        val photoNote = buildPhotoNote(photoPaths)
+        val downloadedAttachments = downloadInboundAttachments(client, m.chatId, m.attachments)
+        val attachmentNote = buildAttachmentNote(downloadedAttachments)
+        return buildList {
+            addAll(imageParts)
+            val combinedText = listOf(m.text, photoNote, attachmentNote)
+                .filter { it.isNotEmpty() }
+                .joinToString("\n\n")
+            if (combinedText.isNotEmpty()) add(UIMessagePart.Text(combinedText))
+            else if (imageParts.isNotEmpty()) add(UIMessagePart.Text("(photo)"))
+        }
+    }
+
+    /**
      * Body of an LLM-bound turn. Extracted from handleIncoming so the per-chat mutex wraps
      * exactly the section that owns the conversation/generation state. While this runs the
      * poll loop is still free to receive new messages and dispatch /stop into its own
@@ -825,10 +895,11 @@ class TelegramBotService : Service() {
     private suspend fun handleLlmTurn(
         cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
         m: TelegramIncomingMessage,
+        prebuiltParts: List<UIMessagePart>? = null,
     ) {
         val (convId, wasCreated) = lookupOrCreateConversation(cfg, m.chatId)
         conversationMutexFor(convId).withLock {
-            handleLlmTurnLocked(cfg, m, convId, wasCreated)
+            handleLlmTurnLocked(cfg, m, convId, wasCreated, prebuiltParts)
         }
     }
 
@@ -837,6 +908,7 @@ class TelegramBotService : Service() {
         m: TelegramIncomingMessage,
         convId: Uuid,
         wasCreated: Boolean,
+        prebuiltParts: List<UIMessagePart>? = null,
     ) {
         android.util.Log.i(TAG, "handleIncoming: routing to conv=$convId wasCreated=$wasCreated text='${m.text.take(80)}' photos=${m.photoFileIds.size}")
         // UX: tell Telegram "the bot is typing" so the user sees activity while we generate.
@@ -873,30 +945,7 @@ class TelegramBotService : Service() {
             hasAudioAttachment,
             hasPhotoAttachment,
         )
-        // Download any inbound photos to the per-chat shared-storage inbox. They are attached as
-        // UIMessagePart.Image for the vision pipeline (FileEncoder reads file:// only) AND their
-        // saved paths are surfaced in the message text via buildPhotoNote, so a text-only model
-        // can still OCR / process them through file tools or Termux.
-        val (imageParts, photoPaths) = downloadInboundPhotos(client, m.chatId, m.photoFileIds)
-        val photoNote = buildPhotoNote(photoPaths)
-
-        // Download non-photo attachments (documents, audio, video, voice, video_note) to
-        // /sdcard/Download/telegram_inbox/<chatId>/ and build a structured note for the LLM.
-        val downloadedAttachments = downloadInboundAttachments(client, m.chatId, m.attachments)
-        val attachmentNote = buildAttachmentNote(downloadedAttachments)
-
-        val parts = buildList<UIMessagePart> {
-            addAll(imageParts)
-            // Build the user-visible text by joining the typed message with the structured
-            // photo / attachment notes for whatever arrived alongside it.
-            val combinedText = listOf(m.text, photoNote, attachmentNote)
-                .filter { it.isNotEmpty() }
-                .joinToString("\n\n")
-            // Only emit a Text part when there is actual content; an empty text triggers
-            // the "no reply" UX downstream and confuses the LLM.
-            if (combinedText.isNotEmpty()) add(UIMessagePart.Text(combinedText))
-            else if (imageParts.isNotEmpty()) add(UIMessagePart.Text("(photo)"))
-        }
+        val parts = prebuiltParts ?: buildInboundMessageParts(m)
         // Snapshot the conversation BEFORE sending so the streaming render can ignore the
         // previous turn's assistant content. Without this baseline, getGenerationJobStateFlow
         // briefly emits null between turns and `first { it == null }` returns immediately;

@@ -147,6 +147,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val conversation by vm.conversation.collectAsStateWithLifecycle()
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
+    val waitingForTasks by vm.waitingForTasks.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val enableWebSearch by vm.enableWebSearch.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
@@ -250,6 +251,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     inputState = inputState,
                     loadingJob = loadingJob,
                     processingStatus = processingStatus,
+                    waitingForTasks = waitingForTasks,
                     setting = setting,
                     conversation = conversation,
                     drawerState = drawerState,
@@ -287,6 +289,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     inputState = inputState,
                     loadingJob = loadingJob,
                     processingStatus = processingStatus,
+                    waitingForTasks = waitingForTasks,
                     setting = setting,
                     conversation = conversation,
                     drawerState = drawerState,
@@ -316,6 +319,7 @@ private fun ChatPageContent(
     inputState: ChatInputState,
     loadingJob: Job?,
     processingStatus: String? = null,
+    waitingForTasks: me.rerere.rikkahub.data.bot.WaitingTasksState? = null,
     setting: Settings,
     bigScreen: Boolean,
     conversation: Conversation,
@@ -499,13 +503,15 @@ private fun ChatPageContent(
                                 type = ToastType.Normal,
                             )
                             scope.launch {
-                                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                                val target = (chatListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                chatListState.requestScrollToItem(target)
                             }
                         } else {
                             vm.handleMessageSend(inputState.getContents())
                             scope.launch {
                                 delay(100.milliseconds)
-                                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                                val target = (chatListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                chatListState.requestScrollToItem(target)
                             }
                         }
                         inputState.clearInput()
@@ -519,7 +525,8 @@ private fun ChatPageContent(
                         } else {
                             vm.handleMessageSend(content = inputState.getContents(), answer = false)
                             scope.launch {
-                                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                                val target = (chatListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                chatListState.requestScrollToItem(target)
                             }
                         }
                         inputState.clearInput()
@@ -579,6 +586,7 @@ private fun ChatPageContent(
                                 state = chatListState,
                                 loading = loadingJob != null,
                                 processingStatus = processingStatus,
+                                waitingForTasks = waitingForTasks,
                                 previewMode = previewMode,
                                 settings = setting,
                                 hazeState = hazeState,

@@ -10,9 +10,9 @@ import me.rerere.rikkahub.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.ai.tools.ToolExecutionApprovalContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -68,7 +68,7 @@ import me.rerere.rikkahub.data.ai.approval.ToolReviewResult
 import me.rerere.rikkahub.data.ai.limits.ToolRuntimeLimits
 import me.rerere.rikkahub.data.ai.tools.HardlineCommandGuard
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
-import me.rerere.rikkahub.data.ai.tools.buildMemoryTools
+import me.rerere.rikkahub.data.ai.tools.buildAssistantMemoryTools
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
@@ -121,6 +121,169 @@ private fun isCancellationFailure(failure: Throwable): Boolean =
  */
 internal fun shouldReportEmptyGenerationStream(receivedAnyChunk: Boolean): Boolean =
     !receivedAnyChunk
+
+internal const val TASK_GENERATION_MAX_RETRIES = 12
+internal const val TASK_GENERATION_RETRY_WINDOW_MS = 60_000L
+
+/**
+ * Tasks must tolerate transient network/endpoint/stream failures: retry up to 12 times evenly
+ * within a 60-second monotonic window before declaring task failure.
+ *
+ * Distinguishes true coroutine/user cancellation (`!coroutineIsActive` or non-timeout
+ * [CancellationException]) from transient request [TimeoutCancellationException] (which IS
+ * retryable while the caller coroutine remains active).
+ */
+internal fun shouldRetryTaskGenerationFailure(
+    failure: Throwable,
+    retryAttempt: Int,
+    maxRetries: Int = TASK_GENERATION_MAX_RETRIES,
+    coroutineIsActive: Boolean = true,
+): Boolean {
+    if (!coroutineIsActive || failure is Error) return false
+    if (retryAttempt >= maxRetries.coerceAtLeast(0)) return false
+    val cancellation = generateSequence(failure) { it.cause }
+        .take(8)
+        .firstOrNull { it is CancellationException }
+    if (cancellation != null) return cancellation is TimeoutCancellationException
+    return !isCancellationFailure(failure)
+}
+
+/**
+ * Explicit 3-state execution budget for [runTaskRetryableModelStep]:
+ * - [Initial]: first normal attempt (no retry window active yet).
+ * - [Bounded]: retry attempt strictly capped to [remainingMs] inside the 60s retry window.
+ * - [Expired]: 60s retry window already elapsed — caller MUST NOT start another attempt or
+ *   silently fall back to an unbounded request.
+ */
+internal sealed interface RetryWindowBudget {
+    data object Initial : RetryWindowBudget
+    data class Bounded(val remainingMs: Long) : RetryWindowBudget
+    data object Expired : RetryWindowBudget
+}
+
+/**
+ * Computes the monotonic-clock sleep before retry [nextRetryNumber] (1..[maxRetries]), spacing
+ * all 12 retries evenly inside [windowMs] (`k * windowMs / (maxRetries + 1)`, ~4,615 ms apart)
+ * so EVERY retry — including retry #12 — starts strictly before the 60s deadline and retains
+ * a real response budget inside the 60s window. Returns `null` when retries are exhausted or
+ * the 60s window has elapsed.
+ */
+internal fun computeTaskRetryDelayMs(
+    firstFailureMonotonicMs: Long,
+    nowMonotonicMs: Long,
+    nextRetryNumber: Int,
+    maxRetries: Int = TASK_GENERATION_MAX_RETRIES,
+    windowMs: Long = TASK_GENERATION_RETRY_WINDOW_MS,
+): Long? {
+    if (nextRetryNumber < 1 || nextRetryNumber > maxRetries) return null
+    val deadlineMs = firstFailureMonotonicMs + windowMs
+    if (nowMonotonicMs >= deadlineMs) return null
+    val targetSlotMs = firstFailureMonotonicMs + (nextRetryNumber.toLong() * windowMs) / (maxRetries + 1L)
+    return (targetSlotMs - nowMonotonicMs).coerceAtLeast(0L)
+}
+
+/**
+ * Resolves the 3-state [RetryWindowBudget] so the attempt executor never confuses "initial
+ * request" with "window expired".
+ */
+internal fun resolveRetryWindowBudget(
+    firstFailureMonotonicMs: Long?,
+    nowMonotonicMs: Long,
+    windowMs: Long = TASK_GENERATION_RETRY_WINDOW_MS,
+): RetryWindowBudget {
+    val anchor = firstFailureMonotonicMs ?: return RetryWindowBudget.Initial
+    val remaining = (anchor + windowMs) - nowMonotonicMs
+    return if (remaining > 0L) RetryWindowBudget.Bounded(remaining) else RetryWindowBudget.Expired
+}
+
+/**
+ * Pure retryable step driver used by [GenerationLoop.generateText] and directly testable in JVM
+ * unit tests. Re-drains [drainSteer] before every attempt (including retries after rollback) so
+ * concurrent user steer messages arriving during a failed attempt or retry backoff are included
+ * in the retry request itself rather than dropped or overwritten.
+ */
+internal suspend fun runTaskRetryableModelStep(
+    initialMessages: List<UIMessage>,
+    isTaskSession: Boolean,
+    drainSteer: () -> List<UIMessage>,
+    onSteerInjected: suspend (List<UIMessage>) -> Unit,
+    onRollback: suspend (baselineMessages: List<UIMessage>, rollbackIds: Set<Uuid>) -> Unit,
+    onRetryScheduled: (retryNumber: Int, delayMs: Long, failure: Throwable) -> Unit,
+    onRecovered: () -> Unit,
+    monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    sleepMs: suspend (Long) -> Unit = { delay(it) },
+    attemptExecution: suspend (requestMessages: List<UIMessage>, budget: RetryWindowBudget) -> List<UIMessage>,
+    currentAttemptMessages: () -> List<UIMessage>,
+): List<UIMessage> {
+    var stepBaselineMessages = initialMessages
+    val stepBaselineIds = stepBaselineMessages.mapTo(HashSet()) { it.id }
+    var taskRetryAttempt = 0
+    var firstFailureMonotonicMs: Long? = null
+    var lastFailure: Throwable? = null
+
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val steered = drainSteer()
+        if (steered.isNotEmpty()) {
+            stepBaselineMessages = mergeSteeredMessages(stepBaselineMessages, steered)
+            steered.forEach { stepBaselineIds.add(it.id) }
+            onSteerInjected(stepBaselineMessages)
+        }
+        val budget = resolveRetryWindowBudget(firstFailureMonotonicMs, monotonicClockMs())
+        val produced = try {
+            // Budget the entire attempt, including preparation. A deadline is a task
+            // failure, not a cancellation of the parent generation or approval turn.
+            when (budget) {
+                RetryWindowBudget.Initial -> attemptExecution(stepBaselineMessages, budget)
+                is RetryWindowBudget.Bounded -> withTimeoutOrNull(budget.remainingMs) {
+                    attemptExecution(stepBaselineMessages, budget)
+                }
+                RetryWindowBudget.Expired -> null
+            }
+        } catch (attemptError: Throwable) {
+            currentCoroutineContext().ensureActive()
+            val failure = if (isTaskSession && attemptError is TimeoutCancellationException) {
+                IOException("Task model request timed out", attemptError)
+            } else attemptError
+            if (!isTaskSession || !shouldRetryTaskGenerationFailure(attemptError, taskRetryAttempt)) {
+                throw failure
+            }
+            lastFailure = failure
+            val anchor = firstFailureMonotonicMs ?: monotonicClockMs().also { firstFailureMonotonicMs = it }
+            val rollbackIds = currentAttemptMessages().map { it.id }
+                .filterTo(LinkedHashSet()) { it !in stepBaselineIds }
+            // Steers are already in the transcript. Drain them at the next attempt so
+            // onSteerInjected also clears stale authorization evidence.
+            onRollback(stepBaselineMessages, rollbackIds)
+            taskRetryAttempt++
+            val retryDelayMs = computeTaskRetryDelayMs(anchor, monotonicClockMs(), taskRetryAttempt)
+                ?: throw failure
+            onRetryScheduled(taskRetryAttempt, retryDelayMs, failure)
+            if (retryDelayMs > 0L) sleepMs(retryDelayMs)
+            continue
+        }
+        currentCoroutineContext().ensureActive()
+        if (produced == null) throw IOException("Task retry window exhausted", lastFailure)
+        onRecovered()
+        return produced
+    }
+}
+
+internal fun hasMeaningfulAssistantOutput(message: UIMessage?): Boolean {
+    if (message == null || message.role != MessageRole.ASSISTANT) return false
+    return message.parts.any { part ->
+        when (part) {
+            is UIMessagePart.Text -> part.text.isNotBlank()
+            is UIMessagePart.Reasoning -> part.reasoning.isNotBlank()
+            is UIMessagePart.Tool -> true
+            is UIMessagePart.Image -> part.url.isNotBlank()
+            is UIMessagePart.Video -> part.url.isNotBlank()
+            is UIMessagePart.Audio -> part.url.isNotBlank()
+            is UIMessagePart.Document -> part.url.isNotBlank()
+            else -> false
+        }
+    }
+}
 
 internal fun shouldRetryGenerationStreamFailure(
     failure: Throwable,
@@ -230,16 +393,18 @@ private fun clearRetryStatus(processingStatus: MutableStateFlow<String?>) {
 // actual model output (text/reasoning/tool/image content, or annotations) count - the bare
 // Start/End markers and Usage/Finish bookkeeping chunks don't, mirroring the old
 // choice.delta/message.parts.isNotEmpty() check against the pre-refactor chunk shape.
-private fun isMeaningfulStreamChunk(chunk: StreamChunk): Boolean = when (chunk) {
-    is StreamChunk.TextDelta,
-    is StreamChunk.ReasoningDelta,
-    is StreamChunk.ToolCallDelta,
-    is StreamChunk.ImageDelta,
-    is StreamChunk.ImageSnapshot,
+internal fun isMeaningfulStreamChunk(chunk: StreamChunk): Boolean = when (chunk) {
+    is StreamChunk.TextDelta -> chunk.text.isNotBlank()
+    is StreamChunk.ReasoningDelta -> chunk.text.isNotBlank()
+    // Some providers emit no argument deltas at all for a zero-argument tool.
+    is StreamChunk.ToolCallStart -> chunk.toolName.isNotBlank()
+    is StreamChunk.ToolCallDelta -> chunk.toolNameDelta.isNotBlank() || chunk.inputDelta.isNotBlank()
+    is StreamChunk.ImageDelta -> chunk.data.isNotBlank()
+    is StreamChunk.ImageSnapshot -> chunk.data.isNotBlank()
     is StreamChunk.ServerToolStart,
     is StreamChunk.ServerToolInputDelta,
-    is StreamChunk.ServerToolEnd,
-    is StreamChunk.Annotations -> true
+    is StreamChunk.ServerToolEnd -> true
+    is StreamChunk.Annotations -> chunk.annotations.isNotEmpty()
     else -> false
 }
 
@@ -320,6 +485,9 @@ sealed interface GenerationChunk {
         val messages: List<UIMessage>,
         // The collector must acknowledge this snapshot only after it is durable.
         @kotlinx.serialization.Transient val toolExecutionPersistenceAck: CompletableDeferred<Unit>? = null,
+        // Message IDs created by a failed streaming attempt that must be pruned from persistent
+        // conversation nodes before retrying (preserving any concurrent user steer messages).
+        @kotlinx.serialization.Transient val rollbackMessageIds: Set<Uuid> = emptySet(),
     ) : GenerationChunk
 }
 
@@ -443,8 +611,15 @@ private val FRESHNESS_TTL_MS_BY_TOOL: Map<String, Long> = mapOf(
  * reader). Keep it to genuine read-only observers: wrongly adding an ACTION tool here would
  * stop it from resetting the counter and reintroduce the false-positive loop_detected.
  */
+private val MANUAL_MODE_PROMPTED_WORKSPACE_TOOLS: Set<String> = setOf(
+    "workspace_write_file",
+    "workspace_edit_file",
+    "workspace_create_folder",
+    "workspace_export_to_downloads",
+)
+
 private val READ_ONLY_OBSERVATION_TOOLS: Set<String> =
-    FRESHNESS_TTL_MS_BY_TOOL.keys + "find_node"
+    FRESHNESS_TTL_MS_BY_TOOL.keys + setOf("find_node", "task_wait", "task_list", "task_inspect")
 
 /** One prior executed tool call in the current turn, in chronological order. */
 internal data class PriorToolCall(
@@ -543,6 +718,7 @@ class GenerationLoop(
     private val conversationRepo: ConversationRepository,
     private val aiLoggingManager: AILoggingManager,
     private val systemPromptBuilder: SystemPromptBuilder,
+    private val coreMemoryStore: me.rerere.rikkahub.data.bot.CoreMemoryStore? = null,
 ) {
     fun generateText(
         settings: Settings,
@@ -591,6 +767,8 @@ class GenerationLoop(
         // chat_id is 12345") without polluting the user message body — without this the
         // preamble is replayed in user history every turn, burning ~80 tokens × N turns.
         systemAddendum: String? = null,
+        overrideStableSystemPrompt: String? = null,
+        allowMemoryWriteTool: Boolean = assistant.enableMemory,
         conversationSystemPrompt: String? = null,
         conversationId: Uuid? = null,
         conversationModeInjectionIds: Set<Uuid> = emptySet(),
@@ -637,13 +815,8 @@ class GenerationLoop(
         val convUuidForLimits = invocationContext?.callerConversationId?.let {
             runCatching { Uuid.parse(it) }.getOrNull()
         }
-        val taskStepCap = invocationContext?.maxToolStepsOverride
-            ?: convUuidForLimits?.let { me.rerere.rikkahub.data.bot.TaskExecutionRegistry.maxStepsFor(it) }
-        val effectiveMaxSteps = when {
-            taskStepCap != null && taskStepCap > 0 && maxSteps > 0 -> minOf(taskStepCap, maxSteps)
-            taskStepCap != null && taskStepCap > 0 -> taskStepCap
-            else -> maxSteps
-        }
+        val isTaskSession = invocationContext?.isTaskSession == true
+        val effectiveMaxSteps = 0 // No artificial step limit for tasks or conversations
         var cumulativePromptTokens = convUuidForLimits?.let {
             me.rerere.rikkahub.data.bot.TaskExecutionRegistry.tokensInFor(it)
         } ?: 0L
@@ -669,23 +842,12 @@ class GenerationLoop(
             val authCheck = invocationContext?.isToolAuthorized
             val toolsInternal = buildList {
                 Log.i(TAG, "generateInternal: build tools($assistant)")
-                if (assistant.enableMemory) {
-                    val memoryAssistantId = if (assistant.useGlobalMemory) {
-                        MemoryRepository.GLOBAL_MEMORY_ID
-                    } else {
-                        assistant.id.toString()
-                    }
-                    buildMemoryTools(
+                if (allowMemoryWriteTool) {
+                    buildAssistantMemoryTools(
                         json = json,
-                        onCreation = { content, category, pinned ->
-                            memoryRepo.addMemory(memoryAssistantId, content, category = category, pinned = pinned)
-                        },
-                        onUpdate = { id, content, category, pinned ->
-                            memoryRepo.updateContent(id, content, category = category, pinned = pinned)
-                        },
-                        onDelete = { id ->
-                            memoryRepo.deleteMemory(id)
-                        },
+                        assistant = assistant,
+                        repository = memoryRepo,
+                        isTaskWorker = false,
                         today = prefixSnapshot?.pinnedDate ?: LocalDate.now(),
                     ).let(this::addAll)
                 }
@@ -730,72 +892,100 @@ class GenerationLoop(
 
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
-                // Steer boundary: inject user messages that arrived while the turn was
-                // running so the model sees them on this next model call. Placed after
-                // the Pending-approval bail-out above so a waiting-for-approval turn
-                // doesn't consume the queue, and before generateInternal so steered
-                // content lands in the request we are about to send. (A message that
-                // arrives DURING the final generateInternal is intentionally not
-                // consumed here — ChatService's completion hook turns it into a
-                // follow-up generation instead.)
-                val steered = pendingSteerProvider?.invoke().orEmpty()
-                if (steered.isNotEmpty()) {
-                    // The steering queue carries messages, not authorization evidence.
-                    userIntent = ""
-                    messages = mergeSteeredMessages(messages, steered)
-                    emit(GenerationChunk.Messages(messages))
-                }
                 var mergedThisRound = false
                 try {
-                    onBeforeModelRequest()
-                    val requestModel = if (currentPermissionMode() == ChatPermissionMode.AUTO_REVIEW) {
-                        model.copy(tools = emptySet())
-                    } else {
-                        model
-                    }
-                    generateInternal(
-                        assistant = assistant,
-                        settings = settings,
-                        systemAddendum = systemAddendum,
-                        messages = messages,
-                        onMerged = {
-                            mergedThisRound = true
-                            messages = it
+                    messages = runTaskRetryableModelStep(
+                        initialMessages = messages,
+                        isTaskSession = isTaskSession,
+                        drainSteer = { pendingSteerProvider?.invoke().orEmpty() },
+                        onSteerInjected = { steeredMessages ->
+                            // The steering queue carries messages, not authorization evidence.
+                            userIntent = ""
+                            messages = steeredMessages
+                            emit(GenerationChunk.Messages(messages))
                         },
-                        onUpdateMessages = {
-                            messages = it.transforms(
-                                transformers = outputTransformers,
-                                context = context,
-                                model = model,
-                                assistant = assistant,
-                                settings = settings
-                            )
+                        onRollback = { baselineMessages, rollbackIds ->
+                            messages = baselineMessages
                             emit(
                                 GenerationChunk.Messages(
-                                    messages.visualTransforms(
+                                    messages = messages,
+                                    rollbackMessageIds = rollbackIds,
+                                )
+                            )
+                        },
+                        onRetryScheduled = { retryNumber, delayMs, failure ->
+                            processingStatus.value = retryStatusText(
+                                context = context,
+                                retryNumber = retryNumber.toLong(),
+                                maxRetries = TASK_GENERATION_MAX_RETRIES,
+                                failure = failure,
+                            )
+                            Log.w(
+                                TAG,
+                                "Task generation failed (attempt $retryNumber/$TASK_GENERATION_MAX_RETRIES); " +
+                                    "retrying in ${delayMs}ms (window=${TASK_GENERATION_RETRY_WINDOW_MS}ms)",
+                                failure,
+                            )
+                        },
+                        onRecovered = { clearRetryStatus(processingStatus) },
+                        attemptExecution = { requestMessages, _ ->
+                            mergedThisRound = false
+                            messages = requestMessages
+                            val requestModel = if (currentPermissionMode() == ChatPermissionMode.AUTO_REVIEW) {
+                                model.copy(tools = emptySet())
+                            } else {
+                                model
+                            }
+                            onBeforeModelRequest()
+                            generateInternal(
+                                assistant = assistant,
+                                settings = settings,
+                                systemAddendum = systemAddendum,
+                                overrideStableSystemPrompt = overrideStableSystemPrompt,
+                                messages = messages,
+                                onMerged = {
+                                    mergedThisRound = true
+                                    messages = it
+                                },
+                                onUpdateMessages = {
+                                    messages = it.transforms(
                                         transformers = outputTransformers,
                                         context = context,
                                         model = model,
                                         assistant = assistant,
                                         settings = settings
                                     )
-                                )
+                                    emit(
+                                        GenerationChunk.Messages(
+                                            messages.visualTransforms(
+                                                transformers = outputTransformers,
+                                                context = context,
+                                                model = model,
+                                                assistant = assistant,
+                                                settings = settings
+                                            )
+                                        )
+                                    )
+                                },
+                                transformers = inputTransformers,
+                                model = requestModel,
+                                providerImpl = providerImpl,
+                                provider = provider,
+                                tools = toolsInternal,
+                                memories = memories ?: emptyList(),
+                                stream = assistant.streamOutput,
+                                processingStatus = processingStatus,
+                                conversationSystemPrompt = conversationSystemPrompt,
+                                conversationId = conversationId,
+                                conversationModeInjectionIds = conversationModeInjectionIds,
+                                conversationLorebookIds = conversationLorebookIds,
+                                workspaceCwd = workspaceCwd,
+                                prefixSnapshot = prefixSnapshot,
+                                disableInnerStreamRetry = isTaskSession,
                             )
+                            messages
                         },
-                        transformers = inputTransformers,
-                        model = requestModel,
-                        providerImpl = providerImpl,
-                        provider = provider,
-                        tools = toolsInternal,
-                        memories = memories ?: emptyList(),
-                        stream = assistant.streamOutput,
-                        processingStatus = processingStatus,
-                        conversationSystemPrompt = conversationSystemPrompt,
-                        conversationId = conversationId,
-                        conversationModeInjectionIds = conversationModeInjectionIds,
-                        conversationLorebookIds = conversationLorebookIds,
-                        workspaceCwd = workspaceCwd,
-                        prefixSnapshot = prefixSnapshot,
+                        currentAttemptMessages = { messages },
                     )
                 } catch (t: Throwable) {
                     // CancellationException is honoured verbatim — stopGeneration has its
@@ -929,10 +1119,12 @@ class GenerationLoop(
                 } else {
                     null
                 }
+                val effectiveNeedsApproval = needsApproval ||
+                    (mode == ChatPermissionMode.MANUAL && tool.toolName in MANUAL_MODE_PROMPTED_WORKSPACE_TOOLS)
                 val allowed = if (review != null) {
                     review.action == ToolReviewAction.ALLOW
                 } else {
-                    !needsApproval || isToolAutoApproved(tool.toolName)
+                    !effectiveNeedsApproval || isToolAutoApproved(tool.toolName)
                 }
                 if (!allowed) return tool.awaitApprovalBeforeExecution()
                 approvedModes[tool.toolCallId] = mode
@@ -1390,6 +1582,7 @@ class GenerationLoop(
         assistant: Assistant,
         settings: Settings,
         systemAddendum: String? = null,
+        overrideStableSystemPrompt: String? = null,
         messages: List<UIMessage>,
         onMerged: (List<UIMessage>) -> Unit,
         onUpdateMessages: suspend (List<UIMessage>) -> Unit,
@@ -1407,18 +1600,32 @@ class GenerationLoop(
         conversationLorebookIds: Set<Uuid> = emptySet(),
         workspaceCwd: String? = null,
         prefixSnapshot: ConversationPrefixCache.Snapshot? = null,
+        disableInnerStreamRetry: Boolean = false,
     ) {
         val internalMessages = buildList {
-            // Conversation-level system prompt override (upstream): when the assistant
-            // allows it and the conversation supplies one, it replaces the assistant prompt.
-            val effectiveSystemPrompt =
-                if (assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()) {
+            // Stable system prompt: when a session provides a canonical stable blueprint
+            // (Main Bot / Task Worker / Memory Curator), use it directly as the stable prefix
+            // instead of burying it inside volatile systemAddendum.
+            val effectiveSystemPrompt = when {
+                !overrideStableSystemPrompt.isNullOrBlank() -> overrideStableSystemPrompt
+                assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank() ->
                     conversationSystemPrompt
-                } else {
-                    assistant.systemPrompt
-                }
-            val memoryPrompt = if (assistant.enableMemory) {
-                prefixSnapshot?.pinnedMemoryPrompt ?: buildMemoryPrompt(memories = memories).also {
+                else -> assistant.systemPrompt
+            }
+            // Fixed English Core Profile Memory sits at the tail of the STABLE system prompt.
+            // On-demand RAG memories are NEVER injected into the system prompt so prompt caching
+            // remains intact when the Main Bot writes or queries RAG memories.
+            val coreMemoryPrompt = if (assistant.enableMemory) {
+                prefixSnapshot?.pinnedMemoryPrompt ?: run {
+                    val rawCore = runCatching { coreMemoryStore?.snapshot()?.content }.getOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (rawCore.isNotEmpty()) {
+                        "<core_memory>\n$rawCore\n</core_memory>"
+                    } else {
+                        ""
+                    }
+                }.also {
                     prefixSnapshot?.pinnedMemoryPrompt = it
                 }
             } else ""
@@ -1428,15 +1635,15 @@ class GenerationLoop(
                 }
             } else ""
             val toolPrompts = tools.map { tool -> tool.systemPrompt(model, messages) }.filter { it.isNotBlank() }
-            // Split into stable (assistant + tools) and volatile (memory + recent chats +
-            // addendum) so prompt caching survives memory injection: the stable part is the
-            // cached prefix, the volatile part sits after it. See SystemPromptBuilder.
+            // Split into stable (assistant + tools + fixed English core memory at the tail)
+            // and volatile (recent chats + dynamic runtime state/addendum).
             val (stableSystem, volatileSystem) = systemPromptBuilder.buildSections(
                 assistantPrompt = effectiveSystemPrompt,
-                memoryPrompt = memoryPrompt,
+                memoryPrompt = "",
                 recentChatsPrompt = recentChatsPrompt,
                 toolPrompts = toolPrompts,
                 systemAddendum = systemAddendum,
+                coreMemoryPrompt = coreMemoryPrompt,
             )
             val systemParts = buildList {
                 if (stableSystem.isNotBlank()) add(UIMessagePart.Text(stableSystem))
@@ -1470,7 +1677,11 @@ class GenerationLoop(
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,
-            maxStreamRetries = if (settings.networkSetting.enableAutoRetry) settings.responseStreamMaxRetries else 0,
+            maxStreamRetries = if (!disableInnerStreamRetry && settings.networkSetting.enableAutoRetry) {
+                settings.responseStreamMaxRetries
+            } else {
+                0
+            },
             tools = tools,
             reasoningLevel = assistant.reasoningLevel,
             customHeaders = buildList {
@@ -1514,7 +1725,10 @@ class GenerationLoop(
                     // close after chunks arrived but none produced parseable parts is a permanent
                     // condition (unrecognized part shapes), not a transport hiccup, so it must not
                     // burn retries - log it and let the generation end normally with an empty reply.
-                    if (cause == null && shouldReportEmptyGenerationStream(receivedAnyChunk)) {
+                    if (cause == null &&
+                        (shouldReportEmptyGenerationStream(receivedAnyChunk) ||
+                            (disableInnerStreamRetry && !receivedMeaningfulOutput))
+                    ) {
                         throw IOException("Model stream closed without meaningful output")
                     }
                     if (cause == null && receivedAnyChunk && !receivedMeaningfulOutput) {
@@ -1583,6 +1797,12 @@ class GenerationLoop(
                         messages = internalMessages,
                         params = params,
                     )
+                }
+                // Inspect the incoming non-streaming result BEFORE merging onto historical
+                // assistant messages so prior executed tools or progress text cannot mask an
+                // empty reply on this step.
+                if (disableInnerStreamRetry && !hasMeaningfulAssistantOutput(result.message)) {
+                    throw IOException("Model returned empty response without meaningful output")
                 }
                 messages = messages.handleTextGenerationResult(result = result, model = model)
                 onUpdateMessages(messages)

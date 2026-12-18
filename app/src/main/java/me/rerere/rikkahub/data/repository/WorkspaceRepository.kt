@@ -407,14 +407,18 @@ class WorkspaceRepository(
             )
         }
         val linuxDir = manager.linuxDir(workspace.root)
-        val searchDirs = listOf("bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin")
+        val searchDirs = listOf("bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin", "root/.local/bin")
         val installed = mutableListOf<String>()
         val autoMissing = mutableListOf<String>()
         val manualMissing = mutableListOf<String>()
+        fun hasBinary(binName: String): Boolean = searchDirs.any { rel ->
+            val p = java.io.File(linuxDir, "$rel/$binName").toPath()
+            java.nio.file.Files.isSymbolicLink(p) ||
+                (java.nio.file.Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                    java.nio.file.Files.isExecutable(p))
+        }
         for (bin in CORE_PROBE_BINARIES) {
-            val found = searchDirs.any { rel ->
-                java.io.File(linuxDir, "$rel/$bin").exists()
-            }
+            val found = hasBinary(bin) || (bin == "fd" && hasBinary("fdfind"))
             if (found) {
                 installed += bin
             } else if (bin in MANUAL_ONLY_PROBE_BINARIES) {
@@ -432,42 +436,158 @@ class WorkspaceRepository(
     }
 
     /**
-     * P1-17: Non-destructively installs missing auto-installable core utilities inside an
-     * already-ready Alpine PRoot rootfs via `apk add`, preserving user packages and `/workspace`
-     * files, and honestly reporting any manual-only tools (such as `uv`).
+     * Non-destructively installs missing core utilities inside an already-ready PRoot rootfs,
+     * auto-detecting Alpine (`apk`) or Debian/Ubuntu (`apt-get`), preserving user packages
+     * and `/workspace` files.
      */
     suspend fun installMissingToolchain(id: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            val workspace = dao.getById(id) ?: error("Workspace not found: $id")
             val probe = probeCoreTools(id)
             if (!probe.rootfsReady) error("PRoot Linux 基础环境尚未安装")
-            val apkPackages = buildList {
-                if ("bash" in probe.missingTools) add("bash")
-                if ("rg" in probe.missingTools) add("ripgrep")
-                if ("fd" in probe.missingTools) add("fd")
-                if ("jq" in probe.missingTools) add("jq")
-                if ("git" in probe.missingTools) add("git")
-                if ("ssh" in probe.missingTools) add("openssh-client")
-                if ("curl" in probe.missingTools) add("curl")
-                if ("zip" in probe.missingTools) add("zip")
-                if ("node" in probe.missingTools) add("nodejs")
-                if ("python3" in probe.missingTools) add("python3")
+
+            val linuxDir = manager.linuxDir(workspace.root)
+            fun rootfsHas(rel: String): Boolean {
+                val p = java.io.File(linuxDir, rel).toPath()
+                return java.nio.file.Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
             }
-            if (apkPackages.isEmpty()) {
-                return@runCatching if (probe.manualOnlyMissingTools.isNotEmpty()) {
-                    "可自动补齐的核心工具均已就绪；以下工具需在终端手动安装：${probe.manualOnlyMissingTools.joinToString(", ")}"
+
+            // Re-run patcher with current DNS before package manager network calls
+            val dnsServers = context?.let { ctx ->
+                runCatching {
+                    val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+                    cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
+                        ?.mapNotNull { it.hostAddress?.substringBefore('%') }
+                        ?.filter { it.isNotBlank() }
+                        .orEmpty()
+                }.getOrDefault(emptyList())
+            }.orEmpty()
+            runCatching {
+                me.rerere.workspace.RootfsPatcher().patch(
+                    linuxDir,
+                    me.rerere.workspace.RootfsPatchOptions(nameservers = dnsServers),
+                )
+            }
+
+            val isAlpine = rootfsHas("sbin/apk") || rootfsHas("usr/bin/apk") || rootfsHas("etc/alpine-release")
+            val isDebianLike = rootfsHas("usr/bin/apt-get") || rootfsHas("bin/apt-get")
+
+            val missingAuto = probe.missingTools.filterNot { it in MANUAL_ONLY_PROBE_BINARIES }
+            val needsUv = "uv" in probe.missingTools
+            if (missingAuto.isEmpty() && !needsUv) {
+                return@runCatching "常用工具均已就绪"
+            }
+
+            if (missingAuto.isNotEmpty()) {
+                val installCmd: String
+                if (isAlpine) {
+                    val apkPackages = buildList {
+                        add("ca-certificates")
+                        if ("bash" in missingAuto) add("bash")
+                        if ("rg" in missingAuto) add("ripgrep")
+                        if ("fd" in missingAuto) add("fd")
+                        if ("jq" in missingAuto) add("jq")
+                        if ("git" in missingAuto) add("git")
+                        if ("ssh" in missingAuto) add("openssh-client")
+                        if ("curl" in missingAuto) add("curl")
+                        if ("zip" in missingAuto) add("zip")
+                        if ("node" in missingAuto) add("nodejs")
+                        if ("python3" in missingAuto) add("python3")
+                    }
+                    // Ensure community repo is uncommented before apk update, then install requested packages
+                    installCmd = buildString {
+                        append("if [ -f /etc/apk/repositories ]; then ")
+                        append("sed -i 's|^#\\(https\\?://.*/community\\)|\\1|' /etc/apk/repositories; ")
+                        append("fi && apk update && apk add --no-cache ")
+                        append(apkPackages.joinToString(" "))
+                    }
+                } else if (isDebianLike) {
+                    val aptPackages = buildList {
+                        add("ca-certificates")
+                        if ("bash" in missingAuto) add("bash")
+                        if ("rg" in missingAuto) add("ripgrep")
+                        if ("fd" in missingAuto) add("fd-find")
+                        if ("jq" in missingAuto) add("jq")
+                        if ("git" in missingAuto) add("git")
+                        if ("ssh" in missingAuto) add("openssh-client")
+                        if ("curl" in missingAuto) add("curl")
+                        if ("zip" in missingAuto) add("zip")
+                        if ("node" in missingAuto) add("nodejs")
+                        if ("python3" in missingAuto) add("python3")
+                    }
+                    installCmd = buildString {
+                        append("DEBIAN_FRONTEND=noninteractive apt-get update && ")
+                        append("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ")
+                        append(aptPackages.joinToString(" "))
+                        append(" && if command -v fdfind >/dev/null 2>&1 && ! command -v fd >/dev/null 2>&1; then ")
+                        append("mkdir -p /usr/local/bin && ln -sf \"\$(command -v fdfind)\" /usr/local/bin/fd; fi")
+                        append(" && apt-get clean")
+                    }
                 } else {
-                    "常用工具均已就绪"
+                    error("未检测到支持的包管理器（仅支持 Alpine apk 或 Debian/Ubuntu apt-get）")
+                }
+
+                val res = executeCommand(id = id, command = installCmd, cwd = "", timeoutMillis = 600_000L)
+                if (res.exitCode != 0) {
+                    error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(400)}")
                 }
             }
-            val cmd = "apk update && apk add --no-cache ${apkPackages.joinToString(" ")}"
-            val res = executeCommand(id = id, command = cmd, cwd = "", timeoutMillis = 240_000L)
-            if (res.exitCode != 0) {
-                error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(300)}")
+
+            // Install `uv` even when it is the ONLY missing utility; try official apk first on Alpine,
+            // then fall back to Astral's standalone installer when curl is present.
+            var uvErrorDetail: String? = null
+            if (needsUv) {
+                val uvCmd = if (isAlpine) {
+                    "((apk update >/dev/null 2>&1 || true) && apk add --no-cache uv) || " +
+                        "(command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh && " +
+                        "[ -x /root/.local/bin/uv ] && mkdir -p /usr/local/bin && ln -sf /root/.local/bin/uv /usr/local/bin/uv)"
+                } else {
+                    "command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh && " +
+                        "[ -x /root/.local/bin/uv ] && mkdir -p /usr/local/bin && ln -sf /root/.local/bin/uv /usr/local/bin/uv"
+                }
+                val uvRes = runCatching {
+                    executeCommand(id = id, command = uvCmd, cwd = "", timeoutMillis = 180_000L)
+                }.getOrNull()
+                if (uvRes == null || uvRes.exitCode != 0) {
+                    uvErrorDetail = uvRes?.stderr?.ifBlank { uvRes.stdout }?.take(200)
+                }
             }
-            val manualSuffix = if (probe.manualOnlyMissingTools.isNotEmpty()) {
-                "；另需手动安装：${probe.manualOnlyMissingTools.joinToString(", ")}"
-            } else ""
-            "已补齐工具：${apkPackages.joinToString(", ")}$manualSuffix"
+
+            // Verify actual command availability inside PRoot after installation (`command -v`)
+            // combined with filesystem probe, rather than trusting package-manager exit codes alone.
+            val verifyCmd = CORE_PROBE_BINARIES.joinToString("; ") { bin ->
+                if (bin == "fd") {
+                    "(command -v fd >/dev/null 2>&1 || command -v fdfind >/dev/null 2>&1) && echo OK:fd"
+                } else {
+                    "command -v $bin >/dev/null 2>&1 && echo OK:$bin"
+                }
+            }
+            val verifiedInShell = runCatching {
+                val vRes = executeCommand(id = id, command = verifyCmd, cwd = "", timeoutMillis = 30_000L)
+                vRes.stdout.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.startsWith("OK:") }
+                    .map { it.removePrefix("OK:") }
+                    .toSet()
+            }.getOrNull()
+
+            val afterProbe = probeCoreTools(id)
+            val effectiveInstalled = if (!verifiedInShell.isNullOrEmpty()) {
+                CORE_PROBE_BINARIES.filter { it in verifiedInShell }
+            } else {
+                afterProbe.installedTools
+            }
+            val stillMissing = CORE_PROBE_BINARIES.filterNot { it in effectiveInstalled }
+            val newlyInstalled = effectiveInstalled.filterNot { it in probe.installedTools }
+            if (newlyInstalled.isEmpty() && stillMissing.isNotEmpty()) {
+                val detail = uvErrorDetail?.let { "：$it" }.orEmpty()
+                error("工具预装未生效，仍缺少：${stillMissing.joinToString(", ")}$detail")
+            }
+            if (stillMissing.isEmpty()) {
+                "常用工具已全部就绪（新增：${newlyInstalled.joinToString(", ")}）"
+            } else {
+                "部分完成：已安装 ${newlyInstalled.joinToString(", ")}；仍缺少：${stillMissing.joinToString(", ")}"
+            }
         }
     }
 
@@ -825,7 +945,12 @@ class WorkspaceRepository(
             val launched = checkNotNull(tracked) { "Foreground command failed to initialize" }
             // runInterruptible 让协程取消转化为线程中断，从而打断阻塞的 Process.waitFor 并杀掉进程
             runInterruptible(Dispatchers.IO) {
-                launched.process.readResult(timeoutMillis, stdin)
+                launched.process.readResult(
+                    timeoutMillis = timeoutMillis,
+                    stdin = stdin,
+                    maxStdoutBytes = me.rerere.rikkahub.data.preferences.TermuxRuntime.maxStdoutBytes,
+                    maxStderrBytes = me.rerere.rikkahub.data.preferences.TermuxRuntime.maxStderrBytes,
+                )
             }
         } finally {
             val launched = tracked

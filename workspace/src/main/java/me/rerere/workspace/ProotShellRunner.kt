@@ -2,6 +2,8 @@ package me.rerere.workspace
 
 import android.util.Log
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 data class WorkspaceBindMount(
     val source: File,
@@ -142,8 +144,10 @@ class ProotShellRunner(
         proot: File,
     ): List<String> {
         val command = prootPrefix(context, proot)
+        val envBin = resolveEnvBinary(context.linuxDir)
+        val shellSpec = resolveShellSpec(context.linuxDir)
         command += listOf(
-            "/usr/bin/env",
+            envBin,
             "-i",
             "HOME=/root",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -154,10 +158,10 @@ class ProotShellRunner(
             "CI=true",
             "NO_COLOR=1",
             "PAGER=cat",
-            "/bin/bash",
-            "-l",
-            "-c",
-            // 命令通过位置参数传入, 避免任何转义; eval "$2" 对命令文本只求值一次, 等价于 bash -c "$cmd"
+        )
+        command += shellSpec
+        command += listOf(
+            // 命令通过位置参数传入, 避免任何转义; eval "$2" 对命令文本只求值一次, 等价于 sh/bash -c "$cmd"
             "cd -- \"\$1\" && eval \"\$2\"",
             "rikkahub",
             context.prootCwd(),
@@ -166,7 +170,7 @@ class ProotShellRunner(
         return command
     }
 
-    /** Structured argv: proot flags + `/usr/bin/env -i` base vars + user env, then the command itself. */
+    /** Structured argv: proot flags + `env -i` base vars + user env, then the command itself. */
     private fun buildStructuredCommand(
         context: WorkspaceShellContext,
         proot: File,
@@ -174,7 +178,7 @@ class ProotShellRunner(
         extraEnv: Map<String, String>,
     ): List<String> {
         val command = prootPrefix(context, proot)
-        command += "/usr/bin/env"
+        command += resolveEnvBinary(context.linuxDir)
         command += "-i"
         command += "HOME=/root"
         command += "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -236,7 +240,28 @@ class ProotShellRunner(
     }
 
     private fun File.hasUsableRootfs(): Boolean =
-        isDirectory && File(this, "bin/sh").isFile
+        isDirectory && hasUsableRootfsDir(this)
+
+    private fun resolveEnvBinary(linuxDir: File): String = when {
+        hasRootfsEntry(linuxDir, "usr/bin/env") -> "/usr/bin/env"
+        hasRootfsEntry(linuxDir, "bin/env") -> "/bin/env"
+        else -> "/usr/bin/env"
+    }
+
+    /**
+     * Prefer `/bin/bash -l -c` when bash is installed, falling back to `/bin/sh -c` for minimal
+     * rootfs images (such as Alpine minirootfs before `bash` is installed).
+     */
+    internal fun resolveShellSpec(linuxDir: File): List<String> = when {
+        hasRootfsEntry(linuxDir, "bin/bash") -> listOf("/bin/bash", "-l", "-c")
+        hasRootfsEntry(linuxDir, "usr/bin/bash") -> listOf("/usr/bin/bash", "-l", "-c")
+        else -> listOf("/bin/sh", "-c")
+    }
+
+    private fun hasRootfsEntry(linuxDir: File, relativePath: String): Boolean {
+        val p = File(linuxDir, relativePath).toPath()
+        return Files.exists(p, LinkOption.NOFOLLOW_LINKS)
+    }
 
     private companion object {
         private const val TAG = "ProotShellRunner"

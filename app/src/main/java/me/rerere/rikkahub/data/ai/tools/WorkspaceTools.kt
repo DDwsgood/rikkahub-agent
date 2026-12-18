@@ -24,6 +24,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.WorkspacePublicExport
+import me.rerere.rikkahub.data.preferences.TermuxRuntime
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.workspace.WorkspaceCommandResult
@@ -33,11 +34,15 @@ import me.rerere.workspace.WorkspaceTreeResult
 import org.koin.java.KoinJavaComponent.getKoin
 import java.io.ByteArrayOutputStream
 
-private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
 private const val MAX_WORKSPACE_BATCH_ITEMS = 25
 private const val MAX_WORKSPACE_READ_CONCURRENCY = 8
 
+/**
+ * Default risk classification for workspace tools. All workspace tools are governed uniformly
+ * by the 3-tier permission system (MANUAL / AUTO_REVIEW / FULL_ACCESS + global Always Allow +
+ * HARDLINE) rather than per-workspace independent approval switches.
+ */
 val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_read_file" to false,
     "workspace_write_file" to false,
@@ -48,8 +53,8 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_shell" to true,
 )
 
-fun resolveWorkspaceToolApproval(name: String, overrides: Map<String, Boolean>): Boolean =
-    overrides[name] ?: WorkspaceToolDefaultApprovals[name] ?: false
+fun resolveWorkspaceToolApproval(name: String, overrides: Map<String, Boolean> = emptyMap()): Boolean =
+    WorkspaceToolDefaultApprovals[name] ?: false
 
 suspend fun createWorkspaceTools(
     workspaceId: String?,
@@ -57,8 +62,7 @@ suspend fun createWorkspaceTools(
     cwd: String? = null,
 ): List<Tool> {
     if (workspaceId.isNullOrBlank()) return emptyList()
-    val approvalOverrides = workspaceRepository.getById(workspaceId)?.toolApprovalOverrides().orEmpty()
-    fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides)
+    fun needsApproval(name: String) = resolveWorkspaceToolApproval(name)
 
     val shellCwd = cwd?.removePrefix("/workspace/")?.removePrefix("/workspace")
 
@@ -109,6 +113,9 @@ private fun createReadFileTool(
         val obj = input.jsonObject
         val batchPaths = obj.stringList("paths")
         if (batchPaths != null) {
+            require(obj.string("path").isNullOrBlank()) {
+                "Pass either 'path' or 'paths', not both"
+            }
             require(batchPaths.isNotEmpty()) { "paths must not be empty" }
             require(batchPaths.size <= MAX_WORKSPACE_BATCH_ITEMS) {
                 "paths supports at most $MAX_WORKSPACE_BATCH_ITEMS files per call"
@@ -246,6 +253,9 @@ private fun createWriteFileTool(
         val params = input.jsonObject
         val batchFiles = params["files"] as? JsonArray
         if (batchFiles != null) {
+            require(params.string("path").isNullOrBlank()) {
+                "Pass either 'path' or 'files', not both"
+            }
             require(batchFiles.isNotEmpty()) { "files must not be empty" }
             require(batchFiles.size <= MAX_WORKSPACE_BATCH_ITEMS) {
                 "files supports at most $MAX_WORKSPACE_BATCH_ITEMS items per call"
@@ -545,7 +555,7 @@ private fun createShellTool(
                     put("type", "integer")
                     put(
                         "description",
-                        "Foreground command timeout in seconds. Defaults to 30, max $SHELL_TIMEOUT_MAX_SECONDS. Ignored when background=true."
+                        "Foreground command timeout in seconds. Defaults to the configured shell timeout in Workspace & Environment settings. Ignored when background=true."
                     )
                 })
                 put("background", buildJsonObject {
@@ -586,10 +596,13 @@ private fun createShellTool(
                 )
             )
         } else {
+            val configuredDefaultMs = TermuxRuntime.commandTimeoutMs.coerceAtLeast(1_000L)
             val timeoutMillis = params.string("timeout")?.toLongOrNull()
-                ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
-                ?.times(1_000L)
-                ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
+                ?.takeIf { it > 0L }
+                ?.let { sec ->
+                    me.rerere.rikkahub.data.preferences.TermuxDefaults.clampCommandTimeoutMs(sec * 1_000L)
+                }
+                ?: configuredDefaultMs
             val result = workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
             listOf(
                 UIMessagePart.Text(
@@ -773,6 +786,9 @@ private fun createExportToDownloadsTool(
         val obj = input.jsonObject
         val batchPaths = obj.stringList("paths")
         if (batchPaths != null) {
+            require(obj.string("path").isNullOrBlank()) {
+                "Pass either 'path' or 'paths', not both"
+            }
             require(batchPaths.isNotEmpty()) { "paths must not be empty" }
             require(batchPaths.size <= MAX_WORKSPACE_BATCH_ITEMS) {
                 "paths supports at most $MAX_WORKSPACE_BATCH_ITEMS files per call"
@@ -833,36 +849,98 @@ private fun JsonObject.stringList(name: String): List<String>? {
     return arr.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf { s -> s.isNotBlank() } }
 }
 
-private fun kotlinx.serialization.json.JsonElement.anyWritePathOutsideWritableRoots(): Boolean =
-    runCatching {
-        val obj = jsonObject
-        val files = obj["files"] as? JsonArray
-        if (files != null) {
-            files.any { elem ->
-                val p = (elem as? JsonObject)?.absolutePath("path") ?: return@any true
-                p.isOutsideWritableRoots()
+/**
+ * Single authoritative target-path resolver shared between execution checks and
+ * [me.rerere.rikkahub.data.ai.approval.AutoApprovalPolicy].
+ *
+ * Returns `null` when arguments are missing, malformed, or ambiguously mix conflicting singular
+ * and batch parameters (`path` + `paths` on read, or `path` + `files` on write) so approval
+ * never fast-paths a call whose inspected path could diverge from the executed target(s).
+ * For `workspace_edit_file`, top-level `path` is a valid default inherited by edit items that
+ * omit `path`; every item's effective path is returned.
+ */
+internal fun resolveWorkspaceToolTargetPaths(
+    toolName: String,
+    args: JsonObject,
+): List<String>? = runCatching {
+    when (toolName) {
+        "workspace_read_file" -> {
+            val single = args.string("path")?.takeIf { it.isNotBlank() }
+            val batchRaw = args["paths"]
+            if (batchRaw != null) {
+                if (single != null) return@runCatching null // conflicting singular + batch
+                val arr = batchRaw as? JsonArray ?: return@runCatching null
+                if (arr.isEmpty()) return@runCatching null
+                arr.map { elem ->
+                    val raw = (elem as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                        ?: return@runCatching null
+                    WorkspacePublicExport.normalizeRootfsPath(raw)
+                }
+            } else {
+                val raw = single ?: return@runCatching null
+                listOf(WorkspacePublicExport.normalizeRootfsPath(raw))
             }
-        } else {
-            obj.absolutePath("path").isOutsideWritableRoots()
         }
-    }.getOrDefault(true)
 
-private fun kotlinx.serialization.json.JsonElement.anyEditPathOutsideWritableRoots(): Boolean =
-    runCatching {
-        val obj = jsonObject
-        val edits = obj["edits"] as? JsonArray
-        if (edits != null) {
-            val defaultPath = obj.string("path")?.let { WorkspacePublicExport.normalizeRootfsPath(it) }
-            edits.any { elem ->
-                val p = (elem as? JsonObject)?.string("path")?.let { WorkspacePublicExport.normalizeRootfsPath(it) }
-                    ?: defaultPath
-                    ?: return@any true
-                p.isOutsideWritableRoots()
+        "workspace_write_file" -> {
+            val single = args.string("path")?.takeIf { it.isNotBlank() }
+            val filesRaw = args["files"]
+            if (filesRaw != null) {
+                if (single != null) return@runCatching null // conflicting singular + batch
+                val arr = filesRaw as? JsonArray ?: return@runCatching null
+                if (arr.isEmpty()) return@runCatching null
+                arr.map { elem ->
+                    val obj = elem as? JsonObject ?: return@runCatching null
+                    val raw = obj.string("path")?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                    WorkspacePublicExport.normalizeRootfsPath(raw)
+                }
+            } else {
+                val raw = single ?: return@runCatching null
+                listOf(WorkspacePublicExport.normalizeRootfsPath(raw))
             }
-        } else {
-            obj.absolutePath("path").isOutsideWritableRoots()
         }
-    }.getOrDefault(true)
+
+        "workspace_edit_file" -> {
+            val defaultPath = args.string("path")?.takeIf { it.isNotBlank() }?.let {
+                WorkspacePublicExport.normalizeRootfsPath(it)
+            }
+            val editsRaw = args["edits"]
+            if (editsRaw != null) {
+                val arr = editsRaw as? JsonArray ?: return@runCatching null
+                if (arr.isEmpty()) return@runCatching null
+                arr.map { elem ->
+                    val obj = elem as? JsonObject ?: return@runCatching null
+                    val itemPath = obj.string("path")?.takeIf { it.isNotBlank() }?.let {
+                        WorkspacePublicExport.normalizeRootfsPath(it)
+                    } ?: defaultPath ?: return@runCatching null
+                    itemPath
+                }
+            } else {
+                val raw = defaultPath ?: return@runCatching null
+                listOf(raw)
+            }
+        }
+
+        "workspace_create_folder", "workspace_read_folder" -> {
+            val raw = args.string("path")?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            listOf(WorkspacePublicExport.normalizeRootfsPath(raw))
+        }
+
+        else -> null
+    }
+}.getOrNull()
+
+private fun kotlinx.serialization.json.JsonElement.anyWritePathOutsideWritableRoots(): Boolean {
+    val obj = this as? JsonObject ?: return true
+    val targets = resolveWorkspaceToolTargetPaths("workspace_write_file", obj) ?: return true
+    return targets.any { it.isOutsideWritableRoots() }
+}
+
+private fun kotlinx.serialization.json.JsonElement.anyEditPathOutsideWritableRoots(): Boolean {
+    val obj = this as? JsonObject ?: return true
+    val targets = resolveWorkspaceToolTargetPaths("workspace_edit_file", obj) ?: return true
+    return targets.any { it.isOutsideWritableRoots() }
+}
 
 private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
     val raw = string(name) ?: error("$name is required")

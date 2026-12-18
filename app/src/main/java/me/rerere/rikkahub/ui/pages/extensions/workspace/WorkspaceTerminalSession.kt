@@ -157,8 +157,22 @@ internal fun createWorkspaceTerminalSession(
             args += path
         }
     }
+    val hasBinBash = Files.exists(File(linuxDir, "bin/bash").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    val hasUsrBinBash = Files.exists(File(linuxDir, "usr/bin/bash").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    val interactiveShell = when {
+        hasBinBash -> "/bin/bash"
+        hasUsrBinBash -> "/usr/bin/bash"
+        else -> "/bin/sh"
+    }
+    val envBin = if (Files.exists(File(linuxDir, "usr/bin/env").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        "/usr/bin/env"
+    } else if (Files.exists(File(linuxDir, "bin/env").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        "/bin/env"
+    } else {
+        "/usr/bin/env"
+    }
     args += listOf(
-        "/usr/bin/env",
+        envBin,
         "-i",
         "HOME=/root",
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -166,8 +180,8 @@ internal fun createWorkspaceTerminalSession(
         "LANG=C.UTF-8",
         "LC_ALL=C.UTF-8",
         "USER=root",
-        "SHELL=/bin/bash",
-        "/bin/bash",
+        "SHELL=$interactiveShell",
+        interactiveShell,
     )
 
     val env = mutableListOf(

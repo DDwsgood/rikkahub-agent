@@ -12,7 +12,9 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.service.CronJobScheduler
 import me.rerere.rikkahub.subagent.SubAgentProfile
 import me.rerere.rikkahub.subagent.TaskTemplate
 
@@ -36,12 +38,16 @@ class BotLegacyMigrator internal constructor(
     private val memoryRepo: MemoryRepository,
     private val ensureMainBotConversationRow: suspend (botName: String) -> Unit,
     private val taskSessionRepo: TaskSessionRepository,
+    private val scheduledJobRepo: ScheduledJobRepository? = null,
+    private val cronJobScheduler: CronJobScheduler? = null,
 ) {
     constructor(
         settingsStore: SettingsStore,
         memoryRepo: MemoryRepository,
         conversationRepo: ConversationRepository,
         taskSessionRepo: TaskSessionRepository,
+        scheduledJobRepo: ScheduledJobRepository? = null,
+        cronJobScheduler: CronJobScheduler? = null,
     ) : this(
         readSettings = { settingsStore.awaitLoadedSettings() },
         updateSettings = { fn -> settingsStore.update(fn) },
@@ -50,6 +56,8 @@ class BotLegacyMigrator internal constructor(
             ensureConversationRow(conversationRepo, botName)
         },
         taskSessionRepo = taskSessionRepo,
+        scheduledJobRepo = scheduledJobRepo,
+        cronJobScheduler = cronJobScheduler,
     )
 
     private val migrationMutex = Mutex()
@@ -117,6 +125,52 @@ class BotLegacyMigrator internal constructor(
                     updatedAtMs = now,
                 )
             )
+        }
+
+        // Idempotently seed the built-in periodic Memory Curation scheduled job (cannot be deleted;
+        // user can adjust interval, edit prompt, or disable it like any normal scheduled job).
+        ensureSystemMemoryCurationJob()
+    }
+
+    private suspend fun ensureSystemMemoryCurationJob() {
+        val repo = scheduledJobRepo ?: return
+        runCatching {
+            val now = System.currentTimeMillis()
+            val existing = repo.getById(SYSTEM_MEMORY_CURATION_JOB_ID)
+            if (existing == null) {
+                val defaultJob = MemoryCurationPrompts.buildDefaultScheduledJob(
+                    assistantId = DEFAULT_ASSISTANT_ID.toString(),
+                    nowMs = now,
+                )
+                repo.upsert(defaultJob)
+                cronJobScheduler?.schedule(defaultJob)
+                return
+            }
+            val repairedExpr = repairLegacyMemoryCurationCronExpression(existing.cronExpression)
+            val currentNextIfEnabled = CronJobScheduler.nextRunMs(existing.copy(enabled = true), now)
+            if (repairedExpr != null || currentNextIfEnabled == null) {
+                // Repair malformed unitless `@every <seconds>` persisted by earlier builds while
+                // preserving the user's `enabled` toggle, custom prompt, and run history.
+                val fixedCron = repairedExpr ?: DEFAULT_MEMORY_CURATION_CRON
+                val repairedBase = existing.copy(
+                    cronExpression = fixedCron,
+                    nextRunAtMs = null,
+                )
+                val repairedNext = if (repairedBase.enabled) {
+                    CronJobScheduler.nextRunMs(repairedBase, now)
+                } else {
+                    null
+                }
+                val repaired = repairedBase.copy(nextRunAtMs = repairedNext)
+                repo.upsert(repaired)
+                if (repaired.enabled) {
+                    cronJobScheduler?.schedule(repaired)
+                }
+            } else if (existing.enabled && existing.nextRunAtMs == null) {
+                cronJobScheduler?.schedule(existing)
+            }
+        }.onFailure { err ->
+            logSafe { Log.w(MIGRATOR_TAG, "ensureSystemMemoryCurationJob failed", err) }
         }
     }
 

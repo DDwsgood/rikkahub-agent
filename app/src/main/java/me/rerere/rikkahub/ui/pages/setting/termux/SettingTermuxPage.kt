@@ -231,33 +231,10 @@ fun SettingTermuxPage(
                 )
             }
 
-            // Section 2: Timeouts
+            // Section 2: Timeouts (general shell timeout moved to Workspace & Environment; max tool steps removed)
             CardGroup(
                 title = { Text(stringResource(R.string.setting_termux_section_timeouts)) },
             ) {
-                item(
-                    headlineContent = { Text(stringResource(R.string.setting_termux_command_timeout)) },
-                    supportingContent = { Text(stringResource(R.string.setting_termux_command_timeout_desc)) },
-                    trailingContent = {
-                        TimeoutInput(
-                            currentValue = config.commandTimeoutMs / 1_000L,
-                            unitLabel = stringResource(R.string.setting_termux_unit_seconds),
-                            onCommit = vm::setCommandTimeoutSeconds,
-                        )
-                    },
-                )
-                item(
-                    headlineContent = { Text(stringResource(R.string.setting_termux_max_tool_steps)) },
-                    supportingContent = { Text(stringResource(R.string.setting_termux_max_tool_steps_desc)) },
-                    trailingContent = {
-                        TimeoutInput(
-                            currentValue = config.maxToolSteps.toLong(),
-                            unitLabel = stringResource(R.string.setting_termux_unit_steps),
-                            maxDigits = 10,
-                            onCommit = vm::setMaxToolSteps,
-                        )
-                    },
-                )
                 item(
                     headlineContent = { Text(stringResource(R.string.setting_termux_verify_timeout)) },
                     supportingContent = { Text(stringResource(R.string.setting_termux_verify_timeout_desc)) },
@@ -271,7 +248,7 @@ fun SettingTermuxPage(
                 )
             }
 
-            // Section 3: Defaults & limits
+            // Section 3: Termux-specific defaults
             CardGroup(
                 title = { Text(stringResource(R.string.setting_termux_section_defaults)) },
             ) {
@@ -281,28 +258,6 @@ fun SettingTermuxPage(
                         WorkingDirInput(
                             currentValue = config.defaultWorkingDir,
                             onCommit = vm::setDefaultWorkingDir,
-                        )
-                    },
-                )
-                item(
-                    headlineContent = { Text(stringResource(R.string.setting_termux_max_stdout)) },
-                    supportingContent = { Text(stringResource(R.string.setting_termux_max_stdout_desc)) },
-                    trailingContent = {
-                        TimeoutInput(
-                            currentValue = config.maxStdoutBytes.toLong(),
-                            unitLabel = stringResource(R.string.setting_termux_unit_bytes),
-                            onCommit = { vm.setMaxStdoutBytes(it.toInt()) },
-                        )
-                    },
-                )
-                item(
-                    headlineContent = { Text(stringResource(R.string.setting_termux_max_stderr)) },
-                    supportingContent = { Text(stringResource(R.string.setting_termux_max_stderr_desc)) },
-                    trailingContent = {
-                        TimeoutInput(
-                            currentValue = config.maxStderrBytes.toLong(),
-                            unitLabel = stringResource(R.string.setting_termux_unit_bytes),
-                            onCommit = { vm.setMaxStderrBytes(it.toInt()) },
                         )
                     },
                 )

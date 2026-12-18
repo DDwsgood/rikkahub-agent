@@ -183,19 +183,6 @@ fun SettingBrowserPage(
                         )
                     },
                 )
-                // Single-task timeout — editable, expressed in minutes. Clamped to
-                // 1 min..60 min in BrowserPreferences before persist.
-                item(
-                    headlineContent = { Text(stringResource(R.string.setting_browser_single_task_timeout)) },
-                    supportingContent = { Text(stringResource(R.string.setting_browser_single_task_timeout_desc)) },
-                    trailingContent = {
-                        TimeoutInput(
-                            currentValue = singleTaskTimeoutMs / 60_000L,
-                            unitLabel = stringResource(R.string.setting_browser_single_task_timeout_unit),
-                            onCommit = vm::setSingleTaskTimeoutMinutes,
-                        )
-                    },
-                )
             }
         }
     }

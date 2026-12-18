@@ -206,39 +206,6 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
             contentPadding = innerPadding + PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            item(key = "baselineInfo") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(HugeIcons.GlobalSearch, contentDescription = null)
-                            Text(
-                                text = stringResource(R.string.setting_cap_baseline_title),
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.setting_cap_baseline_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
-                        )
-                    }
-                }
-            }
-
             item(key = "capabilityPacks") {
                 CardGroup(
                     title = {

@@ -28,6 +28,7 @@ import me.rerere.rikkahub.data.agentrun.FakeAgentRunDao
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
+import me.rerere.rikkahub.data.ai.tools.buildAssistantMemoryTools
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
@@ -967,6 +968,48 @@ class TaskEngineAndEscalationTest {
             rows.entries.removeIf { it.value.taskConversationId == taskConversationId }
             publish()
         }
+    }
+
+    @Test
+    fun `memory tools never edit delete or recall another library by ID`() = runBlocking {
+        val repo = MemoryRepository(FakeMemoryDao())
+        val local = Assistant(useGlobalMemory = false)
+        val shared = local.copy(useGlobalMemory = true)
+        val own = repo.addMemory(local.id.toString(), "local note", pinned = true)
+        val other = repo.addMemory(Uuid.random().toString(), "other note")
+        val global = repo.addMemory(MemoryRepository.GLOBAL_MEMORY_ID, "shared note")
+        val version = repo.currentVersion()
+        suspend fun mutate(assistant: Assistant, action: String, id: Int) {
+            val tool = buildAssistantMemoryTools(Json, assistant, repo, isTaskWorker = false).single()
+            tool.execute(buildJsonObject {
+                put("action", action)
+                put("id", id)
+                put("content", "edited")
+            })
+        }
+        for ((assistant, id) in listOf(local to other.id, local to global.id, shared to own.id)) {
+            for (action in listOf("edit", "delete")) {
+                val error = runCatching { mutate(assistant, action, id) }.exceptionOrNull()
+                assertEquals("Memory record #$id not found", error?.message)
+            }
+        }
+        assertEquals(version, repo.currentVersion())
+        assertEquals(listOf(global), repo.getGlobalMemories())
+        assertEquals(listOf(own), repo.getMemoriesOfAssistant(local.id.toString()))
+        val recall = buildAssistantMemoryTools(Json, local, repo, isTaskWorker = true).single()
+        assertEquals("memory_recall", recall.name)
+        val text = (recall.execute(buildJsonObject {}).single() as UIMessagePart.Text).text
+        assertTrue(text.contains("local note"))
+        assertFalse(text.contains("shared note") || text.contains("other note"))
+        assertTrue(buildAssistantMemoryTools(Json, local.copy(enableMemory = false), repo, true).isEmpty())
+
+        mutate(local, "edit", own.id)
+        val edited = repo.getMemoriesOfAssistant(local.id.toString()).single()
+        assertEquals("edited", edited.content)
+        assertTrue(edited.pinned)
+        mutate(local, "delete", own.id)
+        assertTrue(repo.getMemoriesOfAssistant(local.id.toString()).isEmpty())
+        assertEquals(listOf(global), repo.getGlobalMemories())
     }
 
     private class FakeMemoryDao : MemoryDAO {

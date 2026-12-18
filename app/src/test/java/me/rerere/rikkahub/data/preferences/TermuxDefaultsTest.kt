@@ -132,8 +132,8 @@ class TermuxDefaultsTest {
     }
 
     @Test
-    fun maxToolSteps_defaultIs500() {
-        assertEquals(500, TermuxDefaults.DEFAULT_MAX_TOOL_STEPS)
+    fun maxToolSteps_defaultIsZeroUnlimited() {
+        assertEquals(0, TermuxDefaults.DEFAULT_MAX_TOOL_STEPS)
     }
 
     @Test

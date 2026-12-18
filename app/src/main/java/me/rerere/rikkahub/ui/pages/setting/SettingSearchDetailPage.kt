@@ -3,6 +3,8 @@ package me.rerere.rikkahub.ui.pages.setting
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.View
+import me.rerere.hugeicons.stroke.ViewOff
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -41,6 +43,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
@@ -179,6 +183,9 @@ internal fun SearchServiceOptionsEditor(
     options: SearchServiceOptions,
     onUpdateOptions: (SearchServiceOptions) -> Unit
 ) {
+    // Key by provider UUID so switching between two instances of the same provider type
+    // (or deleting the current provider) always resets SecretOutlinedTextField visibility to masked.
+    androidx.compose.runtime.key(options.id) {
     when (options) {
         is SearchServiceOptions.TavilyOptions -> {
             TavilyOptions(options) { onUpdateOptions(it) }
@@ -239,6 +246,7 @@ internal fun SearchServiceOptionsEditor(
         is SearchServiceOptions.CustomJsOptions -> {
             CustomJsOptions(options) { onUpdateOptions(it) }
         }
+    }
     }
 }
 
@@ -364,6 +372,33 @@ internal fun SearchTestSection(
 }
 
 @Composable
+private fun SecretOutlinedTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        singleLine = true,
+        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            IconButton(onClick = { visible = !visible }) {
+                Icon(
+                    imageVector = if (visible) HugeIcons.ViewOff else HugeIcons.View,
+                    contentDescription = stringResource(
+                        if (visible) R.string.accessibility_hide_password
+                        else R.string.accessibility_show_password
+                    ),
+                )
+            }
+        },
+    )
+}
+
+@Composable
 internal fun TavilyOptions(
     options: SearchServiceOptions.TavilyOptions,
     onUpdateOptions: (SearchServiceOptions.TavilyOptions) -> Unit
@@ -373,12 +408,11 @@ internal fun TavilyOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -416,12 +450,11 @@ internal fun ExaOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -436,12 +469,11 @@ internal fun ZhipuOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -452,10 +484,9 @@ internal fun DoubaoOptions(
     onUpdateOptions: (SearchServiceOptions.DoubaoOptions) -> Unit
 ) {
     FormItem(label = { Text(stringResource(R.string.search_detail_api_key)) }) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = { onUpdateOptions(options.copy(apiKey = it)) },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -541,12 +572,11 @@ internal fun SearXNGOptions(
             Text(stringResource(R.string.search_detail_password))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.password,
             onValueChange = {
                 onUpdateOptions(options.copy(password = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -561,12 +591,11 @@ internal fun SearchLinkUpOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -604,12 +633,11 @@ internal fun BraveOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -624,12 +652,11 @@ internal fun SerperOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -644,12 +671,11 @@ internal fun KimiOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -684,12 +710,11 @@ internal fun MetasoOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -704,12 +729,11 @@ internal fun OllamaOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -724,12 +748,11 @@ internal fun PerplexityOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -774,12 +797,11 @@ internal fun FirecrawlOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -794,12 +816,11 @@ internal fun JinaOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -848,12 +869,11 @@ internal fun BochaOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -885,12 +905,11 @@ internal fun RikkaHubOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -928,12 +947,11 @@ internal fun TinyfishOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 }
@@ -948,12 +966,11 @@ internal fun GrokOptions(
             Text(stringResource(R.string.search_detail_api_key))
         }
     ) {
-        OutlinedTextField(
+        SecretOutlinedTextField(
             value = options.apiKey,
             onValueChange = {
                 onUpdateOptions(options.copy(apiKey = it))
             },
-            modifier = Modifier.fillMaxWidth()
         )
     }
 

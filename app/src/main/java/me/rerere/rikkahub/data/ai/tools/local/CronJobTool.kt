@@ -327,6 +327,14 @@ fun deleteJobTool(
     execute = { input ->
         val id = input.jsonObject["id"]?.jsonPrimitive?.contentOrNull
             ?: return@Tool textPart(errEnvelope("missing_id", "id is required"))
+        if (me.rerere.rikkahub.data.bot.isSystemProtectedScheduledJob(id)) {
+            return@Tool textPart(
+                errEnvelope(
+                    "protected_system_job",
+                    "System job '$id' cannot be deleted. You can adjust its interval/prompt or pause/disable it instead.",
+                )
+            )
+        }
         scheduler.cancel(id)
         runRepo.deleteAllForJob(id)
         repo.deleteById(id)

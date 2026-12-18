@@ -22,6 +22,8 @@ data class CompactedMessageView(
      * strictly refuses to overwrite any message in this set so authoritative Room history stays intact.
      */
     val microCompactedMessageIds: Set<Uuid> = emptySet(),
+    /** True only for [ContextCompactionView.buildForRange] explicit historical-node regeneration. */
+    val isRangeRegeneration: Boolean = false,
 ) {
     /** True only when [compaction] carries a promoted non-blank summary prepended to [messages]. */
     val hasActiveSummary: Boolean
@@ -118,6 +120,7 @@ object ContextCompactionView {
                 listOf(summaryMessage(activeCompaction)) +
                     conversation.currentMessages.subList(view.rawTailStartIndex, endExclusive),
             ),
+            isRangeRegeneration = true,
         )
     }
 
@@ -164,7 +167,13 @@ object ContextCompactionView {
                 }
             } else if (index >= inputSize) {
                 val boundaryNodeIndex = view.rawTailStartIndex + index - summaryOffset
-                if (boundaryNodeIndex <= nodes.lastIndex) {
+                // For explicit historical regeneration (`isRangeRegeneration`), attach as a new
+                // variant on the targeted boundary node. For normal tail generation, never merge
+                // an ASSISTANT message as an alternate variant inside a concurrent USER steer node.
+                val canAttachVariant = boundaryNodeIndex <= nodes.lastIndex &&
+                    (view.isRangeRegeneration ||
+                        nodes[boundaryNodeIndex].messages.firstOrNull()?.role == message.role)
+                if (canAttachVariant) {
                     val node = nodes[boundaryNodeIndex]
                     val newMessages = node.messages + message
                     nodes[boundaryNodeIndex] = node.copy(
@@ -180,6 +189,32 @@ object ContextCompactionView {
         }
 
         return conversation.copy(messageNodes = nodes)
+    }
+
+    /**
+     * Removes failed-attempt messages identified by [messageIds] from [conversation] before a
+     * generation retry. Drops any node that becomes empty while leaving all other messages
+     * (including concurrent user steer messages appended during the failed attempt) untouched.
+     */
+    fun rollbackMessageIds(
+        conversation: Conversation,
+        messageIds: Set<Uuid>,
+    ): Conversation {
+        if (messageIds.isEmpty()) return conversation
+        val cleanedNodes = conversation.messageNodes.mapNotNull { node ->
+            val kept = node.messages.filterNot { it.id in messageIds }
+            if (kept.isEmpty()) {
+                null
+            } else if (kept.size == node.messages.size) {
+                node
+            } else {
+                node.copy(
+                    messages = kept,
+                    selectIndex = node.selectIndex.coerceIn(0, kept.lastIndex),
+                )
+            }
+        }
+        return conversation.copy(messageNodes = cleanedNodes)
     }
 
     private fun rawView(conversation: Conversation) = CompactedMessageView(

@@ -74,11 +74,6 @@ object CatchupPlanner {
 
     private fun planCron(job: ScheduledJobEntity, lastRunMs: Long?, nowMs: Long): CatchupPlan {
         val expr = job.cronExpression ?: return CatchupPlan(emptyList(), emptyList(), 0)
-        val cron = CronExpressionParser.parse(expr).getOrNull()
-            ?: return CatchupPlan(emptyList(), emptyList(), 0)
-        val zone = job.timezone?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
-        val et = ExecutionTime.forCron(cron)
-
         val rawFrom = lastRunMs ?: job.createdAtMs
         // startAtUnixMs is inclusive in nextRunMs(), while matchesBetween starts strictly
         // after its cursor. Move the explicit lower bound back by 1 ms so a cron slot that
@@ -91,10 +86,44 @@ object CatchupPlanner {
         // fire_all cap and the 100-row skipped-history cap are what make that truncation
         // visible, matching how very long downtimes were already capped before this floor.
         val boundedFrom = maxOf(from, nowMs - CATCHUP_LOOKBACK_MS)
-        val missedSlots = matchesBetween(et, zone, fromMsExclusive = boundedFrom, toMsInclusive = nowMs)
-            .let { slots ->
-                job.endAtUnixMs?.let { end -> slots.filter { slot -> slot <= end } } ?: slots
+
+        val fixedDayIntervalMs = CronExpressionParser.parseFixedDayIntervalMs(expr)
+        val missedSlots = if (fixedDayIntervalMs != null) {
+            // Use the SAME planned-slot grid as CronJobScheduler.nextRunMs: when the DB already
+            // tracks `nextRunAtMs`, that timestamp is the authoritative next planned slot (even if
+            // the previous run started late). A future `nextRunAtMs > nowMs` means no missed slots.
+            val persistedSlot = job.nextRunAtMs?.takeIf { it > 0L }
+            if (persistedSlot != null && persistedSlot > nowMs) {
+                emptyList()
+            } else {
+                val anchor = persistedSlot
+                    ?: (job.startAtUnixMs ?: job.createdAtMs).takeIf { it > 0L }
+                    ?: boundedFrom
+                buildList {
+                    var slot = if (anchor <= boundedFrom) {
+                        val skipSteps = ((boundedFrom - anchor) / fixedDayIntervalMs) + 1L
+                        anchor + skipSteps * fixedDayIntervalMs
+                    } else {
+                        anchor
+                    }
+                    while (slot <= nowMs && size < 10_000) {
+                        if (job.endAtUnixMs == null || slot <= job.endAtUnixMs) {
+                            add(slot)
+                        }
+                        slot += fixedDayIntervalMs
+                    }
+                }
             }
+        } else {
+            val cron = CronExpressionParser.parse(expr).getOrNull()
+                ?: return CatchupPlan(emptyList(), emptyList(), 0)
+            val zone = job.timezone?.let { runCatching { ZoneId.of(it) }.getOrNull() } ?: ZoneId.systemDefault()
+            val et = ExecutionTime.forCron(cron)
+            matchesBetween(et, zone, fromMsExclusive = boundedFrom, toMsInclusive = nowMs)
+                .let { slots ->
+                    job.endAtUnixMs?.let { end -> slots.filter { slot -> slot <= end } } ?: slots
+                }
+        }
         val missedCount = missedSlots.size
 
         return when (job.catchup) {

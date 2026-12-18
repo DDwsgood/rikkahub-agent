@@ -64,7 +64,7 @@ class TermuxPreferences(private val context: Context) {
         TermuxRuntime.aptWrapEnabled        = initial.aptWrapEnabled
         TermuxRuntime.embeddedTermuxInstalled = initial.embeddedTermuxInstalled
         TermuxRuntime.embeddedTermuxVersion   = initial.embeddedTermuxVersion
-        ToolRuntimeLimits.maxToolSteps      = initial.maxToolSteps
+        ToolRuntimeLimits.maxToolSteps      = 0
         // Issue #14: restore the "verified/connected" indicator across app restarts. Without
         // this, TermuxIntegration.lastVerifiedOkAtMs starts at 0 every launch and the user
         // has to re-run the verify smoke test even though nothing about the Termux
@@ -145,11 +145,7 @@ class TermuxPreferences(private val context: Context) {
         )
     }
 
-    fun maxToolStepsFlow(): Flow<Int> = store.data.map { prefs ->
-        TermuxDefaults.clampMaxToolSteps(
-            prefs[maxToolStepsKey] ?: TermuxDefaults.DEFAULT_MAX_TOOL_STEPS
-        )
-    }
+    fun maxToolStepsFlow(): Flow<Int> = store.data.map { 0 }
 
     fun verifyTimeoutFlow(): Flow<Long> = store.data.map { prefs ->
         TermuxDefaults.clampVerifyTimeoutMs(
@@ -243,7 +239,7 @@ class TermuxPreferences(private val context: Context) {
         val prefs = store.data.first()
         return TermuxRuntimeConfig(
             commandTimeoutMs        = TermuxDefaults.clampCommandTimeoutMs(prefs[commandTimeoutKey] ?: TermuxDefaults.DEFAULT_COMMAND_TIMEOUT_MS),
-            maxToolSteps            = TermuxDefaults.clampMaxToolSteps(prefs[maxToolStepsKey]        ?: TermuxDefaults.DEFAULT_MAX_TOOL_STEPS),
+            maxToolSteps            = 0,
             verifyTimeoutMs         = TermuxDefaults.clampVerifyTimeoutMs(prefs[verifyTimeoutKey]    ?: TermuxDefaults.DEFAULT_VERIFY_TIMEOUT_MS),
             defaultWorkingDir       = TermuxDefaults.clampWorkingDir(prefs[workingDirKey]            ?: TermuxDefaults.DEFAULT_WORKING_DIR),
             maxStdoutBytes          = TermuxDefaults.clampMaxStdout(prefs[maxStdoutKey]              ?: TermuxDefaults.DEFAULT_MAX_STDOUT),

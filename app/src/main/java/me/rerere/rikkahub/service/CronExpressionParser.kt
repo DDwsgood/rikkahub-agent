@@ -60,6 +60,24 @@ object CronExpressionParser {
         override fun removeEldestEntry(eldest: Map.Entry<String, Cron>?) = size > CACHE_CAP
     }
 
+    private const val DAY_MS = 86_400_000L
+
+    /**
+     * Parses a strict fixed-day interval expression `@every Nd` (where `N` is 1..365).
+     * Unlike 5-field cron day-of-month steps (which reset on day 1 of each month and drift across
+     * month boundaries), callers such as [CronJobScheduler.nextRunMs] and [CatchupPlanner]
+     * advance fixed-day intervals strictly by `N * 86_400_000L` from the previous scheduled slot.
+     */
+    fun parseFixedDayIntervalMs(expr: String): Long? {
+        val trimmed = expr.trim()
+        if (!trimmed.startsWith("@every ")) return null
+        val duration = trimmed.removePrefix("@every ").trim()
+        if (duration.length < 2 || duration.last() != 'd') return null
+        val days = duration.dropLast(1).toLongOrNull() ?: return null
+        if (days !in 1L..365L) return null
+        return days * DAY_MS
+    }
+
     /**
      * Expand @every duration aliases into standard 5-field cron expressions.
      * Returns null if [expr] is not an @every alias OR if the value is out of range
@@ -77,8 +95,9 @@ object CronExpressionParser {
         val trimmed = expr.trim()
         if (!trimmed.startsWith("@every ")) return null
         val duration = trimmed.removePrefix("@every ").trim()
+        if (duration.length < 2) return null
         val value = duration.dropLast(1).toLongOrNull() ?: return null
-        if (value <= 0) return null   // reject @every 0m / 0s / 0h as invalid
+        if (value <= 0) return null   // reject @every 0m / 0s / 0h / 0d as invalid
         return when (duration.last()) {
             's' -> when {
                 value < 60 -> null  // sub-minute not supported
@@ -98,6 +117,7 @@ object CronExpressionParser {
             }
             'm' -> if (value > 59) null else "*/$value * * * *"
             'h' -> if (value > 23) null else "0 */$value * * *"
+            'd' -> if (value > 365) null else "0 0 */${value.coerceAtMost(31)} * *"
             else -> null
         }
     }

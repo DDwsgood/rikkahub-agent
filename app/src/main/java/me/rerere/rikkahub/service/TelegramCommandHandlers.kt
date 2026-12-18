@@ -500,7 +500,7 @@ internal suspend fun TelegramBotService.hasInFlightApprovedTool(chatId: Long): B
     val conv = runCatching { chatService.getConversationFlow(convId).value }.getOrNull() ?: return false
     return conv.currentMessages
         .flatMap { it.parts.filterIsInstance<UIMessagePart.Tool>() }
-        .any { !it.isPending && !it.isExecuted }
+        .any { !it.isPending && !it.isExecuted && it.toolName != "task_wait" }
 }
 
 /**

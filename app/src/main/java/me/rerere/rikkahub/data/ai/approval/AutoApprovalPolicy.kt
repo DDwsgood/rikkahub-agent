@@ -78,11 +78,13 @@ class AutoApprovalPolicy(
 
     private fun isOrdinaryWorkspaceFileCall(toolName: String, args: JsonObject): Boolean {
         if (toolName !in WORKSPACE_FILE_TOOLS || containsSensitiveMaterial(args)) return false
-        val path = (args["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
-        val normalized = runCatching { WorkspacePublicExport.normalizeRootfsPath(path) }.getOrNull()
+        val paths = me.rerere.rikkahub.data.ai.tools.resolveWorkspaceToolTargetPaths(toolName, args)
             ?: return false
-        if (SENSITIVE_PATH_REGEX.containsMatchIn(normalized)) return false
-        return WORKSPACE_ROOTS.any { normalized == it || normalized.startsWith("$it/") }
+        if (paths.isEmpty()) return false
+        return paths.all { normalized ->
+            if (SENSITIVE_PATH_REGEX.containsMatchIn(normalized)) return@all false
+            WORKSPACE_ROOTS.any { normalized == it || normalized.startsWith("$it/") }
+        }
     }
 
     private fun containsSensitiveMaterial(element: JsonElement): Boolean = when (element) {
@@ -133,6 +135,8 @@ class AutoApprovalPolicy(
             "workspace_read_file",
             "workspace_write_file",
             "workspace_edit_file",
+            "workspace_read_folder",
+            "workspace_create_folder",
         )
         val WORKSPACE_ROOTS = setOf("/workspace", "/tmp")
         val ALWAYS_REVIEWED_TOOLS = setOf(

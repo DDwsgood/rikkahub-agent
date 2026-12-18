@@ -2,6 +2,11 @@ name: Android Emulator Bot UI Screenshots & Migration Check
 
 on:
   workflow_dispatch:
+    inputs:
+      physical_device:
+        description: 'Also test on the dedicated, clean USB phone (android-device runner)'
+        type: boolean
+        default: false
   push:
     branches:
       - feat/bot-architecture
@@ -14,6 +19,8 @@ jobs:
     name: Android 34 Emulator (Bot UI + Room v32->v33)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      LIVE_SMOKE: ${{ secrets.BOT_LIVE_SMOKE_B64 != '' && github.ref == 'refs/heads/feat/bot-architecture' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -42,6 +49,18 @@ jobs:
 
       - name: Compile debug app and androidTest APK
         run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --no-configuration-cache --max-workers=4
+
+      - name: Collect clean-install smoke APKs
+        run: |
+          mkdir smoke-apks
+          cp app/build/outputs/apk/debug/app-universal-debug.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk smoke-apks/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-smoke-apks
+          path: smoke-apks/*.apk
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Run Bot UI Screenshot & Room Migration v32->v33 tests on Android 34 Emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
@@ -85,3 +104,51 @@ jobs:
             app/build/outputs/androidTest-results/
           if-no-files-found: warn
           retention-days: 14
+
+      # A separate, freshly booted emulator: never expose live credentials to the Gradle
+      # build, UI fixtures, logcat capture, or public connected-test reports above.
+      - name: Live model and search on a clean emulator
+        if: ${{ !cancelled() && env.LIVE_SMOKE == 'true' && hashFiles('smoke-apks/*.apk') != '' }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          BOT_LIVE_SMOKE_B64: ${{ secrets.BOT_LIVE_SMOKE_B64 }}
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -wipe-data -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: python3 .github/scripts/android-smoke.py emulator
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('launch.png') != '' }}
+        with:
+          name: emulator-clean-launch
+          path: launch.png
+          retention-days: 3
+
+  physical-smoke:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.physical_device && github.ref == 'refs/heads/feat/bot-architecture' }}
+    needs: bot-emulator-screenshots
+    runs-on: [self-hosted, linux, android-device]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-smoke-apks
+          path: smoke-apks
+      - name: Smoke test a dedicated phone without replacing an existing install
+        run: python3 .github/scripts/android-smoke.py physical
+        env:
+          BOT_LIVE_SMOKE_B64: ${{ secrets.BOT_LIVE_SMOKE_B64 }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('launch.png') != '' }}
+        with:
+          name: physical-phone-clean-launch
+          path: launch.png
+          retention-days: 3

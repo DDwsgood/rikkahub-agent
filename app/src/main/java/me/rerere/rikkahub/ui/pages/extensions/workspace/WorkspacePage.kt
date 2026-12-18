@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
@@ -30,14 +32,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Delete01
@@ -46,19 +52,31 @@ import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkahub.data.preferences.TermuxDefaults
+import me.rerere.rikkahub.data.preferences.TermuxPreferences
 import androidx.compose.ui.res.stringResource
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 
 @Composable
 fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val navController = LocalNavController.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val shellPrefs: TermuxPreferences = koinInject()
+    val scope = rememberCoroutineScope()
+    val commandTimeoutMs by shellPrefs.commandTimeoutFlow()
+        .collectAsStateWithLifecycle(initialValue = TermuxDefaults.DEFAULT_COMMAND_TIMEOUT_MS)
+    val maxStdoutBytes by shellPrefs.maxStdoutFlow()
+        .collectAsStateWithLifecycle(initialValue = TermuxDefaults.DEFAULT_MAX_STDOUT)
+    val maxStderrBytes by shellPrefs.maxStderrFlow()
+        .collectAsStateWithLifecycle(initialValue = TermuxDefaults.DEFAULT_MAX_STDERR)
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<WorkspaceEntity?>(null) }
@@ -67,7 +85,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.workspace_page_title)) },
+                title = { Text(stringResource(R.string.setting_workspace_env_title)) },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
@@ -99,6 +117,52 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                     onDelete = { deleteTarget = workspace },
                     onOpen = { navController.navigate(Screen.WorkspaceDetail(workspace.id)) },
                 )
+            }
+
+            item(key = "shell_env_settings") {
+                CardGroup(
+                    title = { Text(stringResource(R.string.setting_termux_section_timeouts)) },
+                ) {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.setting_termux_command_timeout)) },
+                        supportingContent = { Text(stringResource(R.string.setting_termux_command_timeout_desc)) },
+                        trailingContent = {
+                            EnvNumericInput(
+                                currentValue = commandTimeoutMs / 1_000L,
+                                unitLabel = stringResource(R.string.setting_termux_unit_seconds),
+                                onCommit = { seconds ->
+                                    scope.launch { shellPrefs.setCommandTimeoutMs(seconds * 1_000L) }
+                                },
+                            )
+                        },
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.setting_termux_max_stdout)) },
+                        supportingContent = { Text(stringResource(R.string.setting_termux_max_stdout_desc)) },
+                        trailingContent = {
+                            EnvNumericInput(
+                                currentValue = maxStdoutBytes.toLong(),
+                                unitLabel = stringResource(R.string.setting_termux_unit_bytes),
+                                onCommit = { bytes ->
+                                    scope.launch { shellPrefs.setMaxStdoutBytes(bytes.toInt()) }
+                                },
+                            )
+                        },
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.setting_termux_max_stderr)) },
+                        supportingContent = { Text(stringResource(R.string.setting_termux_max_stderr_desc)) },
+                        trailingContent = {
+                            EnvNumericInput(
+                                currentValue = maxStderrBytes.toLong(),
+                                unitLabel = stringResource(R.string.setting_termux_unit_bytes),
+                                onCommit = { bytes ->
+                                    scope.launch { shellPrefs.setMaxStderrBytes(bytes.toInt()) }
+                                },
+                            )
+                        },
+                    )
+                }
             }
         }
     }
@@ -142,6 +206,36 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     ) {
         Text(stringResource(R.string.workspace_page_delete_confirm))
     }
+}
+
+@Composable
+private fun EnvNumericInput(
+    currentValue: Long,
+    unitLabel: String,
+    maxDigits: Int = 6,
+    onCommit: (Long) -> Unit,
+) {
+    var text by remember(currentValue) { mutableStateOf(currentValue.toString()) }
+
+    OutlinedTextField(
+        value = text,
+        onValueChange = { new -> text = new.filter { it.isDigit() }.take(maxDigits) },
+        singleLine = true,
+        suffix = { Text(unitLabel, style = MaterialTheme.typography.bodySmall) },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier
+            .width(148.dp)
+            .onFocusChanged { focus ->
+                if (!focus.isFocused) {
+                    val parsed = text.toLongOrNull()
+                    if (parsed != null && parsed != currentValue) {
+                        onCommit(parsed)
+                    } else {
+                        text = currentValue.toString()
+                    }
+                }
+            },
+    )
 }
 
 @Composable

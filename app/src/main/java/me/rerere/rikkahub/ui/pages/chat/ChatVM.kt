@@ -91,6 +91,10 @@ class ChatVM(
         chatService
             .getProcessingStatusFlow(_conversationId)
 
+    val waitingForTasks: StateFlow<me.rerere.rikkahub.data.bot.WaitingTasksState?> =
+        chatService
+            .getWaitingForTasksFlow(_conversationId)
+
     val conversationJobs = chatService
         .getConversationJobs()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())

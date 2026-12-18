@@ -125,6 +125,7 @@ fun WorkspaceHubSheet(
     val taskArtifactRepo = koinInject<TaskArtifactRepository>()
     val terminalManager = koinInject<WorkspaceTerminalSessionManager>()
     val settingsStore = koinInject<SettingsStore>()
+    val appScope = koinInject<me.rerere.rikkahub.AppScope>()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -284,7 +285,7 @@ fun WorkspaceHubSheet(
     fun triggerInstallMissingToolchain() {
         val ws = activeWorkspace ?: return
         if (isInstallingToolchain || isInstallingCore) return
-        scope.launch {
+        appScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
             isInstallingToolchain = true
             installError = null
             val res = workspaceRepo.installMissingToolchain(ws.id)
@@ -304,7 +305,7 @@ fun WorkspaceHubSheet(
 
     fun triggerCoreInstallOrRepair() {
         if (isInstallingCore) return
-        scope.launch {
+        appScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
             isInstallingCore = true
             installError = null
             installProgress = null
@@ -331,10 +332,23 @@ fun WorkspaceHubSheet(
                 )
                 if (ok) {
                     settingsStore.update { it.copy(prootSetupCompleted = true) }
-                    toaster.show(
-                        context.getString(R.string.workspace_hub_core_ready),
-                        type = ToastType.Success,
-                    )
+                    installProgress = null
+                    val toolchainRes = workspaceRepo.installMissingToolchain(target.id)
+                    toolchainRes.onSuccess { summary ->
+                        if (summary.startsWith("部分完成")) {
+                            installError = summary
+                            toaster.show(summary, type = ToastType.Warning)
+                        } else {
+                            toaster.show(
+                                context.getString(R.string.workspace_hub_core_ready),
+                                type = ToastType.Success,
+                            )
+                        }
+                    }.onFailure { err ->
+                        val msg = "PRoot 基础环境已就绪，但实用包预装未完成：${err.message.orEmpty()}"
+                        installError = msg
+                        toaster.show(msg, type = ToastType.Warning)
+                    }
                     refreshTick++
                 } else {
                     installError = context.getString(R.string.workspace_hub_err_no_target)
@@ -351,11 +365,14 @@ fun WorkspaceHubSheet(
         }
     }
 
+    val isBusyInstalling = isInstallingCore || isInstallingToolchain
     ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = {
+            if (!isBusyInstalling) onDismissRequest()
+        },
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Expanded,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            enabledValues = if (isBusyInstalling) setOf(SheetValue.Expanded) else setOf(SheetValue.Hidden, SheetValue.Expanded),
         ),
     ) {
         Column(
@@ -434,13 +451,17 @@ fun WorkspaceHubSheet(
                     onInstallFresh = ::triggerCoreInstallOrRepair,
                     onRequestRebuild = { showConfirmRebuildDialog = true },
                     onOpenAllWorkspaces = {
-                        onDismissRequest()
-                        navController.navigate(Screen.Workspaces)
+                        if (!isBusyInstalling) {
+                            onDismissRequest()
+                            navController.navigate(Screen.Workspaces)
+                        }
                     },
                     onOpenWorkspaceDetail = activeWorkspace?.let { ws ->
                         {
-                            onDismissRequest()
-                            navController.navigate(Screen.WorkspaceDetail(ws.id))
+                            if (!isBusyInstalling) {
+                                onDismissRequest()
+                                navController.navigate(Screen.WorkspaceDetail(ws.id))
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -457,8 +478,10 @@ fun WorkspaceHubSheet(
                         currentPath = currentPath.substringBeforeLast('/', missingDelimiterValue = "")
                     },
                     onClickArtifact = { artifact ->
-                        onDismissRequest()
-                        navController.navigate(Screen.TaskDetail(artifact.taskConversationId.toString()))
+                        if (!isBusyInstalling) {
+                            onDismissRequest()
+                            navController.navigate(Screen.TaskDetail(artifact.taskConversationId.toString()))
+                        }
                     },
                     onOpenEntry = { entry ->
                         val ws = activeWorkspace
@@ -468,14 +491,16 @@ fun WorkspaceHubSheet(
                             } else {
                                 when (entry.detectFileType()) {
                                     WorkspaceFileType.TEXT -> {
-                                        onDismissRequest()
-                                        navController.navigate(
-                                            Screen.WorkspaceFileEditor(
-                                                ws.id,
-                                                WorkspaceStorageArea.FILES.name,
-                                                entry.path,
+                                        if (!isBusyInstalling) {
+                                            onDismissRequest()
+                                            navController.navigate(
+                                                Screen.WorkspaceFileEditor(
+                                                    ws.id,
+                                                    WorkspaceStorageArea.FILES.name,
+                                                    entry.path,
+                                                )
                                             )
-                                        )
+                                        }
                                     }
 
                                     WorkspaceFileType.IMAGE -> stageAndRun(entry) { file ->
@@ -551,8 +576,10 @@ fun WorkspaceHubSheet(
                     },
                     onLaunchTerminal = activeWorkspace?.let { ws ->
                         {
-                            onDismissRequest()
-                            navController.navigate(Screen.WorkspaceTerminal(ws.id))
+                            if (!isBusyInstalling) {
+                                onDismissRequest()
+                                navController.navigate(Screen.WorkspaceTerminal(ws.id))
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f),

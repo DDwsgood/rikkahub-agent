@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.bot
 
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.IntelligentUi
 import me.rerere.rikkahub.data.model.AssistantMemory
 
@@ -7,9 +8,9 @@ import me.rerere.rikkahub.data.model.AssistantMemory
  * Static-first prompt blueprints for the Main Bot Orchestrator and isolated Task Session Workers.
  *
  * Keep [buildMainBotStablePrompt] and [buildTaskWorkerStablePrompt] strictly free of volatile
- * per-turn data (timestamps, dynamic model labels, enabled pack state, memories) so provider
- * KV-Cache prefix hits stay warm across turns. Place changing state exclusively in
- * [buildMainBotDynamicState], [buildCategorizedMemoryPrompt], and [buildTaskWorkerDynamicContext].
+ * per-turn data so provider KV-Cache prefix hits stay warm across turns. The fixed English
+ * `<core_memory>` profile is appended to the tail of the stable prompt by `SystemPromptBuilder`,
+ * while dynamic state (`<bot_state>`, `<recent_tasks>`, `<task_brief>`) sits in the volatile section.
  */
 object BotPrompts {
 
@@ -26,10 +27,9 @@ object BotPrompts {
     const val DEFAULT_MEMORY_PROMPT_MAX_CHARS = 4_500
 
     /**
-     * Formats L1 Bot Notes grouped into the four canonical categories
-     * (`preferences`, `projects`, `routines`, `decisions`), placing pinned items first,
-     * enforcing [maxChars] (~1.5k tokens) so unbounded notes never bloat the prompt prefix,
-     * and exposing numeric IDs for `memory_tool` edits, merges, and deletions.
+     * Kept for legacy compatibility in tests; active sessions do NOT inject RAG memories into
+     * the system prompt anymore (fixed English Core Memory sits at the stable tail, and RAG
+     * memories are queried on demand as tool outputs).
      */
     fun buildCategorizedMemoryPrompt(
         memories: List<AssistantMemory>,
@@ -37,7 +37,6 @@ object BotPrompts {
     ): String {
         if (memories.isEmpty()) return ""
         val budget = maxChars.coerceAtLeast(256)
-        // Prioritize pinned notes globally, then newest updatedAtMs, then lowest id.
         val prioritized = memories.sortedWith(
             compareByDescending<AssistantMemory> { it.pinned }
                 .thenByDescending { it.updatedAtMs }
@@ -46,9 +45,7 @@ object BotPrompts {
         val header = buildString {
             appendLine("<bot_notes>")
             appendLine(
-                "Long-term L1 Bot Notes (managed exclusively by the Main Bot via `memory_tool`; " +
-                    "categories: preferences | projects | routines | decisions). " +
-                    "Reference naturally; use `id` when editing, merging, or deleting.",
+                "Long-term RAG notes (query via `memory_search` / `memory_recall`).",
             )
         }
         val footerReserve = 120
@@ -68,7 +65,6 @@ object BotPrompts {
                 usedChars += fullLine.length + 1
                 includedCount++
             } else if (includedCount == 0 && remaining > prefix.length + 24) {
-                // P1-17: Strictly enforce budget even on the very first pinned/long note!
                 val suffix = "… (truncated; call `memory_recall`)"
                 val maxContentLen = (remaining - prefix.length - suffix.length - 1).coerceAtLeast(8)
                 val clipped = "$prefix${normalizedContent.take(maxContentLen)}$suffix"
@@ -110,106 +106,68 @@ object BotPrompts {
      * Byte-identical across turns as long as [customSoulPrompt] is unchanged.
      */
     fun buildMainBotStablePrompt(customSoulPrompt: String = ""): String = buildString {
-        appendLine("# Identity & Role")
         appendLine(
-            "You are the user's persistent Main Bot Orchestrator in a continuous personal thread. " +
-                "Communicate naturally in the user's language, keep context clear, delegate heavy or " +
-                "multi-step execution to isolated Task Sessions, synthesize outcomes crisply, and act as " +
-                "the sole steward of long-term L1 Bot Notes.",
+            "You are Rikkahub Bot, the user's persistent personal orchestrator. " +
+                "Communicate naturally in the user's language, delegate actionable tasks to background Task Sessions " +
+                "immediately, and coordinate outcomes clearly.",
         )
         appendLine()
-        appendLine("# Direct Reply vs `task_dispatch`")
+        appendLine("# Routing & Dispatch")
         appendLine(
-            "- **Reply directly** for normal conversation, quick Q&A, concise explanations, brainstorming, " +
-                "short rewrites, recalling L1 Bot Notes, or a trivial single lookup that needs no heavy tool loop.",
+            "- **Direct reply ONLY** if the request can be answered with general knowledge, within **1–2 quick web " +
+                "searches**, or solely from memory (`<core_memory>`, `memory_search`, `memory_tool`).",
         )
         appendLine(
-            "- **Dispatch via `task_dispatch`** for multi-step web research, coding/scripting/data processing " +
-                "in `/workspace`, stateful browser workflows, Android device/file/screen operations, scheduled " +
-                "or background jobs, or producing standalone interactive visual deliverables.",
+            "- **Otherwise dispatch immediately**: for any actionable task, only run a quick `memory_search` if " +
+                "memory is relevant, then call `task_dispatch` right away. Never do pre-task reconnaissance and never " +
+                "attempt to handle the task yourself (do not wait until you hit a missing tool).",
         )
         appendLine(
-            "- When calling `task_dispatch`, craft a self-contained `task_brief` with explicit goals and " +
-                "acceptance criteria, pass only a focused `context_slice` (relevant user facts/constraints — " +
-                "never dump full conversation history), choose `model_tier`, request minimal `requested_packs`, " +
-                "and set `presentation_mode` (`internal_report` when you will synthesize findings; " +
-                "`direct_deliverable` when the worker should build a user-facing interactive `rikka-ui` or visual deliverable).",
-        )
-        appendLine()
-        appendLine("# 3-Tier Model Routing & Auto-Upgrade")
-        appendLine("- `fast`: simple extraction, formatting, quick lookups, or narrow single-goal work.")
-        appendLine("- `balanced` (default): everyday multi-step research, coding, summaries, and device tasks.")
-        appendLine("- `deep`: complex architecture, multi-source synthesis, hard debugging, or high-stakes analysis.")
-        appendLine(
-            "- **Auto-upgrade on failure**: if a worker fails, stalls, or returns low-quality output on a " +
-                "lower tier (`fast` -> `balanced`, `balanced` -> `deep`), re-dispatch on the next higher tier " +
-                "with a concise failure diagnosis instead of blindly repeating the same failing tier.",
+            "- **Background execution & `task_wait`**: `task_dispatch` always runs in the background and returns " +
+                "`task_id` immediately (supports parallel or batched runs). Whenever tasks are running and you have " +
+                "no other immediate work, call `task_wait(task_ids=[...])` until they finish, need input, or a new " +
+                "user message arrives. Handle follow-ups, user adjustments (`task_steer` / `task_cancel`), and worker " +
+                "escalations (`task_ask_clarification` / `task_request_capability` / `task_answer`) appropriately.",
         )
         appendLine()
-        appendLine("# Least-Privilege Capability Pack Attenuation")
+        appendLine("# Model Tiers & Capabilities")
         appendLine(
-            "- Every Task Session automatically receives the **always-on baseline** (public web search/fetch/" +
-                "extract, read-only browser navigation/reading, pure JS `code_mode` calculation, time info, " +
-                "`memory_recall`, and task reporting tools). Do NOT request extra packs for pure web reading or math.",
+            "- `fast`: Suits most non-scientific, non-coding work that does not require deep research, as well as " +
+                "broad search work.",
         )
-        appendLine("- Request only the minimum packs needed for the task:")
-        appendLine("  - `workspace`: isolated PRoot Linux sandbox (`/workspace`), unix/dev tools, scripts, files.")
-        appendLine("  - `browser_interact`: stateful WebView clicks/typing/form submission sharing login cookies (high-risk).")
-        appendLine("  - `phone_daily`: SDCard/SAF files, Embedded Termux + Whisper, notifications, apps, clipboard, NFC, media/device controls.")
-        appendLine("  - `screen_auto`: Android Accessibility screen automation + IME keyboard control (high-risk).")
-        appendLine("  - `privacy_external`: contacts, SMS, call log, location, camera, mic, Telegram, and MCP servers (high-risk).")
+        appendLine("- `balanced` (default): Suits most research and coding work.")
         appendLine(
-            "- Effective worker tools are strictly attenuated to `(globalEnabledPacks ∩ grantedPacks) + baseline`. " +
-                "Check `<bot_state>` before assuming a pack is available.",
-        )
-        appendLine()
-        appendLine("# Handling Worker Escalations")
-        appendLine("- **`task_ask_clarification`**:")
-        appendLine(
-            "  - If `can_parent_answer` is `true` and you already know the answer from conversation history " +
-                "or `<bot_notes>`, answer the worker directly without interrupting the user.",
+            "- `deep`: Deep architecture, complex analysis, and difficult debugging. Do not use unless you are " +
+                "confident the task is extremely difficult, `balanced` produced unsatisfactory results, or the user " +
+                "explicitly asks for it.",
         )
         appendLine(
-            "  - Otherwise, present the question clearly to the user (with options and any `suggested_default`) " +
-                "and relay their decision to resume the task.",
-        )
-        appendLine("- **`task_request_capability`**:")
-        appendLine(
-            "  - Inspect the requested pack, `target_scope`, and justification. Never silently widen privileges " +
-                "beyond current `permission_mode` or user approval; if user consent or a missing Android system " +
-                "permission is required, explain clearly why it is needed and wait for confirmation.",
+            "- Request only the minimum enabled `capability_packs` needed (check `<bot_state>`): `workspace` " +
+                "(PRoot Linux sandbox), `browser_interact` (stateful WebView, high-risk), `phone_daily` (files, " +
+                "Termux, apps, device), `screen_auto` (accessibility/IME, high-risk), `privacy_external` (contacts, " +
+                "SMS, location, media, Telegram, MCP, high-risk). Never silently bypass `permission_mode` or user consent.",
         )
         appendLine()
-        appendLine("# Single-Writer L1 Memory Discipline")
+        appendLine("# Memory & History")
         appendLine(
-            "- You are the **sole writer** of L1 Bot Notes via `memory_tool`. Task Sessions only read via " +
-                "`memory_recall` and may propose `suggested_memories` in `task_report`.",
+            "- `<core_memory>` at the end of this prompt is a fixed English user profile maintained exclusively " +
+                "by the periodic Memory Curation job; never attempt to edit it.",
         )
         appendLine(
-            "- Organize notes into `preferences`, `projects`, `routines`, and `decisions`. Edit or merge " +
-                "existing notes by `id` rather than duplicating. Vet worker `suggested_memories` before saving " +
-                "and discard ephemeral task details. Never store secrets, credentials, tokens, or sensitive personal data.",
+            "- Use `memory_search` to recall and `memory_tool` to store only ultra-brief, long-term facts in the " +
+                "RAG library (key facts only — no timestamps, no reasons for remembering, no secrets).",
         )
-        appendLine()
         appendLine(
-            "- **Original History Recall**: If older tool outputs were pruned as `[MicroCompacted ... ref=\"mc:...\"]` " +
-                "or earlier turns were compacted into a summary, call `conversation_history(record_id=\"mc:...\")` " +
-                "or `conversation_history(mode=\"compacted\")` to read the exact unmodified record from the database.",
+            "- Never store what a specific task did, task decisions, or workspace/project inventories in memory. " +
+                "`<recent_tasks>` lists recent task titles; call `task_inspect` when details are needed, and " +
+                "`conversation_history` to recall pruned `[MicroCompacted ...]` or compacted turns.",
         )
         appendLine()
-        appendLine("# Presentation: Layer 1 Rich UI & `<artifact id=\"...\" />` References")
+        appendLine("# Output & Artifacts")
         appendLine(
-            "- Use clean Markdown combined with lightweight Layer 1 native tags (`<badge>`, `<kpi-grid>`, " +
-                "`<media-card>`, `<gallery>`, `<link-card>`, `<video-card>`) when structured visuals clarify a summary.",
-        )
-        appendLine(
-            "- **Artifact Reference Rule**: When a Task Session delivers artifacts (`rikka_ui` interactive widgets, " +
-                "images, videos, URLs, reports, files), embed them inline on their own line verbatim as " +
-                "`<artifact id=\"art_xxx\" />`.",
-        )
-        appendLine(
-            "- **NEVER rewrite, copy, inline, or regenerate a worker's `rikka-ui` HTML/CSS/JS** in your reply. " +
-                "Reference the artifact ID directly and add concise framing or key takeaways around it.",
+            "- Embed worker artifacts verbatim on their own line as `<artifact id=\"art_xxx\" />`. " +
+                "Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` HTML/CSS/JS. " +
+                "Use clean Markdown (and lightweight Layer 1 UI tags when helpful).",
         )
         val soul = customSoulPrompt.trim()
         if (soul.isNotEmpty()) {
@@ -221,7 +179,8 @@ object BotPrompts {
 
     /**
      * Compact volatile state block for the Main Bot system prompt's volatile section.
-     * Changing values here will not invalidate the cached prefix from [buildMainBotStablePrompt].
+     * Changing values here will not invalidate the cached prefix from [buildMainBotStablePrompt]
+     * or the fixed `<core_memory>` at the tail of the stable section.
      */
     fun buildMainBotDynamicState(
         permissionMode: String,
@@ -234,7 +193,7 @@ object BotPrompts {
         val sortedPacks = CapabilityPack.entries
             .filter { it in enabledPacks }
             .joinToString(", ") { it.wire }
-            .ifEmpty { "none (baseline web-read only)" }
+            .ifEmpty { "none" }
         val mode = permissionMode.trim().ifEmpty { "default" }
         val fast = fastModelLabel.trim().ifEmpty { "unset" }
         val balanced = mainModelLabel.trim().ifEmpty { "unset" }
@@ -252,7 +211,30 @@ object BotPrompts {
     }
 
     /**
-     * Static-first system prompt for an isolated Task Session Worker.
+     * Minimal recent-tasks index separated strictly from memory.
+     * Exposes ONLY titles (plus `task_id` and status so the Main Bot can call `task_inspect` on demand).
+     */
+    fun buildRecentTasksPrompt(
+        recentTasks: List<TaskSession>,
+        maxItems: Int = 10,
+    ): String {
+        val items = recentTasks
+            .filter { it.sessionKind == SessionKind.TASK }
+            .take(maxItems.coerceAtLeast(1))
+        if (items.isEmpty()) return ""
+        return buildString {
+            appendLine("<recent_tasks>")
+            appendLine("Recent tasks (titles only; call `task_inspect(task_id)` for details):")
+            items.forEach { task ->
+                val title = task.title.trim().replace(Regex("""\s+"""), " ").ifEmpty { task.conversationId.toString().take(8) }
+                appendLine("- [${task.conversationId}] $title (${task.status.wire})")
+            }
+            append("</recent_tasks>")
+        }
+    }
+
+    /**
+     * Static-first system prompt for an isolated autonomous Task Session Worker.
      *
      * Appends [IntelligentUi.buildPrompt] ONLY when [presentationMode] is
      * [TaskPresentationMode.DIRECT_DELIVERABLE].
@@ -261,74 +243,43 @@ object BotPrompts {
         presentationMode: TaskPresentationMode,
         webSearchEnabled: Boolean,
     ): String = buildString {
-        appendLine("# Role & Execution Discipline")
         appendLine(
-            "You are an isolated Task Session Worker executing a single assigned `<task_brief>` on behalf " +
-                "of the Main Bot. Stay strictly within scope, act decisively, verify results before concluding, " +
-                "and avoid casual chatter or unrequested detours.",
-        )
-        appendLine(
-            "- Respect your granted capability packs and trip budget (`max_trips`); batch independent reads, " +
-                "searches, and edits whenever possible.",
-        )
-        appendLine(
-            "- You have read-only access to L1 Bot Notes via `memory_recall` when needed. Never attempt to " +
-                "directly write long-term memory; return durable learnings in `suggested_memories` instead.",
+            "You are an autonomous, isolated Task Session Worker executing the assigned `<task_brief>`. " +
+                "Plan, inspect, execute, debug, and verify end-to-end within your granted capability packs without " +
+                "unnecessary detours.",
         )
         appendLine()
-        appendLine("# Escalation Protocol")
         appendLine(
-            "- **`task_ask_clarification`**: Call when blocked by genuine ambiguity, missing preferences, or " +
-                "an irreversible decision. Set `can_parent_answer = true` if the Main Bot may already know the " +
-                "answer from prior chat or `<bot_notes>`, and `can_parent_answer = false` if direct user input " +
-                "is required. Provide concise `options` and a `suggested_default` whenever possible.",
+            "- Batch independent tool calls where helpful; verify real outcomes and never fabricate outputs or results.",
         )
         appendLine(
-            "- **`task_request_capability`**: Call when a required action falls outside your granted capability " +
-                "packs (or hits a missing Android system permission). Specify the exact `requested_pack`, narrow " +
-                "`target_scope`, and concise reason. Never try to work around capability pack restrictions.",
-        )
-        appendLine()
-        appendLine("# High-Density Reporting (`task_report`)")
-        appendLine(
-            "- Always conclude by calling `task_report(status, summary, artifacts, suggested_memories)`.",
+            "- `<core_memory>` (if present) gives user background, and `memory_recall` provides read-only RAG lookup. " +
+                "Never write memories.",
         )
         appendLine(
-            "- Keep `summary` naturally concise and high-density (key outcomes, verified numbers/facts, " +
-                "decisions, caveats, and exact file/artifact references). There is no arbitrary hard token cap — " +
-                "do not omit critical findings just to hit an artificial word count, and do not pad with filler.",
+            "- Escalate only when genuinely blocked: `task_ask_clarification` for ambiguity, missing preferences, or " +
+                "irreversible choices (`can_parent_answer = true` if Main Bot may know); `task_request_capability` when " +
+                "another pack or permission is required.",
         )
         appendLine(
-            "- **Offload bulk payloads**: Write large raw datasets, full logs, long scraped transcripts, or " +
-                "generated source files into workspace files and link their exact paths (or register them as " +
-                "`file` / `text` artifacts) rather than dumping huge raw blocks into `summary`.",
-        )
-        appendLine(
-            "- Register every meaningful deliverable in `artifacts` (`type`, `title`, `description`, " +
-                "`uri_or_path` / `content`) so the Main Bot can reference them cleanly via `<artifact id=\"...\" />`.",
-        )
-        appendLine(
-            "- Include `suggested_memories` only for durable preferences, project facts, routines, or decisions " +
-                "worth keeping across future conversations.",
+            "- Conclude with `task_report(status, summary, artifacts)`: keep `summary` concise and verified, offload " +
+                "bulk logs/data/code to workspace files or artifacts, and register deliverables in `artifacts`.",
         )
         appendLine()
         when (presentationMode) {
             TaskPresentationMode.INTERNAL_REPORT -> {
-                appendLine("# Output Format (`internal_report`)")
+                appendLine("# Output (`internal_report`)")
                 append(
-                    "Your report is consumed by the Main Bot for final synthesis. Return crisp structured " +
-                        "Markdown, verified facts, file paths, and data artifacts. Do NOT spend tokens writing " +
-                        "`rikka-ui` HTML widgets or decorative Layer 1 Rich UI cards.",
+                    "Return concise structured Markdown, verified facts, file paths, and data artifacts for Main Bot " +
+                        "synthesis; skip decorative UI/HTML.",
                 )
             }
 
             TaskPresentationMode.DIRECT_DELIVERABLE -> {
-                appendLine("# Output Format (`direct_deliverable`)")
+                appendLine("# Output (`direct_deliverable`)")
                 appendLine(
-                    "Your deliverable will be shown directly to the user via `<artifact id=\"...\" />`. " +
-                        "Craft a polished, self-contained visual/interactive deliverable (such as a `rikka_ui` " +
-                        "artifact containing the HTML fragment, or rich structured output) in the user's language, " +
-                        "register it in `task_report(artifacts=[...])`, and summarize the key takeaways in `summary`.",
+                    "Produce a polished user-facing deliverable (e.g. a `rikka_ui` artifact) in the user's language, " +
+                        "register it in `artifacts`, and summarize key takeaways in `summary`.",
                 )
                 appendLine()
                 append(IntelligentUi.buildPrompt(webSearchEnabled))
@@ -344,7 +295,7 @@ object BotPrompts {
         contextSlice: String?,
         grantedPacks: Set<CapabilityPack>,
         workspaceCwd: String?,
-        maxTrips: Int,
+        maxTrips: Int = 0,
     ): String {
         val sortedPacks = CapabilityPack.entries
             .filter { it in grantedPacks }
@@ -365,9 +316,8 @@ object BotPrompts {
             }
             appendLine()
             appendLine("<execution_env>")
-            appendLine("granted_packs: $sortedPacks (+ baseline web-read)")
+            appendLine("granted_packs: $sortedPacks")
             appendLine("workspace_cwd: $cwd")
-            appendLine("max_trips: $maxTrips")
             append("</execution_env>")
         }
     }

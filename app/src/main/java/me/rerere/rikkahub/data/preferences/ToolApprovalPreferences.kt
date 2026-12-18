@@ -97,11 +97,10 @@ class ToolApprovalPreferences(private val context: Context) {
         }
     }
 
-    // Filtered on every read: a stale workspace_-prefixed entry (from before this
-    // filtering existed) must never resurface in the settings list or an auto-approve
-    // check, even before the lazy migration below gets a chance to persist the cleanup.
+    // Unified 3-tier permission system: workspace tools share the same global Always Allow
+    // store alongside all other tools rather than using separate per-workspace toggles.
     val alwaysAllowFlow: Flow<Set<String>> = store.data.map {
-        migrateWorkspaceToolsFrom(it[K_ALWAYS_ALLOW].orEmpty()).first
+        it[K_ALWAYS_ALLOW].orEmpty()
     }
 
     /** Global ordinary-chat permission mode. Existing YOLO users migrate to FULL_ACCESS. */
@@ -131,13 +130,6 @@ class ToolApprovalPreferences(private val context: Context) {
     }
 
     suspend fun grantAlways(toolName: String) {
-        // Workspace tools are per-workspace, not per-app; ChatService routes those
-        // through WorkspaceRepository.setToolApproval instead, so this should never be
-        // called with one. Refuse rather than silently poisoning the global set.
-        if (isWorkspaceToolName(toolName)) {
-            Log.w(TAG, "refusing to add workspace tool '$toolName' to the global always-allow set")
-            return
-        }
         store.edit { it[K_ALWAYS_ALLOW] = (it[K_ALWAYS_ALLOW].orEmpty()) + toolName }
     }
 

@@ -516,15 +516,16 @@ class BotUiScreenshotTest {
         tapNode("最近任务", timeoutMs = 8_000L)
         SystemClock.sleep(600L)
         tapNode("分析 Q4 营收与增长趋势", timeoutMs = 8_000L)
-        waitForNodeBounds("流程时间线", timeoutMs = 12_000L)
+        waitForNodeBounds(zhCtx.getString(R.string.task_detail_tab_transcript), timeoutMs = 12_000L)
+        waitForNodeBounds("已完成 Q4 数据聚合", timeoutMs = 8_000L)
         SystemClock.sleep(900L)
-        captureDeviceScreenshot("04_task_detail_timeline.png")
+        captureDeviceScreenshot("04_task_detail_transcript.png")
 
-        // 5. Switch to "完整对话" tab inside TaskSessionDetailPage
-        tapNode("完整对话", timeoutMs = 8_000L)
-        waitForNodeBounds("任务派发指令", timeoutMs = 8_000L)
+        // 5. The unified transcript is now the default; only the artifacts tab is separate.
+        tapNode(zhCtx.getString(R.string.task_detail_tab_artifacts, 2), timeoutMs = 8_000L)
+        waitForNodeBounds("#art_q4_kpi", timeoutMs = 8_000L)
         SystemClock.sleep(800L)
-        captureDeviceScreenshot("05_task_detail_transcript.png")
+        captureDeviceScreenshot("05_task_detail_artifacts.png")
 
         // Navigate back to Main Bot
         injectBackKey()
@@ -576,7 +577,7 @@ class BotUiScreenshotTest {
         SystemClock.sleep(600L)
         val capBounds = findOrScrollToNode("能力包与系统权限", maxScrolls = 4)
         tapBoundsCenter(capBounds)
-        waitForNodeBounds("公开网页只读基线", timeoutMs = 10_000L)
+        waitForNodeBounds(zhCtx.getString(R.string.setting_cap_pack_workspace_title), timeoutMs = 10_000L)
         SystemClock.sleep(900L)
         captureDeviceScreenshot("10_settings_capabilities.png")
     }

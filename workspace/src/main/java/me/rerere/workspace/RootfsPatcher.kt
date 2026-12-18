@@ -30,6 +30,7 @@ class RootfsPatcher {
         }
 
         ensureRootfsDns(etcDir, options.nameservers)
+        ensureAlpineCommunityRepo(etcDir)
         ensureHosts(etcDir, options.hostname)
         ensureHostname(etcDir, options.hostname)
         ensureLocale(etcDir, options.locale)
@@ -74,6 +75,51 @@ class RootfsPatcher {
                 appendLine("options edns0 trust-ad")
             },
         )
+    }
+
+    /**
+     * Alpine minirootfs often ships with only the `main` repository enabled (or `community`
+     * commented out), which prevents installing common developer packages such as `ripgrep`,
+     * `fd`, `jq`, and `nodejs`. Ensure the matching `community` repo is enabled when `main`
+     * is present in `/etc/apk/repositories`.
+     */
+    private fun ensureAlpineCommunityRepo(etcDir: File) {
+        val repos = File(etcDir, "apk/repositories")
+        if (!repos.isFile) return
+        val lines = runCatching { repos.readLines() }.getOrNull() ?: return
+        var changed = false
+        val updated = lines.map { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#") && trimmed.contains("/community")) {
+                val uncommented = trimmed.trimStart('#').trim()
+                if (uncommented.startsWith("http://") || uncommented.startsWith("https://")) {
+                    changed = true
+                    uncommented
+                } else {
+                    line
+                }
+            } else {
+                line
+            }
+        }.toMutableList()
+
+        val hasActiveCommunity = updated.any { line ->
+            val t = line.trim()
+            t.isNotEmpty() && !t.startsWith("#") && t.endsWith("/community")
+        }
+        if (!hasActiveCommunity) {
+            val mainLine = updated.firstOrNull { line ->
+                val t = line.trim()
+                t.isNotEmpty() && !t.startsWith("#") && t.endsWith("/main")
+            }?.trim()
+            if (mainLine != null) {
+                updated += mainLine.removeSuffix("/main") + "/community"
+                changed = true
+            }
+        }
+        if (changed) {
+            writeAtomically(repos, updated.joinToString(separator = "\n", postfix = "\n"))
+        }
     }
 
     /** 写临时文件再原子 rename 覆盖 [target]; 文件系统不支持原子移动时回退普通 rename。 */

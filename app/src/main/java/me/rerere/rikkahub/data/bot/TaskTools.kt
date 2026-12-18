@@ -83,6 +83,7 @@ fun mainBotOrchestrationTools(
     turnRoutingProvider: () -> Pair<Long?, Long?> = { null to null },
 ): List<Tool> = listOf(
     taskDispatchTool(engine, settingsStore, parentConversationId, turnRoutingProvider),
+    taskWaitTool(engine, parentConversationId),
     taskListTool(taskSessionRepo),
     taskInspectTool(taskSessionRepo, taskArtifactRepo),
     taskSteerTool(engine),
@@ -115,11 +116,11 @@ fun taskDispatchTool(
 
     val description = buildString {
         append(
-            "Dispatch an isolated Task Session worker for multi-step execution, workspace coding/scripting, " +
-                "stateful browser workflows, device operations, or producing standalone deliverables. " +
-                "Every task receives baseline web-read + pure JS tools automatically; request only the minimum " +
-                "extra capability_packs required (effective packs = globalEnabledPacks ∩ capability_packs). " +
-                "Defaults to run_in_background=true and notifies you upon completion with summary and artifact IDs."
+            "Dispatch an isolated Task Session worker in the background. ALWAYS returns immediately with `task_id` " +
+                "(non-blocking), allowing you to dispatch multiple tasks in parallel or in batches. " +
+                "Request only the minimum extra capability_packs required (effective packs = globalEnabledPacks ∩ capability_packs). " +
+                "After dispatching tasks, if you have no other immediate work to perform, call `task_wait(task_ids=[...])` " +
+                "to wait until all tasks finish or a new user message arrives."
         )
         if (enabledTemplates.isNotEmpty()) {
             appendLine()
@@ -157,7 +158,7 @@ fun taskDispatchTool(
                         put(
                             "description",
                             "Minimum capability packs needed: workspace, browser_interact, phone_daily, " +
-                                "screen_auto, privacy_external. Omit for baseline web-read / JS-only tasks.",
+                                "screen_auto, privacy_external.",
                         )
                     })
                     put("model_tier", buildJsonObject {
@@ -167,7 +168,12 @@ fun taskDispatchTool(
                             add("balanced")
                             add("deep")
                         })
-                        put("description", "Semantic model tier: fast, balanced (default), or deep.")
+                        put(
+                            "description",
+                            "Semantic model tier: fast (most non-scientific/non-coding tasks not needing deep research, and broad search), " +
+                                "balanced (default; most research and coding), or deep (deep architecture, complex analysis, difficult debugging — " +
+                                "only when extremely difficult, balanced fell short, or user requests).",
+                        )
                     })
                     put("model_override", buildJsonObject {
                         put("type", "string")
@@ -192,14 +198,6 @@ fun taskDispatchTool(
                     put("workspace_cwd", buildJsonObject {
                         put("type", "string")
                         put("description", "Optional working directory inside workspace rootfs, e.g. /workspace.")
-                    })
-                    put("run_in_background", buildJsonObject {
-                        put("type", "boolean")
-                        put("description", "Default true. When false, waits synchronously for task completion.")
-                    })
-                    put("max_trips", buildJsonObject {
-                        put("type", "integer")
-                        put("description", "Optional tool-round step budget override (1..40).")
                     })
                     put("context_slice", buildJsonObject {
                         put("type", "string")
@@ -241,7 +239,6 @@ fun taskDispatchTool(
             val presentationMode = TaskPresentationMode.fromWire(
                 obj["presentation_mode"]?.jsonPrimitive?.contentOrNull
             )
-            val runInBackground = obj["run_in_background"]?.jsonPrimitive?.booleanOrNull ?: true
             val (activeTgChatId, activeTgReplyToId) = turnRoutingProvider()
 
             val request = TaskDispatchRequest(
@@ -253,9 +250,7 @@ fun taskDispatchTool(
                 templateName = obj["template"]?.jsonPrimitive?.contentOrNull,
                 presentationMode = presentationMode,
                 workspaceCwd = obj["workspace_cwd"]?.jsonPrimitive?.contentOrNull,
-                runInBackground = runInBackground,
-                maxTrips = obj["max_trips"]?.jsonPrimitive?.intOrNull,
-                timeoutSeconds = obj["timeout_seconds"]?.jsonPrimitive?.intOrNull,
+                runInBackground = true,
                 contextSlice = obj["context_slice"]?.jsonPrimitive?.contentOrNull,
                 targetTelegramChatId = activeTgChatId,
                 replyToTelegramMessageId = activeTgReplyToId,
@@ -265,7 +260,6 @@ fun taskDispatchTool(
                 is DispatchOutcome.Rejected -> toolError(outcome.error, outcome.detail)
                 is DispatchOutcome.Dispatched -> {
                     val s = outcome.session
-                    val report = outcome.report
                     toolJson(buildJsonObject {
                         put("task_id", s.conversationId.toString())
                         put("title", s.title)
@@ -276,33 +270,85 @@ fun taskDispatchTool(
                             s.grantedPacks.sortedBy { it.wire }.forEach { add(it.wire) }
                         })
                         put("presentation_mode", s.presentationMode.wire)
-                        put("run_in_background", runInBackground)
-                        put("max_trips", s.maxTrips)
-                        if (!runInBackground && report != null) {
-                            put("summary", report.summary)
-                            if (report.artifacts.isNotEmpty()) {
-                                put("artifacts", buildJsonArray {
-                                    report.artifacts.forEach { add(encodeArtifactMetadata(it)) }
-                                })
-                            }
-                            if (report.suggestedMemories.isNotEmpty()) {
-                                put("suggested_memories", buildJsonArray {
-                                    report.suggestedMemories.forEach { mem ->
-                                        addJsonObject {
-                                            put("content", mem.content)
-                                            put("category", mem.category.wire)
-                                            put("pinned", mem.pinned)
-                                        }
-                                    }
-                                })
-                            }
-                        }
+                        put("run_in_background", true)
                     })
                 }
             }
         },
     )
 }
+
+fun taskWaitTool(
+    engine: TaskSessionEngine,
+    parentConversationId: Uuid? = MAIN_BOT_CONVERSATION_ID,
+): Tool = Tool(
+    name = "task_wait",
+    description = "Wait in an idle state until ALL specified background tasks finish (succeeded/failed/cancelled), " +
+        "a waited task requests parent-answerable clarification, or a new user message arrives. " +
+        "Call this whenever tasks are running and you have no other immediate work to do.",
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("task_ids", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject { put("type", "string") })
+                    put("description", "List of task_id UUIDs to wait for.")
+                })
+                put("task_id", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Optional single task_id UUID shorthand when waiting for one task.")
+                })
+            },
+            required = emptyList(),
+        )
+    },
+    execute = { args ->
+        val obj = args.jsonObject
+        val rawIds = buildList {
+            obj["task_ids"]?.let { runCatching { it.jsonArray }.getOrNull() }?.forEach { elem ->
+                elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            }
+            obj["task_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        }.distinct()
+
+        if (rawIds.isEmpty()) {
+            return@Tool toolError("missing_task_ids", "Provide at least one task_id in `task_ids`.")
+        }
+        val parsedIds = mutableListOf<Uuid>()
+        for (raw in rawIds) {
+            val uuid = runCatching { Uuid.parse(raw) }.getOrNull()
+                ?: return@Tool toolError("invalid_task_id", "Invalid task_id UUID: $raw")
+            parsedIds += uuid
+        }
+
+        val waitResult = engine.awaitTasks(
+            parentConversationId = parentConversationId ?: MAIN_BOT_CONVERSATION_ID,
+            taskIds = parsedIds,
+        )
+        if (waitResult.error != null) {
+            return@Tool toolError(waitResult.error, waitResult.detail ?: waitResult.error)
+        }
+        toolJson(buildJsonObject {
+            put("reason", waitResult.reason)
+            put("tasks", buildJsonArray {
+                waitResult.tasks.forEach { snap ->
+                    addJsonObject {
+                        put("task_id", snap.taskId.toString())
+                        put("title", snap.title)
+                        put("status", snap.status.wire)
+                        snap.summary?.let { put("summary", it) }
+                        if (snap.artifacts.isNotEmpty()) {
+                            put("artifacts", buildJsonArray {
+                                snap.artifacts.forEach { add(encodeArtifactMetadata(it)) }
+                            })
+                        }
+                        snap.pendingEscalation?.let { put("pending_escalation", encodePendingEscalation(it)) }
+                    }
+                }
+            })
+        })
+    },
+)
 
 fun taskListTool(taskSessionRepo: TaskSessionRepository): Tool = Tool(
     name = "task_list",
@@ -825,7 +871,7 @@ fun taskReportTool(
     taskWorkspaceId: Uuid? = null,
 ): Tool = Tool(
     name = "task_report",
-    description = "Submit your final structured task report to the Main Bot, persisting any deliverables as artifacts (with stable short IDs) and optional durable suggested_memories. Always call this when finishing a task.",
+    description = "Submit your final structured task report to the Main Bot, persisting any deliverables as artifacts (with stable short IDs). Always call this when finishing a task.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -868,7 +914,7 @@ fun taskReportTool(
                 })
                 put("suggested_memories", buildJsonObject {
                     put("type", "array")
-                    put("description", "Optional durable user preferences, project facts, routines, or decisions for the Main Bot to vet and store.")
+                    put("description", "Rarely needed: ultra-brief long-term user facts ONLY (never task summaries, task decisions, or workspace inventories). Omit in almost all tasks.")
                     put("items", buildJsonObject {
                         put("type", "object")
                         put("properties", buildJsonObject {
@@ -955,7 +1001,7 @@ fun taskAskClarificationTool(
     taskConversationId: Uuid,
 ): Tool = Tool(
     name = "task_ask_clarification",
-    description = "Suspend this task and ask for clarification when blocked by genuine ambiguity, missing preferences, or an irreversible choice. Your execution timeout clock pauses while waiting.",
+    description = "Suspend this task and ask for clarification when blocked by genuine ambiguity, missing preferences, or an irreversible choice.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -1034,7 +1080,7 @@ fun taskRequestCapabilityTool(
     taskConversationId: Uuid,
 ): Tool = Tool(
     name = "task_request_capability",
-    description = "Request an additional capability pack when required work falls outside your granted packs. Suspends with paused timeout if human approval is needed; once approved, new tools activate on your next step.",
+    description = "Request an additional capability pack when required work falls outside your granted packs. Suspends while waiting for approval; once approved, new tools activate on your next step.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {

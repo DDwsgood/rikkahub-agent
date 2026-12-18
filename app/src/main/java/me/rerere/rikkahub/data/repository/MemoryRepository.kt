@@ -58,15 +58,9 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         content: String,
         category: String? = null,
         pinned: Boolean? = null,
+        expectedOwnerId: String? = null,
     ): AssistantMemory {
-        val old = memoryDAO.getMemoryById(id) ?: error("Memory record #$id not found")
-        val newMemory = old.copy(
-            content = content,
-            category = category?.takeIf { it.isNotBlank() } ?: old.category,
-            pinned = pinned ?: old.pinned,
-            updatedAtMs = System.currentTimeMillis(),
-        )
-        memoryDAO.updateMemory(newMemory)
+        val newMemory = memoryDAO.updateContent(id, expectedOwnerId, content, category, pinned)
         versionCounter.incrementAndGet()
         return newMemory.toModel()
     }
@@ -92,8 +86,9 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         return entity.copy(id = newId).toModel()
     }
 
-    suspend fun deleteMemory(id: Int) {
-        memoryDAO.deleteMemory(id)
+    suspend fun deleteMemory(id: Int, expectedOwnerId: String? = null) {
+        if (expectedOwnerId == null) memoryDAO.deleteMemory(id)
+        else memoryDAO.deleteOwnedMemory(id, expectedOwnerId)
         versionCounter.incrementAndGet()
     }
 

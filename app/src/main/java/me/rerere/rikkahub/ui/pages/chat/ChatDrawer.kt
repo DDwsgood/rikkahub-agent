@@ -1066,13 +1066,17 @@ private fun DrawerTaskRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = stringResource(
-                        R.string.drawer_task_meta_line,
-                        statusLabel,
-                        triggerLabel,
-                        task.tripCount,
-                        task.maxTrips,
-                    ),
+                    text = if (task.maxTrips > 0) {
+                        stringResource(
+                            R.string.drawer_task_meta_line,
+                            statusLabel,
+                            triggerLabel,
+                            task.tripCount,
+                            task.maxTrips,
+                        )
+                    } else {
+                        "$statusLabel · $triggerLabel · ${stringResource(R.string.task_detail_steps_count, task.tripCount)}"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = statusColor,
                 )

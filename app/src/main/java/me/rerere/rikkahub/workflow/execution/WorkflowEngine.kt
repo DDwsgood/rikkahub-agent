@@ -426,6 +426,11 @@ class WorkflowEngine(
                 baseTerminal
             }
             upsertWorkflowTaskSessionBestEffort(taskSessionRepo, terminalSession)
+            runCatching {
+                GlobalContext.getOrNull()
+                    ?.getOrNull<me.rerere.rikkahub.data.bot.TaskSessionEngine>()
+                    ?.notifyTaskStateChanged(terminalSession.conversationId)
+            }
         }
         return FireOutcome(status, error, summary)
     }

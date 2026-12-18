@@ -9,6 +9,7 @@ import me.rerere.hugeicons.stroke.ArrowUpDouble
 import me.rerere.hugeicons.stroke.CursorPointer01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Clock02
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
@@ -126,6 +127,7 @@ fun ChatList(
     state: LazyListState,
     loading: Boolean,
     processingStatus: String? = null,
+    waitingForTasks: me.rerere.rikkahub.data.bot.WaitingTasksState? = null,
     previewMode: Boolean,
     settings: Settings,
     hazeState: HazeState,
@@ -170,6 +172,7 @@ fun ChatList(
                 state = state,
                 loading = loading,
                 processingStatus = processingStatus,
+                waitingForTasks = waitingForTasks,
                 settings = settings,
                 hazeState = hazeState,
                 errors = errors,
@@ -201,6 +204,7 @@ private fun ChatListNormal(
     state: LazyListState,
     loading: Boolean,
     processingStatus: String? = null,
+    waitingForTasks: me.rerere.rikkahub.data.bot.WaitingTasksState? = null,
     settings: Settings,
     hazeState: HazeState,
     errors: List<ChatError>,
@@ -297,36 +301,58 @@ private fun ChatListNormal(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        // 自动滚动到底部
+        // 自动滚动到底部（防拖拽/惯性滑动跳跃）
         if (settings.displaySetting.enableAutoScroll) {
             val loadingState by rememberUpdatedState(loading)
             LaunchedEffect(state, conversation.id) {
                 var following = !state.canScrollForward
+                var prevTotalItems = state.layoutInfo.totalItemsCount
+                var prevTailBottom = state.layoutInfo.visibleItemsInfo.lastOrNull()?.let { it.offset + it.size } ?: 0
                 snapshotFlow {
                     val active = loadingState
+                    val scrolling = state.isScrollInProgress
                     val canScroll = state.canScrollForward
-                    val tailBottom = if (active && canScroll) {
-                        state.layoutInfo.visibleItemsInfo.lastOrNull()?.let { it.index to (it.offset + it.size) }
-                    } else {
-                        null
-                    }
-                    listOf(active, state.isScrollInProgress, canScroll, state.layoutInfo.totalItemsCount, tailBottom)
+                    val layout = state.layoutInfo
+                    val count = layout.totalItemsCount
+                    val lastVisible = layout.visibleItemsInfo.lastOrNull()
+                    val viewportEnd = layout.viewportEndOffset
+                    val tailBottom = lastVisible?.let { it.offset + it.size } ?: 0
+                    val nearBottom = !canScroll || (
+                        lastVisible != null &&
+                            lastVisible.index >= count - 2 &&
+                            (tailBottom - viewportEnd) <= 96
+                        )
+                    listOf(active, scrolling, canScroll, nearBottom, count, tailBottom, viewportEnd)
                 }.collect { snapshot ->
                     val active = snapshot[0] as Boolean
                     val scrolling = snapshot[1] as Boolean
                     val canScroll = snapshot[2] as Boolean
-                    val count = snapshot[3] as Int
-                    if (!active) {
-                        // Track whether the user was at the bottom BEFORE loading flips true,
-                        // so inserting LoadingIndicatorKey on the first frame does not disarm auto-scroll.
+                    val nearBottom = snapshot[3] as Boolean
+                    val count = snapshot[4] as Int
+                    val tailBottom = snapshot[5] as Int
+                    val viewportEnd = snapshot[6] as Int
+
+                    if (scrolling) {
+                        // User is actively dragging or flinging: disengage auto-follow the moment
+                        // they move away from the bottom; only re-arm once they reach the bottom.
                         following = !canScroll
-                    } else if (scrolling || !canScroll) {
+                    } else if (!active) {
                         following = !canScroll
+                    } else if (!canScroll) {
+                        following = true
                     } else if (following && count > 0) {
-                        // Only a newly displaced bottom needs a remeasure. A drag opts out until
-                        // the user returns to the bottom; text-only recompositions do nothing.
-                        state.requestScrollToItem(count - 1)
+                        val contentGrew = count > prevTotalItems || tailBottom > prevTailBottom
+                        if (contentGrew) {
+                            val overshoot = (tailBottom - viewportEnd).toFloat()
+                            if (nearBottom && overshoot > 0f && overshoot < 2000f) {
+                                state.scrollBy(overshoot)
+                            } else {
+                                state.scrollToItem(count - 1)
+                            }
+                        }
                     }
+                    prevTotalItems = count
+                    prevTailBottom = tailBottom
                 }
             }
         }
@@ -441,22 +467,69 @@ private fun ChatListNormal(
 
             if (loading) {
                 item(LoadingIndicatorKey) {
-                    Row(
-                        modifier = Modifier.padding(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        RabbitLoadingIndicator(
-                            modifier = Modifier.size(28.dp)
-                        )
-                        AnimatedVisibility(
-                            visible = processingStatus != null,
+                    if (waitingForTasks != null) {
+                        val waitCount = waitingForTasks.taskIds.size
+                        val titleSummary = waitingForTasks.taskTitles
+                            .filter { it.isNotBlank() }
+                            .take(3)
+                            .joinToString(" · ")
+                        val headerText = if (waitCount > 1) {
+                            "${stringResource(R.string.chat_waiting_for_tasks)} ($waitCount)"
+                        } else {
+                            stringResource(R.string.chat_waiting_for_tasks)
+                        }
+                        Surface(
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
                         ) {
-                            Text(
-                                text = processingStatus ?: "",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Clock02,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = headerText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    if (titleSummary.isNotEmpty()) {
+                                        Text(
+                                            text = titleSummary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RabbitLoadingIndicator(
+                                modifier = Modifier.size(28.dp)
                             )
+                            AnimatedVisibility(
+                                visible = processingStatus != null,
+                            ) {
+                                Text(
+                                    text = processingStatus ?: "",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }

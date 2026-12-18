@@ -109,12 +109,53 @@ class ScheduledJobsViewModel(
     }
 
     fun delete(id: String, onDone: () -> Unit = {}) {
+        if (me.rerere.rikkahub.data.bot.isSystemProtectedScheduledJob(id)) return
         viewModelScope.launch(Dispatchers.IO) {
             scheduler.cancel(id)
             runRepository.deleteAllForJob(id)
             repository.deleteById(id)
             // Callers pass UI work (nav.popBackStack) — must not run on the IO dispatcher.
             withContext(Dispatchers.Main) { onDone() }
+        }
+    }
+
+    /**
+     * Updates a scheduled job's cron expression / interval, prompt, and enabled flag directly
+     * from the detail screen, then re-schedules or cancels WorkManager / alarms atomically.
+     */
+    suspend fun updateJobConfig(
+        id: String,
+        cronExpression: String?,
+        prompt: String?,
+        enabled: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val existing = repository.getById(id) ?: error("Job not found: $id")
+            val trimmedCron = cronExpression?.trim()?.takeIf { it.isNotEmpty() }
+            val effectiveCron = trimmedCron ?: existing.cronExpression
+            val cronChanged = effectiveCron != existing.cronExpression
+            val updated = existing.copy(
+                cronExpression = effectiveCron,
+                prompt = prompt?.trim() ?: existing.prompt,
+                enabled = enabled,
+                nextRunAtMs = if (cronChanged) null else existing.nextRunAtMs,
+            )
+            if (updated.scheduleType == "cron" && !updated.cronExpression.isNullOrBlank()) {
+                val nowMs = System.currentTimeMillis()
+                val previewNext = CronJobScheduler.nextRunMs(updated.copy(enabled = true), nowMs)
+                require(previewNext != null) { "Invalid schedule expression: ${updated.cronExpression}" }
+                val finalJob = updated.copy(nextRunAtMs = if (enabled) previewNext else null)
+                repository.upsert(finalJob)
+                if (enabled) {
+                    scheduler.schedule(finalJob)
+                } else {
+                    scheduler.cancel(id)
+                }
+            } else {
+                repository.upsert(updated)
+                if (enabled) scheduler.schedule(updated) else scheduler.cancel(id)
+            }
+            Unit
         }
     }
 

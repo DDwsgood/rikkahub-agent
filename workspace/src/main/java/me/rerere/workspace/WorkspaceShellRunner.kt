@@ -71,12 +71,18 @@ class HostShellRunner : WorkspaceShellRunner {
         if (File("/system/bin/sh").exists()) "/system/bin/sh" else "/bin/sh"
 }
 
-// 单个流保留的最大字符数, 防止命令疯狂输出导致 OOM 或撑爆 LLM 上下文
+// 单个流保留的最大 UTF-8 字节数, 防止命令疯狂输出导致 OOM 或撑爆 LLM 上下文
 const val MAX_OUTPUT_CHARS = 128 * 1024
+const val MAX_OUTPUT_BYTES = 128 * 1024
 
-fun Process.readResult(timeoutMillis: Long, stdin: ByteArray? = null): WorkspaceCommandResult {
-    val stdout = StreamCollector(inputStream)
-    val stderr = StreamCollector(errorStream)
+fun Process.readResult(
+    timeoutMillis: Long,
+    stdin: ByteArray? = null,
+    maxStdoutBytes: Int = MAX_OUTPUT_BYTES,
+    maxStderrBytes: Int = MAX_OUTPUT_BYTES,
+): WorkspaceCommandResult {
+    val stdout = StreamCollector(inputStream, maxBytes = maxStdoutBytes.coerceAtLeast(1))
+    val stderr = StreamCollector(errorStream, maxBytes = maxStderrBytes.coerceAtLeast(1))
     val stdinWriter = stdin?.let { bytes -> StreamWriter(outputStream, bytes) }
     if (stdinWriter == null) {
         // 没有 stdin 输入时立即关闭管道, 让子进程读到 EOF;
@@ -137,28 +143,80 @@ private class StreamWriter(
 
 private class StreamCollector(
     stream: InputStream,
-    private val maxChars: Int = MAX_OUTPUT_CHARS,
+    private val maxBytes: Int = MAX_OUTPUT_BYTES,
 ) {
     private val builder = StringBuilder()
+    private var usedBytes = 0
 
     @Volatile
     var truncated = false
         private set
 
+    private fun utf8Bytes(codePoint: Int): Int = when {
+        codePoint <= 0x7F -> 1
+        codePoint <= 0x7FF -> 2
+        codePoint <= 0xFFFF -> 3
+        else -> 4
+    }
+
     private val thread = Thread {
         try {
-            stream.bufferedReader().use { reader ->
+            stream.bufferedReader(Charsets.UTF_8).use { reader ->
                 val buffer = CharArray(4096)
+                var pendingHighSurrogate: Char? = null
                 while (true) {
                     val read = reader.read(buffer)
                     if (read < 0) break
                     // 超出上限后继续读到 EOF 并丢弃，否则管道写满会阻塞子进程导致其无法退出
+                    if (truncated) continue
                     synchronized(builder) {
-                        val remaining = maxChars - builder.length
-                        if (remaining > 0) {
-                            builder.append(buffer, 0, minOf(read, remaining))
+                        var i = 0
+                        while (i < read && !truncated) {
+                            val ch = buffer[i++]
+                            val pending = pendingHighSurrogate
+                            if (pending != null) {
+                                pendingHighSurrogate = null
+                                if (ch.isLowSurrogate()) {
+                                    if (usedBytes + 4 <= maxBytes) {
+                                        builder.append(pending)
+                                        builder.append(ch)
+                                        usedBytes += 4
+                                    } else {
+                                        truncated = true
+                                    }
+                                    continue
+                                } else {
+                                    // Unpaired high surrogate (3 bytes in UTF-8 replacement)
+                                    if (usedBytes + 3 <= maxBytes) {
+                                        builder.append(pending)
+                                        usedBytes += 3
+                                    } else {
+                                        truncated = true
+                                        break
+                                    }
+                                }
+                            }
+                            if (ch.isHighSurrogate()) {
+                                pendingHighSurrogate = ch
+                                continue
+                            }
+                            val need = utf8Bytes(ch.code)
+                            if (usedBytes + need <= maxBytes) {
+                                builder.append(ch)
+                                usedBytes += need
+                            } else {
+                                truncated = true
+                            }
                         }
-                        if (read > remaining) {
+                    }
+                }
+                val dangling = pendingHighSurrogate
+                if (dangling != null && !truncated) {
+                    synchronized(builder) {
+                        if (usedBytes + 3 <= maxBytes) {
+                            builder.append(dangling)
+                            usedBytes += 3
+                        } else {
                             truncated = true
                         }
                     }

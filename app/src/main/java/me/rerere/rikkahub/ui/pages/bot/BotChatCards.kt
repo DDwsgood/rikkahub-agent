@@ -985,7 +985,11 @@ fun InlineTaskCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val statusLabel = task.status.displayLabel()
-                val stepsText = stringResource(R.string.bot_task_steps_ratio, task.tripCount, task.maxTrips)
+                val stepsText = if (task.maxTrips > 0) {
+                    stringResource(R.string.bot_task_steps_ratio, task.tripCount, task.maxTrips)
+                } else {
+                    stringResource(R.string.task_detail_steps_count, task.tripCount)
+                }
                 Text(
                     text = buildString {
                         append(statusLabel)

@@ -19,18 +19,17 @@ fun ImeLazyListAutoScroller(
 ) {
     val ime = WindowInsets.ime
     val localDensity = LocalDensity.current
-    var imeHeigh by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
+    var imeHeight by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lazyListState) {
         snapshotFlow {
             ime.getBottom(localDensity)
         }.collect { keyboardHeight ->
-            if (keyboardHeight > 0) {
-                if (imeHeigh < keyboardHeight) {
-                    lazyListState.scrollBy((keyboardHeight - imeHeigh).toFloat())
-                } else {
-                    lazyListState.scrollBy((keyboardHeight - imeHeigh).toFloat())
-                }
-                imeHeigh = keyboardHeight
+            val delta = keyboardHeight - imeHeight
+            imeHeight = keyboardHeight
+            // Only nudge the list upward as the keyboard rises; never jump when closing
+            // or while the user is actively dragging the list.
+            if (keyboardHeight > 0 && delta > 0 && !lazyListState.isScrollInProgress) {
+                lazyListState.scrollBy(delta.toFloat())
             }
         }
     }

@@ -258,7 +258,7 @@ data class TaskSession(
     val summary: String? = null,
     val workspaceCwd: String? = null,
     val tripCount: Int = 0,
-    val maxTrips: Int = 15,
+    val maxTrips: Int = 0,
     val tokensIn: Long = 0L,
     val tokensOut: Long = 0L,
     val createdAtMs: Long,
@@ -532,12 +532,7 @@ object CapabilityPackCatalog {
         return result
     }
 
-    fun defaultMaxTrips(tier: ModelTier): Int = when (tier) {
-        ModelTier.FAST -> 8
-        ModelTier.BALANCED -> 15
-        ModelTier.DEEP -> 25
-        ModelTier.CUSTOM -> 15
-    }
+    fun defaultMaxTrips(tier: ModelTier): Int = 0
 
     /**
      * Resolves a semantic [ModelTier] into a configured chat model UUID from [settings].

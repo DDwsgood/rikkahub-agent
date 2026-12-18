@@ -24,8 +24,8 @@ class SystemPromptBuilder {
 
     /**
      * Returns the system prompt split into `(stable, volatile)`.
-     * - stable: assistant prompt + communication policy + tool guidance + tool prompts.
-     * - volatile: memory + recent chats + per-call addendum.
+     * - stable: assistant prompt + communication policy + tool guidance + tool prompts + fixed English core memory at the tail.
+     * - volatile: legacy memory fallback (if any) + recent chats + per-call dynamic state/addendum.
      * Either may be blank.
      */
     fun buildSections(
@@ -34,6 +34,7 @@ class SystemPromptBuilder {
         recentChatsPrompt: String = "",
         toolPrompts: List<String> = emptyList(),
         systemAddendum: String? = null,
+        coreMemoryPrompt: String = "",
     ): Pair<String, String> {
         val stable = buildString {
             if (assistantPrompt.isNotBlank()) append(assistantPrompt)
@@ -46,6 +47,11 @@ class SystemPromptBuilder {
                     if (index > 0) appendLine()
                     append(toolPrompt)
                 }
+            }
+            if (coreMemoryPrompt.isNotBlank()) {
+                if (isNotEmpty()) appendLine()
+                appendLine()
+                append(coreMemoryPrompt.trim())
             }
         }.trim()
 
@@ -72,9 +78,15 @@ class SystemPromptBuilder {
         recentChatsPrompt: String = "",
         toolPrompts: List<String> = emptyList(),
         systemAddendum: String? = null,
+        coreMemoryPrompt: String = "",
     ): String {
         val (stable, volatile) = buildSections(
-            assistantPrompt, memoryPrompt, recentChatsPrompt, toolPrompts, systemAddendum
+            assistantPrompt = assistantPrompt,
+            memoryPrompt = memoryPrompt,
+            recentChatsPrompt = recentChatsPrompt,
+            toolPrompts = toolPrompts,
+            systemAddendum = systemAddendum,
+            coreMemoryPrompt = coreMemoryPrompt,
         )
         return listOf(stable, volatile).filter { it.isNotBlank() }.joinToString("\n")
     }

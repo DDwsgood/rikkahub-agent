@@ -17,11 +17,9 @@ object TermuxDefaults {
     /** Hard ceiling: 10 min (600 s). Same as BrowserToolDefaults' per-tool max. */
     const val MAX_COMMAND_TIMEOUT_MS     = 600_000L  // 10 min
 
-    // --- Per-turn tool-call step cap (app-wide) --------------------------------------------
-    // Zero disables the step cap. Positive values have no configured upper bound; the loop
-    // guard and user Stop remain available to terminate runaway turns.
-    const val DEFAULT_MAX_TOOL_STEPS = 500
-    const val MIN_MAX_TOOL_STEPS     =   0
+    // --- Per-turn tool-call step cap (disabled — tasks and conversations have no artificial step limit) ---
+    const val DEFAULT_MAX_TOOL_STEPS = 0
+    const val MIN_MAX_TOOL_STEPS     = 0
 
     // --- Verify smoke-test timeout ---------------------------------------------------------
     const val DEFAULT_VERIFY_TIMEOUT_MS =  8_000L   //  8 s

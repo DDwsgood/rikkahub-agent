@@ -652,26 +652,17 @@ class SettingsStore internal constructor(
             }
         }
         assistants = assistants.map { assistant ->
-            val isDefault = DEFAULT_ASSISTANTS.any { it.id == assistant.id }
-            val assistant = if (assistant.id == DEFAULT_INFO_ASSISTANT_ID && assistant.systemPrompt == LEGACY_INFO_PROMPT) {
+            val updatedPrompt = if (assistant.id == DEFAULT_INFO_ASSISTANT_ID && assistant.systemPrompt == LEGACY_INFO_PROMPT) {
                 assistant.copy(systemPrompt = DEFAULT_INFO_PROMPT)
             } else assistant
-            if (isDefault && assistant.enabledSkills.isEmpty()) {
-                assistant.copy(enabledSkills = setOf("agent-core"))
-            } else assistant
-        }.toMutableList()
-        val skillsToSeed = DEFAULT_AUTO_ENABLED_SKILLS - raw.autoEnabledDefaultSkills
-        if (skillsToSeed.isNotEmpty()) {
-            assistants = assistants.map { assistant ->
-                if (DEFAULT_ASSISTANTS.any { d -> d.id == assistant.id }) {
-                    assistant.copy(enabledSkills = assistant.enabledSkills + skillsToSeed)
-                } else assistant
-            }.toMutableList()
-        }
-        assistants = assistants.map { assistant ->
-            if ("autonomous-agent" in assistant.enabledSkills) {
-                assistant.copy(enabledSkills = assistant.enabledSkills - "autonomous-agent")
-            } else assistant
+            // Strip legacy RikkaHub single-agent `agent-core` & `autonomous-agent` skills so they
+            // never pollute Main Bot / Task Session system prompts.
+            val cleanedSkills = updatedPrompt.enabledSkills - "agent-core" - "autonomous-agent"
+            if (cleanedSkills != updatedPrompt.enabledSkills) {
+                updatedPrompt.copy(enabledSkills = cleanedSkills)
+            } else {
+                updatedPrompt
+            }
         }.toMutableList()
         val newAutoEnabled = raw.autoEnabledDefaultSkills + DEFAULT_AUTO_ENABLED_SKILLS
         val ttsProviders = raw.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }.toMutableList()
@@ -1329,7 +1320,7 @@ internal val DEFAULT_ASSISTANT_ID = Uuid.parse("0950e2dc-9bd5-4801-afa3-aa887aa3
  * lazy (loaded on demand). Seeded to disk by [SkillManager.seedDefaultSkillsIfNeeded] and
  * added to the default assistants' enabledSkills once via [Settings.autoEnabledDefaultSkills].
  */
-internal val DEFAULT_AUTO_ENABLED_SKILLS = setOf("openclaw-converter")
+internal val DEFAULT_AUTO_ENABLED_SKILLS = emptySet<String>()
 
 private val DEFAULT_INFO_ASSISTANT_ID = Uuid.parse("3d47790c-c415-4b90-9388-751128adb0a0")
 private const val DEFAULT_INFO_PROMPT = "You are {{char}}, powered by {{model_name}}, on {{user}}'s Android device. Locale: {{locale}}; time zone: {{timezone}}."
@@ -1356,17 +1347,17 @@ internal val DEFAULT_ASSISTANTS = listOf(
         id = DEFAULT_ASSISTANT_ID,
         name = "",
         systemPrompt = "",
-        // The agent-core skill bundle (SOUL/HEARTBEAT/TOOLS) ships with the app and is what
-        // teaches every model "you are running on RikkaHub, here are the tools, here is how
-        // to avoid loops". Auto-enabling it on default assistants means new users get an
-        // agent-aware model out of the box without having to discover the skill toggle.
-        enabledSkills = setOf("agent-core") + DEFAULT_AUTO_ENABLED_SKILLS,
+        enableMemory = true,
+        useGlobalMemory = true,
+        enabledSkills = emptySet(),
     ),
     Assistant(
         id = DEFAULT_INFO_ASSISTANT_ID,
         name = "",
         systemPrompt = DEFAULT_INFO_PROMPT,
-        enabledSkills = setOf("agent-core") + DEFAULT_AUTO_ENABLED_SKILLS,
+        enableMemory = true,
+        useGlobalMemory = true,
+        enabledSkills = emptySet(),
     ),
 )
 

@@ -553,6 +553,7 @@ class ChatService(
     private val taskArtifactRepository: me.rerere.rikkahub.data.repository.TaskArtifactRepository? = null,
     private val taskSessionEngine: me.rerere.rikkahub.data.bot.TaskSessionEngine? = null,
     private val taskEscalationCoordinator: me.rerere.rikkahub.data.bot.TaskEscalationCoordinator? = null,
+    private val coreMemoryStore: me.rerere.rikkahub.data.bot.CoreMemoryStore? = null,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
@@ -925,8 +926,26 @@ class ChatService(
         return session.generationJob
     }
 
+    private val emptyWaitingTasksFlow =
+        MutableStateFlow<me.rerere.rikkahub.data.bot.WaitingTasksState?>(null).asStateFlow()
+
     fun getProcessingStatusFlow(conversationId: Uuid): StateFlow<String?> {
         return getOrCreateSession(conversationId).processingStatus
+    }
+
+    fun getWaitingForTasksFlow(conversationId: Uuid): StateFlow<me.rerere.rikkahub.data.bot.WaitingTasksState?> {
+        return taskSessionEngine?.observeWaitingTasks(conversationId) ?: emptyWaitingTasksFlow
+    }
+
+    fun hasPendingSteer(conversationId: Uuid): Boolean =
+        sessions[conversationId]?.hasPendingSteer() == true
+
+    internal fun discardQueuedTaskCompletion(conversationId: Uuid, taskId: Uuid) {
+        val queue = sessions[conversationId]?.messageQueue ?: return
+        val toRemove = queue.state.value.messages
+            .filter { it.sourceTaskId == taskId && it.origin == TurnOrigin.TASK }
+            .map { it.id }
+        toRemove.forEach { queue.remove(it) }
     }
 
     fun getConversationJobs(): Flow<Map<Uuid, Job?>> {
@@ -1395,10 +1414,16 @@ class ChatService(
     fun steerMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
+        fallbackToSend: Boolean = true,
     ): CompletableDeferred<SendMessageResult> {
         val session = getOrCreateSession(conversationId)
         val job = session.getJob()
         if (job == null || !job.isActive || content.isEmptyInputMessage()) {
+            if (!fallbackToSend) {
+                return CompletableDeferred(
+                    SendMessageResult(success = false, errorMessage = "not_generating")
+                )
+            }
             // Not generating (or nothing to send): identical semantics to sendMessage.
             return sendMessage(conversationId, content)
         }
@@ -1436,6 +1461,9 @@ class ChatService(
                     )
                 }
                 sessions[conversationId]?.enqueueSteer(message)
+                // If Main Bot is idling inside `task_wait`, wake it immediately so it handles
+                // the user's new message or correction right away.
+                taskSessionEngine?.interruptWaitForUserMessage(conversationId)
                 // Persist right away: generation chunks only write to disk at specific
                 // points, and a process kill shouldn't eat a message the user saw sent.
                 saveConversation(conversationId, getConversationFlow(conversationId).value)
@@ -1855,34 +1883,12 @@ class ChatService(
         session.setJob(job, cancelPrevious = false)
     }
 
-    /** Always-scope grant for [toolName]. Workspace tools (the "workspace_" prefix,
-     *  reserved by createWorkspaceTools) must NOT land in the global always-allow set -
-     *  that set is checked in every workspace, so a global grant would silently override
-     *  each workspace's own per-tool toggle. Route those through a per-workspace override
-     *  instead, resolving the workspace the same way createWorkspaceToolsIfReady does
-     *  (via the conversation's assistant). Fall back to a ChatScope-style grant (this
-     *  conversation only) when no workspace is resolvable, never the global set. */
+    /**
+     * Always-scope grant for [toolName]. All tools — including workspace tools — are governed
+     * uniformly by the global 3-tier permission system ([ToolApprovalPreferences]).
+     */
     private suspend fun grantAlwaysScope(conversationId: Uuid, toolName: String) {
-        if (isWorkspaceToolName(toolName)) {
-            val conversation = conversationRepo.getConversationById(conversationId)
-            val assistant = conversation?.let {
-                settingsStore.settingsFlow.first().getAssistantById(it.assistantId)
-            }
-            val workspaceId = assistant?.workspaceId?.toString()
-            val granted = workspaceId != null &&
-                workspaceRepository.setToolApproval(workspaceId, toolName, needsApproval = false)
-            if (!granted) {
-                // Workspace row missing (delete/grant race) or unresolvable - fall back to
-                // the chat-scoped grant so the user's Always tap never silently does nothing.
-                if (workspaceId != null) {
-                    Log.w(TAG, "setToolApproval found no workspace row for '$workspaceId', falling back to chat-scoped grant for '$toolName'")
-                }
-                me.rerere.rikkahub.data.ai.tools
-                    .ToolApprovalAllowList.grantForChat(conversationId, toolName)
-            }
-        } else {
-            toolApprovalPreferences.grantAlways(toolName)
-        }
+        toolApprovalPreferences.grantAlways(toolName)
     }
 
     /** Outcome of [rerunTool]. [Failure.message] is a short, non-localized diagnostic
@@ -2300,23 +2306,44 @@ class ChatService(
                 modelCanSeeImages = Modality.IMAGE in model.inputModalities,
                 isTaskSession = activeTaskSession != null,
                 allowBrowserInteract = allowBrowserInteractForSession,
-                maxToolStepsOverride = activeTaskSession?.maxTrips,
+                maxToolStepsOverride = 0,
             )
             val effectiveInitialTools = me.rerere.rikkahub.data.ai.tools
                 .effectiveInitialExposedTools(settings.initialExposedTools)
 
+            val isMemoryCurationSession = me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry
+                .isCurationSession(conversationId)
+
             // P0-04: Enforce SessionKind strictly across memory and recent-chats access.
             val effectiveAssistant = when {
+                isMemoryCurationSession -> assistant.copy(
+                    enableMemory = false, // Curator inspects memories via dedicated curation tools
+                    enableRecentChatsReference = false,
+                    enabledSkills = emptySet(),
+                )
                 isScratchpadSession -> assistant.copy(
                     enableMemory = false,
                     useGlobalMemory = false,
                     enableRecentChatsReference = false,
+                    enabledSkills = assistant.enabledSkills - "agent-core",
                 )
                 activeTaskSession != null -> assistant.copy(
-                    enableMemory = false, // Single-Writer: Task workers use read-only memory_recall
+                    // Task workers can read `<core_memory>` (via assistant.enableMemory) and query
+                    // RAG via `memory_recall`, while `allowMemoryWriteTool = false` prevents writes.
                     enableRecentChatsReference = false,
+                    enabledSkills = assistant.enabledSkills - "agent-core",
+                )
+                isMainBotSession -> assistant.copy(
+                    // Main Bot never loads legacy single-agent `agent-core` skill prose.
+                    enabledSkills = assistant.enabledSkills - "agent-core",
                 )
                 else -> assistant
+            }
+            val allowMemoryWriteTool = when {
+                isMemoryCurationSession -> false
+                isScratchpadSession -> false
+                activeTaskSession != null -> false
+                else -> effectiveAssistant.enableMemory
             }
 
             val allLocalTools = when {
@@ -2474,10 +2501,20 @@ class ChatService(
             //    search_tools and configured initialExposedTools fully documented, and all
             //    other codemode tools listed by name only).
             val discoveredToolNames = session.discoveredToolNames
-            val directLocalTools = allLocalTools.filter {
-                !isCodeModeTool(it.name) && it.name != "eval_javascript"
+            val directLocalTools = if (isMainBotSession) {
+                // Main Bot thin-orchestrator surface: expose its lightweight coordination tools
+                // directly without `code_mode` so Main Bot never executes scripts or recon itself.
+                allLocalTools.filter { it.name != "eval_javascript" }
+            } else {
+                allLocalTools.filter {
+                    !isCodeModeTool(it.name) && it.name != "eval_javascript"
+                }
             }
-            val codemodeLocalTools = allLocalTools.filter { isCodeModeTool(it.name) }
+            val codemodeLocalTools = if (isMainBotSession) {
+                emptyList()
+            } else {
+                allLocalTools.filter { isCodeModeTool(it.name) }
+            }
             val codemodeTools = codemodeLocalTools + mcpToolDefinitions
 
             val discoverableTools = buildDiscoverableToolMap(allLocalTools, mcpToolDefinitions, workspaceTools)
@@ -2557,18 +2594,29 @@ class ChatService(
                 }.filter { isTaskToolCurrentlyAuthorized(it.name) }
             }
 
-            val invocationCtx = baseInvocationCtx.copy(
-                // P0-05: Hot-reload newly granted packs (including lazy MCP & Termux) AND enforce
-                // immediate live revocation across direct tools, resolvable tools, and CodeMode.
-                isToolAuthorized = if (activeTaskSession != null) ::isTaskToolCurrentlyAuthorized else null,
-                dynamicToolsProvider = { resolveDynamicTaskTools() },
-                resolvableToolsProvider = {
-                    val dynamic = resolveDynamicTaskTools()
-                    (discoverableTools.values + dynamic)
-                        .filter { isTaskToolCurrentlyAuthorized(it.name) }
-                        .distinctBy { it.name }
-                },
-            )
+            val invocationCtx = if (isMemoryCurationSession) {
+                // Memory Curation runs with an exclusive allow-list of ONLY the 4 curation tools
+                // and no dynamic/resolvable fallback paths — keeping core-memory write access
+                // strictly isolated from ordinary tasks and capability packs.
+                baseInvocationCtx.copy(
+                    isToolAuthorized = { name -> me.rerere.rikkahub.data.bot.isMemoryCurationToolAuthorized(name) },
+                    dynamicToolsProvider = { emptyList() },
+                    resolvableToolsProvider = { emptyList() },
+                )
+            } else {
+                baseInvocationCtx.copy(
+                    // P0-05: Hot-reload newly granted packs (including lazy MCP & Termux) AND enforce
+                    // immediate live revocation across direct tools, resolvable tools, and CodeMode.
+                    isToolAuthorized = if (activeTaskSession != null) ::isTaskToolCurrentlyAuthorized else null,
+                    dynamicToolsProvider = { resolveDynamicTaskTools() },
+                    resolvableToolsProvider = {
+                        val dynamic = resolveDynamicTaskTools()
+                        (discoverableTools.values + dynamic)
+                            .filter { isTaskToolCurrentlyAuthorized(it.name) }
+                            .distinctBy { it.name }
+                    },
+                )
+            }
 
             // Snapshot & pin volatile-across-turns inputs (date, battery, memory, recent chats)
             // so consecutive turns in the same conversation preserve a byte-identical prefix.
@@ -2593,17 +2641,19 @@ class ChatService(
                 assistantId = assistant.id,
                 effectiveSystemPrompt = effectiveSystemPrompt,
                 enableWebSearch = assistant.enableWebSearch,
-                enableMemory = assistant.enableMemory,
-                enableRecentChatsReference = assistant.enableRecentChatsReference,
+                enableMemory = effectiveAssistant.enableMemory,
+                enableRecentChatsReference = effectiveAssistant.enableRecentChatsReference,
                 workspaceId = workspaceEntity?.id,
                 workspaceSdcardMode = workspaceSdcardMode,
                 workspaceShellStatus = workspaceEntity?.shellStatus,
                 sharedDirMounted = sharedDirMounted,
                 workspaceCwd = conversation.workspaceCwd,
                 initialToolNames = initialToolNamesSnapshot,
-                enabledSkillsSorted = assistant.enabledSkills.sorted(),
+                enabledSkillsSorted = effectiveAssistant.enabledSkills.sorted(),
                 localeTag = Locale.getDefault().toLanguageTag(),
-                memoryVersion = memoryRepository.currentVersion(),
+                // Only invalidate prefix cache when the fixed Core Profile Memory changes (every 3–7 days),
+                // NEVER when RAG memories are created/searched during active conversations.
+                memoryVersion = coreMemoryStore?.currentVersion() ?: 0L,
             )
             val isFreshTurn = generationMessages.none { it.role == MessageRole.ASSISTANT }
             val prefixSnapshot = prefixCache.getOrCreate(
@@ -2633,8 +2683,8 @@ class ChatService(
                 }
             }
 
-            // Honor explicit user search OFF toggle in Main Bot & Scratchpad; Task workers keep baseline web search.
-            val webSearchTools = if (assistant.enableWebSearch || activeTaskSession != null) {
+            // Honor explicit user search OFF toggle in Main Bot & Scratchpad; Task workers keep web search.
+            val webSearchTools = if (!isMemoryCurationSession && (assistant.enableWebSearch || activeTaskSession != null)) {
                 if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
                     createSearchTools(settings, today = prefixSnapshot.pinnedDate)
                 } else {
@@ -2643,9 +2693,9 @@ class ChatService(
             } else {
                 emptyList()
             }
-            val skillTools = if (assistant.enabledSkills.isNotEmpty()) {
+            val skillTools = if (!isMemoryCurationSession && !isMainBotSession && effectiveAssistant.enabledSkills.isNotEmpty()) {
                 createSkillTools(
-                    enabledSkills = assistant.enabledSkills,
+                    enabledSkills = effectiveAssistant.enabledSkills,
                     allSkills = skillManager.listSkills(),
                     skillManager = skillManager,
                 )
@@ -2672,7 +2722,7 @@ class ChatService(
                 },
             )
 
-            val setupSessionTools = if (isSetupSession || isMainBotSession) {
+            val setupSessionTools = if (isSetupSession) {
                 me.rerere.rikkahub.data.ai.config.AppConfigSession.createSetupTools(
                     context = context,
                     settingsStore = settingsStore,
@@ -2690,15 +2740,20 @@ class ChatService(
                 runCatching { taskSessionRepository?.listScratchpadIds()?.toSet().orEmpty() }
                     .getOrDefault(emptySet())
             }
-            val conversationRecallTools = me.rerere.rikkahub.data.ai.tools.createConversationTools(
-                conversationRepo = conversationRepo,
-                assistantId = assistant.id,
-                currentConversationId = conversationId,
-                excludedConversationIdsProvider = scratchpadExcluder,
-                includeCrossConversationTools = !isScratchpadSession && activeTaskSession == null && effectiveAssistant.enableRecentChatsReference,
-            )
+            val conversationRecallTools = if (isMemoryCurationSession) {
+                emptyList()
+            } else {
+                me.rerere.rikkahub.data.ai.tools.createConversationTools(
+                    conversationRepo = conversationRepo,
+                    assistantId = assistant.id,
+                    currentConversationId = conversationId,
+                    excludedConversationIdsProvider = scratchpadExcluder,
+                    includeCrossConversationTools = !isScratchpadSession && activeTaskSession == null && effectiveAssistant.enableRecentChatsReference,
+                )
+            }
 
             val botOrchestrationTools = if (
+                !isMemoryCurationSession &&
                 isMainBotSession &&
                 taskSessionEngine != null &&
                 taskSessionRepository != null &&
@@ -2707,7 +2762,7 @@ class ChatService(
             ) {
                 val memoryRecallForMain = if (effectiveAssistant.enableMemory) {
                     listOf(
-                        me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool {
+                        me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool(toolName = "memory_search") {
                             if (effectiveAssistant.useGlobalMemory) {
                                 memoryRepository.getGlobalMemories()
                             } else {
@@ -2733,14 +2788,15 @@ class ChatService(
             }
 
             val taskWorkerTools = if (
+                !isMemoryCurationSession &&
                 activeTaskSession != null &&
                 taskSessionEngine != null &&
                 taskArtifactRepository != null
             ) {
-                // The worker copy disables memory *writes*. Read access follows its owner's policy.
-                val workerMemoryRecall = if (assistant.enableMemory) {
+                // Read-only RAG lookup for workers; writes are disallowed via allowMemoryWriteTool=false.
+                val workerMemoryRecall = if (effectiveAssistant.enableMemory) {
                     listOf(
-                        me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool {
+                        me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool(toolName = "memory_recall") {
                             if (effectiveAssistant.useGlobalMemory) {
                                 memoryRepository.getGlobalMemories()
                             } else {
@@ -2762,40 +2818,72 @@ class ChatService(
             }
 
             // Top-level tools declared up front:
-            val tools = buildList {
-                addAll(directLocalTools)
-                addAll(workspaceTools)
-                addAll(webSearchTools)
-                addAll(skillTools)
-                addAll(botOrchestrationTools)
-                addAll(taskWorkerTools)
-                addAll(setupSessionTools)
-                add(codeModeTool)
-            }.distinctBy { it.name }
+            val isCurationConvExcluded: suspend (Uuid) -> Boolean = { candidateId ->
+                val repo = taskSessionRepository
+                    ?: error("TaskSessionRepository unavailable for exclusion check")
+                val row = repo.getById(candidateId)
+                row != null && row.sessionKind != me.rerere.rikkahub.data.bot.SessionKind.MAIN_BOT
+            }
+            val tools = if (isMemoryCurationSession && coreMemoryStore != null) {
+                val ownerId = if (assistant.useGlobalMemory) {
+                    MemoryRepository.GLOBAL_MEMORY_ID
+                } else {
+                    assistant.id.toString()
+                }
+                me.rerere.rikkahub.data.bot.buildMemoryCurationTools(
+                    coreMemoryStore = coreMemoryStore,
+                    memoryRepository = memoryRepository,
+                    conversationRepository = conversationRepo,
+                    memoryOwnerId = ownerId,
+                    isConversationExcluded = isCurationConvExcluded,
+                    sessionId = conversationId,
+                )
+            } else {
+                buildList {
+                    addAll(directLocalTools)
+                    addAll(workspaceTools)
+                    addAll(webSearchTools)
+                    addAll(skillTools)
+                    addAll(botOrchestrationTools)
+                    addAll(taskWorkerTools)
+                    addAll(setupSessionTools)
+                    if (!isMainBotSession || codemodeTools.isNotEmpty()) {
+                        add(codeModeTool)
+                    }
+                }.distinctBy { it.name }
+            }
 
-            val baseSystemAddendum = session.activeTurnAddendum?.takeIf { it.isNotBlank() }
-                ?: me.rerere.rikkahub.data.ai.tools
-                    .ConversationSystemAddendum.get(conversationId)
+            val channelAddendum = session.activeTurnAddendum?.takeIf { it.isNotBlank() }
+                ?: me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.get(conversationId)
+            val baseSystemAddendum = channelAddendum
                 ?: me.rerere.rikkahub.data.ai.IntelligentUi
-                    .buildPrompt(webSearchEnabled = assistant.enableWebSearch || isMainBotSession)
-                    .takeUnless { baseInvocationCtx.isHeadless }
+                    .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
+                    .takeUnless { baseInvocationCtx.isHeadless || isMainBotSession || isMemoryCurationSession || activeTaskSession != null }
+
+            val overrideStableSystemPrompt: String? = when {
+                isMemoryCurationSession -> me.rerere.rikkahub.data.bot.MemoryCurationPrompts.SYSTEM_PROMPT
+                activeTaskSession != null -> me.rerere.rikkahub.data.bot.BotPrompts.buildTaskWorkerStablePrompt(
+                    presentationMode = activeTaskSession.presentationMode,
+                    webSearchEnabled = true,
+                )
+                isMainBotSession -> me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
+                    customSoulPrompt = settings.botSoulPrompt,
+                )
+                else -> null
+            }
+
             val effectiveSystemAddendum = when {
+                isMemoryCurationSession -> null
                 activeTaskSession != null -> {
-                    val workerStable = me.rerere.rikkahub.data.bot.BotPrompts.buildTaskWorkerStablePrompt(
-                        presentationMode = activeTaskSession.presentationMode,
-                        webSearchEnabled = true,
-                    )
                     val workerDynamic = me.rerere.rikkahub.data.bot.BotPrompts.buildTaskWorkerDynamicContext(
                         taskBrief = activeTaskSession.title,
                         contextSlice = null,
                         grantedPacks = initialTaskPacks.orEmpty(),
                         workspaceCwd = conversation.workspaceCwd ?: activeTaskSession.workspaceCwd,
-                        maxTrips = activeTaskSession.maxTrips,
                     )
                     // P1-11: Preserve custom template / conversation system addendum for task workers.
                     listOfNotNull(
-                        workerStable,
-                        baseSystemAddendum?.takeIf { it.isNotBlank() }
+                        channelAddendum?.takeIf { it.isNotBlank() }
                             ?: conversation.customSystemPrompt?.takeIf { it.isNotBlank() && !assistant.allowConversationSystemPrompt },
                         workerDynamic,
                     ).joinToString("\n\n")
@@ -2808,9 +2896,6 @@ class ChatService(
                     val wsStatusSummary = workspaceEntity?.let { ws ->
                         "${ws.name} (${ws.shellStatus}, sdcard=${workspaceRepository.effectiveSdcardMode(ws).name})"
                     } ?: "not_initialized"
-                    val mainStable = me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
-                        customSoulPrompt = settings.botSoulPrompt,
-                    )
                     val mainDynamic = me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotDynamicState(
                         permissionMode = toolApprovalPreferences.currentPermissionMode().name,
                         enabledPacks = settings.enabledCapabilityPacks,
@@ -2819,7 +2904,12 @@ class ChatService(
                         deepModelLabel = modelLabel(settings.deepModelId ?: effectiveMainModelId),
                         workspaceSummary = wsStatusSummary,
                     )
-                    listOfNotNull(mainStable, mainDynamic, baseSystemAddendum).joinToString("\n\n")
+                    val recentTasksPrompt = runCatching {
+                        taskSessionRepository?.listTasks(limit = 10).orEmpty()
+                    }.getOrDefault(emptyList()).let { tasks ->
+                        me.rerere.rikkahub.data.bot.BotPrompts.buildRecentTasksPrompt(tasks)
+                    }.takeIf { it.isNotBlank() }
+                    listOfNotNull(mainDynamic, recentTasksPrompt, channelAddendum).joinToString("\n\n")
                 }
                 isSetupSession -> {
                     listOfNotNull(
@@ -2833,8 +2923,16 @@ class ChatService(
             // P0-01: ALWAYS merge via ContextCompactionView.mergeGeneratedMessages when view != null
             // so request-only MicroCompact mutations (microCompactedMessageIds) NEVER overwrite
             // authoritative tool outputs, attachments, or reasoning stored in Conversation/Room.
-            fun mergeSnapshot(messages: List<UIMessage>): Conversation {
-                val current = getConversationFlow(conversationId).value
+            fun mergeSnapshot(
+                messages: List<UIMessage>,
+                rollbackMessageIds: Set<Uuid> = emptySet(),
+            ): Conversation {
+                val base = getConversationFlow(conversationId).value
+                val current = if (rollbackMessageIds.isNotEmpty()) {
+                    ContextCompactionView.rollbackMessageIds(base, rollbackMessageIds)
+                } else {
+                    base
+                }
                 val view = compactedMessageView
                 return if (view != null) {
                     ContextCompactionView.mergeGeneratedMessages(current, view, messages)
@@ -2861,6 +2959,8 @@ class ChatService(
                 // having to plumb a parameter all the way through sendMessage. Returns null
                 // for in-app conversations that didn't register one.
                 systemAddendum = effectiveSystemAddendum,
+                overrideStableSystemPrompt = overrideStableSystemPrompt,
+                allowMemoryWriteTool = allowMemoryWriteTool,
                 isToolAutoApproved = { toolName ->
                     // YOLO mode ("I AM STUPID" toggle in Settings → Tool approvals): every
                     // tool auto-approves. User opted into this explicitly. HARDLINE still
@@ -2895,12 +2995,7 @@ class ChatService(
                                 .shouldAutoApprove(conversationId) ||
                             me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList
                                 .isAllowedForChat(conversationId, toolName) ||
-                            // The global always-allow set must never auto-approve a
-                            // workspace tool (it is per-app, not per-workspace) - this
-                            // guard also covers any stale "workspace_" entry left over
-                            // from before ToolApprovalPreferences started filtering them.
-                            (!isWorkspaceToolName(toolName) &&
-                                toolApprovalPreferences.current().contains(toolName))
+                            toolApprovalPreferences.current().contains(toolName)
                     }
                 },
                 reviewToolForAutoApproval = autoApprovalPolicy::review,
@@ -2980,17 +3075,21 @@ class ChatService(
                 conversationLorebookIds = conversation.lorebookIds,
                 workspaceCwd = conversation.workspaceCwd,
                 prefixSnapshot = prefixSnapshot,
-                memories = if (activeTaskSession != null || !effectiveAssistant.enableMemory) {
-                    emptyList()
-                } else if (effectiveAssistant.useGlobalMemory) {
-                    memoryRepository.getGlobalMemories()
-                } else {
-                    memoryRepository.getMemoriesOfAssistant(effectiveAssistant.id.toString())
-                },
+                // RAG memories are queried on-demand via tools (never injected into system prompt).
+                memories = emptyList(),
                 inputTransformers = buildList {
                     addAll(inputTransformers)
                     add(templateTransformer)
-                    add(workspaceReminderTransformer)
+                    // Only inject workspace instructions/AGENTS.md when this session actually has
+                    // workspace execution rights (NEVER into Main Bot, Memory Curation, or tasks
+                    // without WORKSPACE capability pack).
+                    val allowWorkspaceReminder = !isMainBotSession &&
+                        !isMemoryCurationSession &&
+                        (activeTaskSession == null ||
+                            me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in initialTaskPacks.orEmpty())
+                    if (allowWorkspaceReminder) {
+                        add(workspaceReminderTransformer)
+                    }
                 },
                 outputTransformers = outputTransformers,
                 tools = tools,
@@ -3073,7 +3172,7 @@ class ChatService(
             }.collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        val updatedConversation = mergeSnapshot(chunk.messages)
+                        val updatedConversation = mergeSnapshot(chunk.messages, chunk.rollbackMessageIds)
                         updateConversation(conversationId, updatedConversation)
                         markStreamingPersistence(conversationId)
                         persistStreamingStateIfDue(conversationId)
@@ -4235,6 +4334,8 @@ class ChatService(
                         memoryRepository.getMemoriesOfAssistant(targetMemoryOwner)
                     }).map { it.content.trim().lowercase() }.toMutableSet()
                     memoryCandidates.forEach { (category, content) ->
+                        // Keep task decisions / workspace project details strictly out of RAG memory.
+                        if (category !in setOf("preferences", "routines")) return@forEach
                         val norm = content.trim().lowercase()
                         if (norm.isNotEmpty() && existingContents.add(norm)) {
                             memoryRepository.addMemory(

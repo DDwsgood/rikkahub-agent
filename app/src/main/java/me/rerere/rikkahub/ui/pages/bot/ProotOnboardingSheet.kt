@@ -301,10 +301,25 @@ fun ProotOnboardingSheet(
                                         onProgress = { installProgress = it },
                                     )
                                     if (ok) {
-                                        toaster.show(
-                                            context.getString(R.string.proot_onboarding_toast_done),
-                                            type = ToastType.Success,
-                                        )
+                                        // Automatically run utility toolchain preinstall right after
+                                        // rootfs unpack so one-click init delivers a ready environment.
+                                        installProgress = null
+                                        val toolchainRes = workspaceRepo.installMissingToolchain(ws.id)
+                                        toolchainRes.onSuccess { summary ->
+                                            if (summary.startsWith("部分完成")) {
+                                                installError = summary
+                                                toaster.show(summary, type = ToastType.Warning)
+                                            } else {
+                                                toaster.show(
+                                                    context.getString(R.string.proot_onboarding_toast_done),
+                                                    type = ToastType.Success,
+                                                )
+                                            }
+                                        }.onFailure { err ->
+                                            val msg = "PRoot 基础环境已就绪，但实用包预装未完成：${err.message.orEmpty()}"
+                                            installError = msg
+                                            toaster.show(msg, type = ToastType.Warning)
+                                        }
                                     } else {
                                         installError = context.getString(R.string.proot_onboarding_error_no_ws)
                                     }
@@ -395,31 +410,6 @@ fun ProotOnboardingSheet(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
-
-                        // Always-On Public Web Baseline Pill
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = HugeIcons.Globe,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = stringResource(R.string.proot_onboarding_baseline_pill),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                            }
-                        }
 
                         CapabilityPack.entries.forEachIndexed { index, pack ->
                             val enabled = pack in settings.enabledCapabilityPacks

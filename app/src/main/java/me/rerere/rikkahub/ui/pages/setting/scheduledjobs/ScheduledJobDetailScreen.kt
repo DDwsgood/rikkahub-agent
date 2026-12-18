@@ -13,14 +13,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -85,6 +90,7 @@ fun ScheduledJobDetailScreen(
     val history by remember(jobId) { vm.observeHistory(jobId, limit = 20) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showEditDialog by remember { mutableStateOf(false) }
     var exactAlarmGranted by remember {
         mutableStateOf(PermissionHelper.canScheduleExactAlarms(ctx))
     }
@@ -133,7 +139,118 @@ fun ScheduledJobDetailScreen(
         return
     }
 
-    if (showDeleteConfirm) {
+    val isProtectedSystemJob = me.rerere.rikkahub.data.bot.isSystemProtectedScheduledJob(current.id)
+
+    if (showEditDialog) {
+        var editCron by remember(current.id, current.cronExpression) {
+            mutableStateOf(current.cronExpression.orEmpty())
+        }
+        var editPrompt by remember(current.id, current.prompt) {
+            mutableStateOf(current.prompt.orEmpty())
+        }
+        var editEnabled by remember(current.id, current.enabled) {
+            mutableStateOf(current.enabled)
+        }
+        var editError by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            title = { Text(stringResource(R.string.setting_page_scheduled_jobs_edit)) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.setting_page_scheduled_jobs_enabled_label),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Switch(
+                            checked = editEnabled,
+                            onCheckedChange = { editEnabled = it },
+                        )
+                    }
+                    if (current.scheduleType == "cron") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(3, 5, 7).forEach { days ->
+                                val expr = "@every ${days}d"
+                                FilterChip(
+                                    selected = editCron.trim() == expr,
+                                    onClick = {
+                                        editCron = expr
+                                        editError = null
+                                    },
+                                    label = {
+                                        Text(stringResource(R.string.memory_curation_interval_days, days))
+                                    },
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = editCron,
+                            onValueChange = {
+                                editCron = it
+                                editError = null
+                            },
+                            label = { Text(stringResource(R.string.setting_page_scheduled_jobs_section_schedule)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (current.mode == "llm") {
+                        OutlinedTextField(
+                            value = editPrompt,
+                            onValueChange = { editPrompt = it },
+                            label = { Text(stringResource(R.string.setting_page_scheduled_jobs_section_what_runs)) },
+                            minLines = 4,
+                            maxLines = 10,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    editError?.let { err ->
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        val res = vm.updateJobConfig(
+                            id = current.id,
+                            cronExpression = editCron,
+                            prompt = editPrompt,
+                            enabled = editEnabled,
+                        )
+                        res.onSuccess {
+                            showEditDialog = false
+                            fallbackJob = vm.get(current.id)
+                            snackbarHostState.showSnackbar(ctx.getString(R.string.common_save))
+                        }.onFailure { err ->
+                            editError = err.message ?: "Invalid configuration"
+                        }
+                    }
+                }) {
+                    Text(stringResource(R.string.common_save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
+    }
+
+    if (showDeleteConfirm && !isProtectedSystemJob) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text(stringResource(R.string.setting_page_scheduled_jobs_delete_confirm_title)) },
@@ -195,24 +312,16 @@ fun ScheduledJobDetailScreen(
                     }) {
                         Text(stringResource(R.string.setting_page_scheduled_jobs_run_now))
                     }
-                    TextButton(onClick = {
-                        nav.navigate(
-                            Screen.Chat(
-                                id = kotlin.uuid.Uuid.random().toString(),
-                                text = ctx.getString(
-                                    R.string.setting_page_scheduled_jobs_edit_prefill,
-                                    current.name,
-                                ).base64Encode(),
-                            )
-                        )
-                    }) {
+                    TextButton(onClick = { showEditDialog = true }) {
                         Text(stringResource(R.string.setting_page_scheduled_jobs_edit))
                     }
-                    TextButton(onClick = { showDeleteConfirm = true }) {
-                        Text(
-                            stringResource(R.string.setting_page_scheduled_jobs_delete),
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                    if (!isProtectedSystemJob) {
+                        TextButton(onClick = { showDeleteConfirm = true }) {
+                            Text(
+                                stringResource(R.string.setting_page_scheduled_jobs_delete),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
             }

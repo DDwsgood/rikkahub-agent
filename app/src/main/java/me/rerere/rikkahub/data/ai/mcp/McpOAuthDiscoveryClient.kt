@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.ai.mcp
 
-import android.util.Log
+import me.rerere.rikkahub.data.ai.net.withEgressGuard
+import me.rerere.rikkahub.data.ai.net.hostIsBlockedLiteral
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -22,8 +24,11 @@ private const val TAG = "McpOAuthDiscovery"
 
 /** MCP 授权规范特有的资源服务器与授权服务器元数据发现。 */
 internal class McpOAuthDiscoveryClient(
-    private val httpClient: OkHttpClient,
+    httpClient: OkHttpClient,
 ) {
+    private val httpClient = httpClient.withEgressGuard().newBuilder()
+        .followRedirects(false).followSslRedirects(false).build()
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -52,14 +57,20 @@ internal class McpOAuthDiscoveryClient(
      */
     suspend fun discoverProtectedResource(serverUrl: String): ProtectedResourceMetadata =
         withContext(Dispatchers.IO) {
+            val resourceUrl = requirePublicEndpoint(serverUrl)
             val candidates = buildList {
-                probeResourceMetadataUrl(serverUrl)?.let { add(it) }
+                probeResourceMetadataUrl(serverUrl)?.let { candidate ->
+                    val url = requirePublicEndpoint(candidate)
+                    require(url.host == resourceUrl.host && url.port == resourceUrl.port) { "Cross-origin resource metadata" }
+                    add(candidate)
+                }
                 addAll(wellKnownProtectedResourceUrls(serverUrl))
             }.distinct()
             for (url in candidates) {
-                val metadata = runCatching { getJson<ProtectedResourceMetadata>(url) }.getOrNull()
+                val metadata = resultOrNull { getJson<ProtectedResourceMetadata>(url) }
                 if (metadata != null && metadata.authorizationServers.isNotEmpty()) {
-                    Log.i(TAG, "Protected resource metadata: $url -> ${metadata.authorizationServers}")
+                    require(metadata.resource?.let(::canonicalResource) == canonicalResource(serverUrl)) { "OAuth resource mismatch" }
+                    metadata.authorizationServers.forEach { requirePublicEndpoint(it) }
                     return@withContext metadata
                 }
             }
@@ -69,10 +80,15 @@ internal class McpOAuthDiscoveryClient(
     /** 依次尝试 RFC 8414 与 OIDC Discovery 的 well-known 路径。 */
     suspend fun discoverAuthorizationServer(issuer: String): AuthorizationServerMetadata =
         withContext(Dispatchers.IO) {
+            requirePublicEndpoint(issuer)
             for (url in wellKnownAuthorizationServerUrls(issuer)) {
-                val metadata = runCatching { getJson<AuthorizationServerMetadata>(url) }.getOrNull()
+                val metadata = resultOrNull { getJson<AuthorizationServerMetadata>(url) }
                 if (metadata?.authorizationEndpoint != null && metadata.tokenEndpoint != null) {
-                    Log.i(TAG, "Authorization server metadata: $url")
+                    require(metadata.issuer == issuer) { "OAuth issuer mismatch" }
+                    require("S256" in metadata.codeChallengeMethodsSupported.orEmpty()) { "PKCE S256 required" }
+                    requirePublicEndpoint(metadata.authorizationEndpoint)
+                    requirePublicEndpoint(metadata.tokenEndpoint)
+                    metadata.registrationEndpoint?.let { requirePublicEndpoint(it) }
                     return@withContext metadata
                 }
             }
@@ -85,13 +101,22 @@ internal class McpOAuthDiscoveryClient(
             .header("Accept", "application/json, text/event-stream")
             .get()
             .build()
-        return runCatching {
+        return resultOrNull {
             executeRaw(request).use { response ->
                 if (response.code != 401) return null
                 val header = response.header("WWW-Authenticate") ?: return null
                 RESOURCE_METADATA_REGEX.find(header)?.groupValues?.getOrNull(1)
             }
-        }.getOrNull()
+        }
+    }
+
+    /** Null lets discovery try the next candidate; a cancelled flow must stop instead. */
+    private inline fun <T> resultOrNull(block: () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     private fun wellKnownProtectedResourceUrls(serverUrl: String): List<String> {
@@ -138,11 +163,11 @@ internal class McpOAuthDiscoveryClient(
 
     private suspend fun execute(request: Request): String {
         executeRaw(request).use { response ->
-            val body = response.body.string()
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} for ${request.url}: ${body.take(300)}")
-            }
-            return body
+            if (!response.isSuccessful) throw IOException("OAuth HTTP ${response.code}")
+            val maxBytes = 1024L * 1024
+            val body = response.peekBody(maxBytes + 1)
+            if (body.contentLength() > maxBytes) throw IOException("OAuth response too large")
+            return body.string()
         }
     }
 
@@ -162,6 +187,15 @@ internal class McpOAuthDiscoveryClient(
         }
 
     companion object {
+        internal fun requirePublicEndpoint(raw: String): HttpUrl {
+            val url = requireNotNull(raw.toHttpUrlOrNull()) { "Invalid OAuth endpoint" }
+            require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.fragment == null &&
+                !hostIsBlockedLiteral(url.host) && !url.host.trimEnd('.').equals("localhost", true)) {
+                "Expected public HTTPS OAuth endpoint"
+            }
+            return url
+        }
+
         private val RESOURCE_METADATA_REGEX = Regex("resource_metadata=\"([^\"]+)\"")
 
         /** RFC 8707 与 MCP 规范使用的 canonical resource URI。 */

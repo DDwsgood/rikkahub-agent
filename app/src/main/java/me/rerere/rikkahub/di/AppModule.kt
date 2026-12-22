@@ -17,6 +17,7 @@ import me.rerere.rikkahub.data.telegram.TelegramBotClient
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.CronJobScheduler
+import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceInstallCoordinator
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
 import me.rerere.rikkahub.utils.EmojiData
 import me.rerere.rikkahub.utils.EmojiUtils
@@ -42,7 +43,14 @@ val appModule = module {
     single { me.rerere.rikkahub.data.ai.tools.local.SafPickerResultBuffer() }
     single { me.rerere.rikkahub.data.storage.StorageVolumeGrantStore(get()) }
 
-    single { ScheduledJobRepository(get<me.rerere.rikkahub.data.db.AppDatabase>().scheduledJobDao()) }
+    single {
+        val database = get<me.rerere.rikkahub.data.db.AppDatabase>()
+        ScheduledJobRepository(
+            dao = database.scheduledJobDao(),
+            runDao = database.scheduledJobRunDao(),
+            database = database,
+        )
+    }
     single { me.rerere.rikkahub.data.repository.ScheduledJobRunRepository(get<me.rerere.rikkahub.data.db.AppDatabase>().scheduledJobRunDao()) }
     single { me.rerere.rikkahub.data.preferences.ScheduleDeliveryPreferences(get()) }
     single { me.rerere.rikkahub.service.ScheduleRunDiagnosticsStore(get()) }
@@ -183,6 +191,7 @@ val appModule = module {
         me.rerere.rikkahub.workflow.repository.WorkflowRepository(
             workflowDao = get<me.rerere.rikkahub.data.db.AppDatabase>().workflowDao(),
             workflowRunDao = get<me.rerere.rikkahub.data.db.AppDatabase>().workflowRunDao(),
+            database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
         )
     }
     single { me.rerere.rikkahub.workflow.condition.ContextProvider(get()) }
@@ -216,6 +225,8 @@ val appModule = module {
 
     single {
         LocalTools(
+            approvalPreferences = get(),
+            autoApprovalPolicy = get(),
             context = get(),
             eventBus = get(),
             cameraResultBuffer = get(),
@@ -285,6 +296,14 @@ val appModule = module {
     single {
         WorkspaceTerminalSessionManager(get(), get(), get())
     }
+    single {
+        WorkspaceInstallCoordinator(
+            appScope = get(),
+            repository = get(),
+            context = get(),
+            terminalSessionManager = get(),
+        )
+    }
 
     // Phase 22A: Local-LLM on-device providers
     single { me.rerere.locallm.LocalRuntimePreferences(get()) }
@@ -293,13 +312,7 @@ val appModule = module {
 
     single {
         ChatToolFactory(
-            json = get(),
-            memoryRepository = get(),
-            conversationRepository = get(),
-            localTools = get(),
             mcpManager = get(),
-            skillManager = get(),
-            workspaceRepository = get(),
         )
     }
 
@@ -340,7 +353,10 @@ val appModule = module {
             conversationRepo = get(),
             folderRepo = get(),
             settingsStore = get(),
-            filesManager = get()
+            filesManager = get(),
+            taskSessionRepository = get<me.rerere.rikkahub.data.repository.TaskSessionRepository>(),
+            taskArtifactRepository = get<me.rerere.rikkahub.data.repository.TaskArtifactRepository>(),
+            coreMemoryStore = get<me.rerere.rikkahub.data.bot.CoreMemoryStore>(),
         )
     }
 

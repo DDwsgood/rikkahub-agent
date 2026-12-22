@@ -28,7 +28,9 @@ import { useCurrentModel } from "~/hooks/use-current-model";
 import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import { convertConversationToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
 import { cn } from "~/lib/utils";
-import api, { sse } from "~/services/api";
+import api, { onWebAuthChanged, sse } from "~/services/api";
+import { createSnapshotRequestTracker } from "~/services/conversation-detail-stream";
+import { ReconnectingSse, type SseConnectionState } from "~/services/sse-reconnect";
 import { useChatInputStore, useAppStore } from "~/stores";
 import { WorkbenchHost } from "~/components/workbench/workbench-host";
 import {
@@ -314,11 +316,15 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
   const [detail, setDetail] = React.useState<ConversationDto | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [streamState, setStreamState] = React.useState<SseConnectionState>("idle");
+  const [streamError, setStreamError] = React.useState<string | null>(null);
 
   const resetDetail = React.useCallback(() => {
     setDetail(null);
     setDetailError(null);
     setDetailLoading(false);
+    setStreamState("idle");
+    setStreamError(null);
   }, []);
 
   React.useEffect(() => {
@@ -328,74 +334,129 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     }
 
     let mounted = true;
+    let hasDetail = false;
+    let latestDetail: ConversationDto | null = null;
+    const tracker = createSnapshotRequestTracker();
+
     setDetailLoading(true);
     setDetailError(null);
+    setStreamError(null);
+    setStreamState("connecting");
 
-    const abortController = new AbortController();
-
-    api
-      .get<ConversationDto>(`conversations/${activeId}`)
-      .then((data) => {
-        if (!mounted) return;
-        setDetail(data);
-        updateSummary(toConversationSummaryUpdate(data));
-      })
-      .catch((err: Error) => {
-        if (!mounted) return;
-        setDetailError(err.message || t("conversations.errors.load_detail_failed"));
-        setDetail(null);
-      })
-      .finally(() => {
-        if (!mounted) return;
-        setDetailLoading(false);
-      });
-
-    void sse<ConversationStreamEvent>(
-      `conversations/${activeId}/stream`,
-      {
-        onMessage: ({ event, data }) => {
-          if (!mounted) return;
-
-          if (event === "error" && data.type === "error") {
-            toast.error(data.message);
-            return;
-          }
-
-          if (event === "snapshot" && data.type === "snapshot") {
-            useAppStore.getState().setClockOffset(data.serverTime);
-            setDetail(data.conversation);
-            updateSummary(toConversationSummaryUpdate(data.conversation));
-            setDetailError(null);
-            setDetailLoading(false);
-            return;
-          }
-
-          if (event !== "node_update" || data.type !== "node_update") return;
-
-          useAppStore.getState().setClockOffset(data.serverTime);
-          setDetail((prev) => {
-            if (!prev) return prev;
-            const next = applyNodeUpdate(prev, data);
-            if (next === prev) return prev;
-            if (prev.isGenerating !== next.isGenerating) {
-              updateSummary(toConversationSummaryUpdate(next));
-            }
-            return next;
-          });
+    const refreshDetail = () => {
+      const token = tracker.beginRequest();
+      void api
+        .get<ConversationDto>(`conversations/${activeId}`)
+        .then((data) => {
+          if (!mounted || !tracker.shouldApply(token)) return;
+          latestDetail = data;
+          hasDetail = true;
+          setDetail(data);
+          updateSummary(toConversationSummaryUpdate(data));
           setDetailError(null);
           setDetailLoading(false);
-        },
-        onError: (streamError) => {
-          if (!mounted) return;
-          console.error("Conversation detail SSE error:", streamError);
-        },
+        })
+        .catch((err: Error) => {
+          if (!mounted || !tracker.shouldApply(token)) return;
+          setDetailLoading(false);
+          if (!hasDetail) {
+            setDetailError(err.message || t("conversations.errors.load_detail_failed"));
+            setDetail(null);
+          } else {
+            setStreamError(err.message || t("conversations.errors.stream_disconnected"));
+          }
+        });
+    };
+
+    refreshDetail();
+
+    const stream = new ReconnectingSse<ConversationStreamEvent>({
+      url: `conversations/${activeId}/stream`,
+      connect: (url, callbacks, options) => sse<ConversationStreamEvent>(url, callbacks, options),
+      onStateChange: (state) => {
+        if (!mounted) return;
+        setStreamState(state);
       },
-      { signal: abortController.signal },
-    );
+      onOpen: ({ reconnected }) => {
+        if (!mounted) return;
+        setStreamError(null);
+        if (reconnected) {
+          // Align any updates missed while disconnected even if the stream snapshot lags.
+          refreshDetail();
+        }
+      },
+      onError: (streamError) => {
+        if (!mounted) return;
+        console.error("Conversation detail SSE error:", streamError);
+        setStreamError(streamError.message || t("conversations.errors.stream_disconnected"));
+      },
+      onMessage: ({ event, data }) => {
+        if (!mounted) return;
+
+        if (event === "error" && data.type === "error") {
+          toast.error(data.message);
+          return;
+        }
+
+        if (event === "snapshot" && data.type === "snapshot") {
+          useAppStore.getState().setClockOffset(data.serverTime);
+          tracker.markStreamUpdate();
+          latestDetail = data.conversation;
+          hasDetail = true;
+          setDetail(data.conversation);
+          updateSummary(toConversationSummaryUpdate(data.conversation));
+          setDetailError(null);
+          setDetailLoading(false);
+          setStreamError(null);
+          return;
+        }
+
+        if (event !== "node_update" || data.type !== "node_update") return;
+
+        useAppStore.getState().setClockOffset(data.serverTime);
+        if (!latestDetail) return;
+        const previous = latestDetail;
+        const next = applyNodeUpdate(previous, data);
+        if (next === previous) return;
+        tracker.markStreamUpdate();
+        latestDetail = next;
+        hasDetail = true;
+        setDetail(next);
+        if (previous.isGenerating !== next.isGenerating) {
+          updateSummary(toConversationSummaryUpdate(next));
+        }
+        setDetailError(null);
+        setDetailLoading(false);
+        setStreamError(null);
+      },
+    });
+
+    const handleReconnect = () => {
+      if (!mounted) return;
+      stream.retryNow();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        handleReconnect();
+      }
+    };
+    const unsubscribeAuthChanged = onWebAuthChanged((authenticated) => {
+      if (mounted && authenticated) {
+        stream.resume();
+      }
+    });
+
+    window.addEventListener("online", handleReconnect);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    stream.start();
 
     return () => {
       mounted = false;
-      abortController.abort();
+      tracker.invalidate();
+      unsubscribeAuthChanged();
+      window.removeEventListener("online", handleReconnect);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      stream.stop();
     };
   }, [activeId, resetDetail, t, updateSummary]);
 
@@ -411,6 +472,8 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     detail,
     detailLoading,
     detailError,
+    streamState,
+    streamError,
     selectedNodeMessages,
     resetDetail,
   };
@@ -488,6 +551,7 @@ function useDraftInputController({
     setHomeDraftId(createHomeDraftId());
     const promptInjectionIds = getPromptInjectionIds(draftKey);
 
+    await api.post<ConversationDto>("conversations", { id: conversationId });
     await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
       parts,
       ...(useConversationPromptInjection
@@ -719,7 +783,7 @@ function ConversationsPageInner() {
   const isMobile = useIsMobile();
   const { panel, closePanel } = useWorkbench();
 
-  const { settings, assistants, currentAssistantId, currentAssistant } = useCurrentAssistant();
+  const { settings, currentAssistantId, currentAssistant } = useCurrentAssistant();
   const { currentModel, currentProvider } = useCurrentModel();
   const {
     folders,
@@ -750,8 +814,15 @@ function ConversationsPageInner() {
   const [homeDraftId, setHomeDraftId] = React.useState(() => createHomeDraftId());
   const [editingSession, setEditingSession] = React.useState<EditingSession | null>(null);
 
-  const { detail, detailLoading, detailError, selectedNodeMessages, resetDetail } =
-    useConversationDetail(activeId, updateConversationSummary);
+  const {
+    detail,
+    detailLoading,
+    detailError,
+    streamState,
+    streamError,
+    selectedNodeMessages,
+    resetDetail,
+  } = useConversationDetail(activeId, updateConversationSummary);
 
   const {
     draftKey,
@@ -802,19 +873,6 @@ function ConversationsPageInner() {
   React.useEffect(() => {
     setEditingSession(null);
   }, [activeId]);
-
-  const handleAssistantChange = React.useCallback(
-    async (assistantId: string) => {
-      await api.post<{ status: string }>("settings/assistant", { assistantId });
-      setActiveId(null);
-      resetDetail();
-      if (routeId) {
-        navigate("/", { replace: true });
-      }
-      refreshList();
-    },
-    [navigate, refreshList, resetDetail, routeId, setActiveId],
-  );
 
   const handleToolApproval = React.useCallback(
     async (toolCallId: string, approved: boolean, reason: string, answer?: string) => {
@@ -943,22 +1001,6 @@ function ConversationsPageInner() {
     [refreshList],
   );
 
-  const handleMoveConversation = React.useCallback(
-    async (conversationId: string, assistantId: string) => {
-      await api.post<{ status: string }>(`conversations/${conversationId}/move`, { assistantId });
-      if (conversationId === activeId) {
-        setActiveId(null);
-        resetDetail();
-        setHomeDraftId(createHomeDraftId());
-        if (routeId === conversationId) {
-          navigate("/", { replace: true });
-        }
-      }
-      refreshList();
-    },
-    [activeId, navigate, refreshList, resetDetail, routeId, setActiveId],
-  );
-
   const handleUpdateConversationTitle = React.useCallback(
     async (conversationId: string, title: string) => {
       await api.post<{ status: string }>(`conversations/${conversationId}/title`, { title });
@@ -1054,29 +1096,46 @@ function ConversationsPageInner() {
     }
   }, [hasWorkbenchPanel, isMobile]);
 
+  const streamNotice =
+    streamState === "reconnecting"
+      ? t("conversations.errors.stream_reconnecting")
+      : streamState === "paused"
+        ? streamError ?? t("conversations.errors.stream_disconnected")
+        : streamError;
+
   const chatContent = (
     <div
       className={cn("flex flex-1 flex-col min-h-0 overflow-hidden", isNewChat && "justify-center")}
     >
       {!isNewChat && (
-        <div className="relative flex min-h-0 flex-1">
-          <ConversationTimeline
-            activeId={activeId}
-            isHomeRoute={isHomeRoute}
-            detailLoading={detailLoading}
-            detailError={detailError}
-            selectedNodeMessages={selectedNodeMessages}
-            isGenerating={detail?.isGenerating ?? false}
-            settings={settings}
-            conversationAssistantId={detail?.assistantId ?? null}
-            onEdit={handleStartEdit}
-            onDelete={handleDeleteMessage}
-            onFork={handleForkMessage}
-            onRegenerate={handleRegenerate}
-            onSelectBranch={handleSelectBranch}
-            onToolApproval={handleToolApproval}
-          />
-        </div>
+        <>
+          {activeId && !detailError && streamNotice ? (
+            <div
+              role="status"
+              className="border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+            >
+              {streamNotice}
+            </div>
+          ) : null}
+          <div className="relative flex min-h-0 flex-1">
+            <ConversationTimeline
+              activeId={activeId}
+              isHomeRoute={isHomeRoute}
+              detailLoading={detailLoading}
+              detailError={detailError}
+              selectedNodeMessages={selectedNodeMessages}
+              isGenerating={detail?.isGenerating ?? false}
+              settings={settings}
+              conversationAssistantId={detail?.assistantId ?? null}
+              onEdit={handleStartEdit}
+              onDelete={handleDeleteMessage}
+              onFork={handleForkMessage}
+              onRegenerate={handleRegenerate}
+              onSelectBranch={handleSelectBranch}
+              onToolApproval={handleToolApproval}
+            />
+          </div>
+        </>
       )}
 
       <div>
@@ -1135,14 +1194,10 @@ function ConversationsPageInner() {
           settings?.displaySetting.userNickname?.trim() || t("conversations.user.default_name")
         }
         userAvatar={settings?.displaySetting.userAvatar}
-        assistants={assistants}
-        assistantTags={settings?.assistantTags ?? []}
-        currentAssistantId={currentAssistantId}
+        currentAssistant={currentAssistant}
         onSelect={handleSelect}
-        onAssistantChange={handleAssistantChange}
         onPin={handleTogglePinConversation}
         onRegenerateTitle={handleRegenerateConversationTitle}
-        onMoveToAssistant={handleMoveConversation}
         onUpdateTitle={handleUpdateConversationTitle}
         onDelete={handleDeleteConversation}
         onCreateConversation={handleCreateConversation}

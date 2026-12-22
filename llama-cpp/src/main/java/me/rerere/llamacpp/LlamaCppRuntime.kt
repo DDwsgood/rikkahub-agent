@@ -3,6 +3,7 @@ package me.rerere.llamacpp
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import me.rerere.locallm.MemoryGuard
+import me.rerere.locallm.ModelInstall
 import org.json.JSONObject
 
 /**
@@ -118,6 +119,17 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
     @Volatile
     private var plan: ContextPlan? = null
 
+    /** Path [load] actually loaded, or null when nothing is loaded. Mirrors the native
+     *  handles/plan and is cleared by [unloadLocked] so callers can tell whether a model
+     *  is still resident after an external unload. */
+    @Volatile
+    private var loadedPath: String? = null
+
+    /** Bytes reserved by the tool schemas that survived the current plan. Kept separately
+     *  from the system prompt so [messageBudgetBytes] never double-subtracts the system. */
+    @Volatile
+    private var reservedToolBytes: Int = 0
+
     private val mutex = Mutex()
 
     /** Guards [contextHandle] between [cancelGeneration] and the free step in
@@ -127,8 +139,12 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
 
     /**
      * Loads [path], plans a context size for it against [availableRamBytes] via
-     * [ContextPlanner], and creates the engine with exactly that size. Any previously
-     * loaded model is released first.
+     * [ContextPlanner], and creates the engine with exactly that size.
+     *
+     * The replacement model and context are prepared before any previously loaded model is
+     * released, mirroring LiteRT's MemoryGuard-before-teardown ordering. A rejected
+     * oversized model or a failed load therefore leaves the warm model loaded and usable;
+     * only a fully prepared replacement swaps the handles and frees the old pair.
      */
     suspend fun load(
         path: String,
@@ -137,9 +153,25 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
         availableRamBytes: Long,
         threads: Int = defaultThreads(),
     ): ContextPlan = mutex.withLock {
-        unloadLocked()
+        // Refuse oversized files BEFORE mapping multi-GB weights into memory or touching the
+        // currently loaded model. Fake/test registries may point at non-existent paths; those
+        // fall through to the metadata-based check after load.
+        val fileBytes = java.io.File(path).length()
+        if (fileBytes > 0L) {
+            when (val decision = MemoryGuard.decide(fileBytes, availableRamBytes)) {
+                is MemoryGuard.Decision.TooLarge -> throw modelTooLarge(decision)
+                MemoryGuard.Decision.Ok -> Unit
+            }
+        }
 
+        // Preparing the replacement while the old model is resident stays inside the memory
+        // budgets: MemoryGuard (0.7) and ContextPlanner (0.8) are both relative to currently
+        // available RAM, which already excludes the resident model, so their headroom covers
+        // holding both pairs until the swap.
         val model = native.loadModel(path)
+        if (model == 0L) {
+            throw IllegalStateException("Failed to load model: llama.cpp returned a null model handle")
+        }
         val plan = try {
             val info = parseModelInfo(native.modelInfo(model))
             val planned = ContextPlanner.plan(info, availableRamBytes, tools, systemPromptBytes)
@@ -162,17 +194,13 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
                 )
             }
             when (val decision = MemoryGuard.decide(info.weightsBytes, availableRamBytes)) {
-                is MemoryGuard.Decision.TooLarge -> throw ModelTooLargeException(
-                    "This model needs about ${decision.requiredFreeBytes / 1_000_000}MB free " +
-                        "but only ${decision.availMemBytes / 1_000_000}MB is available. " +
-                        "Close other apps or pick a smaller model."
-                )
+                is MemoryGuard.Decision.TooLarge -> throw modelTooLarge(decision)
                 MemoryGuard.Decision.Ok -> Unit
             }
 
             planned
         } catch (t: Throwable) {
-            native.freeModel(model)
+            runCatching { native.freeModel(model) }
             throw t
         }
 
@@ -182,12 +210,29 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
                 plan.cacheTypeK.id, plan.cacheTypeV.id, threads,
             )
         } catch (t: Throwable) {
-            native.freeModel(model)
+            runCatching { native.freeModel(model) }
             throw t
         }
+        if (ctx == 0L) {
+            runCatching { native.freeModel(model) }
+            throw IllegalStateException("Failed to create llama.cpp context: native returned a null context handle")
+        }
 
+        // The replacement is fully usable now. Release the old pair only at this point so
+        // a failure on any path above leaves the currently loaded model untouched.
+        try {
+            unloadLocked()
+        } catch (t: Throwable) {
+            runCatching { native.freeContext(ctx) }
+            runCatching { native.freeModel(model) }
+            throw t
+        }
         modelHandle = model
         contextHandle = ctx
+        loadedPath = path
+        reservedToolBytes = keptToolBytes(tools, plan.droppedToolNames)
+        // Publish the plan last: isLoaded()/inputBudgetBytes() treat a non-null plan as the
+        // signal that every handle and path backing it is already in place.
         this.plan = plan
         plan
     }
@@ -197,35 +242,118 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
     suspend fun unload() = mutex.withLock { unloadLocked() }
 
     private fun unloadLocked() {
-        synchronized(cancelFreeLock) {
-            if (contextHandle != 0L) {
-                native.freeContext(contextHandle)
+        var failure: Throwable? = null
+        try {
+            synchronized(cancelFreeLock) {
+                val handle = contextHandle
                 contextHandle = 0
+                if (handle != 0L) {
+                    try {
+                        native.freeContext(handle)
+                    } catch (t: Throwable) {
+                        failure = t
+                    }
+                }
             }
-        }
-        if (modelHandle != 0L) {
-            native.freeModel(modelHandle)
+            val handle = modelHandle
             modelHandle = 0
+            if (handle != 0L) {
+                try {
+                    native.freeModel(handle)
+                } catch (t: Throwable) {
+                    val first = failure
+                    if (first == null) failure = t else first.addSuppressed(t)
+                }
+            }
+        } finally {
+            plan = null
+            loadedPath = null
+            reservedToolBytes = 0
         }
-        plan = null
+        failure?.let { throw it }
+    }
+
+    private fun keptToolBytes(tools: List<ToolDeclaration>, droppedToolNames: List<String>): Int {
+        // ContextPlanner.fitTools keeps a prefix and drops the remaining suffix, so the kept
+        // count is exact even if two declarations share a name.
+        val keptCount = (tools.size - droppedToolNames.size).coerceIn(0, tools.size)
+        return tools.take(keptCount).sumOf { it.jsonBytes.coerceAtLeast(0) }
+    }
+
+    /** Snapshot of tool names the current context plan could not fit in the prompt budget. */
+    fun droppedToolNames(): Set<String> = plan?.droppedToolNames?.toSet() ?: emptySet()
+
+    /** Current planned input byte reservation / context size for diagnostics and tests. */
+    fun currentPlan(): ContextPlan? = plan
+
+    /** Path of the currently loaded model, or null when nothing is loaded. */
+    fun loadedModelPath(): String? = loadedPath
+
+    /** True iff a model and context are currently resident in native memory. */
+    fun isLoaded(): Boolean = modelHandle != 0L && plan != null
+
+    /**
+     * Unloads only when [path] is the currently loaded model. Unrelated deletions leave the
+     * warm model and context untouched and return false.
+     */
+    suspend fun unloadIfLoaded(path: String): Boolean = mutex.withLock {
+        val currentPath = loadedPath ?: return@withLock false
+        if (!ModelInstall.isSameModelPath(currentPath, path)) return@withLock false
+        unloadLocked()
+        true
     }
 
     /**
-     * Bytes of prompt the currently planned context can accept, excluding the response
-     * reserve, the system prompt and the tools this request already committed to
-     * ([ContextPlan.reservedInputBytes]). Backs [ChatRequestMapper.trimToBudget] so a long
-     * conversation is trimmed to what this model's context can actually hold rather than
-     * overflowing at generate time. Throws if no model is loaded, rather than returning 0 -
-     * a silent 0 budget would trim a conversation down to nothing.
+     * Re-fits the per-request plan only when [path] is still the loaded model. Returns false
+     * when nothing is loaded or another model is resident, so a caller holding its own
+     * cached path (e.g. [LlamaCppProvider.loadedPath]) can detect an external unload and
+     * reload instead of calling [replan] on an empty runtime.
+     */
+    suspend fun replanIfLoaded(
+        path: String,
+        tools: List<ToolDeclaration>,
+        systemPromptBytes: Int,
+    ): Boolean = mutex.withLock {
+        val currentPath = loadedPath ?: return@withLock false
+        if (modelHandle == 0L || !ModelInstall.isSameModelPath(currentPath, path)) {
+            return@withLock false
+        }
+        val current = plan ?: return@withLock false
+        val request = ContextPlanner.replanForRequest(current.nCtx, tools, systemPromptBytes)
+        reservedToolBytes = keptToolBytes(tools, request.droppedToolNames)
+        plan = current.copy(
+            droppedToolNames = request.droppedToolNames,
+            reservedInputBytes = request.reservedInputBytes,
+        )
+        true
+    }
+
+    /**
+     * Bytes available for non-system conversation history, excluding the response reserve,
+     * the system prompt and the tools this request already committed to
+     * ([ContextPlan.reservedInputBytes]). Kept for diagnostics/tests; request trimming uses
+     * [messageBudgetBytes] so the serialized system prompt is counted once, not twice.
      *
-     * Coerced to never go negative: a system prompt and tool set large enough to exceed the
-     * whole input budget on their own must still leave [ChatRequestMapper.trimToBudget]
-     * something well-defined to compare against, rather than a budget that reads as "plenty
-     * of room" because it wrapped negative into a huge Int.
+     * Coerced to never go negative so an oversized system prompt/tool set cannot wrap into a
+     * huge positive budget; [ChatRequestMapper.trimToBudget] rejects an over-budget prompt
+     * explicitly instead of oversending it.
      */
     fun inputBudgetBytes(): Int {
         val current = plan ?: error("no model is loaded")
         return (ContextPlanner.inputByteBudget(current.nCtx) - current.reservedInputBytes)
+            .coerceAtLeast(0)
+    }
+
+    /**
+     * Bytes available for the serialized messages array (system prompt + conversation
+     * history) after subtracting the response reserve, history headroom and the tool schemas
+     * kept for this request. Unlike [inputBudgetBytes] this does NOT subtract the system
+     * prompt: the serialized messages already contain it, so subtracting it again would
+     * double-count and leave history far too small.
+     */
+    fun messageBudgetBytes(): Int {
+        val current = plan ?: error("no model is loaded")
+        return (ContextPlanner.inputByteBudget(current.nCtx) - reservedToolBytes)
             .coerceAtLeast(0)
     }
 
@@ -241,6 +369,7 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
         check(modelHandle != 0L) { "no model is loaded" }
         val current = plan ?: error("no model is loaded")
         val request = ContextPlanner.replanForRequest(current.nCtx, tools, systemPromptBytes)
+        reservedToolBytes = keptToolBytes(tools, request.droppedToolNames)
         plan = current.copy(
             droppedToolNames = request.droppedToolNames,
             reservedInputBytes = request.reservedInputBytes,
@@ -324,4 +453,11 @@ class LlamaCppRuntime(private val native: LlamaCppNative = RealLlamaCppNative) {
 
     private fun defaultThreads(): Int =
         (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 8)
+
+    private fun modelTooLarge(decision: MemoryGuard.Decision.TooLarge): ModelTooLargeException =
+        ModelTooLargeException(
+            "This model needs about ${decision.requiredFreeBytes / 1_000_000}MB free " +
+                "but only ${decision.availMemBytes / 1_000_000}MB is available. " +
+                "Close other apps or pick a smaller model."
+        )
 }

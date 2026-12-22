@@ -8,7 +8,8 @@ import io.ktor.http.content.PartData
 import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondFile
+import io.ktor.server.application.ApplicationCall
+import me.rerere.workspace.WorkspaceSafeFiles
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -37,6 +38,7 @@ fun Route.filesRoutes(
         post("/upload") {
             val multipart = call.receiveMultipart()
             val uploadedFiles = mutableListOf<UploadedFileDto>()
+            var remaining = MAX_UPLOAD_FILE_SIZE_BYTES
 
             while (true) {
                 val part = multipart.readPart() ?: break
@@ -48,7 +50,8 @@ fun Route.filesRoutes(
                                 ?: "file"
                             val displayName = sanitizeDisplayName(originalFileName)
                             val mimeType = part.contentType?.toString() ?: "application/octet-stream"
-                            val bytes = readPartBytes(part, MAX_UPLOAD_FILE_SIZE_BYTES)
+                            val bytes = readPartBytes(part, remaining)
+                            remaining -= bytes.size
                             if (bytes.isEmpty()) {
                                 throw BadRequestException("Uploaded file is empty")
                             }
@@ -87,7 +90,10 @@ fun Route.filesRoutes(
             val id = idParam.toLongOrNull()
                 ?: throw BadRequestException("Invalid file id")
 
-            val deleted = filesManager.delete(id, deleteFromDisk = true)
+            val entity = filesManager.get(id) ?: throw NotFoundException("File not found")
+            requireUploadPath(entity.relativePath)
+            val deleted = WorkspaceSafeFiles.deleteChildInRootNoFollow(context.filesDir, entity.relativePath, recursive = false) &&
+                filesManager.delete(id, deleteFromDisk = false)
             if (!deleted) {
                 throw NotFoundException("File not found")
             }
@@ -105,13 +111,7 @@ fun Route.filesRoutes(
             val entity = filesManager.get(id)
                 ?: throw NotFoundException("File not found")
 
-            val file = filesManager.getFile(entity)
-            if (!file.exists()) {
-                throw NotFoundException("File not found on disk")
-            }
-
-            call.response.header("Content-Type", entity.mimeType)
-            call.respondFile(file)
+            call.sendUpload(context.filesDir, entity.relativePath, entity.mimeType)
         }
 
         // GET /api/files/path/{...} - Get file by relative path
@@ -119,59 +119,39 @@ fun Route.filesRoutes(
             val relativePath = call.pathParameters.getAll("path")?.joinToString("/")
                 ?: throw BadRequestException("Missing file path")
 
-            // Validate path to prevent directory traversal attacks
-            if (relativePath.contains("..") || relativePath.startsWith("/")) {
-                throw BadRequestException("Invalid file path")
-            }
-
-            val filesDir = context.filesDir
-            val file = File(filesDir, relativePath)
-
-            // Ensure the file is within the app's files directory
-            if (!file.canonicalPath.startsWith(filesDir.canonicalPath)) {
-                throw BadRequestException("Invalid file path")
-            }
-
-            if (!file.exists() || !file.isFile) {
-                throw NotFoundException("File not found")
-            }
-
-            // Use managed file MIME type first because on-disk file names are UUID-only.
-            val managedFileMime = filesManager.getByRelativePath(relativePath)?.mimeType
-            val contentType = if (!managedFileMime.isNullOrBlank()) {
-                managedFileMime
-            } else {
-                when (file.extension.lowercase()) {
-                    "jpg", "jpeg" -> ContentType.Image.JPEG.toString()
-                    "png" -> ContentType.Image.PNG.toString()
-                    "gif" -> ContentType.Image.GIF.toString()
-                    "webp" -> ContentType("image", "webp").toString()
-                    "svg" -> ContentType.Image.SVG.toString()
-                    "pdf" -> ContentType.Application.Pdf.toString()
-                    "json" -> ContentType.Application.Json.toString()
-                    "txt", "log", "conf", "config", "diff", "patch" -> ContentType.Text.Plain.toString()
-                    "md" -> ContentType("text", "markdown").toString()
-                    "html", "htm" -> ContentType.Text.Html.toString()
-                    "css" -> ContentType.Text.CSS.toString()
-                    "xml" -> ContentType.Text.Xml.toString()
-                    "csv" -> ContentType.Text.CSV.toString()
-                    "yml", "yaml" -> ContentType("text", "yaml").toString()
-                    "ini", "toml", "env" -> ContentType.Text.Plain.toString()
-                    "go", "py", "rs", "java", "kt", "c", "cpp", "h", "cs", "rb", "php",
-                    "swift", "dart", "scala", "sh", "bash", "zsh", "js", "ts", "tsx",
-                    "jsx", "vue", "scss", "less", "sql", "graphql", "proto" -> ContentType.Text.Plain.toString()
-                    "mp4" -> ContentType("video", "mp4").toString()
-                    "webm" -> ContentType("video", "webm").toString()
-                    "mp3" -> ContentType.Audio.MPEG.toString()
-                    "wav" -> ContentType("audio", "wav").toString()
-                    "ogg" -> ContentType("audio", "ogg").toString()
-                    else -> ContentType.Application.OctetStream.toString()
-                }
-            }
-
-            call.response.header("Content-Type", contentType)
-            call.respondFile(file)
+            requireUploadPath(relativePath)
+            call.sendUpload(context.filesDir, relativePath, filesManager.getByRelativePath(relativePath)?.mimeType)
         }
+    }
+}
+
+internal fun requireUploadPath(path: String) {
+    val leaf = path.removePrefix("upload/")
+    if (leaf == path || leaf.isBlank() || leaf != leaf.trim() || leaf == "." || leaf == ".." ||
+        leaf.any { it == '/' || it == '\\' || it.isISOControl() }
+    ) throw BadRequestException("Invalid upload path")
+}
+
+private suspend fun ApplicationCall.sendUpload(root: File, path: String, mime: String?) {
+    requireUploadPath(path)
+    val input = try {
+        WorkspaceSafeFiles.openInputStreamNoFollow(root, path)
+    } catch (_: java.io.IOException) {
+        throw NotFoundException("File not found")
+    } catch (_: IllegalArgumentException) {
+        throw NotFoundException("File not found")
+    }
+    input.use { stream ->
+        response.header("X-Content-Type-Options", "nosniff")
+        response.header("Content-Security-Policy", "default-src 'none'; sandbox")
+        val type = mime?.substringBefore(';')?.lowercase()
+        if (type !in setOf("image/png", "image/jpeg", "image/gif", "image/webp", "audio/mpeg", "audio/wav", "audio/ogg", "video/mp4", "video/webm")) {
+            response.header("Content-Disposition", "attachment")
+            response.header("Content-Type", "application/octet-stream")
+        } else {
+            response.header("Content-Type", type!!)
+        }
+        respondOutputStream { stream.copyTo(this) }
     }
 }
 

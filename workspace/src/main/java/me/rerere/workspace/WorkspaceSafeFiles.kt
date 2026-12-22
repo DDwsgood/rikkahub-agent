@@ -682,6 +682,8 @@ object WorkspaceSafeFiles {
         root: File,
         relPath: String,
         recursive: Boolean,
+        allowEmptyDirectory: Boolean = false,
+        onDeleted: () -> Unit = {},
     ): Boolean {
         val segments = parseRelativeSegments(relPath)
         require(segments.isNotEmpty()) { "Refusing to delete workspace root" }
@@ -698,15 +700,17 @@ object WorkspaceSafeFiles {
                 }
                 if (attrs.isSymbolicLink || !attrs.isDirectory) {
                     sds.deleteFile(leafName)
-                    true
                 } else {
-                    require(recursive) { "Directory delete requires recursive = true" }
-                    sds.newDirectoryStream(leafName, LinkOption.NOFOLLOW_LINKS).use { childSds ->
-                        clearSecureDirectory(childSds)
+                    require(recursive || allowEmptyDirectory) { "Directory delete requires recursive = true" }
+                    if (recursive) {
+                        sds.newDirectoryStream(leafName, LinkOption.NOFOLLOW_LINKS).use { childSds ->
+                            if (!clearSecureDirectory(childSds, onDeleted)) return@withPinnedDir false
+                        }
                     }
                     sds.deleteDirectory(leafName)
-                    true
                 }
+                onDeleted()
+                true
             }
         } catch (_: NoSuchFileException) {
             false
@@ -825,22 +829,95 @@ object WorkspaceSafeFiles {
                     .readAttributes()
             }.getOrNull()
 
-            if (dstAttrs != null) {
-                require(overwrite) { "Target already exists: $targetRelPath" }
-                if (dstAttrs.isSymbolicLink || !dstAttrs.isDirectory) {
-                    dstSds.deleteFile(dstName)
-                } else {
-                    dstSds.newDirectoryStream(dstName, LinkOption.NOFOLLOW_LINKS).use { childSds ->
-                        clearSecureDirectory(childSds)
-                    }
-                    dstSds.deleteDirectory(dstName)
-                }
+            replaceEntryInPinnedDir(
+                dstSds = dstSds,
+                dstDirPath = dstDirPath,
+                dstName = dstName,
+                dstAttrs = dstAttrs,
+                overwrite = overwrite,
+                targetDisplay = targetRelPath,
+            ) {
+                srcSds.move(srcName, dstSds, dstName)
             }
-
-            srcSds.move(srcName, dstSds, dstName)
             dstPath.toFile()
         }
     }
+
+    /**
+     * Replaces [dstName] inside [dstSds] by moving any existing entry aside to an FD-relative
+     * backup first, then running [placeSource]. If [placeSource] fails, the backup is moved
+     * back so the original target is never lost. All operations stay within pinned directory
+     * streams and never follow symlinks.
+     */
+    internal fun replaceEntryInPinnedDir(
+        dstSds: SecureDirectoryStream<Path>,
+        dstDirPath: Path,
+        dstName: Path,
+        dstAttrs: BasicFileAttributes?,
+        overwrite: Boolean,
+        targetDisplay: String,
+        placeSource: () -> Unit,
+    ) {
+        if (dstAttrs == null) {
+            placeSource()
+            return
+        }
+        require(overwrite) { "Target already exists: $targetDisplay" }
+
+        val fs = dstDirPath.fileSystem
+        var backupName: Path? = null
+        while (backupName == null) {
+            val candidate = fs.getPath(".rk_move_old_${UUID.randomUUID()}")
+            val existing = runCatching {
+                dstSds.getFileAttributeView(candidate, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    .readAttributes()
+            }.getOrNull()
+            if (existing == null) backupName = candidate
+        }
+        val backup = backupName!!
+        dstSds.move(dstName, dstSds, backup)
+        try {
+            placeSource()
+        } catch (t: Throwable) {
+            runCatching {
+                val targetExists = runCatching {
+                    dstSds.getFileAttributeView(dstName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                        .readAttributes()
+                }.isSuccess
+                if (!targetExists) {
+                    dstSds.move(backup, dstSds, dstName)
+                }
+            }.onFailure { restoreError ->
+                // Keep the backup entry intact if restoration fails rather than deleting data.
+                t.addSuppressed(restoreError)
+            }
+            throw t
+        }
+        val backupAttrs = runCatching {
+            dstSds.getFileAttributeView(backup, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: dstAttrs
+        if (!deleteSecureEntry(dstSds, backup, backupAttrs)) {
+            throw IOException("Moved entry but failed to remove previous target backup: $targetDisplay")
+        }
+    }
+
+    private fun deleteSecureEntry(
+        sds: SecureDirectoryStream<Path>,
+        name: Path,
+        attrs: BasicFileAttributes,
+    ): Boolean = runCatching {
+        if (attrs.isSymbolicLink || !attrs.isDirectory) {
+            sds.deleteFile(name)
+            true
+        } else {
+            val cleared = sds.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS).use { childSds ->
+                clearSecureDirectory(childSds)
+            }
+            sds.deleteDirectory(name)
+            cleared
+        }
+    }.getOrDefault(false)
 
     /**
      * Deletes [target] and, if it is a real directory (not a symlink), its contents using
@@ -902,7 +979,7 @@ object WorkspaceSafeFiles {
         }
     }
 
-    private fun clearSecureDirectory(sds: SecureDirectoryStream<Path>): Boolean {
+    private fun clearSecureDirectory(sds: SecureDirectoryStream<Path>, onDeleted: () -> Unit = {}): Boolean {
         var allDeleted = true
         val childNames = mutableListOf<Path>()
         for (entry in sds) {
@@ -912,18 +989,22 @@ object WorkspaceSafeFiles {
             val attrs = runCatching {
                 sds.getFileAttributeView(name, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
                     .readAttributes()
-            }.getOrNull() ?: continue
+            }.getOrNull()
+            if (attrs == null) {
+                allDeleted = false
+                continue
+            }
             if (attrs.isSymbolicLink || !attrs.isDirectory) {
-                if (!runCatching { sds.deleteFile(name); true }.getOrDefault(false)) {
+                if (!runCatching { sds.deleteFile(name); onDeleted(); true }.getOrDefault(false)) {
                     allDeleted = false
                 }
             } else {
                 val subOk = runCatching {
                     sds.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS).use { sub ->
-                        clearSecureDirectory(sub)
+                        clearSecureDirectory(sub, onDeleted)
                     }
                 }.getOrDefault(false)
-                val rmDirOk = runCatching { sds.deleteDirectory(name); true }.getOrDefault(false)
+                val rmDirOk = runCatching { sds.deleteDirectory(name); onDeleted(); true }.getOrDefault(false)
                 if (!subOk || !rmDirOk) allDeleted = false
             }
         }

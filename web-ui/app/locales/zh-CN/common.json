@@ -49,6 +49,7 @@
     "language_en_us": "English",
     "clear_web_session": "清除网页会话",
     "web_session_cleared": "网页会话已清除",
+    "web_session_clear_failed": "无法连接服务器退出网页会话，已清除本地登录状态；如仍可访问请刷新页面或清除浏览器 Cookie。",
     "theme_mode": "颜色模式",
     "theme_mode_label": "颜色模式：{{label}}",
     "theme_color": "主题色",
@@ -98,6 +99,7 @@
     "preview": "预览",
     "source_code": "源码",
     "empty_content": "(空内容)",
+    "rendering": "正在渲染...",
     "type_label": "类型：{{type}}",
     "close_panel": "关闭面板"
   },

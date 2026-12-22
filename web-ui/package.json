@@ -8,6 +8,7 @@
     "dev": "pnpm run build:ui && react-router dev",
     "start": "react-router-serve ./build/server/index.js",
     "typecheck": "react-router typegen && tsc",
+    "test": "tsx --test tests/*.test.ts",
     "lint": "oxlint app --fix",
     "fmt": "oxfmt app",
     "fmt:check": "oxfmt app --check"
@@ -27,6 +28,7 @@
     "katex": "^0.16.28",
     "ky": "^1.14.3",
     "lucide-react": "^0.564.0",
+    "mermaid": "^11.15.0",
     "motion": "^12.31.0",
     "radix-ui": "^1.4.3",
     "react": "^19.2.4",

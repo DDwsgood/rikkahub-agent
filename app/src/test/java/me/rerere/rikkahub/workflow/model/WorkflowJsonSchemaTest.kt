@@ -3,6 +3,7 @@ package me.rerere.rikkahub.workflow.model
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -56,6 +57,26 @@ class WorkflowJsonSchemaTest {
     @Test fun `reject unknown tool in actions`() {
         val r = WorkflowJson.parse("""{"name":"X","trigger":{"type":"manual"},"actions":[{"tool":"format_disk","args":{}}]}""", knownTools) as WorkflowJson.ParseResult.Err
         assertEquals("unknown_tool", r.error)
+    }
+
+    @Test fun `reject non-object action args and non-array conditions or actions`() {
+        val badArgs = WorkflowJson.parse(
+            """{"name":"X","trigger":{"type":"manual"},"actions":[{"tool":"post_notification","args":"oops"}]}""",
+            knownTools,
+        ) as WorkflowJson.ParseResult.Err
+        assertEquals("bad_action_args", badArgs.error)
+
+        val badConditions = WorkflowJson.parse(
+            """{"name":"X","trigger":{"type":"manual"},"conditions":"oops","actions":[{"tool":"post_notification","args":{}}]}""",
+            knownTools,
+        ) as WorkflowJson.ParseResult.Err
+        assertEquals("bad_conditions_shape", badConditions.error)
+
+        val badActions = WorkflowJson.parse(
+            """{"name":"X","trigger":{"type":"manual"},"actions":{"tool":"post_notification"}}""",
+            knownTools,
+        ) as WorkflowJson.ParseResult.Err
+        assertEquals("bad_actions_shape", badActions.error)
     }
 
     @Test fun `reject too many actions`() {
@@ -178,6 +199,85 @@ class WorkflowJsonSchemaTest {
         val def = WorkflowJson.parseStored(raw)
         assertNotNull("parseStored must NOT silently drop overlong-name stored rows", def)
         assertEquals(longName, def!!.name)
+    }
+
+    @Test fun `parseStored rejects unknown condition type instead of silently dropping the guard`() {
+        val raw = """{
+            "id":"abc","name":"Guarded","trigger":{"type":"manual"},
+            "conditions":[
+                {"type":"time_between","params":{"start":"22:00","end":"06:00"}},
+                {"type":"future_condition_type","params":{"foo":"bar"}}
+            ],
+            "actions":[{"tool":"post_notification","args":{}}]
+        }"""
+        assertNull(
+            "a condition that cannot be decoded must fail the whole stored row closed",
+            WorkflowJson.parseStored(raw),
+        )
+    }
+
+    @Test fun `parseStored rejects malformed condition params instead of dropping the guard`() {
+        val raw = """{
+            "id":"abc","name":"Guarded","trigger":{"type":"manual"},
+            "conditions":[{"type":"time_between","params":{"start":"22:00"}}],
+            "actions":[{"tool":"post_notification","args":{}}]
+        }"""
+        assertNull(WorkflowJson.parseStored(raw))
+    }
+
+    @Test fun `parseStored rejects non-array conditions and malformed condition shapes`() {
+        for (conditions in listOf(
+            """"conditions":"not-an-array",""",
+            """"conditions":[{"type":"is_charging"}, "not-an-object"],""",
+            """"conditions":[42],""",
+        )) {
+            val raw = """{"id":"abc","name":"X","trigger":{"type":"manual"},$conditions"actions":[{"tool":"post_notification","args":{}}]}"""
+            assertNull("corrupt conditions must fail closed: $conditions", WorkflowJson.parseStored(raw))
+        }
+    }
+
+    @Test fun `parseStored rejects malformed actions instead of running a partial action list`() {
+        val cases = listOf(
+            // one valid action + one non-object action
+            """{"id":"abc","name":"X","trigger":{"type":"manual"},"actions":[{"tool":"post_notification","args":{}},"bad"]}""",
+            // missing tool
+            """{"id":"abc","name":"X","trigger":{"type":"manual"},"actions":[{"args":{}}]}""",
+            // blank tool
+            """{"id":"abc","name":"X","trigger":{"type":"manual"},"actions":[{"tool":"  ","args":{}}]}""",
+            // non-object args must not silently become {}
+            """{"id":"abc","name":"X","trigger":{"type":"manual"},"actions":[{"tool":"post_notification","args":"oops"}]}""",
+            // actions not an array
+            """{"id":"abc","name":"X","trigger":{"type":"manual"},"actions":{"tool":"post_notification"}}""",
+        )
+        for (raw in cases) {
+            assertNull("malformed action must fail closed: $raw", WorkflowJson.parseStored(raw))
+        }
+    }
+
+    @Test fun `parseStored returns null instead of throwing for malformed primitive shapes`() {
+        val cases = listOf(
+            """{"id":"abc","name":{},"trigger":{"type":"manual"},"actions":[{"tool":"post_notification","args":{}}]}""",
+            """{"id":"abc","name":"X","trigger":"manual","actions":[{"tool":"post_notification","args":{}}]}""",
+            """{"id":"abc","name":"X","trigger":{"type":"manual"},"actions":[{"tool":"post_notification","args":{},"timeout_seconds":"soon"}]}""",
+        )
+        // timeout_seconds falls back to default (schema-tolerant); the other corrupt shapes must be null.
+        assertNotNull(WorkflowJson.parseStored(cases[2]))
+        assertNull(WorkflowJson.parseStored(cases[0]))
+        assertNull(WorkflowJson.parseStored(cases[1]))
+    }
+
+    @Test fun `parse ignores model supplied authoring assistant id`() {
+        val legacyId = "11111111-1111-1111-1111-111111111111"
+        val raw = """{"name":"X","trigger":{"type":"manual"},"authoring_assistant_id":"$legacyId","actions":[{"tool":"post_notification","args":{}}]}"""
+        val def = (WorkflowJson.parse(raw, knownTools) as WorkflowJson.ParseResult.Ok).definition
+        assertNull("LLM/API input must not choose the authoring assistant", def.authoringAssistantId)
+    }
+
+    @Test fun `parseStored still reads persisted legacy authoring assistant id`() {
+        val raw = """{"id":"abc","name":"X","trigger":{"type":"manual"},"authoring_assistant_id":"legacy-id","actions":[{"tool":"x","args":{}}]}"""
+        val def = WorkflowJson.parseStored(raw)
+        assertNotNull(def)
+        assertEquals("legacy-id", def!!.authoringAssistantId)
     }
 
     @Test fun `parseStored tolerates a forward-compat unknown key on a trigger spec`() {

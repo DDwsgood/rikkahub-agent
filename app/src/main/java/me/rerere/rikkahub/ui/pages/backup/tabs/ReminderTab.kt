@@ -15,6 +15,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -31,8 +32,8 @@ fun ReminderTab(vm: BackupVM) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val config = settings.backupReminderConfig
 
-    fun updateConfig(update: BackupReminderConfig) {
-        vm.updateBackupReminderConfig(update)
+    fun updateConfig(transform: (BackupReminderConfig) -> BackupReminderConfig) {
+        vm.updateBackupReminderConfig(transform)
     }
 
     Column(
@@ -50,7 +51,9 @@ fun ReminderTab(vm: BackupVM) {
                 trailingContent = {
                     Switch(
                         checked = config.enabled,
-                        onCheckedChange = { updateConfig(config.copy(enabled = it)) },
+                        onCheckedChange = { checked ->
+                            updateConfig { it.copy(enabled = checked) }
+                        },
                     )
                 },
                 headlineContent = { Text(stringResource(R.string.backup_page_reminder_enable)) },
@@ -60,7 +63,11 @@ fun ReminderTab(vm: BackupVM) {
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_reminder_interval)) },
                     supportingContent = {
-                        val intervals = listOf(1, 3, 7, 14, 30)
+                        val intervals = remember(config.intervalDays) {
+                            (listOf(1, 3, 7, 14, 30, 60, 90, 180) + config.intervalDays)
+                                .distinct()
+                                .sorted()
+                        }
                         SingleChoiceSegmentedButtonRow(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -70,7 +77,7 @@ fun ReminderTab(vm: BackupVM) {
                                         index = index,
                                         count = intervals.size,
                                     ),
-                                    onClick = { updateConfig(config.copy(intervalDays = days)) },
+                                    onClick = { updateConfig { it.copy(intervalDays = days) } },
                                     selected = config.intervalDays == days,
                                 ) {
                                     Text(stringResource(R.string.backup_page_reminder_interval_days, days))

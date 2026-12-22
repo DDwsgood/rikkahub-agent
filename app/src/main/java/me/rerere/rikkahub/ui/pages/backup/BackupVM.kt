@@ -48,8 +48,11 @@ class BackupVM(
     val localBackupItems = MutableStateFlow(WebDavConfig.BackupItem.entries.toList())
 
     init {
-        loadBackupFileItems()
-        loadS3BackupFileItems()
+        viewModelScope.launch {
+            val current = settingsStore.awaitLoadedSettings()
+            if (current.webDavConfig.url.isNotBlank()) loadBackupFileItems()
+            if (current.s3Config.endpoint.isNotBlank()) loadS3BackupFileItems()
+        }
     }
 
     fun updateSettings(transform: (Settings) -> Settings): Job =
@@ -60,11 +63,25 @@ class BackupVM(
     fun updateWebDavConfig(newConfig: WebDavConfig): Job =
         viewModelScope.launch { applyWebDavConfig(settingsStore, newConfig) }
 
+    fun updateWebDavConfig(transform: (WebDavConfig) -> WebDavConfig): Job =
+        viewModelScope.launch {
+            settingsStore.update { latest -> latest.copy(webDavConfig = transform(latest.webDavConfig)) }
+        }
+
     fun updateS3Config(newConfig: S3Config): Job =
         viewModelScope.launch { applyS3Config(settingsStore, newConfig) }
 
-    fun updateBackupReminderConfig(newConfig: BackupReminderConfig): Job =
-        viewModelScope.launch { applyBackupReminderConfig(settingsStore, newConfig) }
+    fun updateS3Config(transform: (S3Config) -> S3Config): Job =
+        viewModelScope.launch {
+            settingsStore.update { latest -> latest.copy(s3Config = transform(latest.s3Config)) }
+        }
+
+    fun updateBackupReminderConfig(transform: (BackupReminderConfig) -> BackupReminderConfig): Job =
+        viewModelScope.launch {
+            settingsStore.update { latest ->
+                latest.copy(backupReminderConfig = transform(latest.backupReminderConfig))
+            }
+        }
 
     fun updateLocalBackupItems(items: List<WebDavConfig.BackupItem>) {
         localBackupItems.value = items
@@ -72,6 +89,10 @@ class BackupVM(
 
     fun loadBackupFileItems() {
         viewModelScope.launch {
+            if (settingsStore.awaitLoadedSettings().webDavConfig.url.isBlank()) {
+                webDavBackupItems.emit(UiState.Idle)
+                return@launch
+            }
             runCatching {
                 webDavBackupItems.emit(UiState.Loading)
                 webDavBackupItems.emit(
@@ -125,7 +146,7 @@ class BackupVM(
         var skippedExistingConversations = 0
         val result = ChatboxImporter.importStreaming(
             file = file,
-            assistantId = currentSettings.assistantId,
+            assistantId = me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID,
             providers = currentSettings.providers,
             shouldImportConversation = { conversationId ->
                 val exists = conversationRepository.existsConversationById(conversationId)
@@ -146,19 +167,11 @@ class BackupVM(
             }
         )
 
-        val targetAssistantId = currentSettings.assistantId
         settingsStore.update { latestSettings ->
             latestSettings.copy(
                 providers = result.providers + latestSettings.providers.filterNot { existing ->
                     result.providers.any { imported -> imported.id == existing.id }
                 },
-                assistants = latestSettings.assistants.map { assistant ->
-                    if (result.hasConversationSystemPrompt && assistant.id == targetAssistantId) {
-                        assistant.copy(allowConversationSystemPrompt = true)
-                    } else {
-                        assistant
-                    }
-                }
             )
         }
 
@@ -181,16 +194,14 @@ class BackupVM(
         )
     }
 
-    fun restoreFromCherryStudio(file: File) {
+    suspend fun restoreFromCherryStudio(file: File) = withContext(Dispatchers.IO) {
         val importProviders = CherryStudioProviderImporter.importProviders(file)
 
         if (importProviders.isEmpty()) {
             throw IllegalArgumentException("No importable providers found in Cherry Studio backup")
         }
 
-        Log.i(TAG, "restoreFromCherryStudio: import ${importProviders.size} providers: $importProviders")
-
-        updateSettings { latest ->
+        settingsStore.update { latest ->
             val existingIds = latest.providers.mapTo(HashSet()) { it.id }
             val newProviders = importProviders.filterNot { it.id in existingIds }
             latest.copy(
@@ -202,6 +213,10 @@ class BackupVM(
     // S3 Backup methods
     fun loadS3BackupFileItems() {
         viewModelScope.launch {
+            if (settingsStore.awaitLoadedSettings().s3Config.endpoint.isBlank()) {
+                s3BackupItems.emit(UiState.Idle)
+                return@launch
+            }
             runCatching {
                 s3BackupItems.emit(UiState.Loading)
                 s3BackupItems.emit(

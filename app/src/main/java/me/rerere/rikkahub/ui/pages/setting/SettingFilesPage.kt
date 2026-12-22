@@ -1,7 +1,7 @@
 package me.rerere.rikkahub.ui.pages.setting
 
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Image02
+import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Delete01
 import androidx.compose.foundation.clickable
@@ -78,7 +78,6 @@ fun SettingFilesPage(
     val gridState = rememberLazyStaggeredGridState()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
-    val folders = remember { listOf(FileFolders.UPLOAD) }
 
     // 预先获取字符串资源
     val deletedToast = stringResource(R.string.setting_files_page_deleted_toast)
@@ -86,7 +85,7 @@ fun SettingFilesPage(
     val cleanedToast = stringResource(R.string.setting_files_page_cleaned_toast)
     val cleanFailedToast = stringResource(R.string.setting_files_page_clean_failed_toast)
 
-    var selectedFolder by remember { mutableStateOf(FileFolders.UPLOAD) }
+    val selectedFolder = FileFolders.UPLOAD
     var pendingDelete by remember { mutableStateOf<ManagedFileEntity?>(null) }
     var showCleanSheet by remember { mutableStateOf(false) }
     var selectedCleanRange by remember { mutableStateOf(CleanRange.DAYS_7) }
@@ -184,12 +183,6 @@ fun SettingFilesPage(
                     end = innerPadding.calculateEndPadding(layoutDirection),
                 )
         ) {
-            FolderRow(
-                folders = folders,
-                selectedFolder = selectedFolder,
-                onFolderSelected = { selectedFolder = it }
-            )
-
             if (files.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -290,35 +283,6 @@ private fun CleanFilesSheet(
 }
 
 @Composable
-private fun FolderRow(
-    folders: List<String>,
-    selectedFolder: String,
-    onFolderSelected: (String) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        folders.forEach { folder ->
-            FilterChip(
-                selected = selectedFolder == folder,
-                onClick = { onFolderSelected(folder) },
-                label = { Text(folderDisplayName(folder)) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun folderDisplayName(folder: String): String = when (folder) {
-    FileFolders.UPLOAD -> stringResource(R.string.setting_files_page_folder_upload)
-    else -> folder
-}
-
-@Composable
 private fun FileItem(
     file: ManagedFileEntity,
     fileOnDisk: File,
@@ -349,7 +313,7 @@ private fun FileItem(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = HugeIcons.Image02,
+                            imageVector = HugeIcons.File02,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )

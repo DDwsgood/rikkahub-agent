@@ -88,6 +88,8 @@ object WorkflowConstants {
     const val MAX_RUNS_PER_DAY_CEIL = 1000
     const val MIN_GEOFENCE_RADIUS_M = 50
     const val MAX_GEOFENCE_RADIUS_M = 5000
-    const val MAX_RUNS_HISTORY = 100
+    /** Real fires back the daily cap, so history must hold a full day at the highest cap. */
+    const val MAX_FIRES_HISTORY = MAX_RUNS_PER_DAY_CEIL
+    const val MAX_SKIPS_HISTORY = 100
     const val MAX_ERROR_LENGTH = 500
 }

@@ -264,7 +264,6 @@ Stands on the shoulders of giants:
 | [cron-utils](https://github.com/jmrozanec/cron-utils) | Cron parser for the scheduler |
 | [whisper.cpp](https://github.com/ggerganov/whisper.cpp) | On-device speech-to-text via Termux |
 | [Termux](https://github.com/termux/termux-app) | Shell + package manager |
-| [JSch (mwiede fork)](https://github.com/mwiede/jsch) | Native SSH client |
 | [FlorisBoard](https://github.com/florisboard/florisboard) | Base for the companion [agent-keyboard](https://github.com/ExTV/agent-keyboard) |
 
 This fork is unaffiliated with upstream RikkaHub maintainers. All credit for the underlying chat client, provider abstraction, and UI design goes to the upstream team.

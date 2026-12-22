@@ -104,20 +104,30 @@ private fun processPid(process: Process): Int? = runCatching {
 
 private fun collectDescendantPids(rootPid: Int): List<Int> {
     val result = mutableListOf<Int>()
+    val visited = mutableSetOf(rootPid)
     fun visit(pid: Int) {
-        val children = runCatching {
-            File("/proc/$pid/task/$pid/children").readText()
-                .trim()
-                .split(Regex("\\s+"))
-                .mapNotNull(String::toIntOrNull)
-        }.getOrDefault(emptyList())
-        children.forEach { child ->
-            visit(child)
-            result += child
+        // A process's children can be forked from any thread, so scan every task's
+        // children file, not just the thread-group leader's.
+        val taskIds = runCatching {
+            File("/proc/$pid/task").list()?.mapNotNull(String::toIntOrNull)
+        }.getOrNull().orEmpty().ifEmpty { listOf(pid) }
+        for (tid in taskIds.distinct()) {
+            val children = runCatching {
+                File("/proc/$pid/task/$tid/children").readText()
+                    .trim()
+                    .split(Regex("\\s+"))
+                    .mapNotNull(String::toIntOrNull)
+            }.getOrDefault(emptyList())
+            for (child in children) {
+                if (visited.add(child)) {
+                    result += child
+                    visit(child)
+                }
+            }
         }
     }
     visit(rootPid)
-    return result.distinct()
+    return result
 }
 
 /**
@@ -159,13 +169,13 @@ class BoundedTailInputStream(
     @Synchronized
     fun tailText(): String {
         val retained = minOf(buffer.size.toLong(), totalBytes).toInt()
-        val sb = StringBuilder(retained)
+        val bytes = ByteArray(retained)
         var i = if (totalBytes < buffer.size) 0 else writeIndex
-        repeat(retained) {
-            sb.append((buffer[i].toInt() and 0xFF).toChar())
+        for (index in 0 until retained) {
+            bytes[index] = buffer[i]
             i = (i + 1) % buffer.size
         }
-        return sb.toString()
+        return String(bytes, Charsets.UTF_8)
     }
 
     override fun close() {

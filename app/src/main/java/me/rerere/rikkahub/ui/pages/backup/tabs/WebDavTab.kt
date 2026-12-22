@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularWavyProgressIndicator
@@ -48,11 +49,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.WebDavConfig
@@ -83,8 +86,8 @@ fun WebDavTab(
     var restoringItemId by remember { mutableStateOf<String?>(null) }
     var isBackingUp by remember { mutableStateOf(false) }
 
-    fun updateWebDavConfig(newConfig: WebDavConfig) {
-        vm.updateWebDavConfig(newConfig)
+    fun updateWebDavConfig(transform: (WebDavConfig) -> WebDavConfig) {
+        vm.updateWebDavConfig(transform)
     }
 
     val lastBackupText = if (settings.backupReminderConfig.lastBackupTime == 0L) {
@@ -127,7 +130,7 @@ fun WebDavTab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = webDavConfig.url,
-                            onValueChange = { updateWebDavConfig(webDavConfig.copy(url = it.trim())) },
+                            onValueChange = { updateWebDavConfig { cfg -> cfg.copy(url = it) } },
                             placeholder = { Text("https://example.com/dav") },
                             singleLine = true
                         )
@@ -140,11 +143,7 @@ fun WebDavTab(
                             modifier = Modifier.fillMaxWidth(),
                             value = webDavConfig.username,
                             onValueChange = {
-                                updateWebDavConfig(
-                                    webDavConfig.copy(
-                                        username = it.trim()
-                                    )
-                                )
+                                updateWebDavConfig { cfg -> cfg.copy(username = it) }
                             },
                             singleLine = true
                         )
@@ -157,7 +156,8 @@ fun WebDavTab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = webDavConfig.password,
-                            onValueChange = { updateWebDavConfig(webDavConfig.copy(password = it.trim())) },
+                            onValueChange = { updateWebDavConfig { cfg -> cfg.copy(password = it) } },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                             visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
                                 val image = if (passwordVisible) {
@@ -179,7 +179,7 @@ fun WebDavTab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = webDavConfig.path,
-                            onValueChange = { updateWebDavConfig(webDavConfig.copy(path = it.trim())) },
+                            onValueChange = { updateWebDavConfig { cfg -> cfg.copy(path = it) } },
                             singleLine = true
                         )
                     },
@@ -205,7 +205,15 @@ fun WebDavTab(
                                     } else {
                                         webDavConfig.items - item
                                     }
-                                    updateWebDavConfig(webDavConfig.copy(items = newItems))
+                                    updateWebDavConfig { latest ->
+                                        latest.copy(
+                                            items = if (checked) {
+                                                (latest.items + item).distinct()
+                                            } else {
+                                                latest.items - item
+                                            }
+                                        )
+                                    }
                                 },
                                 checked = item in webDavConfig.items
                             ) {
@@ -213,6 +221,7 @@ fun WebDavTab(
                                     when (item) {
                                         WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
                                         WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                        WebDavConfig.BackupItem.SETTINGS -> stringResource(R.string.backup_page_settings_secrets)
                                     }
                                 )
                             }
@@ -239,6 +248,8 @@ fun WebDavTab(
                                 context.getString(R.string.backup_page_connection_success),
                                 type = ToastType.Success
                             )
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             e.printStackTrace()
                             toaster.show(
@@ -264,8 +275,9 @@ fun WebDavTab(
             }
             Button(
                 onClick = {
+                    if (isBackingUp) return@Button
+                    isBackingUp = true
                     scope.launch {
-                        isBackingUp = true
                         runCatching {
                             vm.backup()
                             vm.loadBackupFileItems()
@@ -273,10 +285,11 @@ fun WebDavTab(
                                 context.getString(R.string.backup_page_backup_success),
                                 type = ToastType.Success
                             )
-                        }.onFailure {
-                            it.printStackTrace()
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            err.printStackTrace()
                             toaster.show(
-                                it.message ?: context.getString(R.string.backup_page_unknown_error),
+                                err.message ?: context.getString(R.string.backup_page_unknown_error),
                                 type = ToastType.Error
                             )
                         }
@@ -323,13 +336,23 @@ fun WebDavTab(
                     stringResource(R.string.backup_page_webdav_backup_files),
                     modifier = Modifier.fillMaxWidth()
                 )
-                backupItemsState.onSuccess {
-                    LazyColumn(
+                backupItemsState.onSuccess { items ->
+                    if (items.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.backup_page_no_backups),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(it) { item ->
+                        items(items) { item ->
                             WebDavBackupItemCard(
                                 item = item,
                                 isRestoring = restoringItemId == item.displayName,
@@ -343,6 +366,7 @@ fun WebDavTab(
                                             )
                                             vm.loadBackupFileItems()
                                         }.onFailure { err ->
+                                            if (err is CancellationException) throw err
                                             err.printStackTrace()
                                             toaster.show(
                                                 context.getString(
@@ -355,8 +379,9 @@ fun WebDavTab(
                                     }
                                 },
                                 onRestore = { restoreItem ->
+                                    if (restoringItemId != null) return@WebDavBackupItemCard
+                                    restoringItemId = restoreItem.displayName
                                     scope.launch {
-                                        restoringItemId = restoreItem.displayName
                                         runCatching {
                                             vm.restore(item = restoreItem)
                                             toaster.show(
@@ -366,6 +391,7 @@ fun WebDavTab(
                                             showBackupFiles = false
                                             onShowRestartDialog()
                                         }.onFailure { err ->
+                                            if (err is CancellationException) throw err
                                             err.printStackTrace()
                                             toaster.show(
                                                 context.getString(

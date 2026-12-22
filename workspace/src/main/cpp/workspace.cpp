@@ -216,9 +216,12 @@ Java_me_rerere_workspace_NativeSafeFiles_nativeMoveNoReplace(
     }
 
     int err = errno;
-    if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
+    if (err == ENOSYS || err == EOPNOTSUPP) {
         // Strictly fail closed: never fall back to non-atomic linkat+unlinkat or copy+delete.
         return -ENOSYS;
     }
+    // EINVAL means invalid arguments / move-into-self / unsupported flag, NOT ENOSYS.
+    // Preserve it so callers get "Cannot move a directory into itself" instead of a
+    // misleading "RENAME_NOREPLACE not supported" error.
     return -err;
 }

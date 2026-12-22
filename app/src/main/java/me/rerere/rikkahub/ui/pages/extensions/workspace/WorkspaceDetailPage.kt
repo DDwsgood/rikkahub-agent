@@ -70,7 +70,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import kotlinx.coroutines.CancellationException
@@ -97,6 +96,7 @@ import me.rerere.rikkahub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.preferences.WorkspaceSharedDirPreferences
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import androidx.compose.ui.res.stringResource
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -133,6 +133,7 @@ fun WorkspaceDetailPage(id: String) {
     val scope = rememberCoroutineScope()
     var deleteTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var showInstallDialog by remember { mutableStateOf(false) }
+    var showReinstallConfirm by remember { mutableStateOf(false) }
     var previewImageUri by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -146,7 +147,14 @@ fun WorkspaceDetailPage(id: String) {
                 if (nameIndex >= 0) cursor.getString(nameIndex) else null
             } else null
         } ?: uri.lastPathSegment ?: "imported_file"
-        val inputStream = context.contentResolver.openInputStream(uri) ?: return@rememberLauncherForActivityResult
+        val inputStream = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+        if (inputStream == null) {
+            toaster.show(
+                context.getString(R.string.workspace_detail_import_open_failed),
+                type = ToastType.Error,
+            )
+            return@rememberLauncherForActivityResult
+        }
         vm.importFile(inputStream, fileName)
     }
     var exportTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
@@ -155,7 +163,14 @@ fun WorkspaceDetailPage(id: String) {
     ) { uri ->
         val entry = exportTarget.also { exportTarget = null } ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
-        val outputStream = context.contentResolver.openOutputStream(uri) ?: return@rememberLauncherForActivityResult
+        val outputStream = runCatching { context.contentResolver.openOutputStream(uri) }.getOrNull()
+        if (outputStream == null) {
+            toaster.show(
+                context.getString(R.string.workspace_detail_export_open_failed),
+                type = ToastType.Error,
+            )
+            return@rememberLauncherForActivityResult
+        }
         vm.exportFile(entry, outputStream)
     }
     var folderExportTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
@@ -210,7 +225,7 @@ fun WorkspaceDetailPage(id: String) {
                 },
                 navigationIcon = { BackButton() },
                 actions = {
-                    if (pagerState.currentPage == 1) {
+                    if (pagerState.currentPage == 1 && state.area == WorkspaceStorageArea.FILES) {
                         IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
                             Icon(
                                 HugeIcons.FileImport,
@@ -260,7 +275,13 @@ fun WorkspaceDetailPage(id: String) {
                     effectiveSdcardMode = state.effectiveSdcardMode,
                     sharedDirEnabled = sharedDirEnabled,
                     installProgress = installProgress,
-                    onInstallRootfs = { showInstallDialog = true },
+                    onInstallRootfs = {
+                        if (state.workspace?.shellStatus == WorkspaceShellStatus.READY.name) {
+                            showReinstallConfirm = true
+                        } else {
+                            showInstallDialog = true
+                        }
+                    },
                     onSdcardModeChange = vm::setSdcardMode,
                     onSharedDirToggle = vm::setSharedDirEnabled,
                     onShellCompatibilityModeChange = vm::setShellCompatibilityMode,
@@ -375,12 +396,33 @@ fun WorkspaceDetailPage(id: String) {
             InstallRootfsDialog(
                 workspace = workspace,
                 onDismiss = { showInstallDialog = false },
-                onConfirm = { url ->
-                    vm.installRootfs(url)
+                onConfirm = { url, sha256 ->
+                    vm.installRootfs(url, sha256)
                     showInstallDialog = false
                 },
             )
         }
+    }
+
+    if (showReinstallConfirm) {
+        AlertDialog(
+            onDismissRequest = { showReinstallConfirm = false },
+            title = { Text(stringResource(R.string.workspace_detail_reinstall_confirm_title)) },
+            text = { Text(stringResource(R.string.workspace_detail_reinstall_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showReinstallConfirm = false
+                    showInstallDialog = true
+                }) {
+                    Text(stringResource(R.string.proot_rebuild_confirm_button))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReinstallConfirm = false }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
     }
 
     installError?.let { message ->
@@ -524,6 +566,11 @@ private fun WorkspaceBasicPage(
                                     modifier = Modifier.padding(start = 8.dp),
                                 )
                             }
+                            Text(
+                                text = stringResource(R.string.workspace_detail_toolchain_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                             installProgress?.let { RootfsProgress(it) }
                         }
                     },
@@ -836,9 +883,18 @@ private fun RootfsProgress(progress: RootfsInstallProgress) {
 private fun InstallRootfsDialog(
     workspace: WorkspaceEntity,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
+    onConfirm: (String, String?) -> Unit,
 ) {
     var url by rememberSaveable(workspace.id) { mutableStateOf(defaultRootfsUrl()) }
+    var sha256 by rememberSaveable(workspace.id) { mutableStateOf("") }
+    val trimmedUrl = url.trim()
+    val builtinSha = remember(trimmedUrl) {
+        WorkspaceRepository.defaultSha256ForUrl(trimmedUrl)
+    }
+    val error = validateRootfsInstallInput(trimmedUrl, sha256, builtinSha)
+    val urlInvalid = error == RootfsInstallInputError.InvalidUrl
+    val shaInvalid = error == RootfsInstallInputError.Sha256Invalid ||
+        error == RootfsInstallInputError.Sha256Required
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -855,14 +911,52 @@ private fun InstallRootfsDialog(
                     onValueChange = { url = it },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.workspace_detail_download_url)) },
+                    isError = urlInvalid,
+                    supportingText = {
+                        when (error) {
+                            RootfsInstallInputError.InvalidUrl -> Text(
+                                stringResource(R.string.workspace_detail_download_url_invalid),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            RootfsInstallInputError.Sha256Required -> Text(
+                                stringResource(R.string.workspace_detail_sha256_required),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            RootfsInstallInputError.Sha256Invalid -> Text(
+                                stringResource(R.string.workspace_detail_sha256_invalid),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            RootfsInstallInputError.None -> if (builtinSha != null) {
+                                Text(stringResource(R.string.workspace_detail_sha256_builtin))
+                            }
+                        }
+                    },
                     maxLines = 5,
+                )
+                OutlinedTextField(
+                    value = sha256,
+                    onValueChange = { sha256 = it.trim() },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.workspace_detail_sha256_label)) },
+                    isError = shaInvalid || (sha256.isNotBlank() && !isValidSha256Hex(sha256)),
+                    supportingText = {
+                        Text(
+                            stringResource(
+                                if (builtinSha != null) R.string.workspace_detail_sha256_builtin
+                                else R.string.workspace_detail_sha256_custom_hint
+                            )
+                        )
+                    },
+                    singleLine = true,
                 )
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(url.trim()) },
-                enabled = url.isNotBlank(),
+                onClick = {
+                    onConfirm(trimmedUrl, sha256.trim().takeIf { it.isNotEmpty() })
+                },
+                enabled = error == RootfsInstallInputError.None,
             ) {
                 Text(stringResource(R.string.common_install))
             }
@@ -1200,19 +1294,6 @@ private fun WorkspaceFileCard(
                             onClick = {
                                 menuExpanded = false
                                 onOpenExternally()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.common_export)) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = HugeIcons.FileImport,
-                                    contentDescription = null,
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onExport()
                             },
                         )
                         DropdownMenuItem(

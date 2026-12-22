@@ -18,6 +18,9 @@ data class WorkspaceBindMount(
 ) {
     init {
         require(target.startsWith("/")) { "Bind mount target must be absolute: $target" }
+        require(!target.contains('\u0000')) { "Bind mount target contains invalid character" }
+        // `/` would be trimmed to an empty bind target by prootPrefix and shadow the guest root.
+        require(target.trimEnd('/').isNotEmpty()) { "Bind mount target must not be root: $target" }
     }
 }
 
@@ -51,7 +54,7 @@ class ProotShellRunner(
             )
         }
 
-        context.tempDir.mkdirs()
+        WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
         patcher.patch(context.linuxDir)
         val process = newProcessBuilder(context, proot, loader).start()
 
@@ -72,7 +75,7 @@ class ProotShellRunner(
             throw IllegalStateException("proot loader not found: ${loader.absolutePath}")
         }
 
-        context.tempDir.mkdirs()
+        WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
         patcher.patch(context.linuxDir)
         return newProcessBuilder(context, proot, loader).start()
     }
@@ -95,7 +98,7 @@ class ProotShellRunner(
             throw IllegalStateException("proot loader not found: ${loader.absolutePath}")
         }
 
-        context.tempDir.mkdirs()
+        WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
         patcher.patch(context.linuxDir)
         return newStructuredProcessBuilder(context, proot, loader, args, extraEnv).start()
     }
@@ -135,11 +138,12 @@ class ProotShellRunner(
             environment().remove("PROOT_NO_SECCOMP")
         }
         environment()["PROOT_LOADER"] = loader.absolutePath
+        // 这是 proot 二进制自身 (宿主侧) 的暂存目录; 客机内的临时目录由 env -i 重新声明为 /tmp
         environment()["PROOT_TMP_DIR"] = context.tempDir.absolutePath
         environment()["TMPDIR"] = context.tempDir.absolutePath
     }
 
-    private fun buildCommand(
+    internal fun buildCommand(
         context: WorkspaceShellContext,
         proot: File,
     ): List<String> {
@@ -154,6 +158,10 @@ class ProotShellRunner(
             "TERM=xterm-256color",
             "LANG=C.UTF-8",
             "LC_ALL=C.UTF-8",
+        )
+        // env -i 会清空宿主环境, 必须在客机内重新声明临时目录约定 (客机 /tmp 已由 prootPrefix 绑定)
+        command += GUEST_TMP_ENV
+        command += listOf(
             // 非交互执行约定, 抑制各类 CLI 的交互行为 (确认提示/分页器/颜色转义)
             "CI=true",
             "NO_COLOR=1",
@@ -171,7 +179,7 @@ class ProotShellRunner(
     }
 
     /** Structured argv: proot flags + `env -i` base vars + user env, then the command itself. */
-    private fun buildStructuredCommand(
+    internal fun buildStructuredCommand(
         context: WorkspaceShellContext,
         proot: File,
         args: List<String>,
@@ -185,6 +193,7 @@ class ProotShellRunner(
         command += "TERM=xterm-256color"
         command += "LANG=C.UTF-8"
         command += "LC_ALL=C.UTF-8"
+        command += GUEST_TMP_ENV
         // 用户 env 追加在基础变量之后, env -i 按顺序赋值, 后者覆盖前者
         extraEnv.forEach { (k, v) -> command += "$k=$v" }
         command += context.command
@@ -208,6 +217,9 @@ class ProotShellRunner(
             context.prootCwd(),
             "-b",
             "${context.filesDir.absolutePath}:$WORKSPACE_DIR",
+            // 客机 /tmp -> <workspace>/tmp/guest: 与 proot 自身的 PROOT_TMP_DIR 隔离
+            "-b",
+            "${WorkspaceTempDirs.guestTempDir(context.workspaceDir()).absolutePath}:${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
         )
 
         context.bindMounts.forEach { mount ->
@@ -231,13 +243,21 @@ class ProotShellRunner(
     }
 
     private fun WorkspaceShellContext.prootCwd(): String {
-        val normalized = cwd.trim().trim('/')
-        return if (normalized.isBlank()) {
+        // Reuse the same lexical normalization as WorkspacePathGuard / WorkspaceFileSystem:
+        // resolve `.`/`..` and reject paths escaping the workspace root instead of passing
+        // raw `..` segments to proot `-w` / `cd`.
+        val segments = WorkspaceSafeFiles.parseRelativeSegments(cwd)
+        return if (segments.isEmpty()) {
             WORKSPACE_DIR
         } else {
-            "$WORKSPACE_DIR/$normalized"
+            "$WORKSPACE_DIR/${segments.joinToString("/")}"
         }
     }
+
+    /** `<workspace>`: [WorkspaceShellContext.tempDir] 的父目录 (`<workspace>/tmp`)。 */
+    private fun WorkspaceShellContext.workspaceDir(): File =
+        tempDir.parentFile
+            ?: error("Workspace temp dir has no parent directory: ${tempDir.absolutePath}")
 
     private fun File.hasUsableRootfs(): Boolean =
         isDirectory && hasUsableRootfsDir(this)
@@ -268,5 +288,14 @@ class ProotShellRunner(
         private const val PROOT_EXEC = "libproot_exec.so"
         private const val PROOT_LOADER = "libproot_loader.so"
         private val WORKSPACE_DIR = WorkspaceManager.ROOTFS_WORKSPACE_DIR
+
+        /** `env -i` 之后声明的客机临时目录变量, 让 TMPDIR/TEMP/TMP 与 XDG 缓存都落在客机 /tmp。 */
+        private val GUEST_TMP_ENV = listOf(
+            "TMPDIR=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+            "TEMP=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+            "TMP=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+            "XDG_CACHE_HOME=${WorkspaceTempDirs.GUEST_MOUNT_PATH}/${WorkspaceTempDirs.GUEST_CACHE_DIR}",
+            "XDG_RUNTIME_DIR=${WorkspaceTempDirs.GUEST_MOUNT_PATH}/${WorkspaceTempDirs.GUEST_RUNTIME_DIR}",
+        )
     }
 }

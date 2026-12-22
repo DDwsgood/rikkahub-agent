@@ -17,7 +17,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Tag
 import me.rerere.rikkahub.data.sync.s3.S3Config
-import me.rerere.rikkahub.ui.pages.assistant.AssistantVM
+import me.rerere.rikkahub.ui.components.ui.moveItemById
 import me.rerere.rikkahub.ui.pages.backup.BackupVM
 import me.rerere.rikkahub.ui.pages.setting.mergeProviderConfigChanges
 import org.junit.Assert.assertEquals
@@ -34,6 +34,8 @@ import kotlin.uuid.Uuid
  * 1. Field-level 3-way provider merge preserves concurrent model updates and untouched fields.
  * 2. Real DataStore-backed [SettingsStore.update] interleaving independent setting changes
  *    with provider/MCP list mutations never clobbers unrelated fields or concurrent additions.
+ * 3. The production [moveItemById] reorder helper and real BackupVM transactional helpers run
+ *    against concurrent OAuth refresh/provider-deletion/MCP-add writes without clobbering.
  */
 class SettingsMergeInterleaveTest {
 
@@ -176,7 +178,7 @@ class SettingsMergeInterleaveTest {
     }
 
     @Test
-    fun realViewModelAssistantAndBackupPathsNeverClobberConcurrentProviderOrMcpEdits() = runBlocking {
+    fun productionReorderHelperAndRealBackupPathsNeverClobberConcurrentProviderOrMcpEdits() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val dsFile = File(tempFolder.newFolder("ds_vm"), "settings_vm_interleave.preferences_pb")
         val dataStore = PreferenceDataStoreFactory.create(scope = scope) { dsFile }
@@ -209,12 +211,28 @@ class SettingsMergeInterleaveTest {
                 )
             }
 
-            // Concurrently invoke the real ViewModel transactional helpers (AssistantVM + BackupVM)
+            // Production moveItemById transforms and the real BackupVM transactional helpers,
             // interleaved with background OAuth token refresh, provider deletion, and MCP addition.
             val jobs = listOf(
-                async(Dispatchers.IO) { AssistantVM.applyReorderAssistant(store, a1.id, a2.id) },
-                async(Dispatchers.IO) { AssistantVM.applyReorderAssistantTag(store, t1.id, t2.id) },
-                async(Dispatchers.IO) { AssistantVM.applyAddAssistant(store, a3) },
+                async(Dispatchers.IO) {
+                    store.update { latest ->
+                        val anchor = latest.assistants.indexOfFirst { it.id == a2.id }
+                        val target = if (anchor >= 0) anchor + 1 else latest.assistants.lastIndex
+                        val reordered = moveItemById(latest.assistants, a1.id, target) { it.id }
+                        if (reordered === latest.assistants) latest else latest.copy(assistants = reordered)
+                    }
+                },
+                async(Dispatchers.IO) {
+                    store.update { latest ->
+                        val anchor = latest.assistantTags.indexOfFirst { it.id == t2.id }
+                        val target = if (anchor >= 0) anchor + 1 else latest.assistantTags.lastIndex
+                        val reordered = moveItemById(latest.assistantTags, t1.id, target) { it.id }
+                        if (reordered === latest.assistantTags) latest else latest.copy(assistantTags = reordered)
+                    }
+                },
+                async(Dispatchers.IO) {
+                    store.update { latest -> latest.copy(assistants = latest.assistants + a3) }
+                },
                 async(Dispatchers.IO) {
                     BackupVM.applyS3Config(store, S3Config(endpoint = "https://s3.example.com", bucket = "prod-backup"))
                 },
@@ -259,5 +277,24 @@ class SettingsMergeInterleaveTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun productionMoveItemByIdHandlesMissingIdsAndClampsBounds() {
+        val a = Assistant(id = Uuid.random(), name = "A")
+        val b = Assistant(id = Uuid.random(), name = "B")
+        val c = Assistant(id = Uuid.random(), name = "C")
+        val list = listOf(a, b, c)
+
+        assertEquals(listOf("C", "A", "B"), moveItemById(list, c.id, 0) { it.id }.map { it.name })
+        assertEquals(listOf("B", "C", "A"), moveItemById(list, a.id, 99) { it.id }.map { it.name })
+        val missing = moveItemById(list, Uuid.random(), 1) { it.id }
+        assertTrue("unknown ids must be a no-op returning the same instance", missing === list)
+        val noOp = moveItemById(list, b.id, 1) { it.id }
+        assertTrue("same-index move must not allocate a new list", noOp === list)
+        assertEquals(
+            emptyList<Assistant>(),
+            moveItemById<Assistant, Uuid>(emptyList(), a.id, 0) { it.id },
+        )
     }
 }

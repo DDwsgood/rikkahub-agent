@@ -154,6 +154,48 @@ class LlamaCppRuntimeStateTest {
     }
 
     @Test
+    fun `unloadIfLoaded leaves an unrelated loaded model warm and intact`() = runBlocking {
+        val native = FakeNative()
+        val runtime = LlamaCppRuntime(native)
+        runtime.load("/tmp/a.gguf", emptyList(), 0, 12_000_000_000L)
+        assertEquals("/tmp/a.gguf", runtime.loadedModelPath())
+        assertTrue(runtime.isLoaded())
+
+        assertFalse(
+            "deleting model B must not unload the warm model A",
+            runtime.unloadIfLoaded("/tmp/b.gguf"),
+        )
+        assertTrue(runtime.isLoaded())
+        assertEquals("/tmp/a.gguf", runtime.loadedModelPath())
+        assertEquals("{}", runtime.applyTemplate("{}"))
+        assertFalse("context must stay allocated", native.freedContext)
+        assertFalse("model must stay allocated", native.freedModel)
+
+        assertTrue("deleting the loaded model unloads it", runtime.unloadIfLoaded("/tmp/a.gguf"))
+        assertFalse(runtime.isLoaded())
+        assertEquals(null, runtime.loadedModelPath())
+        assertTrue(native.freedContext)
+        assertTrue(native.freedModel)
+        assertFalse("already unloaded is a no-op", runtime.unloadIfLoaded("/tmp/a.gguf"))
+    }
+
+    @Test
+    fun `replanIfLoaded returns false after unload instead of throwing`() = runBlocking {
+        val runtime = LlamaCppRuntime(FakeNative())
+        assertFalse(runtime.replanIfLoaded("/tmp/m.gguf", emptyList(), 0))
+
+        runtime.load("/tmp/m.gguf", emptyList(), 0, 12_000_000_000L)
+        assertFalse(
+            "path mismatch must not replan another model",
+            runtime.replanIfLoaded("/tmp/other.gguf", emptyList(), 0),
+        )
+        assertTrue(runtime.replanIfLoaded("/tmp/m.gguf", emptyList(), 0))
+
+        runtime.unload()
+        assertFalse(runtime.replanIfLoaded("/tmp/m.gguf", emptyList(), 0))
+    }
+
+    @Test
     fun `unload does not free handles while a generation is still running`() = runBlocking {
         val native = FakeNative()
         val runtime = LlamaCppRuntime(native)

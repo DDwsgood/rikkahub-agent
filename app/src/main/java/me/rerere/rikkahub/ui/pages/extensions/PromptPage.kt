@@ -93,6 +93,9 @@ import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ExportDialog
 import me.rerere.rikkahub.ui.components.ui.FormItem
+import me.rerere.rikkahub.ui.components.ui.IntDraftField
+import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
+import me.rerere.rikkahub.ui.components.ui.moveItemById
 import me.rerere.rikkahub.ui.components.ui.Select
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
@@ -152,12 +155,16 @@ fun PromptPage(vm: PromptVM = koinViewModel()) {
             when (page) {
                 0 -> ModeInjectionTab(
                     modeInjections = settings.modeInjections,
-                    onUpdate = { vm.updateSettings { latest -> latest.copy(modeInjections = it) } }
+                    onUpdate = { transform ->
+                        vm.updateSettings { latest -> latest.copy(modeInjections = transform(latest.modeInjections)) }
+                    }
                 )
 
                 1 -> LorebookTab(
                     lorebooks = settings.lorebooks,
-                    onUpdate = { vm.updateSettings { latest -> latest.copy(lorebooks = it) } }
+                    onUpdate = { transform ->
+                        vm.updateSettings { latest -> latest.copy(lorebooks = transform(latest.lorebooks)) }
+                    }
                 )
             }
         }
@@ -167,31 +174,30 @@ fun PromptPage(vm: PromptVM = koinViewModel()) {
 @Composable
 private fun ModeInjectionTab(
     modeInjections: List<PromptInjection.ModeInjection>,
-    onUpdate: (List<PromptInjection.ModeInjection>) -> Unit
+    onUpdate: ((List<PromptInjection.ModeInjection>) -> List<PromptInjection.ModeInjection>) -> Unit
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val toaster = LocalToaster.current
     val currentModeInjections by rememberUpdatedState(modeInjections)
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newList = modeInjections.toMutableList()
-        val item = newList.removeAt(from.index)
-        newList.add(to.index, item)
-        onUpdate(newList)
+        val movedId = currentModeInjections.getOrNull(from.index)?.id ?: return@rememberReorderableLazyListState
+        onUpdate { latest -> moveItemById(latest, movedId, to.index) { it.id } }
     }
     val editState = useEditState<PromptInjection.ModeInjection> { edited ->
-        val index = modeInjections.indexOfFirst { it.id == edited.id }
-        if (index >= 0) {
-            onUpdate(modeInjections.toMutableList().apply { set(index, edited) })
-        } else {
-            onUpdate(modeInjections + edited)
+        onUpdate { latest ->
+            if (latest.any { it.id == edited.id }) {
+                latest.map { if (it.id == edited.id) edited else it }
+            } else {
+                latest + edited
+            }
         }
     }
     val importSuccessMsg = stringResource(R.string.export_import_success)
     val importFailedMsg = stringResource(R.string.export_import_failed)
     val importer = rememberImporter(ModeInjectionSerializer) { result ->
         result.onSuccess { imported ->
-            onUpdate(currentModeInjections + imported)
+            onUpdate { latest -> latest + imported }
             toaster.show(importSuccessMsg)
         }.onFailure { error ->
             toaster.show(importFailedMsg.format(error.message))
@@ -249,7 +255,7 @@ private fun ModeInjectionTab(
                                     }
                                 },
                             onEdit = { editState.open(injection) },
-                            onDelete = { onUpdate(modeInjections - injection) }
+                            onDelete = { onUpdate { latest -> latest.filterNot { it.id == injection.id } } }
                         )
                     }
                 }
@@ -306,7 +312,29 @@ private fun ModeInjectionCard(
     val swipeState = rememberSwipeToDismissBoxState()
     val scope = rememberCoroutineScope()
     var showExportDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val exporter = rememberExporter(injection, ModeInjectionSerializer)
+
+    if (showDeleteConfirm) {
+        RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.prompt_page_delete_confirm_title),
+            confirmText = stringResource(R.string.delete),
+            dismissText = stringResource(R.string.cancel),
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
+            },
+            onDismiss = { showDeleteConfirm = false },
+        ) {
+            Text(
+                stringResource(
+                    R.string.prompt_page_delete_confirm_body,
+                    injection.name.ifEmpty { stringResource(R.string.prompt_page_unnamed) },
+                )
+            )
+        }
+    }
 
     SwipeToDismissBox(
         state = swipeState,
@@ -322,10 +350,8 @@ private fun ModeInjectionCard(
                     Icon(HugeIcons.Cancel01, null)
                 }
                 FilledIconButton(onClick = {
-                    scope.launch {
-                        onDelete()
-                        swipeState.reset()
-                    }
+                    showDeleteConfirm = true
+                    scope.launch { swipeState.reset() }
                 }) {
                     Icon(HugeIcons.Delete01, stringResource(R.string.prompt_page_delete))
                 }
@@ -438,6 +464,10 @@ private fun ModeInjectionEditSheet(
                     value = injection.name,
                     onValueChange = { onEdit(injection.copy(name = it)) },
                     label = { Text(stringResource(R.string.prompt_page_name)) },
+                    isError = injection.name.isBlank(),
+                    supportingText = if (injection.name.isBlank()) {
+                        { Text(stringResource(R.string.prompt_page_field_required)) }
+                    } else null,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -451,14 +481,10 @@ private fun ModeInjectionEditSheet(
                     }
                 )
 
-                OutlinedTextField(
-                    value = injection.priority.toString(),
-                    onValueChange = {
-                        it.toIntOrNull()?.let { p -> onEdit(injection.copy(priority = p)) }
-                    },
-                    label = { Text(stringResource(R.string.prompt_page_priority_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                IntDraftField(
+                    value = injection.priority,
+                    onCommit = { p -> onEdit(injection.copy(priority = p)) },
+                    label = stringResource(R.string.prompt_page_priority_label),
                 )
 
                 Text(
@@ -471,14 +497,10 @@ private fun ModeInjectionEditSheet(
                 )
 
                 AnimatedVisibility(visible = injection.position == InjectionPosition.AT_DEPTH) {
-                    OutlinedTextField(
-                        value = injection.injectDepth.toString(),
-                        onValueChange = {
-                            it.toIntOrNull()?.let { d -> onEdit(injection.copy(injectDepth = d)) }
-                        },
-                        label = { Text(stringResource(R.string.prompt_page_inject_depth)) },
-                        modifier = Modifier.fillMaxWidth(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    IntDraftField(
+                        value = injection.injectDepth,
+                        onCommit = { d -> onEdit(injection.copy(injectDepth = d)) },
+                        label = stringResource(R.string.prompt_page_inject_depth),
                     )
                 }
 
@@ -499,6 +521,10 @@ private fun ModeInjectionEditSheet(
                     value = injection.content,
                     onValueChange = { onEdit(injection.copy(content = it)) },
                     label = { Text(stringResource(R.string.prompt_page_injection_content)) },
+                    isError = injection.content.isBlank(),
+                    supportingText = if (injection.content.isBlank()) {
+                        { Text(stringResource(R.string.prompt_page_field_required)) }
+                    } else null,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(200.dp),
@@ -513,7 +539,10 @@ private fun ModeInjectionEditSheet(
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.prompt_page_cancel))
                 }
-                TextButton(onClick = onConfirm) {
+                TextButton(
+                    onClick = onConfirm,
+                    enabled = injection.name.isNotBlank() && injection.content.isNotBlank(),
+                ) {
                     Text(stringResource(R.string.prompt_page_confirm))
                 }
             }
@@ -579,31 +608,30 @@ private fun getRoleLabel(role: MessageRole): String = when (role) {
 @Composable
 private fun LorebookTab(
     lorebooks: List<Lorebook>,
-    onUpdate: (List<Lorebook>) -> Unit
+    onUpdate: ((List<Lorebook>) -> List<Lorebook>) -> Unit
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val toaster = LocalToaster.current
     val currentLorebooks by rememberUpdatedState(lorebooks)
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newList = lorebooks.toMutableList()
-        val item = newList.removeAt(from.index)
-        newList.add(to.index, item)
-        onUpdate(newList)
+        val movedId = currentLorebooks.getOrNull(from.index)?.id ?: return@rememberReorderableLazyListState
+        onUpdate { latest -> moveItemById(latest, movedId, to.index) { it.id } }
     }
     val editState = useEditState<Lorebook> { edited ->
-        val index = lorebooks.indexOfFirst { it.id == edited.id }
-        if (index >= 0) {
-            onUpdate(lorebooks.toMutableList().apply { set(index, edited) })
-        } else {
-            onUpdate(lorebooks + edited)
+        onUpdate { latest ->
+            if (latest.any { it.id == edited.id }) {
+                latest.map { if (it.id == edited.id) edited else it }
+            } else {
+                latest + edited
+            }
         }
     }
     val importSuccessMsg = stringResource(R.string.export_import_success)
     val importFailedMsg = stringResource(R.string.export_import_failed)
     val importer = rememberImporter(LorebookSerializer) { result ->
         result.onSuccess { imported ->
-            onUpdate(currentLorebooks + imported)
+            onUpdate { latest -> latest + imported }
             toaster.show(importSuccessMsg)
         }.onFailure { error ->
             toaster.show(importFailedMsg.format(error.message))
@@ -661,7 +689,7 @@ private fun LorebookTab(
                                     }
                                 },
                             onEdit = { editState.open(book) },
-                            onDelete = { onUpdate(lorebooks - book) }
+                            onDelete = { onUpdate { latest -> latest.filterNot { it.id == book.id } } }
                         )
                     }
                 }
@@ -718,7 +746,29 @@ private fun LorebookCard(
     val swipeState = rememberSwipeToDismissBoxState()
     val scope = rememberCoroutineScope()
     var showExportDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val exporter = rememberExporter(book, LorebookSerializer)
+
+    if (showDeleteConfirm) {
+        RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.prompt_page_delete_confirm_title),
+            confirmText = stringResource(R.string.delete),
+            dismissText = stringResource(R.string.cancel),
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
+            },
+            onDismiss = { showDeleteConfirm = false },
+        ) {
+            Text(
+                stringResource(
+                    R.string.prompt_page_delete_confirm_body,
+                    book.name.ifEmpty { stringResource(R.string.prompt_page_unnamed_lorebook) },
+                )
+            )
+        }
+    }
 
     SwipeToDismissBox(
         state = swipeState,
@@ -734,10 +784,8 @@ private fun LorebookCard(
                     Icon(HugeIcons.Cancel01, null)
                 }
                 FilledIconButton(onClick = {
-                    scope.launch {
-                        onDelete()
-                        swipeState.reset()
-                    }
+                    showDeleteConfirm = true
+                    scope.launch { swipeState.reset() }
                 }) {
                     Icon(HugeIcons.Delete01, stringResource(R.string.prompt_page_delete))
                 }
@@ -869,6 +917,10 @@ private fun LorebookEditSheet(
                     value = book.name,
                     onValueChange = { onEdit(book.copy(name = it)) },
                     label = { Text(stringResource(R.string.prompt_page_name)) },
+                    isError = book.name.isBlank(),
+                    supportingText = if (book.name.isBlank()) {
+                        { Text(stringResource(R.string.prompt_page_field_required)) }
+                    } else null,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -924,7 +976,10 @@ private fun LorebookEditSheet(
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.prompt_page_cancel))
                 }
-                TextButton(onClick = onConfirm) {
+                TextButton(
+                    onClick = onConfirm,
+                    enabled = book.name.isNotBlank(),
+                ) {
                     Text(stringResource(R.string.prompt_page_confirm))
                 }
             }
@@ -949,6 +1004,27 @@ private fun RegexInjectionEntryCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    if (showDeleteConfirm) {
+        RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.prompt_page_delete_confirm_title),
+            confirmText = stringResource(R.string.delete),
+            dismissText = stringResource(R.string.cancel),
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
+            },
+            onDismiss = { showDeleteConfirm = false },
+        ) {
+            Text(
+                stringResource(
+                    R.string.prompt_page_delete_confirm_body,
+                    entry.name.ifEmpty { stringResource(R.string.prompt_page_unnamed_entry) },
+                )
+            )
+        }
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -987,7 +1063,7 @@ private fun RegexInjectionEntryCard(
             IconButton(onClick = onEdit) {
                 Icon(HugeIcons.Tools, stringResource(R.string.prompt_page_edit))
             }
-            IconButton(onClick = onDelete) {
+            IconButton(onClick = { showDeleteConfirm = true }) {
                 Icon(HugeIcons.Delete01, stringResource(R.string.prompt_page_delete))
             }
         }
@@ -1003,6 +1079,10 @@ private fun RegexInjectionEditDialog(
     onEdit: (PromptInjection.RegexInjection) -> Unit
 ) {
     var newKeyword by remember { mutableStateOf("") }
+    var keywordInputError by remember { mutableStateOf(false) }
+    val keywordRegexInvalid = entry.useRegex && entry.keywords.any { keyword ->
+        !isValidRegexPattern(keyword, entry.caseSensitive)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1019,6 +1099,10 @@ private fun RegexInjectionEditDialog(
                     value = entry.name,
                     onValueChange = { onEdit(entry.copy(name = it)) },
                     label = { Text(stringResource(R.string.prompt_page_name)) },
+                    isError = entry.name.isBlank(),
+                    supportingText = if (entry.name.isBlank()) {
+                        { Text(stringResource(R.string.prompt_page_field_required)) }
+                    } else null,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -1032,14 +1116,10 @@ private fun RegexInjectionEditDialog(
                     }
                 )
 
-                OutlinedTextField(
-                    value = entry.priority.toString(),
-                    onValueChange = {
-                        it.toIntOrNull()?.let { p -> onEdit(entry.copy(priority = p)) }
-                    },
-                    label = { Text(stringResource(R.string.prompt_page_priority_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                IntDraftField(
+                    value = entry.priority,
+                    onCommit = { p -> onEdit(entry.copy(priority = p)) },
+                    label = stringResource(R.string.prompt_page_priority_label),
                 )
 
                 Text(
@@ -1052,14 +1132,10 @@ private fun RegexInjectionEditDialog(
                 )
 
                 AnimatedVisibility(visible = entry.position == InjectionPosition.AT_DEPTH) {
-                    OutlinedTextField(
-                        value = entry.injectDepth.toString(),
-                        onValueChange = {
-                            it.toIntOrNull()?.let { d -> onEdit(entry.copy(injectDepth = d)) }
-                        },
-                        label = { Text(stringResource(R.string.prompt_page_inject_depth)) },
-                        modifier = Modifier.fillMaxWidth(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    IntDraftField(
+                        value = entry.injectDepth,
+                        onCommit = { d -> onEdit(entry.copy(injectDepth = d)) },
+                        label = stringResource(R.string.prompt_page_inject_depth),
                     )
                 }
 
@@ -1087,6 +1163,13 @@ private fun RegexInjectionEditDialog(
                         )
                     }
                 }
+                if (keywordRegexInvalid) {
+                    Text(
+                        text = stringResource(R.string.prompt_page_regex_invalid),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1094,16 +1177,28 @@ private fun RegexInjectionEditDialog(
                 ) {
                     OutlinedTextField(
                         value = newKeyword,
-                        onValueChange = { newKeyword = it },
+                        onValueChange = {
+                            newKeyword = it
+                            keywordInputError = false
+                        },
                         label = { Text(stringResource(R.string.prompt_page_new_keyword)) },
+                        isError = keywordInputError || (entry.useRegex && newKeyword.isNotBlank() &&
+                            !isValidRegexPattern(newKeyword.trim(), entry.caseSensitive)),
+                        supportingText = if (keywordInputError) {
+                            { Text(stringResource(R.string.prompt_page_keyword_duplicate)) }
+                        } else null,
                         modifier = Modifier.weight(1f),
                         singleLine = true
                     )
                     IconButton(
                         onClick = {
-                            if (newKeyword.isNotBlank()) {
-                                onEdit(entry.copy(keywords = entry.keywords + newKeyword.trim()))
+                            val updated = addPromptKeyword(entry.keywords, newKeyword)
+                            if (updated != null) {
+                                onEdit(entry.copy(keywords = updated))
                                 newKeyword = ""
+                                keywordInputError = false
+                            } else {
+                                keywordInputError = true
                             }
                         }
                     ) {
@@ -1142,14 +1237,10 @@ private fun RegexInjectionEditDialog(
                     }
                 )
 
-                OutlinedTextField(
-                    value = entry.scanDepth.toString(),
-                    onValueChange = {
-                        it.toIntOrNull()?.let { d -> onEdit(entry.copy(scanDepth = d)) }
-                    },
-                    label = { Text(stringResource(R.string.prompt_page_scan_depth)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                IntDraftField(
+                    value = entry.scanDepth,
+                    onCommit = { d -> onEdit(entry.copy(scanDepth = d)) },
+                    label = stringResource(R.string.prompt_page_scan_depth),
                 )
 
                 AnimatedVisibility(visible = entry.position.usesStandaloneMessage()) {
@@ -1169,6 +1260,10 @@ private fun RegexInjectionEditDialog(
                     value = entry.content,
                     onValueChange = { onEdit(entry.copy(content = it)) },
                     label = { Text(stringResource(R.string.prompt_page_injection_content)) },
+                    isError = entry.content.isBlank(),
+                    supportingText = if (entry.content.isBlank()) {
+                        { Text(stringResource(R.string.prompt_page_field_required)) }
+                    } else null,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(150.dp),
@@ -1177,7 +1272,11 @@ private fun RegexInjectionEditDialog(
             }
         },
         confirmButton = {
-            val canSave = entry.keywords.isNotEmpty() || entry.constantActive
+            val canSave = entry.name.isNotBlank() &&
+                entry.content.isNotBlank() &&
+                (entry.keywords.isNotEmpty() || entry.constantActive) &&
+                !keywordRegexInvalid &&
+                !(entry.useRegex && entry.keywords.any { !isValidRegexPattern(it, entry.caseSensitive) })
             TextButton(
                 onClick = onConfirm,
                 enabled = canSave

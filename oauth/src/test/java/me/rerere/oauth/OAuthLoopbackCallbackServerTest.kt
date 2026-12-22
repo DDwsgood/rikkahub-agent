@@ -8,8 +8,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URI
 import kotlin.time.Duration.Companion.seconds
 
 class OAuthLoopbackCallbackServerTest {
@@ -40,6 +44,32 @@ class OAuthLoopbackCallbackServerTest {
             assertFalse(callback?.error != null)
         } finally {
             session.close()
+        }
+    }
+
+    @Test
+    fun `preferred callback port is reused when free and falls back to an ephemeral port when occupied`() = runBlocking {
+        val server = OAuthLoopbackCallbackServer()
+        val first = server.openSession("first-state")
+        val preferredPort = URI(first.redirectUri).port
+        first.close()
+
+        val second = server.openSession("second-state", preferredPort)
+        try {
+            assertEquals(preferredPort, URI(second.redirectUri).port)
+        } finally {
+            second.close()
+        }
+
+        ServerSocket(preferredPort, 50, InetAddress.getByName("127.0.0.1")).use {
+            val third = server.openSession("third-state", preferredPort)
+            try {
+                val resolved = URI(third.redirectUri)
+                assertNotEquals(preferredPort, resolved.port)
+                assertTrue(resolved.port in 1..65535)
+            } finally {
+                third.close()
+            }
         }
     }
 

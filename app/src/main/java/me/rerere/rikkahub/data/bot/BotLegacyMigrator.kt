@@ -8,6 +8,7 @@ import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS_IDS
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -65,7 +66,38 @@ class BotLegacyMigrator internal constructor(
     suspend fun migrateIfNeeded() = migrationMutex.withLock {
         val loaded = readSettings()
         if (loaded.botModeMigrated) {
-            ensureMainBotBootstrap(loaded)
+            // Restored/imported settings can pair botModeMigrated=true with a stale legacy
+            // assistant pointer or legacy template bindings. Pin both back to the single Main Bot
+            // invariant so Web/UI/task runtime readers all agree, while preserving every other
+            // user-authored template field.
+            var bootstrapSettings = loaded
+            if (loaded.assistantId != DEFAULT_ASSISTANT_ID ||
+                loaded.subAgents.any { it.assistantId != null }
+            ) {
+                updateSettings { current ->
+                    val normalized = if (current.botModeMigrated) {
+                        current.copy(
+                            assistantId = if (current.assistantId != DEFAULT_ASSISTANT_ID) {
+                                DEFAULT_ASSISTANT_ID
+                            } else {
+                                current.assistantId
+                            },
+                            subAgents = if (current.subAgents.any { it.assistantId != null }) {
+                                current.subAgents.map { template ->
+                                    if (template.assistantId != null) template.copy(assistantId = null) else template
+                                }
+                            } else {
+                                current.subAgents
+                            },
+                        )
+                    } else {
+                        current
+                    }
+                    bootstrapSettings = normalized
+                    normalized
+                }
+            }
+            ensureMainBotBootstrap(bootstrapSettings)
             return@withLock
         }
 
@@ -105,9 +137,9 @@ class BotLegacyMigrator internal constructor(
         ensureMainBotConversationRow(botTitle)
 
         val existingSession = taskSessionRepo.getById(MAIN_BOT_CONVERSATION_ID)
+        val now = System.currentTimeMillis()
+        val resolvedModel = CapabilityPackCatalog.resolveModelId(settings, ModelTier.BALANCED)
         if (existingSession == null) {
-            val now = System.currentTimeMillis()
-            val resolvedModel = CapabilityPackCatalog.resolveModelId(settings, ModelTier.BALANCED)
             taskSessionRepo.upsert(
                 TaskSession(
                     conversationId = MAIN_BOT_CONVERSATION_ID,
@@ -125,11 +157,43 @@ class BotLegacyMigrator internal constructor(
                     updatedAtMs = now,
                 )
             )
+        } else {
+            // Refresh the Main Bot snapshot row from current settings on every startup while
+            // preserving runtime ledger/status/timestamps (never overwrite running state).
+            val refreshed = existingSession.copy(
+                title = botTitle,
+                modelTier = ModelTier.BALANCED,
+                resolvedModelId = resolvedModel,
+                grantedPacks = settings.enabledCapabilityPacks,
+                presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+                updatedAtMs = now,
+            )
+            if (refreshed != existingSession) {
+                taskSessionRepo.upsert(refreshed)
+            }
         }
+
+        // Pin legacy scheduled jobs to the Main Bot while preserving every user-authored job
+        // field (name, prompt/actions, schedule, bounds, enabled state, tags, history).
+        ensureScheduledJobsPinnedToMainBot()
 
         // Idempotently seed the built-in periodic Memory Curation scheduled job (cannot be deleted;
         // user can adjust interval, edit prompt, or disable it like any normal scheduled job).
         ensureSystemMemoryCurationJob()
+    }
+
+    private suspend fun ensureScheduledJobsPinnedToMainBot() {
+        val repo = scheduledJobRepo ?: return
+        runCatching {
+            val mainAssistantId = DEFAULT_ASSISTANT_ID.toString()
+            repo.getAll()
+                .filter { it.assistantId != mainAssistantId }
+                .forEach { job ->
+                    repo.upsert(job.copy(assistantId = mainAssistantId))
+                }
+        }.onFailure { err ->
+            logSafe { Log.w(MIGRATOR_TAG, "ensureScheduledJobsPinnedToMainBot failed", err) }
+        }
     }
 
     private suspend fun ensureSystemMemoryCurationJob() {
@@ -199,7 +263,29 @@ class BotLegacyMigrator internal constructor(
          * Pure settings transformation for the one-time legacy migration.
          */
         internal fun buildMigratedSettings(settings: Settings): Settings {
-            val existingTemplates = settings.subAgents
+            // Fresh installs default to WORKSPACE (Settings.enabledCapabilityPacks default), and
+            // pre-pack legacy settings decode with that same default. migrateLegacyLocalTools()
+            // still reports WORKSPACE as its baseline, but do not re-add it when the user's
+            // existing global set has explicitly removed it.
+            val existingGlobalPacks = settings.enabledCapabilityPacks
+            fun inferredPacksFor(
+                options: Collection<LocalToolOption>,
+                hasMcp: Boolean,
+            ): Set<CapabilityPack> {
+                val inferred = CapabilityPackCatalog.migrateLegacyLocalTools(
+                    options = options,
+                    hasMcp = hasMcp,
+                )
+                return if (CapabilityPack.WORKSPACE in existingGlobalPacks) {
+                    inferred
+                } else {
+                    inferred - CapabilityPack.WORKSPACE
+                }
+            }
+
+            val existingTemplates = settings.subAgents.map { template ->
+                if (template.assistantId != null) template.copy(assistantId = null) else template
+            }
             val seenNames = existingTemplates
                 .map { it.name.trim().lowercase() }
                 .filter { it.isNotEmpty() }
@@ -225,7 +311,7 @@ class BotLegacyMigrator internal constructor(
                     }
                     if (!seenNames.add(resolvedName.lowercase())) return@forEach
 
-                    val inferredPacks = CapabilityPackCatalog.migrateLegacyLocalTools(
+                    val inferredPacks = inferredPacksFor(
                         options = assistant.localTools,
                         hasMcp = assistant.mcpServers.isNotEmpty(),
                     )
@@ -243,7 +329,9 @@ class BotLegacyMigrator internal constructor(
                         systemPrompt = assistant.systemPrompt,
                         modelId = assistant.chatModelId,
                         enabled = true,
-                        assistantId = assistant.id,
+                        // Template execution is pinned to the Main Bot; never carry a legacy
+                        // assistant binding into migrated templates.
+                        assistantId = null,
                         capabilityPacks = inferredPacks,
                         modelTier = if (assistant.chatModelId != null) ModelTier.CUSTOM else ModelTier.BALANCED,
                     )
@@ -251,17 +339,16 @@ class BotLegacyMigrator internal constructor(
 
             val defaultAssistant = settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
             val inferredGlobalPacks = defaultAssistant?.let {
-                CapabilityPackCatalog.migrateLegacyLocalTools(
+                inferredPacksFor(
                     options = it.localTools,
                     hasMcp = it.mcpServers.isNotEmpty(),
                 )
-            } ?: setOf(CapabilityPack.WORKSPACE)
+            } ?: emptySet()
 
-            val mergedGlobalPacks = buildSet {
-                add(CapabilityPack.WORKSPACE)
-                addAll(settings.enabledCapabilityPacks)
-                addAll(inferredGlobalPacks)
-            }
+            // Other inferred packs reflect legacy per-assistant tool settings; high-risk packs
+            // (screen_auto/privacy_external) are still never auto-granted (see
+            // migrateLegacyLocalTools()).
+            val mergedGlobalPacks = existingGlobalPacks + inferredGlobalPacks
 
             val updatedAssistants = ensureDefaultAssistantConfigured(settings.assistants)
 

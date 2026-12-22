@@ -10,7 +10,6 @@ import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.SerializationException
 import me.rerere.ai.ui.UIMessage
@@ -61,6 +60,8 @@ class ConversationRepository(
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
     private val draftStore: ChatDraftStore? = null,
+    private val taskArtifactRepository: TaskArtifactRepository? = null,
+    private val taskSessionRepository: TaskSessionRepository? = null,
 ) {
     companion object {
         private const val TAG = "ConversationRepository"
@@ -81,10 +82,17 @@ class ConversationRepository(
         }
     }
 
+    /** Recent conversations across all legacy assistants, updated at or after [cutoffMs]. */
+    suspend fun getConversationsUpdatedSince(cutoffMs: Long, limit: Int = 200): List<Conversation> {
+        return conversationDAO.getConversationsUpdatedSince(cutoffMs, limit).map { entity ->
+            val nodes = loadMessageNodes(entity.id)
+            conversationEntityToConversation(entity, nodes)
+        }
+    }
+
     /**
      * Lightweight metadata-only recent conversations lookup (never loads message_node rows)
-     * that excludes [me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD] conversations in SQL
-     * plus any additional [excludeIds].
+     * that excludes Scratchpad and Task sessions in SQL plus any additional [excludeIds].
      */
     suspend fun getRecentConversationSummaries(
         assistantId: Uuid,
@@ -100,12 +108,16 @@ class ConversationRepository(
         }.filterNot { it.id in excludeIds }.take(limit)
     }
 
+    suspend fun isPrivateSession(id: Uuid) = conversationDAO.isPrivateSession(id.toString())
+
     fun historyKinds() = conversationDAO.historyKinds().map { rows ->
         rows.associate { Uuid.parse(it.id) to me.rerere.rikkahub.data.bot.SessionKind.fromWire(it.kind) }
     }
 
     fun getAllConversationsLight(): Flow<List<Conversation>> {
-        return conversationDAO.getAllLight().map { list ->
+        // HistoryPage renders explicit Scratchpad/Task filter tabs, so this repository method
+        // intentionally exposes all kinds; the generic DAO list methods are filtered.
+        return conversationDAO.getAllLightIncludingPrivate().map { list ->
             list.map { conversationSummaryToConversation(it) }
         }
     }
@@ -128,32 +140,6 @@ class ConversationRepository(
             enablePlaceholders = false
         ),
         pagingSourceFactory = { conversationDAO.getConversationsOfAssistantPaging(assistantId.toString()) }
-    ).flow.map { pagingData ->
-        pagingData.map { entity ->
-            conversationSummaryToConversation(entity)
-        }
-    }
-
-    fun getUnfiledConversationsOfAssistantPaging(assistantId: Uuid): Flow<PagingData<Conversation>> = Pager(
-        config = PagingConfig(
-            pageSize = PAGE_SIZE,
-            initialLoadSize = INITIAL_LOAD_SIZE,
-            enablePlaceholders = false
-        ),
-        pagingSourceFactory = { conversationDAO.getUnfiledConversationsOfAssistantPaging(assistantId.toString()) }
-    ).flow.map { pagingData ->
-        pagingData.map { entity ->
-            conversationSummaryToConversation(entity)
-        }
-    }
-
-    fun getConversationsOfFolderPaging(folderId: Uuid): Flow<PagingData<Conversation>> = Pager(
-        config = PagingConfig(
-            pageSize = PAGE_SIZE,
-            initialLoadSize = INITIAL_LOAD_SIZE,
-            enablePlaceholders = false
-        ),
-        pagingSourceFactory = { conversationDAO.getConversationsOfFolderPaging(folderId.toString()) }
     ).flow.map { pagingData ->
         pagingData.map { entity ->
             conversationSummaryToConversation(entity)
@@ -426,26 +412,35 @@ class ConversationRepository(
         } else {
             conversation
         }
+        val conversationId = conversation.id.toString()
         database.withTransaction {
-            // message_node 会通过 CASCADE 自动删除
-            conversationDAO.delete(
-                conversationToConversationEntity(conversation)
-            )
+            // Explicit cleanup for every dependent table (FK cascades are the backstop for
+            // rows whose legacy/backup provenance predates the v34 FKs). Delete by primary key
+            // instead of round-tripping the whole entity: deletion only needs the id, and
+            // re-encoding would needlessly fail on transient base64 message payloads.
+            favoriteDAO.deleteByConversationId(conversationId)
+            database.telegramChatDao().deleteByConversationId(conversationId)
+            conversationCompactionDAO.deleteByConversationId(conversationId)
+            taskArtifactRepository?.deleteRowsForTask(conversation.id)
+            taskSessionRepository?.deleteRowsOnly(conversation.id)
+            conversationDAO.deleteById(conversationId)
         }
-        // message_fts is a derived index over the same rows: only touch it after the
-        // authoritative delete has committed, so a failed/rolled-back transaction can't
-        // leave the conversation still present but unsearchable (matches insert/update,
-        // which already index only after their transaction completes).
-        messageFtsManager.deleteConversation(conversation.id.toString())
-        filesManager.deleteChatFiles(fullConversation.files)
-        draftStore?.discard(conversation.id)
-        // P1-15: Cascade-clean any matching TaskSession & TaskArtifacts (plus staged files)
-        // when a conversation is deleted from HistoryPage or elsewhere.
-        runCatching {
-            val koin = org.koin.core.context.GlobalContext.getOrNull()
-            koin?.getOrNull<TaskArtifactRepository>()?.deleteForTask(conversation.id)
-            koin?.getOrNull<TaskSessionRepository>()?.delete(conversation.id)
-        }
+        // Post-commit cleanup is best-effort per step: one cleanup failure must not skip the
+        // remaining derived-index/file/draft/artifact cleanup. Cancellation still propagates,
+        // and the first failure is rethrown after every step has been attempted.
+        val cleanupFailures = runAllCleanupSteps(listOf<suspend () -> Unit>(
+            // message_fts is a derived index over the same rows: only touch it after the
+            // authoritative delete has committed, so a failed/rolled-back transaction can't
+            // leave the conversation still present but unsearchable (matches insert/update,
+            // which already index only after their transaction completes).
+            { messageFtsManager.deleteConversation(conversationId) },
+            { filesManager.deleteChatFiles(fullConversation.files) },
+            { draftStore?.discard(conversation.id) },
+            // Staged task artifact files are removed after the DB transaction committed so a
+            // rollback can never leave rows pointing at deleted files.
+            { taskArtifactRepository?.deleteStagedFilesForTask(conversation.id) },
+        ))
+        cleanupFailures.firstOrNull()?.let { throw it }
     }
 
     suspend fun searchMessages(
@@ -457,7 +452,7 @@ class ConversationRepository(
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
         messageFtsManager.deleteAll()
         val allIds = conversationDAO.getAllIds()
-        val total = allIds.size
+        val total = allIds.size + 1
         allIds.forEachIndexed { index, id ->
             val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
             val nodes = loadMessageNodes(entity.id)
@@ -465,6 +460,8 @@ class ConversationRepository(
             messageFtsManager.indexConversation(conversation)
             onProgress(index + 1, total)
         }
+        messageFtsManager.syncAllMemories()
+        onProgress(total, total)
     }
 
     /**
@@ -476,7 +473,7 @@ class ConversationRepository(
     suspend fun repairAndRebuildIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int {
         messageFtsManager.dropAndRecreate()
         val allIds = conversationDAO.getAllIds()
-        val total = allIds.size
+        val total = allIds.size + 1
         allIds.forEachIndexed { index, id ->
             val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
             val nodes = loadMessageNodes(entity.id)
@@ -484,12 +481,15 @@ class ConversationRepository(
             messageFtsManager.indexConversation(conversation)
             onProgress(index + 1, total)
         }
+        messageFtsManager.syncAllMemories()
+        onProgress(total, total)
         return total
     }
 
     suspend fun deleteConversationOfAssistant(assistantId: Uuid) {
-        getConversationsOfAssistant(assistantId).first().forEach { conversation ->
-            deleteConversation(conversation)
+        // Deliberately unfiltered: deleting an assistant removes its private conversations too.
+        conversationDAO.getAllConversationsOfAssistant(assistantId.toString()).forEach { entity ->
+            deleteConversation(conversationEntityToConversation(entity, emptyList()))
         }
     }
 
@@ -702,6 +702,23 @@ class ConversationRepository(
 }
 
 private const val CONVERSATION_REPOSITORY_TAG = "ConversationRepository"
+
+/** Runs every post-commit cleanup step, collecting failures while propagating cancellation. */
+internal suspend fun runAllCleanupSteps(
+    steps: List<suspend () -> Unit>,
+): List<Throwable> {
+    val failures = mutableListOf<Throwable>()
+    for (step in steps) {
+        try {
+            step()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            failures += t
+        }
+    }
+    return failures
+}
 
 /**
  * Encodes [Conversation.chatModelId] for the `chat_model_id` column. `null` (no override)

@@ -1099,6 +1099,12 @@ class BotRefactorVerificationTest {
         }
         override suspend fun updatePendingRequest(conversationId: String, status: String, pendingRequestJson: String?, updatedAtMs: Long) {}
         override suspend fun updateGrantedPacks(conversationId: String, grantedPacksJson: String, updatedAtMs: Long) {}
+        override suspend fun updatePackGrants(conversationId: String, grantedPacksJson: String, oneTimePacksJson: String, updatedAtMs: Long) {
+            map[conversationId]?.let { map[conversationId] = it.copy(grantedPacksJson = grantedPacksJson, oneTimePacksJson = oneTimePacksJson, updatedAtMs = updatedAtMs) }
+            publish()
+        }
+        override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
+            map.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
         override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long) {}
         override suspend fun markFinished(conversationId: String, status: String, summary: String?, updatedAtMs: Long, finishedAtMs: Long) {
             map[conversationId]?.let { map[conversationId] = it.copy(status = status, summary = summary, updatedAtMs = updatedAtMs, finishedAtMs = finishedAtMs) }
@@ -1114,7 +1120,6 @@ class BotRefactorVerificationTest {
         override fun observeById(id: String): Flow<TaskArtifactEntity?> = MutableStateFlow(null)
         override suspend fun listForTask(taskConversationId: String): List<TaskArtifactEntity> = emptyList()
         override fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>> = MutableStateFlow(emptyList())
-        override fun observeRecent(limit: Int): Flow<List<TaskArtifactEntity>> = MutableStateFlow(emptyList())
         override fun observeRecentMeta(limit: Int): Flow<List<TaskArtifactMetaRow>> = MutableStateFlow(emptyList())
         override suspend fun deleteForTask(taskConversationId: String) {}
     }
@@ -1124,6 +1129,7 @@ class BotRefactorVerificationTest {
         override suspend fun update(row: AgentRun) {}
         override suspend fun getById(id: String): AgentRun? = null
         override suspend fun findStranded(beforeMs: Long): List<AgentRun> = emptyList()
+        override suspend fun touchHeartbeat(id: String, nowMs: Long): Int = 0
         override suspend fun findInFlight(): List<AgentRun> = emptyList()
         override fun observeRecent(limit: Int): Flow<List<AgentRun>> = MutableStateFlow(emptyList())
         override suspend fun getRecent(limit: Int): List<AgentRun> = emptyList()

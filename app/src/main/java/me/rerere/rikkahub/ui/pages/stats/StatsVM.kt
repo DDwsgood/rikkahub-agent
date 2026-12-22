@@ -62,7 +62,7 @@ class StatsVM(
                 .toMap()
         }
 
-        val totalConversations = conversationDAO.countAll()
+        val totalConversations = conversationDAO.countVisibleConversations()
 
         // json_each() + json_extract() 在 SQLite 侧聚合，不再加载完整 JSON 到 Kotlin
         val tokenStats = messageNodeDAO.getTokenStats()

@@ -33,6 +33,14 @@ interface FavoriteDAO {
     @Query("DELETE FROM favorites WHERE ref_key = :refKey")
     suspend fun deleteByRefKey(refKey: String): Int
 
-    @Query("DELETE FROM favorites WHERE id = :id")
-    suspend fun deleteById(id: String): Int
+    /**
+     * Removes every node/message favorite of a deleted conversation. Matches both the
+     * indexed conversation_id column and legacy rows whose prefix was never backfilled.
+     */
+    @Query(
+        "DELETE FROM favorites WHERE conversation_id = :conversationId " +
+            "OR ref_key LIKE 'node:' || :conversationId || ':%' " +
+            "OR ref_key LIKE 'message:' || :conversationId || ':%'"
+    )
+    suspend fun deleteByConversationId(conversationId: String): Int
 }

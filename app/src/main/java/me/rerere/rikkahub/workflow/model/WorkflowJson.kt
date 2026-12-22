@@ -1,13 +1,13 @@
 package me.rerere.rikkahub.workflow.model
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -100,7 +100,11 @@ object WorkflowJson {
             is DecodeErr -> return r.err
         }
 
-        val conditionsArr = obj["conditions"]?.jsonArray ?: buildJsonArray { }
+        val conditionsArr: List<JsonElement> = when (val conditionsElement = obj["conditions"]) {
+            null -> emptyList()
+            is JsonArray -> conditionsElement
+            else -> return ParseResult.Err("bad_conditions_shape", "conditions must be an array")
+        }
         val conditions = mutableListOf<ConditionSpec>()
         for ((idx, el) in conditionsArr.withIndex()) {
             val condObj = el as? JsonObject
@@ -112,8 +116,11 @@ object WorkflowJson {
             conditions += cond
         }
 
-        val actionsArr = obj["actions"]?.jsonArray
-            ?: return ParseResult.Err("missing_actions", "actions array is required")
+        val actionsArr = when (val actionsElement = obj["actions"]) {
+            null -> return ParseResult.Err("missing_actions", "actions array is required")
+            is JsonArray -> actionsElement
+            else -> return ParseResult.Err("bad_actions_shape", "actions must be an array")
+        }
         if (actionsArr.isEmpty()) {
             return ParseResult.Err("empty_actions", "actions must be non-empty")
         }
@@ -143,7 +150,11 @@ object WorkflowJson {
                 return ParseResult.Err("workflow_chaining_disabled",
                     "action $idx: workflow_run cannot be used as a workflow action (chaining is out-of-scope in v1)")
             }
-            val args = ao["args"] as? JsonObject ?: buildJsonObject { }
+            val argsElement = ao["args"]
+            if (argsElement != null && argsElement !is JsonObject) {
+                return ParseResult.Err("bad_action_args", "action $idx args must be an object")
+            }
+            val args = argsElement as? JsonObject ?: buildJsonObject { }
             val timeout = ao["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 60
             if (timeout < WorkflowConstants.MIN_ACTION_TIMEOUT_S
                 || timeout > WorkflowConstants.MAX_ACTION_TIMEOUT_S) {
@@ -187,8 +198,10 @@ object WorkflowJson {
             maxRunsPerDay = maxRunsPerDay,
             createdAtMs = obj["created_at_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: now,
             updatedAtMs = now,
-            authoringAssistantId = obj["authoring_assistant_id"]?.jsonPrimitive?.contentOrNull
-                ?.takeIf { it.isNotBlank() },
+            // Single-Bot invariant: authoring/LLM input must not choose a different assistant
+            // (and therefore a different workspace/tool context). Tools stamp the pinned Main
+            // Bot server-side; only stored legacy rows keep their historical field via parseStored.
+            authoringAssistantId = null,
         ))
     }
 
@@ -226,30 +239,77 @@ object WorkflowJson {
     }
 
     /**
+     * Patch only the top-level `enabled` / `updated_at_ms` fields of stored definition JSON,
+     * preserving all other keys (including forward-compatible fields from a newer build).
+     * Returns null when the stored JSON is not a valid workflow definition.
+     */
+    fun withEnabled(definitionJson: String, enabled: Boolean, updatedAtMs: Long): String? {
+        val element = runCatching { Json.parseToJsonElement(definitionJson) }.getOrNull()
+            ?: return null
+        val obj = element as? JsonObject ?: return null
+        if (parseStoredElement(obj) == null) return null
+        return buildJsonObject {
+            for ((key, value) in obj) put(key, value)
+            put("enabled", JsonPrimitive(enabled))
+            put("updated_at_ms", JsonPrimitive(updatedAtMs.toString()))
+        }.toString()
+    }
+
+    /**
      * Round-trip parse — used when reading [me.rerere.rikkahub.workflow.db.WorkflowEntity.definitionJson]
      * back into a domain object.
      *
-     * Permissive: only fails on truly unparseable JSON. Length / range / sanity checks are
-     * skipped on the read path because the stored blob was already validated at write time.
-     * If we ever tighten constraints later (e.g. lower MAX_ACTIONS), existing rows must
-     * still be loadable so the user can see them, edit them down, or delete them; rejecting
-     * silently would hide them from the Settings page and tear down their triggers without
-     * explanation. Tool-name validation is also skipped — a row whose action references a
-     * tool the user later disabled stays visible; the runner reports it at fire time.
+     * Permissive ONLY for schema-tightening / forward-compat fields: length / range / sanity
+     * checks are skipped on the read path because the stored blob was already validated at
+     * write time. If we ever tighten constraints later (e.g. lower MAX_ACTIONS), existing rows
+     * must still be loadable so the user can see them, edit them down, or delete them. Tool-name
+     * validation is also skipped — a row whose action references a tool the user later disabled
+     * stays visible; the runner reports it at fire time.
+     *
+     * Conditions/actions are STRICT: dropping an undecodable condition or action (e.g. a
+     * future/unknown condition type on downgrade, or a corrupt row) would silently weaken the
+     * workflow's guard or action list and execute with fail-open semantics. Any condition or
+     * action element that cannot be fully decoded fails the whole row closed (`null`), so the
+     * engine cannot fire a silently-degraded definition.
      */
     fun parseStored(definitionJson: String): WorkflowDefinition? {
         val element: JsonElement = runCatching { Json.parseToJsonElement(definitionJson) }.getOrNull() ?: return null
+        return try {
+            parseStoredElement(element)
+        } catch (_: Exception) {
+            // Malformed shapes (non-object fields, wrong primitive types) must fail closed
+            // rather than throwing out of repository flows.
+            null
+        }
+    }
+
+    private fun parseStoredElement(element: JsonElement): WorkflowDefinition? {
         val obj = element as? JsonObject ?: return null
         val name = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
         val triggerObj = obj["trigger"] as? JsonObject ?: return null
         val triggerSpec = (decodeTrigger(triggerObj, lenient) as? DecodeOk)?.value as? TriggerSpec ?: return null
-        val conditions = (obj["conditions"]?.jsonArray ?: buildJsonArray { }).mapNotNull { el ->
-            (el as? JsonObject)?.let { (decodeCondition(it, lenient) as? DecodeOk)?.value as? ConditionSpec }
+        val conditions: List<ConditionSpec> = when (val conditionsElement = obj["conditions"]) {
+            null -> emptyList()
+            is JsonArray -> conditionsElement.map { el ->
+                val condObj = el as? JsonObject ?: return null
+                when (val decoded = decodeCondition(condObj, lenient)) {
+                    is DecodeOk -> decoded.value as? ConditionSpec ?: return null
+                    is DecodeErr -> return null
+                }
+            }
+            else -> return null
         }
-        val actions = (obj["actions"]?.jsonArray ?: return null).mapNotNull { el ->
-            val ao = el as? JsonObject ?: return@mapNotNull null
-            val toolName = ao["tool"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val args = ao["args"] as? JsonObject ?: buildJsonObject { }
+        val actionsArray = obj["actions"] as? JsonArray ?: return null
+        val actions: List<WorkflowAction> = actionsArray.map { el ->
+            val ao = el as? JsonObject ?: return null
+            val toolName = ao["tool"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: return null
+            val argsElement = ao["args"]
+            val args = when (argsElement) {
+                null -> buildJsonObject { }
+                is JsonObject -> argsElement
+                else -> return null
+            }
             val timeout = ao["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 60
             WorkflowAction(tool = toolName, args = args, timeoutSeconds = timeout)
         }
@@ -369,8 +429,18 @@ object WorkflowJson {
                 && me.rerere.rikkahub.service.CronExpressionParser.parse(t.cron.trim()).isFailure ->
                 ParseResult.Err("invalid_trigger",
                     "time_cron.cron is not a valid cron expression (5-field UNIX dialect, @hourly/@daily/@weekly, or @every Ns/Nm/Nh)")
+            !t.timezone.isNullOrBlank() && runCatching { java.time.ZoneId.of(t.timezone.trim()) }.isFailure ->
+                ParseResult.Err("invalid_trigger", "time_cron.timezone must be a valid IANA timezone id")
             else -> null
         }
+        is TriggerSpec.BluetoothDeviceConnected ->
+            if (!t.deviceAddress.isNullOrBlank() && !isValidMac(t.deviceAddress))
+                ParseResult.Err("invalid_trigger", "bluetooth_device_connected.device_address must be a valid MAC address")
+            else null
+        is TriggerSpec.BluetoothDeviceDisconnected ->
+            if (!t.deviceAddress.isNullOrBlank() && !isValidMac(t.deviceAddress))
+                ParseResult.Err("invalid_trigger", "bluetooth_device_disconnected.device_address must be a valid MAC address")
+            else null
         is TriggerSpec.BatteryBelow -> if (t.thresholdPercent !in 1..100)
             ParseResult.Err("invalid_trigger", "battery_below.threshold_percent must be 1..100") else null
         is TriggerSpec.BatteryAbove -> if (t.thresholdPercent !in 1..100)
@@ -402,6 +472,10 @@ object WorkflowJson {
     private fun isValidRegex(pattern: String): Boolean =
         runCatching { java.util.regex.Pattern.compile(pattern) }.isSuccess
 
+    private val MAC_ADDRESS_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+    private fun isValidMac(value: String): Boolean = MAC_ADDRESS_REGEX.matches(value.trim())
+
     private fun validateGeofence(lat: Double, lng: Double, radiusM: Int): ParseResult.Err? {
         if (lat !in -90.0..90.0) return ParseResult.Err("invalid_trigger", "geofence.lat must be -90..90")
         if (lng !in -180.0..180.0) return ParseResult.Err("invalid_trigger", "geofence.lng must be -180..180")
@@ -428,8 +502,9 @@ object WorkflowJson {
             ParseResult.Err("invalid_condition", "wifi_ssid_is.ssid must be non-blank") else null
         is ConditionSpec.WifiSsidIn -> if (c.ssids.isEmpty() || c.ssids.any { it.isBlank() })
             ParseResult.Err("invalid_condition", "wifi_ssid_in.ssids must be non-empty and non-blank") else null
-        is ConditionSpec.BatteryAbove -> if (c.percent !in 1..100)
-            ParseResult.Err("invalid_condition", "battery_above.percent must be 1..100") else null
+        // battery_above uses strict `>` semantics, so 100 could never be true; cap at 99.
+        is ConditionSpec.BatteryAbove -> if (c.percent !in 1..99)
+            ParseResult.Err("invalid_condition", "battery_above.percent must be 1..99 (strict greater-than)") else null
         is ConditionSpec.BatteryBelow -> if (c.percent !in 1..100)
             ParseResult.Err("invalid_condition", "battery_below.percent must be 1..100") else null
         is ConditionSpec.ForegroundAppIs -> if (c.packageName.isBlank())

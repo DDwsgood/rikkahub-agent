@@ -22,7 +22,7 @@ Convert OpenClaw skills from ClawHub (or raw markdown) into RikkaHub-compatible 
 |---|---|
 | `~/.openclaw/workspace/` | `~/` |
 | `~/.openclaw/workspace/.learnings/` | `~/learnings/` |
-| `~/.openclaw/skills/<name>/` | Installed via `skill_install_from_text`; files go to `~/` |
+| `~/.openclaw/skills/<name>/` | Imported by the user through Extensions → Skills; files go to `~/` |
 | Any project-root `.learnings/` | `~/learnings/` |
 
 ### Tool references
@@ -32,12 +32,12 @@ Convert OpenClaw skills from ClawHub (or raw markdown) into RikkaHub-compatible 
 | `sessions_list` | Not available | Remove the section or note the limitation |
 | `sessions_history` | Not available | Remove the section or note the limitation |
 | `sessions_send` | `telegram_send_message` | Cross-session becomes cross-device notification |
-| `sessions_spawn` | `subagent_dispatch` | Only if the user has sub-agents enabled |
-| `clawdhub install <name>` | `skill_install_from_url` or `skill_install_from_text` | Replace install instructions |
+| `sessions_spawn` | `task_dispatch` | Spawns a background task session |
+| `clawdhub install <name>` | Import through Extensions → Skills | Tell the user to import; no install tool is exposed |
 | `openclaw hooks enable` | `schedule_job` or `workflow_create` | Hooks become scheduled/workflow automation |
 | `memory` (OpenClaw) | `memory_tool` (create/edit/delete) | Same concept, different API |
 | Shell commands | `termux_run_command` | Prefix root commands with `su -c` |
-| File read/write | `write_text_file`, `read_file`, `list_files` | Same paths, adapted |
+| File read/write | `write_text_file`, `sdcard_read_file`, `sdcard_list_files` | Same paths, adapted |
 
 ### Promotion targets
 
@@ -56,7 +56,7 @@ Convert OpenClaw skills from ClawHub (or raw markdown) into RikkaHub-compatible 
 - "Inter-Session Communication": remove `sessions_*` tools; if the concept is valuable, suggest `telegram_send_message` as a cross-session notification workaround.
 - "Hook Integration" / "Enable Hook": replace with RikkaHub workflows (`workflow_create`) or scheduled jobs (`schedule_job`).
 - "Claude Code / Codex Setup": remove entirely (other agent platforms).
-- Installation via `clawdhub` or `git clone`: replace with "install via `skill_install_from_url` or `skill_install_from_text`" and RikkaHub-compatible paths.
+- Installation via `clawdhub` or `git clone`: replace with "import the adapted SKILL.md through Extensions → Skills" and RikkaHub-compatible paths.
 
 ### Sections to keep as-is
 
@@ -72,7 +72,7 @@ Lowercase with hyphens, max 40 chars. Keep the original name when possible.
 
 ## Post-Install Checklist
 
-After `skill_install_from_text` returns ok:
+After the user imports the adapted skill through Extensions → Skills:
 1. Confirm the skill installed and auto-enabled.
 2. If the skill needs directories (e.g. `~/learnings/`), create them with `write_text_file`.
 3. If the skill references external tools (whisper, docker, etc.), note the dependencies.
@@ -88,10 +88,11 @@ User: "fetch this skill and convert it https://clawhub.ai/owner/skill-name"
 3. extract the page text (cap ~16000 chars)
 4. close the browser
 5. apply the conversion rules above to produce adapted markdown
-6. skill_install_from_text(content=adapted, name="skill-name",
-     source_label="Converted from <url> for RikkaHub")
+6. write_text_file(adapted markdown) so the user can copy it
 7. initialise any required directories
-8. confirm to the user
+8. tell the user to import it through Extensions → Skills (paste the adapted
+     markdown into the skill importer, name "skill-name")
+9. confirm to the user
 ```
 
 ## Known Edge Cases
@@ -100,7 +101,7 @@ User: "fetch this skill and convert it https://clawhub.ai/owner/skill-name"
 - Skills with hook scripts: the `scripts/` directory and hook setup are OpenClaw-specific; replace with RikkaHub workflows/scheduled jobs or remove.
 - Skills referencing `~/.openclaw/` paths: replace all with `~/` equivalents.
 - Skills with YAML frontmatter: strip the delimited block at the top.
-- Skills already installed: `skill_install_from_text` with the same name updates in place. Do not rename to force a new install; updating is preferred.
+- Skills already installed: importing a skill with the same name updates it in place. Do not rename to force a new install; updating is preferred.
 
 ## Triggers
 

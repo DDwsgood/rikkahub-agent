@@ -72,14 +72,4 @@ class ConversationPrefixCache(
         entries[conversationId] = fresh
         return fresh
     }
-
-    @Synchronized
-    fun invalidate(conversationId: Uuid) {
-        entries.remove(conversationId)
-    }
-
-    @Synchronized
-    fun clear() {
-        entries.clear()
-    }
 }

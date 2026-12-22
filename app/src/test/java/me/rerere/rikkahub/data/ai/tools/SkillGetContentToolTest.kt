@@ -133,6 +133,31 @@ class SkillGetContentToolTest {
     }
 
     @Test
+    fun `directory name lookup resolves via metadata display name`() {
+        val metadata = SkillMetadata(
+            name = "Display Name",
+            description = "desc",
+            skillDir = File("/tmp/directory-name"),
+        )
+        val content = SkillContent(
+            name = "Display Name",
+            description = "desc",
+            contentMd = "# Body",
+        )
+        val tool = skillGetContentTool(
+            enabledSkills = setOf("Display Name"),
+            allSkills = listOf(metadata),
+            contentReader = { name -> if (name == "Display Name") content else null },
+        )
+
+        val out = Json.parseToJsonElement(exec(tool, """{"name":"directory-name"}""")).jsonObject
+
+        assertEquals("Display Name", out["name"]!!.jsonPrimitive.content)
+        assertEquals("# Body", out["content_md"]!!.jsonPrimitive.content)
+        assertTrue(out["enabled"]!!.jsonPrimitive.content.toBoolean())
+    }
+
+    @Test
     fun `missing name arg - returns missing_required_arg`() {
         val tool = skillGetContentTool(
             enabledSkills = emptySet(),

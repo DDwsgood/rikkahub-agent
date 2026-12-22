@@ -12,6 +12,15 @@ import me.rerere.ai.core.TokenUsage
  * Providers are responsible for translating their wire protocol into these events. Consumers can therefore process
  * text, reasoning, tool calls and images without knowing which provider produced them.
  */
+/**
+ * Optional metadata flag on [StreamChunk.TextStart] / [StreamChunk.ReasoningStart].
+ * When true, the handler resets the existing part with that id to empty text before
+ * subsequent deltas are appended. Used by providers whose re-parse can reclassify already
+ * streamed output (reasoning/content divergence) and must correct it without leaving stale
+ * text behind in an append-only chunk protocol.
+ */
+const val STREAM_CHUNK_RESET_METADATA_KEY = "rikka_stream_reset"
+
 @Serializable
 sealed class StreamChunk {
     @Serializable

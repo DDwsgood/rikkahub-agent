@@ -129,6 +129,79 @@ class ChatboxImporterTest {
         assertNotNull(assistantNode.currentMessage.modelId)
     }
 
+    @Test
+    fun `zip entries with unknown size are accepted and bounded read enforces limit`() {
+        val unknown = ZipEntry("unknown.json")
+        assertEquals(-1L, unknown.size)
+        ChatboxImporter.run {
+            assertTrue(unknown.hasAllowedSize(64))
+            assertEquals(0, initialEntryBufferSize(-1L))
+            assertEquals(8192, initialEntryBufferSize(1024L * 1024L))
+            assertEquals(8192, initialEntryBufferSize(10_000L))
+            val tooLarge = ZipEntry("large.json").apply { size = 65L }
+            assertTrue(!tooLarge.hasAllowedSize(64L))
+        }
+    }
+
+    @Test
+    fun `import rejects archives exceeding configured total byte or session limits`() = runBlocking {
+        fun buildBackup(sessionCount: Int): java.io.File {
+            val backup = temporaryFolder.newFile("limited-${System.nanoTime()}.zip")
+            ZipOutputStream(backup.outputStream()).use { zip ->
+                val sessions = (1..sessionCount).joinToString(",") { i ->
+                    """{"id":"s$i","path":"sessions/s$i/session.json"}"""
+                }
+                zip.writeEntry(
+                    "manifest.json",
+                    """
+                    {
+                      "format": "chatbox-backup",
+                      "formatVersion": 2,
+                      "sessions": [$sessions]
+                    }
+                    """.trimIndent().encodeToByteArray(),
+                )
+                for (i in 1..sessionCount) {
+                    zip.writeEntry(
+                        "sessions/s$i/session.json",
+                        """{"id":"s$i","messages":[{"id":"m$i","role":"user","contentParts":[{"type":"text","text":"hello"}]}]}"""
+                            .encodeToByteArray(),
+                    )
+                }
+            }
+            return backup
+        }
+
+        val tooManySessions = buildBackup(sessionCount = 2)
+        val sessionFailure = runCatching {
+            ChatboxImporter.importStreaming(
+                file = tooManySessions,
+                assistantId = Uuid.random(),
+                providers = emptyList(),
+                onConversation = {},
+                limits = ChatboxImportLimits.DEFAULT.copy(maxSessions = 1),
+            )
+        }.exceptionOrNull()
+        assertTrue(
+            "expected session limit failure, got $sessionFailure",
+            sessionFailure?.message.orEmpty().contains("session limit"),
+        )
+
+        val byteFailure = runCatching {
+            ChatboxImporter.importStreaming(
+                file = buildBackup(sessionCount = 1),
+                assistantId = Uuid.random(),
+                providers = emptyList(),
+                onConversation = {},
+                limits = ChatboxImportLimits.DEFAULT.copy(maxTotalBytes = 32),
+            )
+        }.exceptionOrNull()
+        assertTrue(
+            "expected total size limit failure, got $byteFailure",
+            byteFailure?.message.orEmpty().contains("total limit"),
+        )
+    }
+
     private fun ZipOutputStream.writeEntry(path: String, bytes: ByteArray) {
         putNextEntry(ZipEntry(path))
         write(bytes)

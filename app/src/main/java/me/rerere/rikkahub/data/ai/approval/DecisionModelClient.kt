@@ -229,6 +229,8 @@ internal fun redactReviewText(value: String): String {
     val redacted = value
         .replace(PRIVATE_KEY_REGEX, "[REDACTED PRIVATE KEY]")
         .replace(AUTH_SCHEME_REGEX, "$1 [REDACTED]")
+        .replace(SENSITIVE_JSON_REGEX, "$1\"[REDACTED]\"")
+        .replace(SENSITIVE_HEADER_LINE_REGEX, "$1[REDACTED]")
         .replace(SENSITIVE_ASSIGNMENT_REGEX, "$1[REDACTED]")
     return if (redacted.length > MAX_ARGUMENT_STRING_CHARS) {
         redacted.take(MAX_ARGUMENT_STRING_CHARS) + " [TRUNCATED]"
@@ -239,7 +241,7 @@ internal fun redactReviewText(value: String): String {
 
 private const val MAX_ARGUMENT_STRING_CHARS = 6_000
 private val SENSITIVE_KEY_REGEX = Regex(
-    "(?:pass(?:word)?|secret|token|credential|cookie|authorization|api[_-]?key|private[_-]?key)",
+    "(?:pass(?:word)?|secret|token|credential|cookie|authorization|api[_-]?key|private[_-]?key|\\bkey\\b)",
     RegexOption.IGNORE_CASE,
 )
 private val PRIVATE_KEY_REGEX = Regex(
@@ -247,6 +249,15 @@ private val PRIVATE_KEY_REGEX = Regex(
 )
 private val AUTH_SCHEME_REGEX = Regex("\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
 private val SENSITIVE_ASSIGNMENT_REGEX = Regex(
-    "((?:access[_-]?token|api[_-]?key|token|password|secret)\\s*=\\s*)(?:\"[^\"]*\"|'[^']*'|[^&\\s]+)",
+    "((?:access[_-]?token|api[_-]?key|token|password|secret|\\bkey\\b)\\s*=\\s*)(?:\"[^\"]*\"|'[^']*'|[^&\\s]+)",
     RegexOption.IGNORE_CASE,
+)
+// Only rewrite JSON string values whose key name looks sensitive; keep non-sensitive fields
+// such as {"path": "..."} intact.
+private val SENSITIVE_JSON_REGEX = Regex(
+    "(\"[^\"]*(?:pass(?:word)?|secret|token|credential|cookie|authorization|api[_-]?key|private[_-]?key|\\bkey\\b)[^\"]*\"\\s*:\\s*)\"[^\"]*\"",
+    RegexOption.IGNORE_CASE,
+)
+private val SENSITIVE_HEADER_LINE_REGEX = Regex(
+    "(?im)^([ \\t]*(?:cookie|set-cookie|x-api-key|api-key|x-goog-api-key|authorization|proxy-authorization|x-auth-token|x-access-token|x-gitlab-token|private-token)[ \\t]*:[ \\t]*).*$"
 )

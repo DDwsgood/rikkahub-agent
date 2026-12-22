@@ -17,7 +17,9 @@
     },
     "errors": {
       "load_detail_failed": "Failed to load conversation details",
-      "load_list_failed": "Failed to load conversations"
+      "load_list_failed": "Failed to load conversations",
+      "stream_reconnecting": "Live updates disconnected, reconnecting...",
+      "stream_disconnected": "Live updates disconnected"
     },
     "empty_state": {
       "select_title": "Select a conversation",

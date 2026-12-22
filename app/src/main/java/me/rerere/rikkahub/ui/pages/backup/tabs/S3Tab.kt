@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularWavyProgressIndicator
@@ -49,15 +50,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.sync.S3BackupItem
 import me.rerere.rikkahub.data.sync.s3.S3Config
+import me.rerere.rikkahub.data.sync.s3.S3EndpointError
+import me.rerere.rikkahub.data.sync.s3.validateS3Endpoint
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.backup.BackupVM
@@ -77,6 +82,8 @@ fun S3Tab(
     val settings by vm.settings.collectAsStateWithLifecycle()
     val s3Config = settings.s3Config
     val backupItemsState by vm.s3BackupItems.collectAsStateWithLifecycle()
+    val endpointError = validateS3Endpoint(s3Config.endpoint, s3Config.allowInsecureHttp)
+    val usesInsecureHttp = s3Config.endpoint.trim().startsWith("http://", ignoreCase = true)
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -84,8 +91,8 @@ fun S3Tab(
     var restoringItemId by remember { mutableStateOf<String?>(null) }
     var isBackingUp by remember { mutableStateOf(false) }
 
-    fun updateS3Config(newConfig: S3Config) {
-        vm.updateS3Config(newConfig)
+    fun updateS3Config(transform: (S3Config) -> S3Config) {
+        vm.updateS3Config(transform)
     }
 
     val lastBackupText = if (settings.backupReminderConfig.lastBackupTime == 0L) {
@@ -128,9 +135,42 @@ fun S3Tab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = s3Config.endpoint,
-                            onValueChange = { updateS3Config(s3Config.copy(endpoint = it.trim())) },
+                            onValueChange = { updateS3Config { cfg -> cfg.copy(endpoint = it) } },
                             placeholder = { Text("https://s3.amazonaws.com") },
+                            isError = endpointError == S3EndpointError.INVALID_URL ||
+                                endpointError == S3EndpointError.HTTPS_REQUIRED,
+                            supportingText = {
+                                when (endpointError) {
+                                    S3EndpointError.INVALID_URL -> Text(
+                                        stringResource(R.string.backup_page_s3_endpoint_invalid),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    S3EndpointError.HTTPS_REQUIRED -> Text(
+                                        stringResource(R.string.backup_page_s3_endpoint_https_required),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    S3EndpointError.EMPTY -> Unit
+                                    null -> if (usesInsecureHttp) {
+                                        Text(
+                                            stringResource(R.string.backup_page_s3_endpoint_http_warning),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    } else {
+                                        Unit
+                                    }
+                                }
+                            },
                             singleLine = true
+                        )
+                    },
+                )
+                item(
+                    headlineContent = { Text(stringResource(R.string.backup_page_s3_allow_insecure_http)) },
+                    supportingContent = { Text(stringResource(R.string.backup_page_s3_allow_insecure_http_desc)) },
+                    trailingContent = {
+                        Switch(
+                            checked = s3Config.allowInsecureHttp,
+                            onCheckedChange = { updateS3Config { cfg -> cfg.copy(allowInsecureHttp = it) } },
                         )
                     },
                 )
@@ -140,7 +180,7 @@ fun S3Tab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = s3Config.accessKeyId,
-                            onValueChange = { updateS3Config(s3Config.copy(accessKeyId = it.trim())) },
+                            onValueChange = { updateS3Config { cfg -> cfg.copy(accessKeyId = it) } },
                             singleLine = true
                         )
                     },
@@ -152,7 +192,8 @@ fun S3Tab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = s3Config.secretAccessKey,
-                            onValueChange = { updateS3Config(s3Config.copy(secretAccessKey = it.trim())) },
+                            onValueChange = { updateS3Config { cfg -> cfg.copy(secretAccessKey = it) } },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                             visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
                                 val image = if (passwordVisible) {
@@ -174,7 +215,7 @@ fun S3Tab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = s3Config.bucket,
-                            onValueChange = { updateS3Config(s3Config.copy(bucket = it.trim())) },
+                            onValueChange = { updateS3Config { cfg -> cfg.copy(bucket = it) } },
                             placeholder = { Text("my-bucket") },
                             singleLine = true
                         )
@@ -186,7 +227,7 @@ fun S3Tab(
                     trailingContent = {
                         Switch(
                             checked = s3Config.pathStyle,
-                            onCheckedChange = { updateS3Config(s3Config.copy(pathStyle = it)) },
+                            onCheckedChange = { updateS3Config { cfg -> cfg.copy(pathStyle = it) } },
                         )
                     },
                 )
@@ -196,7 +237,7 @@ fun S3Tab(
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
                             value = s3Config.region,
-                            onValueChange = { updateS3Config(s3Config.copy(region = it.trim())) },
+                            onValueChange = { updateS3Config { cfg -> cfg.copy(region = it) } },
                             placeholder = { Text("auto") },
                             singleLine = true
                         )
@@ -223,7 +264,15 @@ fun S3Tab(
                                         } else {
                                             s3Config.items - item
                                         }
-                                        updateS3Config(s3Config.copy(items = newItems))
+                                        updateS3Config { latest ->
+                                            latest.copy(
+                                                items = if (checked) {
+                                                    (latest.items + item).distinct()
+                                                } else {
+                                                    latest.items - item
+                                                }
+                                            )
+                                        }
                                     },
                                     checked = item in s3Config.items
                                 ) {
@@ -231,6 +280,7 @@ fun S3Tab(
                                         when (item) {
                                             S3Config.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
                                             S3Config.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                            S3Config.BackupItem.SETTINGS -> stringResource(R.string.backup_page_settings_secrets)
                                         }
                                     )
                                 }
@@ -249,6 +299,7 @@ fun S3Tab(
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
         ) {
             OutlinedButton(
+                enabled = endpointError == null,
                 onClick = {
                     scope.launch {
                         try {
@@ -257,6 +308,8 @@ fun S3Tab(
                                 context.getString(R.string.backup_page_connection_success),
                                 type = ToastType.Success
                             )
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             e.printStackTrace()
                             toaster.show(
@@ -273,6 +326,7 @@ fun S3Tab(
                 Text(stringResource(R.string.backup_page_test_connection))
             }
             OutlinedButton(
+                enabled = endpointError == null,
                 onClick = {
                     vm.loadS3BackupFileItems()
                     showBackupFiles = true
@@ -283,8 +337,9 @@ fun S3Tab(
 
             Button(
                 onClick = {
+                    if (isBackingUp || endpointError != null) return@Button
+                    isBackingUp = true
                     scope.launch {
-                        isBackingUp = true
                         runCatching {
                             vm.backupToS3()
                             vm.loadS3BackupFileItems()
@@ -292,17 +347,18 @@ fun S3Tab(
                                 context.getString(R.string.backup_page_backup_success),
                                 type = ToastType.Success
                             )
-                        }.onFailure {
-                            it.printStackTrace()
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            err.printStackTrace()
                             toaster.show(
-                                it.message ?: context.getString(R.string.backup_page_unknown_error),
+                                err.message ?: context.getString(R.string.backup_page_unknown_error),
                                 type = ToastType.Error
                             )
                         }
                         isBackingUp = false
                     }
                 },
-                enabled = !isBackingUp
+                enabled = !isBackingUp && endpointError == null
             ) {
                 if (isBackingUp) {
                     CircularWavyProgressIndicator(
@@ -342,13 +398,23 @@ fun S3Tab(
                     stringResource(R.string.backup_page_s3_backup_files),
                     modifier = Modifier.fillMaxWidth()
                 )
-                backupItemsState.onSuccess {
-                    LazyColumn(
+                backupItemsState.onSuccess { items ->
+                    if (items.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.backup_page_no_backups),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(it) { item ->
+                        items(items) { item ->
                             S3BackupItemCard(
                                 item = item,
                                 isRestoring = restoringItemId == item.displayName,
@@ -362,6 +428,7 @@ fun S3Tab(
                                             )
                                             vm.loadS3BackupFileItems()
                                         }.onFailure { err ->
+                                            if (err is CancellationException) throw err
                                             err.printStackTrace()
                                             toaster.show(
                                                 context.getString(
@@ -374,8 +441,9 @@ fun S3Tab(
                                     }
                                 },
                                 onRestore = { restoreItem ->
+                                    if (restoringItemId != null) return@S3BackupItemCard
+                                    restoringItemId = restoreItem.displayName
                                     scope.launch {
-                                        restoringItemId = restoreItem.displayName
                                         runCatching {
                                             vm.restoreFromS3(item = restoreItem)
                                             toaster.show(
@@ -385,6 +453,7 @@ fun S3Tab(
                                             showBackupFiles = false
                                             onShowRestartDialog()
                                         }.onFailure { err ->
+                                            if (err is CancellationException) throw err
                                             err.printStackTrace()
                                             toaster.show(
                                                 context.getString(

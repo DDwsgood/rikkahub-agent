@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -32,17 +33,22 @@ import me.rerere.rikkahub.data.ai.tools.buildAssistantMemoryTools
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
+import me.rerere.rikkahub.data.db.dao.ScheduledJobDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
+import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.service.resolveEffectivePacksForSession
+import me.rerere.rikkahub.service.resolveSessionToolPolicy
 import me.rerere.rikkahub.subagent.SubAgentProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -117,7 +123,9 @@ class TaskEngineAndEscalationTest {
         }
 
         // Wait until the escalation is registered and persisted in Room as AWAITING_USER.
-        coordinator.pendingEscalations.first { taskId in it }
+        withTimeout(2_000L) {
+            coordinator.pendingEscalations.first { taskId in it }
+        }
         val awaitingSession = taskRepo.getById(taskId)
         assertNotNull(awaitingSession)
         assertEquals(TaskSessionStatus.AWAITING_USER, awaitingSession?.status)
@@ -134,7 +142,7 @@ class TaskEngineAndEscalationTest {
         )
         assertTrue(resolved)
 
-        val result = worker.await()
+        val result = withTimeout(2_000L) { worker.await() }
         assertNotNull("Task must NOT time out while paused awaiting human input", result)
         val answered = result as EscalationResolution.Answered
         assertEquals("Dark", answered.answer)
@@ -179,10 +187,12 @@ class TaskEngineAndEscalationTest {
             )
         }
 
-        coordinator.pendingEscalations.first { taskId in it }
+        withTimeout(2_000L) {
+            coordinator.pendingEscalations.first { taskId in it }
+        }
         coordinator.cancelAllForTask(taskId, reason = "user_cancelled")
 
-        val resolution = waiter.await()
+        val resolution = withTimeout(2_000L) { waiter.await() }
         assertTrue(resolution is EscalationResolution.Cancelled)
         assertEquals("user_cancelled", (resolution as EscalationResolution.Cancelled).reason)
         assertNull(coordinator.getPending(taskId))
@@ -196,7 +206,13 @@ class TaskEngineAndEscalationTest {
     fun `CapabilityPackCatalog enforces global intersect task attenuation, baseline allow, and cookie deny`() {
         val globalEnabled = setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY)
         val taskRequested = setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT)
-        val effective = globalEnabled intersect taskRequested
+        val taskId = Uuid.random()
+        val policy = resolveSessionToolPolicy(
+            conversationId = taskId,
+            row = sampleTaskSession(taskId, grantedPacks = taskRequested),
+            botModeMigrated = true,
+        )
+        val effective = resolveEffectivePacksForSession(policy, globalEnabled)
 
         assertEquals(setOf(CapabilityPack.WORKSPACE), effective)
 
@@ -230,8 +246,13 @@ class TaskEngineAndEscalationTest {
             CapabilityPackCatalog.isToolAllowedForPacks("browser_click", effective),
         )
         assertFalse(
-            "sdcard_read must be denied when PHONE_DAILY was not granted to this task",
-            CapabilityPackCatalog.isToolAllowedForPacks("sdcard_read", effective),
+            "sdcard_read_file must be denied when PHONE_DAILY was not granted to this task",
+            CapabilityPackCatalog.isToolAllowedForPacks("sdcard_read_file", effective),
+        )
+        // Positive control: the same real tool name is allowed once PHONE_DAILY is granted,
+        // proving the denial above is pack attenuation rather than an unknown-tool-name false.
+        assertTrue(
+            CapabilityPackCatalog.isToolAllowedForPacks("sdcard_read_file", setOf(CapabilityPack.PHONE_DAILY)),
         )
         assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("tap", effective))
         assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("list_contacts", effective))
@@ -239,7 +260,7 @@ class TaskEngineAndEscalationTest {
         // Explicit grants unlock each pack accurately.
         assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("browser_click", setOf(CapabilityPack.BROWSER_INTERACT)))
         assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("termux_run_command", setOf(CapabilityPack.PHONE_DAILY)))
-        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("read_screen", setOf(CapabilityPack.SCREEN_AUTO)))
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("read_window_tree", setOf(CapabilityPack.SCREEN_AUTO)))
         assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("mcp__github__list_issues", setOf(CapabilityPack.PRIVACY_EXTERNAL)))
         assertTrue(CapabilityPackCatalog.isToolAllowedForPacks("telegram_send_message", setOf(CapabilityPack.PRIVACY_EXTERNAL)))
     }
@@ -283,7 +304,7 @@ class TaskEngineAndEscalationTest {
         val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
         val coordinator = TaskEscalationCoordinator(taskRepo)
         taskRepo.upsert(sampleTaskSession(convId))
-        assertFalse(coordinator.isPausedFlow(convId).first())
+        assertFalse(withTimeout(2_000L) { coordinator.isPausedFlow(convId).first() })
 
         coordinator.registerToolApprovalWait(
             taskConversationId = convId,
@@ -291,12 +312,12 @@ class TaskEngineAndEscalationTest {
             toolName = "workspace_shell",
             argsPreview = "rm -rf /workspace/old",
         )
-        assertTrue(coordinator.isPausedFlow(convId).first())
+        assertTrue(withTimeout(2_000L) { coordinator.isPausedFlow(convId).first() })
         assertEquals(TaskEscalationCoordinator.KIND_TOOL_APPROVAL, coordinator.getPending(convId)?.kind)
         assertEquals(TaskSessionStatus.AWAITING_APPROVAL, taskRepo.getById(convId)?.status)
 
         coordinator.clearToolApprovalWait(convId, "tc_rm_1")
-        assertFalse(coordinator.isPausedFlow(convId).first())
+        assertFalse(withTimeout(2_000L) { coordinator.isPausedFlow(convId).first() })
         assertNull(coordinator.getPending(convId))
         assertEquals(TaskSessionStatus.RUNNING, taskRepo.getById(convId)?.status)
     }
@@ -320,7 +341,9 @@ class TaskEngineAndEscalationTest {
                 ),
             )
         }
-        coordinator.pendingEscalations.first { taskId in it }
+        withTimeout(2_000L) {
+            coordinator.pendingEscalations.first { taskId in it }
+        }
 
         // Parent LLM must be rejected when canParentAnswer == false.
         assertFalse(coordinator.resolveAnswer(taskId, "Yes go ahead", answeredByParent = true, expectedEscalationId = "esc_user_only"))
@@ -330,7 +353,7 @@ class TaskEngineAndEscalationTest {
 
         // Direct user answer with matching ID succeeds.
         assertTrue(coordinator.resolveAnswer(taskId, "Confirmed", answeredByParent = false, expectedEscalationId = "esc_user_only"))
-        val res = waiter.await() as EscalationResolution.Answered
+        val res = withTimeout(2_000L) { waiter.await() } as EscalationResolution.Answered
         assertEquals("Confirmed", res.answer)
         assertFalse(res.answeredByParent)
     }
@@ -610,7 +633,9 @@ class TaskEngineAndEscalationTest {
                     targetScope = "https://example.com/dashboard",
                 )
             }
-            coordinator.pendingEscalations.first { taskId in it }
+            withTimeout(2_000L) {
+                coordinator.pendingEscalations.first { taskId in it }
+            }
             assertEquals(TaskSessionStatus.AWAITING_APPROVAL, taskRepo.getById(taskId)?.status)
 
             assertTrue(
@@ -621,7 +646,7 @@ class TaskEngineAndEscalationTest {
                     note = "approved_by_user",
                 )
             )
-            val decision = pendingDecision.await() as EscalationResolution.CapabilityDecision
+            val decision = withTimeout(2_000L) { pendingDecision.await() } as EscalationResolution.CapabilityDecision
             assertTrue(decision.approved)
             assertTrue(decision.grantGlobally)
             // Hot-reloaded for next step AND persisted globally in settings!
@@ -728,6 +753,7 @@ class TaskEngineAndEscalationTest {
         val researcherTpl = migrated.subAgents.first { it.name == "Researcher" }
         assertEquals(researcherModelId, researcherTpl.modelId)
         assertEquals("Deep web researcher.\nCite all sources.", researcherTpl.systemPrompt)
+        assertNull("Migrated templates must not keep legacy assistant bindings", researcherTpl.assistantId)
         // P1-16: Legacy migration never silently grants PRIVACY_EXTERNAL.
         assertEquals(
             setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT),
@@ -740,6 +766,7 @@ class TaskEngineAndEscalationTest {
             setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY),
             coderTpl.capabilityPacks,
         )
+        assertNull("Migrated templates must not keep legacy assistant bindings", coderTpl.assistantId)
 
         // Memories unified into __global__ with exact-text deduplication.
         val globalMemories = memoryRepo.getGlobalMemories().map { it.content }
@@ -762,6 +789,244 @@ class TaskEngineAndEscalationTest {
         assertEquals(3, settingsState.value.subAgents.size)
         assertEquals(3, memoryRepo.getGlobalMemories().size)
         assertEquals(2, mainBotConversationEnsured.get())
+    }
+
+    @Test
+    fun `BotLegacyMigrator clears legacy template assistant bindings while preserving template config`() {
+        val legacyId = Uuid.random()
+        val modelId = Uuid.random()
+        val templateId = Uuid.random()
+        val existing = SubAgentProfile(
+            id = templateId,
+            name = "Existing Bound",
+            description = "keep description",
+            systemPrompt = "keep system prompt",
+            modelId = modelId,
+            enabled = false,
+            assistantId = legacyId,
+            capabilityPacks = setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY),
+            modelTier = ModelTier.DEEP,
+            workspaceCwd = "/workspace/existing",
+            presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+        )
+        val settings = Settings(
+            botModeMigrated = false,
+            subAgents = listOf(existing),
+            assistants = listOf(
+                Assistant(id = DEFAULT_ASSISTANT_ID, name = "Default"),
+                Assistant(
+                    id = legacyId,
+                    name = "Legacy",
+                    systemPrompt = "legacy prompt",
+                    chatModelId = modelId,
+                    localTools = listOf(LocalToolOption.Browser),
+                ),
+            ),
+        )
+
+        val migrated = BotLegacyMigrator.buildMigratedSettings(settings)
+
+        val existingAfter = migrated.subAgents.first { it.id == templateId }
+        assertNull("Existing template binding must be cleared", existingAfter.assistantId)
+        assertEquals(existing.copy(assistantId = null), existingAfter)
+
+        val converted = migrated.subAgents.first { it.name == "Legacy" }
+        assertNull("Converted template must not bind the retired assistant", converted.assistantId)
+        assertEquals("legacy prompt", converted.systemPrompt)
+        assertEquals(modelId, converted.modelId)
+        assertEquals(ModelTier.CUSTOM, converted.modelTier)
+        assertTrue(CapabilityPack.BROWSER_INTERACT in converted.capabilityPacks.orEmpty())
+    }
+
+    @Test
+    fun `BotLegacyMigrator bootstrap clears restored template bindings idempotently`() = runBlocking {
+        val legacyId = Uuid.random()
+        val modelId = Uuid.random()
+        val template = SubAgentProfile(
+            name = "Restored Bound",
+            description = "desc",
+            systemPrompt = "prompt",
+            modelId = modelId,
+            assistantId = legacyId,
+            capabilityPacks = setOf(CapabilityPack.WORKSPACE),
+            modelTier = ModelTier.DEEP,
+            workspaceCwd = "/workspace/restored",
+            presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+        )
+        val settingsState = MutableStateFlow(
+            Settings(
+                botModeMigrated = true,
+                assistants = listOf(
+                    Assistant(id = DEFAULT_ASSISTANT_ID, name = "Main Bot"),
+                    Assistant(id = legacyId, name = "Legacy"),
+                ),
+                subAgents = listOf(template),
+            )
+        )
+        var writes = 0
+        val migrator = BotLegacyMigrator(
+            readSettings = { settingsState.value },
+            updateSettings = { fn ->
+                writes++
+                settingsState.value = fn(settingsState.value)
+            },
+            memoryRepo = MemoryRepository(FakeMemoryDao()),
+            ensureMainBotConversationRow = {},
+            taskSessionRepo = TaskSessionRepository(FakeTaskSessionDao()),
+        )
+
+        migrator.migrateIfNeeded()
+        assertEquals(1, writes)
+        val cleaned = settingsState.value.subAgents.single()
+        assertNull(cleaned.assistantId)
+        assertEquals("All other template fields must be preserved", template.copy(assistantId = null), cleaned)
+
+        migrator.migrateIfNeeded()
+        assertEquals("Cleaned settings must not trigger another write", 1, writes)
+    }
+
+    @Test
+    fun `BotLegacyMigrator pins legacy scheduled jobs to Main Bot while preserving custom fields`() = runBlocking {
+        val legacyAssistantId = Uuid.random()
+        val customJob = ScheduledJobEntity(
+            id = "legacy-job",
+            name = "Custom morning report",
+            description = "Keep my description",
+            prompt = "Run my custom prompt",
+            assistantId = legacyAssistantId.toString(),
+            scheduleType = "cron",
+            cronExpression = "0 9 * * 1",
+            timezone = "Asia/Shanghai",
+            maxRuns = 5,
+            runsSoFar = 2,
+            catchup = "fire_all",
+            tags = "work,daily",
+            enabled = false,
+            createdAtMs = 1_234L,
+            lastRunAtMs = 5_678L,
+            nextRunAtMs = null,
+            mode = "llm",
+        )
+        val jobRepo = ScheduledJobRepository(FakeScheduledJobDao(listOf(customJob)))
+        val settingsState = MutableStateFlow(
+            Settings(
+                botModeMigrated = true,
+                assistantId = legacyAssistantId,
+                assistants = listOf(
+                    Assistant(id = DEFAULT_ASSISTANT_ID, name = "Rikka Bot"),
+                    Assistant(id = legacyAssistantId, name = "Legacy Assistant"),
+                ),
+            )
+        )
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val migrator = BotLegacyMigrator(
+            readSettings = { settingsState.value },
+            updateSettings = { fn -> settingsState.value = fn(settingsState.value) },
+            memoryRepo = MemoryRepository(FakeMemoryDao()),
+            ensureMainBotConversationRow = {},
+            taskSessionRepo = taskRepo,
+            scheduledJobRepo = jobRepo,
+        )
+
+        migrator.migrateIfNeeded()
+
+        assertEquals(
+            "Bot-mode bootstrap must repoint a stale restored assistant pointer to the Main Bot",
+            DEFAULT_ASSISTANT_ID,
+            settingsState.value.assistantId,
+        )
+        assertEquals(
+            "Legacy assistant rows remain available while the active pointer is pinned",
+            2,
+            settingsState.value.assistants.size,
+        )
+        val migrated = jobRepo.getById("legacy-job")
+        assertNotNull(migrated)
+        assertEquals(DEFAULT_ASSISTANT_ID.toString(), migrated!!.assistantId)
+        assertEquals(
+            "Migration must only rewrite assistantId and preserve all custom job configuration",
+            customJob.copy(assistantId = DEFAULT_ASSISTANT_ID.toString()),
+            migrated,
+        )
+    }
+
+    @Test
+    fun `BotLegacyMigrator preserves an explicit global WORKSPACE opt-out while keeping legacy defaults`() {
+        val legacyAssistant = Assistant(
+            id = DEFAULT_ASSISTANT_ID,
+            name = "Default",
+            localTools = listOf(LocalToolOption.TimeInfo),
+        )
+        val browserAssistant = Assistant(
+            id = Uuid.random(),
+            name = "Browser Worker",
+            systemPrompt = "Browse the web",
+            localTools = listOf(LocalToolOption.Browser),
+        )
+        val explicitOptOut = Settings(
+            botModeMigrated = false,
+            assistantId = Uuid.random(),
+            enabledCapabilityPacks = emptySet(),
+            assistants = listOf(legacyAssistant, browserAssistant),
+        )
+        val migratedOptOut = BotLegacyMigrator.buildMigratedSettings(explicitOptOut)
+        assertTrue(migratedOptOut.botModeMigrated)
+        assertEquals(DEFAULT_ASSISTANT_ID, migratedOptOut.assistantId)
+        assertFalse(
+            "Migration must not re-add WORKSPACE when the user already removed it",
+            CapabilityPack.WORKSPACE in migratedOptOut.enabledCapabilityPacks,
+        )
+        val browserTemplate = migratedOptOut.subAgents.single { it.name == "Browser Worker" }
+        assertEquals(
+            "Converted templates must not claim a pack the user disabled globally",
+            setOf(CapabilityPack.BROWSER_INTERACT),
+            browserTemplate.capabilityPacks,
+        )
+
+        // A legacy/default settings object decodes enabledCapabilityPacks as WORKSPACE, matching
+        // a fresh install; migration keeps that default instead of stripping or changing it.
+        val freshDefault = Settings(
+            botModeMigrated = false,
+            assistants = listOf(legacyAssistant),
+        )
+        assertEquals(setOf(CapabilityPack.WORKSPACE), freshDefault.enabledCapabilityPacks)
+        val migratedDefault = BotLegacyMigrator.buildMigratedSettings(freshDefault)
+        assertEquals(setOf(CapabilityPack.WORKSPACE), migratedDefault.enabledCapabilityPacks)
+    }
+
+    @Test
+    fun `BotLegacyMigrator repoints restored bot-mode settings and is idempotent`() = runBlocking {
+        val legacyId = Uuid.random()
+        val main = Assistant(id = DEFAULT_ASSISTANT_ID, name = "Main Bot")
+        val legacy = Assistant(id = legacyId, name = "Legacy")
+        val settingsState = MutableStateFlow(
+            Settings(
+                botModeMigrated = true,
+                assistantId = legacyId,
+                assistants = listOf(main, legacy),
+            )
+        )
+        var writes = 0
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val migrator = BotLegacyMigrator(
+            readSettings = { settingsState.value },
+            updateSettings = { fn ->
+                writes++
+                settingsState.value = fn(settingsState.value)
+            },
+            memoryRepo = MemoryRepository(FakeMemoryDao()),
+            ensureMainBotConversationRow = {},
+            taskSessionRepo = taskRepo,
+        )
+
+        migrator.migrateIfNeeded()
+        assertEquals(DEFAULT_ASSISTANT_ID, settingsState.value.assistantId)
+        assertEquals(listOf(main, legacy), settingsState.value.assistants)
+        assertEquals(1, writes)
+
+        migrator.migrateIfNeeded()
+        assertEquals(DEFAULT_ASSISTANT_ID, settingsState.value.assistantId)
+        assertEquals("Already-pinned settings must not trigger another settings write", 1, writes)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -879,6 +1144,25 @@ class TaskEngineAndEscalationTest {
             publish()
         }
 
+        override suspend fun updatePackGrants(
+            conversationId: String,
+            grantedPacksJson: String,
+            oneTimePacksJson: String,
+            updatedAtMs: Long,
+        ) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(
+                    grantedPacksJson = grantedPacksJson,
+                    oneTimePacksJson = oneTimePacksJson,
+                    updatedAtMs = updatedAtMs,
+                )
+            }
+            publish()
+        }
+
+        override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
+            rows.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
+
         override suspend fun updateProgress(
             conversationId: String,
             tripCount: Int,
@@ -945,9 +1229,6 @@ class TaskEngineAndEscalationTest {
         override fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>> =
             flow.map { list -> list.filter { it.taskConversationId == taskConversationId }.sortedBy { it.createdAtMs } }
 
-        override fun observeRecent(limit: Int): Flow<List<TaskArtifactEntity>> =
-            flow.map { it.take(limit) }
-
         override fun observeRecentMeta(limit: Int): Flow<List<TaskArtifactMetaRow>> =
             flow.map { list ->
                 list.take(limit).map {
@@ -1012,6 +1293,48 @@ class TaskEngineAndEscalationTest {
         assertEquals(listOf(global), repo.getGlobalMemories())
     }
 
+    private class FakeScheduledJobDao(initial: List<ScheduledJobEntity>) : ScheduledJobDao {
+        private val rows = ConcurrentHashMap<String, ScheduledJobEntity>().apply {
+            initial.forEach { put(it.id, it) }
+        }
+        private val flow = MutableStateFlow(rows.values.sortedByDescending { it.createdAtMs })
+        private fun publish() {
+            flow.value = rows.values.sortedByDescending { it.createdAtMs }
+        }
+
+        override suspend fun getAll(): List<ScheduledJobEntity> =
+            rows.values.sortedByDescending { it.createdAtMs }
+
+        override fun observeAll(): Flow<List<ScheduledJobEntity>> = flow
+
+        override suspend fun getById(id: String): ScheduledJobEntity? = rows[id]
+
+        override suspend fun getEnabled(): List<ScheduledJobEntity> =
+            rows.values.filter { it.enabled }.sortedByDescending { it.createdAtMs }
+
+        override suspend fun upsert(job: ScheduledJobEntity) {
+            rows[job.id] = job
+            publish()
+        }
+
+        override suspend fun update(job: ScheduledJobEntity) {
+            rows[job.id] = job
+            publish()
+        }
+
+        override suspend fun deleteById(id: String) {
+            rows.remove(id)
+            publish()
+        }
+
+        override suspend fun listFiltered(tag: String?, mode: String?, enabledOrNull: Boolean?): List<ScheduledJobEntity> =
+            getAll().filter { job ->
+                (tag == null || job.tags?.split(',')?.contains(tag) == true) &&
+                    (mode == null || job.mode == mode) &&
+                    (enabledOrNull == null || job.enabled == enabledOrNull)
+            }
+    }
+
     private class FakeMemoryDao : MemoryDAO {
         private val idGen = AtomicInteger(0)
         private val rows = ConcurrentHashMap<Int, MemoryEntity>()
@@ -1027,7 +1350,6 @@ class TaskEngineAndEscalationTest {
         override suspend fun getMemoriesOfAssistant(assistantId: String): List<MemoryEntity> =
             rows.values.filter { it.assistantId == assistantId }.sortedBy { it.id }
 
-        override fun getAllMemoriesFlow(): Flow<List<MemoryEntity>> = flow
 
         override suspend fun getAllMemories(): List<MemoryEntity> =
             rows.values.sortedBy { it.id }

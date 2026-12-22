@@ -13,6 +13,7 @@ import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.HardlineCommandGuard
+import me.rerere.rikkahub.data.ai.tools.automationActionFailure
 
 /**
  * Parses + executes mode='direct' action sequences. Each action is a single
@@ -100,7 +101,10 @@ class DirectModeActionRunner(
             ?: return StepResult.UnknownTool(action.tool)
         return try {
             val out = withTimeoutOrNull(60_000L) { tool.execute(action.args) }
-            if (out == null) StepResult.TimedOut else StepResult.Success(out)
+            when (val failure = out?.let(::automationActionFailure)) {
+                null -> if (out == null) StepResult.TimedOut else StepResult.Success(out)
+                else -> StepResult.Failed("${action.tool}: $failure".take(500))
+            }
         } catch (c: CancellationException) {
             throw c
         } catch (t: Throwable) {

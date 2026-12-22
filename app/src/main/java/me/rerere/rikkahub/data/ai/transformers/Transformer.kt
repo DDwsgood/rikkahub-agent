@@ -20,6 +20,12 @@ class TransformerContext(
     val workspaceCwd: String? = null,
     val pinnedDate: LocalDate? = null,
     val pinnedBatteryLevel: Int? = null,
+    /**
+     * Prompt-injection / lorebook support is a legacy per-assistant feature. Main Bot,
+     * Task Session workers and Memory Curation sessions use the canonical Bot prompts
+     * and must keep a byte-stable prefix; the caller disables legacy injections there.
+     */
+    val allowLegacyPromptInjections: Boolean = true,
 )
 
 interface MessageTransformer {
@@ -76,6 +82,7 @@ suspend fun List<UIMessage>.transforms(
     workspaceCwd: String? = null,
     pinnedDate: LocalDate? = null,
     pinnedBatteryLevel: Int? = null,
+    allowLegacyPromptInjections: Boolean = true,
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -88,6 +95,7 @@ suspend fun List<UIMessage>.transforms(
         workspaceCwd = workspaceCwd,
         pinnedDate = pinnedDate,
         pinnedBatteryLevel = pinnedBatteryLevel,
+        allowLegacyPromptInjections = allowLegacyPromptInjections,
     )
     return transformers.fold(this) { acc, transformer ->
         transformer.transform(ctx, acc)
@@ -100,8 +108,27 @@ suspend fun List<UIMessage>.visualTransforms(
     model: Model,
     assistant: Assistant,
     settings: Settings,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
+    conversationLorebookIds: Set<Uuid> = emptySet(),
+    processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
+    workspaceCwd: String? = null,
+    pinnedDate: LocalDate? = null,
+    pinnedBatteryLevel: Int? = null,
+    allowLegacyPromptInjections: Boolean = true,
 ): List<UIMessage> {
-    val ctx = TransformerContext(context, model, assistant, settings)
+    val ctx = TransformerContext(
+        context = context,
+        model = model,
+        assistant = assistant,
+        settings = settings,
+        conversationModeInjectionIds = conversationModeInjectionIds,
+        conversationLorebookIds = conversationLorebookIds,
+        processingStatus = processingStatus,
+        workspaceCwd = workspaceCwd,
+        pinnedDate = pinnedDate,
+        pinnedBatteryLevel = pinnedBatteryLevel,
+        allowLegacyPromptInjections = allowLegacyPromptInjections,
+    )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
             transformer.visualTransform(ctx, acc)
@@ -117,8 +144,27 @@ suspend fun List<UIMessage>.onGenerationFinish(
     model: Model,
     assistant: Assistant,
     settings: Settings,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
+    conversationLorebookIds: Set<Uuid> = emptySet(),
+    processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
+    workspaceCwd: String? = null,
+    pinnedDate: LocalDate? = null,
+    pinnedBatteryLevel: Int? = null,
+    allowLegacyPromptInjections: Boolean = true,
 ): List<UIMessage> {
-    val ctx = TransformerContext(context, model, assistant, settings)
+    val ctx = TransformerContext(
+        context = context,
+        model = model,
+        assistant = assistant,
+        settings = settings,
+        conversationModeInjectionIds = conversationModeInjectionIds,
+        conversationLorebookIds = conversationLorebookIds,
+        processingStatus = processingStatus,
+        workspaceCwd = workspaceCwd,
+        pinnedDate = pinnedDate,
+        pinnedBatteryLevel = pinnedBatteryLevel,
+        allowLegacyPromptInjections = allowLegacyPromptInjections,
+    )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
             transformer.onGenerationFinish(ctx, acc)

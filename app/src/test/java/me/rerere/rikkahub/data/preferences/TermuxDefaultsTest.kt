@@ -137,18 +137,6 @@ class TermuxDefaultsTest {
     }
 
     @Test
-    fun maxToolSteps_zeroIsUnlimitedAndPositiveValuesHaveNoUpperClamp() {
-        assertEquals(TermuxDefaults.MIN_MAX_TOOL_STEPS, TermuxDefaults.clampMaxToolSteps(-5))
-        assertEquals(0, TermuxDefaults.clampMaxToolSteps(0))
-        assertEquals(10_000, TermuxDefaults.clampMaxToolSteps(10_000))
-        assertEquals(200, TermuxDefaults.clampMaxToolSteps(200))
-        assertEquals(
-            TermuxDefaults.DEFAULT_MAX_TOOL_STEPS,
-            TermuxDefaults.clampMaxToolSteps(TermuxDefaults.DEFAULT_MAX_TOOL_STEPS),
-        )
-    }
-
-    @Test
     fun commandTimeout_maxSecondsAligns600() {
         // Ceiling raised from 300 to 600 per spec override.
         assertEquals(600, TermuxDefaults.MAX_COMMAND_TIMEOUT_SECONDS)

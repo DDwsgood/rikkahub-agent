@@ -245,7 +245,6 @@ cd rikkahub-agent
 | [cron-utils](https://github.com/jmrozanec/cron-utils) | 调度器的 cron 解析器 |
 | [whisper.cpp](https://github.com/ggerganov/whisper.cpp) | 端侧语音转文字（经由 Termux） |
 | [Termux](https://github.com/termux/termux-app) | Shell + 包管理器 |
-| [JSch (mwiede fork)](https://github.com/mwiede/jsch) | 原生 SSH 客户端 |
 | [FlorisBoard](https://github.com/florisboard/florisboard) | 配套 [agent-keyboard](https://github.com/ExTV/agent-keyboard) 的基础 |
 
 这个 fork 与上游 RikkaHub 维护者没有任何隶属关系。底层聊天客户端、提供商抽象和 UI 设计的所有功劳属于上游团队。

@@ -75,29 +75,42 @@ class WorkspaceBackgroundProcesses(
      * has [MAX_BG_PROCESSES] running processes, in which case [process] is killed
      * before the exception is thrown.
      */
-    fun start(root: String, process: Process, command: String, cwd: String): BackgroundStatus {
+    fun ensureCapacity(root: String) {
         synchronized(entries) {
             val runningForRoot = entries.values.count { it.root == root && it.process.isAlive }
             if (runningForRoot >= MAX_BG_PROCESSES) {
-                terminateProcessTree(process, graceSeconds = 1L)
-                throw IllegalStateException(
-                    "Too many running background processes for this workspace (max $MAX_BG_PROCESSES). " +
-                        "Kill one with workspace_background_kill first."
-                )
+                throw IllegalStateException(TOO_MANY_PROCESSES_MESSAGE)
             }
-            val id = "bg_${idCounter.incrementAndGet()}"
-            val entry = Entry(
-                id = id,
-                root = root,
-                process = process,
-                command = command,
-                cwd = cwd,
-                startedAtMillis = nowMillis(),
-            )
-            entries[id] = entry
-            evictOldestExited(root)
-            return entry.toStatus()
         }
+    }
+
+    fun start(root: String, process: Process, command: String, cwd: String): BackgroundStatus {
+        var rejected = false
+        var entry: Entry? = null
+        synchronized(entries) {
+            val runningForRoot = entries.values.count { it.root == root && it.process.isAlive }
+            if (runningForRoot >= MAX_BG_PROCESSES) {
+                rejected = true
+            } else {
+                val id = "bg_${idCounter.incrementAndGet()}"
+                val newEntry = Entry(
+                    id = id,
+                    root = root,
+                    process = process,
+                    command = command,
+                    cwd = cwd,
+                    startedAtMillis = nowMillis(),
+                )
+                entries[id] = newEntry
+                evictOldestExited(root)
+                entry = newEntry
+            }
+        }
+        if (rejected) {
+            terminateProcessTree(process, graceSeconds = 1L)
+            throw IllegalStateException(TOO_MANY_PROCESSES_MESSAGE)
+        }
+        return entry!!.toStatus()
     }
 
     /** Returns the status for [id], or null if it does not exist or belongs to a different [root]. */
@@ -117,23 +130,27 @@ class WorkspaceBackgroundProcesses(
      * false (without touching the entry) if [id] does not exist or belongs to another
      * workspace.
      */
-    fun kill(root: String, id: String): Boolean = synchronized(entries) {
-        val entry = entries[id] ?: return@synchronized false
-        if (entry.root != root) return@synchronized false
-        entries.remove(id)
-        // destroyForcibly 只杀直接子进程, proot 孙进程会逃逸; 统一走进程树终止。
-        // 注意这会短暂持有 entries 锁做有界等待(graceSeconds), 换取不残留孤儿。
+    fun kill(root: String, id: String): Boolean {
+        val entry = synchronized(entries) {
+            val found = entries[id] ?: return@synchronized null
+            if (found.root != root) return@synchronized null
+            entries.remove(id)
+            found
+        } ?: return false
+        // Terminate outside the global entries lock so status/list/start callers for other
+        // workspaces never block behind a process-tree kill grace period.
         terminateProcessTree(entry.process)
-        true
+        return true
     }
 
     /** Kills and removes every entry for [root]. Used when a workspace is deleted. */
-    fun killAll(root: String): Unit = synchronized(entries) {
-        entries.values
-            .filter { it.root == root }
-            .forEach { entry ->
-                entries.remove(entry.id)?.process?.let { terminateProcessTree(it) }
-            }
+    fun killAll(root: String) {
+        val toKill = synchronized(entries) {
+            val found = entries.values.filter { it.root == root }
+            found.forEach { entries.remove(it.id) }
+            found.map { it.process }
+        }
+        toKill.forEach { terminateProcessTree(it) }
     }
 
     private fun evictOldestExited(root: String) {
@@ -170,6 +187,12 @@ class WorkspaceBackgroundProcesses(
             droppedStdout = stdoutDropped,
             droppedStderr = stderrDropped,
         )
+    }
+
+    companion object {
+        internal const val TOO_MANY_PROCESSES_MESSAGE =
+            "Too many running background processes for this workspace (max $MAX_BG_PROCESSES). " +
+                "Kill one with workspace_background_kill first."
     }
 
     private class Entry(

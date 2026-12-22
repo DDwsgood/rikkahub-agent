@@ -27,15 +27,26 @@ interface AgentRunDao {
     suspend fun getById(id: String): AgentRun?
 
     /**
-     * Rows that were still in flight (`queued` / `awaiting_approval` / `running`) and have
-     * not been touched since [beforeMs]. Used by [AgentRunBootRecovery].
+     * Rows that were still in flight (`queued` / `awaiting_approval` / `running`) and whose
+     * last heartbeat/update is older than [beforeMs]. Used by [AgentRunBootRecovery].
      */
     @Query(
         "SELECT * FROM agent_runs " +
             "WHERE status IN ('queued', 'awaiting_approval', 'running') " +
-            "AND updated_at_ms < :beforeMs"
+            "AND COALESCE(heartbeat_at_ms, updated_at_ms) < :beforeMs"
     )
     suspend fun findStranded(beforeMs: Long): List<AgentRun>
+
+    /**
+     * Liveness ping for a long-running row: bumps both heartbeat and updated_at_ms under
+     * the repository mutex so boot recovery and retention ordering stay accurate.
+     */
+    @Query(
+        "UPDATE agent_runs SET heartbeat_at_ms = :nowMs, " +
+            "updated_at_ms = CASE WHEN updated_at_ms < :nowMs THEN :nowMs ELSE updated_at_ms END " +
+            "WHERE id = :id AND status IN ('queued', 'awaiting_approval', 'running')"
+    )
+    suspend fun touchHeartbeat(id: String, nowMs: Long): Int
 
     /** All currently in-flight rows, regardless of age. */
     @Query(

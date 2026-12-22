@@ -6,21 +6,20 @@ import { onWebAuthRequired, requestWebAuthToken } from "~/services/api";
 import { Button } from "~/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
 import { Input } from "~/components/ui/input";
+import {
+  initialWebAuthGateState,
+  webAuthGateReducer,
+} from "./web-auth-gate-state";
 
 export function WebAuthGate() {
   const { t } = useTranslation();
-  const [open, setOpen] = React.useState(false);
-  const [password, setPassword] = React.useState("");
-  const [submitting, setSubmitting] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [state, dispatch] = React.useReducer(webAuthGateReducer, initialWebAuthGateState);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
+  const { open, password, submitting, error } = state;
 
   React.useEffect(() => {
     return onWebAuthRequired(() => {
-      setOpen(true);
-      setSubmitting(false);
-      setError(null);
-      setPassword("");
+      dispatch({ type: "auth_required" });
     });
   }, []);
 
@@ -33,20 +32,20 @@ export function WebAuthGate() {
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
       if (password.length === 0) {
-        setError(t("web_auth_gate.password_required"));
+        dispatch({ type: "submit_failed", error: t("web_auth_gate.password_required") });
         return;
       }
 
-      setSubmitting(true);
-      setError(null);
+      dispatch({ type: "submit_started" });
       try {
         await requestWebAuthToken(password);
-        setOpen(false);
+        dispatch({ type: "submit_succeeded" });
         window.location.reload();
       } catch (submitError) {
-        setError(extractErrorMessage(submitError, t("web_auth_gate.unlock_failed")));
-      } finally {
-        setSubmitting(false);
+        dispatch({
+          type: "submit_failed",
+          error: extractErrorMessage(submitError, t("web_auth_gate.unlock_failed")),
+        });
       }
     },
     [password, t],
@@ -67,7 +66,9 @@ export function WebAuthGate() {
               ref={inputRef}
               type="password"
               value={password}
-              onChange={(event) => setPassword(event.target.value)}
+              onChange={(event) => {
+                dispatch({ type: "password_changed", password: event.target.value });
+              }}
               placeholder={t("web_auth_gate.password_placeholder")}
               autoComplete="current-password"
               disabled={submitting}

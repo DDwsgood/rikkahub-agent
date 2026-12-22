@@ -61,6 +61,7 @@ import me.rerere.rikkahub.service.RikkaNotificationListenerService
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.launchSystemIntentSafely
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.compose.koinInject
 
@@ -69,26 +70,6 @@ import org.koin.compose.koinInject
  * per-app whitelist editor, and a recent-activity log. Whitelist persists via
  * NotificationListenerPreferences. Mirrors the SettingTelegramPage layout.
  */
-@Composable
-fun SettingNotificationsPage() {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_notifications)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { innerPadding ->
-        SettingNotificationsContent(contentPadding = innerPadding)
-    }
-}
-
 @Composable
 internal fun SettingNotificationsContent(
     contentPadding: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(0.dp),
@@ -144,10 +125,14 @@ internal fun SettingNotificationsContent(
                 )
                 item(
                     onClick = {
-                        context.startActivity(
+                        val launched = launchSystemIntentSafely(
+                            context,
                             me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
-                                .notificationListenerSettingsIntent()
+                                .notificationListenerSettingsIntent(),
                         )
+                        if (!launched) {
+                            toaster.show(context.getString(R.string.setting_intent_unavailable))
+                        }
                     },
                     headlineContent = {
                         Text(stringResource(R.string.setting_page_notifications_open_settings))

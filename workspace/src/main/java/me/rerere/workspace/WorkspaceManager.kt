@@ -57,11 +57,15 @@ class WorkspaceManager(
     }
 
     fun ensureWorkspace(root: String): File {
-        val dir = workspaceDir(root)
-        filesDir(root).mkdirs()
-        linuxDir(root).mkdirs()
-        tempDir(root).mkdirs()
-        return dir
+        requireValidRoot(root)
+        baseDir.mkdirs()
+        // Create each directory FD-relatively via pinned SecureDirectoryStream (renameat)
+        // instead of path-based mkdirs, so a swapped/symlinked root or child cannot redirect
+        // creation outside baseDir.
+        WorkspaceSafeFiles.withPinnedDir(baseDir, listOf(root, FILES_DIR), createMissing = true) { _, _ -> }
+        WorkspaceSafeFiles.withPinnedDir(baseDir, listOf(root, LINUX_DIR), createMissing = true) { _, _ -> }
+        WorkspaceSafeFiles.withPinnedDir(baseDir, listOf(root, TEMP_DIR), createMissing = true) { _, _ -> }
+        return workspaceDir(root)
     }
 
     fun workspaceDir(root: String): File {
@@ -89,10 +93,7 @@ class WorkspaceManager(
     fun tempDir(root: String): File =
         WorkspaceSafeFiles.requireChildPathNoSymlink(workspaceDir(root), TEMP_DIR)
 
-    fun hasRootfs(root: String): Boolean {
-        val sh = File(linuxDir(root), "bin/sh").toPath()
-        return Files.isRegularFile(sh) || Files.isSymbolicLink(sh)
-    }
+    fun hasRootfs(root: String): Boolean = hasUsableRootfsDir(linuxDir(root))
 
     fun deleteWorkspace(root: String): Boolean = synchronized(backgroundLifecycleLock) {
         // 先杀掉该 workspace 所有前台、后台与托管进程, 再删目录, 避免进程仍持有已删除目录下的 fd
@@ -138,11 +139,18 @@ class WorkspaceManager(
             "File is too large to read: ${attrs.size()} bytes"
         }
         return WorkspaceSafeFiles.openInputStreamNoFollow(baseDir, baseRel, displayPath = path).use { inp ->
-            val bytes = inp.readBytes()
-            require(bytes.size <= config.maxReadBytes) {
-                "File is too large to read: ${bytes.size} bytes"
+            val limit = config.maxReadBytes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            val out = java.io.ByteArrayOutputStream(minOf(limit, 8192))
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = inp.read(buffer)
+                if (read < 0) break
+                total += read
+                require(total <= limit) { "File is too large to read: $path" }
+                out.write(buffer, 0, read)
             }
-            String(bytes, charset)
+            String(out.toByteArray(), charset)
         }
     }
 
@@ -313,6 +321,16 @@ class WorkspaceManager(
             )
         }
 
+        if (trimmed == ROOTFS_TMP_DIR || trimmed.startsWith("$ROOTFS_TMP_DIR/")) {
+            // 客机 /tmp 由 proot 绑定到 <workspace>/tmp/guest, 文件读写必须落到同一个宿主目录
+            val pinnedWorkspaceDir = workspaceDir(root)
+            runCatching { WorkspaceTempDirs.ensureGuestTempDir(pinnedWorkspaceDir) }
+            return RootfsLocation(
+                rootDir = WorkspaceTempDirs.guestTempDir(pinnedWorkspaceDir),
+                relativePath = trimmed.removePrefix(ROOTFS_TMP_DIR).trimStart('/'),
+            )
+        }
+
         // 内核伪文件系统: 显式拒绝, 而不是回落到一个必然读不到的物理路径
         KERNEL_FS_MOUNTS.firstOrNull { trimmed == it || trimmed.startsWith("$it/") }?.let {
             error("$it is a kernel filesystem and cannot be read as a file, use workspace_shell instead")
@@ -340,8 +358,14 @@ class WorkspaceManager(
     }
 
     /** 按 Rootfs 内绝对路径递归列出目录树, 支持 /workspace、bind mount 与 Rootfs 内部路径 */
-    fun rootfsTree(root: String, path: String, maxDepth: Int = 10): WorkspaceTreeResult {
-        val location = resolveRootfsPath(root, path)
+    fun rootfsTree(
+        root: String,
+        path: String,
+        maxDepth: Int = 10,
+        sdcardMode: WorkspaceSdcardMode = WorkspaceSdcardMode.NONE,
+        extraBindMounts: List<WorkspaceBindMount> = emptyList(),
+    ): WorkspaceTreeResult {
+        val location = resolveRootfsPath(root, path, sdcardMode, extraBindMounts)
         return fileSystem.tree(location.rootDir, location.relativePath, maxDepth)
     }
 
@@ -434,6 +458,17 @@ class WorkspaceManager(
             )
         }
 
+        if (trimmed == ROOTFS_TMP_DIR || trimmed.startsWith("$ROOTFS_TMP_DIR/")) {
+            val subRel = trimmed.removePrefix(ROOTFS_TMP_DIR).trimStart('/')
+            return PinnedRootfsTarget(
+                trustedRoot = baseDir,
+                relativePath = joinRelativeSegments(
+                    "$root/${WorkspaceTempDirs.TEMP_DIR}/${WorkspaceTempDirs.GUEST_DIR}",
+                    subRel,
+                ),
+            )
+        }
+
         KERNEL_FS_MOUNTS.firstOrNull { trimmed == it || trimmed.startsWith("$it/") }?.let {
             error("$it is a kernel filesystem and cannot be read as a file, use workspace_shell instead")
         }
@@ -511,6 +546,20 @@ class WorkspaceManager(
         )
     }
 
+    fun createRootfsFolderNoFollow(
+        root: String,
+        path: String,
+        sdcardMode: WorkspaceSdcardMode,
+        extraBindMounts: List<WorkspaceBindMount>,
+    ): WorkspaceFileEntry {
+        val target = resolvePinnedRootfsTarget(root, path, sdcardMode, extraBindMounts)
+        val segments = WorkspaceSafeFiles.parseRelativeSegments(target.relativePath)
+        return WorkspaceSafeFiles.withPinnedDir(target.trustedRoot, segments, createMissing = true) { dir, _ ->
+            val attrs = dir.getFileAttributeView(java.nio.file.attribute.BasicFileAttributeView::class.java).readAttributes()
+            WorkspaceFileEntry(path, path.substringAfterLast('/').ifBlank { "/" }, true, attrs.size(), attrs.lastModifiedTime().toMillis())
+        }
+    }
+
     fun deleteFile(
         root: String,
         path: String,
@@ -566,23 +615,36 @@ class WorkspaceManager(
         shellCompatibilityMode: Boolean = false,
     ): WorkspaceCommandResult {
         require(command.isNotBlank()) { "Command is required" }
-        val workingDir = resolveCommandWorkingDir(root, cwd)
-
-        return shellRunner.execute(
-            WorkspaceShellContext(
+        val tracked = try {
+            startTrackedForegroundCommand(
                 root = root,
                 command = command,
                 cwd = cwd,
-                filesDir = filesDir(root),
-                linuxDir = linuxDir(root),
-                tempDir = tempDir(root),
-                workingDir = workingDir,
                 timeoutMillis = timeoutMillis,
                 stdin = stdin,
-                bindMounts = effectiveBindMounts(sdcardMode, extraBindMounts),
+                sdcardMode = sdcardMode,
+                extraBindMounts = extraBindMounts,
                 shellCompatibilityMode = shellCompatibilityMode,
             )
-        )
+        } catch (e: IllegalStateException) {
+            val msg = e.message.orEmpty()
+            if (
+                msg.startsWith("Rootfs is not installed") ||
+                msg.startsWith("proot executable not found") ||
+                msg.startsWith("proot loader not found")
+            ) {
+                return WorkspaceCommandResult(exitCode = 127, stdout = "", stderr = msg)
+            }
+            throw e
+        }
+        try {
+            return tracked.process.readResult(timeoutMillis, stdin)
+        } finally {
+            finishTrackedForegroundCommand(tracked)
+            if (tracked.process.isAlive) {
+                runCatching { terminateProcessTree(tracked.process) }
+            }
+        }
     }
 
     /**
@@ -597,9 +659,12 @@ class WorkspaceManager(
         cwd: String = "",
         sdcardMode: WorkspaceSdcardMode = WorkspaceSdcardMode.NONE,
         extraBindMounts: List<WorkspaceBindMount> = emptyList(),
+        shellCompatibilityMode: Boolean = false,
     ): BackgroundStatus =
         synchronized(backgroundLifecycleLock) {
             require(command.isNotBlank()) { "Command is required" }
+            // Check the cap before spawning PRoot / patching the rootfs.
+            background.ensureCapacity(root)
             val workingDir = resolveCommandWorkingDir(root, cwd)
 
             val process = shellRunner.start(
@@ -613,6 +678,7 @@ class WorkspaceManager(
                     workingDir = workingDir,
                     timeoutMillis = 0L,
                     bindMounts = effectiveBindMounts(sdcardMode, extraBindMounts),
+                    shellCompatibilityMode = shellCompatibilityMode,
                 )
             )
             background.start(root, process, command, cwd)
@@ -798,6 +864,13 @@ class WorkspaceManager(
         WorkspaceStorageArea.LINUX -> linuxDir(root)
     }
 
+    /**
+     * 清空所有工作区的临时目录: 宿主 `tmp/`(其中 `tmp/guest` 就是客机 `/tmp`)、rootfs 内
+     * `tmp/` 与 `var/tmp`。只在进程启动阶段调用 (此时没有任何工作区 shell / 后台进程在跑):
+     * 正在运行的进程会持有已清理目录下的 fd。
+     *
+     * rootfs 重装回滚备份位于 `<workspace>/rootfs-old-<nonce>` (工作区根下), 不在清理范围内。
+     */
     fun cleanupAllTempDirs() {
         val basePath = baseDir.toPath()
         if (!Files.exists(basePath, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(basePath)) return
@@ -807,6 +880,8 @@ class WorkspaceManager(
         for (dir in roots) {
             val root = dir.name
             if (!root.matches(ROOT_NAME_REGEX)) continue
+            // 有存活进程时跳过该工作区: 清理会删掉它们正在使用的临时文件
+            if (hasRunningProcesses(root)) continue
             // Walk every ancestor segment (root / tmp / linux / var / tmp) pinned by FD with
             // NOFOLLOW_LINKS so a swapped root, linux, or var symlink can never clear outside baseDir.
             WorkspaceSafeFiles.clearChildDirContentsNoFollow(baseDir, root, TEMP_DIR)
@@ -814,6 +889,29 @@ class WorkspaceManager(
             WorkspaceSafeFiles.clearChildDirContentsNoFollow(baseDir, root, LINUX_DIR, "var", "tmp")
         }
     }
+
+    /**
+     * 清空客机 `/tmp` (宿主 `tmp/guest`) 的内容, 保留 proot 自己的 `tmp/` 暂存文件,
+     * 之后重建 `.cache` / `.runtime`, 让仍在运行的 shell 继续拥有可用的 XDG 目录。
+     *
+     * 运行中的进程若持有被删文件, Linux 语义下句柄仍有效, 只会丢失临时文件本身。
+     */
+    fun clearGuestTempDir(root: String): Boolean {
+        requireValidRoot(root)
+        val cleared = WorkspaceSafeFiles.clearChildDirContentsNoFollow(
+            baseDir,
+            root,
+            TEMP_DIR,
+            WorkspaceTempDirs.GUEST_DIR,
+        )
+        runCatching { WorkspaceTempDirs.ensureGuestTempDir(workspaceDir(root)) }
+        return cleared
+    }
+
+    private fun hasRunningProcesses(root: String): Boolean =
+        foregroundProcesses[root]?.any { it.isAlive } == true ||
+            background.list(root).any { it.running } ||
+            managedProcesses[root]?.any { !it.isClosed } == true
 
     companion object {
         private const val FILES_DIR = "files"
@@ -823,6 +921,9 @@ class WorkspaceManager(
 
         /** Rootfs 内工作区文件区的挂载点 */
         const val ROOTFS_WORKSPACE_DIR = "/workspace"
+
+        /** 客机临时目录路径, 由 proot 绑定到 `<workspace>/tmp/guest` */
+        const val ROOTFS_TMP_DIR = WorkspaceTempDirs.GUEST_MOUNT_PATH
 
         /** 由宿主机透传的内核伪文件系统, 只能通过 shell 访问 */
         val KERNEL_FS_MOUNTS = listOf("/dev", "/proc", "/sys")

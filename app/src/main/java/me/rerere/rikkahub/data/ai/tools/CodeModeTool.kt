@@ -28,9 +28,12 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.quickjs.QuickJSInterrupt
+import me.rerere.common.quickjs.QuickJSInterruptHandle
 import me.rerere.rikkahub.utils.JsonInstant
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 const val CODE_MODE_TOOL_NAME = "code_mode"
@@ -42,6 +45,10 @@ private const val CODE_MODE_MAX_BATCH_CONCURRENCY = 8
 private const val CODE_MODE_HEAP_LIMIT_BYTES = 64 * 1024 * 1024
 private const val CODE_MODE_STACK_LIMIT_BYTES = 512 * 1024
 private const val CODE_MODE_MAX_LOG_ENTRIES = 200
+private const val CODE_MODE_MAX_LOG_ENTRY_CHARS = 2_000
+private const val CODE_MODE_MAX_LOG_TOTAL_CHARS = 30_000
+private const val CODE_MODE_MAX_RESULT_PAYLOAD_CHARS = 256 * 1024
+private const val CODE_MODE_MAX_TRACE_STRING_CHARS = 200
 
 private val CODE_MODE_SENSITIVE_ARG_TOKENS = listOf(
     "password",
@@ -56,18 +63,99 @@ private val CODE_MODE_SENSITIVE_ARG_TOKENS = listOf(
     "cookie",
     "header",
 )
+private val CODE_MODE_SENSITIVE_NAME_REGEX = Regex(
+    "(?:pass(?:word)?|secret|token|credential|cookie|authorization|api[_-]?key|private[_-]?key|auth|(?:^|[^a-z0-9])key(?:$|[^a-z0-9]))",
+    RegexOption.IGNORE_CASE,
+)
+private val CODE_MODE_ENV_KEYS = setOf("env", "environment", "variables")
 
-internal fun redactCodeModeTraceArgs(args: JsonObject): JsonObject = buildJsonObject {
-    args.entries.forEach { (k, v) ->
-        val lower = k.lowercase()
-        if (CODE_MODE_SENSITIVE_ARG_TOKENS.any { it in lower }) {
-            put(k, "***")
-        } else if (v is JsonPrimitive && v.isString && v.content.length > 200) {
-            put(k, v.content.take(200) + "…")
-        } else {
-            put(k, v)
+internal fun redactCodeModeTraceArgs(args: JsonObject): JsonObject =
+    JsonObject(args.mapValues { (key, value) -> redactCodeModeTraceValue(key, value) })
+
+private fun isCodeModeSensitiveKey(key: String): Boolean {
+    val lower = key.lowercase()
+    return CODE_MODE_SENSITIVE_ARG_TOKENS.any { it in lower } ||
+        CODE_MODE_SENSITIVE_NAME_REGEX.containsMatchIn(key)
+}
+
+private fun redactCodeModeTraceValue(key: String?, value: JsonElement): JsonElement {
+    if (key != null && isCodeModeSensitiveKey(key)) return JsonPrimitive("***")
+    if (key != null && key.lowercase() in CODE_MODE_ENV_KEYS) {
+        return when (value) {
+            is JsonObject -> JsonObject(value.mapValues { JsonPrimitive("***") })
+            is JsonArray -> JsonArray(value.map { JsonPrimitive("***") })
+            else -> redactCodeModeTraceValue(null, value)
         }
     }
+    return when (value) {
+        is JsonObject -> {
+            val headerName = (value["name"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+            val sensitiveHeaderObject = headerName != null && isCodeModeSensitiveKey(headerName)
+            JsonObject(value.mapValues { (childKey, childValue) ->
+                if (sensitiveHeaderObject && childKey == "value") {
+                    JsonPrimitive("***")
+                } else {
+                    redactCodeModeTraceValue(childKey, childValue)
+                }
+            })
+        }
+
+        is JsonArray -> JsonArray(value.map { redactCodeModeTraceValue(null, it) })
+        is JsonPrimitive -> if (value.isString) {
+            JsonPrimitive(redactCodeModeTraceString(value.content))
+        } else {
+            value
+        }
+
+        JsonNull -> JsonNull
+    }
+}
+
+private fun redactCodeModeTraceString(raw: String): String {
+    val urlSafe = redactCodeModeUrlTokens(raw)
+    val redacted = me.rerere.rikkahub.data.ai.approval.redactReviewText(urlSafe)
+    return if (redacted.length > CODE_MODE_MAX_TRACE_STRING_CHARS) {
+        redacted.take(CODE_MODE_MAX_TRACE_STRING_CHARS) + "…"
+    } else {
+        redacted
+    }
+}
+
+private fun redactCodeModeUrlTokens(raw: String): String {
+    val schemeEnd = raw.indexOf("://")
+    if (schemeEnd < 0) return raw
+    val authorityStart = schemeEnd + 3
+    val queryStartRaw = raw.indexOf('?', startIndex = authorityStart).let { if (it < 0) raw.length else it }
+    val fragmentStartRaw = raw.indexOf('#', startIndex = authorityStart).let { if (it < 0) raw.length else it }
+    val pathStart = raw.indexOf('/', startIndex = authorityStart).let { if (it < 0) raw.length else it }
+    val authorityEnd = minOf(pathStart, queryStartRaw, fragmentStartRaw)
+    val at = raw.indexOf('@', startIndex = authorityStart)
+    val cleaned = if (at in authorityStart until authorityEnd) {
+        raw.substring(0, authorityStart) + "***@" + raw.substring(at + 1)
+    } else raw
+    val queryStart = cleaned.indexOf('?')
+    if (queryStart < 0) return cleaned
+    val fragmentStart = cleaned.indexOf('#', startIndex = queryStart).let { if (it < 0) cleaned.length else it }
+    val query = cleaned.substring(queryStart + 1, fragmentStart)
+    val redactedQuery = query.split('&').joinToString("&") { pair ->
+        val separator = pair.indexOf('=')
+        if (separator < 0) pair else {
+            val name = pair.substring(0, separator)
+            val value = pair.substring(separator + 1)
+            val decodedName = runCatching { java.net.URLDecoder.decode(name, "UTF-8") }
+                .getOrDefault(name)
+            if (CODE_MODE_SENSITIVE_NAME_REGEX.containsMatchIn(decodedName) ||
+                CODE_MODE_SENSITIVE_NAME_REGEX.containsMatchIn(value)
+            ) {
+                "$name=***"
+            } else {
+                pair
+            }
+        }
+    }
+    return cleaned.substring(0, queryStart + 1) + redactedQuery + cleaned.substring(fragmentStart)
 }
 
 /**
@@ -102,11 +190,14 @@ private val codeModeJson = Json { ignoreUnknownKeys = true }
 internal object CodeModeApprovalAnalyzer {
     private val DYNAMIC_DISPATCH_PATTERNS = listOf(
         Regex("""\btools\s*\[\s*"""),
-        Regex("""\btools\s*\.\s*call\s*\("""),
+        Regex("""\btools\s*\?\.\s*\[\s*"""),
+        Regex("""\btools\s*\??\.\s*call\s*\("""),
         Regex("""\bcallTool\s*\("""),
         Regex("""\beval\s*\("""),
         Regex("""\bnew\s+Function\s*\("""),
         Regex("""\bglobalThis\s*\[\s*"""),
+        Regex("""\bglobalThis\s*\.\s*tools\s*(?:\[|\?\.\s*\[|\??\.\s*call\s*\()"""),
+        Regex("""\bReflect\s*\.\s*get\s*\(\s*tools\b"""),
     )
 
     private val FETCH_PATTERNS = listOf(
@@ -114,7 +205,14 @@ internal object CodeModeApprovalAnalyzer {
         Regex("""\bglobalThis\s*\.\s*fetch\b"""),
     )
 
-    private val TOOL_DOT_ACCESS = Regex("""\btools\s*\.\s*([A-Za-z0-9_]+)""")
+    private val TOOL_DOT_ACCESS = Regex("""\btools\s*(?:\?\.|\.)\s*([A-Za-z0-9_$]+)""")
+    private val GLOBAL_TOOL_DOT_ACCESS = Regex("""\bglobalThis\s*\.\s*tools\s*(?:\?\.|\.)\s*([A-Za-z0-9_$]+)""")
+    private val TOOL_ALIAS_ASSIGNMENT = Regex(
+        """\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:globalThis\s*\.\s*)?tools\b(?!\s*(?:\?\.|\.|\[))|(?:^|[;{}\n])\s*([A-Za-z_$][\w$]*)\s*=\s*(?:globalThis\s*\.\s*)?tools\b(?!\s*(?:\?\.|\.|\[))"""
+    )
+    private val TOOL_DESTRUCTURE = Regex(
+        """\b(?:const|let|var)?\s*\{([^}]*)\}\s*=\s*(?:globalThis\s*\.\s*)?tools\b"""
+    )
     private val STRING_LITERAL = Regex("""['"`]([A-Za-z0-9_]+)['"`]""")
 
     fun requiresApproval(
@@ -151,15 +249,62 @@ internal object CodeModeApprovalAnalyzer {
             return true
         }
 
-        // Check static `tools.<name>` accesses.
-        val dotMatches = TOOL_DOT_ACCESS.findAll(code).map { it.groupValues[1] }.toList()
+        // Aliases: `const t = tools`, `t = tools` and destructuring `const { send_sms } = tools`
+        // give the script another handle to the tool table; dynamic access through an alias
+        // is treated the same as `tools[...]`, and statically named accesses are inspected.
+        val aliases = linkedSetOf<String>()
+        TOOL_ALIAS_ASSIGNMENT.findAll(code).forEach { match ->
+            val alias = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            if (alias.isNotBlank() && alias != "tools") aliases += alias
+        }
+        val destructuredNames = linkedSetOf<String>()
+        var destructuresRest = false
+        TOOL_DESTRUCTURE.findAll(code).forEach { match ->
+            match.groupValues[1].split(',').forEach { rawEntry ->
+                val entry = rawEntry.trim().removePrefix("...")
+                if (rawEntry.trim().startsWith("...")) {
+                    destructuresRest = true
+                }
+                val propertyName = entry.substringBefore(':').trim()
+                if (propertyName.matches(Regex("""[A-Za-z_$][A-Za-z0-9_$]*"""))) {
+                    destructuredNames += propertyName
+                }
+            }
+        }
+        if (hasAnyUnapprovedTool && destructuresRest) return true
+        for (name in destructuredNames) {
+            if (name != "search_tools" && innerNeedsApproval(name)) return true
+        }
+
+        // Check static `tools.<name>` / `tools?.<name>` accesses.
+        val staticMatches = buildList {
+            TOOL_DOT_ACCESS.findAll(code).forEach { add(it.groupValues[1]) }
+            GLOBAL_TOOL_DOT_ACCESS.findAll(code).forEach { add(it.groupValues[1]) }
+            for (alias in aliases) {
+                Regex("""\b${Regex.escape(alias)}\s*(?:\?\.|\.)\s*([A-Za-z0-9_$]+)""")
+                    .findAll(code)
+                    .forEach { add(it.groupValues[1]) }
+            }
+        }
         var usesBatch = false
-        for (name in dotMatches) {
+        for (name in staticMatches) {
             if (name == "batch") {
                 usesBatch = true
                 continue
             }
             if (innerNeedsApproval(name)) return true
+        }
+
+        if (hasAnyUnapprovedTool) {
+            for (alias in aliases) {
+                val escaped = Regex.escape(alias)
+                if (Regex("""\b$escaped\s*\?\.\s*\[""").containsMatchIn(code) ||
+                    Regex("""\b$escaped\s*\[\s*""").containsMatchIn(code) ||
+                    Regex("""\b$escaped\s*\??\.\s*call\s*\(""").containsMatchIn(code)
+                ) {
+                    return true
+                }
+            }
         }
 
         if (usesBatch || Regex("""\bbatch\s*\(""").containsMatchIn(code)) {
@@ -413,6 +558,55 @@ internal fun isCodeModeInnerToolAllowed(
     }
 }
 
+/**
+ * Bridges QuickJS worker startup with cancellation arriving before/while the native
+ * interrupt handle is installed. A cancel that lands before [install] is remembered and
+ * applied immediately after install so the worker never evaluates the user script.
+ * Pure Kotlin so it can be unit-tested on the JVM without QuickJS native libraries.
+ */
+internal class CodeModeInterruptGate {
+    private val lock = Any()
+    private var cancelled = false
+    private var interrupt: (() -> Unit)? = null
+    private var interruptSent = false
+
+    /** Called from CodeModeRuntimeControl.onCancel on timeout/Stop. */
+    fun cancel() {
+        val callback = synchronized(lock) {
+            cancelled = true
+            if (interruptSent) {
+                null
+            } else {
+                val cb = interrupt
+                if (cb != null) interruptSent = true
+                cb
+            }
+        }
+        callback?.invoke()
+    }
+
+    /**
+     * Registers the worker's interrupt callback. Returns false when cancellation has
+     * already occurred; in that case the callback is invoked immediately (once) and the
+     * caller must abort before evaluating user code.
+     */
+    fun install(interrupt: () -> Unit): Boolean {
+        val deliverNow = synchronized(lock) {
+            this.interrupt = interrupt
+            if (cancelled && !interruptSent) {
+                interruptSent = true
+                true
+            } else {
+                false
+            }
+        }
+        if (deliverNow) runCatching { interrupt() }
+        return !synchronized(lock) { cancelled }
+    }
+
+    fun isCancelled(): Boolean = synchronized(lock) { cancelled }
+}
+
 fun createCodeModeTool(
     codemodeTools: List<Tool>,
     initialExposedToolNames: Set<String>,
@@ -424,10 +618,6 @@ fun createCodeModeTool(
     dynamicToolsProvider: () -> List<Tool> = { emptyList() },
 ): Tool {
     val toolMap: Map<String, Tool> = codemodeTools.associateBy { it.name }
-    val searchTool = toolSearchTool(
-        availableToolNames = toolMap.keys,
-        onDiscovered = onDiscovered,
-    )
     val promptSection = buildCodeModeSystemPrompt(
         codemodeTools = codemodeTools,
         initialExposedToolNames = initialExposedToolNames,
@@ -486,6 +676,8 @@ fun createCodeModeTool(
                 )
             }
 
+            val quickJsInterrupt = AtomicReference<QuickJSInterruptHandle?>(null)
+            val interruptGate = CodeModeInterruptGate()
             val runtime = CodeModeRuntimeControl(
                 deadlineMs = System.currentTimeMillis() + CODE_MODE_TIMEOUT_MS,
                 fetchEnabled = allowFetch,
@@ -506,12 +698,13 @@ fun createCodeModeTool(
                         toolName = "code_mode_fetch",
                         argsObj = buildJsonObject {
                             put("method", method)
-                            put("url", url)
+                            put("url", redactCodeModeUrlTokens(url).substringBefore('?').substringBefore('#'))
                         },
                         ok = ok,
                         error = err,
                     )
                 },
+                onCancel = { interruptGate.cancel() },
             )
 
             suspend fun invokeInner(toolName: String, argsObj: JsonObject): Result<JsonElement> {
@@ -527,7 +720,12 @@ fun createCodeModeTool(
 
                 if (toolName == "search_tools") {
                     return runCatching {
-                        val parts = searchTool.execute(argsObj)
+                        val available = (toolMap.keys + dynamicToolsProvider().map { it.name })
+                            .filterTo(linkedSetOf(), isToolAuthorized)
+                        val parts = toolSearchTool(
+                            availableToolNames = available,
+                            onDiscovered = onDiscovered,
+                        ).execute(argsObj)
                         partsToJsonElement(parts)
                     }.also { res ->
                         recordCall(
@@ -592,16 +790,38 @@ fun createCodeModeTool(
             val done = CompletableDeferred<String>()
             val worker = Thread {
                 val logs = arrayListOf<String>()
+                var logChars = 0
                 var qjs: QuickJSContext? = null
+                fun ensureNotCancelled() {
+                    if (runtime.isCancelled()) {
+                        quickJsInterrupt.get()?.requestInterrupt()
+                        throw InterruptedException("code_mode execution was cancelled or timed out")
+                    }
+                }
                 try {
+                    ensureNotCancelled()
                     qjs = QuickJSContext.create()
+                    val handle = QuickJSInterrupt.install(qjs)
+                    quickJsInterrupt.set(handle)
+                    if (!interruptGate.install { handle?.requestInterrupt() } || runtime.isCancelled()) {
+                        handle?.requestInterrupt()
+                        throw InterruptedException("code_mode execution was cancelled or timed out")
+                    }
                     qjs.setMemoryLimit(CODE_MODE_HEAP_LIMIT_BYTES)
                     qjs.setMaxStackSize(CODE_MODE_STACK_LIMIT_BYTES)
                     qjs.setConsole(object : QuickJSContext.Console {
                         private fun record(prefix: String, info: String?) {
-                            if (logs.size < CODE_MODE_MAX_LOG_ENTRIES) {
-                                logs.add("[$prefix] $info")
+                            if (logs.size >= CODE_MODE_MAX_LOG_ENTRIES) return
+                            val raw = info.orEmpty()
+                            val clipped = if (raw.length > CODE_MODE_MAX_LOG_ENTRY_CHARS) {
+                                raw.take(CODE_MODE_MAX_LOG_ENTRY_CHARS) + "…"
+                            } else {
+                                raw
                             }
+                            val line = "[$prefix] $clipped"
+                            if (logChars + line.length > CODE_MODE_MAX_LOG_TOTAL_CHARS) return
+                            logs.add(line)
+                            logChars += line.length
                         }
                         override fun log(info: String?) = record("LOG", info)
                         override fun info(info: String?) = record("INFO", info)
@@ -690,12 +910,15 @@ fun createCodeModeTool(
                         encodeOkEnvelope(JsonArray(batchResult))
                     })
 
+                    ensureNotCancelled()
                     CodeModeStandardLibrary.install(qjs, runtime)
+                    ensureNotCancelled()
                     qjs.evaluate(buildJsBootstrap(toolMap.keys))
 
                     // Probe-compile raw script, awaited expression, and async function body in order
                     // so multi-statement top-level await (`const r = await ...; return r;`) and
                     // trailing-semicolon expressions (`await sleep(10);`) both compile reliably.
+                    ensureNotCancelled()
                     val userProgram = selectCodeModeUserProgram(code) { candidate ->
                         try {
                             qjs.compile(candidate)
@@ -704,19 +927,30 @@ fun createCodeModeTool(
                             false
                         }
                     }
+                    ensureNotCancelled()
                     qjs.evaluate(wrapCodeModeExecutionProgram(userProgram))
 
-                    // Drive the real deadline-sorted timer event loop on the single QuickJS thread
-                    // until the top-level promise settles, timers drain, or the timeout/cancel fires.
+                    // Drive the real deadline-sorted timer + async-fetch event loop on the
+                    // single QuickJS thread until the top-level promise settles, timers/fetches
+                    // drain, or the timeout/cancel fires.
                     while (!runtime.isCancelled()) {
+                        qjs.evaluate("globalThis.__cm_fetch_dispatch && globalThis.__cm_fetch_dispatch()")
                         val status = qjs.evaluate("globalThis.__cm_execution_result && globalThis.__cm_execution_result.status") as? String
                         if (status != "pending") break
-                        val waitMs = (qjs.evaluate("globalThis.__cm_next_timer_wait_ms()") as? Number)?.toLong() ?: -1L
-                        if (waitMs < 0L) break
+                        val timerWaitMs = (qjs.evaluate("globalThis.__cm_next_timer_wait_ms()") as? Number)?.toLong() ?: -1L
+                        val pendingFetches = (qjs.evaluate(
+                            "globalThis.__cm_pending_fetches ? globalThis.__cm_pending_fetches() : 0"
+                        ) as? Number)?.toInt() ?: 0
+                        if (timerWaitMs < 0L && pendingFetches <= 0) break
                         val remaining = runtime.remainingBudgetMs()
                         if (remaining <= 0L) {
                             runtime.cancel()
                             throw InterruptedException("code_mode execution exceeded ${CODE_MODE_TIMEOUT_MS}ms timeout")
+                        }
+                        val waitMs = when {
+                            pendingFetches <= 0 -> timerWaitMs
+                            timerWaitMs < 0L -> CODE_MODE_FETCH_POLL_INTERVAL_MS
+                            else -> minOf(timerWaitMs, CODE_MODE_FETCH_POLL_INTERVAL_MS)
                         }
                         if (waitMs > 0L) {
                             Thread.sleep(minOf(waitMs, remaining))
@@ -727,28 +961,58 @@ fun createCodeModeTool(
 
                     val execution = qjs.evaluate(SAFE_RESULT_STRINGIFY_JS) as? String
                         ?: error("code_mode did not produce an execution result")
-                    val executionResult = codeModeJson.parseToJsonElement(execution).jsonObject
-                    val payload = buildJsonObject {
-                        put("toolCalls", callCounter.get())
-                        if (logs.isNotEmpty()) {
-                            put("logs", JsonPrimitive(logs.joinToString("\n")))
-                        }
-                        when (executionResult["status"]?.jsonPrimitive?.contentOrNull) {
-                            "fulfilled" -> put("result", executionResult["value"] ?: JsonNull)
-                            "rejected" -> put(
+                    if (execution.length > CODE_MODE_MAX_RESULT_PAYLOAD_CHARS) {
+                        val payload = buildJsonObject {
+                            put("toolCalls", callCounter.get())
+                            if (logs.isNotEmpty()) {
+                                put("logs", JsonPrimitive(logs.joinToString("\n")))
+                            }
+                            put(
                                 "error",
-                                JsonPrimitive(
-                                    executionResult["error"]?.jsonPrimitive?.contentOrNull
-                                        ?: "JavaScript execution failed",
-                                ),
-                            )
-                            else -> put(
-                                "error",
-                                "JavaScript execution finished with a pending Promise. Await the operation you intend to wait for.",
+                                "code_mode result exceeded the ${CODE_MODE_MAX_RESULT_PAYLOAD_CHARS / 1024} KB limit; return a smaller value.",
                             )
                         }
+                        done.complete(payload.toString())
+                    } else {
+                        val executionResult = codeModeJson.parseToJsonElement(execution).jsonObject
+                        val payload = buildJsonObject {
+                            put("toolCalls", callCounter.get())
+                            if (logs.isNotEmpty()) {
+                                put("logs", JsonPrimitive(logs.joinToString("\n")))
+                            }
+                            when (executionResult["status"]?.jsonPrimitive?.contentOrNull) {
+                                "fulfilled" -> put("result", executionResult["value"] ?: JsonNull)
+                                "rejected" -> put(
+                                    "error",
+                                    JsonPrimitive(
+                                        executionResult["error"]?.jsonPrimitive?.contentOrNull
+                                            ?: "JavaScript execution failed",
+                                    ),
+                                )
+                                else -> put(
+                                    "error",
+                                    "JavaScript execution finished with a pending Promise. Await the operation you intend to wait for.",
+                                )
+                            }
+                        }
+                        val serialized = payload.toString()
+                        done.complete(
+                            if (serialized.length > CODE_MODE_MAX_RESULT_PAYLOAD_CHARS) {
+                                buildJsonObject {
+                                    put("toolCalls", callCounter.get())
+                                    if (logs.isNotEmpty()) {
+                                        put("logs", JsonPrimitive(logs.joinToString("\n")))
+                                    }
+                                    put(
+                                        "error",
+                                        "code_mode result exceeded the ${CODE_MODE_MAX_RESULT_PAYLOAD_CHARS / 1024} KB limit; return a smaller value.",
+                                    )
+                                }.toString()
+                            } else {
+                                serialized
+                            },
+                        )
                     }
-                    done.complete(payload.toString())
                 } catch (e: Throwable) {
                     val payload = buildJsonObject {
                         put("toolCalls", callCounter.get())
@@ -760,6 +1024,7 @@ fun createCodeModeTool(
                     done.complete(payload.toString())
                 } finally {
                     runtime.cancel()
+                    quickJsInterrupt.getAndSet(null)?.close()
                     try {
                         qjs?.destroy()
                     } catch (_: Throwable) {
@@ -787,7 +1052,14 @@ fun createCodeModeTool(
             } finally {
                 if (!done.isCompleted) {
                     runtime.cancel()
+                    quickJsInterrupt.get()?.requestInterrupt()
                     worker.interrupt()
+                }
+                // Give the QuickJS worker a bounded window to unwind, close the interrupt
+                // handler and destroy the native context so timeouts do not leak a CPU thread
+                // or the 64 MiB native heap.
+                if (Thread.currentThread() !== worker) {
+                    runCatching { worker.join(2_000) }
                 }
             }
 

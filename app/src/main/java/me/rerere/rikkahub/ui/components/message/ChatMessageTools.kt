@@ -215,10 +215,12 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 // recomposition for a different tool doesn't carry the flag.
                 var inFlight by remember(tool.toolCallId) { mutableStateOf(false) }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    // schedule_job is the one approval that AUTHORISES future autonomous
-                    // execution, not just one tool. Surface the consequence here so the
-                    // user knows what they're approving — every tool the cron prompt
-                    // invokes will run without prompts. (HARDLINE blocks still apply.)
+                    // schedule_job creates a future autonomous Task Session run rather than
+                    // executing a tool now. Approving it does NOT pre-approve future tool calls:
+                    // each run uses the current permission mode and capability packs; tools
+                    // needing approval pause the run and unanswered approvals fail after a
+                    // timeout. Always Allow never covers NO_ALWAYS_ALLOW tools outside full
+                    // access mode. (HARDLINE blocks still apply.)
                     if (tool.toolName == "schedule_job") {
                         Text(
                             text = stringResource(R.string.chat_message_tool_schedule_job_warning),

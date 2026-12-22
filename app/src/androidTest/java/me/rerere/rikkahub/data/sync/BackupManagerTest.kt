@@ -69,7 +69,7 @@ class BackupManagerTest {
                 zip.closeEntry()
             }
         }
-        manager.stageRestore(archive, includeDatabase = true, includeFiles = false)
+        manager.stageRestore(archive, includeDatabase = true, includeFiles = false, includeSettings = true)
         assertEquals("live", probe(liveDatabase))
         val staged = File(context.noBackupFilesDir, "backup-restore/pending/payload/database/rikka_hub")
         assertTrue(staged.isFile)
@@ -83,14 +83,14 @@ class BackupManagerTest {
     }
 
     @Test fun newArchiveContainsStandaloneDatabaseAndNoWalOrShm() = runBlocking {
-        val archive = manager.createBackup(includeDatabase = true, includeFiles = false)
+        val archive = manager.createBackup(includeDatabase = true, includeFiles = false, includeSettings = true)
         ZipFile(archive).use { zip ->
             assertTrue(zip.getEntry("settings.json") != null)
             assertTrue(zip.getEntry(DatabaseBackup.ARCHIVE_DATABASE) != null)
             assertEquals(null, zip.getEntry(DatabaseBackup.WAL))
             assertEquals(null, zip.getEntry(DatabaseBackup.SHM))
         }
-        manager.stageRestore(archive, includeDatabase = true, includeFiles = false)
+        manager.stageRestore(archive, includeDatabase = true, includeFiles = false, includeSettings = true)
         assertEquals("live", probe(liveDatabase))
     }
 
@@ -103,13 +103,105 @@ class BackupManagerTest {
         ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, future) }
         var failed = false
         try {
-            manager.stageRestore(archive, includeDatabase = true, includeFiles = false)
+            manager.stageRestore(archive, includeDatabase = true, includeFiles = false, includeSettings = true)
         } catch (_: Exception) {
             failed = true
         }
         assertTrue(failed)
         assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
         assertEquals("live", probe(liveDatabase))
+    }
+
+    @Test fun createBackupEnforcesRestoreLimitsAndProducesRestorableArchive() = runBlocking {
+        val upload = File(context.filesDir, "upload").apply { mkdirs() }
+        File(upload, "small.txt").writeText("hello")
+        val limits = BackupZipLimits(
+            maxEntries = 10,
+            maxEntryBytes = 16L,
+            maxTotalBytes = 32L,
+            maxSettingsBytes = 16L,
+        )
+
+        val archive = manager.createBackup(
+            includeDatabase = false,
+            includeFiles = true,
+            includeSettings = false,
+            limits = limits,
+        )
+        assertTrue(archive.isFile)
+        ZipFile(archive).use { zip ->
+            assertEquals(
+                "hello",
+                zip.getInputStream(zip.getEntry("upload/small.txt")).use { it.readBytes().decodeToString() },
+            )
+        }
+        manager.stageRestore(
+            archive,
+            includeDatabase = false,
+            includeFiles = true,
+            includeSettings = false,
+            limits = limits,
+        )
+        assertEquals(
+            "hello",
+            File(context.noBackupFilesDir, "backup-restore/pending/payload/files/upload/small.txt").readText(),
+        )
+        archive.delete()
+
+        File(upload, "big.bin").writeBytes(ByteArray(64))
+        val cacheBefore = context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty()
+        val attachmentError = runCatching {
+            manager.createBackup(
+                includeDatabase = false,
+                includeFiles = true,
+                includeSettings = false,
+                limits = limits,
+            )
+        }.exceptionOrNull()
+        assertTrue("expected IllegalArgumentException, got $attachmentError", attachmentError is IllegalArgumentException)
+        assertTrue(
+            "error should identify the oversized entry: ${attachmentError?.message}",
+            attachmentError?.message?.contains("big.bin") == true &&
+                attachmentError.message?.contains("exceeds size limit") == true,
+        )
+        assertEquals(
+            "failed backup archive must be deleted from cache",
+            cacheBefore,
+            context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
+        )
+
+        val settingsError = runCatching {
+            manager.createBackup(
+                includeDatabase = false,
+                includeFiles = false,
+                includeSettings = true,
+                limits = BackupZipLimits(maxSettingsBytes = 2L),
+            )
+        }.exceptionOrNull()
+        assertTrue("expected IllegalArgumentException, got $settingsError", settingsError is IllegalArgumentException)
+        assertTrue(
+            "settings limit error should mention settings.json: ${settingsError?.message}",
+            settingsError?.message?.contains("settings.json") == true,
+        )
+        assertEquals(
+            "failed settings backup archive must be deleted from cache",
+            cacheBefore,
+            context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
+        )
+
+        // A files-only selection with no backing files would be rejected by restore as empty.
+        File(upload, "small.txt").delete()
+        File(upload, "big.bin").delete()
+        val emptyFilesError = runCatching {
+            manager.createBackup(includeDatabase = false, includeFiles = true, includeSettings = false)
+        }.exceptionOrNull()
+        assertTrue("expected IllegalArgumentException, got $emptyFilesError", emptyFilesError is IllegalArgumentException)
+        assertTrue(emptyFilesError?.message?.contains("No selected data") == true)
+        assertEquals(
+            "failed empty backup archive must be deleted from cache",
+            cacheBefore,
+            context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
+        )
     }
 
     private fun probe(database: AppDatabase): String = database.openHelper.readableDatabase

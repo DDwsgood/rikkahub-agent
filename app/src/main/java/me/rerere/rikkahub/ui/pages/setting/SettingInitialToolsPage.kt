@@ -32,6 +32,7 @@ import me.rerere.rikkahub.data.ai.tools.KNOWN_CONFIGURABLE_TOOLS
 import me.rerere.rikkahub.data.ai.tools.ToolRegistry
 import me.rerere.rikkahub.data.ai.tools.effectiveInitialExposedTools
 import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.ui.components.message.tools.toolDisplayName
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -44,6 +45,8 @@ import org.koin.compose.koinInject
 private data class ConfigurableToolItem(
     val name: String,
     val category: String,
+    val owningPack: String?,
+    val available: Boolean,
 )
 
 @Composable
@@ -57,7 +60,8 @@ fun SettingInitialToolsPage() {
     val selectedTools = remember(settings.initialExposedTools) {
         effectiveInitialExposedTools(settings.initialExposedTools)
     }
-    val allTools = remember {
+    val enabledPacks = settings.enabledCapabilityPacks
+    val allTools = remember(enabledPacks) {
         val map = linkedMapOf<String, String>()
         KNOWN_CONFIGURABLE_TOOLS
             .filter { (name, _) -> isCodeModeTool(name) }
@@ -66,7 +70,16 @@ fun SettingInitialToolsPage() {
             .filter { entry -> isCodeModeTool(entry.name) }
             .sortedBy { it.name }
             .forEach { entry -> map.putIfAbsent(entry.name, entry.category) }
-        map.entries.map { (name, cat) -> ConfigurableToolItem(name, cat) }
+        map.entries.map { (name, cat) ->
+            val pack = CapabilityPackCatalog.owningPackFor(name)
+            val available = CapabilityPackCatalog.isToolAllowedForPacks(name, enabledPacks)
+            ConfigurableToolItem(
+                name = name,
+                category = cat,
+                owningPack = pack?.wire,
+                available = available,
+            )
+        }
     }
 
     val context = LocalContext.current
@@ -85,7 +98,7 @@ fun SettingInitialToolsPage() {
     }
 
     val grouped = remember(filtered) {
-        val order = listOf("misc", "file", "app", "browser", "cron", "device", "mcp")
+        val order = listOf("misc", "shell", "workspace", "file", "app", "browser", "cron", "device", "storage", "mcp")
         filtered.groupBy { it.category }.toSortedMap(
             compareBy<String> {
                 val idx = order.indexOf(it)
@@ -139,6 +152,11 @@ fun SettingInitialToolsPage() {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        text = stringResource(R.string.setting_page_initial_tools_main_session_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
@@ -162,18 +180,39 @@ fun SettingInitialToolsPage() {
                 item(key = "group_$category") {
                     CardGroup {
                         items.forEach { tool ->
-                            val isChecked = tool.name in selectedTools
+                            val isChecked = tool.name in selectedTools && tool.available
                             item(
                                 headlineContent = {
                                     Text(localizedNames[tool.name] ?: toolDisplayName(tool.name))
+                                },
+                                supportingContent = {
+                                    Text(
+                                        text = if (tool.available) {
+                                            tool.owningPack?.let { stringResource(R.string.setting_page_initial_tools_pack_label, it) }
+                                                ?: stringResource(R.string.setting_page_initial_tools_pack_baseline)
+                                        } else {
+                                            tool.owningPack?.let {
+                                                stringResource(R.string.setting_page_initial_tools_unavailable_pack, it)
+                                            } ?: stringResource(R.string.setting_page_initial_tools_unavailable)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (tool.available) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        },
+                                    )
                                 },
                                 trailingContent = {
                                     Switch(
                                         checked = isChecked,
                                         onCheckedChange = { toggleTool(tool.name, it) },
+                                        enabled = tool.available,
                                     )
                                 },
-                                onClick = { toggleTool(tool.name, !isChecked) },
+                                onClick = if (tool.available) {
+                                    { toggleTool(tool.name, !isChecked) }
+                                } else null,
                             )
                         }
                     }

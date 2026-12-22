@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.workflow.execution.WorkflowEngine
 import me.rerere.rikkahub.workflow.model.WorkflowDefinition
 import me.rerere.rikkahub.workflow.model.WorkflowJson
@@ -113,13 +114,12 @@ fun workflowCreateTool(
         when (parsed) {
             is WorkflowJson.ParseResult.Err -> errorResponse(parsed.error, parsed.detail)
             is WorkflowJson.ParseResult.Ok -> {
-                // Stamp the authoring assistant from the caller context — the engine reads
-                // this back at fire time to resolve the right tool surface deterministically.
-                // If the user-declared definition pre-set an authoringAssistantId we trust it
-                // (allows API-driven authoring); otherwise fall back to the calling assistant.
+                // Single-Bot invariant: ignore any model-supplied authoring_assistant_id and
+                // pin the persisted binding to the Main Bot. The engine resolves the runtime
+                // tool/workspace surface from this pinned row, so a model can never redirect
+                // autonomous actions to a deprecated assistant or a different workspace.
                 val def = parsed.definition.copy(
-                    authoringAssistantId = parsed.definition.authoringAssistantId
-                        ?: callerContext.callerAssistantId,
+                    authoringAssistantId = DEFAULT_ASSISTANT_ID.toString(),
                 )
                 runCatching { repository.upsert(def) }.fold(
                     onSuccess = {
@@ -127,6 +127,7 @@ fun workflowCreateTool(
                             put("ok", true)
                             put("id", def.id)
                             put("name", def.name)
+                            put("authoring_assistant_id", JsonPrimitive(def.authoringAssistantId))
                         }.toString()))
                     },
                     onFailure = { errorResponse("persist_failed", it.message ?: "save failed") }
@@ -258,15 +259,13 @@ fun workflowUpdateTool(
         when (parsed) {
             is WorkflowJson.ParseResult.Err -> errorResponse(parsed.error, parsed.detail)
             is WorkflowJson.ParseResult.Ok -> {
-                val existing = repository.getById(parsed.definition.id)
-                    ?: return@Tool errorResponse("not_found", "no workflow with id=${parsed.definition.id}; use workflow_create instead")
-                // Preserve the existing authoring assistant — workflow_update is for body
-                // edits, not for transferring ownership. If the LLM tries to change it,
-                // we ignore that and keep the original.
+                if (repository.getById(parsed.definition.id) == null) {
+                    return@Tool errorResponse("not_found", "no workflow with id=${parsed.definition.id}; use workflow_create instead")
+                }
+                // Single-Bot invariant: normalize any legacy/model-supplied binding to the
+                // pinned Main Bot on edit as well, so ownership/workspace context cannot drift.
                 val def = parsed.definition.copy(
-                    authoringAssistantId = existing.definition.authoringAssistantId
-                        ?: parsed.definition.authoringAssistantId
-                        ?: callerContext.callerAssistantId,
+                    authoringAssistantId = DEFAULT_ASSISTANT_ID.toString(),
                 )
                 runCatching { repository.upsert(def) }.fold(
                     onSuccess = {
@@ -274,6 +273,7 @@ fun workflowUpdateTool(
                             put("ok", true)
                             put("id", def.id)
                             put("name", def.name)
+                            put("authoring_assistant_id", JsonPrimitive(def.authoringAssistantId))
                         }.toString()))
                     },
                     onFailure = { errorResponse("persist_failed", it.message ?: "save failed") }

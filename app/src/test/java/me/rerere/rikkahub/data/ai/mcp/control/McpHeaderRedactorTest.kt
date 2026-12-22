@@ -69,4 +69,22 @@ class McpHeaderRedactorTest {
     @Test fun `whitespace around header name is tolerated`() {
         assertTrue(McpHeaderRedactor.isSensitive("  Authorization  "))
     }
+
+    @Test fun `additional common secret headers are redacted`() {
+        for (name in listOf(
+            "Api-Key",
+            "X-Goog-Api-Key",
+            "Private-Token",
+            "X-Gitlab-Token",
+            "X-Hub-Signature",
+            "X-Hub-Signature-256",
+            "X-Amz-Security-Token",
+            "X-Client-Secret",
+            "X-Session-Token",
+        )) {
+            assertTrue("$name should be sensitive", McpHeaderRedactor.isSensitive(name))
+            assertEquals("…", McpHeaderRedactor.redactHeaderValue(name, "abc"))
+        }
+        assertFalse(McpHeaderRedactor.isSensitive("X-Custom-Header"))
+    }
 }

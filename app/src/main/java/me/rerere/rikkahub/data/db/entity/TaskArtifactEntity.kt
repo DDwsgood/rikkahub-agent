@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.db.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -11,6 +12,14 @@ import androidx.room.PrimaryKey
  */
 @Entity(
     tableName = "task_artifacts",
+    foreignKeys = [
+        ForeignKey(
+            entity = ConversationEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["task_conversation_id"],
+            onDelete = ForeignKey.CASCADE,
+        )
+    ],
     indices = [
         Index(value = ["task_conversation_id", "created_at_ms"]),
         Index(value = ["created_at_ms"]),

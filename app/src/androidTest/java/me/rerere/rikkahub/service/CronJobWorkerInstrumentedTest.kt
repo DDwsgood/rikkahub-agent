@@ -30,9 +30,8 @@ import kotlin.uuid.Uuid
  *
  * We intentionally avoid WorkManager TestDriver here — it requires a real device
  * process dispatch cycle and Koin bootstrap that are heavy and brittle in CI.
- * Instead, these tests exercise the DAO + DirectModeActionRunner layer directly,
- * reproducing exactly what CronJobWorker.runDirect() does: optimistic row insert,
- * action execution, row update with final outcome.
+ * Instead, these tests drive the production pieces CronJobWorker is built from: the action
+ * runner, the run commit that counts towards max_runs, and the schedule transition.
  *
  * LLM-mode integration and concurrent_skip tests are skipped:
  * - LLM mode requires ChatService + a live provider conversation — too heavy for
@@ -87,65 +86,63 @@ class CronJobWorkerInstrumentedTest {
         return job
     }
 
-    // -------------------------------------------------------------------------
-    // Simulates what CronJobWorker.doWork() does for mode='direct':
-    // 1. Inserts an optimistic run row (outcome='success').
-    // 2. Calls runDirect via the action runner.
-    // 3. Updates the row with the real outcome.
-    // Returns the final run row for assertions.
-    // -------------------------------------------------------------------------
+    private var clockMs = 1_000_000L
+
+    /** One run through the production commit path; scheduled runs also advance the job row. */
+    private suspend fun runOnce(
+        job: ScheduledJobEntity,
+        isManual: Boolean = false,
+        execute: suspend () -> Pair<String, String?>,
+    ): ScheduledJobRunEntity {
+        val startedAtMs = clockMs++
+        val running = ScheduledJobRunEntity(
+            id = Uuid.random().toString(),
+            jobId = job.id,
+            mode = "direct",
+            scheduledAtMs = startedAtMs,
+            startedAtMs = startedAtMs,
+            outcome = "running",
+        )
+        runRepo.insert(running)
+        val (outcome, error) = execute()
+        val finished = running.copy(
+            finishedAtMs = startedAtMs + 1, outcome = outcome, errorMessage = error?.take(500),
+        )
+        assertEquals(1, runRepo.updateCountingSuccess(finished, isManual))
+        if (!isManual) advanceSchedule(job.id, startedAtMs)
+        runRepo.trim(job.id, keep = 100)
+        return requireNotNull(runRepo.getById(running.id))
+    }
+
+    private suspend fun advanceSchedule(jobId: String, nowMs: Long) =
+        jobRepo.update(CronJobScheduler.afterNaturalRun(requireNotNull(jobRepo.getById(jobId)), nowMs))
+
     private suspend fun executeDirectJob(
         job: ScheduledJobEntity,
         availableTools: List<Tool>,
-    ): ScheduledJobRunEntity {
-        val runRowId = Uuid.random().toString()
-        val nowMs = System.currentTimeMillis()
-
-        // Optimistic insert (mirrors CronJobWorker lines 82-92)
-        runRepo.insert(
-            ScheduledJobRunEntity(
-                id = runRowId,
-                jobId = job.id,
-                mode = "direct",
-                scheduledAtMs = nowMs,
-                startedAtMs = nowMs,
-                finishedAtMs = null,
-                outcome = "success",      // optimistic
-                conversationId = null,
-                errorMessage = null,
-            )
+    ): ScheduledJobRunEntity = runOnce(job) {
+        DirectModeActionRunner.parse(job.actionsJson!!).fold(
+            onSuccess = { actions ->
+                directRunner.run(actions, availableTools).let { it.finalOutcome to it.errorMessage }
+            },
+            onFailure = { "failed" to "actions_parse:${(it as DirectModeActionRunner.ParseError).code}" },
         )
+    }
 
-        // Parse + run actions
-        val actionsJson = job.actionsJson!!
-        val parsed = DirectModeActionRunner.parse(actionsJson).getOrElse {
-            val errMsg = "actions_parse:${(it as? DirectModeActionRunner.ParseError)?.code ?: it.message}"
-            runRepo.update(
-                ScheduledJobRunEntity(
-                    id = runRowId, jobId = job.id, mode = "direct",
-                    scheduledAtMs = nowMs, startedAtMs = nowMs,
-                    finishedAtMs = System.currentTimeMillis(),
-                    outcome = "failed", conversationId = null,
-                    errorMessage = errMsg.take(500),
-                )
-            )
-            return runRepo.getRecent(job.id, 1).first()
-        }
-
-        val seq = directRunner.run(parsed, availableTools)
-
-        // Update row with real outcome (mirrors CronJobWorker lines 100-110)
-        runRepo.update(
-            ScheduledJobRunEntity(
-                id = runRowId, jobId = job.id, mode = "direct",
-                scheduledAtMs = nowMs, startedAtMs = nowMs,
-                finishedAtMs = System.currentTimeMillis(),
-                outcome = seq.finalOutcome, conversationId = null,
-                errorMessage = seq.errorMessage?.take(500),
-            )
+    private suspend fun insertCronJob(maxRuns: Int?): ScheduledJobEntity {
+        val job = ScheduledJobEntity(
+            id = Uuid.random().toString(),
+            name = "capped-job",
+            assistantId = fakeAssistantId,
+            scheduleType = "cron",
+            cronExpression = "0 * * * *",
+            mode = "direct",
+            actionsJson = "[]",
+            createdAtMs = 1L,
+            maxRuns = maxRuns,
         )
-
-        return runRepo.getRecent(job.id, 1).first()
+        jobRepo.upsert(job)
+        return job
     }
 
     // =========================================================================
@@ -244,147 +241,80 @@ class CronJobWorkerInstrumentedTest {
         )
     }
 
-    // =========================================================================
-    // Test 5 — trim keeps at most 100 rows (boundary check)
-    // =========================================================================
     @Test
-    fun directMode_trimKeeps100Rows() = runBlocking {
-        val fakeOk = Tool(
-            name = "noop",
-            description = "noop",
-            execute = { _ -> listOf(UIMessagePart.Text("ok")) }
-        )
-        val actionsJson = """[{"tool":"noop","args":{}}]"""
-        val job = insertDirectJob(actionsJson)
+    fun directMode_errorEnvelope_failsAndStopsTheSequence() = runBlocking {
+        var laterCalls = 0
+        val denied = Tool(name = "post_notification", description = "fake", execute = {
+            listOf(UIMessagePart.Text("""{"error":"notification permission not granted"}"""))
+        })
+        val later = Tool(name = "later", description = "fake", execute = {
+            laterCalls++
+            listOf(UIMessagePart.Text("ok"))
+        })
+        val job = insertDirectJob("""[{"tool":"post_notification","args":{}},{"tool":"later","args":{}}]""")
+        val row = executeDirectJob(job, listOf(denied, later))
 
-        // Insert 110 rows manually
-        repeat(110) { i ->
-            val nowMs = System.currentTimeMillis() + i
-            runRepo.insert(
-                ScheduledJobRunEntity(
-                    id = Uuid.random().toString(),
-                    jobId = job.id,
-                    mode = "direct",
-                    scheduledAtMs = nowMs,
-                    startedAtMs = nowMs,
-                    finishedAtMs = nowMs + 1,
-                    outcome = "success",
-                    conversationId = null,
-                    errorMessage = null,
-                )
-            )
-        }
-
-        // Trim to 100 (mirrors CronJobWorker line 133)
-        runRepo.trim(job.id, keep = 100)
-
-        val remaining = runRepo.getRecent(job.id, 200)
-        assertTrue("Should keep at most 100 rows", remaining.size <= 100)
+        assertEquals("failed", row.outcome)
+        assertTrue(row.errorMessage!!.startsWith("action 0"))
+        assertEquals(0, laterCalls)
+        assertEquals("a failed run must not use up max_runs", 0, jobRepo.getById(job.id)!!.runsSoFar)
     }
 
-    // =========================================================================
-    // Test 6 — KEY_MANUAL guard (spec Decision 13):
-    //   A manual fire (isManual=true) must NOT increment runsSoFar and must NOT
-    //   update lastRunAtMs on the job entity — it still gets a history row, but
-    //   the regular schedule state is untouched.
-    //
-    //   We simulate the exact if (!isManual) block from CronJobWorker.doWork()
-    //   with isManual=true, then verify the job entity is unchanged.
-    // =========================================================================
     @Test
-    fun manualFire_doesNotUpdateRunsSoFarOrLastRunAtMs() = runBlocking {
-        val fakeOk = Tool(
-            name = "post_notification",
-            description = "fake",
-            execute = { _ -> listOf(UIMessagePart.Text("ok")) }
-        )
-        val actionsJson = """[{"tool":"post_notification","args":{"title":"T","body":"B"}}]"""
-
-        // Seed the job with known runsSoFar and lastRunAtMs so we can detect if they changed.
-        val seedRunsSoFar = 5
-        val seedLastRunAtMs = 12345L
-        val job = ScheduledJobEntity(
-            id = Uuid.random().toString(),
-            name = "manual-test-job",
-            assistantId = fakeAssistantId,
-            scheduleType = "cron",
-            cronExpression = "0 * * * *",
-            mode = "direct",
-            actionsJson = actionsJson,
-            enabled = true,
-            createdAtMs = System.currentTimeMillis(),
-            runsSoFar = seedRunsSoFar,
-            lastRunAtMs = seedLastRunAtMs,
-        )
-        jobRepo.upsert(job)
-
-        val isManual = true  // KEY_MANUAL = true
-
-        // ---- Simulate the doWork() body for mode='direct' with isManual=true ----
-        val runRowId = Uuid.random().toString()
-        val nowMs = System.currentTimeMillis()
-
-        // Optimistic run row insert (always happens, manual or not)
-        runRepo.insert(
-            ScheduledJobRunEntity(
-                id = runRowId,
-                jobId = job.id,
-                mode = "direct",
-                scheduledAtMs = nowMs,
-                startedAtMs = nowMs,
-                finishedAtMs = null,
-                outcome = "success",
-                conversationId = null,
-                errorMessage = null,
-            )
-        )
-
-        // Execute actions
-        val parsed = DirectModeActionRunner.parse(actionsJson).getOrThrow()
-        val seq = directRunner.run(parsed, listOf(fakeOk))
-        val outcome = seq.finalOutcome
-
-        // Update run row with real outcome
-        runRepo.update(
-            ScheduledJobRunEntity(
-                id = runRowId,
-                jobId = job.id,
-                mode = "direct",
-                scheduledAtMs = nowMs,
-                startedAtMs = nowMs,
-                finishedAtMs = System.currentTimeMillis(),
-                outcome = outcome,
-                conversationId = null,
-                errorMessage = seq.errorMessage?.take(500),
-            )
-        )
-
-        // Reproduce the if (!isManual) guard — because isManual=true, we skip the update block.
-        if (!isManual) {
-            // This block must NOT run for a manual fire.
-            val updated = job.copy(
-                lastRunAtMs = nowMs,
-                runsSoFar = job.runsSoFar + 1,
-            )
-            jobRepo.upsert(updated)
+    fun maxRuns_stopsExactlyAtTheLimit_beyondHistoryRetention() = runBlocking {
+        for (limit in listOf(100, 101, 102)) {
+            val job = insertCronJob(maxRuns = limit)
+            repeat(limit) { i ->
+                assertTrue("limit=$limit stopped early after $i runs", jobRepo.getById(job.id)!!.enabled)
+                runOnce(job) { "success" to null }
+            }
+            val after = jobRepo.getById(job.id)!!
+            assertEquals(limit, after.runsSoFar)
+            assertEquals(false, after.enabled)
+            assertEquals(100, runRepo.getRecent(job.id, 500).size)
         }
-        // ---- End doWork() simulation ----
+    }
 
-        // Verify: the history row was written
-        val historyRow = runRepo.getRecent(job.id, 1).firstOrNull()
-        assertNotNull("History row must exist for manual fire", historyRow)
-        assertEquals("History row outcome should be success", "success", historyRow!!.outcome)
+    @Test
+    fun maxRuns_ignoresManualAndFailedRuns() = runBlocking {
+        val job = insertCronJob(maxRuns = 1)
+        runOnce(job, isManual = true) { "success" to null }
+        runOnce(job) { "failed" to "boom" }
+        val before = jobRepo.getById(job.id)!!
+        assertEquals(0, before.runsSoFar)
+        assertTrue("the scheduled run must still be allowed", before.enabled)
 
-        // Verify: job entity is UNCHANGED
-        val jobAfter = requireNotNull(jobRepo.getById(job.id)) { "job must still exist" }
-        assertEquals(
-            "runsSoFar must NOT be incremented by a manual fire",
-            seedRunsSoFar, jobAfter.runsSoFar,
+        runOnce(job) { "success" to null }
+        assertEquals(false, jobRepo.getById(job.id)!!.enabled)
+    }
+
+    @Test
+    fun manualRun_leavesTheScheduleUntouched() = runBlocking {
+        val job = insertCronJob(maxRuns = null)
+        runOnce(job) { "success" to null }
+        val before = jobRepo.getById(job.id)!!
+        val row = runOnce(job, isManual = true) { "success" to null }
+        assertEquals("success", row.outcome)
+        assertEquals(before, jobRepo.getById(job.id))
+    }
+
+    @Test
+    fun committingTheSameRunTwice_countsOnce_andSurvivesAnInterruptedAdvance() = runBlocking {
+        val job = insertCronJob(maxRuns = 1)
+        val running = ScheduledJobRunEntity(
+            id = "run-1", jobId = job.id, mode = "direct",
+            scheduledAtMs = 10L, startedAtMs = 10L, outcome = "running",
         )
-        assertEquals(
-            "lastRunAtMs must NOT be updated by a manual fire",
-            seedLastRunAtMs, jobAfter.lastRunAtMs,
-        )
+        runRepo.insert(running)
+        val done = running.copy(finishedAtMs = 11L, outcome = "success")
+        runRepo.updateCountingSuccess(done, isManual = false)
+        runRepo.updateCountingSuccess(done, isManual = false)
+
+        // The process died before the schedule advanced: the limit already holds.
+        val job2 = jobRepo.getById(job.id)!!
+        assertEquals(1, job2.runsSoFar)
+        assertTrue(CronJobScheduler.isMaxRunsReached(job2))
+        assertEquals(null, CronJobScheduler.nextRunMs(job2, nowMs = 20L))
     }
 
     // TODO: LLM-mode integration test — skipped because it requires ChatService +

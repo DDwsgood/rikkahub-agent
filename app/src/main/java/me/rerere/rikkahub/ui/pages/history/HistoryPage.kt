@@ -166,14 +166,6 @@ fun HistoryPage(
                             onClick = { vm.setFilter(HistoryFilter.TASKS) },
                             label = { Text(stringResource(R.string.history_filter_tasks)) },
                         )
-                        FilterChip(
-                            selected = activeFilter == HistoryFilter.CURRENT_ASSISTANT && selectedFolderId == null,
-                            onClick = {
-                                vm.selectFolder(null)
-                                vm.setFilter(HistoryFilter.CURRENT_ASSISTANT)
-                            },
-                            label = { Text(stringResource(R.string.history_filter_current_assistant)) },
-                        )
                     }
                     if (folders.isNotEmpty()) {
                         Row(
@@ -242,7 +234,6 @@ fun HistoryPage(
             }
             activeFilter == HistoryFilter.SCRATCHPADS -> stringResource(R.string.history_delete_scope_scratchpads)
             activeFilter == HistoryFilter.TASKS -> stringResource(R.string.history_delete_scope_tasks)
-            activeFilter == HistoryFilter.CURRENT_ASSISTANT -> stringResource(R.string.history_delete_scope_current_assistant)
             else -> stringResource(R.string.history_delete_scope_all)
         }
         AlertDialog(
@@ -497,15 +488,19 @@ private fun ConversationItem(
                 Text(text)
             },
             trailingContent = {
-                IconButton(
-                    onClick = onTogglePin
-                ) {
-                    Icon(
-                        if (conversation.isPinned) HugeIcons.PinOff else HugeIcons.Pin,
-                        contentDescription = if (conversation.isPinned) stringResource(R.string.history_page_unpin) else stringResource(
-                            R.string.history_page_pin
+                // The Main Bot thread is always first and task sessions are never listed as
+                // user-pinned chats, so pinning is meaningless for both.
+                if (sessionKind != SessionKind.MAIN_BOT && sessionKind != SessionKind.TASK) {
+                    IconButton(
+                        onClick = onTogglePin
+                    ) {
+                        Icon(
+                            if (conversation.isPinned) HugeIcons.PinOff else HugeIcons.Pin,
+                            contentDescription = if (conversation.isPinned) stringResource(R.string.history_page_unpin) else stringResource(
+                                R.string.history_page_pin
+                            )
                         )
-                    )
+                    }
                 }
             }
         )

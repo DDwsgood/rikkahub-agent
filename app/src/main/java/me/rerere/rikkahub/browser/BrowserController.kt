@@ -4,9 +4,11 @@ import android.webkit.WebView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
@@ -67,10 +69,14 @@ object BrowserController {
     private const val MAX_RECENT_ACTIONS = 20
 
     /**
-     * Hard cap on a single AI-driven task to bound runaway loops. User-configurable via
+     * Idle timeout for an AI-driven headless browser task. User-configurable via
      * Settings → Browser (GitHub issue #4) — [BrowserPreferences] writes the persisted value
      * here at app start and on every edit. Defaults to 5 min until the first read settles.
      * Always holds a value clamped into [BrowserToolDefaults]'s supported range.
+     *
+     * A task has no total duration cap while it is active. This value bounds how long an
+     * idle owning conversation keeps the single controller slot (and how long its pooled
+     * headless session survives without activity).
      */
     @Volatile
     var singleTaskTimeoutMs: Long = BrowserToolDefaults.DEFAULT_SINGLE_TASK_TIMEOUT_MS
@@ -97,9 +103,10 @@ object BrowserController {
 
         /**
          * A headless WebView lives in the application process, parented to an unattached
-         * layout owned by [HeadlessBrowserSession].
+         * layout owned by [HeadlessBrowserSession]. [webView] is nullable only for the JVM
+         * test seam [bindHeadlessForTest]; production binds always pass a live WebView.
          */
-        data class Headless(val callerConvId: String, val webView: WebView) : Mode()
+        data class Headless(val callerConvId: String, val webView: WebView?) : Mode()
     }
 
     @Volatile
@@ -122,9 +129,16 @@ object BrowserController {
     @Volatile
     private var bindDeferred: CompletableDeferred<Unit> = CompletableDeferred()
 
-    /** Set on the first browser_open of a task. null = no task in flight. */
+    /** Set on the first browser_open of a task. null = no task window in flight. */
     @Volatile
     var currentTaskStartedAt: Long? = null
+
+    /**
+     * Tracks headless tool dispatches currently executing on the main thread. A dispatch
+     * counts as owner activity even if it lasts longer than [singleTaskTimeoutMs], so an
+     * active browser action cannot be preempted by another conversation mid-call.
+     */
+    private val headlessDispatches = HeadlessDispatchTracker()
 
     /**
      * Pass 2: the in-flight tool dispatch coroutine, stored so the user-facing "Stop AI"
@@ -134,6 +148,29 @@ object BrowserController {
      */
     @Volatile
     var pendingTaskJob: Job? = null
+
+    private val pendingTaskJobLock = Any()
+
+    /**
+     * Runs a browser tool dispatch while exposing its coroutine [Job] as [pendingTaskJob],
+     * so [stopCurrentTask] can cancel an in-flight action (including a hanging WebView call).
+     * Always clears only the job it registered, so a late completion cannot clobber a newer one.
+     */
+    suspend fun <T> withPendingTaskJob(block: suspend () -> T): T {
+        val job = currentCoroutineContext()[Job]
+        synchronized(pendingTaskJobLock) { pendingTaskJob = job }
+        try {
+            return block()
+        } finally {
+            synchronized(pendingTaskJobLock) {
+                if (pendingTaskJob === job) pendingTaskJob = null
+            }
+        }
+    }
+
+    /** Lock-free read used by the pooled-session idle sweeper to avoid evicting an active dispatch. */
+    internal fun isHeadlessDispatchInFlight(callerConvId: String): Boolean =
+        headlessDispatches.isInFlight(callerConvId)
 
     /**
      * De-dupe state for [streamScreenshotIfHeadless], keyed by [Mode.Headless.callerConvId].
@@ -163,22 +200,25 @@ object BrowserController {
     /**
      * True while an AI-driven task is in flight (from [startTaskWindow] to [clearTaskWindow]
      * / [stopCurrentTask]). UI-only signal for [BrowserAiStripe]'s spinner + Stop button —
-     * [currentTaskStartedAt] stays the authoritative source for the timeout check itself.
+     * [currentTaskStartedAt] stays the authoritative source for whether a task window is active.
      */
     private val _taskActive = MutableStateFlow(false)
     fun taskActiveFlow(): StateFlow<Boolean> = _taskActive.asStateFlow()
 
-    private val _sessionUiState = MutableStateFlow(BrowserSessionUiState.EMPTY)
-    fun sessionUiStateFlow(): StateFlow<BrowserSessionUiState> = _sessionUiState.asStateFlow()
+    /**
+     * Keyed by conversation: pooled tabs of a session that no longer has control keep emitting
+     * page callbacks, which must not replace the state another conversation's viewer shows.
+     */
+    private val _sessionUiStates = MutableStateFlow<Map<String, BrowserSessionUiState>>(emptyMap())
+    fun sessionUiStatesFlow(): StateFlow<Map<String, BrowserSessionUiState>> = _sessionUiStates.asStateFlow()
 
     internal fun publishSessionState(state: BrowserSessionUiState) {
-        _sessionUiState.value = state
+        val conversationId = state.conversationId ?: return
+        _sessionUiStates.update { it + (conversationId to state) }
     }
 
-    internal fun clearSessionStateIfOwner(conversationId: String) {
-        if (_sessionUiState.value.conversationId == conversationId) {
-            _sessionUiState.value = BrowserSessionUiState.EMPTY
-        }
+    internal fun clearSessionState(conversationId: String) {
+        _sessionUiStates.update { it - conversationId }
     }
 
     /** Returns the conversation id that currently owns the live headless session, if any. */
@@ -294,6 +334,7 @@ object BrowserController {
                 // mode has its own teardown via [unbindHeadless]; this branch is foreground-only.
                 currentTaskStartedAt = null
                 _taskActive.value = false
+                headlessDispatches.clearAll()
                 resetActionTrail()
                 // Swap in a fresh deferred so the NEXT browser_open's awaitBind blocks correctly
                 // until the next bind() — without this, a stale "completed" deferred from the
@@ -319,37 +360,50 @@ object BrowserController {
      * Sets the Mode to [Mode.Headless] and completes the bind deferred, mirroring the
      * foreground path so [awaitBind] can be reused if needed.
      *
-     * Returns false WITHOUT mutating state if a DIFFERENT conversation already holds a live
-     * headless (or foreground) binding — the controller's [mode] is a single global slot, so
-     * letting a second concurrent conversation overwrite it would clobber the first's
-     * session. The caller (browser_open) surfaces a clean
-     * [bindBusyEnvelope] in that case. Re-binding the SAME conv id is always allowed (the
-     * normal per-task reuse where browser_open fires again on a session that's already bound).
+     * Returns false WITHOUT mutating state while a DIFFERENT conversation still actively
+     * holds the single controller slot. The owner keeps the slot as long as its task window
+     * is active, its pooled session exists, and it has had browser activity within
+     * [singleTaskTimeoutMs] (or has an in-flight tool dispatch). The slot is handed off once
+     * the owner calls browser_done / stops, its session is released/evicted, or it has been
+     * idle longer than [singleTaskTimeoutMs] — so a model that forgets browser_done cannot
+     * block every other conversation forever. Re-binding the SAME conv id is always allowed
+     * (the normal per-task reuse where browser_open fires again on a session already bound).
      */
-    fun bindHeadless(callerConvId: String, webView: WebView): Boolean {
+    fun bindHeadless(callerConvId: String, webView: WebView): Boolean =
+        bindHeadlessInternal(callerConvId, webView)
+
+    private fun bindHeadlessInternal(callerConvId: String, webView: WebView?): Boolean {
+        val now = System.currentTimeMillis()
         synchronized(bindLock) {
+            var handoffFrom: String? = null
+            var replacingDifferentBinding = false
             when (val current = mode) {
-                is Mode.Headless ->
-                    // A DIFFERENT conversation may take over the single controller slot only
-                    // while the current owner's task is genuinely in flight — i.e. browser_open
-                    // armed the task window and browser_done hasn't cleared it (and it hasn't
-                    // expired). During that window a second conversation would clobber the
-                    // owner's screenshot routing, so reject it (bindBusyEnvelope). Once the owner
-                    // finishes (window cleared), its window expires (forgetful model), or its
-                    // idle session is swept, the slot is free to hand off — without this the
-                    // binding would pin to the finished conversation until its /new and block
-                    // every other conversation forever. Same-conv re-bind always refreshes the ref.
-                    if (current.callerConvId != callerConvId &&
-                        currentTaskStartedAt != null && isWithinTaskWindow()
-                    ) return false
-                is Mode.Foreground ->
+                is Mode.Headless -> {
+                    if (isSlotBlockedLocked(callerConvId, current, now)) return false
+                    if (current.callerConvId != callerConvId) {
+                        handoffFrom = current.callerConvId
+                        replacingDifferentBinding = true
+                    }
+                }
+                is Mode.Foreground -> {
                     // The visible Activity is using the controller; don't steal it from under
                     // the user. (bindForeground itself routes around an existing headless bind
                     // per its own contract.) Reject only if the foreground WebView is still live.
                     if (current.activityRef.get() != null) return false
+                    replacingDifferentBinding = true
+                }
                 Mode.Idle -> Unit
             }
+            if (replacingDifferentBinding) {
+                // The new owner must start with a clean task window/action trail; otherwise
+                // browser_open's startTaskWindow would treat the stale task as a mid-task re-arm.
+                handoffFrom?.let { clearSessionState(it) }
+                currentTaskStartedAt = null
+                _taskActive.value = false
+                resetActionTrail()
+            }
             mode = Mode.Headless(callerConvId, webView)
+            HeadlessBrowserSessionPool.markUsed(callerConvId)
         }
         if (!bindDeferred.isCompleted) {
             bindDeferred.complete(Unit)
@@ -357,25 +411,82 @@ object BrowserController {
         return true
     }
 
+    /** Must be called while holding [bindLock]. */
+    private fun isSlotBlockedLocked(
+        callerConvId: String,
+        current: Mode.Headless,
+        nowMs: Long,
+    ): Boolean {
+        val owner = current.callerConvId
+        return isHeadlessSlotBlockedByOwner(
+            ownerConvId = owner,
+            callerConvId = callerConvId,
+            ownerTaskStartedAtMs = currentTaskStartedAt,
+            ownerLastActivityAtMs = HeadlessBrowserSessionPool.lastUsedAtMs(owner),
+            ownerSessionExists = HeadlessBrowserSessionPool.hasSession(owner),
+            ownerDispatchInFlight = headlessDispatches.isInFlight(owner),
+            nowMs = nowMs,
+            idleTimeoutMs = singleTaskTimeoutMs,
+        )
+    }
+
     /**
      * Non-mutating peek: would [bindHeadless] for [callerConvId] currently succeed?
-     * Mirrors [bindHeadless]'s reject rule EXACTLY (a different live headless owner whose
-     * task is genuinely in flight, or a live foreground binding) so browser_open can avoid
-     * allocating a ~30 MB WebView session it would only have to discard on rejection.
+     * Mirrors [bindHeadless]'s reject rule EXACTLY (a different live headless owner that is
+     * still active, or a live foreground binding) so browser_open can avoid allocating a
+     * ~30 MB WebView session it would only have to discard on rejection.
      *
      * This is advisory: [bindHeadless] stays authoritative and re-checks under [bindLock],
      * so a race between the peek and the bind can only cost the (now closed) allocation, not
-     * a wrong binding. Reads [mode] / [currentTaskStartedAt] under the lock for a coherent
-     * snapshot, matching how the real bind decides.
+     * a wrong binding. Reads the owner's presence/activity from the lock-free pool snapshot.
      */
     fun canBindHeadless(callerConvId: String): Boolean {
+        val now = System.currentTimeMillis()
         synchronized(bindLock) {
             return when (val current = mode) {
-                is Mode.Headless ->
-                    !(current.callerConvId != callerConvId &&
-                        currentTaskStartedAt != null && isWithinTaskWindow())
+                is Mode.Headless -> !isSlotBlockedLocked(callerConvId, current, now)
                 is Mode.Foreground -> current.activityRef.get() == null
                 Mode.Idle -> true
+            }
+        }
+    }
+
+    /**
+     * Records browser activity for [callerConvId] when it currently owns the headless slot.
+     * Direct-session tool helpers (list tabs / screenshot / console / network) call this in
+     * addition to [BrowserControllerHandle.withController]'s dispatch tracking.
+     */
+    internal fun markHeadlessActivity(callerConvId: String) {
+        synchronized(bindLock) {
+            val current = mode
+            if (current is Mode.Headless && current.callerConvId == callerConvId) {
+                HeadlessBrowserSessionPool.markUsed(callerConvId)
+            }
+        }
+    }
+
+    /** Must be called under [bindLock] after verifying the caller still owns [webView]. */
+    internal fun beginHeadlessDispatch(callerConvId: String, webView: WebView): Boolean {
+        synchronized(bindLock) {
+            val current = mode
+            if (current !is Mode.Headless ||
+                current.callerConvId != callerConvId ||
+                current.webView !== webView
+            ) {
+                return false
+            }
+            headlessDispatches.begin(callerConvId)
+            HeadlessBrowserSessionPool.markUsed(callerConvId)
+            return true
+        }
+    }
+
+    internal fun endHeadlessDispatch(callerConvId: String) {
+        synchronized(bindLock) {
+            headlessDispatches.end(callerConvId)
+            val current = mode
+            if (current is Mode.Headless && current.callerConvId == callerConvId) {
+                HeadlessBrowserSessionPool.markUsed(callerConvId)
             }
         }
     }
@@ -392,13 +503,12 @@ object BrowserController {
                 mode = Mode.Idle
                 currentTaskStartedAt = null
                 _taskActive.value = false
+                headlessDispatches.clear(callerConvId)
                 resetActionTrail()
                 bindDeferred = CompletableDeferred()
             }
         }
-        if (_sessionUiState.value.conversationId == callerConvId) {
-            _sessionUiState.value = BrowserSessionUiState.EMPTY
-        }
+        clearSessionState(callerConvId)
     }
 
     /**
@@ -422,13 +532,12 @@ object BrowserController {
                 mode = Mode.Idle
                 currentTaskStartedAt = null
                 _taskActive.value = false
+                headlessDispatches.clear(callerConvId)
                 resetActionTrail()
                 bindDeferred = CompletableDeferred()
             }
         }
-        if (_sessionUiState.value.conversationId == callerConvId) {
-            _sessionUiState.value = BrowserSessionUiState.EMPTY
-        }
+        clearSessionState(callerConvId)
     }
 
     // --- Status reads -----------------------------------------------------------------
@@ -443,24 +552,28 @@ object BrowserController {
     fun currentTitle(): String? = activeWebView()?.title
 
     /**
-     * Cancel the in-flight tool dispatch (if any) and clear the single-task timer. Wired
+     * Cancel the in-flight tool dispatch (if any) and clear the active task window. Wired
      * to the Activity's "Stop AI" kebab item; the cancelled coroutine surfaces as a normal
      * CancellationException inside the tool's withTimeoutOrNull and the LLM gets a clean
      * envelope instead of a stack trace.
      */
     fun stopCurrentTask() {
-        pendingTaskJob?.cancel()
-        pendingTaskJob = null
+        val jobToCancel = synchronized(pendingTaskJobLock) {
+            pendingTaskJob.also { pendingTaskJob = null }
+        }
+        jobToCancel?.cancel()
         currentTaskStartedAt = null
         _taskActive.value = false
         recordAction(BrowserAiActionKind.STOPPED)
     }
 
     /**
-     * Start (or refresh) the single-task window. browser_open calls this on every successful
-     * navigation; once a task starts, every browser_* call after the window expires gets
-     * [taskTimeoutEnvelope] until browser_done fires (which clears the timer). The window
-     * length is [singleTaskTimeoutMs] — user-configurable in Settings → Browser.
+     * Start (or refresh) the active task window. browser_open / browser_new_tab call this on
+     * every successful navigation, which also refreshes the owner's activity timestamp.
+     * browser_done clears the window so another conversation can take over immediately.
+     *
+     * Tasks have no total duration cap while active: the configured [singleTaskTimeoutMs]
+     * only bounds how long an idle owner keeps the slot / pooled session.
      *
      * **Task scoping.** Only a genuinely NEW task (no window currently in flight) clears the
      * action trail + step counter — a mid-task re-arm (e.g. the model calling browser_open
@@ -468,22 +581,57 @@ object BrowserController {
      * watching.
      */
     fun startTaskWindow() {
-        if (currentTaskStartedAt == null) {
-            resetActionTrail()
+        synchronized(bindLock) {
+            if (currentTaskStartedAt == null) {
+                resetActionTrail()
+            }
+            currentTaskStartedAt = System.currentTimeMillis()
+            _taskActive.value = true
+            (mode as? Mode.Headless)?.callerConvId?.let {
+                HeadlessBrowserSessionPool.markUsed(it)
+            }
         }
-        currentTaskStartedAt = System.currentTimeMillis()
-        _taskActive.value = true
     }
 
     /** browser_done clears the task window (and stops the in-flight job log). The action trail is left intact — the DONE entry [recordAction] adds stays visible as the stripe's headline. */
     fun clearTaskWindow() {
+        synchronized(bindLock) {
+            clearTaskWindowLocked()
+        }
+    }
+
+    private fun clearTaskWindowLocked() {
         currentTaskStartedAt = null
         _taskActive.value = false
+        // Anchor the idle-reuse window at task completion; the browser session remains usable
+        // for follow-up turns until the configured timeout and is then released by the pool sweeper.
+        (mode as? Mode.Headless)?.callerConvId?.let { HeadlessBrowserSessionPool.markUsed(it) }
+    }
+
+    /**
+     * Atomically records a DONE action and clears the task window only if [callerConvId] is
+     * allowed to finish the active browser task: the exact headless owner, or a
+     * foreground/idle controller (legacy / visual browser paths with no headless owner).
+     * Returns false (and mutates nothing) for a non-owner or an unknown caller while a
+     * headless owner is bound, preventing one conversation from ending another's task,
+     * polluting its action trail, or freeing its exclusive headless slot.
+     */
+    fun finishTaskForConversation(callerConvId: String?, summary: String?): Boolean {
+        synchronized(bindLock) {
+            val current = mode
+            if (current is Mode.Headless && (callerConvId == null || callerConvId != current.callerConvId)) {
+                return false
+            }
+            recordAction(BrowserAiActionKind.DONE, summary)
+            clearTaskWindowLocked()
+            return true
+        }
     }
 
     /**
      * Tasks have no artificial total duration cap; individual browser tool calls retain their
-     * per-tool timeout to avoid hung WebView operations.
+     * per-tool timeout to avoid hung WebView operations. Idle takeover is enforced separately
+     * by the headless slot arbitration in [bindHeadless] / [canBindHeadless].
      */
     fun isWithinTaskWindow(): Boolean = true
 
@@ -509,15 +657,45 @@ object BrowserController {
         Mode.Idle -> null
     }
 
+    /**
+     * JVM-test seam: binds a headless owner without constructing a real WebView. Production
+     * binds use [bindHeadless] and always carry a live WebView.
+     */
+    internal fun bindHeadlessForTest(callerConvId: String): Boolean =
+        bindHeadlessInternal(callerConvId, null)
+
+    /** JVM-test seam: installs a foreground binding without constructing a real WebView. */
+    internal fun bindForegroundForTest() {
+        synchronized(bindLock) {
+            mode = Mode.Foreground(WeakReference<WebView>(null))
+        }
+    }
+
+    /** JVM-test seam: clears mode, task window and action trail. */
+    internal fun resetForTest() {
+        synchronized(bindLock) {
+            mode = Mode.Idle
+            currentTaskStartedAt = null
+            _taskActive.value = false
+            headlessDispatches.clearAll()
+            resetActionTrail()
+            bindDeferred = CompletableDeferred()
+        }
+    }
+
     fun notOpenEnvelope(): JsonObject = buildJsonObject {
         put("error", "browser_not_open")
         put("recovery", "Call browser_open with a URL to launch the browser before invoking this tool.")
     }
 
-    /** Returned when the 5-min single-task window has elapsed without a browser_done call. */
+    /**
+     * Returned when a browser tool is invoked after its task/session is no longer active.
+     * Tasks themselves have no fixed duration cap; the recovery points the model at starting
+     * a fresh task rather than claiming a hard 5-minute limit.
+     */
     fun taskTimeoutEnvelope(): JsonObject = buildJsonObject {
         put("error", "browser_task_timeout")
-        put("recovery", "Call browser_done with a summary; the per-task 5-minute cap has been reached.")
+        put("recovery", "Call browser_done with a summary, then browser_open to start a new browser task.")
     }
 
     /**
@@ -531,14 +709,33 @@ object BrowserController {
     }
 
     /**
-     * Returned when a headless browser_open lands while a DIFFERENT conversation already
-     * holds the (single, global) controller binding. The controller can drive one WebView at
-     * a time; binding a second concurrently would clobber the first conversation's session,
-     * so the second is rejected here instead.
+     * Returned when a headless browser_open lands while a DIFFERENT conversation is still
+     * actively using the (single, global) controller binding. The controller can drive one
+     * WebView at a time; binding a second concurrently would clobber the first conversation's
+     * session, so the second is rejected here instead. The slot frees when the owner calls
+     * browser_done, releases its session, or stays idle longer than the configured timeout.
      */
     fun bindBusyEnvelope(): JsonObject = buildJsonObject {
         put("error", "browser_busy")
-        put("recovery", "Another conversation is currently driving the browser. Wait for it to finish (it calls browser_done), then retry browser_open.")
+        put(
+            "recovery",
+            "Another conversation is actively using the browser. Wait for it to call browser_done " +
+                "or become idle for the configured task timeout, then retry browser_open.",
+        )
+    }
+
+    /**
+     * Returned when a tool call names a conversation that has a live headless session but the
+     * controller is currently bound to a different conversation (or a different active tab).
+     * Refusing here prevents cross-conversation browsing / cookie reads.
+     */
+    fun sessionMismatchEnvelope(): JsonObject = buildJsonObject {
+        put("error", "browser_session_mismatch")
+        put(
+            "recovery",
+            "This conversation does not currently own the active browser session. " +
+                "Call browser_open to re-bind the browser for this conversation.",
+        )
     }
 }
 
@@ -554,7 +751,7 @@ data class BrowserSessionUiState(
     val hasLiveTabs: Boolean get() = tabs.isNotEmpty() && conversationId != null
 
     fun isVisibleForConversation(convId: String): Boolean =
-        hasLiveTabs && (conversationId == convId || conversationId == "app-direct")
+        hasLiveTabs && conversationId == convId
 
     companion object {
         val EMPTY = BrowserSessionUiState()
@@ -587,10 +784,9 @@ object BrowserControllerHandle {
 
     /**
      * Runs [block] with a [WithControllerScope] if a WebView is bound; otherwise returns
-     * the standard browser_not_open envelope. The 5-minute single-task cap is enforced up
-     * front — browser_open re-arms it via [BrowserController.startTaskWindow] and
-     * browser_done clears it via [BrowserController.clearTaskWindow] (both routed through
-     * tool factories, so they remain reachable inside the cap).
+     * the standard browser_not_open envelope. Headless tasks have no fixed total duration
+     * cap (individual tool calls still enforce per-tool timeouts); each dispatch marks the
+     * owning conversation active so another conversation cannot take over mid-call.
      *
      * The block runs on [Dispatchers.Main]. WebView APIs are main-thread-only and will
      * throw `WebViewMethodCalledOnWrongThreadViolation` from any other dispatcher, so
@@ -602,14 +798,104 @@ object BrowserControllerHandle {
      * suspend on a `CompletableDeferred`, so they stay non-blocking even from main.
      */
     suspend fun withController(
+        callerConvId: String? = null,
         block: suspend WithControllerScope.() -> JsonObject,
     ): JsonObject {
+        if (callerConvId != null) {
+            // Strict multi-session isolation: a tool may only drive the exact headless
+            // session belonging to its caller conversation, and only while the controller
+            // slot is actually bound to that conversation + active tab WebView.
+            val session = HeadlessBrowserSessionPool.getIfPresent(callerConvId)
+                ?: return BrowserController.notOpenEnvelope()
+            val sessionWebView = session.activeWebView()
+                ?: return BrowserController.notOpenEnvelope()
+            if (!BrowserController.beginHeadlessDispatch(callerConvId, sessionWebView)) {
+                return BrowserController.sessionMismatchEnvelope()
+            }
+            try {
+                if (!BrowserController.isWithinTaskWindow()) {
+                    return BrowserController.taskTimeoutEnvelope()
+                }
+                return withContext(Dispatchers.Main) {
+                    WithControllerScope(BrowserController, sessionWebView).block()
+                }
+            } finally {
+                BrowserController.endHeadlessDispatch(callerConvId)
+            }
+        }
+        // Legacy / foreground path (tests and tools invoked without a conversation
+        // context): operate the global active WebView.
         val wv = BrowserController.activeWebView() ?: return BrowserController.notOpenEnvelope()
         if (!BrowserController.isWithinTaskWindow()) {
             return BrowserController.taskTimeoutEnvelope()
         }
         return withContext(Dispatchers.Main) {
             WithControllerScope(BrowserController, wv).block()
+        }
+    }
+}
+
+/**
+ * Pure decision rule for the single headless controller slot. Returns true when a bind from
+ * [callerConvId] must be rejected because a different conversation still actively owns it.
+ *
+ * The owner is considered active while:
+ *  - its pooled session still exists, and
+ *  - a tool dispatch is in flight, OR its task window has not been cleared
+ *    (`browser_done` / stop) and its last activity is within [idleTimeoutMs].
+ *
+ * A task has no total duration cap: an owner that started long ago but is still active keeps
+ * the slot. An idle owner, released/evicted session, or finished task frees it for takeover.
+ */
+internal fun isHeadlessSlotBlockedByOwner(
+    ownerConvId: String,
+    callerConvId: String,
+    ownerTaskStartedAtMs: Long?,
+    ownerLastActivityAtMs: Long?,
+    ownerSessionExists: Boolean,
+    ownerDispatchInFlight: Boolean,
+    nowMs: Long,
+    idleTimeoutMs: Long,
+): Boolean {
+    if (ownerConvId == callerConvId) return false
+    if (!ownerSessionExists) return false
+    if (ownerDispatchInFlight) return true
+    if (ownerTaskStartedAtMs == null) return false
+    val lastActivity = ownerLastActivityAtMs ?: ownerTaskStartedAtMs
+    return (nowMs - lastActivity) <= idleTimeoutMs
+}
+
+/** Thread-safe in-flight dispatch counter keyed by owning conversation id. */
+internal class HeadlessDispatchTracker {
+    private val lock = Any()
+    private val counts = mutableMapOf<String, Int>()
+
+    fun begin(convId: String) {
+        synchronized(lock) {
+            counts[convId] = (counts[convId] ?: 0) + 1
+        }
+    }
+
+    fun end(convId: String) {
+        synchronized(lock) {
+            val current = counts[convId] ?: return
+            if (current <= 1) counts.remove(convId) else counts[convId] = current - 1
+        }
+    }
+
+    fun isInFlight(convId: String): Boolean = synchronized(lock) {
+        (counts[convId] ?: 0) > 0
+    }
+
+    fun clear(convId: String) {
+        synchronized(lock) {
+            counts.remove(convId)
+        }
+    }
+
+    fun clearAll() {
+        synchronized(lock) {
+            counts.clear()
         }
     }
 }

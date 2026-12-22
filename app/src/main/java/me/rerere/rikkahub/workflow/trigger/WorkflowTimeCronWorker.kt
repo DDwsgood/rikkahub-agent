@@ -40,6 +40,13 @@ class WorkflowTimeCronWorker(
         val workflowId = inputData.getString(TimeCronTriggerFamily.KEY_WORKFLOW_ID)
             ?: return Result.failure()
 
+        // Defer fires until startup restore/recovery/migration/orphan sweep + workflow registry
+        // registration finishes; fail closed via retry if startup failed.
+        if (!me.rerere.rikkahub.awaitBackgroundStartupReady()) {
+            Log.w(TAG, "time_cron worker waiting for startup readiness; retrying for $workflowId")
+            return Result.retry()
+        }
+
         return try {
             val kindKey = TimeCronTriggerFamily.KEY_PERIODIC_V1
             val requestIsPeriodic = if (inputData.hasKeyWithValueOfType(kindKey, Boolean::class.javaObjectType)) {

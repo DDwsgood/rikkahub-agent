@@ -6,6 +6,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -46,6 +47,12 @@ fun subagentProfileListTool(settingsStore: SettingsStore): Tool = Tool(
                         }
                         p.defaultTimeoutSeconds?.let { put("default_timeout_seconds", it) }
                         p.defaultMaxTrips?.let { put("default_max_trips", it) }
+                        put("capability_packs", buildJsonArray {
+                            p.capabilityPacks.orEmpty().map { it.wire }.sorted().forEach { add(JsonPrimitive(it)) }
+                        })
+                        p.modelTier?.let { put("model_tier", it.wire) }
+                        p.workspaceCwd?.let { put("workspace_cwd", it) }
+                        put("presentation_mode", p.presentationMode.wire)
                         put("system_prompt", p.systemPrompt)
                     })
                 }
@@ -69,6 +76,25 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
                 put("enabled", buildJsonObject { put("type", "boolean"); put("description", "Whether this profile is active for dispatch (default true)") })
                 put("default_timeout_seconds", buildJsonObject { put("type", "integer"); put("description", "Optional default timeout in seconds (>=10)") })
                 put("default_max_trips", buildJsonObject { put("type", "integer"); put("description", "Optional default max trips (1..30)") })
+                put("capability_packs", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject {
+                        put("type", "string")
+                        put("enum", buildJsonArray {
+                            me.rerere.rikkahub.data.bot.CapabilityPack.entries.forEach { add(JsonPrimitive(it.wire)) }
+                        })
+                    })
+                    put("description", "Replace template capability packs (workspace/browser_interact/phone_daily/screen_auto/privacy_external).")
+                })
+                put("model_tier", buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray { add(JsonPrimitive("fast")); add(JsonPrimitive("balanced")); add(JsonPrimitive("deep")); add(JsonPrimitive("custom")) })
+                })
+                put("workspace_cwd", buildJsonObject { put("type", "string"); put("description", "Optional default /workspace cwd; empty string clears") })
+                put("presentation_mode", buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray { add(JsonPrimitive("internal_report")); add(JsonPrimitive("direct_deliverable")) })
+                })
             },
             required = listOf("name"),
         )
@@ -147,6 +173,29 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
                 found.id
             }
 
+            val parsedPacks: Set<me.rerere.rikkahub.data.bot.CapabilityPack>? =
+                (obj["capability_packs"] as? kotlinx.serialization.json.JsonArray)?.let { arr ->
+                    val parsed = linkedSetOf<me.rerere.rikkahub.data.bot.CapabilityPack>()
+                    val unknown = mutableListOf<String>()
+                    arr.forEach { el ->
+                        val raw = el.jsonPrimitive.contentOrNull?.trim().orEmpty()
+                        if (raw.isEmpty()) return@forEach
+                        val pack = me.rerere.rikkahub.data.bot.CapabilityPack.fromWire(raw)
+                        if (pack != null) parsed += pack else unknown += raw
+                    }
+                    if (unknown.isNotEmpty()) {
+                        errorCode = "invalid_capability_pack"
+                        errorDetail = "Unknown capability packs: ${unknown.joinToString(", ")}"
+                        return@update latest
+                    }
+                    parsed
+                }
+            val parsedTier: me.rerere.rikkahub.data.bot.ModelTier? =
+                obj["model_tier"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { me.rerere.rikkahub.data.bot.ModelTier.fromWire(it) }
+            val parsedPresentation: me.rerere.rikkahub.data.bot.TaskPresentationMode? =
+                obj["presentation_mode"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { me.rerere.rikkahub.data.bot.TaskPresentationMode.fromWire(it) }
             val target = SubAgentProfile(
                 id = existing?.id ?: parsedId ?: Uuid.random(),
                 name = name,
@@ -165,10 +214,15 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
                 } else {
                     existing?.defaultMaxTrips
                 },
-                capabilityPacks = existing?.capabilityPacks ?: setOf(me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE),
-                modelTier = existing?.modelTier ?: me.rerere.rikkahub.data.bot.ModelTier.BALANCED,
-                workspaceCwd = existing?.workspaceCwd,
-                presentationMode = existing?.presentationMode ?: me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT,
+                capabilityPacks = parsedPacks ?: existing?.capabilityPacks ?: setOf(me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE),
+                modelTier = parsedTier ?: existing?.modelTier ?: me.rerere.rikkahub.data.bot.ModelTier.BALANCED,
+                workspaceCwd = if (obj.containsKey("workspace_cwd")) {
+                    obj["workspace_cwd"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    existing?.workspaceCwd
+                },
+                presentationMode = parsedPresentation ?: existing?.presentationMode
+                    ?: me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT,
             )
             savedProfile = target
             wasUpdated = existing != null

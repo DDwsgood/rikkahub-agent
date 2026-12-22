@@ -41,8 +41,20 @@ class FakeAgentRunDao : AgentRunDao {
 
     override suspend fun findStranded(beforeMs: Long): List<AgentRun> =
         rows.values.filter {
-            AgentRunStatus.fromName(it.status) in AgentRunStatus.IN_FLIGHT && it.updatedAtMs < beforeMs
+            AgentRunStatus.fromName(it.status) in AgentRunStatus.IN_FLIGHT &&
+                (it.heartbeatAtMs ?: it.updatedAtMs) < beforeMs
         }
+
+    override suspend fun touchHeartbeat(id: String, nowMs: Long): Int {
+        val existing = rows[id] ?: return 0
+        if (AgentRunStatus.fromName(existing.status).isTerminal) return 0
+        rows[id] = existing.copy(
+            heartbeatAtMs = nowMs,
+            updatedAtMs = maxOf(existing.updatedAtMs, nowMs),
+        )
+        publish()
+        return 1
+    }
 
     override suspend fun findInFlight(): List<AgentRun> =
         rows.values.filter { AgentRunStatus.fromName(it.status) in AgentRunStatus.IN_FLIGHT }

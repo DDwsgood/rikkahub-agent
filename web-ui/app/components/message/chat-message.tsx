@@ -30,6 +30,7 @@ import type {
 
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { convertMessageToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
+import { accumulateUsage } from "~/lib/token-usage";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import {
@@ -134,13 +135,14 @@ function getDurationMs(createdAt: string, finishedAt?: string | null): number | 
 }
 
 function getNerdStats(
-  usage: TokenUsage,
+  requestUsage: TokenUsage,
   createdAt: string,
   finishedAt: string | null | undefined,
   t: TFunction,
   locale: string,
 ) {
   const stats: Array<{ key: string; icon: React.ReactNode; label: string }> = [];
+  const usage = accumulateUsage(requestUsage);
 
   stats.push({
     key: "prompt",

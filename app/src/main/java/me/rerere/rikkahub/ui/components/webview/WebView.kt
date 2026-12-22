@@ -23,8 +23,74 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import java.io.ByteArrayInputStream
+import java.net.URI
 
 private const val TAG = "WebView"
+
+/**
+ * Security flags enforced on sandboxed preview WebViews (Markdown preview, fullscreen
+ * interactive cards, HTML/SVG code previews). Kept as pure data so JVM tests can assert
+ * the sandbox invariant without constructing an Android WebView.
+ */
+data class SandboxWebViewFlags(
+    val javaScriptEnabled: Boolean = true,
+    val domStorageEnabled: Boolean = false,
+    val allowFileAccess: Boolean = false,
+    val allowContentAccess: Boolean = false,
+    val allowFileAccessFromFileURLs: Boolean = false,
+    val allowUniversalAccessFromFileURLs: Boolean = false,
+    val blockNetworkLoads: Boolean = true,
+    val javaScriptCanOpenWindowsAutomatically: Boolean = false,
+    val supportMultipleWindows: Boolean = false,
+) {
+    fun applyTo(settings: WebSettings) {
+        settings.javaScriptEnabled = javaScriptEnabled
+        settings.domStorageEnabled = domStorageEnabled
+        settings.allowFileAccess = allowFileAccess
+        settings.allowContentAccess = allowContentAccess
+        @Suppress("DEPRECATION")
+        settings.allowFileAccessFromFileURLs = allowFileAccessFromFileURLs
+        @Suppress("DEPRECATION")
+        settings.allowUniversalAccessFromFileURLs = allowUniversalAccessFromFileURLs
+        settings.blockNetworkLoads = blockNetworkLoads
+        settings.javaScriptCanOpenWindowsAutomatically = javaScriptCanOpenWindowsAutomatically
+        settings.setSupportMultipleWindows(supportMultipleWindows)
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+    }
+
+    companion object {
+        fun forPreview(javaScriptEnabled: Boolean = true): SandboxWebViewFlags =
+            SandboxWebViewFlags(javaScriptEnabled = javaScriptEnabled)
+    }
+}
+
+/**
+ * Request/navigation policy for a sandboxed preview WebView. Only the app's virtual asset
+ * origin (intercepted locally from `assets/`) is allowed; every other request — network,
+ * file, content, etc. — is blocked and all top-level navigations are suppressed.
+ */
+internal object WebViewSandboxPolicy {
+    private const val LOCAL_ASSET_HOST = "rikkahub.local"
+    private const val LOCAL_ASSET_PATH_PREFIX = "/assets/"
+
+    fun isAllowedLocalAssetUrl(url: String?): Boolean {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return false
+        if (uri.scheme?.equals("https", ignoreCase = true) != true) return false
+        if (uri.host?.equals(LOCAL_ASSET_HOST, ignoreCase = true) != true) return false
+        val path = uri.path ?: return false
+        return path.startsWith(LOCAL_ASSET_PATH_PREFIX) && !path.contains("..")
+    }
+
+    fun shouldBlockNavigation(@Suppress("UNUSED_PARAMETER") targetUrl: String?): Boolean = true
+
+    fun shouldBlockRequest(url: String?): Boolean = !isAllowedLocalAssetUrl(url)
+}
+
+internal fun previewWebViewSandboxFlags(javaScriptEnabled: Boolean = true): SandboxWebViewFlags =
+    SandboxWebViewFlags.forPreview(javaScriptEnabled = javaScriptEnabled)
 
 internal class MyWebChromeClient(private val state: WebViewState) : WebChromeClient() {
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -48,13 +114,42 @@ internal class MyWebChromeClient(private val state: WebViewState) : WebChromeCli
     }
 }
 
+private fun blockedSandboxResponse(): WebResourceResponse = WebResourceResponse(
+    "text/plain",
+    "UTF-8",
+    403,
+    "Forbidden",
+    emptyMap(),
+    ByteArrayInputStream(ByteArray(0)),
+)
+
 internal class MyWebViewClient(private val state: WebViewState) : WebViewClient() {
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
-        return WebViewLocalAssets.intercept(view.context.applicationContext, request.url)
-            ?: super.shouldInterceptRequest(view, request)
+        if (state.sandbox != null && WebViewSandboxPolicy.shouldBlockRequest(request.url?.toString())) {
+            return blockedSandboxResponse()
+        }
+        val localResponse = WebViewLocalAssets.intercept(view.context.applicationContext, request.url)
+        if (localResponse != null) return localResponse
+        if (state.sandbox != null) return blockedSandboxResponse()
+        return super.shouldInterceptRequest(view, request)
+    }
+
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        if (state.sandbox != null && WebViewSandboxPolicy.shouldBlockNavigation(request?.url?.toString())) {
+            return true
+        }
+        return super.shouldOverrideUrlLoading(view, request)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+        if (state.sandbox != null && WebViewSandboxPolicy.shouldBlockNavigation(url)) {
+            return true
+        }
+        return super.shouldOverrideUrlLoading(view, url)
     }
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -122,17 +217,27 @@ fun WebView(
 
                     onCreated(this)
 
-                    settings.javaScriptEnabled = true // Enable JavaScript
-                    settings.domStorageEnabled = true
-                    settings.allowContentAccess = true
-                    settings.apply(state.settings)
+                    val sandbox = state.sandbox
+                    if (sandbox != null) {
+                        // Caller zoom/viewport settings first, then enforce sandbox flags
+                        // last so a preview caller can never weaken the sandbox.
+                        settings.apply(state.settings)
+                        sandbox.applyTo(settings)
+                    } else {
+                        settings.javaScriptEnabled = true // Enable JavaScript
+                        settings.domStorageEnabled = true
+                        settings.allowContentAccess = true
+                        settings.apply(state.settings)
+                    }
 
                     // Use the created clients
                     this.webChromeClient = webChromeClient
                     this.webViewClient = webViewClient
 
-                    state.interfaces.forEach { (name, obj) ->
-                        addJavascriptInterface(obj, name)
+                    if (sandbox == null) {
+                        state.interfaces.forEach { (name, obj) ->
+                            addJavascriptInterface(obj, name)
+                        }
                     }
                 }
             },
@@ -150,16 +255,24 @@ fun WebView(
             },
             update = { webView ->
                 state.webView = webView
-                state.interfaces.forEach { (name, obj) ->
-                    webView.addJavascriptInterface(obj, name)
+                val sandbox = state.sandbox
+                if (sandbox == null) {
+                    state.interfaces.forEach { (name, obj) ->
+                        webView.addJavascriptInterface(obj, name)
+                    }
                 }
                 Log.d(TAG, "AndroidView: Updating WebView")
                 // Ensure clients are updated if state changes (though unlikely here)
                 // webView.webChromeClient = webChromeClient
                 // webView.webViewClient = webViewClient
 
-                // Update settings that might change
-                webView.settings.javaScriptEnabled = state.javaScriptEnabled
+                // Update settings that might change. Sandboxed previews are re-enforced on
+                // every update so no JS bridge or weakened flag can leak in later.
+                if (sandbox != null) {
+                    sandbox.applyTo(webView.settings)
+                } else {
+                    webView.settings.javaScriptEnabled = state.javaScriptEnabled
+                }
 
                 when (val content = state.content) {
                     is WebContent.Url -> {
@@ -228,7 +341,8 @@ sealed class WebContent {
 class WebViewState(
     initialContent: WebContent = WebContent.NavigatorOnly,
     val interfaces: Map<String, Any> = emptyMap(),
-    val settings: WebSettings.() -> Unit = {}
+    val settings: WebSettings.() -> Unit = {},
+    val sandbox: SandboxWebViewFlags? = null,
 ) {
     // --- Content State ---
     var content: WebContent by mutableStateOf(initialContent)
@@ -332,11 +446,13 @@ fun rememberWebViewState(
     additionalHttpHeaders: Map<String, String> = emptyMap(),
     interfaces: Map<String, Any> = emptyMap(),
     settings: WebSettings.() -> Unit = {},
-) = remember(url, additionalHttpHeaders) { // Use keys for better recomposition control
+    sandbox: SandboxWebViewFlags? = null,
+) = remember(url, additionalHttpHeaders, sandbox) { // Use keys for better recomposition control
     WebViewState(
         initialContent = WebContent.Url(url, additionalHttpHeaders),
         interfaces = interfaces,
-        settings = settings
+        settings = settings,
+        sandbox = sandbox,
     )
 }
 
@@ -349,10 +465,12 @@ fun rememberWebViewState(
     historyUrl: String? = null,
     interfaces: Map<String, Any> = emptyMap(),
     settings: WebSettings.() -> Unit = {},
-) = remember(data, baseUrl, encoding, mimeType, historyUrl) { // Use keys
+    sandbox: SandboxWebViewFlags? = null,
+) = remember(data, baseUrl, encoding, mimeType, historyUrl, sandbox) { // Use keys
     WebViewState(
         initialContent = WebContent.Data(data, baseUrl, encoding, mimeType, historyUrl),
         interfaces = interfaces,
-        settings = settings
+        settings = settings,
+        sandbox = sandbox,
     )
 }

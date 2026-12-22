@@ -40,7 +40,8 @@ class CronBootReceiver : BroadcastReceiver() {
             val kind = intent.getStringExtra(CronReconcileWorker.KEY_KIND)
                 ?: CronReconcileWorker.KIND_BOOT
             val attempt = intent.getIntExtra(CronAlarmRetry.KEY_RETRY_ATTEMPT, 0)
-            enqueueReconcile(context, kind, attempt)
+            val packageReplaced = intent.getBooleanExtra(CronReconcileWorker.KEY_PACKAGE_REPLACED, false)
+            enqueueReconcile(context, kind, attempt, packageReplaced)
             return
         }
 
@@ -49,8 +50,9 @@ class CronBootReceiver : BroadcastReceiver() {
         // SharedPreferences/DataStore/Room), so direct-boot delivery would crash. All
         // reconcile work needs that storage anyway — BOOT_COMPLETED (post-unlock) is the
         // safe boundary and re-arms alarms within ~10s of unlock.
+        val isPackageReplaced = action == Intent.ACTION_MY_PACKAGE_REPLACED
         val isBootLike = action == Intent.ACTION_BOOT_COMPLETED ||
-            action == Intent.ACTION_MY_PACKAGE_REPLACED ||
+            isPackageReplaced ||
             action == "android.intent.action.QUICKBOOT_POWERON"
         val isClockChange = action == Intent.ACTION_TIME_CHANGED ||
             action == Intent.ACTION_TIMEZONE_CHANGED
@@ -63,10 +65,15 @@ class CronBootReceiver : BroadcastReceiver() {
             isClockChange -> CronReconcileWorker.KIND_TIME
             else -> CronReconcileWorker.KIND_PERMISSION
         }
-        enqueueReconcile(context, kind, attempt = 0)
+        enqueueReconcile(context, kind, attempt = 0, packageReplaced = isPackageReplaced)
     }
 
-    private fun enqueueReconcile(context: Context, kind: String, attempt: Int) {
+    private fun enqueueReconcile(
+        context: Context,
+        kind: String,
+        attempt: Int,
+        packageReplaced: Boolean = false,
+    ) {
         // Direct-boot safe: only re-arm the daily keep-alive alarm if it was already armed before
         // reboot. The expedited CronReconcileWorker enqueued right below coordinates both daily
         // keep-alive and periodic reconcile under CronJobScheduler.syncGlobalBackgroundInfrastructure().
@@ -81,6 +88,7 @@ class CronBootReceiver : BroadcastReceiver() {
         val request = OneTimeWorkRequestBuilder<CronReconcileWorker>()
             .setInputData(Data.Builder()
                 .putString(CronReconcileWorker.KEY_KIND, kind)
+                .putBoolean(CronReconcileWorker.KEY_PACKAGE_REPLACED, packageReplaced)
                 .build())
             // Reconciliation over many jobs can exceed WorkManager's ~10-minute execution
             // limit, so expedite it (the worker has getForegroundInfo); quota exhaustion
@@ -100,7 +108,7 @@ class CronBootReceiver : BroadcastReceiver() {
             // WorkManager isn't available — persist a durable retry so the event isn't
             // lost, then finish.
             Log.e(TAG, "Unable to enqueue cron reconciliation (kind=$kind)", t)
-            CronBootRetry.arm(context, kind, attempt)
+            CronBootRetry.arm(context, kind, attempt, packageReplaced)
             pendingResult.finish()
             return
         }
@@ -109,7 +117,7 @@ class CronBootReceiver : BroadcastReceiver() {
                 val ok = runCatching { operation.result.get() }.isSuccess
                 if (!ok) {
                     Log.e(TAG, "Failed to persist cron reconciliation (kind=$kind)")
-                    CronBootRetry.arm(context, kind, attempt)
+                    CronBootRetry.arm(context, kind, attempt, packageReplaced)
                 }
                 pendingResult.finish()
             },
@@ -140,7 +148,7 @@ private object CronBootRetry {
     private const val MAX_ATTEMPTS = 5
     private const val RETRY_DELAY_MS = 60_000L
 
-    fun arm(context: Context, kind: String, attempt: Int) {
+    fun arm(context: Context, kind: String, attempt: Int, packageReplaced: Boolean = false) {
         if (attempt >= MAX_ATTEMPTS) {
             Log.e(TAG, "giving up after $attempt retries for cron reconcile (kind=$kind)")
             return
@@ -153,6 +161,7 @@ private object CronBootRetry {
                     .setAction(CronBootReceiver.ACTION_RETRY)
                     .setData(Uri.parse("rikkahub://cron-boot-retry/$kind"))
                     .putExtra(CronReconcileWorker.KEY_KIND, kind)
+                    .putExtra(CronReconcileWorker.KEY_PACKAGE_REPLACED, packageReplaced)
                     .putExtra(CronAlarmRetry.KEY_RETRY_ATTEMPT, attempt + 1)
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,

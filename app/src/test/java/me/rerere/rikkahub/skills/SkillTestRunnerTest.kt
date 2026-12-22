@@ -5,10 +5,14 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.files.SkillManager
+import me.rerere.rikkahub.data.files.readSkillBodyInRoot
 import me.rerere.rikkahub.data.model.Conversation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.io.IOException
 import kotlin.uuid.Uuid
 
@@ -17,6 +21,9 @@ import kotlin.uuid.Uuid
  * production wiring through Koin + ChatService is exercised on-device.
  */
 class SkillTestRunnerTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     private val skillBodies = mapOf(
         "happy-skill" to "---\nname: happy-skill\ndescription: returns ok\n---\n# Happy",
@@ -168,6 +175,27 @@ class SkillTestRunnerTest {
         assertEquals("read_failed", err.error)
         assertEquals("disk gone", err.detail)
         assertTrue("driver should never have been called", !driver.startCalled)
+    }
+
+    @Test
+    fun `runner reads body when display name differs from directory name`() = runBlocking {
+        val root = tmp.newFolder("skills")
+        val dir = File(root, "directory-name").apply { mkdirs() }
+        File(dir, "SKILL.md").writeText(
+            "---\nname: Display Name\ndescription: test\n---\nRUNNER_MARKER_BODY"
+        )
+        val driver = FakeDriver(harvestText = "done")
+        val runner = SkillTestRunner(
+            driver = driver,
+            skillBodyReader = { id -> readSkillBodyInRoot(root, id) },
+        )
+
+        val states = runner.runOnce("Display Name", "do something").toList()
+
+        assertEquals(2, states.size)
+        assertTrue(states[1] is SkillTestRunner.TestRunState.Done)
+        val sent = (driver.sentParts!!.first() as UIMessagePart.Text).text
+        assertTrue("expected skill body in composed message: $sent", sent.contains("RUNNER_MARKER_BODY"))
     }
 
     @Test

@@ -17,7 +17,9 @@
     },
     "errors": {
       "load_detail_failed": "加载会话详情失败",
-      "load_list_failed": "加载会话失败"
+      "load_list_failed": "加载会话失败",
+      "stream_reconnecting": "实时连接已断开，正在重新连接...",
+      "stream_disconnected": "实时更新已断开"
     },
     "empty_state": {
       "select_title": "请选择会话",

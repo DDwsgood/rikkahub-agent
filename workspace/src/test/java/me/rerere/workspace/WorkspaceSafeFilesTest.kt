@@ -8,8 +8,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributeView
 
 class WorkspaceSafeFilesTest {
 
@@ -408,6 +410,18 @@ class WorkspaceSafeFilesTest {
                 targetDisplay = "dst",
             )
         }
+
+        val einval = assertThrows(IllegalArgumentException::class.java) {
+            NativeSafeFiles.mapNativeMoveResult(
+                rc = NativeSafeFiles.ERR_EINVAL,
+                root = root,
+                dstDirSegments = listOf("ws-b", "files"),
+                dstLeaf = emojiName,
+                sourceDisplay = "src",
+                targetDisplay = "dst",
+            )
+        }
+        assertTrue(einval.message.orEmpty().contains("into itself"))
     }
 
     @Test
@@ -427,5 +441,59 @@ class WorkspaceSafeFilesTest {
         )
         assertFalse(Files.exists(File(srcDir, srcName).toPath(), LinkOption.NOFOLLOW_LINKS))
         assertEquals("unicode-ok", File(dstDir, dstName).readText())
+    }
+
+    @Test
+    fun moveNoFollowOverwriteReplacesTargetWithoutBackupLeftovers() {
+        val baseDir = tempFolder.newFolder("move_overwrite_base")
+        File(baseDir, "src.txt").writeText("new")
+        File(baseDir, "dst.txt").writeText("old")
+
+        WorkspaceSafeFiles.moveNoFollow(
+            root = baseDir,
+            sourceRelPath = "src.txt",
+            targetRelPath = "dst.txt",
+            overwrite = true,
+        )
+
+        assertFalse(Files.exists(File(baseDir, "src.txt").toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertEquals("new", File(baseDir, "dst.txt").readText())
+        assertTrue(
+            "no move backup staging entries may remain",
+            baseDir.listFiles().orEmpty().none { it.name.startsWith(".rk_move_old_") },
+        )
+    }
+
+    @Test
+    fun moveNoFollowOverwriteFailureRestoresOriginalTarget() {
+        val baseDir = tempFolder.newFolder("move_restore_base")
+        val target = File(baseDir, "target.txt").apply { writeText("original") }
+
+        assertThrows(IOException::class.java) {
+            WorkspaceSafeFiles.withPinnedDir(baseDir, emptyList()) { sds, dirPath ->
+                val leaf = dirPath.fileSystem.getPath("target.txt")
+                val attrs = sds.getFileAttributeView(
+                    leaf,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+                WorkspaceSafeFiles.replaceEntryInPinnedDir(
+                    dstSds = sds,
+                    dstDirPath = dirPath,
+                    dstName = leaf,
+                    dstAttrs = attrs,
+                    overwrite = true,
+                    targetDisplay = "target.txt",
+                ) {
+                    throw IOException("simulated renameat failure")
+                }
+            }
+        }
+
+        assertEquals("original", target.readText())
+        assertTrue(
+            "failed replacement must not leave backup staging entries",
+            baseDir.listFiles().orEmpty().none { it.name.startsWith(".rk_move_old_") },
+        )
     }
 }

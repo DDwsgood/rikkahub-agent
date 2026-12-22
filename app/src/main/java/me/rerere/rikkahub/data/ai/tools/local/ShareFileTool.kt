@@ -17,6 +17,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.files.DeliverableSourceGuard
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -25,8 +26,13 @@ import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 /**
  * Single-file share size cap. 256 MiB — covers most photos, documents, audio, and short
@@ -42,6 +48,9 @@ private const val COPY_BUFFER = 8 * 1024
 
 /** Stale share-cache invocation dirs older than this are reaped on each call. 1 hour. */
 private const val SHARE_CACHE_TTL_MS = 60L * 60 * 1000
+
+/** Total disk budget for cached share invocations (oldest evicted first). 256 MiB. */
+internal const val SHARE_CACHE_MAX_TOTAL_BYTES = 256L * 1024 * 1024
 
 /** Subdirectory under [Context.cacheDir] used for share-file staging. */
 private const val SHARE_CACHE_DIR = "share"
@@ -273,18 +282,50 @@ internal fun cleanupStaleShareCache(
     ttlMs: Long,
     nowMs: Long,
     currentInvocationDir: File,
+    maxTotalBytes: Long = SHARE_CACHE_MAX_TOTAL_BYTES,
 ): Int {
     if (!cacheRoot.isDirectory) return 0
     var removed = 0
+    val remaining = mutableListOf<File>()
     cacheRoot.listFiles()?.forEach { entry ->
         if (!entry.isDirectory) return@forEach
         if (entry.absolutePath == currentInvocationDir.absolutePath) return@forEach
         val age = nowMs - entry.lastModified()
         if (age >= ttlMs) {
-            runCatching { entry.deleteRecursively() }.onSuccess { removed++ }
+            if (WorkspaceSafeFiles.deleteRecursivelyNoFollow(entry)) removed++
+        } else {
+            remaining += entry
+        }
+    }
+    var totalBytes = remaining.sumOf { shareDirSizeNoFollow(it) }
+    if (totalBytes > maxTotalBytes) {
+        for (entry in remaining.sortedBy { it.lastModified() }) {
+            if (totalBytes <= maxTotalBytes) break
+            val size = shareDirSizeNoFollow(entry)
+            if (WorkspaceSafeFiles.deleteRecursivelyNoFollow(entry)) {
+                removed++
+                totalBytes -= size
+            }
         }
     }
     return removed
+}
+
+private fun shareDirSizeNoFollow(dir: File): Long {
+    val attrs = runCatching {
+        Files.readAttributes(dir.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    }.getOrNull() ?: return 0L
+    if (attrs.isSymbolicLink) return 0L
+    if (attrs.isRegularFile) return attrs.size()
+    if (!attrs.isDirectory) return 0L
+    return dir.listFiles()?.sumOf { shareDirSizeNoFollow(it) } ?: 0L
+}
+
+@OptIn(ExperimentalUuidApi::class)
+private fun isShareHeadless(invocationContext: ToolInvocationContext): Boolean {
+    if (invocationContext.isHeadless) return true
+    val convId = invocationContext.callerConversationId ?: return false
+    return runCatching { HeadlessConversations.isHeadless(Uuid.parse(convId)) }.getOrDefault(false)
 }
 
 // ---------- Termux path containment ----------
@@ -421,6 +462,46 @@ fun shareFileTool(
     workspaceRepository: WorkspaceRepository,
     termuxEnvironment: TermuxEnvironment,
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
+): Tool = shareFileToolWithEnvironment(
+    context = context,
+    environment = RepositoryShareFileEnvironment(workspaceRepository, termuxEnvironment),
+    invocationContext = invocationContext,
+)
+
+/**
+ * Minimal dependency seam over the two Android-backed source providers (`WorkspaceRepository`
+ * and `TermuxEnvironment`). JVM tests exercise validation/early-return paths against a fake
+ * implementation instead of allocating ghost Android objects with Unsafe.
+ */
+internal data class ShareFileWorkspace(val shellStatus: String)
+
+internal interface ShareFileEnvironment {
+    val termuxRoot: File
+    val termuxHome: File
+    suspend fun workspace(id: String): ShareFileWorkspace?
+    suspend fun workspaceFileSize(id: String, relPath: String): Long
+    suspend fun exportWorkspaceFile(id: String, relPath: String, output: OutputStream)
+}
+
+private class RepositoryShareFileEnvironment(
+    private val workspaceRepository: WorkspaceRepository,
+    private val termuxEnvironment: TermuxEnvironment,
+) : ShareFileEnvironment {
+    override val termuxRoot: File get() = termuxEnvironment.termuxRoot
+    override val termuxHome: File get() = termuxEnvironment.homeDir
+    override suspend fun workspace(id: String): ShareFileWorkspace? =
+        workspaceRepository.getById(id)?.let { ShareFileWorkspace(it.shellStatus) }
+    override suspend fun workspaceFileSize(id: String, relPath: String): Long =
+        workspaceRepository.fileSize(id, me.rerere.workspace.WorkspaceStorageArea.FILES, relPath)
+    override suspend fun exportWorkspaceFile(id: String, relPath: String, output: OutputStream) {
+        workspaceRepository.exportFile(id, me.rerere.workspace.WorkspaceStorageArea.FILES, relPath, output)
+    }
+}
+
+internal fun shareFileToolWithEnvironment(
+    context: Context,
+    environment: ShareFileEnvironment,
+    invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
 ): Tool = Tool(
     name = "share_file",
     description = """
@@ -454,7 +535,7 @@ fun shareFileTool(
     },
     execute = { input ->
         // 1. Headless guard — FIRST, before any file access or validation
-        if (invocationContext.isHeadless) {
+        if (isShareHeadless(invocationContext)) {
             return@Tool shareFileText(shareFileErr(
                 "interactive_only",
                 "share_file opens a system Sharesheet Activity that requires a foreground app context. " +
@@ -517,8 +598,7 @@ fun shareFileTool(
             // 7. Resolve source, copy into cache
             val copyResult = withContext(Dispatchers.IO) {
                 resolveAndCopyToCache(
-                    workspaceRepository = workspaceRepository,
-                    termuxEnvironment = termuxEnvironment,
+                    environment = environment,
                     invocationContext = invocationContext,
                     source = source,
                     invocationDir = invocationDir,
@@ -614,7 +694,15 @@ fun shareFileTool(
             // failure, startActivity failure). On success, the target app may still be
             // reading the URI, so the dir is left for stale cleanup on the next call.
             if (!chooserOpened) {
-                runCatching { invocationDir.deleteRecursively() }
+                val deleted = runCatching {
+                    WorkspaceSafeFiles.deleteRecursivelyNoFollow(invocationDir)
+                }.getOrDefault(false)
+                if (!deleted) {
+                    android.util.Log.w(
+                        "ShareFileTool",
+                        "Failed to clean up share cache directory: ${invocationDir.absolutePath}",
+                    )
+                }
             }
         }
     },
@@ -630,8 +718,7 @@ internal data class ShareCopyResult(
 )
 
 internal suspend fun resolveAndCopyToCache(
-    workspaceRepository: WorkspaceRepository,
-    termuxEnvironment: TermuxEnvironment,
+    environment: ShareFileEnvironment,
     invocationContext: ToolInvocationContext,
     source: ShareSource,
     invocationDir: File,
@@ -642,8 +729,8 @@ internal suspend fun resolveAndCopyToCache(
         is ShareSource.Termux -> {
             val termuxResult = resolveTermuxSharePath(
                 raw = source.rawPath,
-                termuxRoot = termuxEnvironment.termuxRoot,
-                termuxHome = termuxEnvironment.homeDir,
+                termuxRoot = environment.termuxRoot,
+                termuxHome = environment.termuxHome,
             )
             if (termuxResult.error != null) {
                 throw IOException(termuxResult.error)
@@ -653,7 +740,7 @@ internal suspend fun resolveAndCopyToCache(
                 throw IOException(v.detail)
             }
             val (trustedRoot, relPath) = DeliverableSourceGuard.resolveUnderTrustedRoot(
-                trustedRoot = termuxEnvironment.termuxRoot,
+                trustedRoot = environment.termuxRoot,
                 rawPath = termuxPath,
             ) ?: throw IOException("Path escapes Termux root or Termux root is unavailable: ${source.rawPath}")
             val leafName = relPath.substringAfterLast('/')
@@ -668,7 +755,7 @@ internal suspend fun resolveAndCopyToCache(
             if (workspaceId.isNullOrBlank()) {
                 throw IOException("No workspace is bound to the current assistant. /workspace/ paths require a bound workspace.")
             }
-            val workspace = workspaceRepository.getById(workspaceId)
+            val workspace = environment.workspace(workspaceId)
                 ?: throw IOException("Bound workspace not found: $workspaceId")
             if (workspace.shellStatus != me.rerere.workspace.WorkspaceShellStatus.READY.name) {
                 throw IOException("Bound workspace is not ready (status: ${workspace.shellStatus}). Wait for it to finish installing.")
@@ -688,11 +775,7 @@ internal suspend fun resolveAndCopyToCache(
             // Stat and export strictly within WorkspaceStorageArea.FILES (canonical containment
             // inside filesDir(root); cannot escape into linux/, /skills, /upload, or /sdcard).
             val fileSize = try {
-                workspaceRepository.fileSize(
-                    workspaceId,
-                    me.rerere.workspace.WorkspaceStorageArea.FILES,
-                    relPath,
-                )
+                environment.workspaceFileSize(workspaceId, relPath)
             } catch (e: Exception) {
                 // Never swallow coroutine cancellation
                 if (e is CancellationException) throw e
@@ -709,7 +792,7 @@ internal suspend fun resolveAndCopyToCache(
             val sanitizedName = sanitizeShareFileName(relPath.substringAfterLast('/'))
             val dest = File(invocationDir, sanitizedName)
             val bytes = streamCopyWorkspaceFile(
-                workspaceRepository, workspaceId, relPath, dest, SHARE_FILE_MAX_BYTES,
+                environment, workspaceId, relPath, dest, SHARE_FILE_MAX_BYTES,
             )
             ShareCopyResult(
                 dest,
@@ -830,7 +913,7 @@ internal fun streamCopyWithLimit(src: File, dest: File, maxBytes: Long = SHARE_F
  * into [dest]. A [CountingOutputStream] enforces [maxBytes] mid-stream.
  */
 private suspend fun streamCopyWorkspaceFile(
-    workspaceRepository: WorkspaceRepository,
+    environment: ShareFileEnvironment,
     workspaceId: String,
     relPath: String,
     dest: File,
@@ -839,9 +922,8 @@ private suspend fun streamCopyWorkspaceFile(
     val fos = java.io.FileOutputStream(dest)
     try {
         val counting = CountingOutputStream(fos, maxBytes)
-        workspaceRepository.exportFile(
+        environment.exportWorkspaceFile(
             workspaceId,
-            me.rerere.workspace.WorkspaceStorageArea.FILES,
             relPath,
             counting,
         )

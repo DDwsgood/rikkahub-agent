@@ -20,6 +20,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.storage.StorageVolumeGrantStore
+import java.net.URLDecoder
 import java.util.UUID
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
@@ -41,6 +42,23 @@ internal fun classifyAuthority(authority: String): String = when {
     authority.contains("docs.storage") || authority.contains("dropbox") ||
         authority.contains("skydrive") || authority.contains("drive") -> "cloud"
     else -> "other"
+}
+
+/**
+ * True when a persisted SAF tree URI roots at [volumeId] (the document-ID volume segment,
+ * e.g. `primary` or a removable volume UUID). Matching is exact rather than substring-based
+ * so a UUID that happens to be contained in another URI can't misreport a grant.
+ */
+internal fun isTreeGrantForVolume(uriString: String, volumeId: String): Boolean {
+    if (volumeId.isBlank()) return false
+    val treeIndex = uriString.indexOf("/tree/")
+    if (treeIndex < 0) return false
+    val encodedDocId = uriString.substring(treeIndex + "/tree/".length)
+        .substringBefore('/')
+        .substringBefore('?')
+    val decoded = runCatching { URLDecoder.decode(encodedDocId, "UTF-8") }.getOrDefault(encodedDocId)
+    val root = decoded.substringBefore(':').substringBefore('/')
+    return root.equals(volumeId, ignoreCase = true)
 }
 
 // ---------- list_storage_volumes ----------
@@ -84,10 +102,14 @@ fun listStorageVolumesTool(context: Context): Tool = Tool(
                             put("free_bytes", 0L)
                             put("total_bytes", 0L)
                         }
-                        // A volume is "granted" if any persisted tree URI is rooted under it.
-                        val uuid = vol.uuid
-                        val granted = uuid != null && grantedAuthorities.any { it.contains(uuid) }
-                        put("granted", granted)
+                        // A volume is "granted" if any persisted tree URI is rooted at it.
+                        val safVolumeId = vol.uuid?.takeIf { it.isNotBlank() }
+                            ?: if (vol.isPrimary) "primary" else dir?.name.orEmpty()
+                        val matchingGrants = grantedAuthorities.filter { uri ->
+                            isTreeGrantForVolume(uri, safVolumeId)
+                        }
+                        put("granted", matchingGrants.isNotEmpty())
+                        matchingGrants.firstOrNull()?.let { put("content_uri", it) }
                     }
                 }
             })
@@ -161,6 +183,8 @@ fun grantDirectoryAccessTool(
             return@Tool esErr("feature unavailable in headless mode")
         }
         val initialUri = input.jsonObject["initial_uri"]?.jsonPrimitive?.contentOrNull
+        val requestLabel = input.jsonObject["request_label"]?.jsonPrimitive?.contentOrNull
+            ?.trim()?.takeIf { it.isNotEmpty() }
 
         val requestId = UUID.randomUUID().toString()
         val deferred = buffer.register(requestId)
@@ -172,9 +196,21 @@ fun grantDirectoryAccessTool(
             }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
-
-        val result = withTimeoutOrNull(SAF_PICKER_TIMEOUT_MS) { deferred.await() }
+        val result = try {
+            try {
+                context.startActivity(intent)
+            } catch (t: Throwable) {
+                buffer.complete(
+                    requestId,
+                    SafPickerResult.Error("picker_launch_failed: ${t.message ?: t::class.simpleName}"),
+                )
+            }
+            withTimeoutOrNull(SAF_PICKER_TIMEOUT_MS) { deferred.await() }
+        } finally {
+            // Always drop the pending entry on timeout or coroutine cancellation; otherwise
+            // a late picker result (or the buffer entry itself) leaks forever.
+            buffer.complete(requestId, SafPickerResult.Cancelled)
+        }
         when (result) {
             is SafPickerResult.Granted -> {
                 val uri = android.net.Uri.parse(result.contentUri)
@@ -196,16 +232,14 @@ fun grantDirectoryAccessTool(
                     put("content_uri", result.contentUri)
                     put("display_name", displayName)
                     put("authority", authority)
+                    requestLabel?.let { put("request_label", it) }
                 }.toString()))
             }
             is SafPickerResult.Cancelled -> listOf(UIMessagePart.Text(buildJsonObject {
                 put("granted", false)
             }.toString()))
             is SafPickerResult.Error -> esErr(result.message)
-            null -> {
-                buffer.complete(requestId, SafPickerResult.Cancelled)
-                listOf(UIMessagePart.Text(buildJsonObject { put("granted", false) }.toString()))
-            }
+            null -> listOf(UIMessagePart.Text(buildJsonObject { put("granted", false) }.toString()))
         }
     },
 )

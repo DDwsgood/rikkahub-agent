@@ -12,6 +12,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
@@ -31,6 +32,10 @@ import me.rerere.search.SearchServiceOptions
  */
 @Serializable
 data class WebSettingsDto(
+    val botModeMigrated: Boolean,
+    val enabledCapabilityPacks: List<String>,
+    val fastModelId: String,
+    val deepModelId: String?,
     val dynamicColor: Boolean,
     val themeId: String,
     val developerMode: Boolean,
@@ -156,17 +161,25 @@ data class WebSearchServiceDto(
 )
 
 fun Settings.toWebSettingsDto(): WebSettingsDto = WebSettingsDto(
+    botModeMigrated = botModeMigrated,
+    enabledCapabilityPacks = enabledCapabilityPacks.map { it.wire }.sorted(),
+    fastModelId = fastModelId.toString(),
+    deepModelId = deepModelId?.toString(),
     dynamicColor = dynamicColor,
     themeId = themeId,
     developerMode = developerMode,
     displaySetting = displaySetting.toWebDto(),
     favoriteModels = favoriteModels.map { it.toString() },
     chatModelId = chatModelId.toString(),
-    assistantId = assistantId.toString(),
+    // Single-Bot invariant: Web clients always target the pinned Main Bot assistant row,
+    // never the drifting legacy `settings.assistantId` pointer or deprecated assistants.
+    assistantId = DEFAULT_ASSISTANT_ID.toString(),
     webServerJwtEnabled = webServerJwtEnabled,
     providers = providers.map { it.toWebDto() },
-    assistants = assistants.map { it.toWebDto() },
-    assistantTags = assistantTags,
+    assistants = assistants
+        .filter { it.id == DEFAULT_ASSISTANT_ID }
+        .map { it.toWebDto() },
+    assistantTags = emptyList(),
     modeInjections = modeInjections.map { it.toWebDto() },
     lorebooks = lorebooks.map { it.toWebDto() },
     mcpServers = mcpServers.map { it.toWebDto() },

@@ -16,6 +16,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.BottomAppBar
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -111,12 +112,29 @@ fun LoggingPaging(vm: DeveloperVM) {
         items(logs) { log ->
             when (log) {
                 is AILogging.Generation -> {
-                    Card {
+                    Card(modifier = Modifier.fillMaxWidth()) {
                         Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-
+                            Text(
+                                text = stringResource(R.string.developer_page_log_provider),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            Text(
+                                text = "${log.params.model} · ${log.messages.size} messages · stream=${log.stream}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (log.messages.isNotEmpty()) {
+                                val last = log.messages.last()
+                                Text(
+                                    text = "${last.role}: ${last.toText().take(160)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 3,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }

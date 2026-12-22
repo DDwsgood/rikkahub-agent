@@ -1,80 +1,109 @@
 package me.rerere.workspace
 
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.nio.ByteBuffer
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributeView
+import java.util.UUID
 
 class RootfsPatcher {
-    fun patch(
-        linuxDir: File,
-        options: RootfsPatchOptions = RootfsPatchOptions(),
-    ) {
-        val etcDir = File(linuxDir, "etc")
-        if (!etcDir.isDirectory) return
-
-        // Always ensure /tmp, /var/tmp, /root exist even when the patch marker matches
-        // (e.g. after startup temp cleanup or interrupted runs).
-        ensureTempDirs(linuxDir)
-
-        // 幂等短路: 同一组 options 已 patch 过就跳过整个流程(每次 executeCommand /
-        // startBackground / startManagedProcess 都会调 patch, 读 /proc/self/status
-        // 加若干文件读写在进程启动热路径上是浪费)。签名写入标记文件, options
-        // 变化(不同 nameserver/hostname/locale/groupIds)会失配并重新 patch;
-        // rootfs 被外部改动需要重 patch 时, 安装/重装路径会重新解压, 标记随之消失。
-        val marker = File(etcDir, MARKER_FILE)
-        val signature = options.signature()
-        if (runCatching { marker.isFile && marker.readText().trim() == signature }
-                .getOrDefault(false)
-        ) {
-            return
+    fun patch(linuxDir: File, options: RootfsPatchOptions = RootfsPatchOptions()) = synchronized(patchLock) {
+        if (!File(linuxDir, "etc").isDirectory) return@synchronized
+        // PRoot runs under the app UID. Never chmod a guest-controlled pathname.
+        for (path in listOf("tmp", "var/tmp", "root")) {
+            WorkspaceSafeFiles.withPinnedDir(linuxDir, path.split('/'), createMissing = true) { _, _ -> }
         }
+        val signature = options.signature()
+        if (readConfig(linuxDir, MARKER_FILE)?.trim() == signature) return@synchronized
+        ensureRootfsDns(linuxDir, options.nameservers)
+        ensureAlpineCommunityRepo(linuxDir)
+        ensureHosts(linuxDir, options.hostname)
+        ensureHostname(linuxDir, options.hostname)
+        ensureLocale(linuxDir, options.locale)
+        ensureGroupNames(linuxDir, options.groupIds.ifEmpty { currentSupplementaryGroupIds() })
+        writeAtomically(linuxDir, MARKER_FILE, "$signature\n")
+    }
 
-        ensureRootfsDns(etcDir, options.nameservers)
-        ensureAlpineCommunityRepo(etcDir)
-        ensureHosts(etcDir, options.hostname)
-        ensureHostname(etcDir, options.hostname)
-        ensureLocale(etcDir, options.locale)
-        ensureGroupNames(etcDir, options.groupIds.ifEmpty { currentSupplementaryGroupIds() })
-        ensureTempDirs(linuxDir)
+    // A distro may ship resolv.conf as a symlink. Ignore linked leaves and replace
+    // the directory entry itself on write. Never follow a linked ancestor.
+    private fun readConfig(root: File, name: String): String? = try {
+        val segments = name.split('/')
+        WorkspaceSafeFiles.withPinnedDir(root, listOf("etc") + segments.dropLast(1)) { dir, path ->
+            val leaf = path.fileSystem.getPath(segments.last())
+            val attrs = dir.getFileAttributeView(leaf, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+            if (attrs.isSymbolicLink) return@withPinnedDir null
+            require(attrs.isRegularFile && attrs.size() <= MAX_CONFIG_BYTES) { "Invalid rootfs config: $name" }
+            dir.newByteChannel(leaf, setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { channel ->
+                val buffer = ByteBuffer.allocate(attrs.size().toInt() + 1)
+                while (buffer.hasRemaining() && channel.read(buffer) >= 0) { /* bounded read */ }
+                check(buffer.position().toLong() == attrs.size()) { "Rootfs config changed during patch: $name" }
+                String(buffer.array(), 0, buffer.position(), Charsets.UTF_8)
+            }
+        }
+    } catch (_: NoSuchFileException) {
+        null
+    }
 
-        writeAtomically(marker, "$signature\n")
+    private fun writeAtomically(root: File, name: String, content: String) {
+        val segments = name.split('/')
+        WorkspaceSafeFiles.withPinnedDir(root, listOf("etc") + segments.dropLast(1), createMissing = true) { dir, path ->
+            val leaf = path.fileSystem.getPath(segments.last())
+            val tmp = path.fileSystem.getPath(".rk-patch-${UUID.randomUUID()}")
+            val options = setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+            val channel = dir.newByteChannel(tmp, options)
+            try {
+                channel.use {
+                    val bytes = ByteBuffer.wrap(content.toByteArray())
+                    while (bytes.hasRemaining()) it.write(bytes)
+                }
+                dir.move(tmp, dir, leaf)
+            } catch (failure: Throwable) {
+                runCatching { dir.deleteFile(tmp) }
+                throw failure
+            }
+        }
     }
 
     private fun ensureRootfsDns(
-        etcDir: File,
+        root: File,
         nameservers: List<String>,
     ) {
-        val resolvConf = File(etcDir, "resolv.conf")
-        val shouldWrite = when {
-            Files.isSymbolicLink(resolvConf.toPath()) -> true
-            !resolvConf.exists() -> true
-            !resolvConf.isFile -> true
-            else -> resolvConf.readText()
-                .lineSequence()
-                .filter { it.trimStart().startsWith("nameserver ") }
-                .none { line ->
-                    val server = line.trim().removePrefix("nameserver").trim()
-                    server.isNotBlank() && server !in LOCAL_RESOLVERS
-                }
-        }
-        if (!shouldWrite) return
+        val current = readConfig(root, "resolv.conf")
+        val configured = current.orEmpty().lineSequence()
+            .filter { it.trimStart().startsWith("nameserver ") }
+            .any { line ->
+                val server = line.trim().removePrefix("nameserver").trim()
+                server.isNotBlank() && server !in LOCAL_RESOLVERS
+            }
+        val deviceServers = nameservers.filter { it.isNotBlank() }
+        // Without device addresses the defaults are only a first guess, never a replacement.
+        if (configured && (deviceServers.isEmpty() || !isUnmodifiedResolvConf(root, current))) return
 
-        val servers = nameservers
-            .filter { it.isNotBlank() }
-            .distinct()
-            .take(MAX_DNS_SERVERS)
-            .ifEmpty { DEFAULT_DNS_SERVERS }
-
+        val content = renderResolvConf(deviceServers)
+        // 先记录再写入: 中途被杀时记录与文件不一致, 只会被当作用户修改而保留, 不会误覆盖。
+        writeAtomically(root, RESOLV_RECORD_FILE, content)
         // 原子写: 先写同目录临时文件再 rename, 进程中途被杀也不会留下半个 resolv.conf。
         // REPLACE_EXISTING 会替换符号链接本身而不是写穿到链接目标。
-        writeAtomically(
-            resolvConf,
-            buildString {
-                appendLine("# Generated by RikkaHub workspace.")
-                servers.forEach { appendLine("nameserver $it") }
-                appendLine("options edns0 trust-ad")
-            },
-        )
+        if (content != current) writeAtomically(root, "resolv.conf", content)
+    }
+
+    private fun renderResolvConf(nameservers: List<String>): String = buildString {
+        appendLine("# Generated by RikkaHub workspace.")
+        nameservers.distinct().take(MAX_DNS_SERVERS).ifEmpty { DEFAULT_DNS_SERVERS }
+            .forEach { appendLine("nameserver $it") }
+        appendLine("options edns0 trust-ad")
+    }
+
+    /** True only when the file is byte for byte what this app last wrote. */
+    private fun isUnmodifiedResolvConf(root: File, current: String?): Boolean {
+        val lastWritten = readConfig(root, RESOLV_RECORD_FILE)
+            // Rootfs patched before the record existed: the marker starts with the servers used then.
+            ?: readConfig(root, MARKER_FILE)?.substringBefore('|')
+                ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.let(::renderResolvConf)
+        return current != null && current == lastWritten
     }
 
     /**
@@ -83,10 +112,8 @@ class RootfsPatcher {
      * `fd`, `jq`, and `nodejs`. Ensure the matching `community` repo is enabled when `main`
      * is present in `/etc/apk/repositories`.
      */
-    private fun ensureAlpineCommunityRepo(etcDir: File) {
-        val repos = File(etcDir, "apk/repositories")
-        if (!repos.isFile) return
-        val lines = runCatching { repos.readLines() }.getOrNull() ?: return
+    private fun ensureAlpineCommunityRepo(root: File) {
+        val lines = readConfig(root, "apk/repositories")?.trimEnd('\n')?.lines() ?: return
         var changed = false
         val updated = lines.map { line ->
             val trimmed = line.trim()
@@ -118,36 +145,13 @@ class RootfsPatcher {
             }
         }
         if (changed) {
-            writeAtomically(repos, updated.joinToString(separator = "\n", postfix = "\n"))
+            writeAtomically(root, "apk/repositories", updated.joinToString(separator = "\n", postfix = "\n"))
         }
     }
 
-    /** 写临时文件再原子 rename 覆盖 [target]; 文件系统不支持原子移动时回退普通 rename。 */
-    private fun writeAtomically(target: File, content: String) {
-        val tmp = File(target.parentFile ?: File("."), ".${target.name}.tmp")
-        tmp.writeText(content)
-        val moved = runCatching {
-            Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-            true
-        }.recoverCatching { error ->
-            if (error is java.nio.file.AtomicMoveNotSupportedException) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                true
-            } else {
-                throw error
-            }
-        }.getOrDefault(false)
-        if (!moved) tmp.delete()
-    }
-
-    private fun ensureHosts(etcDir: File, hostname: String) {
-        val hosts = File(etcDir, "hosts")
-        val lines = if (hosts.isFile) hosts.readLines() else emptyList()
+    private fun ensureHosts(root: File, hostname: String) {
+        val original = readConfig(root, "hosts").orEmpty()
+        val lines = original.lines()
         val hasIpv4Localhost = lines.any { line ->
             val normalized = line.substringBefore('#').trim().split(WHITESPACE_REGEX)
             normalized.firstOrNull() == "127.0.0.1" && "localhost" in normalized.drop(1)
@@ -158,10 +162,10 @@ class RootfsPatcher {
         }
         if (hasIpv4Localhost && hasIpv6Localhost) return
 
-        hosts.parentFile?.mkdirs()
-        hosts.appendText(
+        writeAtomically(root, "hosts",
             buildString {
-                if (hosts.exists() && hosts.length() > 0 && !hosts.readText().endsWith('\n')) {
+                append(original)
+                if (original.isNotEmpty() && !original.endsWith('\n')) {
                     appendLine()
                 }
                 if (!hasIpv4Localhost) {
@@ -179,27 +183,22 @@ class RootfsPatcher {
         )
     }
 
-    private fun ensureHostname(etcDir: File, hostname: String) {
-        val target = File(etcDir, "hostname")
-        if (target.isFile && target.readText().trim().isNotBlank()) return
-        target.writeText("${hostname.ifBlank { DEFAULT_HOSTNAME }}\n")
+    private fun ensureHostname(root: File, hostname: String) {
+        if (!readConfig(root, "hostname").isNullOrBlank()) return
+        writeAtomically(root, "hostname", "${hostname.ifBlank { DEFAULT_HOSTNAME }}\n")
     }
 
-    private fun ensureLocale(etcDir: File, locale: String) {
-        val defaultDir = File(etcDir, "default").apply { mkdirs() }
-        val target = File(defaultDir, "locale")
-        val lines = if (target.isFile) target.readLines().toMutableList() else mutableListOf()
+    private fun ensureLocale(root: File, locale: String) {
+        val lines = readConfig(root, "default/locale")?.trimEnd('\n')?.lines().orEmpty().toMutableList()
         if (lines.any { it.trim().startsWith("LANG=") }) return
         lines += "LANG=$locale"
-        target.writeText(lines.joinToString(separator = "\n", postfix = "\n"))
+        writeAtomically(root, "default/locale", lines.joinToString(separator = "\n", postfix = "\n"))
     }
 
-    private fun ensureGroupNames(etcDir: File, groupIds: List<Long>) {
-        val target = File(etcDir, "group")
-        if (!target.exists()) {
-            target.writeText("root:x:0:\n")
-        }
-        val lines = target.readLines().toMutableList()
+    private fun ensureGroupNames(root: File, groupIds: List<Long>) {
+        val existing = readConfig(root, "group")
+        val original = existing ?: "root:x:0:\n"
+        val lines = original.lines()
         val existingIds = lines.mapNotNull { line ->
             line.split(':').getOrNull(2)?.toLongOrNull()
         }.toSet()
@@ -214,32 +213,12 @@ class RootfsPatcher {
                 val name = if (baseName in existingNames) "${baseName}_workspace" else baseName
                 "$name:x:$id:"
             }
-        if (additions.isEmpty()) return
-
-        target.appendText(
-            buildString {
-                if (target.length() > 0 && !target.readText().endsWith('\n')) {
-                    appendLine()
-                }
-                additions.forEach { appendLine(it) }
-            }
-        )
-    }
-
-    private fun ensureTempDirs(linuxDir: File) {
-        listOf("tmp", "var/tmp", "root").forEach { path ->
-            File(linuxDir, path).mkdirs()
-        }
-        listOf(File(linuxDir, "tmp"), File(linuxDir, "var/tmp")).forEach { dir ->
-            dir.setReadable(true, false)
-            dir.setWritable(true, false)
-            dir.setExecutable(true, false)
-        }
-        File(linuxDir, "root").apply {
-            setReadable(true, true)
-            setWritable(true, true)
-            setExecutable(true, true)
-        }
+        if (existing != null && additions.isEmpty()) return
+        writeAtomically(root, "group", buildString {
+            append(original)
+            if (original.isNotEmpty() && !original.endsWith('\n')) appendLine()
+            additions.forEach { appendLine(it) }
+        })
     }
 
     private fun currentSupplementaryGroupIds(): List<Long> {
@@ -254,8 +233,11 @@ class RootfsPatcher {
     }
 
     private companion object {
+        val patchLock = Any()
+        const val MAX_CONFIG_BYTES = 4 * 1024 * 1024
         private const val MAX_DNS_SERVERS = 3
         private const val MARKER_FILE = ".rikkahub-patched"
+        private const val RESOLV_RECORD_FILE = ".rikkahub-resolv.conf"
         private const val DEFAULT_HOSTNAME = "localhost"
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val LOCAL_RESOLVERS = setOf(

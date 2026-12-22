@@ -1,7 +1,5 @@
 package me.rerere.rikkahub.ui.components.message
 
-import android.content.Context
-import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,8 +25,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.browser.BrowserActivity
-import java.io.File
-import java.security.MessageDigest
+import me.rerere.rikkahub.skills.js.isAllowedSkillWebviewUrl
+import me.rerere.rikkahub.skills.js.isSkillWebviewAssetUrl
+import java.net.URLEncoder
 
 /**
  * Pass 3 (Phase 18B-card): chat-side renderer for `UIMessagePart.Text` parts whose
@@ -40,7 +39,7 @@ import java.security.MessageDigest
  * ```json
  * {
  *   "rikkahub.webview": {
- *     "url": "https://… or file://…",
+ *     "url": "https://… (remote or per-skill virtual asset origin)",
  *     "iframe": true|false,
  *     "aspect_ratio": 1.6,
  *     "source": "js_skill:<name>"
@@ -66,6 +65,7 @@ internal fun SkillWebviewCardOrNull(
 ): Boolean {
     val webview = remember(part.metadata) { extractWebviewMeta(part.metadata) } ?: return false
     val context = LocalContext.current
+    val canOpen = remember(webview.url) { isAllowedSkillWebviewUrl(webview.url) }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -106,28 +106,38 @@ internal fun SkillWebviewCardOrNull(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FilledTonalButton(onClick = {
-                    // Routes through the in-app browser so the persistent profile, tool
-                    // toggles, and HARDLINE all apply uniformly. Falls back to about:blank
-                    // if the URL was somehow lost between metadata write + render.
-                    //
-                    // When the skill declared `iframe: true` for a remote URL, top-level
-                    // navigation would hit the endpoint's own "must be used in an iframe"
-                    // rejection page (e.g. the Google Maps Embed API). Wrap it in a locally
-                    // generated iframe page instead - writeIframeWrapperFile falls back to
-                    // null on any IO failure, so the button still opens webview.url directly
-                    // rather than doing nothing.
-                    runCatching {
-                        val launchUrl = if (shouldWrapInIframe(webview.url, webview.iframe)) {
-                            writeIframeWrapperFile(context, webview.url)
-                                ?.let { Uri.fromFile(it).toString() }
-                                ?: webview.url
-                        } else {
-                            webview.url
+                FilledTonalButton(
+                    enabled = canOpen,
+                    onClick = {
+                        if (canOpen) {
+                            // Routes through the in-app browser. Local skill pages use their
+                            // per-skill virtual https origin (served by WebViewAssetLoader in
+                            // BrowserActivity's skill-preview mode), while remote http(s) pages
+                            // use the normal browser; file:// and other schemes are rejected
+                            // before launch by isAllowedSkillWebviewUrl.
+                            //
+                            // When the skill declared `iframe: true` for a remote URL, top-level
+                            // navigation would hit the endpoint's own "must be used in an iframe"
+                            // rejection page (e.g. the Google Maps Embed API). Wrap it in an
+                            // encoded data: page (never a file:// cache page) so file access can
+                            // stay disabled.
+                            runCatching {
+                                val launchUrl = if (shouldWrapInIframe(webview.url, webview.iframe)) {
+                                    buildIframeWrapperDataUrl(webview.url)
+                                } else {
+                                    webview.url
+                                }
+                                context.startActivity(
+                                    BrowserActivity.intent(
+                                        context = context,
+                                        url = launchUrl,
+                                        skillPreview = isSkillWebviewAssetUrl(webview.url),
+                                    )
+                                )
+                            }
                         }
-                        context.startActivity(BrowserActivity.intent(context, launchUrl))
                     }
-                }) {
+                ) {
                     Text(stringResource(R.string.skill_webview_card_open))
                 }
             }
@@ -148,14 +158,24 @@ internal fun UIMessagePart.Text.hasSkillWebviewMeta(): Boolean =
 
 /**
  * True only when the skill declared `iframe: true` and [url] is a remote `http`/`https`
- * address. A `file://` skill page (e.g. the virtual-piano skill) is already local and
- * full-screen - wrapping it in an iframe buys nothing and would break any relative asset
- * paths inside it.
+ * address. A local skill page served from the per-skill virtual asset origin (e.g. the
+ * virtual-piano or mood-tracker skill) is already local and full-screen - wrapping it in
+ * an iframe buys nothing and would break its same-origin localStorage/relative assets.
  */
 internal fun shouldWrapInIframe(url: String, iframe: Boolean): Boolean {
     if (!iframe) return false
+    if (isSkillWebviewAssetUrl(url)) return false
     val scheme = url.substringBefore("://", missingDelimiterValue = "").lowercase()
     return scheme == "http" || scheme == "https"
+}
+
+/**
+ * Encode [buildIframeWrapperHtml] as a `data:` document. This replaces the old on-disk
+ * `file://` wrapper cache so skill preview WebViews never need file access.
+ */
+internal fun buildIframeWrapperDataUrl(url: String): String {
+    val encoded = URLEncoder.encode(buildIframeWrapperHtml(url), "UTF-8").replace("+", "%20")
+    return "data:text/html;charset=utf-8,$encoded"
 }
 
 /**
@@ -186,42 +206,6 @@ internal fun buildIframeWrapperHtml(url: String): String {
         </html>
     """.trimIndent()
 }
-
-/**
- * Writes [buildIframeWrapperHtml] for [url] to `context.cacheDir/skill-webview/<hash>.html`,
- * where `<hash>` is a stable SHA-256 digest of [url] - repeated taps on the same webview
- * reuse one file instead of growing the cache directory per tap. Returns null on any IO
- * failure; callers must fall back to launching [url] directly rather than leave the button
- * dead.
- *
- * The write goes through a temp file in the same directory, then an atomic rename over the
- * target - the same convention the WebDAV/S3 restore paths use - so `file.exists()` can never
- * be true for a wrapper that a mid-write IO failure (disk full, process death) truncated. If
- * the rename fails, the temp file is deleted and this returns null rather than leaving a
- * half-written file behind for a later tap to serve as valid.
- */
-private fun writeIframeWrapperFile(context: Context, url: String): File? =
-    runCatching {
-        val dir = File(context.cacheDir, "skill-webview").apply { mkdirs() }
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(url.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-        val file = File(dir, "$digest.html")
-        if (!file.exists()) {
-            val tmp = File(dir, "$digest.html.tmp-${System.nanoTime()}")
-            try {
-                tmp.writeText(buildIframeWrapperHtml(url))
-                if (!tmp.renameTo(file)) {
-                    tmp.delete()
-                    return@runCatching null
-                }
-            } catch (e: Throwable) {
-                tmp.delete()
-                throw e
-            }
-        }
-        file
-    }.getOrNull()
 
 /** Compact value type for the webview metadata block. */
 private data class WebviewMeta(

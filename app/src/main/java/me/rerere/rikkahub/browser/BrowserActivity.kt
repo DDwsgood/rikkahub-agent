@@ -11,6 +11,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
+import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.skills.js.SkillWebviewAssetTarget
+import me.rerere.rikkahub.skills.js.resolveSkillWebviewAssetTarget
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import java.io.File
 
@@ -41,6 +44,8 @@ class BrowserActivity : ComponentActivity() {
     private val currentTitle = mutableStateOf("")
     private val loadProgress = mutableStateOf(0)
     private var conversationId: Uuid? = null
+    private var skillPreviewMode = false
+    private var controllerBound = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -51,6 +56,20 @@ class BrowserActivity : ComponentActivity() {
         // queue follow-up prompts without leaving the activity.
         conversationId = intent?.getStringExtra(EXTRA_CONVERSATION_ID)
             ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        skillPreviewMode = intent?.getBooleanExtra(EXTRA_SKILL_PREVIEW, false) == true
+
+        val rawInitialUrl = intent?.getStringExtra(EXTRA_INITIAL_URL)?.trim().orEmpty()
+        val skillAsset: SkillWebviewAssetTarget? = if (skillPreviewMode && rawInitialUrl.isNotEmpty()) {
+            resolveSkillWebviewAssetTarget(File(filesDir, FileFolders.SKILLS), rawInitialUrl)
+        } else {
+            null
+        }
+        val initialUrl = when {
+            rawInitialUrl.isEmpty() -> "about:blank"
+            skillPreviewMode -> if (skillAsset != null) rawInitialUrl else "about:blank"
+            shouldBlockBrowserNavigation(rawInitialUrl, null) -> "about:blank"
+            else -> rawInitialUrl
+        }
 
         // Best-effort profile dir creation. The WebView falls back to its default location if
         // creation fails — never a crash-on-launch risk. Pass 3's "Clear browsing data" will
@@ -81,12 +100,18 @@ class BrowserActivity : ComponentActivity() {
                 BrowserView(
                     onWebViewReady = { wv ->
                         // The Activity itself owns the WebView; stash it for back-press
-                        // handling and bind into the global controller for tool dispatch.
+                        // handling. Skill preview tabs stay out of the global browser
+                        // controller slot so they cannot be driven by browser_* tools.
                         webView = wv
-                        BrowserController.bind(wv)
-                        // Third-party cookies must be enabled per-WebView, not on the
-                        // CookieManager singleton — the API split is a holdover from Lollipop.
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+                        if (!skillPreviewMode) {
+                            BrowserController.bind(wv)
+                            controllerBound = true
+                            // Third-party cookies must be enabled per-WebView, not on the
+                            // CookieManager singleton — the API split is a holdover from Lollipop.
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+                        } else {
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+                        }
                     },
                     onUrlChange = { currentUrl.value = it },
                     onTitleChange = { currentTitle.value = it },
@@ -104,10 +129,14 @@ class BrowserActivity : ComponentActivity() {
                     onRefreshTap = { webView?.reload() },
                     onStopAi = { BrowserController.stopCurrentTask() },
                     onNavigate = { raw ->
-                        webView?.loadUrl(normalizeBrowserQuery(raw))
+                        val normalized = normalizeBrowserQuery(raw)
+                        if (!shouldBlockBrowserNavigation(normalized, webView?.url)) {
+                            webView?.loadUrl(normalized)
+                        }
                     },
-                    initialUrl = intent?.getStringExtra(EXTRA_INITIAL_URL) ?: "about:blank",
+                    initialUrl = initialUrl,
                     conversationId = conversationId,
+                    skillAsset = skillAsset,
                 )
             }
         }
@@ -119,7 +148,10 @@ class BrowserActivity : ComponentActivity() {
         // controller first so an in-flight tool dispatch can fail-fast on browser_not_open
         // rather than racing the destroy.
         webView?.let { wv ->
-            BrowserController.unbind(wv)
+            if (controllerBound) {
+                BrowserController.unbind(wv)
+                controllerBound = false
+            }
             wv.stopLoading()
             wv.loadUrl("about:blank")
             (wv.parent as? android.view.ViewGroup)?.removeView(wv)
@@ -142,6 +174,13 @@ class BrowserActivity : ComponentActivity() {
         const val EXTRA_CONVERSATION_ID = "me.rerere.rikkahub.browser.EXTRA_CONVERSATION_ID"
 
         /**
+         * Optional extra: launch as an isolated skill-preview viewer. The URL must be a
+         * per-skill virtual asset URL; BrowserView then serves only that skill's directory
+         * through WebViewAssetLoader and does not bind into BrowserController.
+         */
+        const val EXTRA_SKILL_PREVIEW = "me.rerere.rikkahub.browser.EXTRA_SKILL_PREVIEW"
+
+        /**
          * Builds the launch Intent. Used by the `browser_open` tool, by the skill webview
          * card, and by Settings → Browser → "Open browser".
          */
@@ -149,11 +188,13 @@ class BrowserActivity : ComponentActivity() {
             context: android.content.Context,
             url: String? = null,
             conversationId: String? = null,
+            skillPreview: Boolean = false,
         ): Intent =
             Intent(context, BrowserActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (url != null) putExtra(EXTRA_INITIAL_URL, url)
                 if (conversationId != null) putExtra(EXTRA_CONVERSATION_ID, conversationId)
+                if (skillPreview) putExtra(EXTRA_SKILL_PREVIEW, true)
             }
     }
 }

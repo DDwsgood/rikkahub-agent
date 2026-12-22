@@ -102,6 +102,21 @@ class CodeModeStandardLibraryTest {
         listOf("http://127.0.0.1:8080/admin", "http://[::1]/", "http://169.254.169.254/latest").forEach { url ->
             assertTrue(url, fetchError(url).contains("blocked_private_address"))
         }
+
+        // Non-canonical IPv4 forms accepted by OkHttp/JVM/Android resolvers must be blocked
+        // by the literal pre-check before dialing.
+        listOf(
+            "http://127.1:8080/admin",
+            "http://2130706433:8080/admin",
+            "http://10.1/admin",
+            "http://0177.0.0.1:8080/admin",
+            "http://0x7f000001:8080/admin",
+            "http://0300.0250.0000.0001/admin",
+            "http://[::ffff:127.0.0.1]/admin",
+            "http://[::7f00:1]/admin",
+        ).forEach { url ->
+            assertTrue("$url -> ${fetchError(url)}", fetchError(url).contains("blocked_private_address"))
+        }
     }
 
     @Test
@@ -113,6 +128,61 @@ class CodeModeStandardLibraryTest {
         }.toString()).let(::parseUrl)
 
         assertTrue(error["__cm_error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("cannot have a body"))
+    }
+
+    @Test
+    fun `fetch rejects unknown redirect modes before connecting`() {
+        val error = executeCodeModeFetch(buildJsonObject {
+            put("url", "https://example.com")
+            put("redirect", "sometimes")
+        }.toString()).let(::parseUrl)
+        assertTrue(error["__cm_error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("Invalid redirect mode"))
+    }
+
+    @Test
+    fun `async fetch dispatcher validates before opening a connection and starts with an id`() {
+        val runtime = CodeModeRuntimeControl(
+            deadlineMs = System.currentTimeMillis() + 5_000L,
+            fetchEnabled = true,
+        )
+        val dispatcher = CodeModeFetchDispatcher(runtime)
+        val invalidRedirect = parseUrl(dispatcher.start(buildJsonObject {
+            put("url", "https://example.com")
+            put("redirect", "bogus")
+        }.toString()))
+        assertTrue(invalidRedirect["__cm_error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("Invalid redirect mode"))
+
+        val blocked = parseUrl(dispatcher.start(buildJsonObject {
+            put("url", "http://169.254.169.254/latest")
+        }.toString()))
+        assertTrue(blocked["__cm_error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("blocked_private_address"))
+
+        val literalLoopback = parseUrl(dispatcher.start(buildJsonObject {
+            put("url", "https://127.0.0.1:1")
+        }.toString()))
+        assertTrue(literalLoopback["__cm_error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("blocked_private_address"))
+        val started = parseUrl(dispatcher.start(buildJsonObject {
+            put("url", "http://localhost:1")
+            put("method", "GET")
+        }.toString()))
+        // Valid requests return immediately with a numeric id; the OkHttp call runs off-thread.
+        assertTrue(started["id"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() != null)
+        runtime.cancel()
+        assertTrue(dispatcher.drainCompleted().startsWith("["))
+    }
+
+    @Test
+    fun `runtime cancellation notifies quickjs interrupt callback exactly once`() {
+        var calls = 0
+        val runtime = CodeModeRuntimeControl(
+            deadlineMs = System.currentTimeMillis() + 5_000L,
+            fetchEnabled = true,
+            onCancel = { calls++ },
+        )
+        runtime.cancel()
+        runtime.cancel()
+        assertEquals(1, calls)
+        assertTrue(runtime.isCancelled())
     }
 
     private fun fetchError(url: String): String {

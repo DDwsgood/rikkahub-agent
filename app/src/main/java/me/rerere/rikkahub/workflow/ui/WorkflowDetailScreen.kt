@@ -62,6 +62,7 @@ fun WorkflowDetailScreen(
     var loaded by remember { mutableStateOf<Loaded?>(null) }
     var history by remember { mutableStateOf<List<WorkflowRun>>(emptyList()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var runningNow by remember { mutableStateOf(false) }
 
     LaunchedEffect(workflowId) {
         loaded = vm.get(workflowId)
@@ -138,21 +139,30 @@ fun WorkflowDetailScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
-                    Button(onClick = {
-                        scope.launch {
-                            val outcome = vm.runNow(currentLoaded.entity.id)
-                            history = vm.history(currentLoaded.entity.id)
-                            loaded = vm.get(currentLoaded.entity.id)
-                            snackbarHostState.showSnackbar(
-                                ctx.getString(R.string.setting_page_workflow_detail_run_now_done, outcome.status.name)
-                            )
-                        }
-                    }) {
+                    Button(
+                        enabled = !runningNow,
+                        onClick = {
+                            if (runningNow) return@Button
+                            scope.launch {
+                                runningNow = true
+                                try {
+                                    val outcome = vm.runNow(currentLoaded.entity.id)
+                                    history = vm.history(currentLoaded.entity.id)
+                                    loaded = vm.get(currentLoaded.entity.id)
+                                    snackbarHostState.showSnackbar(
+                                        ctx.getString(R.string.setting_page_workflow_detail_run_now_done, outcome.status.name)
+                                    )
+                                } finally {
+                                    runningNow = false
+                                }
+                            }
+                        },
+                    ) {
                         Text(stringResource(R.string.setting_page_workflow_detail_run_now))
                     }
                     TextButton(onClick = {
                         nav.navigate(Screen.Chat(
-                            id = kotlin.uuid.Uuid.random().toString(),
+                            id = me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID.toString(),
                             text = ctx.getString(
                                 R.string.setting_page_workflow_detail_edit_prefill,
                                 currentLoaded.entity.name,

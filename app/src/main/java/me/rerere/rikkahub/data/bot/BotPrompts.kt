@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.data.bot
 
-import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.IntelligentUi
-import me.rerere.rikkahub.data.model.AssistantMemory
 
 /**
  * Static-first prompt blueprints for the Main Bot Orchestrator and isolated Task Session Workers.
@@ -23,83 +21,6 @@ object BotPrompts {
         """(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))""",
         RegexOption.IGNORE_CASE,
     )
-
-    const val DEFAULT_MEMORY_PROMPT_MAX_CHARS = 4_500
-
-    /**
-     * Kept for legacy compatibility in tests; active sessions do NOT inject RAG memories into
-     * the system prompt anymore (fixed English Core Memory sits at the stable tail, and RAG
-     * memories are queried on demand as tool outputs).
-     */
-    fun buildCategorizedMemoryPrompt(
-        memories: List<AssistantMemory>,
-        maxChars: Int = DEFAULT_MEMORY_PROMPT_MAX_CHARS,
-    ): String {
-        if (memories.isEmpty()) return ""
-        val budget = maxChars.coerceAtLeast(256)
-        val prioritized = memories.sortedWith(
-            compareByDescending<AssistantMemory> { it.pinned }
-                .thenByDescending { it.updatedAtMs }
-                .thenBy { it.id },
-        )
-        val header = buildString {
-            appendLine("<bot_notes>")
-            appendLine(
-                "Long-term RAG notes (query via `memory_search` / `memory_recall`).",
-            )
-        }
-        val footerReserve = 120
-        val categoryHeaderReserve = 64
-        val selectedLines = linkedMapOf<MemoryCategory, MutableList<String>>()
-        var usedChars = header.length + footerReserve + categoryHeaderReserve
-        var includedCount = 0
-        for (memory in prioritized) {
-            val normalizedContent = memory.content.trim().replace(Regex("""\s*\n\s*"""), " ")
-            val pinTag = if (memory.pinned) " [pinned]" else ""
-            val prefix = "- [id=${memory.id}]$pinTag "
-            val fullLine = "$prefix$normalizedContent"
-            val remaining = budget - usedChars
-            if (fullLine.length + 1 <= remaining) {
-                val cat = MemoryCategory.fromWire(memory.category)
-                selectedLines.getOrPut(cat) { mutableListOf() }.add(fullLine)
-                usedChars += fullLine.length + 1
-                includedCount++
-            } else if (includedCount == 0 && remaining > prefix.length + 24) {
-                val suffix = "… (truncated; call `memory_recall`)"
-                val maxContentLen = (remaining - prefix.length - suffix.length - 1).coerceAtLeast(8)
-                val clipped = "$prefix${normalizedContent.take(maxContentLen)}$suffix"
-                val cat = MemoryCategory.fromWire(memory.category)
-                selectedLines.getOrPut(cat) { mutableListOf() }.add(clipped)
-                usedChars += clipped.length + 1
-                includedCount++
-                break
-            } else {
-                break
-            }
-        }
-        val omittedCount = (prioritized.size - includedCount).coerceAtLeast(0)
-        val built = buildString {
-            append(header)
-            MemoryCategory.entries.forEach { category ->
-                val lines = selectedLines[category].orEmpty()
-                if (lines.isEmpty()) return@forEach
-                appendLine()
-                appendLine("### ${category.wire}")
-                lines.forEach { appendLine(it) }
-            }
-            if (omittedCount > 0) {
-                appendLine()
-                appendLine("... (+$omittedCount older notes omitted to fit prompt budget; call `memory_recall` to search them)")
-            }
-            append("</bot_notes>")
-        }
-        return if (built.length <= budget) {
-            built
-        } else {
-            val closeTag = "\n</bot_notes>"
-            built.take((budget - closeTag.length).coerceAtLeast(0)) + closeTag
-        }
-    }
 
     /**
      * Static-first system prompt for the persistent Main Bot Orchestrator.
@@ -148,6 +69,13 @@ object BotPrompts {
                 "SMS, location, media, Telegram, MCP, high-risk). Never silently bypass `permission_mode` or user consent.",
         )
         appendLine()
+        appendLine("- Use `task_tools` before dispatch to check the live local tool inventory, runtime readiness, and pack availability. Call it again when readiness may have changed.")
+        appendLine("- Enabled skills are loaded with `use_skill` and inspectable with `skill_get_content`; JavaScript skills run through baseline `run_js` (each invocation still requires approval).")
+        appendLine("- Worker baseline with NO packs (always mounted): " + CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted().joinToString(", ") + ".")
+        appendLine("- Worker packs: `workspace` mounts PRoot file/shell tools ONLY when the workspace shell status is READY (otherwise zero workspace tools); `browser_interact` mounts stateful browser write tools; `phone_daily` mounts SD card/SAF files, Termux/Whisper, clipboard, notification listener, apps/system intents, media playback, battery/WiFi/storage/brightness/volume, share, TTS and NFC; `screen_auto` mounts accessibility/IME tools; `privacy_external` mounts location, contacts, call log, SMS inbox/send, camera, microphone, speech-to-text, Telegram bot tools and configured MCP tools. `run_js` is baseline and available in Main Bot, task workers, and scratchpad sessions whenever JavaScript skills are enabled.")
+        appendLine("- Unavailable everywhere/for workers: `browser_get_cookies` is always denied; Main-Bot-only tools are " + CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS.sorted().joinToString(", ") + "; legacy `subagent_*` tools are retired in Bot mode. `ask_user` is Main-Bot-only; workers use `task_ask_clarification`.")
+        appendLine("- Main Bot direct local tools: " + CapabilityPackCatalog.MAIN_BOT_LOCAL_TOOLS.sorted().joinToString(", ") + " plus `post_notification` only when `phone_daily` is enabled, `run_js` (needed by the bundled JavaScript skills) when `workspace` or `phone_daily` is enabled or an enabled JavaScript skill needs it, `search_web`/`web_fetch`/`web_extract` when web tools are enabled, and `memory_search` when memory is enabled. Enabled skills are loaded via `use_skill` / inspected via `skill_get_content`.")
+        appendLine("- `schedule_job` (including mode=direct actions) and `workflow_*` actions are validated against the same live inventory and re-checked for capability authorization and approval at execution time. Direct actions cannot wait for interactive approval: in MANUAL mode any approval-required action fails closed. LLM Cron/task approvals in MANUAL/AUTO_REVIEW are forwarded to Telegram when configured and time out fail-closed.")
         appendLine("# Memory & History")
         appendLine(
             "- `<core_memory>` at the end of this prompt is a fixed English user profile maintained exclusively " +
@@ -257,6 +185,10 @@ object BotPrompts {
                 "Never write memories.",
         )
         appendLine(
+            "- Enabled skills are loaded with `use_skill` (and inspected via `skill_get_content`); JavaScript skills run " +
+                "through `run_js`, which is available as a baseline tool.",
+        )
+        appendLine(
             "- Escalate only when genuinely blocked: `task_ask_clarification` for ambiguity, missing preferences, or " +
                 "irreversible choices (`can_parent_answer = true` if Main Bot may know); `task_request_capability` when " +
                 "another pack or permission is required.",
@@ -318,6 +250,11 @@ object BotPrompts {
             appendLine("<execution_env>")
             appendLine("granted_packs: $sortedPacks")
             appendLine("workspace_cwd: $cwd")
+            val packTools = grantedPacks.sortedBy { it.wire }
+                .flatMap { CapabilityPackCatalog.workerToolsForPack(it) }
+                .distinct()
+            appendLine("granted_pack_tools: " + packTools.joinToString(", ").ifEmpty { "none (baseline tools only)" })
+            appendLine("baseline_tool_names: " + CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted().joinToString(", "))
             append("</execution_env>")
         }
     }

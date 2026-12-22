@@ -8,6 +8,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.core.accumulated
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 
@@ -85,7 +86,7 @@ internal fun formatOutputForDisplay(outText: String, executed: Boolean): String 
  * Returns empty string when usage is missing or [showTokenUsage] is false.
  */
 internal fun tokenUsageFooter(m: UIMessage, showTokenUsage: Boolean): String {
-    val usage = m.usage ?: return ""
+    val usage = m.usage?.accumulated() ?: return ""
     if (!showTokenUsage) return ""
     val parts = mutableListOf<String>()
     val input = if (usage.cachedTokens > 0) {

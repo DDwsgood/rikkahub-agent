@@ -81,8 +81,8 @@ import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
@@ -160,8 +160,9 @@ fun ChatDrawerContent(
         }
     }
 
-    val boundWorkspace = remember(workspaces, settings.assistantId) {
-        val id = settings.getCurrentAssistant().workspaceId?.toString()
+    val mainBot = settings.mainBotAssistant()
+    val boundWorkspace = remember(workspaces, mainBot.workspaceId) {
+        val id = mainBot.workspaceId?.toString()
         if (id == null) null else workspaces.firstOrNull { it.id == id }
     }
     val workspaceReady = boundWorkspace?.shellStatus == WorkspaceShellStatus.READY.name
@@ -170,7 +171,7 @@ fun ChatDrawerContent(
     }
     val isInMainBot = current.id == MAIN_BOT_CONVERSATION_ID
     val botDisplayName = settings.botName.ifBlank { "Rikka" }
-    val currentModelName = settings.getCurrentChatModel()?.displayName
+    val currentModelName = settings.mainBotChatModel()?.displayName
 
     ModalDrawerSheet(
         modifier = Modifier.width(320.dp),
@@ -231,7 +232,7 @@ fun ChatDrawerContent(
                     ) {
                         UIAvatar(
                             name = botDisplayName,
-                            value = settings.getCurrentAssistant().avatar,
+                            value = mainBot.avatar,
                             modifier = Modifier.size(38.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -318,7 +319,7 @@ fun ChatDrawerContent(
                     dotColor = MaterialTheme.colorScheme.primary,
                     onClick = {
                         onCloseDrawer()
-                        navController.navigate(Screen.AssistantMemory(settings.assistantId.toString()))
+                        navController.navigate(Screen.SettingBotMemory)
                     },
                 )
                 DrawerStatusCapsule(

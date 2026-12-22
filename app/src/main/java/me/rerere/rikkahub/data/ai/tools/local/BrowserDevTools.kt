@@ -27,6 +27,7 @@ import me.rerere.rikkahub.browser.BrowserToolDefaults
 import me.rerere.rikkahub.browser.HeadlessBrowserSession
 import me.rerere.rikkahub.browser.HeadlessBrowserSessionPool
 import me.rerere.rikkahub.browser.awaitReadyState
+import me.rerere.rikkahub.browser.handleHeadlessBindFailure
 import me.rerere.rikkahub.browser.evaluateJavascriptAsync
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 
@@ -46,9 +47,29 @@ internal fun resolveBrowserSelector(rawSelector: String): String {
     }
 }
 
+private fun resolveCallerConversationId(invocationContext: ToolInvocationContext?): String? =
+    if (invocationContext == null) BrowserController.activeConversationId() else invocationContext.callerConversationId
+
+private fun resolveAllowCookies(invocationContext: ToolInvocationContext?): Boolean {
+    invocationContext ?: return false
+    return invocationContext.isToolAuthorized?.invoke("browser_click")
+        ?: invocationContext.allowBrowserInteract
+}
+
 private fun resolveSession(invocationContext: ToolInvocationContext?): Pair<String, HeadlessBrowserSession>? {
-    val preferred = invocationContext?.callerConversationId ?: BrowserController.activeConversationId()
-    return HeadlessBrowserSessionPool.findForConversation(preferred)
+    val preferred = resolveCallerConversationId(invocationContext) ?: return null
+    return HeadlessBrowserSessionPool.findForConversation(preferred)?.also {
+        BrowserController.markHeadlessActivity(it.first)
+    }
+}
+
+private suspend fun withToolController(
+    invocationContext: ToolInvocationContext?,
+    block: suspend BrowserControllerHandle.WithControllerScope.() -> JsonObject,
+): JsonObject {
+    if (invocationContext == null) return BrowserControllerHandle.withController(block = block)
+    val convId = invocationContext.callerConversationId ?: return BrowserController.notOpenEnvelope()
+    return BrowserControllerHandle.withController(callerConvId = convId, block = block)
 }
 
 private fun BrowserTabInfo.toJson(): JsonObject = buildJsonObject {
@@ -108,6 +129,11 @@ fun browserNewTabTool(context: Context, invocationContext: ToolInvocationContext
         }
         val select = obj["select"]?.jsonPrimitive?.booleanOrNull ?: true
         val ua = obj["user_agent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val callerConvId = resolveCallerConversationId(invocationContext)
+            ?: return@Tool textJson(buildJsonObject {
+                put("error", "missing_conversation_context")
+                put("detail", "browser_new_tab requires a calling conversation id.")
+            })
         val scheme = url?.let { Uri.parse(it).scheme?.lowercase() }
         if (scheme != null && scheme !in setOf("http", "https", "about")) {
             return@Tool textJson(buildJsonObject {
@@ -115,25 +141,39 @@ fun browserNewTabTool(context: Context, invocationContext: ToolInvocationContext
                 put("detail", "browser_new_tab only accepts http(s) and about: URLs; got '$scheme'")
             })
         }
-        val callerConvId = invocationContext?.callerConversationId ?: "app-direct"
         if (!BrowserController.canBindHeadless(callerConvId)) {
             return@Tool textJson(BrowserController.bindBusyEnvelope())
         }
-        val session = HeadlessBrowserSessionPool.getOrCreate(context, callerConvId)
-        val wasEmpty = session.listTabs().isEmpty()
-        val firstWebView = withContext(Dispatchers.Main) {
-            if (wasEmpty) {
-                session.start(callerConvId, initialUrl = url, userAgent = ua)
-            } else {
-                session.start(callerConvId)
+        val allowCookies = resolveAllowCookies(invocationContext)
+        val lease = HeadlessBrowserSessionPool.getOrCreateWithLease(context, callerConvId)
+        if (!BrowserController.canBindHeadless(callerConvId)) {
+            if (lease.created) HeadlessBrowserSessionPool.release(callerConvId)
+            return@Tool textJson(BrowserController.bindBusyEnvelope())
+        }
+        val session = lease.session
+        val (wasEmpty, firstWebView) = try {
+            withContext(Dispatchers.Main) {
+                val empty = session.listTabs().isEmpty() || session.willResetTabsForCookies(allowCookies)
+                empty to session.start(
+                    callerConvId,
+                    initialUrl = url.takeIf { empty },
+                    userAgent = ua.takeIf { empty },
+                    allowCookies = allowCookies,
+                )
             }
+        } catch (t: Throwable) {
+            if (lease.created) HeadlessBrowserSessionPool.release(callerConvId)
+            throw t
         }
         if (!BrowserController.bindHeadless(callerConvId, firstWebView)) {
+            handleHeadlessBindFailure(lease.created) {
+                HeadlessBrowserSessionPool.release(callerConvId)
+            }
             return@Tool textJson(BrowserController.bindBusyEnvelope())
         }
         BrowserController.startTaskWindow()
         val created = if (wasEmpty) {
-            session.listTabs().firstOrNull()
+            withContext(Dispatchers.Main) { session.listTabs().firstOrNull() }
         } else {
             withContext(Dispatchers.Main) {
                 session.newTab(url = url, select = select, userAgent = ua)
@@ -144,17 +184,18 @@ fun browserNewTabTool(context: Context, invocationContext: ToolInvocationContext
         })
         if (!url.isNullOrBlank() && select) {
             withTimeoutOrNull(8_000L) {
-                BrowserControllerHandle.withController {
+                BrowserControllerHandle.withController(callerConvId) {
                     webView.awaitReadyState(8_000L)
                     buildJsonObject { put("ok", true) }
                 }
             }
         }
-        val updated = session.listTabs().firstOrNull { it.id == created.id } ?: created
+        val tabs = withContext(Dispatchers.Main) { session.listTabs() }
+        val updated = tabs.firstOrNull { it.id == created.id } ?: created
         textJson(buildJsonObject {
             put("success", true)
             put("tab", updated.toJson())
-            put("tab_count", session.listTabs().size)
+            put("tab_count", tabs.size)
         })
     },
 )
@@ -269,7 +310,7 @@ fun browserSetUserAgentTool(invocationContext: ToolInvocationContext? = null): T
         } ?: return@Tool textJson(BrowserController.notOpenEnvelope())
         if (reload) {
             withTimeoutOrNull(8_000L) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     webView.awaitReadyState(8_000L)
                     buildJsonObject { put("ok", true) }
                 }
@@ -294,37 +335,45 @@ fun browserScreenshotTool(
         val (_, session) = resolveSession(invocationContext)
             ?: return@Tool textJson(BrowserController.notOpenEnvelope())
         val actionId = BrowserController.beginAction(BrowserAiActionKind.SCREENSHOT, session.listTabs().firstOrNull { it.isActive }?.url)
-        val shot = withTimeoutOrNull(15_000L) {
-            session.captureActiveScreenshot(context.applicationContext ?: context)
-        }
-        BrowserController.completeAction(actionId, shot != null)
-        if (shot == null) {
-            return@Tool textJson(buildJsonObject {
-                put("error", "screenshot_failed")
-                put("detail", "Unable to capture screenshot of the active tab.")
-            })
-        }
-        val envelope = buildJsonObject {
-            put("success", true)
-            put("path", shot.file.absolutePath)
-            put("width", shot.width)
-            put("height", shot.height)
-            put("url", shot.url)
-            put("title", shot.title)
-        }
-        val canSee = invocationContext?.modelCanSeeImages ?: true
-        if (canSee) {
-            listOf(
-                UIMessagePart.Text(envelope.toString()),
-                UIMessagePart.Image(url = "file://${shot.file.absolutePath}"),
-            )
-        } else {
-            listOf(UIMessagePart.Text(envelope.toString()))
+        var completed = false
+        try {
+            val shot = withTimeoutOrNull(15_000L) {
+                session.captureActiveScreenshot(context.applicationContext ?: context)
+            }
+            BrowserController.completeAction(actionId, shot != null)
+            completed = true
+            if (shot == null) {
+                return@Tool textJson(buildJsonObject {
+                    put("error", "screenshot_failed")
+                    put("detail", "Unable to capture screenshot of the active tab.")
+                })
+            }
+            val envelope = buildJsonObject {
+                put("success", true)
+                put("path", shot.file.absolutePath)
+                put("width", shot.width)
+                put("height", shot.height)
+                put("url", shot.url)
+                put("title", shot.title)
+            }
+            val canSee = invocationContext?.modelCanSeeImages ?: true
+            if (canSee) {
+                listOf(
+                    UIMessagePart.Text(envelope.toString()),
+                    UIMessagePart.Image(url = "file://${shot.file.absolutePath}"),
+                )
+            } else {
+                listOf(UIMessagePart.Text(envelope.toString()))
+            }
+        } finally {
+            // A coroutine cancellation while withTimeoutOrNull is suspended skips the line
+            // above; always clear the RUNNING action so the AI stripe cannot stick forever.
+            if (!completed) BrowserController.completeAction(actionId, false)
         }
     },
 )
 
-fun browserSnapshotTool(): Tool = Tool(
+fun browserSnapshotTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.SNAPSHOT,
     description = "Capture a Chrome-DevTools-style interactive accessibility/DOM snapshot of the current page. Assigns short handles (@e1, @e2, ...) to interactive elements that can be passed directly as `selector` to browser_click / browser_type / browser_select.",
     parameters = {
@@ -340,7 +389,7 @@ fun browserSnapshotTool(): Tool = Tool(
     execute = { input ->
         val maxElements = (input.jsonObject["max_elements"]?.jsonPrimitive?.intOrNull ?: 80).coerceIn(10, 200)
         val out = withTimeoutOrNull(15_000L) {
-            BrowserControllerHandle.withController {
+            withToolController(invocationContext) {
                 val js = """(function(){
                     try {
                       var nodes = document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[contenteditable="true"],summary');
@@ -465,21 +514,24 @@ fun browserNetworkRequestsTool(invocationContext: ToolInvocationContext? = null)
         val limit = input.jsonObject["limit"]?.jsonPrimitive?.intOrNull ?: 40
         val (_, session) = resolveSession(invocationContext)
             ?: return@Tool textJson(BrowserController.notOpenEnvelope())
-        val entries = session.networkRequests(limit = limit)
-        textJson(buildJsonObject {
-            put("success", true)
-            put("count", entries.size)
-            put("requests", buildJsonArray {
-                entries.forEach { e ->
-                    add(buildJsonObject {
-                        put("url", e.url)
-                        put("method", e.method)
-                        put("status", e.status)
-                        put("type", e.resourceType)
-                        put("duration_ms", e.durationMs)
-                    })
-                }
-            })
-        })
+        val out = runBoundedBrowserTool(BrowserToolDefaults.NETWORK_REQUESTS) {
+            val entries = session.networkRequests(limit = limit)
+            buildJsonObject {
+                put("success", true)
+                put("count", entries.size)
+                put("requests", buildJsonArray {
+                    entries.forEach { e ->
+                        add(buildJsonObject {
+                            put("url", e.url)
+                            put("method", e.method)
+                            put("status", e.status)
+                            put("type", e.resourceType)
+                            put("duration_ms", e.durationMs)
+                        })
+                    }
+                })
+            }
+        }
+        textJson(out)
     },
 )

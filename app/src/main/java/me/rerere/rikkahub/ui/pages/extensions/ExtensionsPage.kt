@@ -19,8 +19,9 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.rikkahub.R
 import me.rerere.hugeicons.stroke.Book03
 import me.rerere.hugeicons.stroke.File02
-import me.rerere.hugeicons.stroke.Folder01
+import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.Puzzle
+import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -75,10 +76,16 @@ fun ExtensionsPage() {
                         supportingContent = { Text(stringResource(R.string.extensions_page_agent_skills_desc)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.Workspaces) },
-                        leadingContent = { Icon(HugeIcons.Folder01, null) },
-                        headlineContent = { Text(stringResource(R.string.extensions_page_workspace)) },
-                        supportingContent = { Text(stringResource(R.string.extensions_page_workspace_desc)) },
+                        onClick = { navController.navigate(Screen.SettingMcp) },
+                        leadingContent = { Icon(HugeIcons.ServerStack01, null) },
+                        headlineContent = { Text(stringResource(R.string.setting_mcp_external_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_mcp_external_desc)) },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingSearch) },
+                        leadingContent = { Icon(HugeIcons.GlobalSearch, null) },
+                        headlineContent = { Text(stringResource(R.string.setting_web_search_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_web_search_desc)) },
                     )
                 }
             }

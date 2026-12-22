@@ -39,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -72,13 +73,17 @@ import me.rerere.rikkahub.ui.components.ui.acrylicSubSurfaceTint
 import me.rerere.hugeicons.stroke.Time02
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.mainMemoryOwner
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.ui.components.ui.FaviconRow
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.modifier.shimmer
+import com.dokar.sonner.ToastType
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import me.rerere.rikkahub.utils.openUrl
@@ -89,6 +94,19 @@ import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+
+internal suspend fun deleteMemoryFromToolPreview(
+    memoryRepo: MemoryRepository,
+    memoryId: Int,
+    expectedOwnerId: String,
+): Boolean = try {
+    memoryRepo.deleteMemory(memoryId, expectedOwnerId = expectedOwnerId)
+    true
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    false
+}
 
 /**
  * 记忆工具: 按 action 区分标题/图标, 摘要显示记忆内容, 详情附带删除按钮
@@ -137,6 +155,9 @@ object MemoryToolUI : ToolUIRenderer {
     @Composable
     override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
         val memoryRepo: MemoryRepository = koinInject()
+        val settingsStore: SettingsStore = koinInject()
+        val toaster = LocalToaster.current
+        val localContext = LocalContext.current
         val scope = rememberCoroutineScope()
         val memoryId = (context.content as? JsonObject)?.get("id")?.jsonPrimitiveOrNull?.intOrNull
         DefaultToolPreview(
@@ -146,8 +167,17 @@ object MemoryToolUI : ToolUIRenderer {
                     IconButton(
                         onClick = {
                             scope.launch {
-                                memoryRepo.deleteMemory(memoryId)
-                                onDismissRequest()
+                                // Independent Bot memory lives under the assistant id, not the
+                                // global owner; using the wrong owner makes deleteOwnedMemory fail.
+                                val owner = settingsStore.settingsFlow.value.mainMemoryOwner()
+                                if (deleteMemoryFromToolPreview(memoryRepo, memoryId, owner)) {
+                                    onDismissRequest()
+                                } else {
+                                    toaster.show(
+                                        localContext.getString(R.string.inspector_toast_delete_failed),
+                                        type = ToastType.Error,
+                                    )
+                                }
                             }
                         }
                     ) {

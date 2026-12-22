@@ -12,9 +12,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -23,6 +21,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
+import me.rerere.rikkahub.data.ai.approval.AutoApprovalPolicy
+import me.rerere.rikkahub.data.ai.approval.ToolReviewAction
+import me.rerere.rikkahub.data.bot.CapabilityPack
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
+import me.rerere.rikkahub.data.preferences.ChatPermissionMode
+import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.BiometricResultBuffer
 import me.rerere.rikkahub.data.ai.tools.local.CameraResultBuffer
@@ -211,7 +215,6 @@ private val TOP_TOOL_EXAMPLES: Map<String, String> = mapOf(
     "list_sensors" to "list_sensors()",
     "read_sensor" to "read_sensor(type=\"accelerometer\", duration_ms=500)",
     "get_storage_info" to "get_storage_info()",
-    "show_toast" to "show_toast(text=\"Done\")",
     "post_notification" to "post_notification(title=\"Reminder\", body=\"Take a break\")",
     "share" to "share(text=\"Hello\")",
     "set_torch" to "set_torch(enabled=true)",
@@ -282,6 +285,23 @@ private fun humanizeToolError(jsonObject: JsonObject): String {
 
 private val STANDARD_ERROR_KEYS = setOf("error", "detail", "reason", "recovery", "human_error")
 
+/**
+ * Whether an MCP control-tool call must use the strict unattended egress/stdio policy.
+ *
+ * Browser-headless (`isHeadless`) is not the same as unattended: Telegram turns and
+ * user-dispatched Task sessions have no in-app UI but still prompt the user, so they may
+ * use controlled loopback/stdio MCP servers. Only explicit unattended contexts or
+ * conversations registered as having no approval channel (`mark()` / `shouldAutoApprove`)
+ * stay on the strict headless policy.
+ */
+internal fun isMcpControlUnattended(invocationContext: ToolInvocationContext): Boolean {
+    if (invocationContext.isUnattended) return true
+    val conversationId = invocationContext.callerConversationId?.let { raw ->
+        runCatching { kotlin.uuid.Uuid.parse(raw) }.getOrNull()
+    } ?: return false
+    return HeadlessConversations.shouldAutoApprove(conversationId)
+}
+
 class LocalTools(
     private val context: Context,
     private val eventBus: AppEventBus,
@@ -291,6 +311,8 @@ class LocalTools(
     private val scheduledJobRunRepository: me.rerere.rikkahub.data.repository.ScheduledJobRunRepository,
     private val cronJobScheduler: me.rerere.rikkahub.service.CronJobScheduler,
     private val settingsStore: me.rerere.rikkahub.data.datastore.SettingsStore,
+    private val approvalPreferences: ToolApprovalPreferences,
+    private val autoApprovalPolicy: AutoApprovalPolicy,
     private val sshHostRepository: me.rerere.rikkahub.data.repository.SshHostRepository,
     private val telegramBotPreferences: me.rerere.rikkahub.data.telegram.TelegramBotPreferences,
     private val telegramBotClient: me.rerere.rikkahub.data.telegram.TelegramBotClient,
@@ -571,6 +593,41 @@ class LocalTools(
         )
     }
 
+    /** Direct automation uses the same local surface for validation and execution. No
+     * orchestration options here: a workflow cannot recursively invoke itself. */
+    fun automationTools(context: ToolInvocationContext, intent: String = ""): List<Tool> {
+        val packs = settingsStore.settingsFlow.value.enabledCapabilityPacks
+        fun authorized(name: String) = CapabilityPackCatalog.isToolAllowedForPacks(
+            name, packs intersect settingsStore.settingsFlow.value.enabledCapabilityPacks,
+        )
+        val caller = context.copy(
+            isHeadless = true,
+            isUnattended = true,
+            allowBrowserInteract = CapabilityPack.BROWSER_INTERACT in packs,
+            isToolAuthorized = ::authorized,
+        )
+        return getTools(CapabilityPackCatalog.localToolOptionsFor(packs), caller)
+            .filter { it.name != "ask_user" && authorized(it.name) }
+            .map { tool ->
+                tool.copy(execute = { args ->
+                    check(authorized(tool.name)) { "capability_revoked: ${tool.name}" }
+                    val mode = approvalPreferences.currentPermissionMode()
+                    val needsApproval = tool.needsApproval(args)
+                    val allowed = when (mode) {
+                        ChatPermissionMode.FULL_ACCESS -> true
+                        ChatPermissionMode.MANUAL -> !needsApproval
+                        ChatPermissionMode.AUTO_REVIEW -> tool.name !in ToolApprovalDefaults.NO_ALWAYS_ALLOW &&
+                            autoApprovalPolicy.review(tool.name, args.jsonObject, needsApproval, intent).action == ToolReviewAction.ALLOW
+                    }
+                    // There is no interactive prompt in an action sequence. Fail closed if a
+                    // user decision is needed or settings changed while review was pending.
+                    check(allowed && approvalPreferences.currentPermissionMode() == mode) { "approval_required: ${tool.name}" }
+                    check(authorized(tool.name)) { "capability_revoked: ${tool.name}" }
+                    tool.execute(args)
+                })
+            }
+    }
+
     fun getTools(
         options: List<LocalToolOption>,
         invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
@@ -662,7 +719,7 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.CronJobs)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.scheduleJobTool(scheduledJobRepository, cronJobScheduler, settingsStore,
-                knownToolNamesProvider = { tools.map { it.name } }))
+                knownToolNamesProvider = { automationTools(invocationContext).map { it.name } }))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.listJobsTool(scheduledJobRepository))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.deleteJobTool(scheduledJobRepository, scheduledJobRunRepository, cronJobScheduler))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.pauseJobTool(scheduledJobRepository, cronJobScheduler))
@@ -697,7 +754,7 @@ class LocalTools(
             tools.add(transcribeAudioFileTool(context))
             // whisper_status is a free read-only pre-flight check — no approval needed.
             // The LLM calls this BEFORE attempting transcription to know what's set up.
-            tools.add(whisperStatusTool(context, settingsStore))
+            tools.add(whisperStatusTool(context, settingsStore, invocationContext))
         }
         if (options.contains(LocalToolOption.NotificationListener)) {
             tools.add(listRecentNotificationsTool())
@@ -728,15 +785,16 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.McpControl)) {
             val callerId = invocationContext.callerAssistantId?.let { kotlin.uuid.Uuid.parse(it) }
+            val isMcpUnattended: () -> Boolean = { isMcpControlUnattended(invocationContext) }
             tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpListTool(settingsStore, mcpManager, callerId))
             tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpGetTool(settingsStore, mcpManager, callerId))
-            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpAddTool(settingsStore, mcpManager, callerId))
-            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpUpdateTool(settingsStore, mcpManager))
-            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpDeleteTool(settingsStore, mcpManager))
-            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpSetEnabledTool(settingsStore, mcpManager))
-            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpTestTool(settingsStore, mcpManager))
+            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpAddTool(settingsStore, mcpManager, callerId, isMcpUnattended))
+            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpUpdateTool(settingsStore, mcpManager, callerId, isMcpUnattended))
+            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpDeleteTool(settingsStore, mcpManager, callerId))
+            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpSetEnabledTool(settingsStore, mcpManager, callerId, isMcpUnattended))
+            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpTestTool(settingsStore, mcpManager, callerId, isMcpUnattended))
             tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpListToolsTool(settingsStore, callerId))
-            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpSetToolApprovalTool(settingsStore))
+            tools.add(me.rerere.rikkahub.data.ai.mcp.control.mcpSetToolApprovalTool(settingsStore, callerId))
         }
         if (options.contains(LocalToolOption.ExternalAutomation)) {
             tools.add(me.rerere.rikkahub.automation.externalAutomationStatusTool(externalAutomationConfig))
@@ -748,11 +806,12 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.reliability.checkAppUpdatesTool(gitHubReleaseChecker))
             tools.add(me.rerere.rikkahub.reliability.generateBugReportTool(context, bugReportBuilder))
         }
-        if (options.contains(LocalToolOption.SubAgents)) {
-            // Pass the caller context so the recursion guard inside SubAgentEngine.dispatch
-            // can fire — the dispatch tool itself can't read its own coroutine context, but
-            // ChatService / cron / workflow / external-automation know who's calling at the
-            // moment they construct the tool list.
+        if (options.contains(LocalToolOption.SubAgents) &&
+            !settingsStore.settingsFlow.value.botModeMigrated
+        ) {
+            // Legacy pre-Bot-mode stack only. In Bot mode SubAgentEngine.dispatch is retired and
+            // task orchestration must go through TaskSessionEngine (task_dispatch) so capability
+            // packs + approval policy cannot be bypassed by a parallel stack.
             tools.add(
                 me.rerere.rikkahub.subagent.subagentDispatchTool(
                     subAgentEngine,
@@ -793,14 +852,14 @@ class LocalTools(
             // with the Workflows toggle on", which is non-deterministic across UI reorder).
             tools.add(me.rerere.rikkahub.workflow.tools.workflowCreateTool(
                 workflowRepository,
-                knownToolNamesProvider = { tools.map { it.name } },
+                knownToolNamesProvider = { automationTools(invocationContext).map { it.name } },
                 callerContext = invocationContext,
             ))
             tools.add(me.rerere.rikkahub.workflow.tools.workflowListTool(workflowRepository))
             tools.add(me.rerere.rikkahub.workflow.tools.workflowGetTool(workflowRepository))
             tools.add(me.rerere.rikkahub.workflow.tools.workflowUpdateTool(
                 workflowRepository,
-                knownToolNamesProvider = { tools.map { it.name } },
+                knownToolNamesProvider = { automationTools(invocationContext).map { it.name } },
                 callerContext = invocationContext,
             ))
             tools.add(me.rerere.rikkahub.workflow.tools.workflowDeleteTool(workflowRepository))
@@ -936,7 +995,7 @@ internal fun categorizeTool(name: String): String = when {
     name in setOf("take_photo", "record_audio", "speech_to_text", "verify_fingerprint") -> "camera"
     name in setOf("launch_app", "list_installed_apps", "open_url") -> "app"
     name in setOf(
-        "show_toast", "post_notification", "share", "share_file", "set_torch", "vibrate",
+        "post_notification", "share", "share_file", "set_torch", "vibrate",
         "get_brightness", "set_brightness", "get_volume", "set_volume"
     ) -> "device"
     name.startsWith("sdcard_") -> "file"

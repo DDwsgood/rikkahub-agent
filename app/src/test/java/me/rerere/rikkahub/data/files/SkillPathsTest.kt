@@ -3,8 +3,10 @@ package me.rerere.rikkahub.data.files
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SkillPathsTest {
@@ -116,6 +118,88 @@ class SkillPathsTest {
             assertNull(SkillPaths.resolveSkillFile(imagesDir, "/data/local/tmp/evil"))
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `resolve skill dir rejects symlinked skill directory`() {
+        val root = Files.createTempDirectory("skills-root").toFile()
+        val outside = Files.createTempDirectory("skills-outside").toFile()
+        try {
+            File(outside, "SKILL.md").writeText("---\nname: evil\ndescription: x\n---\n")
+            Files.createSymbolicLink(File(root, "evil-skill").toPath(), outside.toPath())
+            assertNull(SkillPaths.resolveSkillDir(root, "evil-skill"))
+        } finally {
+            root.deleteRecursively()
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `resolve skill file canonicalizes dot root path while strict parser rejects alias forms`() {
+        val root = Files.createTempDirectory("skills-root").toFile()
+        val skillDir = File(root, "skill").apply { mkdirs() }
+        File(skillDir, "SKILL.md").writeText("---\nname: skill\ndescription: d\n---\nbody")
+
+        try {
+            assertEquals(
+                File(skillDir, "SKILL.md").canonicalFile,
+                SkillPaths.resolveSkillFile(skillDir, "./SKILL.md"),
+            )
+            assertNull(SkillPaths.resolveSkillFile(skillDir, "a/../SKILL.md"))
+            assertEquals(
+                File(skillDir, "dir/file").canonicalFile,
+                SkillPaths.resolveSkillFile(skillDir, "dir//file"),
+            )
+
+            assertNull(SkillPaths.parseStrictRelativePath("./SKILL.md"))
+            assertNull(SkillPaths.parseStrictRelativePath("a/../SKILL.md"))
+            assertNull(SkillPaths.parseStrictRelativePath("dir//file"))
+            assertNull(SkillPaths.parseStrictRelativePath("/absolute"))
+            assertNull(SkillPaths.parseStrictRelativePath("a\\b"))
+            assertNull(SkillPaths.parseStrictRelativePath("dir/../escape"))
+            assertEquals("notes.md", SkillPaths.parseStrictRelativePath("notes.md"))
+            assertEquals("scripts/run.js", SkillPaths.parseStrictRelativePath("scripts/run.js"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `shared skill name validation rejects separators controls and overlong names`() {
+        assertTrue(SkillPaths.isValidSkillName("Display Name"))
+        assertTrue(SkillPaths.isValidSkillName("valid-skill"))
+        assertFalse(SkillPaths.isValidSkillName(""))
+        assertFalse(SkillPaths.isValidSkillName("   "))
+        assertFalse(SkillPaths.isValidSkillName("."))
+        assertFalse(SkillPaths.isValidSkillName(".."))
+        assertFalse(SkillPaths.isValidSkillName("a/b"))
+        assertFalse(SkillPaths.isValidSkillName("a\\b"))
+        assertFalse(SkillPaths.isValidSkillName("bad\u0000name"))
+        assertFalse(SkillPaths.isValidSkillName("bad\nname"))
+        assertFalse(SkillPaths.isValidSkillName(".rk_skill_tmp_reserved"))
+        assertFalse(SkillPaths.isValidSkillName("x".repeat(SkillPaths.MAX_SKILL_NAME_BYTES + 1)))
+        assertTrue(SkillPaths.isValidSkillName("x".repeat(SkillPaths.MAX_SKILL_NAME_BYTES)))
+    }
+
+    @Test
+    fun `resolve skill file rejects final and intermediate symlinks`() {
+        val root = Files.createTempDirectory("skills-root").toFile()
+        val outside = Files.createTempDirectory("skills-outside").toFile()
+        try {
+            val skillDir = File(root, "skill").apply { mkdirs() }
+            val secret = File(outside, "secret.md").apply { writeText("secret") }
+            Files.createSymbolicLink(File(skillDir, "link.md").toPath(), secret.toPath())
+            assertNull(SkillPaths.resolveSkillFile(skillDir, "link.md"))
+
+            val realDir = File(skillDir, "real").apply { mkdirs() }
+            File(realDir, "ok.md").writeText("ok")
+            Files.createSymbolicLink(File(skillDir, "alias").toPath(), realDir.toPath())
+            assertNull(SkillPaths.resolveSkillFile(skillDir, "alias/ok.md"))
+            assertNotNull(SkillPaths.resolveSkillFile(skillDir, "real/ok.md"))
+        } finally {
+            root.deleteRecursively()
+            outside.deleteRecursively()
         }
     }
 }

@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.NULL_CONTEXT
+import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.ai.tools.local.browserBackTool
 import me.rerere.rikkahub.data.ai.tools.local.browserClickAndReadTool
 import me.rerere.rikkahub.data.ai.tools.local.browserClickTool
@@ -12,13 +13,17 @@ import me.rerere.rikkahub.data.ai.tools.local.browserDoneTool
 import me.rerere.rikkahub.data.ai.tools.local.browserEvalJsTool
 import me.rerere.rikkahub.data.ai.tools.local.browserForwardTool
 import me.rerere.rikkahub.data.ai.tools.local.browserGetTextTool
+import me.rerere.rikkahub.data.ai.tools.local.browserHandleDialogTool
+import me.rerere.rikkahub.data.ai.tools.local.browserNewTabTool
 import me.rerere.rikkahub.data.ai.tools.local.browserOpenTool
 import me.rerere.rikkahub.data.ai.tools.local.browserPressKeyTool
 import me.rerere.rikkahub.data.ai.tools.local.browserScrollTool
 import me.rerere.rikkahub.data.ai.tools.local.browserSelectTool
+import me.rerere.rikkahub.data.ai.tools.local.browserSetViewportTool
 import me.rerere.rikkahub.data.ai.tools.local.browserSubmitTool
 import me.rerere.rikkahub.data.ai.tools.local.browserTypeTool
 import me.rerere.rikkahub.data.ai.tools.local.browserWaitForTool
+import me.rerere.rikkahub.data.ai.tools.local.clampBrowserViewport
 import me.rerere.rikkahub.data.ai.tools.local.createBrowserTool
 import me.rerere.rikkahub.data.ai.tools.local.resolveBrowserSelector
 import org.junit.After
@@ -325,8 +330,11 @@ class BrowserToolsTest {
         assertFalse(shouldBlockBrowserNavigation("http://localhost:8080/", "http://localhost:8080/"))
         assertFalse(shouldBlockBrowserNavigation("about", null))
         assertFalse(shouldBlockBrowserNavigation("about:blank", null))
-        assertFalse(shouldBlockBrowserNavigation("file", "file:///app/home.html"))
-        assertFalse(shouldBlockBrowserNavigation("file:///app/index.html", "file:///app/home.html"))
+        // file:// is always blocked (including file -> file): skill pages use the virtual
+        // https asset origin and browser WebViews disable file access entirely.
+        assertTrue(shouldBlockBrowserNavigation("file", "file:///app/home.html"))
+        assertTrue(shouldBlockBrowserNavigation("file:///app/index.html", "file:///app/home.html"))
+        assertTrue(shouldBlockBrowserNavigation("file:///data/user/0/excp.rikkahub.bot/files/datastore/settings.preferences_pb", "https://example.com"))
     }
 
     @Test fun `BrowserUserAgentPresets resolves desktop mobile and custom values`() {
@@ -334,5 +342,62 @@ class BrowserToolsTest {
         assertTrue(BrowserUserAgentPresets.resolve("mobile", "DefaultUA").contains("Mobile"))
         assertEquals("DefaultUA", BrowserUserAgentPresets.resolve("default", "DefaultUA"))
         assertEquals("CustomBot/1.0", BrowserUserAgentPresets.resolve("CustomBot/1.0", "DefaultUA"))
+    }
+
+    @Test fun `browser_done echoes result_url`() {
+        val out = execText(browserDoneTool(), """{"summary":"done","result_url":"https://example.com/result"}""")
+        assertTrue(out.contains("\"success\":true"))
+        assertTrue(out.contains("\"result_url\":\"https://example.com/result\""))
+    }
+
+    @Test fun `browser_handle_dialog rejects invalid action`() {
+        val out = execText(browserHandleDialogTool(), """{"action":"explode"}""")
+        assertTrue(out.contains("\"error\":\"invalid_action\""))
+        val missing = execText(browserHandleDialogTool(), "{}")
+        assertTrue(missing.contains("missing_action"))
+    }
+
+    @Test fun `browser_set_viewport clamps dimensions`() {
+        assertEquals(320 to 480, clampBrowserViewport(1, 1))
+        assertEquals(3840 to 3840, clampBrowserViewport(99999, 99999))
+        assertEquals(1080 to 1920, clampBrowserViewport(1080, 1920))
+        // Missing/out-of-range ints still validate before hitting controller.
+        val out = execText(browserSetViewportTool(), """{"width":10,"height":10}""")
+        assertTrue(out.contains("browser_not_open"))
+    }
+
+    @Test fun `browser_new_tab and browser_open fail closed without conversation context`() {
+        val contextWithoutConv = ToolInvocationContext()
+        val newTab = execText(browserNewTabTool(NULL_CONTEXT, contextWithoutConv), """{"url":"https://example.com"}""")
+        assertTrue(newTab.contains("missing_conversation_context"))
+        val open = execText(browserOpenTool(NULL_CONTEXT, contextWithoutConv), """{"url":"https://example.com"}""")
+        assertTrue(open.contains("missing_conversation_context"))
+    }
+
+    @Test fun `bind failure releases only a newly created headless session`() {
+        var releases = 0
+        val createdFailure = handleHeadlessBindFailure(createdNow = true) { releases++ }
+        assertFalse("bind failure must propagate as failure", createdFailure)
+        assertEquals("newly created session must be released on bind failure", 1, releases)
+
+        releases = 0
+        val existingFailure = handleHeadlessBindFailure(createdNow = false) { releases++ }
+        assertFalse("bind failure must propagate as failure", existingFailure)
+        assertEquals("existing session must be preserved on bind failure", 0, releases)
+    }
+
+    @Test fun `anonymous browser isolation strategy selection`() {
+        assertEquals(
+            BrowserIsolationStrategy.DEFAULT_AUTHENTICATED,
+            determineBrowserIsolationStrategy(allowCookies = true, multiProfileSupported = false),
+        )
+        assertEquals(
+            BrowserIsolationStrategy.ISOLATED_MULTI_PROFILE,
+            determineBrowserIsolationStrategy(allowCookies = false, multiProfileSupported = true),
+        )
+        assertEquals(
+            BrowserIsolationStrategy.COOKIELESS_INTERCEPT_FALLBACK,
+            determineBrowserIsolationStrategy(allowCookies = false, multiProfileSupported = false),
+        )
     }
 }

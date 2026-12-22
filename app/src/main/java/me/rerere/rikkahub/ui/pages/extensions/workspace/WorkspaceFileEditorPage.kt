@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.extensions.workspace
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -52,6 +54,7 @@ import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.webview.WebView
 import me.rerere.rikkahub.ui.components.webview.rememberWebViewState
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
@@ -72,25 +75,37 @@ fun WorkspaceFileEditorPage(
     val repository = koinInject<WorkspaceRepository>()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
     val editable = area == WorkspaceStorageArea.FILES
     val fileName = path.substringAfterLast('/').ifBlank { path }
     val extension = fileName.substringAfterLast('.', "").lowercase()
     val supportsPreview = extension in setOf("html", "htm", "svg")
-    var showPreview by rememberSaveable(id, area, path) { mutableStateOf(supportsPreview) }
+    var showPreview by rememberSaveable(id, area, path) { mutableStateOf(false) }
 
     val textState = rememberTextFieldState()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var originalContent by remember(id, area, path) { mutableStateOf<String?>(null) }
+    var showDiscardConfirm by remember { mutableStateOf(false) }
+    val hasUnsavedChanges = editable &&
+        originalContent != null &&
+        textState.text.toString() != originalContent
+
+    BackHandler(enabled = hasUnsavedChanges) {
+        showDiscardConfirm = true
+    }
 
     LaunchedEffect(id, area, path) {
         loading = true
         loadError = null
+        originalContent = null
         runCatching {
             repository.readTextForPreview(id, area, path)
         }.onSuccess { content ->
             textState.setTextAndPlaceCursorAtEnd(content)
+            originalContent = content
             loading = false
         }.onFailure {
             loadError = it.message ?: context.getString(R.string.workspace_file_editor_read_failed)
@@ -108,7 +123,7 @@ fun WorkspaceFileEditorPage(
         scope.launch {
             runCatching {
                 val output = context.contentResolver.openOutputStream(uri)
-                    ?: error("Could not open target URI")
+                    ?: error(context.getString(R.string.workspace_file_editor_export_open_failed))
                 repository.exportFile(id, area, path, output)
             }.onSuccess {
                 toaster.show(
@@ -184,7 +199,14 @@ fun WorkspaceFileEditorPage(
                         overflow = TextOverflow.Ellipsis,
                     )
                 },
-                navigationIcon = { BackButton() },
+                navigationIcon = {
+                    BackButton(
+                        onClick = {
+                            if (hasUnsavedChanges) showDiscardConfirm = true
+                            else navController.popBackStack()
+                        },
+                    )
+                },
                 actions = {
                     IconButton(onClick = ::exportToDownloads) {
                         Icon(
@@ -222,6 +244,7 @@ fun WorkspaceFileEditorPage(
                                             overwrite = true,
                                         )
                                     }.onSuccess {
+                                        originalContent = textState.text.toString()
                                         toaster.show(
                                             context.getString(R.string.workspace_file_editor_saved),
                                             type = ToastType.Success,
@@ -235,7 +258,7 @@ fun WorkspaceFileEditorPage(
                                     saving = false
                                 }
                             },
-                            enabled = !saving,
+                            enabled = !saving && hasUnsavedChanges,
                         ) {
                             Text(stringResource(R.string.common_save))
                         }
@@ -308,6 +331,30 @@ fun WorkspaceFileEditorPage(
             )
         }
     }
+
+    if (showDiscardConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDiscardConfirm = false },
+            title = { Text(stringResource(R.string.workspace_file_editor_unsaved_title)) },
+            text = { Text(stringResource(R.string.workspace_file_editor_unsaved_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardConfirm = false
+                    navController.popBackStack()
+                }) {
+                    Text(
+                        stringResource(R.string.workspace_file_editor_discard),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardConfirm = false }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -321,6 +368,8 @@ private fun WorkspaceWebPreview(
         baseUrl = "https://workspace-preview.invalid/",
         mimeType = if (isSvg) "image/svg+xml" else "text/html",
         settings = {
+            javaScriptEnabled = false
+            blockNetworkLoads = true
             allowFileAccess = false
             allowContentAccess = false
             builtInZoomControls = true
@@ -329,5 +378,6 @@ private fun WorkspaceWebPreview(
             loadWithOverviewMode = true
         },
     )
+    state.javaScriptEnabled = false
     WebView(state = state, modifier = modifier)
 }

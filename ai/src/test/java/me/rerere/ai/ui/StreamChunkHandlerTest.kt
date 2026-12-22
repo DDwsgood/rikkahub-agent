@@ -6,6 +6,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.accumulated
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.TextGenerationResult
 import org.junit.Assert.assertEquals
@@ -174,5 +175,92 @@ class StreamChunkHandlerTest {
         assertEquals(ServerToolStatus.COMPLETED, tool.status)
         assertEquals("raw", tool.metadata?.get("call")?.jsonPrimitive?.content)
         assertEquals("raw", tool.metadata?.get("result")?.jsonPrimitive?.content)
+    }
+
+    private val executedCall = UIMessagePart.Tool(
+        toolCallId = "call_0",
+        toolName = "read",
+        input = """{"path":"a"}""",
+        output = listOf(UIMessagePart.Text("done")),
+    )
+
+    @Test
+    fun `a reused call id from a later request becomes a separate unexecuted tool`() {
+        var messages = listOf(
+            UIMessage.user("go"),
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(executedCall)),
+        )
+        val handler = StreamChunkHandler(model)
+        messages = handler.handle(messages, StreamChunk.ToolCallStart("call_0", toolName = "write"))
+        messages = handler.handle(messages, StreamChunk.ToolCallDelta("call_0", inputDelta = """{"path":"""))
+        messages = handler.handle(messages, StreamChunk.ToolCallStart("call_0", toolName = "write"))
+        messages = handler.handle(messages, StreamChunk.ToolCallDelta("call_0", inputDelta = "\"b\"}"))
+
+        val tools = messages.last().getTools()
+        assertEquals(2, tools.size)
+        assertEquals(executedCall, tools[0])
+        assertEquals("write", tools[1].toolName)
+        assertEquals("""{"path":"b"}""", tools[1].input)
+        assertEquals(false, tools[1].isExecuted)
+        assertEquals(2, tools.map { it.toolCallId }.toSet().size)
+    }
+
+    @Test
+    fun `non-streaming result with a reused call id keeps the executed tool untouched`() {
+        for (id in listOf("call_0", "")) {
+            val base = executedCall.copy(toolCallId = id)
+            val result = TextGenerationResult(
+                id = "r", model = "m",
+                message = UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Tool(toolCallId = id, toolName = "write", input = "{}")),
+                ),
+            )
+            val tools = listOf(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(base)))
+                .handleTextGenerationResult(result, model).last().getTools()
+            assertEquals(2, tools.size)
+            assertEquals(base, tools[0])
+            assertEquals("{}", tools[1].input)
+            assertEquals(false, tools[1].isExecuted)
+        }
+    }
+
+    @Test
+    fun `usage accumulates across requests but not across frames of one request`() {
+        var messages = listOf(UIMessage.user("go"))
+        val first = StreamChunkHandler(model)
+        messages = first.handle(messages, StreamChunk.Usage(TokenUsage(promptTokens = 100, cost = 0.1)))
+        messages = first.handle(messages, StreamChunk.Usage(TokenUsage(promptTokens = 100, completionTokens = 4)))
+        messages = first.handle(messages, StreamChunk.Usage(TokenUsage(promptTokens = 100, completionTokens = 10)))
+        val second = StreamChunkHandler(model)
+        messages = second.handle(messages, StreamChunk.Usage(TokenUsage()))
+        assertEquals(100, messages.last().usage?.promptTokens)
+        messages = second.handle(messages, StreamChunk.Usage(TokenUsage(promptTokens = 150, completionTokens = 7)))
+        messages = second.handle(messages, StreamChunk.Usage(TokenUsage(completionTokens = 20, cost = 0.2)))
+
+        val usage = messages.last().usage!!
+        assertEquals("context size follows the latest request", 170, usage.totalTokens)
+        val total = usage.accumulated()
+        assertEquals(250, total.promptTokens)
+        assertEquals(30, total.completionTokens)
+        assertEquals(280, total.totalTokens)
+        assertEquals(0.3, total.cost!!, 1e-9)
+    }
+
+    @Test
+    fun `non-streaming usage accumulates and a result without usage keeps it`() {
+        fun result(usage: TokenUsage?) = TextGenerationResult(
+            id = "r", model = "m",
+            message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("x"))),
+            usage = usage,
+        )
+        val usage = listOf(UIMessage.user("go"))
+            .handleTextGenerationResult(result(TokenUsage(promptTokens = 100, completionTokens = 10)), model)
+            .handleTextGenerationResult(result(null), model)
+            .handleTextGenerationResult(result(TokenUsage(promptTokens = 150, completionTokens = 20)), model)
+            .last().usage!!
+        assertEquals(150, usage.promptTokens)
+        assertEquals(250, usage.accumulated().promptTokens)
+        assertEquals(30, usage.accumulated().completionTokens)
     }
 }

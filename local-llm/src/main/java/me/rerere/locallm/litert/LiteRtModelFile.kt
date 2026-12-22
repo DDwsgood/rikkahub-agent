@@ -56,11 +56,39 @@ internal object LiteRtModelFile {
     /** Bounds a declared ceiling has to fall in to be believable. */
     private val PLAUSIBLE_TOKENS = 128..(1 shl 20)
 
+    private data class CacheKey(val path: String, val lastModified: Long, val length: Long)
+
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<CacheKey, Int?>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, Int?>?): Boolean =
+            size > 16
+    }
+
+    internal fun clearCacheForTest() {
+        synchronized(cacheLock) { cache.clear() }
+    }
+
     /**
      * The token ceiling [file] declares, or null when it declares none or cannot be read.
      * Never throws: an unreadable or unexpected file just means "unknown ceiling".
+     * Cached by (path, mtime, length) so each generation turn does not re-read 64 KiB of
+     * file header metadata.
      */
-    fun readDeclaredMaxTokens(file: File): Int? = runCatching {
+    fun readDeclaredMaxTokens(file: File): Int? {
+        val key = CacheKey(
+            path = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath),
+            lastModified = file.lastModified(),
+            length = file.length(),
+        )
+        synchronized(cacheLock) {
+            if (cache.containsKey(key)) return cache[key]
+        }
+        val value = readDeclaredMaxTokensUncached(file)
+        synchronized(cacheLock) { cache[key] = value }
+        return value
+    }
+
+    private fun readDeclaredMaxTokensUncached(file: File): Int? = runCatching {
         val head = ByteArray(HEAD_BYTES)
         val read = file.inputStream().use { it.read(head) }
         if (read < 64 || !head.startsWith(MAGIC)) return@runCatching null

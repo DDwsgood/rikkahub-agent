@@ -2,10 +2,15 @@ package me.rerere.rikkahub.data.agentrun
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.RouteActivity
+import kotlin.uuid.Uuid
 
 private const val TAG = "AgentRunBootRecovery"
 
@@ -14,9 +19,10 @@ private const val TAG = "AgentRunBootRecovery"
  *
  * Run once per process start from [me.rerere.rikkahub.RikkaHubApp.onCreate], after Koin
  * init. The ledger is the source of truth for "which autonomous runs were mid-flight when
- * the process died": any row still in `running` / `awaiting_approval` / `queued` that
- * hasn't been touched in [AgentRunDefaults.STRANDED_THRESHOLD_MS] is stranded — the
- * process that owned it is gone (a live run updates its row well within 30 minutes).
+ * the process died": any row still in `running` / `awaiting_approval` / `queued` whose last
+ * heartbeat/update predates the current process boot epoch is stranded. Both this sweep and
+ * `task_sessions` recovery use the same bootEpochMs cutoff, so a row can never be considered
+ * live by one ledger and dead by the other.
  *
  * Stranded rows are flipped to [AgentRunStatus.process_lost] and a SINGLE aggregate
  * notification is posted (no per-row storm) — mirrors the Phase 9.5 cron stranded-row
@@ -44,11 +50,14 @@ class AgentRunBootRecovery(
     /**
      * Walk the ledger, flip stranded rows to `process_lost`, fire one aggregate
      * notification if anything was flipped. Returns the count flipped (useful for tests).
+     *
+     * [bootEpochMs] is the process boot timestamp captured synchronously before startup
+     * work creates any new run. Rows last alive at/after it belong to this process and are
+     * left alone; rows older than it were owned by the dead previous process.
      */
-    suspend fun runRecovery(): Int {
+    suspend fun runRecovery(bootEpochMs: Long = System.currentTimeMillis()): Int {
         return runCatching {
-            val cutoff = System.currentTimeMillis() - AgentRunDefaults.STRANDED_THRESHOLD_MS
-            val stranded = repository.getStranded(cutoff)
+            val stranded = repository.getStranded(bootEpochMs)
             if (stranded.isEmpty()) {
                 logSafe { Log.i(TAG, "runRecovery: no stranded runs") }
                 return@runCatching 0
@@ -66,11 +75,11 @@ class AgentRunBootRecovery(
 
     suspend fun recoverStaleTaskSessions(
         taskSessionRepo: me.rerere.rikkahub.data.repository.TaskSessionRepository,
-        reason: String = "应用重启后中断，可进入详情页继续追问",
+        reason: String = "Interrupted by app restart",
         bootEpochMs: Long = System.currentTimeMillis(),
     ): Int = runCatching {
-        // P1-10: Scope recovery strictly to tasks created BEFORE this process booted so any new
-        // task launched during asynchronous startup migration can NEVER be falsely killed.
+        // Same bootEpochMs cutoff as runRecovery: only rows both created AND last alive
+        // before this process booted are stale. A task created/updated during startup is safe.
         val count = taskSessionRepo.markStaleActiveTasksInterrupted(
             reason = reason,
             createdBeforeMs = bootEpochMs,
@@ -103,7 +112,7 @@ class AgentRunBootRecovery(
                     nm.createNotificationChannel(
                         NotificationChannel(
                             CHANNEL_ID,
-                            "Autonomous run recovery",
+                            context.getString(R.string.agent_run_recovery_channel_name),
                             NotificationManager.IMPORTANCE_HIGH,
                         )
                     )
@@ -112,12 +121,32 @@ class AgentRunBootRecovery(
                     .eachCount()
                 val breakdown = byKind.entries.joinToString(", ") { "${it.value} ${it.key}" }
                 val title = if (stranded.size == 1) {
-                    "An autonomous run was interrupted"
+                    context.getString(R.string.agent_run_recovery_title_single)
                 } else {
-                    "${stranded.size} autonomous runs were interrupted"
+                    context.getString(R.string.agent_run_recovery_title_multiple, stranded.size)
                 }
-                val text = "The app was killed mid-run ($breakdown). " +
-                    "If this keeps happening, check the battery whitelist and foreground service settings."
+                val text = context.getString(R.string.agent_run_recovery_text, breakdown)
+                val launchIntent = Intent(context, RouteActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    if (stranded.size == 1) {
+                        val only = stranded.single()
+                        val kind = AgentRunKind.fromWire(only.kind)
+                        if (kind == AgentRunKind.Telegram ||
+                            kind == AgentRunKind.SubAgent ||
+                            kind == AgentRunKind.ExternalAutomation
+                        ) {
+                            runCatching { Uuid.parse(only.domainId) }.getOrNull()?.let { convId ->
+                                putExtra("conversationId", convId.toString())
+                            }
+                        }
+                    }
+                }
+                val contentIntent = PendingIntent.getActivity(
+                    context,
+                    AGGREGATE_NOTIF_ID,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
                 val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                     .setContentTitle(title)
                     .setContentText(text)
@@ -126,6 +155,7 @@ class AgentRunBootRecovery(
                     .setCategory(NotificationCompat.CATEGORY_REMINDER)
                     .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setContentIntent(contentIntent)
                     .setAutoCancel(true)
                 NotificationManagerCompat.from(context).notify(AGGREGATE_NOTIF_ID, builder.build())
             }.onFailure {

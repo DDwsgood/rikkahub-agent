@@ -11,6 +11,12 @@ class McpConnectionKeyTest {
     )
 
     @Test
+    fun `changing stdio workspace changes connection key`() {
+        val stdio = McpServerConfig.StdioTransportServer(workspaceId = "first", command = "sh")
+        assertNotEquals(stdio.connectionKey(), stdio.copy(workspaceId = "second").connectionKey())
+    }
+
+    @Test
     fun `tool metadata does not affect connection key`() {
         val withTools = base.copy(
             commonOptions = base.commonOptions.copy(

@@ -41,6 +41,7 @@ object NodeFavoriteAdapter : FavoriteAdapter<NodeFavoriteTarget> {
             metaJson = JsonInstant.encodeToString(meta),
             createdAt = existing?.createdAt ?: now,
             updatedAt = now,
+            conversationId = target.conversationId.toString(),
         )
     }
 

@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -18,8 +17,7 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.SessionKind
-import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -32,11 +30,11 @@ private const val TAG = "HistoryVM"
 
 enum class HistoryFilter(val wire: String) {
     ALL("all"),
-    CURRENT_ASSISTANT("current"),
     SCRATCHPADS("scratchpad"),
     TASKS("task");
 
     companion object {
+        /** Unknown or retired wire values (e.g. the old "current") fall back to [ALL]. */
         fun fromWire(value: String?): HistoryFilter =
             entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: ALL
     }
@@ -44,15 +42,10 @@ enum class HistoryFilter(val wire: String) {
 
 class HistoryVM(
     private val conversationRepo: ConversationRepository,
-    private val settingsStore: SettingsStore,
     private val chatService: ChatService,
     private val folderRepo: FolderRepository,
     private val appScope: AppScope,
 ) : ViewModel() {
-    val assistant = settingsStore.settingsFlow
-        .map { it.getCurrentAssistant() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
     private val _filter = MutableStateFlow(HistoryFilter.ALL)
     val filter: StateFlow<HistoryFilter> = _filter.asStateFlow()
 
@@ -88,15 +81,7 @@ class HistoryVM(
         }
     }
 
-    private val baseConversations = combine(assistant, _filter) { currentAssistant, activeFilter ->
-        currentAssistant to activeFilter
-    }.flatMapLatest { (currentAssistant, activeFilter) ->
-        if (activeFilter == HistoryFilter.CURRENT_ASSISTANT) {
-            conversationRepo.getConversationsOfAssistant(currentAssistant?.id ?: Uuid.random())
-        } else {
-            conversationRepo.getAllConversationsLight()
-        }
-    }.catch {
+    private val baseConversations = conversationRepo.getAllConversationsLight().catch {
         Log.e(TAG, "Error: ${it.message}")
     }
 
@@ -111,7 +96,7 @@ class HistoryVM(
             .filterNot { it.id in pendingDeletes }
             .filter { conv ->
                 when (activeFilter) {
-                    HistoryFilter.ALL, HistoryFilter.CURRENT_ASSISTANT -> true
+                    HistoryFilter.ALL -> true
                     HistoryFilter.SCRATCHPADS -> kindMap[conv.id] == SessionKind.SCRATCHPAD
                     HistoryFilter.TASKS -> kindMap[conv.id] == SessionKind.TASK
                 }
@@ -119,6 +104,9 @@ class HistoryVM(
             .filter { conv ->
                 folderId == null || conv.folderId == folderId
             }
+            // The source query is already ordered by is_pinned DESC, update_at DESC; this stable
+            // reorder only lifts the persistent Main Bot thread above pinned entries.
+            .sortedWith(compareBy<Conversation> { it.id != MAIN_BOT_CONVERSATION_ID })
             .toList()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -163,9 +151,8 @@ class HistoryVM(
     fun createFolder(name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
-        val targetAssistant = assistant.value ?: return
         viewModelScope.launch {
-            runCatching { folderRepo.createFolder(targetAssistant.id, trimmed) }
+            runCatching { folderRepo.createFolder(DEFAULT_ASSISTANT_ID, trimmed) }
         }
     }
 

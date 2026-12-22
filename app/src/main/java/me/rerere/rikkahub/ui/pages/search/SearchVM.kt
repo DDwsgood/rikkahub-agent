@@ -1,20 +1,24 @@
 package me.rerere.rikkahub.ui.pages.search
 
+import android.app.Application
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -23,31 +27,31 @@ import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import kotlin.uuid.Uuid
 
 private const val SORT_ORDER_PREF_KEY = "search_page_sort_order"
-
-enum class MessageSearchScope {
-    CURRENT_ASSISTANT,
-    ALL_ASSISTANTS,
-}
+private const val TAG = "SearchVM"
 
 private data class SearchRequest(
     val query: String,
     val sort: MessageSearchSort,
-    val scope: MessageSearchScope,
-    val assistantId: Uuid?,
     val debounce: Boolean,
 )
 
 class SearchVM(
     private val context: Application,
     private val conversationRepo: ConversationRepository,
-    private val settingsStore: SettingsStore,
 ) : ViewModel() {
     private val searchRequests = Channel<SearchRequest>(Channel.CONFLATED)
-    private var currentAssistantId: Uuid? = null
+
+    /** Session kind per conversation, used to badge results and route task sessions correctly. */
+    val sessionKindByConvId: StateFlow<Map<Uuid, SessionKind>> = conversationRepo.historyKinds()
+        .map { it + (MAIN_BOT_CONVERSATION_ID to SessionKind.MAIN_BOT) }
+        .catch { Log.e(TAG, "Error observing session kinds: ${it.message}") }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            mapOf(MAIN_BOT_CONVERSATION_ID to SessionKind.MAIN_BOT),
+        )
 
     var searchQuery by mutableStateOf("")
-        private set
-    var searchScope by mutableStateOf(MessageSearchScope.CURRENT_ASSISTANT)
         private set
     var sortOrder by mutableStateOf(
         runCatching {
@@ -70,28 +74,11 @@ class SearchVM(
         viewModelScope.launch {
             searchRequests.receiveAsFlow().collectLatest { request -> performSearch(request) }
         }
-        viewModelScope.launch {
-            settingsStore.settingsFlow
-                .map { it.getCurrentAssistant().id }
-                .distinctUntilChanged()
-                .collect { assistantId ->
-                    currentAssistantId = assistantId
-                    if (searchScope == MessageSearchScope.CURRENT_ASSISTANT) {
-                        search()
-                    }
-                }
-        }
     }
 
     fun onQueryChange(query: String) {
         searchQuery = query
         requestSearch(debounce = true)
-    }
-
-    fun onScopeChange(scope: MessageSearchScope) {
-        if (searchScope == scope) return
-        searchScope = scope
-        search()
     }
 
     fun onSortChange(sort: MessageSearchSort) {
@@ -106,16 +93,10 @@ class SearchVM(
     }
 
     private fun requestSearch(debounce: Boolean = false) {
-        val assistantId = when (searchScope) {
-            MessageSearchScope.CURRENT_ASSISTANT -> currentAssistantId
-            MessageSearchScope.ALL_ASSISTANTS -> null
-        }
         searchRequests.trySend(
             SearchRequest(
                 query = searchQuery,
                 sort = sortOrder,
-                scope = searchScope,
-                assistantId = assistantId,
                 debounce = debounce,
             )
         )
@@ -137,15 +118,15 @@ class SearchVM(
 
     private suspend fun performSearch(request: SearchRequest) {
         results = emptyList()
-        if (request.query.isBlank() ||
-            (request.scope == MessageSearchScope.CURRENT_ASSISTANT && request.assistantId == null)
-        ) {
+        if (request.query.isBlank()) {
             return
         }
         isLoading = true
         try {
             if (request.debounce) delay(300L)
-            results = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
+            // Global search covers every Bot-visible conversation; scratchpads stay private and
+            // are filtered out inside MessageFtsManager.
+            results = conversationRepo.searchMessages(request.query, request.sort)
         } finally {
             isLoading = false
         }

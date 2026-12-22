@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai
 
 import me.rerere.rikkahub.data.ai.limits.ToolRuntimeLimits
 import me.rerere.rikkahub.data.preferences.TermuxDefaults
+import me.rerere.rikkahub.data.preferences.TermuxPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -12,7 +13,14 @@ class GenerationHandlerToolExecutionTest {
     @Test
     fun maxSteps_defaultIsZeroUnlimited() {
         assertEquals(0, TermuxDefaults.DEFAULT_MAX_TOOL_STEPS)
-        assertEquals(TermuxDefaults.DEFAULT_MAX_TOOL_STEPS, ToolRuntimeLimits.maxToolSteps)
+        assertEquals(0, ToolRuntimeLimits.maxToolSteps)
+        // The dead writable setting was removed: no setter or flow remains exposed.
+        assertTrue(
+            "TermuxPreferences must not expose the removed maxToolSteps configuration API",
+            TermuxPreferences::class.java.methods.none {
+                it.name == "setMaxToolSteps" || it.name == "maxToolStepsFlow"
+            },
+        )
     }
 
     @Test

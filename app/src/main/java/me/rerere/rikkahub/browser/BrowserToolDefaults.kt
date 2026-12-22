@@ -108,7 +108,11 @@ object BrowserToolDefaults {
     const val MIN_PER_TOOL_TIMEOUT_MS = 10_000L          // 10 s
     const val MAX_PER_TOOL_TIMEOUT_MS = 600_000L         // 10 min
 
-    /** Single-task window (hard cap on one AI-driven browser task to bound runaway loops). */
+    /**
+     * Idle timeout for an AI-driven headless browser task / pooled session. A task itself has
+     * no total duration cap while active; after this much inactivity another conversation may
+     * take over the browser and the idle session is released.
+     */
     const val DEFAULT_SINGLE_TASK_TIMEOUT_MS = 300_000L  // 5 min
     const val MIN_SINGLE_TASK_TIMEOUT_MS = 60_000L       // 1 min
     const val MAX_SINGLE_TASK_TIMEOUT_MS = 3_600_000L    // 60 min
@@ -117,7 +121,7 @@ object BrowserToolDefaults {
     fun clampPerToolTimeoutMs(ms: Long): Long =
         ms.coerceIn(MIN_PER_TOOL_TIMEOUT_MS, MAX_PER_TOOL_TIMEOUT_MS)
 
-    /** Clamp a single-task timeout (ms) into the supported range. */
+    /** Clamp the task idle timeout (ms) into the supported range. */
     fun clampSingleTaskTimeoutMs(ms: Long): Long =
         ms.coerceIn(MIN_SINGLE_TASK_TIMEOUT_MS, MAX_SINGLE_TASK_TIMEOUT_MS)
 }

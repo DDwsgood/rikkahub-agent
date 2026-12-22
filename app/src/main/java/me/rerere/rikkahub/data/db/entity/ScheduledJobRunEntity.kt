@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.db.entity
 
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -12,14 +13,22 @@ import androidx.room.PrimaryKey
  * Bounded per jobId by ScheduledJobRunDao.trim(), which runs at the end of every fire and keeps
  * the newest N successes and the newest N of every other outcome separately (N is at least 100).
  */
-// getRecent / trim / getMostRecent all read "WHERE jobId = ? ORDER BY startedAtMs DESC", and
-// countSuccessful reads "WHERE jobId = ? AND outcome = 'success'"; without these the history
-// table is a full scan per fire.
+// getRecent / trim / getMostRecentNonSkipForSlot read "WHERE jobId = ? ORDER BY startedAtMs DESC",
+// and trim also filters by outcome; without these the history table is a full scan per fire.
 @Entity(
     tableName = "scheduled_job_runs",
+    foreignKeys = [
+        ForeignKey(
+            entity = ScheduledJobEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["jobId"],
+            onDelete = ForeignKey.CASCADE,
+        )
+    ],
     indices = [
         Index(value = ["jobId", "startedAtMs"]),
         Index(value = ["jobId", "outcome"]),
+        Index(value = ["jobId"]),
     ]
 )
 data class ScheduledJobRunEntity(

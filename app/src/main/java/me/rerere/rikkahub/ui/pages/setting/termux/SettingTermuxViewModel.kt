@@ -30,11 +30,9 @@ class SettingTermuxViewModel(
         },
         prefs.maxStderrFlow(),
         prefs.aptWrapEnabledFlow(),
-        prefs.maxToolStepsFlow(),
-    ) { partial, maxStderr, aptWrap, maxToolSteps ->
+    ) { partial, maxStderr, aptWrap ->
         TermuxRuntimeConfig(
             commandTimeoutMs  = partial.commandTimeoutMs,
-            maxToolSteps      = maxToolSteps,
             verifyTimeoutMs   = partial.verifyTimeoutMs,
             defaultWorkingDir = partial.defaultWorkingDir,
             maxStdoutBytes    = partial.maxStdoutBytes,
@@ -46,7 +44,6 @@ class SettingTermuxViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = TermuxRuntimeConfig(
             commandTimeoutMs  = TermuxDefaults.DEFAULT_COMMAND_TIMEOUT_MS,
-            maxToolSteps      = TermuxDefaults.DEFAULT_MAX_TOOL_STEPS,
             verifyTimeoutMs   = TermuxDefaults.DEFAULT_VERIFY_TIMEOUT_MS,
             defaultWorkingDir = TermuxDefaults.DEFAULT_WORKING_DIR,
             maxStdoutBytes    = TermuxDefaults.DEFAULT_MAX_STDOUT,
@@ -60,12 +57,6 @@ class SettingTermuxViewModel(
     /** [seconds] is the UI display unit for command timeout. Clamping in [TermuxPreferences]. */
     fun setCommandTimeoutSeconds(seconds: Long) {
         viewModelScope.launch { prefs.setCommandTimeoutMs(seconds * 1_000L) }
-    }
-
-    /** Tool-call iterations allowed in one turn (issue #22). Clamping in [TermuxPreferences]. */
-    fun setMaxToolSteps(steps: Long) {
-        val value = steps.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
-        viewModelScope.launch { prefs.setMaxToolSteps(value) }
     }
 
     /** [seconds] is the UI display unit for verify timeout. */

@@ -1,6 +1,9 @@
 package me.rerere.locallm
 
 import android.content.Context
+import android.util.Log
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -13,6 +16,7 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
 
+private const val TAG = "LocalRuntimePrefs"
 private val Context.localRuntimeDataStore by preferencesDataStore(name = "local_runtime_prefs")
 
 /**
@@ -127,6 +131,8 @@ class LocalRuntimePreferences(private val context: Context) {
                 MapSerializer(String.serializer(), String.serializer()),
                 raw,
             )
+        }.onFailure {
+            Log.e(TAG, "Corrupt perf telemetry JSON; ignoring $raw.length chars", it)
         }.getOrDefault(emptyMap())
         return rawMap.mapNotNull { (modelId, packed) ->
             val parts = packed.split("|")
@@ -151,9 +157,23 @@ class LocalRuntimePreferences(private val context: Context) {
      *  same modelId; other models' samples are preserved. */
     suspend fun setPerfTelemetry(runtime: LocalRuntime, sample: PerfSample) {
         context.localRuntimeDataStore.edit { prefs ->
-            val current = decodePerfMap(prefs[perfTelemetryKey(runtime)]).toMutableMap()
+            val key = perfTelemetryKey(runtime)
+            val raw = prefs[key]
+            if (!raw.isNullOrBlank()) {
+                runCatching {
+                    json.decodeFromString(
+                        MapSerializer(String.serializer(), String.serializer()),
+                        raw,
+                    )
+                }.onFailure {
+                    // Preserve the corrupt raw payload instead of silently wiping telemetry.
+                    prefs[backupKey(key)] = raw
+                    Log.e(TAG, "Corrupt perf telemetry JSON; backed up raw value", it)
+                }
+            }
+            val current = decodePerfMap(raw).toMutableMap()
             current[sample.modelId] = sample
-            prefs[perfTelemetryKey(runtime)] = encodePerfMap(current)
+            prefs[key] = encodePerfMap(current)
         }
     }
 
@@ -184,6 +204,15 @@ class LocalRuntimePreferences(private val context: Context) {
         val LITERTLM_SDK_VERSION: String = BuildConfig.LITERTLM_SDK_VERSION
     }
 
+    private fun backupKey(key: Preferences.Key<String>) =
+        stringPreferencesKey("${key.name}_corrupt_backup")
+
+    private fun backupCorruptRaw(prefs: MutablePreferences, key: Preferences.Key<String>, raw: String?) {
+        val value = raw?.takeIf { it.isNotBlank() } ?: return
+        prefs[backupKey(key)] = value
+        Log.e(TAG, "Preserved corrupt JSON payload for key '${key.name}' under '${backupKey(key).name}'")
+    }
+
     private fun decodeInstalledMap(raw: String?): Map<String, String> {
         if (raw.isNullOrBlank()) return emptyMap()
         return runCatching {
@@ -191,6 +220,8 @@ class LocalRuntimePreferences(private val context: Context) {
                 MapSerializer(String.serializer(), String.serializer()),
                 raw,
             )
+        }.onFailure {
+            Log.e(TAG, "Corrupt installed-models JSON; ignoring $raw.length chars", it)
         }.getOrDefault(emptyMap())
     }
 
@@ -198,7 +229,40 @@ class LocalRuntimePreferences(private val context: Context) {
         if (raw.isNullOrBlank()) return emptySet()
         return runCatching {
             json.decodeFromString(SetSerializer(String.serializer()), raw)
+        }.onFailure {
+            Log.e(TAG, "Corrupt string-set JSON; ignoring $raw.length chars", it)
         }.getOrDefault(emptySet())
+    }
+
+    private fun decodeInstalledMapForWrite(
+        prefs: MutablePreferences,
+        key: Preferences.Key<String>,
+    ): MutableMap<String, String> {
+        val raw = prefs[key]
+        if (raw.isNullOrBlank()) return mutableMapOf()
+        return runCatching {
+            json.decodeFromString(
+                MapSerializer(String.serializer(), String.serializer()),
+                raw,
+            ).toMutableMap()
+        }.onFailure {
+            backupCorruptRaw(prefs, key, raw)
+            Log.e(TAG, "Corrupt installed-models JSON while writing; backed up raw value", it)
+        }.getOrElse { mutableMapOf() }
+    }
+
+    private fun decodeStringSetForWrite(
+        prefs: MutablePreferences,
+        key: Preferences.Key<String>,
+    ): MutableSet<String> {
+        val raw = prefs[key]
+        if (raw.isNullOrBlank()) return mutableSetOf()
+        return runCatching {
+            json.decodeFromString(SetSerializer(String.serializer()), raw).toMutableSet()
+        }.onFailure {
+            backupCorruptRaw(prefs, key, raw)
+            Log.e(TAG, "Corrupt string-set JSON while writing; backed up raw value", it)
+        }.getOrElse { mutableSetOf() }
     }
 
     fun acceleratorFlow(runtime: LocalRuntime): Flow<String?> =
@@ -270,20 +334,21 @@ class LocalRuntimePreferences(private val context: Context) {
 
     suspend fun addInstalledModel(runtime: LocalRuntime, fileName: String, absolutePath: String) {
         context.localRuntimeDataStore.edit { prefs ->
-            val raw = prefs[installedModelsKey(runtime)]
-            val current = decodeInstalledMap(raw).toMutableMap()
+            val installedKey = installedModelsKey(runtime)
+            val current = decodeInstalledMapForWrite(prefs, installedKey)
             current[fileName] = absolutePath
-            prefs[installedModelsKey(runtime)] = json.encodeToString(
+            prefs[installedKey] = json.encodeToString(
                 MapSerializer(String.serializer(), String.serializer()),
                 current,
             )
             // Re-installing or re-importing a model explicitly un-hides it.
-            val hidden = decodeStringSet(prefs[hiddenModelsKey(runtime)]).toMutableSet()
+            val hiddenKey = hiddenModelsKey(runtime)
+            val hidden = decodeStringSetForWrite(prefs, hiddenKey)
             if (hidden.remove(fileName)) {
                 if (hidden.isEmpty()) {
-                    prefs.remove(hiddenModelsKey(runtime))
+                    prefs.remove(hiddenKey)
                 } else {
-                    prefs[hiddenModelsKey(runtime)] = json.encodeToString(
+                    prefs[hiddenKey] = json.encodeToString(
                         SetSerializer(String.serializer()),
                         hidden,
                     )
@@ -302,9 +367,10 @@ class LocalRuntimePreferences(private val context: Context) {
 
     suspend fun hideModel(runtime: LocalRuntime, fileName: String) {
         context.localRuntimeDataStore.edit { prefs ->
-            val current = decodeStringSet(prefs[hiddenModelsKey(runtime)]).toMutableSet()
+            val key = hiddenModelsKey(runtime)
+            val current = decodeStringSetForWrite(prefs, key)
             if (current.add(fileName)) {
-                prefs[hiddenModelsKey(runtime)] = json.encodeToString(
+                prefs[key] = json.encodeToString(
                     SetSerializer(String.serializer()),
                     current,
                 )
@@ -314,12 +380,13 @@ class LocalRuntimePreferences(private val context: Context) {
 
     suspend fun unhideModel(runtime: LocalRuntime, fileName: String) {
         context.localRuntimeDataStore.edit { prefs ->
-            val current = decodeStringSet(prefs[hiddenModelsKey(runtime)]).toMutableSet()
+            val key = hiddenModelsKey(runtime)
+            val current = decodeStringSetForWrite(prefs, key)
             if (current.remove(fileName)) {
                 if (current.isEmpty()) {
-                    prefs.remove(hiddenModelsKey(runtime))
+                    prefs.remove(key)
                 } else {
-                    prefs[hiddenModelsKey(runtime)] = json.encodeToString(
+                    prefs[key] = json.encodeToString(
                         SetSerializer(String.serializer()),
                         current,
                     )
@@ -345,9 +412,10 @@ class LocalRuntimePreferences(private val context: Context) {
     /** Mark [fileName] as vision-unavailable. Idempotent. */
     suspend fun setVisionUnavailable(runtime: LocalRuntime, fileName: String) {
         context.localRuntimeDataStore.edit { prefs ->
-            val current = decodeStringSet(prefs[visionUnavailableKey(runtime)]).toMutableSet()
+            val key = visionUnavailableKey(runtime)
+            val current = decodeStringSetForWrite(prefs, key)
             if (current.add(fileName)) {
-                prefs[visionUnavailableKey(runtime)] = json.encodeToString(
+                prefs[key] = json.encodeToString(
                     SetSerializer(String.serializer()),
                     current,
                 )
@@ -359,12 +427,13 @@ class LocalRuntimePreferences(private val context: Context) {
      *  affordance — after the user updates GPU drivers / changes ROM / moves the file. */
     suspend fun clearVisionUnavailable(runtime: LocalRuntime, fileName: String) {
         context.localRuntimeDataStore.edit { prefs ->
-            val current = decodeStringSet(prefs[visionUnavailableKey(runtime)]).toMutableSet()
+            val key = visionUnavailableKey(runtime)
+            val current = decodeStringSetForWrite(prefs, key)
             if (current.remove(fileName)) {
                 if (current.isEmpty()) {
-                    prefs.remove(visionUnavailableKey(runtime))
+                    prefs.remove(key)
                 } else {
-                    prefs[visionUnavailableKey(runtime)] = json.encodeToString(
+                    prefs[key] = json.encodeToString(
                         SetSerializer(String.serializer()),
                         current,
                     )
@@ -385,10 +454,11 @@ class LocalRuntimePreferences(private val context: Context) {
     suspend fun clearAllVisionUnavailable(runtime: LocalRuntime): Int {
         var removed = 0
         context.localRuntimeDataStore.edit { prefs ->
-            val current = decodeStringSet(prefs[visionUnavailableKey(runtime)])
+            val key = visionUnavailableKey(runtime)
+            val current = decodeStringSetForWrite(prefs, key)
             removed = current.size
             if (current.isNotEmpty()) {
-                prefs.remove(visionUnavailableKey(runtime))
+                prefs.remove(key)
             }
         }
         return removed
@@ -396,40 +466,38 @@ class LocalRuntimePreferences(private val context: Context) {
 
     suspend fun removeInstalledModel(runtime: LocalRuntime, fileName: String) {
         context.localRuntimeDataStore.edit { prefs ->
-            val raw = prefs[installedModelsKey(runtime)]
-            val current = decodeInstalledMap(raw).toMutableMap()
+            val installedKey = installedModelsKey(runtime)
+            val current = decodeInstalledMapForWrite(prefs, installedKey)
             current.remove(fileName)
             if (current.isEmpty()) {
-                // Remove the key entirely rather than writing an empty JSON object; this keeps the
-                // DataStore clean and makes the "no models installed" path symmetric with the
-                // initial state (key absent == empty map via decodeInstalledMap).
-                prefs.remove(installedModelsKey(runtime))
+                prefs.remove(installedKey)
             } else {
-                prefs[installedModelsKey(runtime)] = json.encodeToString(
+                prefs[installedKey] = json.encodeToString(
                     MapSerializer(String.serializer(), String.serializer()),
                     current,
                 )
             }
             // Also drop any vision-unavailable flag for this file. Reinstalling the same
             // filename on a new SDK / new ROM should get a fresh chance to load with vision.
-            val visionRaw = prefs[visionUnavailableKey(runtime)]
-            val visionSet = decodeStringSet(visionRaw).toMutableSet()
+            val visionKey = visionUnavailableKey(runtime)
+            val visionSet = decodeStringSetForWrite(prefs, visionKey)
             if (visionSet.remove(fileName)) {
                 if (visionSet.isEmpty()) {
-                    prefs.remove(visionUnavailableKey(runtime))
+                    prefs.remove(visionKey)
                 } else {
-                    prefs[visionUnavailableKey(runtime)] = json.encodeToString(
+                    prefs[visionKey] = json.encodeToString(
                         SetSerializer(String.serializer()),
                         visionSet,
                     )
                 }
             }
-            val hiddenSet = decodeStringSet(prefs[hiddenModelsKey(runtime)]).toMutableSet()
+            val hiddenKey = hiddenModelsKey(runtime)
+            val hiddenSet = decodeStringSetForWrite(prefs, hiddenKey)
             if (hiddenSet.remove(fileName)) {
                 if (hiddenSet.isEmpty()) {
-                    prefs.remove(hiddenModelsKey(runtime))
+                    prefs.remove(hiddenKey)
                 } else {
-                    prefs[hiddenModelsKey(runtime)] = json.encodeToString(
+                    prefs[hiddenKey] = json.encodeToString(
                         SetSerializer(String.serializer()),
                         hiddenSet,
                     )

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.db.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -13,6 +14,14 @@ import androidx.room.PrimaryKey
  */
 @Entity(
     tableName = "task_sessions",
+    foreignKeys = [
+        ForeignKey(
+            entity = ConversationEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["conversation_id"],
+            onDelete = ForeignKey.CASCADE,
+        )
+    ],
     indices = [
         Index(value = ["session_kind", "updated_at_ms"]),
         Index(value = ["status", "updated_at_ms"]),
@@ -40,6 +49,9 @@ data class TaskSessionEntity(
     val resolvedModelId: String? = null,
     @ColumnInfo("granted_packs_json", defaultValue = "'[]'")
     val grantedPacksJson: String = "[]",
+    /** Explicit one-time per-task capability exceptions, persisted across resume/restart. */
+    @ColumnInfo("one_time_packs_json", defaultValue = "'[]'")
+    val oneTimePacksJson: String = "[]",
     @ColumnInfo("presentation_mode", defaultValue = "'internal_report'")
     val presentationMode: String = "internal_report",
     @ColumnInfo("status", defaultValue = "'queued'")

@@ -13,6 +13,8 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
+import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
+import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import java.io.File
@@ -20,7 +22,7 @@ import java.io.File
 // Whisper model paths that whisper-cli checks by default, in preference order.
 // The first path that contains a .bin file wins. The user only needs one model.
 // Paths point to the embedded Termux home (not the external Termux app).
-private val WHISPER_MODEL_SEARCH_PATHS: List<String>
+internal val WHISPER_MODEL_SEARCH_PATHS: List<String>
     get() = listOf(
         // Standard whisper.cpp package default
         "$TERMUX_HOME_DIR/.cache/whisper-models",
@@ -50,7 +52,7 @@ private val WHISPER_CLI_CANDIDATES: List<String>
     )
 
 // The preferred model. tiny is the smallest (75 MB) and works offline.
-private const val PREFERRED_MODEL_NAME = "ggml-tiny.bin"
+internal const val PREFERRED_MODEL_NAME = "ggml-tiny.bin"
 
 /**
  * LLM-callable audio transcription tool. Delegates to whisper.cpp's `whisper-cli`
@@ -358,6 +360,52 @@ private suspend fun findWhisperModelViaShell(context: Context): String? {
     }
 }
 
+internal const val MISSING_STEP_ENABLE_TERMUX_TOGGLE = "enable_termux_toggle"
+internal const val MISSING_STEP_ENABLE_PHONE_DAILY_PACK = "enable_phone_daily_pack"
+
+internal data class WhisperTermuxAvailability(
+    val termuxEnabled: Boolean,
+    val missingStep: String?,
+)
+
+/**
+ * Resolves whether Termux-backed transcription is enabled for the current invocation.
+ *
+ * Bot mode replaced per-assistant local toggles with capability packs; `whisper_status`
+ * is mounted under [CapabilityPack.PHONE_DAILY], and a task may temporarily hold that pack
+ * via a one-time authorization even when it is not globally enabled. Use the live tool
+ * authorization predicate when available and otherwise fall back to the global pack set.
+ * Legacy pre-migration sessions still read the assistant's local tools toggle.
+ */
+internal fun resolveWhisperTermuxAvailability(
+    botModeMigrated: Boolean,
+    localTools: Collection<LocalToolOption>,
+    enabledCapabilityPacks: Set<CapabilityPack>,
+    isToolAuthorized: ((String) -> Boolean)? = null,
+): WhisperTermuxAvailability {
+    if (botModeMigrated) {
+        val enabled = isToolAuthorized?.invoke("whisper_status")
+            ?: (CapabilityPack.PHONE_DAILY in enabledCapabilityPacks)
+        return if (enabled) {
+            WhisperTermuxAvailability(termuxEnabled = true, missingStep = null)
+        } else {
+            WhisperTermuxAvailability(
+                termuxEnabled = false,
+                missingStep = MISSING_STEP_ENABLE_PHONE_DAILY_PACK,
+            )
+        }
+    }
+    val enabled = LocalToolOption.Termux in localTools
+    return if (enabled) {
+        WhisperTermuxAvailability(termuxEnabled = true, missingStep = null)
+    } else {
+        WhisperTermuxAvailability(
+            termuxEnabled = false,
+            missingStep = MISSING_STEP_ENABLE_TERMUX_TOGGLE,
+        )
+    }
+}
+
 /**
  * Diagnostic pre-flight tool that tells the LLM exactly what's set up for whisper
  * transcription BEFORE it tries to transcribe anything. No approval needed — pure
@@ -366,11 +414,16 @@ private suspend fun findWhisperModelViaShell(context: Context): String? {
  * The LLM should call this FIRST when the user sends an audio file or asks for
  * transcription.
  */
-fun whisperStatusTool(context: Context, settingsStore: SettingsStore): Tool = Tool(
+fun whisperStatusTool(
+    context: Context,
+    settingsStore: SettingsStore,
+    invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
+): Tool = Tool(
     name = "whisper_status",
     description = """
         Check whether whisper.cpp transcription is ready to use. Returns a structured
-        report: whether Termux is enabled in this assistant, whether the Termux app is
+        report: whether Termux/Whisper is enabled for this session (assistant Termux
+        toggle or PHONE_DAILY capability pack), whether the embedded Termux runtime is
         installed and reachable, whether whisper-cli is on disk, and whether a model
         (.bin) file is present. Also returns install commands for anything missing.
         Call this BEFORE calling transcribe_audio_file, especially when the user sends
@@ -383,10 +436,17 @@ fun whisperStatusTool(context: Context, settingsStore: SettingsStore): Tool = To
     execute = { _ ->
         val missingSteps = mutableListOf<String>()
 
-        // 1. Is Termux enabled in this assistant's local tools?
-        val assistant = settingsStore.settingsFlow.value.getCurrentAssistant()
-        val termuxEnabledInAssistant = assistant.localTools.contains(LocalToolOption.Termux)
-        if (!termuxEnabledInAssistant) missingSteps.add("enable_termux_toggle")
+        // 1. Is Termux / Whisper enabled for this session's tool surface?
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getCurrentAssistant()
+        val availability = resolveWhisperTermuxAvailability(
+            botModeMigrated = settings.botModeMigrated,
+            localTools = assistant.localTools,
+            enabledCapabilityPacks = settings.enabledCapabilityPacks,
+            isToolAuthorized = invocationContext.isToolAuthorized,
+        )
+        val termuxEnabledInAssistant = availability.termuxEnabled
+        availability.missingStep?.let { missingSteps.add(it) }
 
         // 2. Is Termux app installed and permission granted?
         val termuxState = TermuxIntegration.state(context)
@@ -440,24 +500,44 @@ fun whisperStatusTool(context: Context, settingsStore: SettingsStore): Tool = To
             missingSteps.add("download_model")
         }
 
-        val readyToTranscribe = termuxEnabledInAssistant && termuxAppInstalled && whisperCliInstalled && modelPresent
-
-        listOf(UIMessagePart.Text(buildJsonObject {
-            put("termux_enabled_in_assistant", termuxEnabledInAssistant)
-            put("termux_app_installed", termuxAppInstalled)
-            put("whisper_cli_installed", whisperCliInstalled)
-            if (whisperCliPath != null) put("whisper_cli_path", whisperCliPath) else put("whisper_cli_path", kotlinx.serialization.json.JsonNull)
-            put("model_present", modelPresent)
-            if (modelPath != null) put("model_path", modelPath) else put("model_path", kotlinx.serialization.json.JsonNull)
-            put("ready_to_transcribe", readyToTranscribe)
-            put("missing_steps", buildJsonArray { missingSteps.forEach { add(it) } })
-            put("install_commands", buildJsonObject {
-                put("build_whisper_from_source", "cd ~ && pkg install -y git cmake clang make && git clone https://github.com/ggerganov/whisper.cpp && cd whisper.cpp && cmake -B build && cmake --build build -j --config Release")
-                put("download_tiny_model", "mkdir -p ~/.cache/whisper-models && cd ~/.cache/whisper-models && wget https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin")
-            })
-        }.toString()))
+        listOf(UIMessagePart.Text(buildWhisperStatusEnvelope(
+            termuxEnabledInAssistant = termuxEnabledInAssistant,
+            termuxAppInstalled = termuxAppInstalled,
+            whisperCliInstalled = whisperCliInstalled,
+            whisperCliPath = whisperCliPath,
+            modelPresent = modelPresent,
+            modelPath = modelPath,
+            missingSteps = missingSteps,
+        )))
     }
 )
+
+internal fun buildWhisperStatusEnvelope(
+    termuxEnabledInAssistant: Boolean,
+    termuxAppInstalled: Boolean,
+    whisperCliInstalled: Boolean,
+    whisperCliPath: String?,
+    modelPresent: Boolean,
+    modelPath: String?,
+    missingSteps: List<String>,
+): String {
+    val readyToTranscribe = termuxEnabledInAssistant && termuxAppInstalled &&
+        whisperCliInstalled && modelPresent
+    return buildJsonObject {
+        put("termux_enabled_in_assistant", termuxEnabledInAssistant)
+        put("termux_app_installed", termuxAppInstalled)
+        put("whisper_cli_installed", whisperCliInstalled)
+        if (whisperCliPath != null) put("whisper_cli_path", whisperCliPath) else put("whisper_cli_path", kotlinx.serialization.json.JsonNull)
+        put("model_present", modelPresent)
+        if (modelPath != null) put("model_path", modelPath) else put("model_path", kotlinx.serialization.json.JsonNull)
+        put("ready_to_transcribe", readyToTranscribe)
+        put("missing_steps", buildJsonArray { missingSteps.forEach { add(it) } })
+        put("install_commands", buildJsonObject {
+            put("build_whisper_from_source", "cd ~ && pkg install -y git cmake clang make && git clone https://github.com/ggerganov/whisper.cpp && cd whisper.cpp && cmake -B build && cmake --build build -j --config Release")
+            put("download_tiny_model", "mkdir -p ~/.cache/whisper-models && cd ~/.cache/whisper-models && wget https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin")
+        })
+    }.toString()
+}
 
 private fun errEnv(code: String, detail: String): List<UIMessagePart> =
     listOf(UIMessagePart.Text(buildJsonObject {

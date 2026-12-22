@@ -19,6 +19,11 @@ data class SendMessageRequest(
 )
 
 @Serializable
+data class CreateConversationRequest(
+    val id: String? = null,
+)
+
+@Serializable
 data class RegenerateRequest(
     val messageId: String
 )

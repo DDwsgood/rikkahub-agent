@@ -13,6 +13,8 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["assistant_id", "is_pinned", "update_at"]),
         Index(value = ["is_pinned", "update_at"]),
+        // Folder views list one folder's conversations ordered by pin/update.
+        Index(value = ["folder_id", "is_pinned", "update_at"]),
     ]
 )
 data class ConversationEntity(

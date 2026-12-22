@@ -55,6 +55,7 @@ import me.rerere.rikkahub.data.telegram.TelegramBotConfig
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.service.TelegramBotService
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.BatteryOptimizationCard
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -85,7 +86,7 @@ fun SettingTelegramPage() {
         mutableStateOf(cfg.defaultChatId?.toString() ?: "")
     }
     var whitelistText by remember(cfg.whitelist) {
-        mutableStateOf(cfg.whitelist.sorted().joinToString(","))
+        mutableStateOf(cfg.whitelist.joinToString(","))
     }
     var tokenVisible by remember { mutableStateOf(false) }
     var proxyHostText by remember(cfg.proxyHost) { mutableStateOf(cfg.proxyHost) }
@@ -95,7 +96,7 @@ fun SettingTelegramPage() {
     var proxyUsernameText by remember(cfg.proxyUsername) { mutableStateOf(cfg.proxyUsername) }
     var proxyPasswordText by remember(cfg.proxyPassword) { mutableStateOf(cfg.proxyPassword) }
     var proxyPasswordVisible by remember { mutableStateOf(false) }
-    val serviceRunning = TelegramBotService.isRunning
+    val serviceRunning by TelegramBotService.running.collectAsStateWithLifecycle()
 
     fun startService() {
         scope.launch {
@@ -123,7 +124,7 @@ fun SettingTelegramPage() {
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = {
-                    if (cfg.token.isBlank()) {
+                    if (!cfg.enabled && cfg.token.isBlank()) {
                         toaster.show(noTokenToast)
                         return@ExtendedFloatingActionButton
                     }
@@ -210,7 +211,7 @@ fun SettingTelegramPage() {
                                         prefs.update { it.copy(defaultChatId = parsed) }
                                     }
                                 },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                                 singleLine = true,
                                 modifier = Modifier.width(160.dp),
                                 shape = CircleShape,
@@ -237,7 +238,7 @@ fun SettingTelegramPage() {
                                         prefs.update { it.copy(whitelist = ids) }
                                     }
                                 },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                                 singleLine = true,
                                 modifier = Modifier.width(220.dp),
                                 shape = CircleShape,
@@ -452,80 +453,5 @@ fun SettingTelegramPage() {
                 BatteryOptimizationCard()
             }
         }
-    }
-}
-
-/**
- * Surfaces whether the app is whitelisted from Doze battery optimizations and offers a
- * one-tap deep-link to the system prompt. Re-checks state on every onResume so returning
- * from system settings updates the row instantly.
- */
-@Composable
-private fun BatteryOptimizationCard() {
-    val ctx = LocalContext.current
-    val toaster = LocalToaster.current
-    var resumeTick by remember { mutableStateOf(0) }
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
-        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) resumeTick++
-        }
-        lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
-    }
-    val whitelisted = remember(resumeTick) {
-        me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
-            .ignoresBatteryOptimizations(ctx)
-    }
-
-    val launcher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { /* result ignored - re-checked via ON_RESUME */ }
-
-    CardGroup(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp),
-    ) {
-        item(
-            onClick = {
-                if (whitelisted) {
-                    toaster.show(ctx.getString(R.string.setting_page_telegram_battery_already_ok))
-                    return@item
-                }
-                val intent = me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
-                    .requestIgnoreBatteryOptimizationsIntent(ctx)
-                try {
-                    launcher.launch(intent)
-                } catch (_: Throwable) {
-                    // Some OEMs reject ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS; fall back
-                    // to the system-wide list page where the user can find the app manually.
-                    launcher.launch(
-                        me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
-                            .batteryOptimizationsListIntent()
-                    )
-                }
-            },
-            headlineContent = {
-                Text(
-                    text = if (whitelisted)
-                        stringResource(R.string.setting_page_telegram_battery_ok)
-                    else
-                        stringResource(R.string.setting_page_telegram_battery_needed),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (whitelisted)
-                        MaterialTheme.colorScheme.primary
-                    else
-                        MaterialTheme.colorScheme.error,
-                )
-            },
-            supportingContent = {
-                Text(
-                    text = stringResource(R.string.setting_page_telegram_battery_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            },
-        )
     }
 }

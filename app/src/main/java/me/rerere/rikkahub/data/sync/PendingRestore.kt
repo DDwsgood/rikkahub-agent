@@ -9,6 +9,9 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 
+/** Failed-restore isolation directories keep diagnostic evidence for one week, then are purged. */
+internal const val FAILED_RESTORE_RETENTION_MS = 7L * 24 * 60 * 60 * 1000
+
 /**
  * Staged restores live outside cache and are installed before any database/settings consumers start.
  * The journal and atomic moves allow an interrupted installation to resume on the next launch.
@@ -19,6 +22,8 @@ internal class PendingRestore(
     private val filesDir: File,
 ) {
     private val pending get() = File(root, "pending")
+
+    fun hasPending(): Boolean = pending.isDirectory
 
     fun createStagingDirectory(): File {
         check(!pending.exists()) { "A backup restore is already pending. Restart the app first." }
@@ -31,23 +36,56 @@ internal class PendingRestore(
         move(staging, pending)
     }
 
+    /**
+     * Removes abandoned staging/completed directories and ages out old `failed-*` isolation
+     * directories so sensitive backup payload/originals do not accumulate forever. Recent
+     * `failed-*` directories are retained for failure diagnosis, and `pending` (the fail-safe
+     * recovery evidence for an interrupted install) is never touched here.
+     */
+    fun cleanupAbandoned(nowMs: Long = System.currentTimeMillis()) {
+        root.listFiles()?.forEach { dir ->
+            when {
+                dir.name.startsWith("completed-") || dir.name.startsWith("preparing-") ->
+                    dir.deleteRecursively()
+                dir.name.startsWith("failed-") &&
+                    nowMs - dir.lastModified() >= FAILED_RESTORE_RETENTION_MS ->
+                    dir.deleteRecursively()
+            }
+        }
+    }
+
     suspend fun apply(restoreSettings: suspend (String) -> Unit): Boolean {
-        // Completed restores must never be replayed, even if cleanup was interrupted.
-        root.listFiles()?.filter {
-            it.name.startsWith("completed-") || it.name.startsWith("preparing-")
-        }?.forEach { it.deleteRecursively() }
+        // Completed/failed remnants must never be replayed; stale failed isolation dirs are purged.
+        cleanupAbandoned()
         if (!pending.isDirectory) return false
 
         val journal = File(pending, "journal.json")
         val entries = if (journal.exists()) {
-            // An existing journal may describe an interrupted installation; keep it if reading fails.
-            Json.decodeFromString<List<RestoreEntry>>(journal.readText())
+            try {
+                Json.decodeFromString<List<RestoreEntry>>(journal.readText())
+            } catch (e: Exception) {
+                // An existing journal may describe an interrupted installation whose live files
+                // have already been replaced. Without a valid journal we cannot resume or roll
+                // back safely, so keep pending data intact and block startup (fail-safe).
+                throw RestoreRecoveryRequiredException(
+                    "Backup restore journal is unreadable; live data may be partially restored",
+                    e,
+                )
+            }
         } else {
             try {
                 buildEntries().also { writeDurably(journal, Json.encodeToString(it)) }
             } catch (e: Exception) {
                 // No live files have been changed yet, so this restore can be safely rejected.
-                move(pending, File(root, "failed-${UUID.randomUUID()}"))
+                try {
+                    move(pending, File(root, "failed-${UUID.randomUUID()}"))
+                } catch (isolateError: Exception) {
+                    e.addSuppressed(isolateError)
+                    throw RestoreRecoveryRequiredException(
+                        "Backup restore failed before install and could not be isolated",
+                        e,
+                    )
+                }
                 throw RestoreFailedException(e)
             }
         }
@@ -72,16 +110,35 @@ internal class PendingRestore(
             } catch (rollbackError: Exception) {
                 e.addSuppressed(rollbackError)
                 // Do not start the app with a partially restored database. Keep the journal for retry.
-                throw e
+                throw RestoreRecoveryRequiredException(
+                    "Backup restore failed and rollback did not complete; live data may be inconsistent",
+                    e,
+                )
             }
-            move(pending, File(root, "failed-${UUID.randomUUID()}"))
+            try {
+                move(pending, File(root, "failed-${UUID.randomUUID()}"))
+            } catch (isolateError: Exception) {
+                e.addSuppressed(isolateError)
+                throw RestoreRecoveryRequiredException(
+                    "Backup restore was rolled back but the failed staging directory could not be isolated",
+                    e,
+                )
+            }
             throw RestoreFailedException(e)
         }
 
         // Commit by removing the pending name atomically before any live connection can be opened.
-        // If this move fails, startup aborts and the next launch retries the same installation.
+        // If this move fails, startup must block: the files are installed but the pending journal
+        // remains, so the next launch can retry the same installation deterministically.
         val completed = File(root, "completed-${UUID.randomUUID()}")
-        move(pending, completed)
+        try {
+            move(pending, completed)
+        } catch (e: Exception) {
+            throw RestoreRecoveryRequiredException(
+                "Backup restore could not be committed; the next launch will retry recovery",
+                e,
+            )
+        }
         completed.deleteRecursively()
         return true
     }
@@ -140,7 +197,13 @@ internal class PendingRestore(
                 '\\' !in relativePath && relativePath.split('/').none { it == ".." || it == "." }) {
                 "Invalid backup file path: $relativePath"
             }
-            val target = File(root, relativePath).canonicalFile
+            var component = root
+            for (name in relativePath.split('/')) {
+                require(name.isNotEmpty()) { "Empty restore path segment" }
+                component = File(component, name)
+                require(!Files.isSymbolicLink(component.toPath())) { "Linked restore path" }
+            }
+            val target = component.canonicalFile
             require(target.path.startsWith(root.canonicalPath + File.separator)) {
                 "Backup file is outside its target directory"
             }
@@ -166,3 +229,14 @@ internal class PendingRestore(
 
 /** Only thrown when original files are intact and the failed import has been isolated. */
 internal class RestoreFailedException(cause: Exception) : Exception("Backup restore failed; original files restored", cause)
+
+/**
+ * Thrown when live files may already be replaced and the restore could neither roll back nor
+ * resume/commit safely (unreadable journal, rollback failure, commit failure, or inability to
+ * isolate a rolled-back staging directory). Startup must fail closed and must never open the
+ * live Room database or SettingsStore on top of possibly half-restored data.
+ */
+internal class RestoreRecoveryRequiredException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)

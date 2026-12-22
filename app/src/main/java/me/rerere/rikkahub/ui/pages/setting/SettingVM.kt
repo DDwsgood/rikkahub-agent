@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting
 
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -10,11 +11,14 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.ui.pages.setting.bot.performUserAvatarUpdate
 
 class SettingVM(
     private val settingsStore: SettingsStore,
     private val mcpManager: McpManager,
     private val appScope: AppScope,
+    private val filesManager: FilesManager,
 ) :
     ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
@@ -31,7 +35,11 @@ class SettingVM(
 
     fun updateSettings(transform: (Settings) -> Settings) {
         appScope.launch {
-            settingsStore.update(transform)
+            performUserAvatarUpdate(
+                settingsStore = settingsStore,
+                deleteAssetUrls = { urls -> filesManager.deleteChatFiles(urls.map { it.toUri() }) },
+                transform = transform,
+            )
         }
     }
 }

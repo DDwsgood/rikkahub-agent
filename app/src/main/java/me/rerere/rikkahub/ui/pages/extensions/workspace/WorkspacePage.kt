@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -29,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +41,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,7 +65,9 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
+import com.dokar.sonner.ToastType
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
@@ -69,8 +76,25 @@ import org.koin.compose.koinInject
 fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val navController = LocalNavController.current
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val boundMainBotWorkspaceId by vm.boundMainBotWorkspaceId.collectAsStateWithLifecycle()
+    val mutationError by vm.error.collectAsStateWithLifecycle()
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
     val shellPrefs: TermuxPreferences = koinInject()
     val scope = rememberCoroutineScope()
+    LaunchedEffect(mutationError) {
+        val err = mutationError ?: return@LaunchedEffect
+        val fallbackRes = when (err.action) {
+            WorkspaceMutationAction.Create -> R.string.workspace_page_create_failed
+            WorkspaceMutationAction.Rename -> R.string.workspace_page_rename_failed
+            WorkspaceMutationAction.Delete -> R.string.workspace_page_delete_failed
+        }
+        toaster.show(
+            err.message?.takeIf { it.isNotBlank() } ?: context.getString(fallbackRes),
+            type = ToastType.Error,
+        )
+        vm.dismissError()
+    }
     val commandTimeoutMs by shellPrefs.commandTimeoutFlow()
         .collectAsStateWithLifecycle(initialValue = TermuxDefaults.DEFAULT_COMMAND_TIMEOUT_MS)
     val maxStdoutBytes by shellPrefs.maxStdoutFlow()
@@ -130,6 +154,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                             EnvNumericInput(
                                 currentValue = commandTimeoutMs / 1_000L,
                                 unitLabel = stringResource(R.string.setting_termux_unit_seconds),
+                                normalize = ::normalizeWorkspaceCommandTimeoutSeconds,
                                 onCommit = { seconds ->
                                     scope.launch { shellPrefs.setCommandTimeoutMs(seconds * 1_000L) }
                                 },
@@ -143,6 +168,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                             EnvNumericInput(
                                 currentValue = maxStdoutBytes.toLong(),
                                 unitLabel = stringResource(R.string.setting_termux_unit_bytes),
+                                normalize = ::normalizeWorkspaceMaxStdoutBytes,
                                 onCommit = { bytes ->
                                     scope.launch { shellPrefs.setMaxStdoutBytes(bytes.toInt()) }
                                 },
@@ -156,6 +182,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
                             EnvNumericInput(
                                 currentValue = maxStderrBytes.toLong(),
                                 unitLabel = stringResource(R.string.setting_termux_unit_bytes),
+                                normalize = ::normalizeWorkspaceMaxStderrBytes,
                                 onCommit = { bytes ->
                                     scope.launch { shellPrefs.setMaxStderrBytes(bytes.toInt()) }
                                 },
@@ -204,35 +231,101 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         },
         onDismiss = { deleteTarget = null },
     ) {
-        Text(stringResource(R.string.workspace_page_delete_confirm))
+        val target = deleteTarget
+        val boundToBot = target != null && target.id == boundMainBotWorkspaceId
+        val hasTerminals = target != null && vm.hasActiveTerminals(target)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(R.string.workspace_page_delete_confirm))
+            if (boundToBot) {
+                Text(
+                    text = stringResource(R.string.workspace_page_delete_warning_bound),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (hasTerminals) {
+                Text(
+                    text = stringResource(R.string.workspace_page_delete_warning_terminals),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
     }
 }
+
+internal data class EnvNumericCommit(
+    val displayText: String,
+    val valueToCommit: Long?,
+)
+
+/**
+ * Normalises the environment numeric input on focus loss. The preference writer clamps values
+ * into TermuxDefaults bounds, so an out-of-range input may clamp back onto the current boundary
+ * value; the field must still restore the canonical text itself because no flow emission will
+ * arrive to reset `remember(currentValue)` in that case.
+ */
+internal fun resolveEnvNumericInputOnFocusLost(
+    text: String,
+    currentValue: Long,
+    normalize: (Long) -> Long,
+): EnvNumericCommit {
+    val parsed = text.trim().toLongOrNull()
+        ?: return EnvNumericCommit(displayText = currentValue.toString(), valueToCommit = null)
+    val canonical = normalize(parsed)
+    if (canonical == currentValue) {
+        return EnvNumericCommit(displayText = currentValue.toString(), valueToCommit = null)
+    }
+    return EnvNumericCommit(displayText = canonical.toString(), valueToCommit = canonical)
+}
+
+internal fun normalizeWorkspaceCommandTimeoutSeconds(seconds: Long): Long {
+    val millis = if (seconds > Long.MAX_VALUE / 1_000L) Long.MAX_VALUE else seconds * 1_000L
+    return TermuxDefaults.clampCommandTimeoutMs(millis) / 1_000L
+}
+
+internal fun normalizeWorkspaceMaxStdoutBytes(bytes: Long): Long =
+    TermuxDefaults.clampMaxStdout(
+        bytes.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    ).toLong()
+
+internal fun normalizeWorkspaceMaxStderrBytes(bytes: Long): Long =
+    TermuxDefaults.clampMaxStderr(
+        bytes.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    ).toLong()
 
 @Composable
 private fun EnvNumericInput(
     currentValue: Long,
     unitLabel: String,
     maxDigits: Int = 6,
+    normalize: (Long) -> Long,
     onCommit: (Long) -> Unit,
 ) {
     var text by remember(currentValue) { mutableStateOf(currentValue.toString()) }
+    val focusManager = LocalFocusManager.current
 
     OutlinedTextField(
         value = text,
         onValueChange = { new -> text = new.filter { it.isDigit() }.take(maxDigits) },
         singleLine = true,
         suffix = { Text(unitLabel, style = MaterialTheme.typography.bodySmall) },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Number,
+            imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
         modifier = Modifier
             .width(148.dp)
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {
-                    val parsed = text.toLongOrNull()
-                    if (parsed != null && parsed != currentValue) {
-                        onCommit(parsed)
-                    } else {
-                        text = currentValue.toString()
-                    }
+                    val resolved = resolveEnvNumericInputOnFocusLost(
+                        text = text,
+                        currentValue = currentValue,
+                        normalize = normalize,
+                    )
+                    text = resolved.displayText
+                    resolved.valueToCommit?.let(onCommit)
                 }
             },
     )

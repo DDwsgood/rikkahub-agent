@@ -1,0 +1,97 @@
+name: JVM Unit Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/bot-architecture
+  pull_request: {}
+
+permissions:
+  contents: read
+
+jobs:
+  web-ui:
+    name: Web UI tests and type check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web-ui
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm test
+
+  jvm-unit-tests:
+    name: JVM Unit Tests (all modules)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Prepare Android SDK 37
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --channel=3 'platforms;android-37.0' 'build-tools;36.0.0'
+
+      - name: Run JVM unit tests
+        run: |
+          ./gradlew --no-configuration-cache --max-workers=4 \
+            :app:testDebugUnitTest \
+            :document:testDebugUnitTest \
+            :highlight:testDebugUnitTest \
+            :material3:testDebugUnitTest \
+            :search:testDebugUnitTest \
+            :speech:testDebugUnitTest \
+            :videogen:testDebugUnitTest \
+            :web:testDebugUnitTest \
+            :workspace:testDebugUnitTest \
+            :local-llm:testDebugUnitTest \
+            :llama-cpp:testDebugUnitTest \
+            :ai:testDebugUnitTest \
+            :common:testDebugUnitTest \
+            :oauth:testDebugUnitTest
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvm-unit-test-reports
+          path: |
+            */build/reports/tests/
+            */build/test-results/
+          if-no-files-found: warn
+          retention-days: 14

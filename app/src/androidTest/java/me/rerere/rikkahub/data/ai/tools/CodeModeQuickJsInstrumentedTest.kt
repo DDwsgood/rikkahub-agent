@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.whl.quickjs.wrapper.QuickJSContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -17,12 +18,18 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.quickjs.QuickJSInterrupt
+import me.rerere.common.quickjs.QuickJSInterruptHandle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * On-device / Android Emulator instrumentation tests executing the REAL native QuickJS `.so`
@@ -285,5 +292,82 @@ class CodeModeQuickJsInstrumentedTest {
         assertNull("Inner tool + sleep failed: $out", out["error"])
         assertEquals("ping_pong", out["result"]?.jsonPrimitive?.contentOrNull)
         assertEquals(2, out["toolCalls"]?.jsonPrimitive?.intOrNull)
+    }
+
+    @Test
+    fun headersKeepMultipleSetCookieValuesAndClearedTimersReleaseBudget() {
+        val out = runCodeMode(
+            """
+            const headers = new Headers([
+                ["set-cookie", "a=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT"],
+                ["set-cookie", "b=2; Path=/"]
+            ]);
+            const cookies = headers.getSetCookie();
+            let cleared = 0;
+            for (let i = 0; i < 100; i++) {
+                const id = setTimeout(() => {}, 1000);
+                cleared++;
+                clearTimeout(id);
+            }
+            setTimeout(() => {}, 5);
+            await sleep(15);
+            let invalidRedirect = null;
+            try {
+                new Request("https://example.com", { redirect: "sometimes" });
+            } catch (e) {
+                invalidRedirect = e.name;
+            }
+            return {
+                cookieCount: cookies.length,
+                firstHasComma: cookies[0].indexOf("Expires=") >= 0,
+                second: cookies[1],
+                cleared,
+                invalidRedirect,
+            };
+            """.trimIndent()
+        )
+        assertNull("Unexpected QuickJS error: $out", out["error"])
+        val result = out["result"]!!.jsonObject
+        assertEquals(2, result["cookieCount"]?.jsonPrimitive?.intOrNull)
+        assertEquals(true, result["firstHasComma"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("b=2; Path=/", result["second"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(100, result["cleared"]?.jsonPrimitive?.intOrNull)
+        assertEquals("TypeError", result["invalidRedirect"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun quickJsInterruptHandlerStopsPureJsInfiniteLoop() {
+        val ready = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val handleRef = AtomicReference<QuickJSInterruptHandle?>()
+        val errorRef = AtomicReference<Throwable?>()
+        val worker = Thread {
+            var context: QuickJSContext? = null
+            try {
+                context = QuickJSContext.create()
+                val handle = QuickJSInterrupt.install(context)
+                handleRef.set(handle)
+                ready.countDown()
+                if (handle == null) {
+                    errorRef.set(IllegalStateException("QuickJS interrupt native handler unavailable"))
+                } else {
+                    context.evaluate("while (true) {}")
+                }
+            } catch (t: Throwable) {
+                errorRef.set(t)
+            } finally {
+                handleRef.get()?.close()
+                runCatching { context?.destroy() }
+                done.countDown()
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+        assertTrue("QuickJS worker did not start", ready.await(5, TimeUnit.SECONDS))
+        assertNotNull("Interrupt handler must be installable on Android", handleRef.get())
+        Thread.sleep(200)
+        handleRef.get()!!.requestInterrupt()
+        assertTrue("QuickJS worker did not exit after interrupt", done.await(5, TimeUnit.SECONDS))
+        assertNotNull("Interrupted evaluation should throw", errorRef.get())
     }
 }

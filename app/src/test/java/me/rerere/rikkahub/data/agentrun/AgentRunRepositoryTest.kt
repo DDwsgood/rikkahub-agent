@@ -206,4 +206,29 @@ class AgentRunRepositoryTest {
             repo.getById(alreadyDone)!!.status,
         )
     }
+
+    @Test
+    fun `heartbeat bumps in-flight row and ignores terminal row`() = runBlocking {
+        val repo = repo()
+        val running = repo.open(AgentRunKind.SubAgent, domainId = "job-1")
+        val done = repo.open(AgentRunKind.Cron, domainId = "job-2")
+        repo.markTerminal(done, AgentRunStatus.succeeded)
+        val before = repo.getById(done)!!.updatedAtMs
+
+        repo.heartbeat(running)
+        repo.heartbeat(done)
+
+        val runningRow = repo.getById(running)!!
+        assertNotNull(runningRow.heartbeatAtMs)
+        assertNotNull(runningRow.updatedAtMs)
+        val doneRow = repo.getById(done)!!
+        assertEquals("terminal row must not be touched by heartbeat", before, doneRow.updatedAtMs)
+    }
+
+    @Test
+    fun `open stamps heartbeat_at`() = runBlocking {
+        val repo = repo()
+        val id = repo.open(AgentRunKind.Cron, domainId = "job-hb")
+        assertNotNull("open should stamp heartbeat_at_ms", repo.getById(id)!!.heartbeatAtMs)
+    }
 }

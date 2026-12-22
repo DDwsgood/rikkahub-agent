@@ -87,14 +87,31 @@ object McpControlValidation {
                     "header name '$name' contains CR or LF — header-injection blocked"
                 )
             }
-            if (value.contains('\r') || value.contains('\n')) {
+            if (containsControlCharacter(name, allowTab = false) || containsControlCharacter(value, allowTab = true)) {
                 return Result.Reject(
                     "invalid_header_value",
-                    "value for header '$name' contains CR or LF — header-injection blocked"
+                    "header '$name' contains a NUL or control character"
                 )
             }
         }
         return Result.Ok(headers)
+    }
+
+    /**
+     * Reject NUL, C0 (except HTAB where explicitly allowed), and DEL characters. Used for
+     * HTTP header values and stdio env/argv fields where CR/LF-only checks left NUL and
+     * other control bytes able to confuse downstream parsers/terminals.
+     */
+    fun containsControlCharacter(value: String, allowTab: Boolean = false): Boolean {
+        for (ch in value) {
+            val code = ch.code
+            if (code == 0x7F) return true
+            if (code < 0x20) {
+                if (allowTab && code == 0x09) continue
+                return true
+            }
+        }
+        return false
     }
 
     /**

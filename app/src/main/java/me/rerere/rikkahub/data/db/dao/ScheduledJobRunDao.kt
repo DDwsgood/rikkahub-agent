@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkahub.data.db.entity.ScheduledJobRunEntity
@@ -33,10 +34,9 @@ interface ScheduledJobRunDao {
      * [keep] most-recent rows of every other outcome (both by startedAtMs). Runs at the end of
      * every fire so growth stays bounded, at no more than 2 * [keep] rows per job.
      *
-     * The success bucket is separate because [countSuccessful] is what max_runs is enforced
-     * against. A single newest-N window shared with failures meant a job that failed often
-     * pushed its own successes out of history, so countSuccessful undercounted and a job with
-     * max_runs set could never reach it and fired forever.
+     * History is display data only: max_runs is enforced against
+     * [ScheduledJobEntity.runsSoFar][me.rerere.rikkahub.data.db.entity.ScheduledJobEntity.runsSoFar],
+     * see [updateCountingSuccess].
      */
     @Query(
         "DELETE FROM scheduled_job_runs WHERE jobId = :jobId " +
@@ -49,10 +49,6 @@ interface ScheduledJobRunDao {
 
     @Query("DELETE FROM scheduled_job_runs WHERE jobId = :jobId")
     suspend fun deleteAllForJob(jobId: String)
-
-    /** Most-recent run row for a job, or null if none exists. Used for replay-idempotency check. */
-    @Query("SELECT * FROM scheduled_job_runs WHERE jobId = :jobId ORDER BY startedAtMs DESC LIMIT 1")
-    suspend fun getMostRecent(jobId: String): ScheduledJobRunEntity?
 
     /**
      * Most-recent run row for a job whose scheduled slot is EXACTLY [slotMs] and whose
@@ -70,11 +66,21 @@ interface ScheduledJobRunDao {
     )
     suspend fun getMostRecentNonSkipForSlot(jobId: String, slotMs: Long): ScheduledJobRunEntity?
 
+    @Query("UPDATE scheduled_jobs SET runsSoFar = runsSoFar + 1 WHERE id = :jobId")
+    suspend fun incrementRunsSoFar(jobId: String)
+
     /**
-     * Count of rows with outcome='success' for a job.
-     * Used as the authoritative source of max_runs progress — immune to replay race because
-     * the row is inserted optimistically and updated to 'success' atomically before we read.
+     * Write the terminal [row] and, when a scheduled run turns successful, count it towards
+     * max_runs in the same transaction. A row that is already 'success' is never counted again,
+     * so committing the same run twice is harmless. Manual runs pass [isManual] and never count.
      */
-    @Query("SELECT COUNT(*) FROM scheduled_job_runs WHERE jobId = :jobId AND outcome = 'success'")
-    suspend fun countSuccessful(jobId: String): Int
+    @Transaction
+    suspend fun updateCountingSuccess(row: ScheduledJobRunEntity, isManual: Boolean): Int {
+        val previous = getById(row.id) ?: return 0
+        val updated = update(row)
+        if (updated == 1 && !isManual && row.outcome == "success" && previous.outcome != "success") {
+            incrementRunsSoFar(row.jobId)
+        }
+        return updated
+    }
 }

@@ -69,9 +69,9 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getCompactionContextLength
 import me.rerere.rikkahub.data.datastore.getContextCompactionTargetTokens
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
@@ -82,6 +82,7 @@ import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.workspace.WorkspaceShellStatus
@@ -91,6 +92,7 @@ import kotlin.uuid.Uuid
 @Composable
 internal fun FilesPicker(
     conversation: Conversation,
+    isMainBot: Boolean,
     assistant: Assistant,
     state: ChatInputState,
     mcpManager: McpManager,
@@ -110,7 +112,7 @@ internal fun FilesPicker(
     onStartVoiceMode: (() -> Unit)? = null,
 ) {
     val settings = LocalSettings.current
-    val provider = settings.getCurrentChatModel()?.findProvider(providers = settings.providers)
+    val provider = settings.mainBotChatModel()?.findProvider(providers = settings.providers)
     val navController = LocalNavController.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val workspaces by workspaceRepository.listFlow().collectAsState(initial = emptyList())
@@ -150,76 +152,78 @@ internal fun FilesPicker(
             modifier = Modifier.fillMaxWidth()
         )
 
-        if (workspaces.isNotEmpty()) {
-            WorkspacePickerListItem(
-                assistant = assistant,
-                conversation = conversation,
-                workspaces = workspaces,
-                onUpdateAssistant = onUpdateAssistant,
-                onUpdateConversation = onUpdateConversation,
-                onNavigateToDetail = { id ->
-                    onDismiss()
-                    navController.navigate(Screen.WorkspaceDetail(id))
-                },
-                onNavigateToTerminal = { id ->
-                    onDismiss()
-                    navController.navigate(Screen.WorkspaceTerminal(id))
-                },
-                onNavigateToManage = {
-                    onDismiss()
-                    navController.navigate(Screen.Workspaces)
-                },
-            )
-        }
-
-        if (settings.mcpServers.isNotEmpty()) {
-            McpPickerListItem(
-                assistant = assistant,
-                servers = settings.mcpServers,
-                mcpManager = mcpManager,
-                onUpdateAssistant = onUpdateAssistant,
-            )
-        }
-
-        // Extensions (Quick Messages + Prompt Injections + Skills)
-        val modeAndLorebookCount =
-            if (assistant.allowConversationPromptInjection) {
-                conversation.modeInjectionIds.size + conversation.lorebookIds.size
-            } else {
-                assistant.modeInjectionIds.size + assistant.lorebookIds.size
-            }
-        val activeCount =
-            assistant.quickMessageIds.size +
-                modeAndLorebookCount +
-                assistant.enabledSkills.size
-        ListItem(
-            leadingContent = {
-                Icon(
-                    imageVector = HugeIcons.Package,
-                    contentDescription = stringResource(R.string.assistant_page_tab_extensions),
+        if (!isMainBot) {
+            if (workspaces.isNotEmpty()) {
+                WorkspacePickerListItem(
+                    assistant = assistant,
+                    conversation = conversation,
+                    workspaces = workspaces,
+                    onUpdateAssistant = onUpdateAssistant,
+                    onUpdateConversation = onUpdateConversation,
+                    onNavigateToDetail = { id ->
+                        onDismiss()
+                        navController.navigate(Screen.WorkspaceDetail(id))
+                    },
+                    onNavigateToTerminal = { id ->
+                        onDismiss()
+                        navController.navigate(Screen.WorkspaceTerminal(id))
+                    },
+                    onNavigateToManage = {
+                        onDismiss()
+                        navController.navigate(Screen.Workspaces)
+                    },
                 )
-            },
-            headlineContent = {
-                Text(stringResource(R.string.assistant_page_tab_extensions))
-            },
-            trailingContent = {
-                if (activeCount > 0) {
-                    Text(
-                        text = activeCount.toString(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+            }
+
+            if (settings.mcpServers.isNotEmpty()) {
+                McpPickerListItem(
+                    assistant = assistant,
+                    servers = settings.mcpServers,
+                    mcpManager = mcpManager,
+                    onUpdateAssistant = onUpdateAssistant,
+                )
+            }
+
+            // Extensions (Quick Messages + Prompt Injections + Skills)
+            val modeAndLorebookCount =
+                if (assistant.allowConversationPromptInjection) {
+                    conversation.modeInjectionIds.size + conversation.lorebookIds.size
+                } else {
+                    assistant.modeInjectionIds.size + assistant.lorebookIds.size
                 }
-            },
-            colors = ListItemDefaults.colors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer
-            ),
-            modifier = Modifier
-                .clip(MaterialTheme.shapes.large)
-                .clickable {
-                    onShowInjectionSheetChange(true)
+            val activeCount =
+                assistant.quickMessageIds.size +
+                    modeAndLorebookCount +
+                    assistant.enabledSkills.size
+            ListItem(
+                leadingContent = {
+                    Icon(
+                        imageVector = HugeIcons.Package,
+                        contentDescription = stringResource(R.string.assistant_page_tab_extensions),
+                    )
                 },
-        )
+                headlineContent = {
+                    Text(stringResource(R.string.assistant_page_tab_extensions))
+                },
+                trailingContent = {
+                    if (activeCount > 0) {
+                        Text(
+                            text = activeCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                },
+                colors = ListItemDefaults.colors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                modifier = Modifier
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable {
+                        onShowInjectionSheetChange(true)
+                    },
+            )
+        }
 
         // Compress History Button
         ListItem(
@@ -255,7 +259,7 @@ internal fun FilesPicker(
         val boundWorkspace = remember(workspaces, assistant.workspaceId) {
             workspaces.find { it.id == assistant.workspaceId?.toString() }
         }
-        if (boundWorkspace != null && boundWorkspace.shellStatus == WorkspaceShellStatus.READY.name) {
+        if (!isMainBot && boundWorkspace != null && boundWorkspace.shellStatus == WorkspaceShellStatus.READY.name) {
             var showCwdSheet by remember { mutableStateOf(false) }
             TextButton(
                 onClick = { showCwdSheet = true },
@@ -302,17 +306,26 @@ internal fun FilesPicker(
 
     // Compress Context Dialog
     if (showCompressDialog) {
-        CompressContextDialog(
-            defaultTargetTokens = settings.getContextCompactionTargetTokens(
-                settings.getCompactionContextLength(settings.getCurrentChatModel()),
-            ),
-            onDismiss = {
+        ConversationCompressionDialog(conversation, onDismiss = {
             onShowCompressDialogChange(false)
             onDismiss()
-        }, onConfirm = { additionalPrompt, targetTokens, keepRecentMessages ->
-            onCompressContext(additionalPrompt, targetTokens, keepRecentMessages)
-        })
+        }, onConfirm = onCompressContext)
     }
+}
+
+@Composable
+internal fun ConversationCompressionDialog(
+    conversation: Conversation,
+    onDismiss: () -> Unit,
+    onConfirm: (String, Int, Int) -> Deferred<Result<Unit>>,
+) {
+    val settings = LocalSettings.current
+    val model = conversation.chatModelId?.let { settings.findModelById(it) } ?: settings.mainBotChatModel()
+    CompressContextDialog(
+        defaultTargetTokens = settings.getContextCompactionTargetTokens(settings.getCompactionContextLength(model)),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
 }
 
 @Composable

@@ -1,14 +1,20 @@
 package me.rerere.rikkahub.data.bot
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -35,7 +41,6 @@ import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
-import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
@@ -44,8 +49,11 @@ import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.DatabaseBackup
 import me.rerere.rikkahub.service.ActiveCronRunRegistry
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.MessageQueue
+import me.rerere.rikkahub.service.conversationGenerationJobFlow
 import me.rerere.rikkahub.service.shouldForwardCompletionToTelegram
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -124,6 +132,59 @@ class Round2ReviewRegressionTest {
         continuationJob.complete()
         genJobFlow.value = null
         assertEquals("finished", waiter.await())
+    }
+
+    @Test
+    fun `P1-C1 generation job flow follows replacement session so approval resume is awaited`() = runBlocking {
+        val dao = InMemoryTaskSessionDao()
+        val repo = TaskSessionRepository(dao)
+        val coord = TaskEscalationCoordinator(repo)
+        val taskId = Uuid.random()
+        repo.upsert(sampleSession(taskId))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
+            val version = MutableStateFlow(1L)
+            val oldSession = ConversationSession(taskId, Conversation.ofId(taskId), scope, {})
+            sessions[taskId] = oldSession
+
+            coord.registerToolApprovalWait(taskId, "call-1", "workspace_shell", "{}")
+            val waiter = async {
+                awaitGenerationAndApprovalsIdle(
+                    conversationGenerationJobFlow(sessions, version, taskId),
+                    coord.isPausedFlow(taskId),
+                )
+            }
+            delay(50L)
+            assertTrue("Must wait while tool approval is pending", waiter.isActive)
+
+            // Simulate the idle reaper having evicted the old session and an approval tap
+            // recreating a fresh session for the same conversation id.
+            oldSession.cleanup()
+            val replacement = ConversationSession(taskId, Conversation.ofId(taskId), scope, {})
+            sessions[taskId] = replacement
+            version.value = 2L
+            val gate = CompletableDeferred<Unit>()
+            val resumedJob = scope.launch(start = CoroutineStart.LAZY) { gate.await() }
+            replacement.setJob(resumedJob)
+            withTimeout(2_000L) {
+                conversationGenerationJobFlow(sessions, version, taskId).first { it === resumedJob }
+            }
+
+            // Approval wait clears while the resumed generation on the replacement session runs.
+            coord.clearToolApprovalWait(taskId, "call-1")
+            delay(100L)
+            assertTrue(
+                "Resumed generation on replacement session must keep the task waiting",
+                waiter.isActive,
+            )
+
+            gate.complete(Unit)
+            resumedJob.join()
+            withTimeout(2_000L) { waiter.await() }
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test
@@ -496,26 +557,6 @@ class Round2ReviewRegressionTest {
     }
 
     @Test
-    fun `P1-17 buildCategorizedMemoryPrompt strictly enforces budget even on first giant pinned note`() {
-        val giant = AssistantMemory(
-            id = 1,
-            content = "X".repeat(20_000),
-            category = "preferences",
-            pinned = true,
-            updatedAtMs = 1L,
-        )
-        val prompt = BotPrompts.buildCategorizedMemoryPrompt(
-            memories = listOf(giant),
-            maxChars = BotPrompts.DEFAULT_MEMORY_PROMPT_MAX_CHARS,
-        )
-        assertTrue(
-            "Prompt length ${prompt.length} exceeded budget ${BotPrompts.DEFAULT_MEMORY_PROMPT_MAX_CHARS}",
-            prompt.length <= BotPrompts.DEFAULT_MEMORY_PROMPT_MAX_CHARS,
-        )
-        assertTrue(prompt.contains("memory_recall"))
-    }
-
-    @Test
     fun `UI-P1 legacy migration preserves user opt-outs and does not map NFC alone to PHONE_DAILY`() {
         val optedOutDefault = DEFAULT_ASSISTANTS.first().copy(
             enableMemory = false,
@@ -591,6 +632,14 @@ class Round2ReviewRegressionTest {
             publish()
         }
         override suspend fun updateGrantedPacks(conversationId: String, grantedPacksJson: String, updatedAtMs: Long) {}
+        override suspend fun updatePackGrants(conversationId: String, grantedPacksJson: String, oneTimePacksJson: String, updatedAtMs: Long) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(grantedPacksJson = grantedPacksJson, oneTimePacksJson = oneTimePacksJson, updatedAtMs = updatedAtMs)
+            }
+            publish()
+        }
+        override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
+            rows.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
         override suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long) {}
         override suspend fun markFinished(conversationId: String, status: String, summary: String?, updatedAtMs: Long, finishedAtMs: Long) {
             rows.computeIfPresent(conversationId) { _, old -> old.copy(status = status, summary = summary, pendingRequestJson = null, updatedAtMs = updatedAtMs, finishedAtMs = finishedAtMs) }

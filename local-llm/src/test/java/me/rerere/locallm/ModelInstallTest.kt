@@ -262,6 +262,17 @@ class ModelInstallTest {
         assertEquals("", ModelInstall.extractFileNameFromUrl("https://example.com/"))
     }
 
+    @Test fun `isSameModelPath compares canonical paths rather than raw strings`() {
+        val dir = tempFolder.newFolder()
+        val file = File(dir, "model.gguf").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        File(dir, "sub").mkdirs()
+        val equivalent = File(dir, "sub/../model.gguf").path
+
+        assertTrue(ModelInstall.isSameModelPath(file.path, file.path))
+        assertTrue(ModelInstall.isSameModelPath(file.path, equivalent))
+        assertFalse(ModelInstall.isSameModelPath(file.path, File(dir, "other.gguf").path))
+    }
+
     @Test fun `normalizeHuggingFaceUrl handles blob with main branch via regex only`() {
         // Verify the single-regex path correctly transforms /blob/main/ (regression guard
         // after removing the redundant literal string replace).

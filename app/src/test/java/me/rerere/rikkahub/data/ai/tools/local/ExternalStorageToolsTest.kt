@@ -64,6 +64,27 @@ class ExternalStorageToolsTest {
         assertEquals("other", classifyAuthority("com.weird.unknown.provider"))
     }
 
+    // ---------- volume grant matching ----------
+
+    @Test fun `tree grant matches volume root exactly, not by substring`() {
+        assertTrue(
+            isTreeGrantForVolume(
+                "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+                "primary",
+            )
+        )
+        assertTrue(
+            isTreeGrantForVolume(
+                "content://com.android.externalstorage.documents/tree/1A2B-3C4D%3Abackup",
+                "1A2B-3C4D",
+            )
+        )
+        // "a" must not match "primary" merely because it is a substring.
+        assertTrue(!isTreeGrantForVolume("content://p/tree/primary%3ADownload", "a"))
+        assertTrue(!isTreeGrantForVolume("content://p/tree/1A2B-3C4D", "A2B"))
+        assertTrue(!isTreeGrantForVolume("content://p/tree/primary", ""))
+    }
+
     // ---------- StorageVolumeGrantStore serialize round-trip ----------
 
     @Test fun `grant store round-trips a single grant`() {

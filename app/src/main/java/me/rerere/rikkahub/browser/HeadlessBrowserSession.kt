@@ -41,6 +41,10 @@ import okhttp3.Request
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -174,7 +178,15 @@ class HeadlessBrowserSession(private val context: Context) {
     private var tabSeq = 0
 
     @Volatile
-    private var acceptCookiesForSession: Boolean = true
+    private var acceptCookiesForSession: Boolean = false
+
+    @Volatile
+    private var currentIsolationStrategy: BrowserIsolationStrategy =
+        BrowserIsolationStrategy.DEFAULT_AUTHENTICATED
+
+    /** True when starting with [allowCookies] would tear down existing tabs due to isolation change. */
+    fun willResetTabsForCookies(allowCookies: Boolean): Boolean =
+        acceptCookiesForSession != allowCookies
 
     /**
      * Ensure at least one tab exists and return the active tab's WebView. Must be called on Main.
@@ -190,7 +202,7 @@ class HeadlessBrowserSession(private val context: Context) {
         callerConvId: String,
         initialUrl: String? = null,
         userAgent: String? = null,
-        allowCookies: Boolean = true,
+        allowCookies: Boolean = false,
     ): WebView {
         ownerConvId = callerConvId
         val modeChanged = acceptCookiesForSession != allowCookies
@@ -272,7 +284,12 @@ class HeadlessBrowserSession(private val context: Context) {
         if (nextActive != null) {
             ownerConvId?.let { BrowserController.switchActiveHeadlessWebView(it, nextActive.webView) }
         } else {
-            ownerConvId?.let { BrowserController.clearModeIfHeadless(it) }
+            ownerConvId?.let { convId ->
+                BrowserController.clearModeIfHeadless(convId)
+                // Closing the last tab (tool or in-chat viewer) releases the pooled session so
+                // the WebView is destroyed promptly instead of lingering until idle expiry.
+                HeadlessBrowserSessionPool.release(convId)
+            }
         }
         publishState()
         return true to nextActive?.let { snapshotInfo(it) }
@@ -310,6 +327,32 @@ class HeadlessBrowserSession(private val context: Context) {
 
     fun activeUserAgent(): String? = synchronized(tabsLock) {
         activeTabLocked()?.let { it.customUserAgent ?: it.defaultUserAgent }
+    }
+
+    /**
+     * Read cookies for the active tab's URL from this session's own cookie jar only.
+     * Anonymous sessions (`allowCookies == false`) always return an empty string; isolated
+     * multi-profile sessions use the AndroidX WebKit profile CookieManager (verified
+     * `Profile.getCookieManager()` requires MULTI_PROFILE and is `@AnyThread`, while
+     * `ProfileStore` itself is `@UiThread`, so both are resolved on Main).
+     */
+    suspend fun getCookies(url: String = ""): String = withContext(Dispatchers.Main) {
+        if (!acceptCookiesForSession) return@withContext ""
+        val active = synchronized(tabsLock) { activeTabLocked() }
+        val targetUrl = url.ifBlank { active?.currentUrl.orEmpty() }
+        if (targetUrl.isBlank() || targetUrl == "about:blank") return@withContext ""
+        runCatching {
+            val multiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+            if (currentIsolationStrategy == BrowserIsolationStrategy.ISOLATED_MULTI_PROFILE && multiProfile) {
+                ProfileStore.getInstance()
+                    .getOrCreateProfile(ANONYMOUS_WEBVIEW_PROFILE)
+                    .cookieManager
+                    .getCookie(targetUrl)
+                    .orEmpty()
+            } else {
+                CookieManager.getInstance().getCookie(targetUrl).orEmpty()
+            }
+        }.getOrDefault("")
     }
 
     fun consoleMessages(levelFilter: String? = null, limit: Int = 50): List<BrowserConsoleEntry> =
@@ -390,8 +433,14 @@ class HeadlessBrowserSession(private val context: Context) {
         wv.onResume()
         wv.requestLayout()
         tab.isAttachedToViewer = true
+        ownerConvId?.let { HeadlessBrowserSessionPool.markUsed(it) }
         publishState()
         return wv
+    }
+
+    /** True while any tab is re-parented into the visible in-chat viewer. */
+    fun isAnyTabAttachedToViewer(): Boolean = synchronized(tabsLock) {
+        tabs.any { it.isAttachedToViewer }
     }
 
     /**
@@ -407,6 +456,10 @@ class HeadlessBrowserSession(private val context: Context) {
             }
         }
         targets.forEach { detachTabInternalOnMain(it) }
+        if (targets.isNotEmpty()) {
+            // Give a session the full idle window after the user closes the interactive viewer.
+            ownerConvId?.let { HeadlessBrowserSessionPool.markUsed(it) }
+        }
         publishState()
     }
 
@@ -541,6 +594,7 @@ class HeadlessBrowserSession(private val context: Context) {
                 WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
             }.getOrDefault(false),
         )
+        currentIsolationStrategy = strategy
         val tabId = "tab-${++tabSeq}"
         val appCtx = context.applicationContext ?: context
         val ctxWrapper = MutableContextWrapper(appCtx)
@@ -764,9 +818,7 @@ class HeadlessBrowserSession(private val context: Context) {
         val convId = ownerConvId ?: return
         val tabInfos = listTabs()
         if (tabInfos.isEmpty()) {
-            // Only clear the global UI state if WE currently own it, so idle-sweeping an old
-            // conversation's session never hides another conversation's active browser viewer.
-            BrowserController.clearSessionStateIfOwner(convId)
+            BrowserController.clearSessionState(convId)
             return
         }
         val active = tabInfos.firstOrNull { it.isActive } ?: tabInfos.firstOrNull()
@@ -926,72 +978,195 @@ class HeadlessBrowserSession(private val context: Context) {
 /**
  * Process-singleton pool keyed on the calling conversation id.
  */
+data class HeadlessBrowserSessionLease(
+    val session: HeadlessBrowserSession,
+    /** True only when this call inserted the pool entry; existing sessions must not be released on bind failure. */
+    val created: Boolean,
+)
+
+/**
+ * Bind failure cleanup policy: a newly allocated session belongs to this rejected call and is
+ * released, while an already-existing session (with its tabs/cookies/history) is left intact.
+ */
+internal fun handleHeadlessBindFailure(createdNow: Boolean, release: () -> Unit): Boolean {
+    if (createdNow) release()
+    return false
+}
+
+/**
+ * Pure idle-eviction decision shared by the pool's sweep loop and tests. Active dispatches and
+ * tabs attached to the visible in-chat viewer are never evicted, even if their last tool
+ * activity is older than the configured idle timeout.
+ */
+internal fun shouldEvictIdleHeadlessSession(
+    lastUsedAtMs: Long,
+    nowMs: Long,
+    idleTimeoutMs: Long,
+    attachedToViewer: Boolean,
+    dispatchInFlight: Boolean,
+): Boolean {
+    if (attachedToViewer || dispatchInFlight) return false
+    return (nowMs - lastUsedAtMs) > idleTimeoutMs
+}
+
+internal fun shouldDismissBrowserViewerAfterTabClose(closed: Boolean, remainingTabCount: Int): Boolean =
+    closed && remainingTabCount == 0
+
 object HeadlessBrowserSessionPool {
 
-    private class Entry(val session: HeadlessBrowserSession, var lastUsedAtMs: Long)
+    private class Entry(
+        val session: HeadlessBrowserSession,
+        @Volatile var lastUsedAtMs: Long,
+    )
 
-    private val sessions = mutableMapOf<String, Entry>()
+    // Concurrent map + volatile timestamps let BrowserController inspect owner presence and
+    // activity while holding its bindLock without ever taking the pool lock (the pool's idle
+    // sweep takes the controller lock, so nesting pool -> controller is the only lock order).
+    private val sessions = ConcurrentHashMap<String, Entry>()
     private val lock = Any()
 
+    /** Idle TTL for pooled headless sessions / inactive headless slot owners. */
     private val idleTtlMs: Long get() = BrowserController.singleTaskTimeoutMs
 
-    fun getOrCreate(context: Context, callerConvId: String): HeadlessBrowserSession {
+    private val schedulerLock = Any()
+    private var sweeperFuture: ScheduledFuture<*>? = null
+
+    /**
+     * Background sweep cadence. Production sessions have a minimum idle timeout of 60 s, so
+     * waking the single daemon sweeper every 10 s is enough to release them promptly.
+     * Tests may shrink this to exercise the real timer path deterministically enough.
+     */
+    internal var sweepIntervalMs: Long = 10_000L
+
+    private val scheduler: ScheduledExecutorService by lazy {
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "HeadlessBrowserPoolSweeper").apply { isDaemon = true }
+        }
+    }
+
+    private fun ensureSweeperStarted() {
+        synchronized(schedulerLock) {
+            val existing = sweeperFuture
+            if (existing != null && !existing.isDone) return
+            val interval = sweepIntervalMs.coerceAtLeast(1L)
+            sweeperFuture = scheduler.scheduleWithFixedDelay(
+                { sweeperTick() },
+                interval,
+                interval,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun sweeperTick() {
+        try {
+            val now = System.currentTimeMillis()
+            synchronized(lock) { sweepIdleLocked(now, keep = null) }
+        } catch (t: Throwable) {
+            runCatching { Log.w(TAG, "Headless browser idle sweep failed", t) }
+        } finally {
+            maybeStopSweeperIfEmpty()
+        }
+    }
+
+    private fun maybeStopSweeperIfEmpty() {
+        synchronized(schedulerLock) {
+            if (sessions.isNotEmpty()) return
+            sweeperFuture?.cancel(false)
+            sweeperFuture = null
+        }
+    }
+
+    fun getOrCreate(context: Context, callerConvId: String): HeadlessBrowserSession =
+        getOrCreateWithLease(context, callerConvId).session
+
+    fun getOrCreateWithLease(context: Context, callerConvId: String): HeadlessBrowserSessionLease {
         synchronized(lock) {
             val now = System.currentTimeMillis()
             sweepIdleLocked(now, keep = callerConvId)
-            sessions[callerConvId]?.let { it.lastUsedAtMs = now; return it.session }
+            sessions[callerConvId]?.let {
+                it.lastUsedAtMs = now
+                ensureSweeperStarted()
+                return HeadlessBrowserSessionLease(it.session, created = false)
+            }
             val s = HeadlessBrowserSession(context.applicationContext ?: context)
             sessions[callerConvId] = Entry(s, now)
-            return s
+            ensureSweeperStarted()
+            return HeadlessBrowserSessionLease(s, created = true)
         }
     }
 
-    /** Non-allocating lookup for the UI viewer or active-session tools. */
-    fun getIfPresent(callerConvId: String): HeadlessBrowserSession? = synchronized(lock) {
-        val entry = sessions[callerConvId] ?: return null
-        entry.lastUsedAtMs = System.currentTimeMillis()
-        entry.session
-    }
+    /** Non-allocating lookup for the UI viewer or active-session tools. Does not count as activity. */
+    fun getIfPresent(callerConvId: String): HeadlessBrowserSession? =
+        sessions[callerConvId]?.session
 
     /**
-     * Returns the session belonging to [preferredConvId] (or `"app-direct"` when tools ran
-     * without a conversation id). Never leaks another conversation's live browser session.
+     * Records browser activity (tool dispatch / bind / task refresh) for [callerConvId]'s
+     * pooled session. Callers that do not own a pooled session for this id are a no-op.
      */
-    fun findForConversation(preferredConvId: String?): Pair<String, HeadlessBrowserSession>? =
-        synchronized(lock) {
-            if (preferredConvId != null) {
-                sessions[preferredConvId]?.let { return preferredConvId to it.session }
-                sessions["app-direct"]?.let { return "app-direct" to it.session }
-                return null
-            }
-            sessions["app-direct"]?.let { return "app-direct" to it.session }
-            val first = sessions.entries.firstOrNull() ?: return null
-            first.key to first.value.session
-        }
+    internal fun markUsed(callerConvId: String) {
+        sessions[callerConvId]?.lastUsedAtMs = System.currentTimeMillis()
+    }
+
+    /** Lock-free existence check used by headless slot arbitration. */
+    internal fun hasSession(callerConvId: String): Boolean = sessions.containsKey(callerConvId)
+
+    /** Lock-free last-activity read used by headless slot arbitration. */
+    internal fun lastUsedAtMs(callerConvId: String): Long? = sessions[callerConvId]?.lastUsedAtMs
+
+    /**
+     * Returns the session belonging to [preferredConvId] only. Strict exact-match lookup so
+     * one conversation can never be handed another conversation's live browser session.
+     */
+    fun findForConversation(preferredConvId: String?): Pair<String, HeadlessBrowserSession>? {
+        if (preferredConvId == null) return null
+        sessions[preferredConvId]?.let { return preferredConvId to it.session }
+        return null
+    }
 
     private fun sweepIdleLocked(now: Long, keep: String?) {
         val ttl = idleTtlMs
         val stale = sessions.entries.filter { (id, entry) ->
-            id != keep && (now - entry.lastUsedAtMs) > ttl
+            id != keep && shouldEvictIdleHeadlessSession(
+                lastUsedAtMs = entry.lastUsedAtMs,
+                nowMs = now,
+                idleTimeoutMs = ttl,
+                attachedToViewer = entry.session.isAnyTabAttachedToViewer(),
+                dispatchInFlight = BrowserController.isHeadlessDispatchInFlight(id),
+            )
         }
         for ((id, entry) in stale) {
-            runCatching { entry.session.stop() }
-            sessions.remove(id)
-            runCatching { BrowserController.clearModeIfHeadless(id) }
+            if (sessions.remove(id, entry)) {
+                runCatching { entry.session.stop() }
+                runCatching { BrowserController.clearModeIfHeadless(id) }
+            }
         }
+    }
+
+    /** Deterministic sweep hook for JVM tests (the production path is [sweeperTick]). */
+    internal fun sweepIdleForTest(nowMs: Long) {
+        synchronized(lock) { sweepIdleLocked(nowMs, keep = null) }
     }
 
     fun release(callerConvId: String) {
         val e = synchronized(lock) { sessions.remove(callerConvId) } ?: return
-        e.session.stop()
+        runCatching { e.session.stop() }
+        runCatching { BrowserController.clearModeIfHeadless(callerConvId) }
+        maybeStopSweeperIfEmpty()
     }
 
     internal fun clearAll() {
-        synchronized(lock) {
-            sessions.values.forEach { runCatching { it.session.stop() } }
+        val removed = synchronized(lock) {
+            val snapshot = sessions.entries.map { it.key to it.value }
             sessions.clear()
+            snapshot
         }
+        removed.forEach { (id, entry) ->
+            runCatching { entry.session.stop() }
+            runCatching { BrowserController.clearModeIfHeadless(id) }
+        }
+        maybeStopSweeperIfEmpty()
     }
 
-    internal fun activeCount(): Int = synchronized(lock) { sessions.size }
+    internal fun activeCount(): Int = sessions.size
 }

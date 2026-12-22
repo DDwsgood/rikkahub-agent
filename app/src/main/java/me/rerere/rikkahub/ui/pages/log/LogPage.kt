@@ -45,6 +45,7 @@ import kotlinx.coroutines.launch
 import me.rerere.common.android.LogEntry
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.RequestLogRedaction
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.JsonTree
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -212,7 +213,7 @@ private fun RequestLogCard(log: LogEntry.RequestLog, onClick: () -> Unit) {
             }
 
             Text(
-                text = log.url,
+                text = remember(log.url) { RequestLogRedaction.redactUrl(log.url) },
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = JetbrainsMono,
                 maxLines = 2
@@ -257,6 +258,8 @@ private fun RequestLogDetail(log: LogEntry.RequestLog) {
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()) }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
+    val safeUrl = remember(log.url) { RequestLogRedaction.redactUrl(log.url) }
+    val safeBody = remember(log.requestBody) { RequestLogRedaction.redactBody(log.requestBody, null) }
 
     SelectionContainer {
         LazyColumn(
@@ -277,7 +280,7 @@ private fun RequestLogDetail(log: LogEntry.RequestLog) {
             }
 
             item {
-                DetailSection(stringResource(R.string.log_page_url), log.url)
+                DetailSection(stringResource(R.string.log_page_url), safeUrl)
             }
 
             item {
@@ -319,7 +322,7 @@ private fun RequestLogDetail(log: LogEntry.RequestLog) {
                 }
             }
 
-            log.requestBody?.let { body ->
+            safeBody?.let { body ->
                 item {
                     val requestBodyLabel = stringResource(R.string.log_page_request_body)
                     HorizontalDivider()

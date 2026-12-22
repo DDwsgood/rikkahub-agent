@@ -60,8 +60,9 @@ object ConditionEvaluator {
                 if (condition.days.isEmpty()) true
                 else now.dayOfWeek in condition.days.map { isoToDow(it) }.toSet()
             }
-            is ConditionSpec.WifiSsidIs -> ctx.wifiSsid != null && ctx.wifiSsid.equals(condition.ssid, ignoreCase = false)
-            is ConditionSpec.WifiSsidIn -> ctx.wifiSsid != null && condition.ssids.any { it == ctx.wifiSsid }
+            is ConditionSpec.WifiSsidIs -> ctx.wifiSsid != null && ctx.wifiSsid.equals(condition.ssid, ignoreCase = true)
+            is ConditionSpec.WifiSsidIn -> ctx.wifiSsid != null &&
+                condition.ssids.any { it.equals(ctx.wifiSsid, ignoreCase = true) }
             is ConditionSpec.BatteryAbove -> ctx.batteryLevel != null && ctx.batteryLevel > condition.percent
             is ConditionSpec.BatteryBelow -> ctx.batteryLevel != null && ctx.batteryLevel < condition.percent
             is ConditionSpec.IsCharging -> ctx.isCharging

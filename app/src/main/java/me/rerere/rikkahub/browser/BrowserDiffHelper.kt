@@ -44,7 +44,12 @@ internal object BrowserDiffHelper {
      * - Distinct inputs → `{ added, removed, added_chars, removed_chars, truncated }`.
      *   `truncated` is true iff EITHER side hit the per-side cap.
      */
-    fun computeDiff(before: String, after: String): JsonObject {
+    fun computeDiff(
+        before: String,
+        after: String,
+        maxCharsPerSide: Int = MAX_CHARS_PER_SIDE,
+    ): JsonObject {
+        val perSideCap = maxCharsPerSide.coerceAtLeast(1)
         if (before == after) {
             return buildJsonObject { put("unchanged", true) }
         }
@@ -68,8 +73,8 @@ internal object BrowserDiffHelper {
             return buildJsonObject { put("unchanged", true) }
         }
 
-        val (added, addedTruncated) = truncate(rawAdded)
-        val (removed, removedTruncated) = truncate(rawRemoved)
+        val (added, addedTruncated) = truncate(rawAdded, perSideCap)
+        val (removed, removedTruncated) = truncate(rawRemoved, perSideCap)
 
         return buildJsonObject {
             put("added", added)
@@ -81,11 +86,11 @@ internal object BrowserDiffHelper {
     }
 
     /**
-     * Clamp a string to [MAX_CHARS_PER_SIDE]. Returns the (possibly truncated)
+     * Clamp a string to [maxChars]. Returns the (possibly truncated)
      * string + whether truncation actually happened so the caller can roll up a
      * single boolean across both sides without re-comparing lengths.
      */
-    private fun truncate(s: String): Pair<String, Boolean> =
-        if (s.length <= MAX_CHARS_PER_SIDE) s to false
-        else s.substring(0, MAX_CHARS_PER_SIDE) to true
+    private fun truncate(s: String, maxChars: Int): Pair<String, Boolean> =
+        if (s.length <= maxChars) s to false
+        else s.substring(0, maxChars) to true
 }

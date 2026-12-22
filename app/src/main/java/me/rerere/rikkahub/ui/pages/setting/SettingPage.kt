@@ -65,6 +65,7 @@ import me.rerere.hugeicons.stroke.Megaphone01
 import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.Robot01
 import me.rerere.hugeicons.stroke.ServerStack01
+import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.Shield01
@@ -221,12 +222,16 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_page_providers_desc)) },
                     )
                     item(
-                        onClick = {
-                            navController.navigate(Screen.AssistantMemory(settings.assistantId.toString()))
-                        },
+                        onClick = { navController.navigate(Screen.SettingBotMemory) },
                         leadingContent = { Icon(HugeIcons.Book01, null) },
-                        headlineContent = { Text(stringResource(R.string.setting_memory_knowledge_title)) },
-                        supportingContent = { Text(stringResource(R.string.setting_memory_knowledge_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_memory_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_bot_memory_desc)) },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingBotAdvanced()) },
+                        leadingContent = { Icon(HugeIcons.Settings02, null) },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_advanced_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_bot_advanced_desc)) },
                     )
                 }
             }
@@ -351,13 +356,8 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             Select(
                                 options = ColorMode.entries,
                                 selectedOption = colorMode,
-                                onOptionSelected = {
-                                    colorMode = it
-                                    navController.navigate(Screen.Setting) {
-                                        popUpTo(Screen.Setting) {
-                                            inclusive = true
-                                        }
-                                    }
+                                onOptionSelected = { selected ->
+                                    colorMode = selected
                                 },
                                 optionToString = {
                                     when (it) {

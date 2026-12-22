@@ -24,8 +24,9 @@ import kotlin.coroutines.resumeWithException
 
 /** OAuth 2.x 的通用 HTTP、PKCE、授权码和刷新令牌客户端。 */
 class OAuthHttpClient(
-    private val httpClient: OkHttpClient,
+    httpClient: OkHttpClient,
 ) {
+    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -186,11 +187,11 @@ class OAuthHttpClient(
 
     private suspend fun execute(request: Request): String {
         executeRaw(request).use { response ->
-            val body = response.body.string()
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} for ${request.url}: ${body.take(300)}")
-            }
-            return body
+            if (!response.isSuccessful) throw IOException("OAuth HTTP ${response.code}")
+            val maxBytes = 1024L * 1024
+            val body = response.peekBody(maxBytes + 1)
+            if (body.contentLength() > maxBytes) throw IOException("OAuth response too large")
+            return body.string()
         }
     }
 

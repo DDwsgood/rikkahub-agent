@@ -285,7 +285,8 @@ private fun routeFor(key: AppRouteKey): Screen = when (key) {
     AppRouteKey.SettingWorkflows -> Screen.SettingWorkflows
     AppRouteKey.SettingPermissions -> Screen.SettingPermissions
     AppRouteKey.SettingProvider -> Screen.SettingProvider
-    AppRouteKey.Assistant -> Screen.Assistant
+    AppRouteKey.SettingModels -> Screen.SettingModels
+    AppRouteKey.SettingBotProfile -> Screen.SettingBotProfile
     AppRouteKey.SettingSubAgents -> Screen.SettingSubAgents
     AppRouteKey.SettingMcp -> Screen.SettingMcp
     AppRouteKey.Skills -> Screen.Skills

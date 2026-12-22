@@ -20,21 +20,28 @@ interface WorkflowRunDao {
     suspend fun lastN(workflowId: String, limit: Int): List<WorkflowRunEntity>
 
     /**
-     * Trim the rows for [workflowId] to the most recent [keep]. Called at the end of every
-     * fire to keep history bounded. Implementation: delete every rowId older than the
-     * top-[keep] cutoff. Reuses the same idiom as ScheduledJobRunDao.trim().
+     * Trim the rows for [workflowId], called at the end of every fire. Real fires (SUCCESS /
+     * FAILED) and skipped ones are bounded separately: [countCountedFiresSince] and
+     * [lastActualFireAtMs] enforce the daily cap and the cooldown from the real fires, so skips
+     * must never push them out, and [keepFires] must be at least the largest daily cap.
      */
     @Query("""
         DELETE FROM workflow_runs
         WHERE workflowId = :workflowId
           AND rowId NOT IN (
             SELECT rowId FROM workflow_runs
-            WHERE workflowId = :workflowId
-            ORDER BY firedAtMs DESC
-            LIMIT :keep
+            WHERE workflowId = :workflowId AND status IN ('SUCCESS', 'FAILED')
+            ORDER BY firedAtMs DESC, rowId DESC
+            LIMIT :keepFires
+          )
+          AND rowId NOT IN (
+            SELECT rowId FROM workflow_runs
+            WHERE workflowId = :workflowId AND status NOT IN ('SUCCESS', 'FAILED')
+            ORDER BY firedAtMs DESC, rowId DESC
+            LIMIT :keepSkips
           )
     """)
-    suspend fun trim(workflowId: String, keep: Int)
+    suspend fun trim(workflowId: String, keepFires: Int, keepSkips: Int)
 
     @Query("DELETE FROM workflow_runs WHERE workflowId = :workflowId")
     suspend fun deleteAllFor(workflowId: String): Int

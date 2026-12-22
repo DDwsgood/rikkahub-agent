@@ -44,7 +44,6 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,7 +59,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
@@ -80,11 +78,10 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.ContextBudgetPlanner
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.MemoryCategory
+import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getCompactionContextLength
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
@@ -95,6 +92,8 @@ import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.compose.koinInject
 
@@ -110,9 +109,11 @@ fun MainSessionInspectorSheet(
     conversation: Conversation,
     settings: Settings,
     isMainBot: Boolean = true,
+    sessionKind: SessionKind? = if (isMainBot) SessionKind.MAIN_BOT else null,
     onCompressNow: () -> Unit,
     onDismissRequest: () -> Unit,
 ) {
+    val effectiveIsMainBot = me.rerere.rikkahub.ui.pages.chat.isMainBotChatSession(isMainBot, sessionKind)
     val chatService = koinInject<ChatService>()
     val conversationRepo = koinInject<ConversationRepository>()
     val memoryRepository = koinInject<MemoryRepository>()
@@ -131,15 +132,14 @@ fun MainSessionInspectorSheet(
         .collectAsStateWithLifecycle(initialValue = emptyList())
 
     var compaction by remember(conversation.id) { mutableStateOf<ConversationCompaction?>(null) }
-    var compactionRefreshTick by remember { mutableIntStateOf(0) }
     var summaryExpanded by remember(conversation.id) { mutableStateOf(false) }
 
-    LaunchedEffect(conversation.id, conversation.messageNodes.size, compactionRefreshTick) {
+    LaunchedEffect(conversation.id, conversation.messageNodes.size, conversation.updateAt) {
         compaction = runCatching { conversationRepo.getCompaction(conversation.id) }.getOrNull()
     }
 
     val currentModel = remember(settings, conversation.chatModelId) {
-        settings.findModelById(conversation.chatModelId) ?: settings.getCurrentChatModel()
+        settings.findModelById(conversation.chatModelId) ?: settings.mainBotChatModel()
     }
     val effectiveContextLength = remember(settings, currentModel) {
         (settings.getCompactionContextLength(currentModel) ?: 128_000).coerceAtLeast(1_024)
@@ -204,23 +204,37 @@ fun MainSessionInspectorSheet(
                         modifier = Modifier.size(24.dp),
                     )
                     Column(modifier = Modifier.weight(1f)) {
+                        val isScratchpad = sessionKind == SessionKind.SCRATCHPAD
+                        val isTask = sessionKind == SessionKind.TASK
                         Text(
                             text = stringResource(
-                                if (isMainBot) R.string.inspector_header_main else R.string.inspector_header_scratchpad,
+                                when {
+                                    effectiveIsMainBot -> R.string.inspector_header_main
+                                    isScratchpad -> R.string.inspector_header_scratchpad
+                                    isTask -> R.string.inspector_header_task
+                                    else -> R.string.inspector_header_session
+                                },
                             ),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = if (isMainBot) {
-                                stringResource(
+                            text = when {
+                                effectiveIsMainBot -> stringResource(
                                     R.string.inspector_subtitle_main,
                                     conversation.messageNodes.size,
                                     activeTasks.size,
                                 )
-                            } else {
-                                stringResource(
+                                isScratchpad -> stringResource(
                                     R.string.inspector_subtitle_scratchpad,
+                                    conversation.messageNodes.size,
+                                )
+                                isTask -> stringResource(
+                                    R.string.inspector_subtitle_task,
+                                    conversation.messageNodes.size,
+                                )
+                                else -> stringResource(
+                                    R.string.inspector_subtitle_session,
                                     conversation.messageNodes.size,
                                 )
                             },
@@ -367,17 +381,7 @@ fun MainSessionInspectorSheet(
                             horizontalArrangement = Arrangement.End,
                         ) {
                             FilledTonalButton(
-                                onClick = {
-                                    onCompressNow()
-                                    toaster.show(
-                                        context.getString(R.string.inspector_toast_compaction_triggered),
-                                        type = ToastType.Success,
-                                    )
-                                    scope.launch {
-                                        delay(1_500L)
-                                        compactionRefreshTick++
-                                    }
-                                },
+                                onClick = onCompressNow,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             ) {
                                 Icon(
@@ -393,8 +397,8 @@ fun MainSessionInspectorSheet(
                 }
             }
 
-            // Section 2: Unified Long-Term Notes (only for Main Bot; hidden for isolated Scratchpads)
-            if (isMainBot) {
+            // Section 2: Unified Long-Term Notes (main session only; hidden for isolated/task sessions)
+            if (effectiveIsMainBot && sessionKind != SessionKind.TASK && sessionKind != SessionKind.SCRATCHPAD) {
                 item(key = "notes_header") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -505,17 +509,29 @@ fun MainSessionInspectorSheet(
                                         id = note.id,
                                         content = note.content,
                                         pinned = !note.pinned,
+                                        expectedOwnerId = owner,
+                                    )
+                                }.onFailure { err ->
+                                    toaster.show(
+                                        err.message ?: context.getString(R.string.inspector_toast_update_failed),
+                                        type = ToastType.Error,
                                     )
                                 }
                             }
                         },
                         onDelete = {
                             scope.launch {
-                                runCatching { memoryRepository.deleteMemory(note.id) }
+                                runCatching { memoryRepository.deleteMemory(note.id, expectedOwnerId = owner) }
                                     .onSuccess {
                                         toaster.show(
                                             context.getString(R.string.inspector_toast_note_deleted),
                                             type = ToastType.Success,
+                                        )
+                                    }
+                                    .onFailure { err ->
+                                        toaster.show(
+                                            err.message ?: context.getString(R.string.inspector_toast_delete_failed),
+                                            type = ToastType.Error,
                                         )
                                     }
                             }
@@ -554,7 +570,9 @@ fun MainSessionInspectorSheet(
                             )
                         }
 
-                        val activeMainModelId = settings.getCurrentAssistant().chatModelId ?: settings.chatModelId
+                        val activeMainModelId = settings.mainBotChatModel()?.id
+                            ?: settings.mainBotAssistant().chatModelId
+                            ?: settings.chatModelId
                         val mainModelName = settings.findModelById(activeMainModelId)
                             ?.let { it.displayName.ifBlank { it.modelId } }
                             ?: stringResource(R.string.inspector_model_not_configured)
@@ -688,6 +706,7 @@ fun MainSessionInspectorSheet(
                             content = content,
                             category = category.wire,
                             pinned = pinned,
+                            expectedOwnerId = owner,
                         )
                     }.onSuccess {
                         toaster.show(
@@ -733,7 +752,7 @@ private fun InspectorMetricPill(
 }
 
 @Composable
-private fun BotMemoryNoteRow(
+internal fun BotMemoryNoteRow(
     memory: AssistantMemory,
     onEdit: () -> Unit,
     onTogglePin: () -> Unit,
@@ -865,7 +884,7 @@ private fun ModelRosterRow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddBotMemoryDialog(
+internal fun AddBotMemoryDialog(
     dialogTitle: String = stringResource(R.string.inspector_dialog_add_note_title),
     initialCategory: MemoryCategory,
     initialContent: String = "",

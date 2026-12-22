@@ -2,9 +2,13 @@ package me.rerere.rikkahub.data.bot
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.files.SkillMetadata
 import kotlin.uuid.Uuid
 
 /**
@@ -252,6 +256,8 @@ data class TaskSession(
     val modelTier: ModelTier,
     val resolvedModelId: Uuid?,
     val grantedPacks: Set<CapabilityPack>,
+    /** Per-task one-time exceptions granted while the global pack stays disabled. */
+    val oneTimeExceptionPacks: Set<CapabilityPack> = emptySet(),
     val presentationMode: TaskPresentationMode,
     val status: TaskSessionStatus,
     val pendingEscalation: PendingTaskEscalation? = null,
@@ -295,11 +301,11 @@ object CapabilityPackCatalog {
         "web_fetch",
         "web_extract",
         "get_time_info",
-        "ask_user",
         "code_mode",
         "search_tools",
         "use_skill",
         "skill_get_content",
+        "run_js",
         "browser_open",
         "browser_current_url",
         "browser_get_text",
@@ -347,6 +353,7 @@ object CapabilityPackCatalog {
     )
 
     val PHONE_DAILY_EXACT_TOOLS: Set<String> = setOf(
+        "write_text_file",
         "transcribe_audio_file",
         "whisper_status",
         "clipboard_tool",
@@ -354,23 +361,16 @@ object CapabilityPackCatalog {
         "list_recent_notifications",
         "post_notification",
         "dismiss_notification",
+        "notification_action_click",
+        "notification_reply",
         "notification_status",
         "launch_app",
         "launch_activity",
         "list_installed_apps",
+        "list_app_activities",
         "open_url",
         "open_file",
         "show_image",
-        "write_text_file",
-        "list_files",
-        "find_files",
-        "read_file",
-        "write_binary_file",
-        "file_info",
-        "copy_file",
-        "move_file",
-        "delete_file",
-        "create_directory",
         "list_storage_volumes",
         "list_granted_directories",
         "grant_directory_access",
@@ -401,8 +401,6 @@ object CapabilityPackCatalog {
 
     val SCREEN_AUTO_EXACT_TOOLS: Set<String> = setOf(
         "read_window_tree",
-        "read_screen",
-        "take_screenshot",
         "find_node",
         "click_node",
         "set_text",
@@ -435,12 +433,118 @@ object CapabilityPackCatalog {
         "speech_to_text",
     )
 
-    fun localToolOptionsFor(packs: Set<CapabilityPack>): List<LocalToolOption> = buildList {
-        // Always-on baseline options
+    /** Concrete worker file/shell tools mounted when WORKSPACE is enabled and PRoot is READY. */
+    val WORKSPACE_EXACT_TOOLS: Set<String> = setOf(
+        "workspace_read_file",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_create_folder",
+        "workspace_read_folder",
+        "workspace_shell",
+        "workspace_export_to_downloads",
+        "run_js",
+    )
+
+    /** Main Bot direct orchestration / scheduling / introspection tools (never mounted in workers). */
+    val MAIN_BOT_ORCHESTRATION_TOOLS: Set<String> = setOf(
+        "task_dispatch",
+        "task_wait",
+        "task_list",
+        "task_inspect",
+        "task_steer",
+        "task_answer",
+        "task_cancel",
+        "task_tools",
+        "workspace_status",
+        "workspace_manage",
+        "memory_search",
+        "conversation_history",
+    )
+
+    /** Local Main Bot direct tools (always present; Notification only with PHONE_DAILY). */
+    val MAIN_BOT_LOCAL_TOOLS: Set<String> = setOf(
+        "get_time_info",
+        "ask_user",
+        "schedule_job",
+        "list_jobs",
+        "delete_job",
+        "pause_job",
+        "resume_job",
+        "trigger_job_now",
+        "get_job_history",
+        "workflow_create",
+        "workflow_list",
+        "workflow_get",
+        "workflow_update",
+        "workflow_delete",
+        "workflow_set_enabled",
+        "workflow_run",
+    )
+
+    /**
+     * Canonical worker catalog used by prompts and task_tools introspection. Baseline tools are
+     * always mounted with empty packs; other entries are gated by their pack + runtime readiness.
+     */
+    fun workerToolsForPack(pack: CapabilityPack): List<String> = when (pack) {
+        CapabilityPack.WORKSPACE -> WORKSPACE_EXACT_TOOLS.sorted()
+        CapabilityPack.BROWSER_INTERACT -> BROWSER_INTERACT_TOOLS.sorted()
+        CapabilityPack.PHONE_DAILY -> (PHONE_DAILY_EXACT_TOOLS + setOf(
+            "run_js",
+            "write_text_file",
+            "sdcard_list_files", "sdcard_read_file", "sdcard_write_binary_file",
+            "sdcard_delete_file", "sdcard_move_file", "sdcard_copy_file",
+            "sdcard_create_directory", "sdcard_file_info", "sdcard_find_files",
+            "sdcard_batch_copy", "sdcard_batch_move", "sdcard_batch_delete",
+            "termux_run_command", "nfc_read_tag", "nfc_write_tag",
+        )).sorted()
+        CapabilityPack.SCREEN_AUTO -> SCREEN_AUTO_EXACT_TOOLS.sorted()
+        CapabilityPack.PRIVACY_EXTERNAL -> (PRIVACY_EXTERNAL_EXACT_TOOLS + setOf(
+            "telegram_send_message", "telegram_send_photo", "telegram_send_document",
+            "telegram_status", "telegram_enable", "telegram_disable", "telegram_set_token",
+            "telegram_add_whitelist", "telegram_remove_whitelist", "telegram_set_default_chat",
+            "telegram_set_assistant", "telegram_set_commands", "telegram_get_commands",
+            "telegram_delete_commands",
+        )).sorted() + listOf("mcp__<server>__<tool> (configured MCP servers)")
+    }
+
+    /** Human-readable, deterministic catalog for prompts / task_tools introspection. */
+    fun describeWorkerTools(packs: Set<CapabilityPack>): String = buildString {
+        appendLine("baseline (always mounted, no pack): ${BASELINE_WEB_READ_TOOLS.sorted().joinToString(", ")}")
+        for (pack in CapabilityPack.entries) {
+            val enabled = pack in packs
+            val tools = workerToolsForPack(pack)
+            appendLine(
+                "${pack.wire}: " + when {
+                    !enabled -> "disabled"
+                    pack == CapabilityPack.WORKSPACE -> "requires PRoot workspace READY; mounts: ${tools.joinToString(", ")}"
+                    pack == CapabilityPack.PHONE_DAILY -> "also requires Termux installed for termux_*/whisper_*/transcribe_audio_file; mounts: ${tools.joinToString(", ")}"
+                    pack == CapabilityPack.PRIVACY_EXTERNAL -> "configured MCP tools and Telegram tools depend on their own settings; mounts: ${tools.joinToString(", ")}"
+                    else -> tools.joinToString(", ")
+                },
+            )
+        }
+        appendLine("unavailable in workers: browser_get_cookies (always denied); ask_user (Main Bot only — workers use task_ask_clarification); task_dispatch/task_wait/task_steer/task_answer/task_cancel/task_tools/schedule_job/workflow_* (Main Bot only); legacy subagent_* tools are retired in Bot mode.")
+    }
+
+    fun mainToolOptions(packs: Set<CapabilityPack>): List<LocalToolOption> = buildList {
         add(LocalToolOption.TimeInfo)
         add(LocalToolOption.AskUser)
-        add(LocalToolOption.Browser) // Read-only browser tools are baseline; write tools gated by BROWSER_INTERACT
+        add(LocalToolOption.CronJobs)
+        add(LocalToolOption.Workflows)
+        if (CapabilityPack.WORKSPACE in packs || CapabilityPack.PHONE_DAILY in packs) {
+            add(LocalToolOption.JsSkills)
+        }
+        if (CapabilityPack.PHONE_DAILY in packs) add(LocalToolOption.Notification)
+    }
 
+    fun localToolOptionsFor(packs: Set<CapabilityPack>): List<LocalToolOption> = buildList {
+        // Always-on baseline options. ask_user is intentionally Main-Bot-only; workers use
+        // task_ask_clarification so headless tasks never mount a placeholder ask_user tool.
+        add(LocalToolOption.TimeInfo)
+        add(LocalToolOption.Browser) // Read-only browser tools are baseline; write tools gated by BROWSER_INTERACT
+        // JS skills execute local WebView skill assets and are individually approval-gated;
+        // `run_js` is baseline so bundled JS skills work regardless of capability packs.
+        add(LocalToolOption.JsSkills)
         if (CapabilityPack.PHONE_DAILY in packs) {
             add(LocalToolOption.Files)
             add(LocalToolOption.ExternalStorage)
@@ -493,10 +597,19 @@ object CapabilityPackCatalog {
         if (toolName in PRIVACY_EXTERNAL_EXACT_TOOLS || toolName.startsWith("telegram_") || toolName.startsWith("mcp__")) {
             return CapabilityPack.PRIVACY_EXTERNAL in effectivePacks
         }
-        // Scheduling / workflow / cost-guard / js_skills only for explicit orchestration or privacy/workspace
-        if (toolName == "run_js") return CapabilityPack.WORKSPACE in effectivePacks || CapabilityPack.PHONE_DAILY in effectivePacks
         return false
     }
+
+    /**
+     * True when the assistant has at least one enabled skill whose frontmatter declares
+     * `compatibility: js`. Used to decide whether the Main Bot should mount `run_js` even
+     * when neither WORKSPACE nor PHONE_DAILY is enabled (workers always get it as baseline).
+     */
+    fun hasEnabledJsSkill(enabledSkills: Set<String>, skills: List<SkillMetadata>): Boolean =
+        skills.any { skill ->
+            skill.name in enabledSkills &&
+                skill.compatibility?.trim().equals("js", ignoreCase = true)
+        }
 
     /**
      * Determines which capability pack owns a given tool name (for escalation suggestions).
@@ -512,11 +625,17 @@ object CapabilityPackCatalog {
 
     /**
      * Conservatively infers low-risk CapabilityPacks from legacy per-assistant `localTools`
-     * during one-time Bot migration. High-risk packs ([CapabilityPack.SCREEN_AUTO] and
-     * [CapabilityPack.PRIVACY_EXTERNAL]) are NEVER silently auto-granted from legacy configs
-     * (e.g. a single MCP binding or clipboard tool) — the user explicitly enables them in Settings.
+     * during one-time Bot migration. [CapabilityPack.WORKSPACE] is included as the baseline
+     * default (matching fresh installs); callers that merge into an existing explicit global
+     * pack set must not re-add WORKSPACE when the user has removed it (see [BotLegacyMigrator]).
+     * High-risk packs ([CapabilityPack.SCREEN_AUTO] and [CapabilityPack.PRIVACY_EXTERNAL]) are
+     * NEVER silently auto-granted from legacy configs (e.g. a single MCP binding or clipboard
+     * tool) — the user explicitly enables them in Settings.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun migrateLegacyLocalTools(options: Collection<LocalToolOption>, hasMcp: Boolean = false): Set<CapabilityPack> {
+        // `hasMcp` is intentionally NOT mapped to PRIVACY_EXTERNAL: MCP exposure is high-risk and
+        // must be explicitly enabled by the user (pinned by regression tests).
         val result = linkedSetOf(CapabilityPack.WORKSPACE)
         val set = options.toSet()
         if (LocalToolOption.Browser in set) result += CapabilityPack.BROWSER_INTERACT
@@ -525,7 +644,18 @@ object CapabilityPackCatalog {
             LocalToolOption.ExternalStorage in set ||
             LocalToolOption.Termux in set ||
             LocalToolOption.Notification in set ||
-            LocalToolOption.NotificationListener in set
+            LocalToolOption.NotificationListener in set ||
+            LocalToolOption.Clipboard in set ||
+            LocalToolOption.Tts in set ||
+            LocalToolOption.Battery in set ||
+            LocalToolOption.WifiInfo in set ||
+            LocalToolOption.StorageInfo in set ||
+            LocalToolOption.Share in set ||
+            LocalToolOption.Brightness in set ||
+            LocalToolOption.Volume in set ||
+            LocalToolOption.MediaPlayer in set ||
+            LocalToolOption.AppLauncher in set ||
+            LocalToolOption.SystemIntents in set
         ) {
             result += CapabilityPack.PHONE_DAILY
         }
@@ -538,6 +668,21 @@ object CapabilityPackCatalog {
      * Resolves a semantic [ModelTier] into a configured chat model UUID from [settings].
      * Always gracefully falls back to `settings.chatModelId` if Fast/Deep slot is unset or missing.
      */
+    /** Local on-device models below this window cannot reliably host task tool schemas. */
+    const val MIN_LOCAL_TASK_CONTEXT_TOKENS = 4096
+
+    private fun isCompatibleTaskModel(provider: ProviderSetting, model: Model): Boolean {
+        if (model.type != ModelType.CHAT) return false
+        val isLocal = provider is ProviderSetting.LiteRtLocal || provider is ProviderSetting.LlamaCppLocal
+        if (!isLocal) return true
+        if (model.modelId.isBlank()) return false
+        // Every local model that can drive tools must advertise TOOL capability.
+        if (ModelAbility.TOOL !in model.abilities) return false
+        val context = model.contextLength
+        if (context != null && context < MIN_LOCAL_TASK_CONTEXT_TOKENS) return false
+        return true
+    }
+
     fun resolveModelId(
         settings: Settings,
         tier: ModelTier,
@@ -546,9 +691,9 @@ object CapabilityPackCatalog {
         val enabledChatModelIds = settings.providers
             .asSequence()
             .filter { it.enabled }
-            .flatMap { it.models.asSequence() }
-            .filter { it.type == me.rerere.ai.provider.ModelType.CHAT }
-            .map { it.id }
+            .flatMap { provider -> provider.models.asSequence().map { provider to it } }
+            .filter { (provider, model) -> isCompatibleTaskModel(provider, model) }
+            .map { (_, model) -> model.id }
             .toSet()
 
         fun validOrNull(id: Uuid?): Uuid? = id?.takeIf { it in enabledChatModelIds }
@@ -556,10 +701,12 @@ object CapabilityPackCatalog {
         if (overrideModelId != null) {
             validOrNull(overrideModelId)?.let { return it }
         }
+        // Single-Main-Bot invariant: read the pinned DEFAULT_ASSISTANT_ID row and the explicit
+        // global chatModelId mirror only. Never consult the drifting legacy `assistantId`
+        // pointer via getCurrentAssistant().
         val pinnedMainAssistantModelId = settings.assistants
             .firstOrNull { it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID }
             ?.chatModelId
-            ?: runCatching { settings.getCurrentAssistant().chatModelId }.getOrNull()
         val mainFallback = validOrNull(pinnedMainAssistantModelId) ?: validOrNull(settings.chatModelId)
         return when (tier) {
             ModelTier.FAST -> validOrNull(settings.fastModelId) ?: mainFallback

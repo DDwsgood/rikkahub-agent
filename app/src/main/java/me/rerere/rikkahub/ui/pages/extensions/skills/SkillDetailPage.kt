@@ -42,8 +42,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -85,29 +87,36 @@ fun SkillDetailPage(skillName: String) {
     LaunchedEffect(skillName) { vm.init(skillName) }
 
     val tree by vm.tree.collectAsStateWithLifecycle()
+    val displayName by vm.displayName.collectAsStateWithLifecycle()
+    val title = displayName.ifBlank { skillName }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val toaster = LocalToaster.current
 
     var editingFile by remember { mutableStateOf<SkillFile?>(null) }
+    var editingContent by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<SkillFile?>(null) }
     var showTester by rememberSaveable { mutableStateOf(false) }
     val deleteFailedMsg = stringResource(R.string.skill_detail_page_delete_failed)
+    val readFailedMsg = stringResource(R.string.workspace_file_editor_read_failed)
 
     val scrollState = rememberScrollState()
-    var previousScrollOffset by remember { mutableIntStateOf(0) }
-    val fabVisible by remember {
-        derivedStateOf {
-            val delta = scrollState.value - previousScrollOffset
-            previousScrollOffset = scrollState.value
-            delta <= 0
+    var fabVisible by remember { mutableStateOf(true) }
+    LaunchedEffect(scrollState) {
+        var previous = 0
+        snapshotFlow { scrollState.value }.collect { value ->
+            if (value != previous) {
+                fabVisible = value <= previous
+                previous = value
+            }
         }
     }
 
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text(skillName) },
+                title = { Text(title) },
                 navigationIcon = { BackButton() },
                 actions = {
                     IconButton(onClick = { showTester = true }) {
@@ -144,24 +153,44 @@ fun SkillDetailPage(skillName: String) {
             FileTree(
                 nodes = tree,
                 depth = 0,
-                onEdit = { editingFile = it },
+                onEdit = { file ->
+                    if (isEditableSkillFile(file)) {
+                        scope.launch {
+                            runCatching { vm.readFileSuspend(file) }
+                                .onSuccess { content ->
+                                    editingContent = content
+                                    editingFile = file
+                                }
+                                .onFailure { err ->
+                                    toaster.show(err.message ?: readFailedMsg)
+                                }
+                        }
+                    }
+                },
                 onDelete = { deleteTarget = it },
             )
         }
     }
 
     editingFile?.let { skillFile ->
-        EditFileDialog(
-            skillFile = skillFile,
-            initialContent = remember(skillFile.relativePath) { vm.readFile(skillFile) },
-            onDismiss = { editingFile = null },
-            onConfirm = { content ->
-                vm.saveFile(skillFile.relativePath, content) { error ->
-                    if (error == null) editingFile = null
-                    else toaster.show(error)
-                }
-            },
-        )
+        editingContent?.let { initialContent ->
+            EditFileDialog(
+                skillFile = skillFile,
+                initialContent = initialContent,
+                onDismiss = {
+                    editingFile = null
+                    editingContent = null
+                },
+                onConfirm = { content ->
+                    vm.saveFile(skillFile.relativePath, content) { error ->
+                        if (error == null) {
+                            editingFile = null
+                            editingContent = null
+                        } else toaster.show(error)
+                    }
+                },
+            )
+        }
     }
 
     if (showAddDialog) {
@@ -196,7 +225,7 @@ fun SkillDetailPage(skillName: String) {
 
     if (showTester) {
         SkillTesterSheet(
-            skillName = skillName,
+            skillName = title,
             onDismiss = { showTester = false },
         )
     }
@@ -384,12 +413,14 @@ private fun FileItem(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
-                Icon(
-                    imageVector = Lucide.FilePen,
-                    contentDescription = stringResource(R.string.edit),
-                    modifier = Modifier.size(16.dp),
-                )
+            if (isEditableSkillFile(skillFile)) {
+                IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        imageVector = Lucide.FilePen,
+                        contentDescription = stringResource(R.string.edit),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
             if (skillFile.relativePath != "SKILL.md") {
                 IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
@@ -500,7 +531,8 @@ private fun AddFileDialog(
 ) {
     var fileName by rememberSaveable { mutableStateOf("") }
     var content by rememberSaveable { mutableStateOf("") }
-    val fileNameError = fileName.isNotBlank() && (fileName.contains('\\'))
+    val trimmedFileName = fileName.trim()
+    val fileNameError = trimmedFileName.isNotBlank() && !isValidNewSkillFilePath(trimmedFileName)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -537,8 +569,8 @@ private fun AddFileDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(fileName.trim(), content) },
-                enabled = fileName.isNotBlank() && !fileNameError,
+                onClick = { onConfirm(trimmedFileName, content) },
+                enabled = trimmedFileName.isNotBlank() && !fileNameError,
             ) {
                 Text(stringResource(R.string.skill_detail_page_create))
             }

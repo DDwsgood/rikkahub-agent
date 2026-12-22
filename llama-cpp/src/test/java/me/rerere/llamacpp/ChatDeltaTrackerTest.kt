@@ -179,16 +179,97 @@ class ChatDeltaTrackerTest {
         assertEquals("""{"text":"cut off""", flushed[0].arguments)
     }
 
-    // Ruling 2 guard: do not manufacture a phantom call out of a tool call that never
-    // produced any arguments at all.
     @Test
-    fun `a pending call with blank arguments is not flushed on the final parse`() {
+    fun `a zero-argument call with blank arguments is flushed as empty object on the final parse`() {
         val tracker = ChatDeltaTracker()
-        val blank = """[{"id":"c1","type":"function","function":{"name":"write","arguments":""}}]"""
+        val blank = """[{"id":"c1","type":"function","function":{"name":"get_time","arguments":""}}]"""
+
+        val partial = tracker.consume(parsed("", toolCalls = blank), isPartial = true)
+        assertTrue("while streaming, wait for arguments to settle", partial.completedToolCalls.isEmpty())
 
         val flushed = tracker.consume(parsed("", toolCalls = blank), isPartial = false).completedToolCalls
+        assertEquals(1, flushed.size)
+        assertEquals("get_time", flushed[0].name)
+        assertEquals("{}", flushed[0].arguments)
+    }
 
-        assertTrue("a call with no arguments must not be flushed", flushed.isEmpty())
+    @Test
+    fun `malformed json returns an empty delta instead of throwing`() {
+        val tracker = ChatDeltaTracker()
+        val delta = tracker.consume("{not-json")
+        assertEquals("", delta.textDelta)
+        assertEquals("", delta.reasoningDelta)
+        assertTrue(delta.completedToolCalls.isEmpty())
+    }
+
+    @Test
+    fun `generated call id avoids colliding with an explicit id in the same parse`() {
+        val tracker = ChatDeltaTracker()
+        val calls = """[
+            {"id":"","type":"function","function":{"name":"blank","arguments":"{}"}},
+            {"id":"call_0","type":"function","function":{"name":"explicit","arguments":"{}"}}
+        ]"""
+        val completed = tracker.consume(parsed("", toolCalls = calls)).completedToolCalls
+        assertEquals(2, completed.size)
+        assertEquals(2, completed.map { it.id }.toSet().size)
+        assertEquals(setOf("blank", "explicit"), completed.map { it.name }.toSet())
+    }
+
+    private fun call(id: String?, name: String, arguments: String) =
+        """{${id?.let { "\"id\":\"$it\"," }.orEmpty()}"type":"function",
+            "function":{"name":"$name","arguments":"${arguments.replace("\"", "\\\"")}"}}"""
+
+    @Test
+    fun `a call without an id is emitted once across repeated parses`() {
+        for (id in listOf(null, "")) {
+            val tracker = ChatDeltaTracker()
+            val calls = "[${call(id, "send", """{"to":"a"}""")}]"
+            val emitted = listOf(true, true, false).flatMap { partial ->
+                tracker.consume(parsed("", toolCalls = calls), isPartial = partial).completedToolCalls
+            }
+            assertEquals(listOf("call_0"), emitted.map { it.id })
+        }
+    }
+
+    @Test
+    fun `identical calls at different positions are both emitted`() {
+        val tracker = ChatDeltaTracker()
+        val one = call(null, "send", """{"to":"a"}""")
+        val emitted = tracker.consume(parsed("", toolCalls = "[$one]")).completedToolCalls +
+            tracker.consume(parsed("", toolCalls = "[$one,$one]")).completedToolCalls +
+            tracker.consume(parsed("", toolCalls = "[$one,$one]"), isPartial = false).completedToolCalls
+        assertEquals(listOf("call_0", "call_1"), emitted.map { it.id })
+    }
+
+    @Test
+    fun `a call without an id that completes only on the final parse is emitted once`() {
+        val tracker = ChatDeltaTracker()
+        assertTrue(
+            tracker.consume(parsed("", toolCalls = "[${call(null, "send", """{"to":""")}]"))
+                .completedToolCalls.isEmpty()
+        )
+        val done = tracker.consume(
+            parsed("", toolCalls = "[${call(null, "send", """{"to":"a"}""")}]"), isPartial = false,
+        ).completedToolCalls
+        assertEquals(listOf("""{"to":"a"}"""), done.map { it.arguments })
+    }
+
+    @Test
+    fun `a generated id avoids ids from earlier requests`() {
+        val tracker = ChatDeltaTracker(reservedCallIds = setOf("call_0", "call_0_1"))
+        val emitted = tracker.consume(parsed("", toolCalls = "[${call(null, "send", "{}")}]")).completedToolCalls
+        assertEquals(listOf("call_0_2"), emitted.map { it.id })
+    }
+
+    @Test
+    fun `an explicit id equal to an already generated one does not drop the later call`() {
+        val tracker = ChatDeltaTracker()
+        val first = call(null, "a", "{}")
+        val emitted = tracker.consume(parsed("", toolCalls = "[$first]")).completedToolCalls +
+            tracker.consume(parsed("", toolCalls = "[$first,${call("call_0", "b", "{}")}]"), isPartial = false)
+                .completedToolCalls
+        assertEquals(listOf("a", "b"), emitted.map { it.name })
+        assertEquals(2, emitted.map { it.id }.toSet().size)
     }
 
     @Test

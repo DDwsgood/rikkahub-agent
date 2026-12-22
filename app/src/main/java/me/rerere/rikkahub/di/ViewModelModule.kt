@@ -1,7 +1,5 @@
 package me.rerere.rikkahub.di
 
-import me.rerere.rikkahub.ui.pages.assistant.AssistantVM
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantDetailVM
 import me.rerere.rikkahub.ui.pages.backup.BackupVM
 import me.rerere.rikkahub.ui.pages.chat.ChatDrawerVM
 import me.rerere.rikkahub.ui.pages.chat.ChatVM
@@ -11,7 +9,6 @@ import me.rerere.rikkahub.ui.pages.favorite.FavoriteVM
 import me.rerere.rikkahub.ui.pages.search.SearchVM
 import me.rerere.rikkahub.ui.pages.history.HistoryVM
 import me.rerere.rikkahub.ui.pages.stats.StatsVM
-import me.rerere.rikkahub.ui.pages.imggen.ImgGenVM
 import me.rerere.rikkahub.ui.pages.extensions.PromptVM
 import me.rerere.rikkahub.ui.pages.extensions.QuickMessagesVM
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillDetailVM
@@ -50,17 +47,6 @@ val viewModelModule = module {
     viewModelOf(::DebugVM)
     viewModelOf(::DeveloperVM)
     viewModelOf(::HistoryVM)
-    viewModelOf(::AssistantVM)
-    viewModel<AssistantDetailVM> {
-        AssistantDetailVM(
-            id = it.get(),
-            settingsStore = get(),
-            memoryRepository = get(),
-            filesManager = get(),
-            skillManager = get(),
-            workspaceRepository = get(),
-        )
-    }
     viewModelOf(::TranslatorVM)
     viewModel<ShareHandlerVM> {
         ShareHandlerVM(
@@ -69,7 +55,6 @@ val viewModelModule = module {
         )
     }
     viewModelOf(::BackupVM)
-    viewModelOf(::ImgGenVM)
     viewModelOf(::PromptVM)
     viewModelOf(::QuickMessagesVM)
     viewModel<SkillsVM> {
@@ -77,15 +62,24 @@ val viewModelModule = module {
             context = get(),
             skillManager = get(),
             urlImporter = get(),
+            httpClient = get(),
         )
     }
     viewModelOf(::SkillDetailVM)
-    viewModelOf(::WorkspaceVM)
+    viewModel<WorkspaceVM> {
+        WorkspaceVM(
+            repository = get(),
+            terminalSessionManager = get(),
+            settingsStore = get(),
+        )
+    }
     viewModel<WorkspaceDetailVM> {
         WorkspaceDetailVM(
             id = it.get(),
             repository = get(),
             terminalSessionManager = get(),
+            installCoordinator = get(),
+            context = get(),
         )
     }
     viewModelOf(::FavoriteVM)
@@ -106,6 +100,8 @@ val viewModelModule = module {
             httpClient = get(),
             settingsStore = get(),
             hfApi = get(),
+            liteRtRuntime = get(),
+            llamaCppRuntime = get(),
         )
     }
 }

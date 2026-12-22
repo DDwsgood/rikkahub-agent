@@ -12,7 +12,12 @@ data class McpCommonOptions(
     val headers: List<Pair<String, String>> = emptyList(),
     val tools: List<McpTool> = emptyList(),
     val oauth: McpOAuthState? = null,
-)
+) {
+    // Mask persisted headers/credentials so accidental logging of a config cannot leak them.
+    override fun toString(): String =
+        "McpCommonOptions(enable=$enable, name=$name, headers=${me.rerere.rikkahub.data.ai.mcp.control.McpHeaderRedactor.redactHeaders(headers)}, " +
+            "tools=$tools, oauth=$oauth)"
+}
 
 /**
  * OAuth 2.1 授权状态，遵循 MCP 授权规范 (2025-11-25)。
@@ -33,6 +38,10 @@ data class McpOAuthState(
     val accessToken: String? = null,
     val refreshToken: String? = null,
     val expiresAt: Long = 0L, // epoch millis, 0 表示未知/不过期
+    /** 授权服务器 issuer（用于检测授权服务器切换，旧状态可能为空）。 */
+    val issuer: String? = null,
+    /** 该 OAuth 凭据绑定的 MCP resource（canonical server URL；旧状态可能为空）。 */
+    val resource: String? = null,
 ) {
     val isAuthorized: Boolean get() = !accessToken.isNullOrBlank()
 
@@ -41,6 +50,7 @@ data class McpOAuthState(
         "McpOAuthState(enabled=$enabled, clientId=$clientId, clientSecret=${clientSecret.masked()}, " +
             "authorizationEndpoint=$authorizationEndpoint, tokenEndpoint=$tokenEndpoint, " +
             "registrationEndpoint=$registrationEndpoint, redirectUri=$redirectUri, scope=$scope, " +
+            "issuer=$issuer, resource=$resource, " +
             "accessToken=${accessToken.masked()}, refreshToken=${refreshToken.masked()}, expiresAt=$expiresAt)"
 
     private fun String?.masked(): String = when {
@@ -79,6 +89,9 @@ sealed class McpServerConfig {
         override fun clone(id: Uuid, commonOptions: McpCommonOptions): McpServerConfig {
             return copy(id = id, commonOptions = commonOptions)
         }
+
+        override fun toString(): String =
+            "SseTransportServer(id=$id, commonOptions=$commonOptions, url=${redactMcpConfigUrl(url)})"
     }
 
     @Serializable
@@ -91,6 +104,9 @@ sealed class McpServerConfig {
         override fun clone(id: Uuid, commonOptions: McpCommonOptions): McpServerConfig {
             return copy(id = id, commonOptions = commonOptions)
         }
+
+        override fun toString(): String =
+            "StreamableHTTPServer(id=$id, commonOptions=$commonOptions, url=${redactMcpConfigUrl(url)})"
     }
 
     @Serializable
@@ -112,7 +128,57 @@ sealed class McpServerConfig {
         override fun clone(id: Uuid, commonOptions: McpCommonOptions): McpServerConfig {
             return copy(id = id, commonOptions = commonOptions)
         }
+
+        override fun toString(): String {
+            val maskedEnv = env.keys.sorted().associateWith { "***" }
+            return "StdioTransportServer(id=$id, commonOptions=$commonOptions, workspaceId=$workspaceId, " +
+                "command=${me.rerere.rikkahub.data.ai.mcp.control.McpApprovalRenderer.redactStdioCommand(command)}, " +
+                "args=${me.rerere.rikkahub.data.ai.mcp.control.McpApprovalRenderer.redactStdioArgs(args)}, " +
+                "cwd=$cwd, env=$maskedEnv)"
+        }
     }
+}
+
+private fun redactMcpConfigUrl(raw: String): String {
+    if (raw.isBlank()) return raw
+    val queryStart = raw.indexOf('?')
+    val fragmentStart = raw.indexOf('#')
+    val pathEnd = when {
+        queryStart >= 0 -> queryStart
+        fragmentStart >= 0 -> fragmentStart
+        else -> raw.length
+    }
+    val schemeEnd = raw.indexOf("://")
+    val authStart = if (schemeEnd >= 0) schemeEnd + 3 else -1
+    val beforeQuery = raw.substring(0, pathEnd).let { prefix ->
+        if (authStart >= 0) {
+            val authorityEnd = prefix.indexOf('/', startIndex = authStart).let { if (it < 0) prefix.length else it }
+            val at = prefix.indexOf('@', startIndex = authStart)
+            if (at in authStart until authorityEnd) {
+                prefix.substring(0, authStart) + "***@" + prefix.substring(at + 1)
+            } else prefix
+        } else prefix
+    }
+    if (queryStart < 0) {
+        return beforeQuery + if (fragmentStart >= 0) raw.substring(fragmentStart) else ""
+    }
+    val queryEnd = if (fragmentStart > queryStart) fragmentStart else raw.length
+    val query = raw.substring(queryStart + 1, queryEnd)
+    val sensitiveRegex = Regex(
+        "(?:token|secret|pass(?:word)?|api[_-]?key|auth|cookie|signature|(?:^|[^A-Za-z0-9])key(?:$|[^A-Za-z0-9]))",
+        RegexOption.IGNORE_CASE,
+    )
+    val redactedQuery = query.split('&').joinToString("&") { pair ->
+        val separator = pair.indexOf('=')
+        if (separator < 0) pair else {
+            val name = pair.substring(0, separator)
+            val value = pair.substring(separator + 1)
+            if (sensitiveRegex.containsMatchIn(name) || sensitiveRegex.containsMatchIn(value)) {
+                "$name=***"
+            } else pair
+        }
+    }
+    return beforeQuery + "?" + redactedQuery + if (queryEnd < raw.length) raw.substring(queryEnd) else ""
 }
 
 /** MCP Server 的连接地址（作为 OAuth 的 canonical resource 标识）。 */
@@ -121,4 +187,37 @@ val McpServerConfig.serverUrl: String
         is McpServerConfig.SseTransportServer -> url
         is McpServerConfig.StreamableHTTPServer -> url
         is McpServerConfig.StdioTransportServer -> "stdio:$command"
+    }
+
+/**
+ * True when [this] OAuth state belongs to the MCP server at [serverUrl].
+ * Legacy persisted states have no `resource` binding and remain usable; newly issued states
+ * are always pinned to their canonical resource so a URL change can never reuse old tokens.
+ */
+fun McpOAuthState.matchesServerUrl(serverUrl: String): Boolean =
+    resource == null || resource == McpOAuthDiscoveryClient.canonicalResource(serverUrl)
+
+private fun McpServerConfig.oauthEndpointIdentity(): Pair<String, String> = when (this) {
+    is McpServerConfig.SseTransportServer -> "sse" to url.trim()
+    is McpServerConfig.StreamableHTTPServer -> "streamable_http" to url.trim()
+    is McpServerConfig.StdioTransportServer -> "stdio" to "stdio:${command.trim()}"
+}
+
+/**
+ * OAuth credentials are only reusable when the transport and server endpoint are unchanged.
+ * Mirrors `mcp_update`'s preserve-OAuth policy so Settings edits and LLM-driven edits agree.
+ */
+fun McpServerConfig.preservesOAuthFrom(previous: McpServerConfig): Boolean =
+    oauthEndpointIdentity() == previous.oauthEndpointIdentity()
+
+/**
+ * Drops persisted OAuth client/token state when an edit points this server at a different
+ * transport or endpoint, ensuring old bearer tokens / client secrets are never sent to a new
+ * endpoint.
+ */
+fun McpServerConfig.withOAuthClearedIfEndpointChanged(previous: McpServerConfig): McpServerConfig =
+    if (commonOptions.oauth == null || preservesOAuthFrom(previous)) {
+        this
+    } else {
+        clone(commonOptions = commonOptions.copy(oauth = null))
     }

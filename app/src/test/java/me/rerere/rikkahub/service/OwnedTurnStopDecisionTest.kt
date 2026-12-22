@@ -1,0 +1,286 @@
+package me.rerere.rikkahub.service
+
+import kotlinx.coroutines.Job
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import kotlin.uuid.Uuid
+
+/**
+ * Round 4 P1 (R2): Telegram /stop on the shared Main Bot must clean pending tool approvals
+ * owned by that Telegram turn, without stopping an unrelated phone-owned pending turn.
+ */
+class OwnedTurnStopDecisionTest {
+
+    @Test
+    fun `idle Telegram pending turn with completed initial job is owned and stoppable`() {
+        assertTrue(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = Job(),
+                currentJob = null,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `idle Telegram turn without owned job is stoppable when chat matches`() {
+        assertTrue(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = null,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `active owned job is stoppable`() {
+        val job = Job()
+        assertTrue(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = job,
+                currentJob = job,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `phone active or pending turn on shared Main Bot is never stopped by Telegram`() {
+        val phoneJob = Job()
+        val telegramJob = Job()
+        assertFalse(
+            "A different active phone job must not be stopped",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = telegramJob,
+                currentJob = phoneJob,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+            )
+        )
+        assertFalse(
+            "A phone-owned pending approval (no active job) must not be cancelled",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = Job(),
+                currentJob = null,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+            )
+        )
+        assertFalse(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = phoneJob,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `another Telegram chat pending turn is not stopped`() {
+        assertFalse(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = Job(),
+                currentJob = null,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 202L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `non-main conversation remains stoppable regardless of turn origin`() {
+        assertTrue(
+            shouldStopOwnedConversation(
+                conversationId = Uuid.random(),
+                ownedJob = null,
+                currentJob = null,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+            )
+        )
+        assertTrue(
+            "non-main approval-resume job must be stopped even when ownedJob is stale",
+            shouldStopOwnedConversation(
+                conversationId = Uuid.random(),
+                ownedJob = Job(),
+                currentJob = Job(),
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `approval resumed current job owned by same Telegram chat is stoppable`() {
+        val initialCompletedJob = Job()
+        val resumedJob = Job()
+        assertTrue(
+            "currentJob from the same Telegram chat must be stopped even if ownedJob is stale/completed",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = initialCompletedJob,
+                currentJob = resumedJob,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+        assertTrue(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = resumedJob,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `current job belonging to another Telegram chat or phone is protected`() {
+        val foreignJob = Job()
+        val ownedJob = Job()
+        assertFalse(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = ownedJob,
+                currentJob = foreignJob,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 202L,
+                requestingTelegramChatId = 101L,
+            )
+        )
+        assertFalse(
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = ownedJob,
+                currentJob = foreignJob,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+            )
+        )
+    }
+
+    @Test
+    fun `steerMessage decision rejects pending approval instead of falling back to a new send turn`() {
+        assertEquals(
+            SteerMessageDecision.SteerActiveJob,
+            decideSteerMessage(
+                hasActiveGenerationJob = true,
+                hasPendingApproval = false,
+                fallbackToSend = true,
+            ),
+        )
+        assertEquals(
+            SteerMessageDecision.PendingApproval,
+            decideSteerMessage(
+                hasActiveGenerationJob = false,
+                hasPendingApproval = true,
+                fallbackToSend = true,
+            ),
+        )
+        assertEquals(
+            SteerMessageDecision.PendingApproval,
+            decideSteerMessage(
+                hasActiveGenerationJob = true,
+                hasPendingApproval = true,
+                fallbackToSend = true,
+            ),
+        )
+        assertEquals(
+            SteerMessageDecision.NotGenerating,
+            decideSteerMessage(
+                hasActiveGenerationJob = false,
+                hasPendingApproval = false,
+                fallbackToSend = false,
+            ),
+        )
+        assertEquals(
+            SteerMessageDecision.FallbackSend,
+            decideSteerMessage(
+                hasActiveGenerationJob = false,
+                hasPendingApproval = false,
+                fallbackToSend = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `Telegram stop and auto-cancel pass the originating chat id and generic stop cleans pending tools`() {
+        val commandSource = repoFile("src/main/java/me/rerere/rikkahub/service/TelegramCommandHandlers.kt").readText()
+        assertTrue(
+            Regex("""stopGenerationForOwnedTurn\(convId,\s*ownedJob,\s*requestingTelegramChatId\s*=\s*chatId\)""")
+                .containsMatchIn(commandSource),
+        )
+        val stopCount = Regex("""stopGenerationForOwnedTurn\(convId,\s*ownedJob,\s*requestingTelegramChatId\s*=\s*chatId\)""")
+            .findAll(commandSource).count()
+        assertTrue("Both /stop and auto-cancel must pass the chat id (found $stopCount)", stopCount >= 2)
+
+        val chatServiceSource = repoFile("src/main/java/me/rerere/rikkahub/service/ChatService.kt").readText()
+        val stopStart = chatServiceSource.indexOf("suspend fun stopGeneration(")
+        val stopEnd = chatServiceSource.indexOf("suspend fun stopGenerationForOwnedTurn(", stopStart)
+        assertTrue(stopStart >= 0 && stopEnd > stopStart)
+        val stopBody = chatServiceSource.substring(stopStart, stopEnd)
+        assertTrue("stopGeneration must cancel pending tools", stopBody.contains("cancelPendingToolsByUser("))
+        val ownedStopBody = chatServiceSource.substring(stopEnd)
+        assertTrue(
+            "stopGenerationForOwnedTurn must use the ownership decision",
+            ownedStopBody.contains("shouldStopOwnedConversation("),
+        )
+        assertFalse(
+            "stale ownedJob !== currentJob early return must be removed",
+            ownedStopBody.contains("currentJob !== ownedJob"),
+        )
+        assertTrue(
+            "owned stop must delegate to stopGeneration for its own/resumed turn",
+            ownedStopBody.contains("stopGeneration(conversationId)"),
+        )
+        val engineSource = repoFile("src/main/java/me/rerere/rikkahub/data/bot/TaskSessionEngine.kt").readText()
+        assertTrue(
+            "TaskSessionEngine must never allow steerMessage fallback to sendMessage",
+            engineSource.contains("fallbackToSend = false"),
+        )
+        val steerStart = chatServiceSource.indexOf("fun steerMessage(")
+        val steerEnd = chatServiceSource.indexOf("private fun launchSteerContinuation", steerStart)
+        assertTrue(steerStart >= 0 && steerEnd > steerStart)
+        val steerBody = chatServiceSource.substring(steerStart, steerEnd)
+        assertTrue(
+            "steerMessage must consult the pending-approval decision before fallback send",
+            steerBody.contains("decideSteerMessage("),
+        )
+        assertTrue(steerBody.contains("SteerMessageDecision.PendingApproval"))
+    }
+
+    private fun repoFile(path: String): File {
+        val candidates = listOf(File(path), File("app/$path"))
+        return candidates.firstOrNull { it.isFile }
+            ?: error("could not find $path, tried $candidates")
+    }
+}

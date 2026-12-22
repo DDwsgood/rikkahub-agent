@@ -6,8 +6,12 @@ import android.net.Network
 import android.util.Log
 import okhttp3.OkHttpClient
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "NetworkChangeMonitor"
+
+internal fun shouldEvictForDefaultNetworkChange(previousHandle: Long?, nextHandle: Long): Boolean =
+    previousHandle != nextHandle
 
 /**
  * Phase-17 stability fix — when the app is backgrounded (e.g. user opens Termux's
@@ -47,29 +51,16 @@ object NetworkChangeMonitor {
      */
     @Volatile private var lastDefaultHandle: Long? = null
 
+    /**
+     * Monotonic network-generation counter. ChatService compares this before a model request and
+     * evicts stale idle sockets when the device moved to another default network while a task_wait
+     * or long tool call was suspended.
+     */
+    private val networkEpoch = AtomicLong(0L)
+
     private val clients: MutableList<WeakReference<OkHttpClient>> = mutableListOf()
 
-    /**
-     * Non-OkHttp listeners that want to drop their own network-keyed caches on a
-     * default-network handoff. The SSH tool's DNS cache is the first user: a workflow that
-     * SSHes to the same host every 15 minutes should keep using a cached IP, but a Wi-Fi ↔
-     * cell handoff can move the device onto a network where that IP is wrong (different LAN,
-     * split-horizon DNS), so the cache must be invalidated on the same signal that evicts
-     * the OkHttp pools. Strong refs — these are process-lifetime singletons, not per-request
-     * objects, so there's nothing to garbage-collect.
-     */
-    private val networkChangeListeners: MutableList<() -> Unit> = mutableListOf()
-
-    /**
-     * Register a callback fired whenever the default network changes (same signal that
-     * evicts OkHttp pools). Use for non-OkHttp caches keyed on the active network. Idempotent
-     * on identity is NOT guaranteed — callers should register exactly once (e.g. from an
-     * `object` initializer).
-     */
-    @Synchronized
-    fun addNetworkChangeListener(listener: () -> Unit) {
-        networkChangeListeners.add(listener)
-    }
+    fun currentNetworkEpoch(): Long = networkEpoch.get()
 
     /** Register a client for eviction on network change. Safe to call any time. */
     @Synchronized
@@ -106,11 +97,13 @@ object NetworkChangeMonitor {
                 override fun onAvailable(network: Network) {
                     val handle = network.networkHandle
                     val prev = lastDefaultHandle
-                    if (handle != prev) {
-                        Log.i(TAG, "default network changed ($prev -> $handle), evicting OkHttp pools to force DNS re-resolution")
+                    if (shouldEvictForDefaultNetworkChange(prev, handle)) {
+                        runCatching {
+                            Log.i(TAG, "default network changed ($prev -> $handle), evicting OkHttp pools to force DNS re-resolution")
+                        }
                         lastDefaultHandle = handle
-                        evictAll()
-                        notifyNetworkChangeListeners()
+                        networkEpoch.incrementAndGet()
+                        evictAll("default_network_changed")
                     }
                     // Same handle re-announcement: settled-down rebroadcast, no-op.
                 }
@@ -139,8 +132,19 @@ object NetworkChangeMonitor {
         }
     }
 
+    /**
+     * Evicts idle pooled connections from every registered OkHttp client. OkHttp 5.x closes only
+     * connections with no active calls, so in-flight SSE streams are never interrupted; only
+     * stale keep-alive sockets are discarded so the next request opens a fresh TCP/TLS path.
+     */
     @Synchronized
-    private fun evictAll() {
+    fun evictIdleConnections(reason: String) {
+        evictAll(reason)
+    }
+
+    @Synchronized
+    private fun evictAll(reason: String = "default_network_changed") {
+        var evicted = 0
         val iter = clients.iterator()
         while (iter.hasNext()) {
             val c = iter.next().get()
@@ -149,15 +153,10 @@ object NetworkChangeMonitor {
                 continue
             }
             runCatching { c.connectionPool.evictAll() }
-                .onFailure { Log.w(TAG, "connectionPool.evictAll failed", it) }
+                .onSuccess { evicted++ }
+                .onFailure { runCatching { Log.w(TAG, "connectionPool.evictAll failed", it) } }
         }
+        runCatching { Log.i(TAG, "evicted idle OkHttp pools ($reason, clients=$evicted)") }
     }
 
-    @Synchronized
-    private fun notifyNetworkChangeListeners() {
-        for (listener in networkChangeListeners) {
-            runCatching { listener() }
-                .onFailure { Log.w(TAG, "network change listener failed", it) }
-        }
-    }
 }

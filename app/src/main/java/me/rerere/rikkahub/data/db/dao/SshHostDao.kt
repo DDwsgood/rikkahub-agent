@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.data.db.dao
 
 import androidx.room.Dao
-import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -17,9 +16,6 @@ interface SshHostDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(host: SshHostEntity)
-
-    @Delete
-    suspend fun delete(host: SshHostEntity)
 
     @Query("DELETE FROM ssh_hosts WHERE name = :name")
     suspend fun deleteByName(name: String)

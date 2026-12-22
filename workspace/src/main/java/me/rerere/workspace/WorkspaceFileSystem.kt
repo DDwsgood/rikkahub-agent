@@ -33,12 +33,24 @@ class WorkspaceFileSystem(
             "File is too large to read: ${attrs.size()} bytes"
         }
         return WorkspaceSafeFiles.openInputStreamNoFollow(root, path).use { inp ->
-            val bytes = inp.readBytes()
-            require(bytes.size <= config.maxReadBytes) {
-                "File is too large to read: ${bytes.size} bytes"
-            }
+            val bytes = readBounded(inp, config.maxReadBytes, path)
             String(bytes, charset)
         }
+    }
+
+    private fun readBounded(inp: InputStream, maxBytes: Long, path: String): ByteArray {
+        val limit = maxBytes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val out = java.io.ByteArrayOutputStream(minOf(limit, 8192))
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = inp.read(buffer)
+            if (read < 0) break
+            total += read
+            require(total <= limit) { "File is too large to read: $path" }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
     }
 
     fun writeText(
@@ -102,20 +114,26 @@ class WorkspaceFileSystem(
             val children = dir.listFiles()
                 .orEmpty()
                 .filter { !it.name.startsWith(".l2s.") }
-                .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+                .filter { !Files.isSymbolicLink(it.toPath()) }
+                .sortedWith(compareBy<File> {
+                    !Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+                }.thenBy { it.name.lowercase() })
             for (child in children) {
                 if (entries.size >= config.maxListEntries) {
                     truncated = true
                     return
                 }
+                val childPath = child.toPath()
+                val isDir = Files.isDirectory(childPath, LinkOption.NOFOLLOW_LINKS)
+                val isRegular = Files.isRegularFile(childPath, LinkOption.NOFOLLOW_LINKS)
                 entries += WorkspaceTreeEntry(
-                    path = child.relativePath(start),
+                    path = child.relativePath(root),
                     name = child.name,
-                    isDirectory = child.isDirectory,
-                    sizeBytes = if (child.isFile) child.length() else 0L,
+                    isDirectory = isDir,
+                    sizeBytes = if (isRegular) Files.size(childPath) else 0L,
                     depth = depth,
                 )
-                if (child.isDirectory) walkDir(child, depth + 1)
+                if (isDir) walkDir(child, depth + 1)
                 if (truncated) return
             }
         }

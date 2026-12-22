@@ -16,14 +16,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.asr.ASRController
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.asr.providers.DashScopeASRController
 import me.rerere.asr.providers.VolcengineASRController
 import me.rerere.asr.providers.OpenAIRealtimeASRController
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
@@ -40,7 +42,11 @@ import org.koin.compose.koinInject
 
 /** Lives above adaptive drawer branches, so resizing does not recreate the voice session. */
 @Composable
-fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
+fun rememberVoiceModeStarter(
+    vm: ChatVM,
+    settings: Settings,
+    sessionKind: SessionKind? = null,
+): () -> Unit {
     val context = LocalContext.current.applicationContext
     val client = koinInject<OkHttpClient>()
     val asr = LocalASRState.current
@@ -66,9 +72,11 @@ fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
 
     val start: () -> Unit = {
         val blocked = when {
+            !isVoiceModeAllowedForSession(sessionKind) ->
+                context.getString(R.string.chat_page_voice_session_unsupported)
             provider == null -> context.getString(R.string.chat_page_voice_configure_asr)
             !provider.supportsServerVadVoiceMode -> context.getString(R.string.chat_page_voice_unsupported_asr)
-            settings.getCurrentChatModel() == null -> context.getString(R.string.chat_page_voice_select_model)
+            settings.mainBotChatModel() == null -> context.getString(R.string.chat_page_voice_select_model)
             asr.state.value.isRecording -> context.getString(R.string.chat_page_voice_finish_dictation)
             vm.messageQueue.value.paused && vm.messageQueue.value.messages.isNotEmpty() ->
                 context.getString(R.string.chat_page_voice_resume_queue)
@@ -96,10 +104,16 @@ fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
                             tts.speak(text)
                             // playbackState.Ended is also emitted between chunks. isSpeaking
                             // remains true until the entire synthesis/playback queue finishes.
-                            combine(tts.isSpeaking, tts.error) { speaking, error ->
-                                check(error == null) { error.orEmpty() }
-                                !speaking
-                            }.first { it }
+                            // Bound the wait so a wedged TTS engine cannot trap the voice loop.
+                            val finished = withTimeoutOrNull(60_000L) {
+                                combine(tts.isSpeaking, tts.error) { speaking, error ->
+                                    check(error == null) { error.orEmpty() }
+                                    !speaking
+                                }.first { it }
+                            }
+                            if (finished == null) {
+                                tts.stop()
+                            }
                         }
                     }
                 } else null,

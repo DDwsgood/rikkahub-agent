@@ -31,6 +31,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.WebDavConfig
@@ -70,25 +71,28 @@ fun ImportExportTab(
                 runCatching {
                     // 导出文件
                     val exportFile = vm.exportToFile()
-
-                    // 复制到用户选择的位置
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
+                    try {
+                        // 复制到用户选择的位置
+                        val outputStream = context.contentResolver.openOutputStream(targetUri)
+                            ?: error(context.getString(R.string.backup_page_export_failed, "open stream failed"))
+                        outputStream.use { output ->
+                            FileInputStream(exportFile).use { inputStream ->
+                                inputStream.copyTo(output)
+                            }
                         }
+                        toaster.show(
+                            context.getString(R.string.backup_page_backup_success),
+                            type = ToastType.Success
+                        )
+                    } finally {
+                        // 清理临时文件 (including on failure/cancellation)
+                        exportFile.delete()
                     }
-
-                    // 清理临时文件
-                    exportFile.delete()
-
-                    toaster.show(
-                        context.getString(R.string.backup_page_backup_success),
-                        type = ToastType.Success
-                    )
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
                     e.printStackTrace()
                     toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
+                        context.getString(R.string.backup_page_export_failed, e.message ?: ""),
                         type = ToastType.Error
                     )
                 }
@@ -105,59 +109,21 @@ fun ImportExportTab(
             scope.launch {
                 isRestoring = true
                 runCatching {
-                    when (importType) {
-                        "local" -> {
-                            // 本地备份导入：处理zip文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_restore_${System.currentTimeMillis()}.zip")
-
-                            context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                FileOutputStream(tempFile).use { outputStream ->
-                                    inputStream.copyTo(outputStream)
-                                }
+                    val selectedType = importType
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val temp = File.createTempFile("restore-", ".zip", context.cacheDir)
+                        try {
+                            checkNotNull(context.contentResolver.openInputStream(sourceUri)).use { input ->
+                                FileOutputStream(temp).use { input.copyTo(it) }
                             }
-
-                            // 从临时文件恢复
-                            vm.restoreFromLocalFile(tempFile)
-
-                            // 清理临时文件
-                            tempFile.delete()
-                        }
-
-                        "chatbox" -> {
-                            // Chatbox Backup v2：处理 ZIP 文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_chatbox_${System.currentTimeMillis()}.zip")
-
-                            try {
-                                context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                    FileOutputStream(tempFile).use { outputStream ->
-                                        inputStream.copyTo(outputStream)
-                                    }
-                                }
-
-                                vm.restoreFromChatBox(tempFile)
-                            } finally {
-                                tempFile.delete()
+                            when (selectedType) {
+                                "local" -> vm.restoreFromLocalFile(temp)
+                                "chatbox" -> vm.restoreFromChatBox(temp)
+                                "cherry" -> vm.restoreFromCherryStudio(temp)
+                                else -> error("Unsupported backup type")
                             }
-                        }
-
-                        "cherry" -> {
-                            // Cherry Studio导入：处理zip文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_cherry_${System.currentTimeMillis()}.zip")
-
-                            context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                FileOutputStream(tempFile).use { outputStream ->
-                                    inputStream.copyTo(outputStream)
-                                }
-                            }
-
-                            // 从Cherry Studio备份恢复
-                            vm.restoreFromCherryStudio(tempFile)
-
-                            // 清理临时文件
-                            tempFile.delete()
+                        } finally {
+                            temp.delete()
                         }
                     }
 
@@ -165,8 +131,9 @@ fun ImportExportTab(
                         context.getString(R.string.backup_page_restore_success),
                         type = ToastType.Success
                     )
-                    onShowRestartDialog()
+                    if (selectedType == "local") onShowRestartDialog()
                 }.onFailure { e ->
+                    if (e is CancellationException) throw e
                     e.printStackTrace()
                     toaster.show(
                         context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
@@ -217,6 +184,7 @@ fun ImportExportTab(
                                         when (item) {
                                             WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
                                             WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                            WebDavConfig.BackupItem.SETTINGS -> stringResource(R.string.backup_page_settings_secrets)
                                         }
                                     )
                                 }

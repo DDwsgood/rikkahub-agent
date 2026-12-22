@@ -17,6 +17,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -45,6 +46,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.approval.SystemOneConfiguration
+import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.ui.components.message.tools.toolDisplayName
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -70,7 +72,9 @@ fun SettingToolApprovalsPage() {
     val prefs: ToolApprovalPreferences = koinInject()
     val decisionModel by prefs.decisionModelFlow.collectAsStateWithLifecycle(initialValue = null)
     val granted by prefs.alwaysAllowFlow.collectAsStateWithLifecycle(initialValue = emptySet())
-    val yolo by prefs.globalYoloFlow.collectAsStateWithLifecycle(initialValue = false)
+    val permissionMode by prefs.permissionModeFlow.collectAsStateWithLifecycle(
+        initialValue = ChatPermissionMode.AUTO_REVIEW
+    )
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val scope = rememberCoroutineScope()
 
@@ -135,59 +139,44 @@ fun SettingToolApprovalsPage() {
             contentPadding = innerPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // YOLO toggle. Top of the page so the user always sees its state when they
-            // come here. Background goes red when the toggle is on so it's visually
-            // unmistakable that approvals are off.
+            // Three-tier permission mode selector (Manual / Auto review / Full access).
             item {
-                val containerColor =
-                    if (yolo) MaterialTheme.colorScheme.errorContainer
-                    else MaterialTheme.colorScheme.surfaceVariant
-                val onContainer =
-                    if (yolo) MaterialTheme.colorScheme.onErrorContainer
-                    else MaterialTheme.colorScheme.onSurfaceVariant
-                Row(
+                CardGroup(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(containerColor)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 8.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.setting_page_tool_approvals_yolo_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = onContainer,
-                        )
-                        Text(
-                            text = stringResource(
-                                if (yolo) R.string.setting_page_tool_approvals_yolo_on
-                                else R.string.setting_page_tool_approvals_yolo_off
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = onContainer,
+                    ChatPermissionMode.entries.forEach { mode ->
+                        val titleRes = when (mode) {
+                            ChatPermissionMode.MANUAL -> R.string.permission_mode_manual
+                            ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review
+                            ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access
+                        }
+                        val descRes = when (mode) {
+                            ChatPermissionMode.MANUAL -> R.string.permission_mode_manual_desc
+                            ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review_desc
+                            ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access_desc
+                        }
+                        item(
+                            onClick = {
+                                if (mode == ChatPermissionMode.FULL_ACCESS &&
+                                    permissionMode != ChatPermissionMode.FULL_ACCESS
+                                ) {
+                                    pendingYoloEnable = true
+                                } else if (mode != permissionMode) {
+                                    scope.launch { prefs.setPermissionMode(mode) }
+                                }
+                            },
+                            headlineContent = { Text(stringResource(titleRes)) },
+                            supportingContent = { Text(stringResource(descRes)) },
+                            trailingContent = {
+                                RadioButton(
+                                    selected = permissionMode == mode,
+                                    onClick = null,
+                                )
+                            },
                         )
                     }
-                    Switch(
-                        checked = yolo,
-                        onCheckedChange = { wantOn ->
-                            if (wantOn) {
-                                pendingYoloEnable = true
-                            } else {
-                                scope.launch { prefs.setYolo(false) }
-                            }
-                        },
-                        colors = if (yolo) SwitchDefaults.colors(
-                            checkedThumbColor = MaterialTheme.colorScheme.error,
-                            checkedTrackColor = MaterialTheme.colorScheme.error.copy(alpha = 0.3f),
-                        ) else SwitchDefaults.colors(),
-                    )
                 }
             }
 

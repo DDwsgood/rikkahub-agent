@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import androidx.annotation.VisibleForTesting
 import kotlinx.datetime.toJavaLocalDateTime
+import me.rerere.ai.core.accumulated
 import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Clock02
@@ -61,7 +62,7 @@ fun ChatMessageNerdLine(
     val settings = LocalSettings.current.displaySetting
     var showUsageSheet by remember { mutableStateOf(false) }
 
-    val usage = message.usage
+    val usage = message.usage?.accumulated()
     if (showUsageSheet && usage != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(

@@ -62,7 +62,11 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotReasoning
+import me.rerere.rikkahub.ui.pages.setting.bot.withMainBotModel
+import me.rerere.rikkahub.ui.pages.setting.bot.withMainBotReasoningLevel
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ReasoningButton
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
@@ -128,8 +132,9 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
 @Composable
 private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding: PaddingValues) {
     val navController = LocalNavController.current
-    val currentAssistant = settings.getCurrentAssistant()
-    val effectiveBalancedModelId = currentAssistant.chatModelId ?: settings.chatModelId
+    val currentAssistant = settings.mainBotAssistant()
+    val mainChatModel = settings.mainBotChatModel()
+    val effectiveBalancedModelId = mainChatModel?.id ?: currentAssistant.chatModelId ?: settings.chatModelId
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding + PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -185,21 +190,18 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 modelId = effectiveBalancedModelId,
                 providers = settings.providers,
                 onSelect = { model ->
-                    vm.updateSettings { latest ->
-                        latest.copy(
-                            chatModelId = model.id,
-                            assistants = latest.assistants.map { asst ->
-                                if (asst.id == latest.assistantId) asst.copy(chatModelId = model.id) else asst
-                            },
-                        )
-                    }
+                    vm.updateSettings { latest -> latest.withMainBotModel(model.id) }
                 },
                 tierBadge = stringResource(R.string.setting_model_tier_main_badge),
                 tierBadgeType = TagType.INFO,
                 reasoningTitle = stringResource(R.string.default_chat_reasoning),
                 reasoningHint = stringResource(R.string.default_chat_reasoning_hint),
-                reasoningLevel = settings.defaultChatReasoning,
-                onUpdateReasoningLevel = { level -> vm.updateSettings { it.copy(defaultChatReasoning = level) } },
+                reasoningLevel = settings.mainBotReasoning(mainChatModel),
+                onUpdateReasoningLevel = { level ->
+                    vm.updateSettings { latest ->
+                        latest.withMainBotReasoningLevel(effectiveBalancedModelId, level)
+                    }
+                },
             )
         }
         item(key = "tierFast") {

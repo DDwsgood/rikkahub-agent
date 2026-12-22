@@ -19,6 +19,7 @@ import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.workspace.RootfsPatchOptions
 import me.rerere.workspace.RootfsPatcher
 import me.rerere.workspace.WorkspaceBindMount
+import me.rerere.workspace.WorkspaceTempDirs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,7 +41,7 @@ object WorkspaceTerminalRegistry {
     private class WorkspaceTermState {
         var generation: Long = 0L
         val generationFlow = MutableStateFlow(0L)
-        val sessions = LinkedHashSet<TerminalSession>()
+        val sessions = LinkedHashMap<Any, () -> Unit>()
     }
 
     private val states = ConcurrentHashMap<String, WorkspaceTermState>()
@@ -65,20 +66,42 @@ object WorkspaceTerminalRegistry {
         session: TerminalSession,
         expectedGeneration: Long,
         start: () -> Unit,
+    ): Boolean = registerAndStartKeyed(
+        workspaceId = workspaceId,
+        sessionKey = session,
+        expectedGeneration = expectedGeneration,
+        start = start,
+        onFinish = { session.finishIfRunning() },
+    )
+
+    /**
+     * Keyed variant of [registerAndStart] used by JVM tests to verify generation fencing and
+     * finish callbacks without constructing a native [TerminalSession].
+     */
+    internal fun registerAndStartKeyed(
+        workspaceId: String,
+        sessionKey: Any,
+        expectedGeneration: Long,
+        start: () -> Unit,
+        onFinish: () -> Unit,
     ): Boolean {
         val state = stateFor(workspaceId)
         return synchronized(state) {
             if (state.generation != expectedGeneration) return@synchronized false
-            state.sessions.add(session)
+            state.sessions[sessionKey] = onFinish
             start()
             true
         }
     }
 
     fun unregister(workspaceId: String, session: TerminalSession) {
+        unregisterKeyed(workspaceId, session)
+    }
+
+    internal fun unregisterKeyed(workspaceId: String, sessionKey: Any) {
         val state = states[workspaceId] ?: return
         synchronized(state) {
-            state.sessions.remove(session)
+            state.sessions.remove(sessionKey)
         }
     }
 
@@ -88,17 +111,17 @@ object WorkspaceTerminalRegistry {
      */
     fun bumpGenerationAndFinishAll(workspaceId: String): Long {
         val state = stateFor(workspaceId)
-        val toFinish: List<TerminalSession>
+        val toFinish: List<() -> Unit>
         val newGen: Long
         synchronized(state) {
             state.generation += 1L
             newGen = state.generation
-            toFinish = state.sessions.toList()
+            toFinish = state.sessions.values.toList()
             state.sessions.clear()
         }
         state.generationFlow.value = newGen
-        for (session in toFinish) {
-            runCatching { session.finishIfRunning() }
+        for (finish in toFinish) {
+            runCatching { finish() }
         }
         return newGen
     }
@@ -124,6 +147,7 @@ internal fun createWorkspaceTerminalSession(
     val filesDir = File(workspaceDir, "files")
     val linuxDir = File(workspaceDir, "linux")
     val tempDir = File(workspaceDir, "tmp")
+    val guestTempDir = WorkspaceTempDirs.ensureGuestTempDir(workspaceDir)
     val nativeLibraryDir = File(appContext.applicationInfo.nativeLibraryDir)
     val proot = File(nativeLibraryDir, "libproot_exec.so")
     val loader = File(nativeLibraryDir, "libproot_loader.so")
@@ -138,6 +162,9 @@ internal fun createWorkspaceTerminalSession(
         WORKSPACE_DIR,
         "-b",
         "${filesDir.absolutePath}:$WORKSPACE_DIR",
+        // 客机 /tmp -> <workspace>/tmp/guest (与 proot 自身的 PROOT_TMP_DIR 隔离)
+        "-b",
+        "${guestTempDir.absolutePath}:${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
     )
     if (bindMounts.isNotEmpty()) {
         bindMounts.forEach { mount ->
@@ -181,6 +208,12 @@ internal fun createWorkspaceTerminalSession(
         "LC_ALL=C.UTF-8",
         "USER=root",
         "SHELL=$interactiveShell",
+        // env -i 清空了宿主环境, 交互式 shell 也需要客机内的临时目录约定
+        "TMPDIR=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+        "TEMP=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+        "TMP=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+        "XDG_CACHE_HOME=${WorkspaceTempDirs.GUEST_MOUNT_PATH}/${WorkspaceTempDirs.GUEST_CACHE_DIR}",
+        "XDG_RUNTIME_DIR=${WorkspaceTempDirs.GUEST_MOUNT_PATH}/${WorkspaceTempDirs.GUEST_RUNTIME_DIR}",
         interactiveShell,
     )
 
@@ -211,7 +244,7 @@ internal fun prepareWorkspaceTerminalSession(context: Context, root: String) {
     val workspaceDir = File(File(appContext.filesDir, "workspaces"), root)
     val linuxDir = File(workspaceDir, "linux")
     File(workspaceDir, "files").mkdirs()
-    File(workspaceDir, "tmp").mkdirs()
+    WorkspaceTempDirs.ensureGuestTempDir(workspaceDir)
     File(appContext.filesDir, FileFolders.SKILLS).mkdirs()
     RootfsPatcher().patch(
         linuxDir,

@@ -73,14 +73,13 @@ internal fun SettingPreferencesGeneralContent(
     contentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val settings by vm.settings.collectAsStateWithLifecycle()
-    var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
+    val displaySetting = settings.displaySetting
     var ttsPlaybackSpeed by remember(settings.defaultTTSPlaybackSpeed) {
         mutableFloatStateOf(settings.defaultTTSPlaybackSpeed)
     }
 
-    fun updateDisplaySetting(setting: DisplaySetting) {
-        displaySetting = setting
-        vm.updateSettings { it.copy(displaySetting = setting) }
+    fun updateDisplaySetting(transform: (DisplaySetting) -> DisplaySetting) {
+        vm.updateSettings { latest -> latest.copy(displaySetting = transform(latest.displaySetting)) }
     }
 
     LazyColumn(
@@ -99,7 +98,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.sendOnEnter,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(sendOnEnter = it))
+                                    updateDisplaySetting { current -> current.copy(sendOnEnter = it) }
                                 }
                             )
                         },
@@ -111,7 +110,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.showMessageJumper,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showMessageJumper = it))
+                                    updateDisplaySetting { current -> current.copy(showMessageJumper = it) }
                                 }
                             )
                         },
@@ -124,7 +123,7 @@ internal fun SettingPreferencesGeneralContent(
                                 Switch(
                                     checked = displaySetting.messageJumperOnLeft,
                                     onCheckedChange = {
-                                        updateDisplaySetting(displaySetting.copy(messageJumperOnLeft = it))
+                                        updateDisplaySetting { current -> current.copy(messageJumperOnLeft = it) }
                                     }
                                 )
                             },
@@ -137,7 +136,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.enableAutoScroll,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableAutoScroll = it))
+                                    updateDisplaySetting { current -> current.copy(enableAutoScroll = it) }
                                 }
                             )
                         },
@@ -151,7 +150,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.useAppIconStyleLoadingIndicator,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(useAppIconStyleLoadingIndicator = it))
+                                    updateDisplaySetting { current -> current.copy(useAppIconStyleLoadingIndicator = it) }
                                 }
                             )
                         },
@@ -163,7 +162,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.enableBlurEffect,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableBlurEffect = it))
+                                    updateDisplaySetting { current -> current.copy(enableBlurEffect = it) }
                                 }
                             )
                         },
@@ -175,7 +174,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.enableMessageGenerationHapticEffect,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableMessageGenerationHapticEffect = it))
+                                    updateDisplaySetting { current -> current.copy(enableMessageGenerationHapticEffect = it) }
                                 }
                             )
                         },
@@ -187,7 +186,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.skipCropImage,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(skipCropImage = it))
+                                    updateDisplaySetting { current -> current.copy(skipCropImage = it) }
                                 }
                             )
                         },
@@ -199,7 +198,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.pasteLongTextAsFile,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(pasteLongTextAsFile = it))
+                                    updateDisplaySetting { current -> current.copy(pasteLongTextAsFile = it) }
                                 }
                             )
                         },
@@ -221,7 +220,7 @@ internal fun SettingPreferencesGeneralContent(
                                         onValueChange = { value ->
                                             thresholdText = value.filter { it.isDigit() }
                                             parsePasteLongTextThreshold(thresholdText)?.let { threshold ->
-                                                updateDisplaySetting(displaySetting.copy(pasteLongTextThreshold = threshold))
+                                                updateDisplaySetting { current -> current.copy(pasteLongTextThreshold = threshold) }
                                             }
                                         },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -240,7 +239,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.enableVolumeKeyScroll,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableVolumeKeyScroll = it))
+                                    updateDisplaySetting { current -> current.copy(enableVolumeKeyScroll = it) }
                                 }
                             )
                         },
@@ -257,7 +256,7 @@ internal fun SettingPreferencesGeneralContent(
                                     Slider(
                                         value = displaySetting.volumeKeyScrollRatio,
                                         onValueChange = {
-                                            updateDisplaySetting(displaySetting.copy(volumeKeyScrollRatio = it))
+                                            updateDisplaySetting { current -> current.copy(volumeKeyScrollRatio = it) }
                                         },
                                         valueRange = 0.25f..1.0f,
                                         steps = 2,
@@ -294,9 +293,9 @@ internal fun SettingPreferencesGeneralContent(
                                             ttsPlaybackSpeed = (it * 10).roundToInt() / 10f
                                         },
                                         onValueChangeFinished = {
-                                            vm.updateSettings(
-                                                settings.copy(defaultTTSPlaybackSpeed = ttsPlaybackSpeed)
-                                            )
+                                            vm.updateSettings { latest ->
+                                                latest.copy(defaultTTSPlaybackSpeed = ttsPlaybackSpeed)
+                                            }
                                         },
                                         valueRange = 0.5f..2.0f,
                                         steps = 14,
@@ -314,7 +313,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.ttsOnlyReadQuoted,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(ttsOnlyReadQuoted = it))
+                                    updateDisplaySetting { current -> current.copy(ttsOnlyReadQuoted = it) }
                                 }
                             )
                         },
@@ -326,7 +325,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.ttsOnlyReadOutsideBrackets,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(ttsOnlyReadOutsideBrackets = it))
+                                    updateDisplaySetting { current -> current.copy(ttsOnlyReadOutsideBrackets = it) }
                                 }
                             )
                         },
@@ -338,7 +337,7 @@ internal fun SettingPreferencesGeneralContent(
                             Switch(
                                 checked = displaySetting.autoPlayTTSAfterGeneration,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(autoPlayTTSAfterGeneration = it))
+                                    updateDisplaySetting { current -> current.copy(autoPlayTTSAfterGeneration = it) }
                                 }
                             )
                         },

@@ -24,25 +24,51 @@ import java.io.File
 
 val repositoryModule = module {
     single {
-        ConversationRepository(get(), get(), get(), get(), get(), get(), get(), get())
+        ConversationRepository(
+            conversationDAO = get(),
+            conversationCompactionDAO = get(),
+            messageNodeDAO = get(),
+            favoriteDAO = get(),
+            database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
+            filesManager = get(),
+            messageFtsManager = get(),
+            draftStore = get<me.rerere.rikkahub.data.files.ChatDraftStore>(),
+            taskArtifactRepository = get(),
+            taskSessionRepository = get(),
+        )
     }
 
     single {
-        FolderRepository(get(), get())
+        FolderRepository(
+            folderDAO = get(),
+            conversationDAO = get(),
+            database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
+        )
     }
 
     single {
-        MemoryRepository(get())
+        MemoryRepository(
+            memoryDAO = get(),
+            messageFtsManager = get(),
+            database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
+        )
     }
 
     single {
-        TaskSessionRepository(get())
+        TaskSessionRepository(
+            dao = get(),
+            messageFtsManager = get(),
+            agentRunDao = get(),
+            conversationDao = get(),
+            agentRunRepository = get(),
+        )
     }
 
     single {
         TaskArtifactRepository(
             dao = get(),
             managedArtifactsRoot = java.io.File(get<android.content.Context>().filesDir, "task_artifacts"),
+            messageFtsManager = get(),
         )
     }
 

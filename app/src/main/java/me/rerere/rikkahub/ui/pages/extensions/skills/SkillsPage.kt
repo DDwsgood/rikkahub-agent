@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,6 +65,7 @@ import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Puzzle
 import me.rerere.rikkahub.data.files.SkillFrontmatterParser
 import me.rerere.rikkahub.data.files.SkillMetadata
+import me.rerere.rikkahub.data.files.SkillPaths
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.skills.CatalogEntry
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -165,7 +167,7 @@ fun SkillsPage() {
             items(skills, key = { it.skillDir.absolutePath }) { skill ->
                 SkillCard(
                     skill = skill,
-                    onClick = { navController.navigate(Screen.SkillDetail(skill.name)) },
+                    onClick = { navController.navigate(Screen.SkillDetail(skill.skillDir.name)) },
                     onDelete = { deleteTarget = skill },
                 )
             }
@@ -175,12 +177,14 @@ fun SkillsPage() {
     if (showAddDialog) {
         AddSkillDialog(
             onDismiss = { showAddDialog = false },
-            onConfirm = { name, content ->
+            onConfirm = { name, content, onResult ->
                 vm.saveSkill(name, content) { success ->
-                    showAddDialog = false
-                    if (!success) {
+                    if (success) {
+                        showAddDialog = false
+                    } else {
                         toaster.show(context.getString(R.string.skills_page_save_failed))
                     }
+                    onResult(success)
                 }
             },
         )
@@ -194,8 +198,8 @@ fun SkillsPage() {
     ) { uri ->
         if (uri != null) {
             vm.importFromLocalFile(uri) { success, message ->
-                showImportDialog = false
                 if (success) {
+                    showImportDialog = false
                     toaster.show(context.getString(R.string.skills_page_import_success, message))
                 } else {
                     val key = mapImportErrorKeyToString(context, message)
@@ -208,10 +212,11 @@ fun SkillsPage() {
     if (showImportDialog) {
         ImportSkillDialog(
             onDismiss = { showImportDialog = false },
-            onConfirm = { repoUrl ->
+            onConfirm = { repoUrl, onFinished ->
                 vm.importSkillFromGitHub(repoUrl) { success, message ->
-                    showImportDialog = false
+                    onFinished()
                     if (success) {
+                        showImportDialog = false
                         toaster.show(context.getString(R.string.skills_page_import_success, message))
                     } else {
                         toaster.show(context.getString(R.string.skills_page_import_failed, message))
@@ -235,7 +240,13 @@ fun SkillsPage() {
         confirmText = stringResource(R.string.delete),
         dismissText = stringResource(R.string.cancel),
         onConfirm = {
-            deleteTarget?.let { vm.deleteSkill(it.name) }
+            deleteTarget?.let { target ->
+                vm.deleteSkill(target.skillDir.name) { success ->
+                    if (!success) {
+                        toaster.show(context.getString(R.string.skill_detail_page_delete_failed))
+                    }
+                }
+            }
             deleteTarget = null
         },
         onDismiss = { deleteTarget = null },
@@ -456,25 +467,76 @@ private fun SkillCard(
     }
 }
 
+/** Shared with SkillPaths.isValidSkillName; retained here for the Add Skill dialog tests. */
+internal const val MAX_NEW_SKILL_NAME_BYTES = 200
+
+internal fun isValidNewSkillName(name: String): Boolean = SkillPaths.isValidSkillName(name)
+
+/**
+ * State of the Add Skill dialog. Keeping this pure makes the "failure keeps the pasted
+ * content open" contract testable without Compose/Android.
+ */
+internal data class AddSkillDialogState(
+    val content: String = "",
+    val saving: Boolean = false,
+    val saveFailed: Boolean = false,
+) {
+    val skillName: String
+        get() = SkillFrontmatterParser.parse(content)["name"]?.trim() ?: ""
+    val skillDescription: String
+        get() = SkillFrontmatterParser.parse(content)["description"]?.trim() ?: ""
+    val nameMissing: Boolean
+        get() = content.isNotBlank() && skillName.isBlank()
+    val nameInvalid: Boolean
+        get() = skillName.isNotBlank() && !isValidNewSkillName(skillName)
+    val descriptionMissing: Boolean
+        get() = content.isNotBlank() && skillName.isNotBlank() && !nameInvalid && skillDescription.isBlank()
+    val nameError: Boolean
+        get() = nameMissing || nameInvalid
+    val canSave: Boolean
+        get() = skillName.isNotBlank() && !nameError && !descriptionMissing && !saving
+
+    fun onContentChange(next: String): AddSkillDialogState =
+        copy(content = next, saveFailed = false)
+
+    fun onSaveStarted(): AddSkillDialogState =
+        copy(saving = true, saveFailed = false)
+
+    fun onSaveFinished(success: Boolean): AddSkillDialogState =
+        copy(saving = false, saveFailed = !success)
+}
+
+private val AddSkillDialogStateSaver = listSaver<AddSkillDialogState, Any>(
+    save = { listOf(it.content, it.saveFailed) },
+    restore = {
+        // A save in flight belongs to the previous composition's callback; don't restore
+        // `saving = true` into a new dialog that nobody will ever finish.
+        AddSkillDialogState(
+            content = it[0] as String,
+            saving = false,
+            saveFailed = it[1] as Boolean,
+        )
+    },
+)
+
 @Composable
 private fun AddSkillDialog(
     onDismiss: () -> Unit,
-    onConfirm: (name: String, content: String) -> Unit,
+    onConfirm: (name: String, content: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
-    var content by rememberSaveable { mutableStateOf("") }
-
-    val name = remember(content) {
-        SkillFrontmatterParser.parse(content)["name"]?.trim() ?: ""
+    var state by rememberSaveable(stateSaver = AddSkillDialogStateSaver) {
+        mutableStateOf(AddSkillDialogState())
     }
-    val nameError = content.isNotBlank() && name.isBlank()
+    val errorColor = MaterialTheme.colorScheme.error
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!state.saving) onDismiss() },
         title = { Text(stringResource(R.string.skills_page_add_title)) },
         text = {
             OutlinedTextField(
-                value = content,
-                onValueChange = { content = it },
+                value = state.content,
+                onValueChange = { state = state.onContentChange(it) },
+                enabled = !state.saving,
                 label = { Text(stringResource(R.string.skills_page_skill_content_label)) },
                 placeholder = {
                     Text(
@@ -483,14 +545,30 @@ private fun AddSkillDialog(
                     )
                 },
                 supportingText = {
-                    if (nameError) Text(
-                        stringResource(R.string.skills_page_name_error),
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    else if (name.isNotBlank()) Text(stringResource(R.string.skills_page_skill_name, name))
-                    else Text(stringResource(R.string.skills_page_paste_hint))
+                    when {
+                        state.nameMissing -> Text(
+                            stringResource(R.string.skills_page_name_error),
+                            color = errorColor,
+                        )
+                        state.nameInvalid -> Text(
+                            stringResource(R.string.skill_detail_page_file_name_invalid),
+                            color = errorColor,
+                        )
+                        state.descriptionMissing -> Text(
+                            stringResource(R.string.skills_page_save_failed),
+                            color = errorColor,
+                        )
+                        state.saveFailed -> Text(
+                            stringResource(R.string.skills_page_save_failed),
+                            color = errorColor,
+                        )
+                        state.skillName.isNotBlank() -> Text(
+                            stringResource(R.string.skills_page_skill_name, state.skillName),
+                        )
+                        else -> Text(stringResource(R.string.skills_page_paste_hint))
+                    }
                 },
-                isError = nameError,
+                isError = state.nameError || state.descriptionMissing || state.saveFailed,
                 minLines = 8,
                 maxLines = 14,
                 textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
@@ -499,14 +577,22 @@ private fun AddSkillDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(name, content) },
-                enabled = name.isNotBlank() && !nameError,
+                onClick = {
+                    val savingState = state.onSaveStarted()
+                    state = savingState
+                    onConfirm(savingState.skillName, savingState.content) { success ->
+                        state = state.onSaveFinished(success)
+                    }
+                },
+                enabled = state.canSave,
             ) {
                 Text(stringResource(R.string.skills_page_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            TextButton(onClick = onDismiss, enabled = !state.saving) {
+                Text(stringResource(R.string.cancel))
+            }
         },
     )
 }
@@ -514,7 +600,7 @@ private fun AddSkillDialog(
 @Composable
 private fun ImportSkillDialog(
     onDismiss: () -> Unit,
-    onConfirm: (repoUrl: String) -> Unit,
+    onConfirm: (repoUrl: String, onFinished: () -> Unit) -> Unit,
     onPickFile: () -> Unit,
 ) {
     var url by rememberSaveable { mutableStateOf("") }
@@ -569,7 +655,7 @@ private fun ImportSkillDialog(
             TextButton(
                 onClick = {
                     loading = true
-                    onConfirm(url)
+                    onConfirm(url) { loading = false }
                 },
                 enabled = url.isNotBlank() && !loading,
             ) {

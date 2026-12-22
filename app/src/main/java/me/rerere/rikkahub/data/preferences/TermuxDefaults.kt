@@ -17,9 +17,8 @@ object TermuxDefaults {
     /** Hard ceiling: 10 min (600 s). Same as BrowserToolDefaults' per-tool max. */
     const val MAX_COMMAND_TIMEOUT_MS     = 600_000L  // 10 min
 
-    // --- Per-turn tool-call step cap (disabled — tasks and conversations have no artificial step limit) ---
+    // --- Per-turn tool-call step cap (fixed at 0 = unlimited; not user-configurable) -----------
     const val DEFAULT_MAX_TOOL_STEPS = 0
-    const val MIN_MAX_TOOL_STEPS     = 0
 
     // --- Verify smoke-test timeout ---------------------------------------------------------
     const val DEFAULT_VERIFY_TIMEOUT_MS =  8_000L   //  8 s
@@ -50,8 +49,6 @@ object TermuxDefaults {
 
     fun clampCommandTimeoutMs(ms: Long): Long =
         ms.coerceIn(MIN_COMMAND_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS)
-
-    fun clampMaxToolSteps(steps: Int): Int = steps.coerceAtLeast(MIN_MAX_TOOL_STEPS)
 
     fun clampVerifyTimeoutMs(ms: Long): Long =
         ms.coerceIn(MIN_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS)

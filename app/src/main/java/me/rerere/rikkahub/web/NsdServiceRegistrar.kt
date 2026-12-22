@@ -48,6 +48,7 @@ class NsdServiceRegistrar(
             val address = getLocalIpAddress()
             if (address == null) {
                 Log.e(TAG, "Failed to get local IP address")
+                cleanup()
                 return@withContext
             }
 

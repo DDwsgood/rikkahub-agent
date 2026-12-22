@@ -23,7 +23,7 @@ android {
         minSdk = 26
         targetSdk = 37
         versionCode = providers.gradleProperty("botVersionCode").orNull?.toInt() ?: 193
-        versionName = "2.5.21"
+        versionName = "2.5.22"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -78,12 +78,18 @@ android {
         buildConfigField(
             "String",
             "CORE_ROOTFS_AARCH64_SHA256",
-            buildConfigString(providers.gradleProperty("coreRootfsAarch64Sha256").orNull.orEmpty()),
+            buildConfigString(
+                providers.gradleProperty("coreRootfsAarch64Sha256").orNull
+                    ?: "ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea"
+            ),
         )
         buildConfigField(
             "String",
             "CORE_ROOTFS_X86_64_SHA256",
-            buildConfigString(providers.gradleProperty("coreRootfsX8664Sha256").orNull.orEmpty()),
+            buildConfigString(
+                providers.gradleProperty("coreRootfsX8664Sha256").orNull
+                    ?: "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239"
+            ),
         )
     }
 
@@ -408,15 +414,13 @@ dependencies {
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
     implementation(kotlin("reflect"))
 
-    // SSH client (Mwiede fork — maintained, Android-friendly)
-    implementation(libs.jsch)
-
     // Cron utilities (expression parsing & validation)
     implementation(libs.cron.utils)
 
 
     // tests
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

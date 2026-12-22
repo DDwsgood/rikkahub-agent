@@ -35,6 +35,11 @@ internal class AppForegroundTriggerFamily(
 
     override suspend fun sync(matching: List<WorkflowDefinition>, callback: TriggerFireCallback) {
         this.matching = matching
+        if (matching.isEmpty()) {
+            this.fireCallback = null
+            AppForegroundDispatcher.unbind(this)
+            return
+        }
         this.fireCallback = callback
         AppForegroundDispatcher.bind(this)
     }
@@ -43,6 +48,7 @@ internal class AppForegroundTriggerFamily(
         matching = emptyList()
         fireCallback = null
         lastForegroundPackage = null
+        AppForegroundDispatcher.unbind(this)
     }
 
     /** Called by [AppForegroundDispatcher.onForegroundChange] from accessibility service. */
@@ -83,6 +89,9 @@ object AppForegroundDispatcher {
     @Volatile private var family: AppForegroundTriggerFamily? = null
     @Volatile private var foregroundConsumerCount: Int = 0
     internal fun bind(f: AppForegroundTriggerFamily) { family = f }
+    internal fun unbind(f: AppForegroundTriggerFamily) {
+        if (family === f) family = null
+    }
 
     /**
      * Track how many workflows currently NEED the foreground-package cache. The trigger
@@ -97,9 +106,9 @@ object AppForegroundDispatcher {
     /** Called from accessibility service's TYPE_WINDOW_STATE_CHANGED handler. */
     fun onForegroundChange(packageName: String?) {
         // Hot-path gate — skip the volatile write entirely when no workflow needs it.
-        // This is called from the AccessibilityService's dispatcher thread for every
-        // window-state-change. Cheap rejection here matters.
-        if (family == null && foregroundConsumerCount == 0) return
+        // Conditions (foreground_app_*) also increment foregroundConsumerCount, so only skip
+        // when there is neither a trigger consumer nor a condition consumer.
+        if (foregroundConsumerCount == 0 && family == null) return
         // De-dupe: don't re-write the cache or fan out if the package didn't change.
         val prev = AppForegroundLastKnown.value
         if (prev == packageName) return

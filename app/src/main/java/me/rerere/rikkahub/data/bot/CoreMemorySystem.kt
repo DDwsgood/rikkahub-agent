@@ -334,6 +334,8 @@ object MemoryCurationSessionRegistry {
 
     fun unregister(conversationId: Uuid) {
         activeSessions.remove(conversationId)
+        // Prevent stats leaks on cancellation/exception paths that never call consumeStats.
+        sessionStats.remove(conversationId)
     }
 
     fun isCurationSession(conversationId: Uuid): Boolean =
@@ -581,7 +583,7 @@ fun buildMemoryCurationTools(
                 conversationRepository.getConversationById(MAIN_BOT_CONVERSATION_ID)
                     ?.takeIf { !isConversationExcluded(it.id) }
                     ?.let { candidates += it }
-                val recent = conversationRepository.getRecentConversations(DEFAULT_ASSISTANT_ID, limit = 15)
+                val recent = conversationRepository.getConversationsUpdatedSince(cutoffMs, limit = 200)
                 for (conv in recent) {
                     if (conv.id != MAIN_BOT_CONVERSATION_ID &&
                         !conv.title.startsWith("[Scheduled]") &&
@@ -738,51 +740,156 @@ fun buildMemoryCurationTools(
         execute = { input ->
             val ops = input.jsonObject["operations"] as? JsonArray
                 ?: error("operations array is required")
-            var applied = 0
-            val results = buildJsonArray {
-                ops.forEach { elem ->
-                    val op = elem.jsonObject
-                    val action = op["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
-                    when (action) {
-                        "create" -> {
-                            val content = op["content"]?.jsonPrimitive?.contentOrNull?.trim()
-                                ?: error("content is required")
-                            val saved = memoryRepository.addMemory(memoryOwnerId, content)
-                            applied++
-                            addJsonObject {
-                                put("action", "create")
-                                put("id", saved.id)
-                                put("ok", true)
-                            }
-                        }
-                        "edit" -> {
-                            val id = op["id"]?.jsonPrimitive?.intOrNull ?: error("id is required")
-                            val content = op["content"]?.jsonPrimitive?.contentOrNull?.trim()
-                                ?: error("content is required")
-                            memoryRepository.updateContent(id, content, expectedOwnerId = memoryOwnerId)
-                            applied++
-                            addJsonObject {
-                                put("action", "edit")
-                                put("id", id)
-                                put("ok", true)
-                            }
-                        }
-                        "delete" -> {
-                            val id = op["id"]?.jsonPrimitive?.intOrNull ?: error("id is required")
-                            memoryRepository.deleteMemory(id, expectedOwnerId = memoryOwnerId)
-                            applied++
-                            addJsonObject {
-                                put("action", "delete")
-                                put("id", id)
-                                put("ok", true)
-                            }
-                        }
-                        else -> error("Unknown action: $action")
-                    }
-                }
-            }
-            MemoryCurationSessionRegistry.recordRagOperations(sessionId, applied)
-            listOf(UIMessagePart.Text(buildJsonObject { put("results", results) }.toString()))
+            val appliedResults = applyRagCurationOperations(
+                memoryRepository = memoryRepository,
+                memoryOwnerId = memoryOwnerId,
+                ops = ops,
+            )
+            MemoryCurationSessionRegistry.recordRagOperations(sessionId, appliedResults.size)
+            listOf(UIMessagePart.Text(buildJsonObject { put("results", appliedResults) }.toString()))
         },
     ),
 )
+
+/**
+ * Validates and atomically applies a Memory Curation `manage_rag` batch. Validation simulates
+ * the batch sequentially against a live copy of the owner's memories (so a later edit/delete of
+ * an already-deleted id is rejected, and each op captures its immediate pre-state). Execution
+ * runs in a Room transaction when available; otherwise a mid-batch failure compensates applied
+ * operations in reverse order, restoring deleted rows with their ORIGINAL ids and content so
+ * edit+delete combinations roll back without changing ids.
+ */
+internal suspend fun applyRagCurationOperations(
+    memoryRepository: MemoryRepository,
+    memoryOwnerId: String,
+    ops: JsonArray,
+): JsonArray {
+    data class ValidatedRagOp(
+        val action: String,
+        val id: Int?,
+        val content: String?,
+        val previous: AssistantMemory? = null,
+    )
+    val ownedById = memoryRepository.getMemoriesOfAssistant(memoryOwnerId).associateBy { it.id }
+    val simulated = ownedById.toMutableMap()
+
+    val validated = ops.map { elem ->
+        val op = elem.jsonObject
+        val action = op["action"]?.jsonPrimitive?.contentOrNull ?: error("action is required")
+        when (action) {
+            "create" -> {
+                val content = op["content"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: error("content is required")
+                ValidatedRagOp(action, null, content)
+            }
+            "edit" -> {
+                val id = op["id"]?.jsonPrimitive?.intOrNull ?: error("id is required")
+                val content = op["content"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: error("content is required")
+                val current = simulated[id] ?: error("Memory record #$id not found")
+                simulated[id] = current.copy(content = content)
+                ValidatedRagOp(action, id, content, previous = current)
+            }
+            "delete" -> {
+                val id = op["id"]?.jsonPrimitive?.intOrNull ?: error("id is required")
+                val current = simulated.remove(id) ?: error("Memory record #$id not found")
+                ValidatedRagOp(action, id, null, previous = current)
+            }
+            else -> error("Unknown action: $action")
+        }
+    }
+
+    val undo = mutableListOf<suspend () -> Unit>()
+    val affectedIds = mutableSetOf<Int>()
+    val resultObjects = mutableListOf<JsonObject>()
+    memoryRepository.runAtomicBatch(
+        compensate = {
+            for (rollback in undo.asReversed()) {
+                runCatching { rollback() }
+            }
+        },
+    ) {
+        for (op in validated) {
+            when (op.action) {
+                "create" -> {
+                    val saved = memoryRepository.addMemory(
+                        assistantId = memoryOwnerId,
+                        content = op.content!!,
+                        indexSearch = false,
+                    )
+                    affectedIds += saved.id
+                    undo += {
+                        memoryRepository.deleteMemory(
+                            id = saved.id,
+                            expectedOwnerId = memoryOwnerId,
+                            indexSearch = false,
+                        )
+                    }
+                    resultObjects += buildJsonObject {
+                        put("action", "create")
+                        put("id", saved.id)
+                        put("ok", true)
+                    }
+                }
+                "edit" -> {
+                    val id = op.id!!
+                    val old = op.previous!!
+                    memoryRepository.updateContent(
+                        id = id,
+                        content = op.content!!,
+                        expectedOwnerId = memoryOwnerId,
+                        indexSearch = false,
+                    )
+                    affectedIds += id
+                    undo += {
+                        memoryRepository.updateContent(
+                            id = id,
+                            content = old.content,
+                            category = old.category,
+                            pinned = old.pinned,
+                            expectedOwnerId = memoryOwnerId,
+                            indexSearch = false,
+                        )
+                    }
+                    resultObjects += buildJsonObject {
+                        put("action", "edit")
+                        put("id", id)
+                        put("ok", true)
+                    }
+                }
+                "delete" -> {
+                    val id = op.id!!
+                    val old = op.previous!!
+                    memoryRepository.deleteMemory(
+                        id = id,
+                        expectedOwnerId = memoryOwnerId,
+                        indexSearch = false,
+                    )
+                    affectedIds += id
+                    undo += {
+                        memoryRepository.restoreMemory(
+                            id = old.id,
+                            assistantId = memoryOwnerId,
+                            content = old.content,
+                            category = old.category,
+                            pinned = old.pinned,
+                            sourceTaskId = old.sourceTaskId,
+                            updatedAtMs = old.updatedAtMs,
+                            indexSearch = false,
+                        )
+                    }
+                    resultObjects += buildJsonObject {
+                        put("action", "delete")
+                        put("id", id)
+                        put("ok", true)
+                    }
+                }
+            }
+        }
+        resultObjects.toList()
+    }
+    memoryRepository.reindexMemories(affectedIds)
+    return buildJsonArray { resultObjects.forEach { add(it) } }
+}

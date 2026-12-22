@@ -69,6 +69,17 @@ class AgentKeepaliveService : Service() {
                 return START_NOT_STICKY
             }
             ensurePolicyCollectorStarted()
+            scope.launch {
+                val enabled = runCatching {
+                    org.koin.core.context.GlobalContext.get()
+                        .get<ScheduleDeliveryPreferences>()
+                        .current()
+                        .keepaliveWakeLockEnabled
+                }.getOrDefault(false)
+                wakeLockMutex.withLock {
+                    if (enabled) refreshChunkLocked() else releaseWakeLockLocked()
+                }
+            }
             return START_STICKY
         }
         try {
@@ -197,11 +208,16 @@ class AgentKeepaliveService : Service() {
 
     /**
      * Caller MUST hold [wakeLockMutex]. Acquires or refreshes the non-reference-counted partial
-     * WakeLock to a fresh [WAKELOCK_CHUNK_MS] (30 min) window before the prior chunk expires,
-     * unless [TelegramBotService] is already running.
+     * WakeLock to a fresh [WAKELOCK_CHUNK_MS] (30 min) window before the prior chunk expires.
+     * The lock is only yielded when Telegram is actually continuously holding its own poll
+     * wake lock; merely being alive is not enough (that was the handoff gap).
      */
     private fun refreshChunkLocked() {
-        if (TelegramBotService.isRunning) {
+        if (!shouldKeepaliveHoldWakeLock(
+                telegramRunning = TelegramBotService.isRunning,
+                telegramHolding = TelegramBotService.isHoldingPollWakeLock(),
+            )
+        ) {
             releaseWakeLockLocked()
             return
         }
@@ -243,6 +259,15 @@ class AgentKeepaliveService : Service() {
         private const val WAKELOCK_RENEW_INTERVAL_MS = 20L * 60_000L
 
         const val ACTION_REFRESH_WAKELOCK = "me.rerere.rikkahub.action.KEEPALIVE_REFRESH_WAKELOCK"
+
+        /**
+         * Policy: keep the keep-alive lock unless Telegram is running AND actually holding
+         * its own continuous poll wake lock. Pure for unit tests.
+         */
+        internal fun shouldKeepaliveHoldWakeLock(
+            telegramRunning: Boolean,
+            telegramHolding: Boolean,
+        ): Boolean = !(telegramRunning && telegramHolding)
 
         /** Process-local hint only (policy collector already reacts live via DataStore Flow). */
         @Volatile

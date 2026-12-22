@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class MessageQueueTest {
     private fun text(value: String) = listOf(UIMessagePart.Text(value))
@@ -177,5 +178,155 @@ class MessageQueueTest {
 
         assertNull(first.takeNext())
         assertEquals(text("second"), second.takeNext()!!.parts)
+    }
+
+    @Test
+    fun `non-critical input is backpressured when the queue reaches capacity`() = runBlocking {
+        val queue = MessageQueue(maxCapacity = 2)
+        val rejectedReply = CompletableDeferred<String?>()
+        queue.enqueue(text("first"))
+        queue.enqueue(text("second"))
+        queue.enqueue(text("third"), reply = rejectedReply)
+
+        assertEquals(2, queue.state.value.messages.size)
+        assertEquals(text("first"), queue.takeNext()!!.parts)
+        assertEquals(text("second"), queue.takeNext()!!.parts)
+        assertNull(queue.takeNext())
+        assertTrue(runCatching { rejectedReply.await() }.exceptionOrNull() is MessageQueueFullException)
+    }
+
+    @Test
+    fun `critical task events evict oldest ordinary input instead of being dropped`() {
+        val queue = MessageQueue(maxCapacity = 2)
+        val taskId = Uuid.random()
+        queue.enqueue(text("ordinary-1"))
+        queue.enqueue(text("ordinary-2"))
+        queue.enqueue(
+            parts = text("[Task Completed]"),
+            origin = ChatService.TurnOrigin.TASK,
+            sourceTaskId = taskId,
+        )
+
+        assertEquals(2, queue.state.value.messages.size)
+        val first = queue.takeNext()!!
+        val second = queue.takeNext()!!
+        assertEquals(text("ordinary-2"), first.parts)
+        assertEquals(text("[Task Completed]"), second.parts)
+        assertEquals(ChatService.TurnOrigin.TASK, second.origin)
+        assertEquals(taskId, second.sourceTaskId)
+    }
+
+    @Test
+    fun `critical events stay bounded by retaining newest and evicting oldest`() {
+        val queue = MessageQueue(maxCapacity = 2)
+        repeat(5) { index ->
+            queue.enqueue(
+                parts = text("event-$index"),
+                origin = ChatService.TurnOrigin.TASK,
+                sourceTaskId = Uuid.random(),
+            )
+        }
+        assertEquals(2, queue.state.value.messages.size)
+        assertEquals(text("event-3"), queue.takeNext()!!.parts)
+        assertEquals(text("event-4"), queue.takeNext()!!.parts)
+        assertNull(queue.takeNext())
+    }
+
+    @Test
+    fun `paused queue with repeated task briefings remains bounded`() {
+        val queue = MessageQueue(maxCapacity = 3)
+        queue.pause()
+        repeat(20) { index ->
+            queue.enqueue(
+                parts = text("briefing-$index"),
+                origin = ChatService.TurnOrigin.TASK,
+                sourceTaskId = Uuid.random(),
+            )
+        }
+        assertEquals(3, queue.state.value.messages.size)
+        assertTrue(queue.state.value.paused)
+        queue.resume()
+        assertEquals(text("briefing-17"), queue.takeNext()!!.parts)
+        assertEquals(text("briefing-18"), queue.takeNext()!!.parts)
+        assertEquals(text("briefing-19"), queue.takeNext()!!.parts)
+        assertNull(queue.takeNext())
+    }
+
+    @Test
+    fun `paused queue still dispatches queued critical task event without resuming ordinary input`() {
+        val queue = MessageQueue()
+        val taskId = Uuid.random()
+        queue.enqueue(text("ordinary"))
+        queue.pause()
+        queue.enqueue(
+            parts = text("[Task Completed]"),
+            origin = ChatService.TurnOrigin.TASK,
+            sourceTaskId = taskId,
+        )
+
+        val critical = queue.takeNext()
+        assertEquals(text("[Task Completed]"), critical?.parts)
+        assertEquals(taskId, critical?.sourceTaskId)
+        assertTrue("pausing must remain in effect for ordinary input", queue.state.value.paused)
+        assertEquals(listOf(text("ordinary")), queue.state.value.messages.map { it.parts })
+        assertNull(queue.takeNext())
+
+        queue.resume()
+        assertEquals(text("ordinary"), queue.takeNext()!!.parts)
+        assertNull(queue.takeNext())
+    }
+
+    @Test
+    fun `critical event already queued before pause is not stranded`() {
+        val queue = MessageQueue()
+        queue.enqueue(
+            parts = text("[Cron Briefing]"),
+            origin = ChatService.TurnOrigin.CRON,
+            sourceTaskId = Uuid.random(),
+        )
+        queue.pause()
+
+        val event = queue.takeNext()
+        assertEquals(text("[Cron Briefing]"), event?.parts)
+        assertEquals(ChatService.TurnOrigin.CRON, event?.origin)
+        assertTrue(queue.state.value.messages.isEmpty())
+    }
+
+    @Test
+    fun `paused queue dispatches critical cron event even when ordinary entry is being edited`() {
+        val queue = MessageQueue()
+        queue.enqueue(text("editing"))
+        val editingId = queue.state.value.messages.single().id
+        queue.beginEdit(editingId)
+        queue.pause()
+        queue.enqueue(
+            parts = text("[Cron Briefing]"),
+            origin = ChatService.TurnOrigin.CRON,
+        )
+
+        val event = queue.takeNext()
+        assertEquals(text("[Cron Briefing]"), event?.parts)
+        assertTrue("edited ordinary entry remains queued for manual resume", queue.state.value.messages.any { it.id == editingId })
+        assertNull(queue.takeNext())
+        queue.finishEdit(editingId, text("edited"))
+        queue.resume()
+        assertEquals(text("edited"), queue.takeNext()!!.parts)
+    }
+
+    @Test
+    fun `paused queue drains critical events repeatedly and remains bounded`() {
+        val queue = MessageQueue(maxCapacity = 3)
+        queue.pause()
+        repeat(10) { index ->
+            queue.enqueue(
+                parts = text("event-$index"),
+                origin = ChatService.TurnOrigin.TASK,
+                sourceTaskId = Uuid.random(),
+            )
+            assertEquals(1, queue.state.value.messages.size)
+            assertEquals(text("event-$index"), queue.takeNext()!!.parts)
+        }
+        assertTrue(queue.state.value.messages.isEmpty())
+        assertTrue(queue.state.value.paused)
     }
 }

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -8,16 +9,14 @@ import me.rerere.rikkahub.data.ai.tools.LenientLocalToolListSerializer
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
-import me.rerere.rikkahub.data.repository.WorkspaceRepository
-import me.rerere.rikkahub.data.termux.TermuxEnvironment
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import sun.misc.Unsafe
 import java.io.File
+import java.io.OutputStream
 import java.nio.file.Files
 
 /**
@@ -27,32 +26,50 @@ import java.nio.file.Files
  * The pure helpers ([sanitizeShareFileName], [resolveShareMime], [cleanupStaleShareCache],
  * [resolveTermuxSharePath], [classifyShareSource], [validateMimeOverride]) are tested
  * directly. The tool-level tests exercise paths that early-return BEFORE any Android
- * Context / WorkspaceRepository / TermuxEnvironment method is called, using
- * Unsafe-allocated dummy instances (same pattern as [NULL_CONTEXT]).
+ * Context / workspace / Termux method is called, using [NULL_CONTEXT] and a minimal
+ * [ShareFileEnvironment] fake instead of Unsafe-allocated ghost objects.
  *
  * The full share path (copy → FileProvider → startActivity) requires an instrumented test
  * on a real device.
  */
+@OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 class ShareFileToolTest {
 
-    // ---- Unsafe-allocated dummies ----
+    // ---- test doubles ----
 
-    private val UNSAFE: Unsafe = run {
-        val field = Unsafe::class.java.getDeclaredField("theUnsafe")
-        field.isAccessible = true
-        field.get(null) as Unsafe
+    private class FakeShareFileEnvironment(
+        private val workspaceStatus: String? = null,
+    ) : ShareFileEnvironment {
+        var workspaceLookupCount = 0
+            private set
+        var fileSizeCalls = 0
+            private set
+        var exportCalls = 0
+            private set
+
+        override val termuxRoot: File get() = File("/nonexistent/termux")
+        override val termuxHome: File get() = File("/nonexistent/termux/home")
+        override suspend fun workspace(id: String): ShareFileWorkspace? {
+            workspaceLookupCount++
+            return workspaceStatus?.let { ShareFileWorkspace(it) }
+        }
+
+        override suspend fun workspaceFileSize(id: String, relPath: String): Long {
+            fileSizeCalls++
+            error("validation-only test must not stat workspace files")
+        }
+
+        override suspend fun exportWorkspaceFile(id: String, relPath: String, output: OutputStream) {
+            exportCalls++
+            error("validation-only test must not export workspace files")
+        }
     }
 
-    private val UNSAFE_WORKSPACE_REPO: WorkspaceRepository =
-        UNSAFE.allocateInstance(WorkspaceRepository::class.java) as WorkspaceRepository
+    private val FAKE_ENV = FakeShareFileEnvironment()
 
-    private val UNSAFE_TERMUX_ENV: TermuxEnvironment =
-        UNSAFE.allocateInstance(TermuxEnvironment::class.java) as TermuxEnvironment
-
-    private fun makeTool(headless: Boolean = false) = shareFileTool(
+    private fun makeTool(headless: Boolean = false) = shareFileToolWithEnvironment(
         NULL_CONTEXT,
-        UNSAFE_WORKSPACE_REPO,
-        UNSAFE_TERMUX_ENV,
+        FAKE_ENV,
         ToolInvocationContext(isHeadless = headless),
     )
 
@@ -156,6 +173,33 @@ class ShareFileToolTest {
     @Test fun `cleanup handles missing root dir`() {
         val root = File(Files.createTempDirectory("sharecache").toFile(), "nonexistent")
         assertEquals(0, cleanupStaleShareCache(root, 3600_000L, 0, File(root, "current")))
+    }
+
+    @Test fun `cleanup enforces total cache budget by evicting oldest first`() {
+        val root = Files.createTempDirectory("sharebudget").toFile()
+        val now = System.currentTimeMillis()
+        val oldest = File(root, "oldest").apply {
+            mkdirs()
+            File(this, "a.bin").writeBytes(ByteArray(1000))
+            setLastModified(now - 10_000L)
+        }
+        val newer = File(root, "newer").apply {
+            mkdirs()
+            File(this, "b.bin").writeBytes(ByteArray(1000))
+            setLastModified(now - 5_000L)
+        }
+        val current = File(root, "current").apply { mkdirs() }
+        val removed = cleanupStaleShareCache(
+            cacheRoot = root,
+            ttlMs = 3_600_000L,
+            nowMs = now,
+            currentInvocationDir = current,
+            maxTotalBytes = 1500L,
+        )
+        assertEquals(1, removed)
+        assertFalse(oldest.exists())
+        assertTrue(newer.exists())
+        assertTrue(current.exists())
     }
 
     // ---- resolveTermuxSharePath (lowercase only) ----
@@ -474,6 +518,27 @@ class ShareFileToolTest {
         assertTrue("detail should mention foreground: $detail", detail.contains("foreground"))
     }
 
+    @Test fun `headless conversation registry fallback blocks share_file`() {
+        val convId = kotlin.uuid.Uuid.random()
+        me.rerere.rikkahub.data.ai.tools.HeadlessConversations.mark(convId)
+        try {
+            val tool = shareFileToolWithEnvironment(
+                NULL_CONTEXT,
+                FakeShareFileEnvironment(),
+                ToolInvocationContext(isHeadless = false, callerConversationId = convId.toString()),
+            )
+            val out = execTool(tool, """{"path":"/sdcard/test.txt"}""")
+            assertEquals("interactive_only", errCode(out))
+        } finally {
+            me.rerere.rikkahub.data.ai.tools.HeadlessConversations.unmark(convId)
+        }
+    }
+
+    @Test fun `removable storage volume counts as shared storage for all-files guard`() {
+        assertTrue(isSharedStoragePath("/storage/1234-5678/DCIM/photo.jpg"))
+        assertFalse(isSharedStoragePath("/storage/"))
+    }
+
     @Test fun `headless check happens before missing path check`() {
         val out = execTool(makeTool(headless = true), """{}""")
         assertEquals("interactive_only", errCode(out))
@@ -595,6 +660,41 @@ class ShareFileToolTest {
             listOf(LocalToolOption.Share, LocalToolOption.TimeInfo),
             decoded,
         )
+    }
+
+    // ---- workspace resolution with the minimal dependency seam ----
+
+    @Test fun `workspace source reports a missing bound workspace`() = runBlocking {
+        val env = FakeShareFileEnvironment(workspaceStatus = null)
+        val invocationDir = File(Files.createTempDirectory("sharews").toFile(), "inv")
+        val result = resolveAndCopyToCache(
+            environment = env,
+            invocationContext = ToolInvocationContext(callerWorkspaceId = "ws-missing"),
+            source = ShareSource.Workspace("/workspace/report.txt"),
+            invocationDir = invocationDir,
+        )
+        val error = result.exceptionOrNull()
+        assertTrue("expected IOException, got $error", error is java.io.IOException)
+        assertTrue(error!!.message!!.contains("Bound workspace not found"))
+        assertEquals(1, env.workspaceLookupCount)
+        assertEquals(0, env.fileSizeCalls)
+        assertEquals(0, env.exportCalls)
+    }
+
+    @Test fun `workspace source rejects a workspace that is still installing`() = runBlocking {
+        val env = FakeShareFileEnvironment(workspaceStatus = "INSTALLING")
+        val invocationDir = File(Files.createTempDirectory("sharews").toFile(), "inv")
+        val result = resolveAndCopyToCache(
+            environment = env,
+            invocationContext = ToolInvocationContext(callerWorkspaceId = "ws-installing"),
+            source = ShareSource.Workspace("/workspace/report.txt"),
+            invocationDir = invocationDir,
+        )
+        val error = result.exceptionOrNull()
+        assertTrue("expected IOException, got $error", error is java.io.IOException)
+        assertTrue(error!!.message!!.contains("not ready"))
+        assertEquals(0, env.fileSizeCalls)
+        assertEquals(0, env.exportCalls)
     }
 
     // ---- helper ----

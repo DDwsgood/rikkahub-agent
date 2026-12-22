@@ -58,6 +58,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.ui.components.webview.WebViewContentCache
+import me.rerere.rikkahub.ui.components.webview.previewWebViewSandboxFlags
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalSettings
 import org.json.JSONObject
@@ -408,10 +409,7 @@ internal fun RikkaWidgetCard(
                             isVerticalScrollBarEnabled = false
                             isHorizontalScrollBarEnabled = false
                             overScrollMode = View.OVER_SCROLL_NEVER
-                            settings.javaScriptEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.blockNetworkLoads = true
+                            previewWebViewSandboxFlags(javaScriptEnabled = true).applyTo(settings)
                             addJavascriptInterface(
                                 HeightBridge(
                                     onStatus = { type, value ->

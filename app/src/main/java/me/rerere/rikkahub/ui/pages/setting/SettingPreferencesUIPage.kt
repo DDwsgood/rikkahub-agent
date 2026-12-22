@@ -94,15 +94,14 @@ internal fun SettingPreferencesUIContent(
     headerContent: (androidx.compose.foundation.lazy.LazyListScope.() -> Unit)? = null,
 ) {
     val settings by vm.settings.collectAsStateWithLifecycle()
-    var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
+    val displaySetting = settings.displaySetting
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val chatFontFamily = rememberChatFontFamily(displaySetting)
 
-    fun updateDisplaySetting(setting: DisplaySetting) {
-        displaySetting = setting
-        vm.updateSettings { it.copy(displaySetting = setting) }
+    fun updateDisplaySetting(transform: (DisplaySetting) -> DisplaySetting) {
+        vm.updateSettings { latest -> latest.copy(displaySetting = transform(latest.displaySetting)) }
     }
 
     val importSuccessMsg = stringResource(R.string.setting_display_page_custom_font_import_success)
@@ -117,13 +116,13 @@ internal fun SettingPreferencesUIContent(
                     importCustomChatFontInternal(context, uri)
                 }
             }.onSuccess { importedFont ->
-                updateDisplaySetting(
-                    displaySetting.copy(
+                updateDisplaySetting {
+                    it.copy(
                         chatFontFamily = ChatFontFamily.CUSTOM,
                         chatCustomFontPath = importedFont.relativePath,
                         chatCustomFontName = importedFont.displayName,
                     )
-                )
+                }
                 toaster.show(importSuccessMsg, type = ToastType.Success)
             }.onFailure { error ->
                 toaster.show(importFailedMsg.format(error.message.orEmpty()), type = ToastType.Error)
@@ -149,7 +148,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showUserAvatar,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showUserAvatar = it))
+                                    updateDisplaySetting { current -> current.copy(showUserAvatar = it) }
                                 }
                             )
                         },
@@ -161,7 +160,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showAssistantBubble,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showAssistantBubble = it))
+                                    updateDisplaySetting { current -> current.copy(showAssistantBubble = it) }
                                 }
                             )
                         },
@@ -177,7 +176,7 @@ internal fun SettingPreferencesUIContent(
                                 Slider(
                                     value = displaySetting.bubbleOpacity,
                                     onValueChange = {
-                                        updateDisplaySetting(displaySetting.copy(bubbleOpacity = it))
+                                        updateDisplaySetting { current -> current.copy(bubbleOpacity = it) }
                                     },
                                     valueRange = 0.1f..1.0f,
                                     steps = 8,
@@ -194,7 +193,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showModelIcon,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showModelIcon = it))
+                                    updateDisplaySetting { current -> current.copy(showModelIcon = it) }
                                 }
                             )
                         },
@@ -206,7 +205,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showModelName,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showModelName = it))
+                                    updateDisplaySetting { current -> current.copy(showModelName = it) }
                                 }
                             )
                         },
@@ -218,7 +217,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showDateTimeInMessage,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showDateTimeInMessage = it))
+                                    updateDisplaySetting { current -> current.copy(showDateTimeInMessage = it) }
                                 }
                             )
                         },
@@ -230,7 +229,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showTokenUsage,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showTokenUsage = it))
+                                    updateDisplaySetting { current -> current.copy(showTokenUsage = it) }
                                 }
                             )
                         },
@@ -242,7 +241,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showThinkingContent,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showThinkingContent = it))
+                                    updateDisplaySetting { current -> current.copy(showThinkingContent = it) }
                                 }
                             )
                         },
@@ -254,7 +253,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.autoCloseThinking,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(autoCloseThinking = it))
+                                    updateDisplaySetting { current -> current.copy(autoCloseThinking = it) }
                                 }
                             )
                         },
@@ -266,7 +265,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.enableLatexRendering,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableLatexRendering = it))
+                                    updateDisplaySetting { current -> current.copy(enableLatexRendering = it) }
                                 }
                             )
                         },
@@ -281,7 +280,7 @@ internal fun SettingPreferencesUIContent(
                                     if (family == ChatFontFamily.CUSTOM && displaySetting.chatCustomFontPath.isBlank()) {
                                         fontPickerLauncher.launch(CustomFontMimeTypesUI)
                                     } else {
-                                        updateDisplaySetting(displaySetting.copy(chatFontFamily = family))
+                                        updateDisplaySetting { current -> current.copy(chatFontFamily = family) }
                                     }
                                 },
                                 modifier = Modifier
@@ -324,13 +323,13 @@ internal fun SettingPreferencesUIContent(
                                     IconButton(
                                         onClick = {
                                             deleteCustomChatFontInternal(context, displaySetting.chatCustomFontPath)
-                                            updateDisplaySetting(
-                                                displaySetting.copy(
+                                            updateDisplaySetting {
+                                                it.copy(
                                                     chatFontFamily = ChatFontFamily.DEFAULT,
                                                     chatCustomFontPath = "",
                                                     chatCustomFontName = "",
                                                 )
-                                            )
+                                            }
                                         }
                                     ) {
                                         Icon(
@@ -356,7 +355,7 @@ internal fun SettingPreferencesUIContent(
                                     Slider(
                                         value = displaySetting.fontSizeRatio,
                                         onValueChange = {
-                                            updateDisplaySetting(displaySetting.copy(fontSizeRatio = it))
+                                            updateDisplaySetting { current -> current.copy(fontSizeRatio = it) }
                                         },
                                         valueRange = 0.5f..2f,
                                         steps = 11,
@@ -390,7 +389,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.codeBlockAutoWrap,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(codeBlockAutoWrap = it))
+                                    updateDisplaySetting { current -> current.copy(codeBlockAutoWrap = it) }
                                 }
                             )
                         },
@@ -402,7 +401,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.codeBlockAutoCollapse,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(codeBlockAutoCollapse = it))
+                                    updateDisplaySetting { current -> current.copy(codeBlockAutoCollapse = it) }
                                 }
                             )
                         },
@@ -414,7 +413,7 @@ internal fun SettingPreferencesUIContent(
                             Switch(
                                 checked = displaySetting.showLineNumbers,
                                 onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(showLineNumbers = it))
+                                    updateDisplaySetting { current -> current.copy(showLineNumbers = it) }
                                 }
                             )
                         },

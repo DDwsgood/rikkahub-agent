@@ -9,6 +9,8 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.zip.GZIPOutputStream
 
+import java.security.MessageDigest
+
 class ExampleUnitTest {
     @Test
     fun fileOperationsWorkInsideWorkspaceRoot() {
@@ -77,7 +79,12 @@ class ExampleUnitTest {
         server.start()
         try {
             val root = "test-workspace"
-            installer.install(root, "http://127.0.0.1:${server.address.port}/rootfs.tar.gz")
+            val digest = MessageDigest.getInstance("SHA-256").digest(archive).joinToString("") { "%02x".format(it) }
+            installer.install(
+                root = root,
+                url = "http://127.0.0.1:${server.address.port}/rootfs.tar.gz",
+                expectedSha256 = digest,
+            )
 
             val linuxDir = manager.linuxDir(root)
             assertEquals("echo hello\n", File(linuxDir, "bin/hello").readText())

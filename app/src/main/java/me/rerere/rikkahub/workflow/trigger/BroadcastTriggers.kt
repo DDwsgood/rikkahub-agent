@@ -10,7 +10,9 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.workflow.model.TriggerSpec
 import me.rerere.rikkahub.workflow.model.WorkflowDefinition
 
@@ -34,6 +36,9 @@ internal abstract class BaseBroadcastTriggerFamily(
     abstract val intentFilter: IntentFilter
     abstract fun matchEvent(intent: Intent, workflows: List<WorkflowDefinition>): List<Pair<String, TriggerSpec>>
 
+    /** Some sticky broadcasts are replayed immediately on registration; opt out to ignore that replay. */
+    protected open val ignoreInitialStickyBroadcast: Boolean get() = false
+
     override suspend fun sync(matching: List<WorkflowDefinition>, callback: TriggerFireCallback) {
         matchingSnapshot = matching
         if (matching.isEmpty()) {
@@ -48,15 +53,28 @@ internal abstract class BaseBroadcastTriggerFamily(
         val r = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val event = intent ?: return
+                // Sticky broadcasts (e.g. ACTION_HEADSET_PLUG) are replayed synchronously at
+                // registration time; ignore that initial replay rather than firing workflows.
+                if (ignoreInitialStickyBroadcast && isInitialStickyBroadcast) return
                 val matches = runCatching { matchEvent(event, matchingSnapshot) }.getOrElse {
                     Log.w(TAG, "$name match failed", it); emptyList()
                 }
                 if (matches.isEmpty()) return
+                // Hold a bounded broadcast lease (goAsync) while dispatching so a cold/short
+                // broadcast is not killed before fire callbacks start, then release regardless.
+                val pending = runCatching { goAsync() }.getOrNull()
                 scope.launch(Dispatchers.IO) {
-                    for ((wfId, spec) in matches) {
-                        runCatching { callback.onFire(wfId, spec) }.onFailure {
-                            Log.w(TAG, "$name fire failed for wf=$wfId", it)
+                    val jobs = matches.map { (wfId, spec) ->
+                        launch {
+                            runCatching { callback.onFire(wfId, spec) }.onFailure {
+                                Log.w(TAG, "$name fire failed for wf=$wfId", it)
+                            }
                         }
+                    }
+                    try {
+                        withTimeoutOrNull(BROADCAST_DISPATCH_LEASE_MS) { jobs.joinAll() }
+                    } finally {
+                        runCatching { pending?.finish() }
                     }
                 }
             }
@@ -85,6 +103,7 @@ internal abstract class BaseBroadcastTriggerFamily(
 
     companion object {
         private const val TAG = "WorkflowTrigger"
+        private const val BROADCAST_DISPATCH_LEASE_MS = 8_000L
     }
 }
 
@@ -105,32 +124,50 @@ internal class WifiTriggerFamily(context: Context, scope: CoroutineScope)
      * wifi_disconnected trigger can only be matched against this remembered value.
      */
     @Volatile private var lastConnectedSsid: String? = null
+    @Volatile private var wasConnected: Boolean = false
 
     @Suppress("DEPRECATION") // NetworkInfo + connectionInfo are the only path that gives SSID here.
     override fun matchEvent(intent: Intent, workflows: List<WorkflowDefinition>): List<Pair<String, TriggerSpec>> {
         val networkInfo = intent.getParcelableExtra<android.net.NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
-        val isConnected = networkInfo?.isConnected == true
+        // Ignore CONNECTING/DISCONNECTING/SUSPENDED intermediate broadcasts; otherwise a
+        // single transition fires the disconnect workflow multiple times.
+        val state = networkInfo?.state ?: return emptyList()
+        if (state != android.net.NetworkInfo.State.CONNECTED &&
+            state != android.net.NetworkInfo.State.DISCONNECTED
+        ) return emptyList()
+        val isConnected = state == android.net.NetworkInfo.State.CONNECTED
+        val previousSsid = lastConnectedSsid
+        val was = wasConnected
         val ssid = if (isConnected) currentSsid() else null
-        if (isConnected && ssid != null) lastConnectedSsid = ssid
         val matches = mutableListOf<Pair<String, TriggerSpec>>()
-        for (wf in workflows) {
-            val t = wf.trigger
-            when {
-                isConnected && t is TriggerSpec.WifiConnected ->
-                    if (t.ssid.isNullOrBlank() || (ssid != null && ssid.equals(t.ssid, ignoreCase = true))) {
-                        matches += wf.id to t
-                    }
-                !isConnected && t is TriggerSpec.WifiDisconnected ->
-                    if (t.ssid.isNullOrBlank()
-                        || lastConnectedSsid?.equals(t.ssid, ignoreCase = true) == true
+        if (isConnected) {
+            val connectionChanged = !was || (ssid != null && previousSsid != null && ssid != previousSsid)
+            wasConnected = true
+            if (ssid != null) lastConnectedSsid = ssid
+            if (connectionChanged) {
+                for (wf in workflows) {
+                    val t = wf.trigger
+                    if (t is TriggerSpec.WifiConnected &&
+                        (t.ssid.isNullOrBlank() || (ssid != null && ssid.equals(t.ssid, ignoreCase = true)))
                     ) {
                         matches += wf.id to t
                     }
+                }
+            }
+        } else {
+            wasConnected = false
+            lastConnectedSsid = null
+            if (was) {
+                for (wf in workflows) {
+                    val t = wf.trigger
+                    if (t is TriggerSpec.WifiDisconnected &&
+                        (t.ssid.isNullOrBlank() || previousSsid?.equals(t.ssid, ignoreCase = true) == true)
+                    ) {
+                        matches += wf.id to t
+                    }
+                }
             }
         }
-        // One disconnect per connection: clear the remembered SSID so a spurious repeat
-        // of the disconnect broadcast doesn't re-fire ssid-filtered workflows.
-        if (!isConnected) lastConnectedSsid = null
         return matches
     }
 
@@ -194,12 +231,15 @@ internal class HeadphoneTriggerFamily(context: Context, scope: CoroutineScope)
 
     override val name = "headphones"
     override val intentFilter = IntentFilter(Intent.ACTION_HEADSET_PLUG)
+    override val ignoreInitialStickyBroadcast: Boolean get() = true
 
     override fun handles(spec: TriggerSpec): Boolean =
         spec is TriggerSpec.HeadphonesPlugged || spec is TriggerSpec.HeadphonesUnplugged
 
     override fun matchEvent(intent: Intent, workflows: List<WorkflowDefinition>): List<Pair<String, TriggerSpec>> {
         val state = intent.getIntExtra("state", -1)
+        // A missing/invalid extra must not be interpreted as "unplugged".
+        if (state != 0 && state != 1) return emptyList()
         val plugged = state == 1
         val matches = mutableListOf<Pair<String, TriggerSpec>>()
         for (wf in workflows) {

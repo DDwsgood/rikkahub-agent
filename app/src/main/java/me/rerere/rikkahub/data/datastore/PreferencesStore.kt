@@ -2,9 +2,12 @@ package me.rerere.rikkahub.data.datastore
 
 import android.content.Context
 import android.util.Log
+import androidx.datastore.core.CorruptionException
+import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.IOException
 import androidx.datastore.preferences.SharedPreferencesMigration
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -13,20 +16,32 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import io.pebbletemplates.pebble.PebbleEngine
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.Transient
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
@@ -36,6 +51,7 @@ import kotlinx.coroutines.flow.combine
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.AppStartupGate
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.gemini.DENIED_MODEL_IDS
@@ -69,6 +85,9 @@ import me.rerere.search.SearchServiceOptions
 import me.rerere.tts.provider.TTSProviderSetting
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.uuid.Uuid
 
 enum class AutoCompactionThresholdMode {
@@ -124,18 +143,24 @@ private fun decodeProvidersTolerant(raw: String): List<ProviderSetting> {
 private fun dropDeniedGeminiOAuthModels(models: List<Model>): List<Model> =
     models.distinctBy { model -> model.id }.filterNot { model -> model.modelId in DENIED_MODEL_IDS }
 
-private val Context.settingsStore by preferencesDataStore(
-    name = "settings",
-    produceMigrations = { context ->
-        listOf(
-            PreferenceStoreV1Migration(),
-            PreferenceStoreV2Migration(),
-            PreferenceStoreV3Migration(),
-            PreferenceStoreV4Migration(),
-            PreferenceStoreV5Migration(),
-        )
-    }
+private const val SETTINGS_STORE_NAME = "settings"
+
+private fun settingsMigrations(): List<DataMigration<Preferences>> = listOf(
+    PreferenceStoreV1Migration(),
+    PreferenceStoreV2Migration(),
+    PreferenceStoreV3Migration(),
+    PreferenceStoreV4Migration(),
+    PreferenceStoreV5Migration(),
 )
+
+private val Context.settingsStore by preferencesDataStore(
+    name = SETTINGS_STORE_NAME,
+    produceMigrations = { settingsMigrations() },
+)
+
+/** Delay before reading the settings file again after a failure: 1 s, doubling up to 30 s. */
+internal fun settingsReadRetryDelayMs(attempt: Long): Long =
+    (1_000L shl attempt.coerceIn(0L, 5L).toInt()).coerceAtMost(30_000L)
 
 class SettingsStore internal constructor(
     private val dataStore: DataStore<Preferences>?,
@@ -209,6 +234,8 @@ class SettingsStore internal constructor(
         // Names of bundled skills the user explicitly deleted; the seed pass skips these
         // (see Settings.deletedBundledSkills). Missing key -> emptySet(), no migration.
         val DELETED_BUNDLED_SKILLS = stringPreferencesKey("deleted_bundled_skills")
+        // Bundled default-on skills already auto-seeded once (see Settings.autoEnabledDefaultSkills).
+        val AUTO_ENABLED_DEFAULT_SKILLS = stringPreferencesKey("auto_enabled_default_skills")
 
         // 助手
         val SELECT_ASSISTANT = stringPreferencesKey("select_assistant")
@@ -272,6 +299,9 @@ class SettingsStore internal constructor(
         // 赞助提醒
         val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
 
+        // 初始工具暴露：key 不存在或损坏表示使用默认集合(null)；"[]" 表示显式空集合
+        val INITIAL_EXPOSED_TOOLS = stringPreferencesKey("initial_exposed_tools")
+
         // Bot 单主会话架构配置
         val BOT_MODE_MIGRATED = booleanPreferencesKey("bot_mode_migrated")
         val BOT_NAME = stringPreferencesKey("bot_name")
@@ -281,10 +311,92 @@ class SettingsStore internal constructor(
         val TELEGRAM_UNIFIED_MAIN_THREAD = booleanPreferencesKey("telegram_unified_main_thread")
         val CRON_PROACTIVE_BRIEFING_ONLY = booleanPreferencesKey("cron_proactive_briefing_only")
 
+        /** Core fields every serialized Settings backup (current or legacy) contains. Used
+         *  to reject empty/dummy documents now that `init` is carried as a verifiable JSON
+         *  field as well. */
+        private val REQUIRED_BACKUP_SETTINGS_FIELDS = setOf("providers", "assistants")
+
+        /**
+         * Validates a settings.json backup payload and decodes it. Rejects non-objects,
+         * missing required fields (e.g. `{}`), explicit uninitialized markers
+         * (`{"init":true}`) and legacy serialized `Settings.dummy()` documents.
+         */
+        internal fun parseValidatedRestoreSettings(json: Json, settingsJson: String): Settings {
+            val root = runCatching { json.parseToJsonElement(settingsJson) }.getOrNull() as? JsonObject
+                ?: throw IllegalArgumentException("Backup settings.json is not a valid settings object")
+            root["init"]?.let { initElement ->
+                val explicitFalse = initElement is JsonPrimitive &&
+                    !initElement.isString &&
+                    initElement.content == "false"
+                require(explicitFalse) { "Backup contains uninitialized settings" }
+            }
+            val missing = REQUIRED_BACKUP_SETTINGS_FIELDS.filterNot { it in root }
+            require(missing.isEmpty()) {
+                "Backup contains uninitialized settings (missing required fields: ${missing.joinToString()})"
+            }
+            val settings = json.decodeFromString<Settings>(settingsJson)
+            require(!settings.init) { "Backup contains uninitialized settings" }
+            return settings
+        }
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
-            persistSettings(context.settingsStore, settings.normalizeForRestore())
+            restoreInto(
+                dataStore = context.settingsStore,
+                settingsFile = context.preferencesDataStoreFile(SETTINGS_STORE_NAME),
+                // Next to the failed restores, so it is purged with them after the same retention.
+                corruptedOriginalsDir = File(context.noBackupFilesDir, "backup-restore/failed-settings-${Uuid.random()}"),
+                settings = settings.normalizeForRestore(),
+            )
+        }
+
+        /**
+         * A normal write reads the old file first, which a corrupted one can never pass. The new
+         * file is then built next to it by a separate store and moved over it atomically; the
+         * failed read left nothing cached in [dataStore], so its next read sees the new file.
+         * The original is kept in [corruptedOriginalsDir], and until the final move it is untouched.
+         */
+        internal suspend fun restoreInto(
+            dataStore: DataStore<Preferences>,
+            settingsFile: File,
+            corruptedOriginalsDir: File,
+            settings: Settings,
+        ) {
+            try {
+                persistSettings(dataStore, settings)
+                return
+            } catch (e: CorruptionException) {
+                runCatching { Log.w(TAG, "Settings file is corrupted; replacing it with the restored backup", e) }
+            }
+            withContext(Dispatchers.IO) {
+                check(corruptedOriginalsDir.isDirectory || corruptedOriginalsDir.mkdirs()) {
+                    "Cannot keep the corrupted settings file"
+                }
+                settingsFile.copyTo(File(corruptedOriginalsDir, settingsFile.name))
+                val replacement = File(settingsFile.parentFile, "restore-${Uuid.random()}.preferences_pb")
+                try {
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    try {
+                        persistSettings(
+                            PreferenceDataStoreFactory.create(
+                                migrations = settingsMigrations(),
+                                scope = scope,
+                                produceFile = { replacement },
+                            ),
+                            settings,
+                        )
+                    } finally {
+                        withContext(NonCancellable) { scope.coroutineContext.job.cancelAndJoin() }
+                    }
+                    Files.move(
+                        replacement.toPath(), settingsFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } finally {
+                    replacement.delete()
+                }
+            }
         }
 
         private suspend fun persistSettings(dataStore: DataStore<Preferences>, settings: Settings) {
@@ -347,6 +459,7 @@ class SettingsStore internal constructor(
                 settings.deletedBuiltInProviderIds.map { it.toString() }.toSet()
             )
             preferences[DELETED_BUNDLED_SKILLS] = JsonInstant.encodeToString(settings.deletedBundledSkills)
+            preferences[AUTO_ENABLED_DEFAULT_SKILLS] = JsonInstant.encodeToString(settings.autoEnabledDefaultSkills)
 
             preferences[ASSISTANTS] = JsonInstant.encodeToString(settings.assistants)
             preferences[SELECT_ASSISTANT] = settings.assistantId.toString()
@@ -391,6 +504,9 @@ class SettingsStore internal constructor(
             preferences[BACKUP_REMINDER_CONFIG] = JsonInstant.encodeToString(settings.backupReminderConfig)
             preferences[LAUNCH_COUNT] = settings.launchCount
             preferences[SPONSOR_ALERT_DISMISSED_AT] = settings.sponsorAlertDismissedAt
+            settings.initialExposedTools?.let { tools ->
+                preferences[INITIAL_EXPOSED_TOOLS] = JsonInstant.encodeToString(tools)
+            } ?: preferences.remove(INITIAL_EXPOSED_TOOLS)
             preferences[BOT_MODE_MIGRATED] = settings.botModeMigrated
             preferences[BOT_NAME] = settings.botName
             preferences[BOT_SOUL_PROMPT] = settings.botSoulPrompt
@@ -473,6 +589,12 @@ class SettingsStore internal constructor(
                 deletedBundledSkills = preferences[DELETED_BUNDLED_SKILLS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }.getOrElse {
                         Log.w(TAG, "Failed to decode deletedBundledSkills, using default", it)
+                        emptySet()
+                    }
+                } ?: emptySet(),
+                autoEnabledDefaultSkills = preferences[AUTO_ENABLED_DEFAULT_SKILLS]?.let { raw ->
+                    runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }.getOrElse { error ->
+                        runCatching { Log.w(TAG, "Failed to decode autoEnabledDefaultSkills, using default", error) }
                         emptySet()
                     }
                 } ?: emptySet(),
@@ -593,6 +715,15 @@ class SettingsStore internal constructor(
                 } ?: BackupReminderConfig(),
                 launchCount = preferences[LAUNCH_COUNT] ?: 0,
                 sponsorAlertDismissedAt = preferences[SPONSOR_ALERT_DISMISSED_AT] ?: 0,
+                initialExposedTools = preferences[INITIAL_EXPOSED_TOOLS]?.let { raw ->
+                    runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }
+                        .onFailure { error ->
+                            runCatching {
+                                Log.w(TAG, "Failed to decode initialExposedTools, using default", error)
+                            }
+                        }
+                        .getOrNull()
+                },
                 botModeMigrated = preferences[BOT_MODE_MIGRATED] == true,
                 botName = preferences[BOT_NAME]?.takeIf { it.isNotBlank() } ?: "Rikka Bot",
                 botSoulPrompt = preferences[BOT_SOUL_PROMPT] ?: "",
@@ -719,18 +850,28 @@ class SettingsStore internal constructor(
         ).withChatReasoning(importLegacy = preferences[MODEL_REASONING_LEVELS] == null)
     }
 
-    val settingsFlowRaw = settingsFlowRawOverride ?: dataStore!!.data
-        .map { preferences -> decodeNormalizedSettings(preferences) }
-        .catch { exception ->
-            if (exception is IOException) {
-                // Never synthesize a non-dummy default Settings on read failure — otherwise a
-                // subsequent write could overwrite real persisted data on disk with defaults.
-                Log.e(TAG, "Failed to read settings DataStore; keeping dummy sentinel", exception)
-                emit(Settings.dummy())
-            } else {
-                throw exception
-            }
-        }
+    val settingsFlowRaw = settingsFlowRawOverride ?: flow {
+        // Never read the old preferences file while a pending backup restore is installing
+        // a replacement (the restore writes DataStore before this gate opens).
+        AppStartupGate.awaitReady()
+        var loaded = false
+        emitAll(
+            dataStore!!.data
+                .map { preferences -> decodeNormalizedSettings(preferences) }
+                .onEach { loaded = true }
+                .retryWhen { exception, attempt ->
+                    if (exception !is IOException) return@retryWhen false
+                    // Never synthesize a non-dummy default Settings on read failure — otherwise a
+                    // subsequent write could overwrite real persisted data on disk with defaults.
+                    runCatching {
+                        Log.e(TAG, "Failed to read settings DataStore; retrying", exception)
+                    }
+                    if (!loaded) emit(Settings.dummy())
+                    delay(settingsReadRetryDelayMs(attempt))
+                    true
+                }
+        )
+    }
         .map { settings ->
             // 去重并清理无效引用
             val validMcpServerIds = settings.mcpServers.map { it.id }.toSet()
@@ -841,6 +982,7 @@ class SettingsStore internal constructor(
 
     /** Read the current policy without decoding unrelated settings on each web request/event. */
     internal suspend fun readWebAccess(): WebAccess {
+        AppStartupGate.awaitReady()
         val prefs = dataStore?.data?.first()
         if (prefs != null) {
             return WebAccess(prefs[WEB_SERVER_JWT_ENABLED] == true, prefs[WEB_SERVER_ACCESS_PASSWORD].orEmpty())
@@ -875,6 +1017,7 @@ class SettingsStore internal constructor(
             Log.w(TAG, "Refusing to persist dummy settings")
             return
         }
+        AppStartupGate.awaitReady()
         dataStore!!.edit { preferences ->
             writeAllSettings(preferences, settings)
         }
@@ -887,6 +1030,7 @@ class SettingsStore internal constructor(
 
     suspend fun update(fn: (Settings) -> Settings) {
         transformLock.withLock {
+            AppStartupGate.awaitReady()
             dataStore!!.edit { preferences ->
                 val base = decodeNormalizedSettings(preferences)
                 val updated = fn(base)
@@ -901,6 +1045,7 @@ class SettingsStore internal constructor(
 
     suspend fun updateAssistant(assistantId: Uuid) {
         transformLock.withLock {
+            AppStartupGate.awaitReady()
             dataStore!!.edit { preferences ->
                 preferences[SELECT_ASSISTANT] = assistantId.toString()
             }
@@ -984,7 +1129,7 @@ class SettingsStore internal constructor(
 
 @Serializable
 data class Settings(
-    @Transient
+    /** Runtime cold-start sentinel and a verifiable marker in serialized backups. */
     val init: Boolean = false,
     val dynamicColor: Boolean = true,
     val themeId: String = PresetThemes[0].id,
@@ -1202,6 +1347,7 @@ data class WebDavConfig(
     enum class BackupItem {
         DATABASE,
         FILES,
+        SETTINGS,
     }
 }
 

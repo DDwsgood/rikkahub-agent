@@ -6,6 +6,27 @@ import org.junit.Test
 
 class McpUrlGuardTest {
 
+    @Test fun `headless calls reject internal and ambiguous literal addresses`() {
+        for (host in listOf(
+            "169.254.169.254",
+            "192.168.0.1",
+            "100.64.0.1",
+            "[fc00::1]",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "2130706433",
+            "10.1",
+            "0300.0250.0000.0001",
+            "127.0.0.1.",
+            "[64:ff9b::e000:1]",
+            "[::e000:1]",
+            "224.0.0.1",
+        )) {
+            assertTrue(host, McpUrlGuard.check("https://$host/mcp", headless = true) is McpUrlGuard.Result.Reject)
+        }
+    }
+
     @Test fun `https url accepted in any context`() {
         assertTrue(McpUrlGuard.check("https://example.com/sse", headless = false) is McpUrlGuard.Result.Ok)
         assertTrue(McpUrlGuard.check("https://example.com/sse", headless = true) is McpUrlGuard.Result.Ok)
@@ -76,6 +97,10 @@ class McpUrlGuardTest {
         assertTrue(McpUrlGuard.isLoopback("localhost"))
         assertTrue(McpUrlGuard.isLoopback("127.0.0.1"))
         assertTrue(McpUrlGuard.isLoopback("127.255.255.255"))
+        assertTrue(McpUrlGuard.isLoopback("127.1"))
+        assertTrue(McpUrlGuard.isLoopback("2130706433"))
+        assertTrue(McpUrlGuard.isLoopback("0177.0.0.1"))
+        assertTrue(McpUrlGuard.isLoopback("0x7f000001"))
         assertTrue(McpUrlGuard.isLoopback("::1"))
     }
 
@@ -124,5 +149,40 @@ class McpUrlGuardTest {
                 r is McpUrlGuard.Result.Reject,
             )
         }
+    }
+
+    @Test fun `metadata and non-loopback private targets are rejected even interactively`() {
+        for (url in listOf(
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.20/mcp",
+            "http://10.0.0.5/mcp",
+            "http://100.64.0.1/mcp",
+            "http://[fc00::1]/mcp",
+            "http://0x7f000001/mcp",
+            "http://[fe80::1%25eth0]/mcp",
+            "http://[64:ff9b::e000:1]/mcp",
+            "http://[::e000:1]/mcp",
+            "http://224.0.0.1/mcp",
+        )) {
+            val r = McpUrlGuard.check(url, headless = false)
+            assertTrue("expected reject for $url interactive", r is McpUrlGuard.Result.Reject)
+        }
+    }
+
+    @Test fun `loopback remains allowed interactively but metadata is never allowed`() {
+        assertTrue(McpUrlGuard.check("http://127.0.0.1:9000/mcp", headless = false) is McpUrlGuard.Result.Ok)
+        assertTrue(McpUrlGuard.check("http://[::1]:9000/mcp", headless = false) is McpUrlGuard.Result.Ok)
+        assertTrue(McpUrlGuard.check("http://169.254.169.254/latest", headless = false) is McpUrlGuard.Result.Reject)
+    }
+
+    @Test fun `IPv4-compatible IPv6 loopback is recognized and rejected in headless context`() {
+        assertTrue(McpUrlGuard.isLoopback("::7f00:1"))
+        assertTrue(McpUrlGuard.isLoopback("[::7f00:1]"))
+        val headless = McpUrlGuard.check("http://[::7f00:1]:9090/sse", headless = true)
+        assertTrue(headless is McpUrlGuard.Result.Reject)
+        assertEquals("loopback_in_headless_context", (headless as McpUrlGuard.Result.Reject).error)
+        assertTrue(McpUrlGuard.check("http://[::7f00:1]:9090/sse", headless = false) is McpUrlGuard.Result.Ok)
+        // IPv4-compatible private (10.0.0.1 == ::a00:1) is blocked even interactively.
+        assertTrue(McpUrlGuard.check("http://[::a00:1]/mcp", headless = false) is McpUrlGuard.Result.Reject)
     }
 }

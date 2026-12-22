@@ -3,6 +3,8 @@
 package me.rerere.rikkahub.ui.pages.setting
 
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +46,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SecondaryTabRow
@@ -61,7 +64,9 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -94,31 +99,41 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.Download01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.McpServer
 import me.rerere.hugeicons.stroke.MessageBlocked
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.RequestLogRedaction
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.ai.mcp.withOAuthClearedIfEndpointChanged
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.FormItem
 import me.rerere.rikkahub.ui.components.ui.Switch
 import me.rerere.rikkahub.ui.components.ui.SwitchSize
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.EditState
 import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.useEditState
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.extendColors
 import me.rerere.rikkahub.utils.writeClipboardText
+import com.dokar.sonner.ToastType
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 
@@ -126,21 +141,60 @@ import org.koin.compose.koinInject
 fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val mcpConfigs = settings.mcpServers
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val mcpManager = koinInject<McpManager>()
+    val scope = rememberCoroutineScope()
+    val workspaceRepository: WorkspaceRepository = koinInject()
+    val workspaces by workspaceRepository.listFlow()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val defaultWorkspaceId = settings.mainBotAssistant().workspaceId?.toString()
+    val validWorkspaceIds = remember(workspaces) { workspaces.map { it.id }.toSet() }
     val creationState = useEditState<McpServerConfig> { created ->
+        // Servers created from Settings are interactive (loopback allowed if configured).
+        mcpManager.markNextConnectionHeadless(created.id, false)
         vm.updateSettings { latest ->
             latest.copy(mcpServers = latest.mcpServers + created)
         }
     }
     val editState = useEditState<McpServerConfig> { newConfig ->
+        // Saving from Settings is an interactive edit: switch a headless-created connection
+        // back to the interactive egress context, and never carry OAuth credentials over to
+        // a new transport/URL endpoint.
+        mcpManager.markNextConnectionHeadless(newConfig.id, false)
         vm.updateSettings { latest ->
             latest.copy(
                 mcpServers = latest.mcpServers.map { existing ->
-                    if (existing.id == newConfig.id) newConfig else existing
+                    if (existing.id == newConfig.id) {
+                        newConfig.withOAuthClearedIfEndpointChanged(existing)
+                    } else existing
                 }
             )
         }
     }
     var showImportDialog by remember { mutableStateOf(false) }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val payload = pendingExportJson.also { pendingExportJson = null }
+        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val output = context.contentResolver.openOutputStream(uri)
+                ?: error(context.getString(R.string.setting_mcp_page_export_failed))
+            output.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        }.onSuccess {
+            toaster.show(
+                context.getString(R.string.setting_mcp_page_export_done),
+                type = ToastType.Success,
+            )
+        }.onFailure { err ->
+            toaster.show(
+                context.getString(R.string.setting_mcp_page_export_failed_detail, err.message.orEmpty()),
+                type = ToastType.Error,
+            )
+        }
+    }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
         topBar = {
@@ -152,6 +206,21 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                     BackButton()
                 },
                 actions = {
+                    IconButton(
+                        onClick = {
+                            if (mcpConfigs.isEmpty()) {
+                                toaster.show(
+                                    context.getString(R.string.setting_mcp_page_no_mcp_servers_found),
+                                    type = ToastType.Normal,
+                                )
+                            } else {
+                                pendingExportJson = McpJsonImporter().export(mcpConfigs)
+                                exportLauncher.launch("mcp-servers.json")
+                            }
+                        }
+                    ) {
+                        Icon(HugeIcons.Download01, stringResource(R.string.setting_mcp_page_export_title))
+                    }
                     IconButton(
                         onClick = {
                             showImportDialog = true
@@ -174,9 +243,7 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor
     ) { innerPadding ->
-        val mcpManager = koinInject<McpManager>()
         val status by mcpManager.syncingStatus.collectAsStateWithLifecycle()
-        val scope = rememberCoroutineScope()
         val state = rememberPullToRefreshState()
         val loading = status.values.any { it == McpStatus.Connecting || it is McpStatus.Reconnecting }
         val layoutDirection = LocalLayoutDirection.current
@@ -214,6 +281,9 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                                     mcpServers = latest.mcpServers.filter { it.id != targetId }
                                 )
                             }
+                            scope.launch {
+                                runCatching { mcpManager.removeClient(mcpConfig) }
+                            }
                         },
                         modifier = Modifier.animateItem()
                     )
@@ -235,9 +305,17 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
             }
         }
     }
-    McpServerConfigModal(creationState)
+    McpServerConfigModal(
+        state = creationState,
+        existingConfigs = mcpConfigs,
+        workspaces = workspaces,
+        defaultWorkspaceId = defaultWorkspaceId,
+    )
     McpServerConfigModal(
         state = editState,
+        existingConfigs = mcpConfigs,
+        workspaces = workspaces,
+        defaultWorkspaceId = defaultWorkspaceId,
         onDelete = { configToDelete ->
             val targetId = configToDelete.id
             vm.updateSettings { latest ->
@@ -245,20 +323,48 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                     mcpServers = latest.mcpServers.filter { it.id != targetId }
                 )
             }
+            scope.launch {
+                runCatching { mcpManager.removeClient(configToDelete) }
+            }
         },
     )
     if (showImportDialog) {
         McpImportModal(
+            defaultWorkspaceId = defaultWorkspaceId,
+            validWorkspaceIds = validWorkspaceIds,
+            existingNames = mcpConfigs.map { it.commonOptions.name }.toSet(),
             onDismiss = { showImportDialog = false },
-            onImport = { newConfigs ->
-                vm.updateSettings { latest ->
-                    val existingNames = latest.mcpServers.map { it.commonOptions.name }.toSet()
-                    val toAdd = newConfigs.filter {
-                        it.commonOptions.name.isNotBlank() && it.commonOptions.name !in existingNames
+            onImport = { result ->
+                val existingNow = mcpConfigs.map { it.commonOptions.name.trim().lowercase() }.toSet()
+                val seenNow = existingNow.toMutableSet()
+                val addedNow = result.configs.count { seenNow.add(it.commonOptions.name.trim().lowercase()) }
+                if (addedNow > 0) {
+                    vm.updateSettings { latest ->
+                        val existingNames = latest.mcpServers.map { it.commonOptions.name.trim().lowercase() }.toSet()
+                        val seen = existingNames.toMutableSet()
+                        val toAdd = result.configs.filter { seen.add(it.commonOptions.name.trim().lowercase()) }
+                        latest.copy(mcpServers = latest.mcpServers + toAdd)
                     }
-                    latest.copy(mcpServers = latest.mcpServers + toAdd)
                 }
-                showImportDialog = false
+                val added = addedNow
+                val skipped = result.issues.size + (result.configs.size - added)
+                if (added > 0 && skipped > 0) {
+                    toaster.show(
+                        context.getString(R.string.setting_mcp_import_partial, added, skipped),
+                        type = ToastType.Warning,
+                    )
+                } else if (added > 0) {
+                    toaster.show(
+                        context.getString(R.string.setting_mcp_import_success, added),
+                        type = ToastType.Success,
+                    )
+                } else {
+                    toaster.show(
+                        context.getString(R.string.setting_mcp_page_import_no_valid_config),
+                        type = ToastType.Error,
+                    )
+                }
+                if (added > 0) showImportDialog = false
             }
         )
     }
@@ -278,6 +384,13 @@ private fun McpServerItem(
     val scope = rememberCoroutineScope()
     var menuExpanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(dismissBoxState.currentValue) {
+        if (dismissBoxState.currentValue == androidx.compose.material3.SwipeToDismissBoxValue.EndToStart) {
+            showDeleteConfirm = true
+            dismissBoxState.reset()
+        }
+    }
 
     if (showDeleteConfirm) {
         AlertDialog(
@@ -314,7 +427,9 @@ private fun McpServerItem(
 
     errorDetail?.let { error ->
         val context = LocalContext.current
-        val fullText = error.detail ?: error.message
+        val fullText = remember(error) {
+            RequestLogRedaction.redactText(error.detail ?: error.message)
+        }
         AlertDialog(
             onDismissRequest = { errorDetail = null },
             title = { Text(item.commonOptions.name.ifBlank { "MCP" }) },
@@ -363,7 +478,8 @@ private fun McpServerItem(
                 }
                 FilledTonalIconButton(
                     onClick = {
-                        onDelete()
+                        showDeleteConfirm = true
+                        scope.launch { dismissBoxState.reset() }
                     }
                 ) {
                     Icon(HugeIcons.Delete01, stringResource(R.string.delete))
@@ -474,6 +590,13 @@ private fun McpServerItem(
                             Text(stringResource(R.string.setting_mcp_oauth_cancel))
                         }
                     }
+                    if (status == McpStatus.WaitingForWorkspace) {
+                        Text(
+                            text = stringResource(R.string.setting_mcp_page_waiting_workspace),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 Box {
@@ -493,6 +616,16 @@ private fun McpServerItem(
                             onClick = {
                                 menuExpanded = false
                                 onEdit(item)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.setting_mcp_page_reconnect)) },
+                            leadingIcon = { Icon(HugeIcons.Refresh01, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                scope.launch {
+                                    runCatching { mcpManager.forceResync(item.id) }
+                                }
                             },
                         )
                         DropdownMenuItem(
@@ -523,12 +656,35 @@ private fun McpServerItem(
 @Composable
 private fun McpServerConfigModal(
     state: EditState<McpServerConfig>,
+    existingConfigs: List<McpServerConfig>,
+    workspaces: List<WorkspaceEntity>,
+    defaultWorkspaceId: String?,
     onDelete: ((McpServerConfig) -> Unit)? = null,
 ) {
     state.EditStateContent { config, updateValue ->
         val pagerState = rememberPagerState { 2 }
         val scope = rememberCoroutineScope()
         var showDeleteConfirm by remember { mutableStateOf(false) }
+        // Raw stdio env rows are kept outside the persisted Map so duplicates and
+        // trim-only collisions stay visible to validation until save succeeds.
+        var envDraft by remember(config.id) {
+            mutableStateOf(
+                (config as? McpServerConfig.StdioTransportServer)
+                    ?.env
+                    ?.entries
+                    ?.map { it.key to it.value }
+                    .orEmpty()
+            )
+        }
+
+        LaunchedEffect(config.id) {
+            if (config is McpServerConfig.StdioTransportServer &&
+                config.workspaceId.isBlank() &&
+                !defaultWorkspaceId.isNullOrBlank()
+            ) {
+                updateValue(config.copy(workspaceId = defaultWorkspaceId))
+            }
+        }
 
         if (showDeleteConfirm && onDelete != null) {
             AlertDialog(
@@ -613,7 +769,11 @@ private fun McpServerConfigModal(
                         0 -> {
                             McpCommonOptionsConfigure(
                                 config = config,
-                                update = updateValue
+                                update = updateValue,
+                                workspaces = workspaces,
+                                defaultWorkspaceId = defaultWorkspaceId,
+                                envDraft = envDraft,
+                                onEnvDraftChange = { envDraft = it },
                             )
                         }
 
@@ -625,14 +785,35 @@ private fun McpServerConfigModal(
                         }
                     }
                 }
+                val trimmedName = config.commonOptions.name.trim()
+                val duplicateName = existingConfigs.any {
+                    it.id != config.id &&
+                        it.commonOptions.name.trim().equals(trimmedName, ignoreCase = true)
+                }
+                val headerError = validateMcpHeaderEntries(config.commonOptions.headers)
+                val stdioEnvError = (config as? McpServerConfig.StdioTransportServer)
+                    ?.let { validateMcpEnvDraft(envDraft) }
+                val workspaceValid = when (val c = config) {
+                    is McpServerConfig.StdioTransportServer ->
+                        c.workspaceId.isNotBlank() && workspaces.any { it.id == c.workspaceId }
+                    else -> true
+                }
                 // stdio 配置除名称外还要求 workspace + command 非空, 与 mcp_add/mcp_update
                 // 的 validateStdioFields 保持一致, 不允许保存无法启动的配置
-                val canSave = config.commonOptions.name.isNotBlank() &&
-                    isValidMcpName(config.commonOptions.name) &&
+                val canSave = trimmedName.isNotBlank() &&
+                    isValidMcpName(trimmedName) &&
+                    !duplicateName &&
+                    headerError == null &&
+                    stdioEnvError == null &&
                     when (config) {
                         is McpServerConfig.StdioTransportServer ->
-                            config.workspaceId.isNotBlank() && config.command.isNotBlank()
-                        else -> true
+                            workspaceValid &&
+                                config.command.isNotBlank() &&
+                                !containsMcpControlChar(config.command, allowTab = false) &&
+                                config.args.none { containsMcpControlChar(it, allowTab = false) } &&
+                                !containsMcpControlChar(config.cwd, allowTab = false)
+                        is McpServerConfig.SseTransportServer -> isValidMcpHttpUrl(config.url)
+                        is McpServerConfig.StreamableHTTPServer -> isValidMcpHttpUrl(config.url)
                     }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -657,7 +838,23 @@ private fun McpServerConfigModal(
                     }
                     TextButton(
                         onClick = {
-                            if (canSave) state.confirm()
+                            if (!canSave) return@TextButton
+                            val normalizedName = trimmedName
+                            val normalizedHeaders = config.commonOptions.headers.map { (k, v) ->
+                                k.trim() to v
+                            }
+                            val normalizedEnv = if (config is McpServerConfig.StdioTransportServer) {
+                                buildMcpEnvMap(envDraft) ?: return@TextButton
+                            } else null
+                            val normalizedConfig = config
+                                .withCommonOptions(config.commonOptions.copy(name = normalizedName, headers = normalizedHeaders))
+                                .let { c ->
+                                    if (c is McpServerConfig.StdioTransportServer) {
+                                        c.copy(env = normalizedEnv ?: c.env)
+                                    } else c
+                                }
+                            updateValue(normalizedConfig)
+                            state.confirm()
                         },
                         enabled = canSave,
                     ) {
@@ -669,10 +866,20 @@ private fun McpServerConfigModal(
     }
 }
 
+private fun McpServerConfig.withCommonOptions(options: McpCommonOptions): McpServerConfig = when (this) {
+    is McpServerConfig.SseTransportServer -> copy(commonOptions = options)
+    is McpServerConfig.StreamableHTTPServer -> copy(commonOptions = options)
+    is McpServerConfig.StdioTransportServer -> copy(commonOptions = options)
+}
+
 @Composable
 private fun McpCommonOptionsConfigure(
     config: McpServerConfig,
-    update: (McpServerConfig) -> Unit
+    update: (McpServerConfig) -> Unit,
+    workspaces: List<WorkspaceEntity>,
+    defaultWorkspaceId: String?,
+    envDraft: List<Pair<String, String>>,
+    onEnvDraftChange: (List<Pair<String, String>>) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -701,21 +908,7 @@ private fun McpCommonOptionsConfigure(
                 Switch(
                     checked = config.commonOptions.enable,
                     onCheckedChange = { enabled ->
-                        update(
-                            when (config) {
-                                is McpServerConfig.SseTransportServer -> config.copy(
-                                    commonOptions = config.commonOptions.copy(enable = enabled)
-                                )
-
-                                is McpServerConfig.StreamableHTTPServer -> config.copy(
-                                    commonOptions = config.commonOptions.copy(enable = enabled)
-                                )
-
-                                is McpServerConfig.StdioTransportServer -> config.copy(
-                                    commonOptions = config.commonOptions.copy(enable = enabled)
-                                )
-                            }
-                        )
+                        update(config.withCommonOptions(config.commonOptions.copy(enable = enabled)))
                     }
                 )
             }
@@ -732,25 +925,11 @@ private fun McpCommonOptionsConfigure(
                 Text(stringResource(R.string.setting_mcp_page_name_desc))
             }
         ) {
-            val nameInvalid = !isValidMcpName(config.commonOptions.name)
+            val nameInvalid = config.commonOptions.name.isNotEmpty() && !isValidMcpName(config.commonOptions.name.trim())
             OutlinedTextField(
                 value = config.commonOptions.name,
                 onValueChange = { name ->
-                    update(
-                        when (config) {
-                            is McpServerConfig.SseTransportServer -> config.copy(
-                                commonOptions = config.commonOptions.copy(name = name)
-                            )
-
-                            is McpServerConfig.StreamableHTTPServer -> config.copy(
-                                commonOptions = config.commonOptions.copy(name = name)
-                            )
-
-                            is McpServerConfig.StdioTransportServer -> config.copy(
-                                commonOptions = config.commonOptions.copy(name = name)
-                            )
-                        }
-                    )
+                    update(config.withCommonOptions(config.commonOptions.copy(name = name)))
                 },
                 label = { Text(stringResource(R.string.setting_mcp_page_name)) },
                 modifier = Modifier.fillMaxWidth(),
@@ -792,10 +971,12 @@ private fun McpCommonOptionsConfigure(
                         shape = SegmentedButtonDefaults.itemShape(index, transportTypes.size),
                         onClick = {
                             if (index != currentTypeIndex) {
+                                // Changing transport invalidates any OAuth credentials tied to the old endpoint.
+                                val commonOptions = config.commonOptions.copy(oauth = null)
                                 val newConfig = when (index) {
                                     0 -> McpServerConfig.StreamableHTTPServer(
                                         id = config.id,
-                                        commonOptions = config.commonOptions,
+                                        commonOptions = commonOptions,
                                         url = when (config) {
                                             is McpServerConfig.SseTransportServer -> config.url
                                             is McpServerConfig.StreamableHTTPServer -> config.url
@@ -805,7 +986,7 @@ private fun McpCommonOptionsConfigure(
 
                                     1 -> McpServerConfig.SseTransportServer(
                                         id = config.id,
-                                        commonOptions = config.commonOptions,
+                                        commonOptions = commonOptions,
                                         url = when (config) {
                                             is McpServerConfig.SseTransportServer -> config.url
                                             is McpServerConfig.StreamableHTTPServer -> config.url
@@ -815,7 +996,8 @@ private fun McpCommonOptionsConfigure(
 
                                     2 -> McpServerConfig.StdioTransportServer(
                                         id = config.id,
-                                        commonOptions = config.commonOptions,
+                                        commonOptions = commonOptions,
+                                        workspaceId = defaultWorkspaceId.orEmpty(),
                                     )
 
                                     else -> config
@@ -838,6 +1020,10 @@ private fun McpCommonOptionsConfigure(
             StdioConfigure(
                 config = config,
                 update = update,
+                workspaces = workspaces,
+                defaultWorkspaceId = defaultWorkspaceId,
+                envDraft = envDraft,
+                onEnvDraftChange = onEnvDraftChange,
             )
         } else {
             FormItem(
@@ -871,6 +1057,30 @@ private fun McpCommonOptionsConfigure(
                     },
                     label = { Text(stringResource(R.string.setting_mcp_page_url_label)) },
                     modifier = Modifier.fillMaxWidth(),
+                    isError = (when (config) {
+                        is McpServerConfig.SseTransportServer -> config.url
+                        is McpServerConfig.StreamableHTTPServer -> config.url
+                        is McpServerConfig.StdioTransportServer -> ""
+                    }).isNotBlank() && !isValidMcpHttpUrl(
+                        when (config) {
+                            is McpServerConfig.SseTransportServer -> config.url
+                            is McpServerConfig.StreamableHTTPServer -> config.url
+                            is McpServerConfig.StdioTransportServer -> ""
+                        }
+                    ),
+                    supportingText = {
+                        val url = when (config) {
+                            is McpServerConfig.SseTransportServer -> config.url
+                            is McpServerConfig.StreamableHTTPServer -> config.url
+                            is McpServerConfig.StdioTransportServer -> ""
+                        }
+                        if (url.isNotBlank() && !isValidMcpHttpUrl(url)) {
+                            Text(
+                                stringResource(R.string.setting_mcp_page_url_invalid),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    },
                     placeholder = {
                         Text(
                             when (config) {
@@ -898,129 +1108,87 @@ private fun McpCommonOptionsConfigure(
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                config.commonOptions.headers.forEachIndexed { index, header ->
-                    var headerName by remember(header.first) { mutableStateOf(header.first) }
-                    var headerValue by remember(header.second) { mutableStateOf(header.second) }
-                    var headerValueVisible by rememberSaveable { mutableStateOf(false) }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            OutlinedTextField(
-                                value = headerName,
-                                onValueChange = {
-                                    headerName = it
-                                    val updatedHeaders =
-                                        config.commonOptions.headers.toMutableList()
-                                    updatedHeaders[index] =
-                                        it.trim() to updatedHeaders[index].second
-                                    update(
-                                        when (config) {
-                                            is McpServerConfig.SseTransportServer -> config.copy(
-                                                commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                            )
-
-                                            is McpServerConfig.StreamableHTTPServer -> config.copy(
-                                                commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                            )
-
-                                            is McpServerConfig.StdioTransportServer -> config.copy(
-                                                commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                            )
-                                        }
-                                    )
-                                },
-                                label = { Text(stringResource(R.string.setting_mcp_page_header_name)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                placeholder = { Text(stringResource(R.string.setting_mcp_page_header_name_placeholder)) }
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            OutlinedTextField(
-                                value = headerValue,
-                                onValueChange = {
-                                    headerValue = it
-                                    val updatedHeaders =
-                                        config.commonOptions.headers.toMutableList()
-                                    updatedHeaders[index] = updatedHeaders[index].first to it.trim()
-                                    update(
-                                        when (config) {
-                                            is McpServerConfig.SseTransportServer -> config.copy(
-                                                commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                            )
-
-                                            is McpServerConfig.StreamableHTTPServer -> config.copy(
-                                                commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                            )
-
-                                            is McpServerConfig.StdioTransportServer -> config.copy(
-                                                commonOptions = config.commonOptions.copy(headers = updatedHeaders)
+                var headersDraft by remember(config.id) {
+                    mutableStateOf(config.commonOptions.headers)
+                }
+                val headerError = validateMcpHeaderEntries(headersDraft)
+                fun setHeaders(next: List<Pair<String, String>>) {
+                    headersDraft = next
+                    update(config.withCommonOptions(config.commonOptions.copy(headers = next)))
+                }
+                headersDraft.forEachIndexed { index, header ->
+                    key(index) {
+                        var headerValueVisible by rememberSaveable(config.id, index) { mutableStateOf(false) }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                OutlinedTextField(
+                                    value = header.first,
+                                    onValueChange = { newName ->
+                                        val updated = headersDraft.toMutableList()
+                                        updated[index] = newName to updated[index].second
+                                        setHeaders(updated)
+                                    },
+                                    label = { Text(stringResource(R.string.setting_mcp_page_header_name)) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    isError = headerError != null,
+                                    placeholder = { Text(stringResource(R.string.setting_mcp_page_header_name_placeholder)) }
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = header.second,
+                                    onValueChange = { newValue ->
+                                        val updated = headersDraft.toMutableList()
+                                        updated[index] = updated[index].first to newValue
+                                        setHeaders(updated)
+                                    },
+                                    label = { Text(stringResource(R.string.setting_mcp_page_header_value)) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    visualTransformation = if (headerValueVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { headerValueVisible = !headerValueVisible }) {
+                                            Icon(
+                                                if (headerValueVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                                contentDescription = stringResource(if (headerValueVisible) R.string.accessibility_hide_password else R.string.accessibility_show_password)
                                             )
                                         }
-                                    )
-                                },
-                                label = { Text(stringResource(R.string.setting_mcp_page_header_value)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                visualTransformation = if (headerValueVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                trailingIcon = {
-                                    IconButton(onClick = { headerValueVisible = !headerValueVisible }) {
-                                        Icon(
-                                            if (headerValueVisible) HugeIcons.ViewOff else HugeIcons.View,
-                                            contentDescription = stringResource(if (headerValueVisible) R.string.accessibility_hide_password else R.string.accessibility_show_password)
-                                        )
-                                    }
-                                },
-                                placeholder = { Text(stringResource(R.string.setting_mcp_page_header_value_placeholder)) }
-                            )
-                        }
-                        IconButton(onClick = {
-                            val updatedHeaders = config.commonOptions.headers.toMutableList()
-                            updatedHeaders.removeAt(index)
-                            update(
-                                when (config) {
-                                    is McpServerConfig.SseTransportServer -> config.copy(
-                                        commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                    )
-
-                                    is McpServerConfig.StreamableHTTPServer -> config.copy(
-                                        commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                    )
-
-                                    is McpServerConfig.StdioTransportServer -> config.copy(
-                                        commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                    )
-                                }
-                            )
-                        }) {
-                            Icon(
-                                HugeIcons.Delete01,
-                                contentDescription = stringResource(R.string.setting_mcp_page_delete_header)
-                            )
+                                    },
+                                    placeholder = { Text(stringResource(R.string.setting_mcp_page_header_value_placeholder)) }
+                                )
+                            }
+                            IconButton(onClick = {
+                                val updated = headersDraft.toMutableList()
+                                updated.removeAt(index)
+                                setHeaders(updated)
+                            }) {
+                                Icon(
+                                    HugeIcons.Delete01,
+                                    contentDescription = stringResource(R.string.setting_mcp_page_delete_header)
+                                )
+                            }
                         }
                     }
                 }
+                if (headerError != null) {
+                    Text(
+                        text = stringResource(
+                            when (headerError) {
+                                McpValueError.BlankKey -> R.string.setting_mcp_editor_key_blank
+                                McpValueError.DuplicateKey -> R.string.setting_mcp_editor_key_duplicate
+                                McpValueError.InvalidHeaderName -> R.string.setting_mcp_editor_header_invalid
+                                McpValueError.ControlCharacter -> R.string.setting_mcp_editor_control_char
+                                McpValueError.TooManyEntries -> R.string.setting_mcp_editor_too_many
+                            }
+                        ),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
 
                 Button(
-                    onClick = {
-                        val updatedHeaders = config.commonOptions.headers.toMutableList()
-                        updatedHeaders.add("" to "")
-                        update(
-                            when (config) {
-                                is McpServerConfig.SseTransportServer -> config.copy(
-                                    commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                )
-
-                                is McpServerConfig.StreamableHTTPServer -> config.copy(
-                                    commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                )
-
-                                is McpServerConfig.StdioTransportServer -> config.copy(
-                                    commonOptions = config.commonOptions.copy(headers = updatedHeaders)
-                                )
-                            }
-                        )
-                    },
+                    onClick = { setHeaders(headersDraft + ("" to "")) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
@@ -1039,11 +1207,15 @@ private fun McpCommonOptionsConfigure(
 private fun StdioConfigure(
     config: McpServerConfig.StdioTransportServer,
     update: (McpServerConfig) -> Unit,
+    workspaces: List<WorkspaceEntity>,
+    defaultWorkspaceId: String?,
+    envDraft: List<Pair<String, String>>,
+    onEnvDraftChange: (List<Pair<String, String>>) -> Unit,
 ) {
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // workspace 输入
+        // workspace 选择器
         FormItem(
             label = {
                 Text(stringResource(R.string.setting_mcp_page_stdio_workspace))
@@ -1052,17 +1224,70 @@ private fun StdioConfigure(
                 Text(stringResource(R.string.setting_mcp_page_stdio_workspace_desc))
             }
         ) {
-            OutlinedTextField(
-                value = config.workspaceId,
-                onValueChange = { workspaceId ->
-                    update(config.copy(workspaceId = workspaceId.trim()))
-                },
-                label = { Text(stringResource(R.string.setting_mcp_page_stdio_workspace)) },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = {
-                    Text(stringResource(R.string.setting_mcp_page_stdio_workspace_placeholder))
+            var workspaceMenuExpanded by remember { mutableStateOf(false) }
+            val selectedWorkspace = workspaces.firstOrNull { it.id == config.workspaceId }
+            val workspaceError = config.workspaceId.isNotBlank() && selectedWorkspace == null
+            Box {
+                OutlinedButton(
+                    onClick = { workspaceMenuExpanded = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = selectedWorkspace?.let { "${it.name} (${it.id.take(8)})" }
+                            ?: config.workspaceId.ifBlank {
+                                stringResource(R.string.setting_mcp_page_stdio_workspace_placeholder)
+                            },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(HugeIcons.ArrowDown01, contentDescription = null)
                 }
-            )
+                DropdownMenu(
+                    expanded = workspaceMenuExpanded,
+                    onDismissRequest = { workspaceMenuExpanded = false },
+                ) {
+                    workspaces.forEach { ws ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(ws.name)
+                                    Text(
+                                        text = ws.id,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
+                            onClick = {
+                                workspaceMenuExpanded = false
+                                update(config.copy(workspaceId = ws.id))
+                            },
+                        )
+                    }
+                }
+            }
+            if (workspaces.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.setting_mcp_page_stdio_workspace_empty),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (workspaceError) {
+                Text(
+                    text = stringResource(R.string.setting_mcp_page_stdio_workspace_invalid),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (!defaultWorkspaceId.isNullOrBlank() && config.workspaceId != defaultWorkspaceId) {
+                TextButton(
+                    onClick = { update(config.copy(workspaceId = defaultWorkspaceId)) },
+                ) {
+                    Text(stringResource(R.string.setting_mcp_page_stdio_workspace_use_bot))
+                }
+            }
         }
 
         HorizontalDivider()
@@ -1083,6 +1308,7 @@ private fun StdioConfigure(
                 },
                 label = { Text(stringResource(R.string.setting_mcp_page_stdio_command)) },
                 modifier = Modifier.fillMaxWidth(),
+                isError = containsMcpControlChar(config.command, allowTab = false),
                 // command 是单个可执行文件, 脚本路径应放 args
                 placeholder = { Text(stringResource(R.string.setting_mcp_page_stdio_command_placeholder)) }
             )
@@ -1129,10 +1355,11 @@ private fun StdioConfigure(
             OutlinedTextField(
                 value = config.cwd,
                 onValueChange = { cwd ->
-                    update(config.copy(cwd = cwd.trim()))
+                    update(config.copy(cwd = cwd))
                 },
                 label = { Text(stringResource(R.string.setting_mcp_page_stdio_cwd)) },
                 modifier = Modifier.fillMaxWidth(),
+                isError = containsMcpControlChar(config.cwd, allowTab = false),
                 // cwd 是相对 workspace 文件目录的路径 (契约), 不是 rootfs 绝对路径
                 placeholder = { Text(stringResource(R.string.setting_mcp_page_stdio_cwd_placeholder)) }
             )
@@ -1152,69 +1379,78 @@ private fun StdioConfigure(
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val envList = config.env.entries.map { it.key to it.value }.toMutableList()
-                envList.forEachIndexed { index, (key, value) ->
-                    var envKey by remember(key) { mutableStateOf(key) }
-                    var envValue by remember(value) { mutableStateOf(value) }
-                    var envValueVisible by rememberSaveable { mutableStateOf(false) }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            OutlinedTextField(
-                                value = envKey,
-                                onValueChange = {
-                                    envKey = it
-                                    val updated = envList.toMutableList()
-                                    updated[index] = it.trim() to updated[index].second
-                                    update(config.copy(env = updated.toMap()))
-                                },
-                                label = { Text(stringResource(R.string.setting_mcp_page_stdio_env_key)) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            OutlinedTextField(
-                                value = envValue,
-                                onValueChange = {
-                                    envValue = it
-                                    val updated = envList.toMutableList()
-                                    updated[index] = updated[index].first to it
-                                    update(config.copy(env = updated.toMap()))
-                                },
-                                label = { Text(stringResource(R.string.setting_mcp_page_stdio_env_value)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                visualTransformation = if (envValueVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                trailingIcon = {
-                                    IconButton(onClick = { envValueVisible = !envValueVisible }) {
-                                        Icon(
-                                            if (envValueVisible) HugeIcons.ViewOff else HugeIcons.View,
-                                            contentDescription = null
-                                        )
+                val envError = validateMcpEnvDraft(envDraft)
+                envDraft.forEachIndexed { index, (key, value) ->
+                    key(index) {
+                        var envValueVisible by rememberSaveable(config.id, index) { mutableStateOf(false) }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                OutlinedTextField(
+                                    value = key,
+                                    onValueChange = { newKey ->
+                                        val updated = envDraft.toMutableList()
+                                        updated[index] = newKey to updated[index].second
+                                        onEnvDraftChange(updated)
+                                    },
+                                    label = { Text(stringResource(R.string.setting_mcp_page_stdio_env_key)) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    isError = envError != null,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = value,
+                                    onValueChange = { newValue ->
+                                        val updated = envDraft.toMutableList()
+                                        updated[index] = updated[index].first to newValue
+                                        onEnvDraftChange(updated)
+                                    },
+                                    label = { Text(stringResource(R.string.setting_mcp_page_stdio_env_value)) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    visualTransformation = if (envValueVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { envValueVisible = !envValueVisible }) {
+                                            Icon(
+                                                if (envValueVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                                contentDescription = null
+                                            )
+                                        }
                                     }
-                                }
-                            )
-                        }
-                        IconButton(onClick = {
-                            val updated = envList.toMutableList()
-                            updated.removeAt(index)
-                            update(config.copy(env = updated.toMap()))
-                        }) {
-                            Icon(
-                                HugeIcons.Delete01,
-                                contentDescription = stringResource(R.string.setting_mcp_page_stdio_delete_env)
-                            )
+                                )
+                            }
+                            IconButton(onClick = {
+                                val updated = envDraft.toMutableList()
+                                updated.removeAt(index)
+                                onEnvDraftChange(updated)
+                            }) {
+                                Icon(
+                                    HugeIcons.Delete01,
+                                    contentDescription = stringResource(R.string.setting_mcp_page_stdio_delete_env)
+                                )
+                            }
                         }
                     }
                 }
+                if (envError != null) {
+                    Text(
+                        text = stringResource(
+                            when (envError) {
+                                McpValueError.BlankKey -> R.string.setting_mcp_editor_key_blank
+                                McpValueError.DuplicateKey -> R.string.setting_mcp_editor_key_duplicate
+                                McpValueError.InvalidHeaderName -> R.string.setting_mcp_editor_header_invalid
+                                McpValueError.ControlCharacter -> R.string.setting_mcp_editor_control_char
+                                McpValueError.TooManyEntries -> R.string.setting_mcp_editor_too_many
+                            }
+                        ),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
 
                 Button(
-                    onClick = {
-                        val updated = config.env.toMutableMap()
-                        updated[""] = ""
-                        update(config.copy(env = updated))
-                    },
+                    onClick = { onEnvDraftChange(envDraft + ("" to "")) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
@@ -1245,7 +1481,7 @@ private fun McpToolsConfigure(
                 Text(stringResource(R.string.setting_mcp_page_tools_unavailable_message))
             }
         }
-        items(config.commonOptions.tools) { tool ->
+        items(config.commonOptions.tools, key = { it.name }) { tool ->
             McpToolCard(
                 tool = tool,
                 onEnableChange = { newVal ->
@@ -1392,91 +1628,36 @@ private fun McpToolCard(
     }
 }
 
-private fun isValidMcpName(name: String): Boolean {
-    return name.isEmpty() || name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
-}
-
-/** 导入解析结果: 合法配置 + 逐项错误 (供 UI 明确提示哪条配置为何被跳过)。 */
-private data class McpImportResult(
-    val configs: List<McpServerConfig>,
-    val errors: List<String>,
-)
-
-private fun parseMcpServersFromJson(context: Context, json: String): McpImportResult {
-    val root = runCatching { Json.parseToJsonElement(json).jsonObject }.getOrElse {
-        return McpImportResult(
-            emptyList(),
-            listOf(context.getString(R.string.setting_mcp_page_import_parse_error, it.message ?: "?")),
-        )
-    }
-    val mcpServers = root["mcpServers"]?.jsonObject
-        ?: return McpImportResult(
-            emptyList(),
-            listOf(context.getString(R.string.setting_mcp_import_missing_servers)),
-        )
-    val configs = mutableListOf<McpServerConfig>()
-    val errors = mutableListOf<String>()
-    for ((name, element) in mcpServers.entries) {
-        val obj = runCatching { element.jsonObject }.getOrElse {
-            errors += context.getString(R.string.setting_mcp_import_entry_not_object, name)
-            continue
-        }
-        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "streamable_http"
-        val headers = obj["headers"]?.jsonObject?.entries?.map { (k, v) ->
-            k to (v.jsonPrimitive.contentOrNull ?: "")
-        } ?: emptyList()
-        val commonOptions = McpCommonOptions(name = name, headers = headers)
-        when (type) {
-            "sse", "streamable_http" -> {
-                // url 只对 HTTP/SSE 传输必填
-                val url = obj["url"]?.jsonPrimitive?.contentOrNull
-                if (url.isNullOrBlank()) {
-                    errors += context.getString(R.string.setting_mcp_import_url_required, name, type)
-                    continue
-                }
-                configs += if (type == "sse") {
-                    McpServerConfig.SseTransportServer(commonOptions = commonOptions, url = url)
-                } else {
-                    McpServerConfig.StreamableHTTPServer(commonOptions = commonOptions, url = url)
-                }
-            }
-            "stdio" -> {
-                // stdio 不要求 url, 要求 workspace_id + command
-                val workspaceId = obj["workspace_id"]?.jsonPrimitive?.contentOrNull ?: ""
-                val command = obj["command"]?.jsonPrimitive?.contentOrNull ?: ""
-                if (workspaceId.isBlank()) {
-                    errors += context.getString(R.string.setting_mcp_import_stdio_workspace_required, name)
-                }
-                if (command.isBlank()) {
-                    errors += context.getString(R.string.setting_mcp_import_stdio_command_required, name)
-                }
-                if (workspaceId.isBlank() || command.isBlank()) continue
-                configs += McpServerConfig.StdioTransportServer(
-                    commonOptions = commonOptions,
-                    workspaceId = workspaceId,
-                    command = command,
-                    args = obj["args"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList(),
-                    cwd = obj["cwd"]?.jsonPrimitive?.contentOrNull ?: "",
-                    env = obj["env"]?.jsonObject?.mapNotNull { (k, v) ->
-                        k to (v.jsonPrimitive.contentOrNull ?: "")
-                    }?.toMap() ?: emptyMap(),
-                )
-            }
-            else -> errors += context.getString(R.string.setting_mcp_import_unsupported_transport, name, type)
-        }
-    }
-    return McpImportResult(configs, errors)
+@Composable
+private fun mcprIssueText(issue: McpImportIssue): String = when (issue) {
+    is McpImportIssue.Parse -> stringResource(R.string.setting_mcp_page_import_parse_error, issue.message)
+    McpImportIssue.MissingServers -> stringResource(R.string.setting_mcp_import_missing_servers)
+    McpImportIssue.NoValidConfig -> stringResource(R.string.setting_mcp_page_import_no_valid_config)
+    is McpImportIssue.EntryNotObject -> stringResource(R.string.setting_mcp_import_entry_not_object, issue.name)
+    is McpImportIssue.InvalidName -> stringResource(R.string.setting_mcp_import_invalid_name, issue.name)
+    is McpImportIssue.DuplicateName -> stringResource(R.string.setting_mcp_import_duplicate_name, issue.name)
+    is McpImportIssue.UnsupportedTransport ->
+        stringResource(R.string.setting_mcp_import_unsupported_transport, issue.name, issue.type)
+    is McpImportIssue.UrlRequired -> stringResource(R.string.setting_mcp_import_url_required, issue.name, issue.type)
+    is McpImportIssue.InvalidUrl -> stringResource(R.string.setting_mcp_import_url_invalid, issue.name, issue.url)
+    is McpImportIssue.WorkspaceRequired -> stringResource(R.string.setting_mcp_import_stdio_workspace_required, issue.name)
+    is McpImportIssue.WorkspaceNotFound ->
+        stringResource(R.string.setting_mcp_import_workspace_not_found, issue.name, issue.workspaceId)
+    is McpImportIssue.CommandRequired -> stringResource(R.string.setting_mcp_import_stdio_command_required, issue.name)
+    is McpImportIssue.InvalidFields -> stringResource(R.string.setting_mcp_import_invalid_fields, issue.name, issue.message)
 }
 
 @Composable
 private fun McpImportModal(
+    defaultWorkspaceId: String?,
+    validWorkspaceIds: Set<String>,
+    existingNames: Set<String>,
     onDismiss: () -> Unit,
-    onImport: (List<McpServerConfig>) -> Unit,
+    onImport: (McpImportParseResult) -> Unit,
 ) {
     var jsonText by remember { mutableStateOf("") }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    val noValidConfigMsg = stringResource(R.string.setting_mcp_page_import_no_valid_config)
-    val context = LocalContext.current
+    var issues by remember { mutableStateOf<List<McpImportIssue>?>(null) }
+    var importable by remember { mutableStateOf<McpImportParseResult?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1500,14 +1681,29 @@ private fun McpImportModal(
                 value = jsonText,
                 onValueChange = {
                     jsonText = it
-                    errorMessage = null
+                    issues = null
+                    importable = null
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 placeholder = { Text("{ \"mcpServers\": { ... } }") },
-                isError = errorMessage != null,
-                supportingText = errorMessage?.let { msg -> { Text(msg, color = MaterialTheme.colorScheme.error) } }
+                isError = issues?.isNotEmpty() == true,
+                supportingText = issues?.takeIf { it.isNotEmpty() }?.let { list ->
+                    {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            list.take(8).forEach { issue ->
+                                Text(mcprIssueText(issue), color = MaterialTheme.colorScheme.error)
+                            }
+                            if (list.size > 8) {
+                                Text(
+                                    stringResource(R.string.setting_mcp_import_more_issues, list.size - 8),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                }
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1517,19 +1713,41 @@ private fun McpImportModal(
                     Text(stringResource(R.string.cancel))
                 }
                 Button(
+                    enabled = jsonText.isNotBlank(),
                     onClick = {
-                        val result = parseMcpServersFromJson(context, jsonText.trim())
+                        val pending = importable
+                        if (pending != null) {
+                            onImport(pending)
+                            return@Button
+                        }
+                        val result = McpJsonImporter(
+                            defaultWorkspaceId = defaultWorkspaceId,
+                            validWorkspaceIds = validWorkspaceIds,
+                            existingNames = existingNames,
+                        ).parse(jsonText.trim())
+                        issues = result.issues
                         when {
-                            result.errors.isNotEmpty() -> {
-                                // 逐项错误: 明确提示哪条配置为何无效, 不静默丢弃
-                                errorMessage = result.errors.joinToString("\n")
+                            result.configs.isEmpty() -> {
+                                importable = null
+                                if (result.issues.isEmpty()) {
+                                    issues = listOf(McpImportIssue.NoValidConfig)
+                                }
                             }
-                            result.configs.isEmpty() -> errorMessage = noValidConfigMsg
-                            else -> onImport(result.configs)
+                            result.issues.isNotEmpty() -> {
+                                // Keep valid entries importable; user confirms the partial batch.
+                                importable = result
+                            }
+                            else -> onImport(result)
                         }
                     }
                 ) {
-                    Text(stringResource(R.string.setting_mcp_page_import_confirm))
+                    Text(
+                        if (importable != null) {
+                            stringResource(R.string.setting_mcp_import_partial_confirm, importable!!.configs.size)
+                        } else {
+                            stringResource(R.string.setting_mcp_page_import_confirm)
+                        }
+                    )
                 }
             }
         }

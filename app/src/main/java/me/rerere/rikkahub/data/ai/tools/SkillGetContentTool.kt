@@ -74,13 +74,21 @@ fun skillGetContentTool(
                 }.toString())
             )
 
-        val content = contentReader(name) ?: return@Tool notFound(name)
+        // Accept either the frontmatter display name or the actual directory name so a
+        // skill whose directory slug differs from its `name:` frontmatter remains reachable.
+        val matchedSkill = allSkills.firstOrNull { it.name == name }
+            ?: allSkills.firstOrNull { it.skillDir.name == name }
+        val lookupName = matchedSkill?.name ?: name
+        val content = contentReader(lookupName)
+            ?: (if (lookupName != name) contentReader(name) else null)
+            ?: return@Tool notFound(name)
+        val enabledName = matchedSkill?.name ?: name
         val payload = buildJsonObject {
             put("name", content.name)
             put("description", content.description)
             content.format?.let { put("format", it) }
             content.sourceLabel?.let { put("source_label", it) }
-            put("enabled", name in enabledSkills)
+            put("enabled", enabledName in enabledSkills)
             put("content_md", content.contentMd)
             content.argsSchema?.let { put("args_schema", it) }
         }

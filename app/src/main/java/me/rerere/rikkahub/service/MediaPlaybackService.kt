@@ -14,7 +14,9 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -99,6 +101,9 @@ class MediaPlaybackService : Service() {
     private var mediaPlayer: MediaPlayer? = null
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    /** Monotonic generation; async MediaPlayer callbacks verify they still belong to it. */
+    private val playbackGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     // Mirrored metadata so get_media_status can read without a binder
     @Volatile var currentSource: String? = null
@@ -123,39 +128,41 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Hand media-button intents to the compat helper first
-        MediaButtonReceiver.handleIntent(mediaSession, intent)
+        try {
+            // Hand media-button intents to the compat helper first
+            MediaButtonReceiver.handleIntent(mediaSession, intent)
 
-        when (intent?.action) {
-            ACTION_PLAY -> {
-                val source = intent.getStringExtra(EXTRA_SOURCE)
-                if (source != null) {
-                    val title = intent.getStringExtra(EXTRA_TITLE)
-                    val artist = intent.getStringExtra(EXTRA_ARTIST)
-                    val album = intent.getStringExtra(EXTRA_ALBUM)
-                    val artworkUri = intent.getStringExtra(EXTRA_ARTWORK_URI)
-                    val startPos = intent.getLongExtra(EXTRA_POSITION_MS, 0L)
-                    startPlayback(source, title, artist, album, artworkUri, startPos)
-                } else {
-                    // resume
-                    resumePlayback()
+            when (intent?.action) {
+                ACTION_PLAY -> {
+                    val source = intent.getStringExtra(EXTRA_SOURCE)
+                    if (source != null) {
+                        val title = intent.getStringExtra(EXTRA_TITLE)
+                        val artist = intent.getStringExtra(EXTRA_ARTIST)
+                        val album = intent.getStringExtra(EXTRA_ALBUM)
+                        val artworkUri = intent.getStringExtra(EXTRA_ARTWORK_URI)
+                        val startPos = intent.getLongExtra(EXTRA_POSITION_MS, 0L)
+                        startPlayback(source, title, artist, album, artworkUri, startPos)
+                    } else {
+                        // resume
+                        resumePlayback()
+                    }
+                }
+                ACTION_PAUSE -> pausePlayback()
+                ACTION_STOP -> {
+                    stopPlayback()
+                    return START_NOT_STICKY
+                }
+                ACTION_SEEK -> {
+                    val pos = intent.getLongExtra(EXTRA_POSITION_MS, -1L)
+                    if (pos >= 0) seekTo(pos)
                 }
             }
-            ACTION_PAUSE -> pausePlayback()
-            ACTION_STOP -> {
-                stopPlayback()
-                return START_NOT_STICKY
-            }
-            ACTION_SEEK -> {
-                val pos = intent.getLongExtra(EXTRA_POSITION_MS, -1L)
-                if (pos >= 0) seekTo(pos)
-            }
+        } catch (e: Exception) {
+            Log.w(TAG, "onStartCommand failed for action=${intent?.action}", e)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
         }
-        // NOT_STICKY: ad-hoc playback has no queue to auto-revive (v1). A sticky restart
-        // redelivers a null intent, which falls through the when above without calling
-        // startForeground() — and a foreground service that misses that call crashes.
-        // Sibling services (WebServerService, TelegramBotService) are NOT_STICKY for the
-        // same reason.
+        // NOT_STICKY: ad-hoc playback has no queue to auto-revive (v1).
         return START_NOT_STICKY
     }
 
@@ -253,10 +260,12 @@ class MediaPlaybackService : Service() {
         mediaSession.setMetadata(meta)
 
         setPlaybackState(PlaybackStateCompat.STATE_BUFFERING, 0L)
-        postForegroundNotification()
-
+        val generation = playbackGeneration.incrementAndGet()
+        var mp: MediaPlayer? = null
         try {
-            val mp = MediaPlayer().apply {
+            postForegroundNotification()
+
+            val player = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -265,85 +274,129 @@ class MediaPlaybackService : Service() {
                 )
                 setDataSource(this@MediaPlaybackService, Uri.parse(source))
                 setOnPreparedListener { player ->
-                    // Honor a requested resume position so callers (resume_media's
-                    // post-stop-snapshot recovery) can pick up where the user left off.
-                    if (startPositionMs > 0L && startPositionMs < player.duration) {
-                        player.seekTo(startPositionMs.toInt())
-                        this@MediaPlaybackService.positionMs = startPositionMs
+                    if (playbackGeneration.get() != generation || mediaPlayer !== player) {
+                        runCatching { player.release() }
+                        return@setOnPreparedListener
                     }
-                    player.start()
-                    this@MediaPlaybackService.durationMs = player.duration.toLong()
+                    try {
+                        // Honor a requested resume position so callers (resume_media's
+                        // post-stop-snapshot recovery) can pick up where the user left off.
+                        if (startPositionMs > 0L && startPositionMs < player.duration) {
+                            player.seekTo(startPositionMs.toInt())
+                            this@MediaPlaybackService.positionMs = startPositionMs
+                        }
+                        player.start()
+                        this@MediaPlaybackService.durationMs = player.duration.toLong()
 
-                    // Update metadata with duration
-                    val metaWithDuration = MediaMetadataCompat.Builder(meta)
-                        .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, this@MediaPlaybackService.durationMs)
-                        .build()
-                    this@MediaPlaybackService.mediaSession.setMetadata(metaWithDuration)
+                        // Update metadata with duration
+                        val metaWithDuration = MediaMetadataCompat.Builder(meta)
+                            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, this@MediaPlaybackService.durationMs)
+                            .build()
+                        this@MediaPlaybackService.mediaSession.setMetadata(metaWithDuration)
 
-                    this@MediaPlaybackService.isPlaying = true
-                    this@MediaPlaybackService.setPlaybackState(
-                        PlaybackStateCompat.STATE_PLAYING,
-                        if (startPositionMs > 0L) startPositionMs else 0L,
-                    )
-                    this@MediaPlaybackService.postForegroundNotification()
+                        this@MediaPlaybackService.isPlaying = true
+                        this@MediaPlaybackService.setPlaybackState(
+                            PlaybackStateCompat.STATE_PLAYING,
+                            if (startPositionMs > 0L) startPositionMs else 0L,
+                        )
+                        this@MediaPlaybackService.postForegroundNotification()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onPrepared failed for source=$source", e)
+                        if (playbackGeneration.get() == generation && mediaPlayer === player) {
+                            failPlayback()
+                        }
+                    }
                 }
-                setOnCompletionListener {
+                setOnCompletionListener { player ->
+                    if (playbackGeneration.get() != generation || mediaPlayer !== player) {
+                        return@setOnCompletionListener
+                    }
                     this@MediaPlaybackService.isPlaying = false
                     this@MediaPlaybackService.setPlaybackState(PlaybackStateCompat.STATE_STOPPED, 0L)
-                    stopForeground(STOP_FOREGROUND_DETACH)
-                    stopSelf()
+                    this@MediaPlaybackService.abandonAudioFocus()
+                    this@MediaPlaybackService.releaseMediaPlayer()
+                    this@MediaPlaybackService.stopForeground(STOP_FOREGROUND_REMOVE)
+                    this@MediaPlaybackService.stopSelf()
                 }
-                setOnErrorListener { _, _, _ ->
+                setOnErrorListener { player, _, _ ->
+                    if (playbackGeneration.get() != generation || mediaPlayer !== player) {
+                        return@setOnErrorListener true
+                    }
                     this@MediaPlaybackService.isPlaying = false
                     this@MediaPlaybackService.setPlaybackState(PlaybackStateCompat.STATE_ERROR, 0L)
-                    stopForeground(STOP_FOREGROUND_DETACH)
-                    stopSelf()
+                    this@MediaPlaybackService.abandonAudioFocus()
+                    this@MediaPlaybackService.releaseMediaPlayer()
+                    this@MediaPlaybackService.stopForeground(STOP_FOREGROUND_REMOVE)
+                    this@MediaPlaybackService.stopSelf()
                     true
                 }
-                prepareAsync()
             }
-            mediaPlayer = mp
+            mp = player
+            mediaPlayer = player
+            player.prepareAsync()
         } catch (e: Exception) {
-            // Logged (was silently swallowed) so a "media won't play" report has a
-            // diagnostic — typically a bad source URI / unsupported scheme from
-            // setDataSource. Control flow is unchanged: error state, drop foreground, stop.
             Log.w(TAG, "startPlayback failed for source=$source", e)
-            setPlaybackState(PlaybackStateCompat.STATE_ERROR, 0L)
-            stopForeground(STOP_FOREGROUND_DETACH)
-            stopSelf()
+            val created = mp
+            if (created != null && mediaPlayer !== created) {
+                runCatching { created.release() }
+            } else {
+                failPlayback()
+            }
         }
     }
 
-    private fun resumePlayback() {
-        val mp = mediaPlayer ?: return
-        if (!mp.isPlaying) {
-            requestAudioFocus()
-            mp.start()
-            isPlaying = true
-            setPlaybackState(PlaybackStateCompat.STATE_PLAYING, mp.currentPosition.toLong())
-            postForegroundNotification()
+    private fun failPlayback() {
+        isPlaying = false
+        setPlaybackState(PlaybackStateCompat.STATE_ERROR, 0L)
+        abandonAudioFocus()
+        releaseMediaPlayer()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
+
+    fun resumePlayback() = runOnMain {
+        val mp = mediaPlayer ?: return@runOnMain
+        try {
+            if (!mp.isPlaying) {
+                requestAudioFocus()
+                mp.start()
+                isPlaying = true
+                setPlaybackState(PlaybackStateCompat.STATE_PLAYING, mp.currentPosition.toLong())
+                postForegroundNotification()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "resumePlayback failed", e)
+            failPlayback()
         }
     }
 
-    private fun pausePlayback() {
-        val mp = mediaPlayer ?: return
-        if (mp.isPlaying) {
-            mp.pause()
-            isPlaying = false
-            positionMs = mp.currentPosition.toLong()
-            setPlaybackState(PlaybackStateCompat.STATE_PAUSED, positionMs)
-            postForegroundNotification()
+    fun pausePlayback() = runOnMain {
+        val mp = mediaPlayer ?: return@runOnMain
+        try {
+            if (mp.isPlaying) {
+                mp.pause()
+                isPlaying = false
+                positionMs = mp.currentPosition.toLong()
+                setPlaybackState(PlaybackStateCompat.STATE_PAUSED, positionMs)
+                postForegroundNotification()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "pausePlayback failed", e)
         }
     }
 
-    private fun stopPlayback() {
+    fun stopPlayback() = runOnMain {
         // Snapshot the current track BEFORE we tear it down so resume_media has a
-        // fallback if the user said "stop" but meant "I'll be right back" — common
-        // English-mapping mismatch where the model picks stop_media for what
-        // functionally should have been pause_media. The snapshot survives service
-        // death because it's process-scoped (companion-object). A fresh play_media
-        // (different track) clears it.
-        val currentMs = mediaPlayer?.currentPosition?.toLong() ?: positionMs
+        // fallback if the user said "stop" but meant "I'll be right back".
+        val currentMs = try {
+            mediaPlayer?.currentPosition?.toLong() ?: positionMs
+        } catch (_: Exception) {
+            positionMs
+        }
         val src = currentSource
         if (!src.isNullOrBlank()) {
             lastStoppedSnapshot = StoppedSnapshot(
@@ -364,12 +417,16 @@ class MediaPlaybackService : Service() {
         stopSelf()
     }
 
-    private fun seekTo(posMs: Long) {
-        val mp = mediaPlayer ?: return
-        mp.seekTo(posMs.toInt())
-        positionMs = posMs
-        val state = if (mp.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        setPlaybackState(state, posMs)
+    fun seekTo(posMs: Long) = runOnMain {
+        val mp = mediaPlayer ?: return@runOnMain
+        try {
+            mp.seekTo(posMs.toInt())
+            positionMs = posMs
+            val state = if (mp.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
+            setPlaybackState(state, posMs)
+        } catch (e: Exception) {
+            Log.w(TAG, "seekTo failed for $posMs", e)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -431,6 +488,9 @@ class MediaPlaybackService : Service() {
     // ------------------------------------------------------------------
 
     private fun releaseMediaPlayer() {
+        // Invalidate any pending async callbacks (prepared/completion/error) belonging to
+        // the player being torn down.
+        playbackGeneration.incrementAndGet()
         mediaPlayer?.let {
             try { if (it.isPlaying) it.stop() } catch (t: Throwable) { Log.d(TAG, "stop during release", t) }
             try { it.release() } catch (t: Throwable) { Log.d(TAG, "release failed", t) }
@@ -547,6 +607,8 @@ class MediaPlaybackService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
+
+    // Exposed for MediaPlayerTool's direct control path (avoids background startService).
 
     // ------------------------------------------------------------------
     // MediaSession callbacks

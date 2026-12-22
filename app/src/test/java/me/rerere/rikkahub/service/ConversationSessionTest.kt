@@ -8,11 +8,17 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -185,6 +191,86 @@ class ConversationSessionTest {
             session.messageQueue.enqueue(listOf(UIMessagePart.Text("next")))
             session.messageQueue.pause()
             assertTrue(session.isInUse)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `pending tool approval keeps session in use past idle timeout`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val id = Uuid.random()
+        val pendingConversation = Conversation.ofId(id).copy(
+            messageNodes = listOf(
+                MessageNode.of(
+                    UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(
+                            UIMessagePart.Tool(
+                                toolCallId = "call-1",
+                                toolName = "workspace_shell",
+                                input = "{}",
+                                approvalState = ToolApprovalState.Pending,
+                            )
+                        ),
+                    )
+                )
+            )
+        )
+        var idleCalls = 0
+        val session = ConversationSession(
+            id = id,
+            initial = pendingConversation,
+            scope = scope,
+            onIdle = { idleCalls++ },
+            idleTimeoutMs = 40L,
+        )
+        try {
+            assertTrue(session.isInUse)
+            // Initial generation job exits while the tool is Pending (approval wait).
+            session.setJob(scope.launch(start = CoroutineStart.LAZY) {})
+            delay(140L)
+            assertTrue("Pending approval must keep the session alive", session.isInUse)
+            assertEquals("Idle reaper must not fire while a tool is Pending", 0, idleCalls)
+
+            // Resolving the tool and completing the turn lets the normal idle reaper run.
+            session.state.value = Conversation.ofId(id)
+            session.setJob(scope.launch(start = CoroutineStart.LAZY) {})
+            withTimeout(2_000L) {
+                while (idleCalls == 0) delay(10L)
+            }
+            assertEquals(1, idleCalls)
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `conversation reference prevents idle eviction across a long approval wait`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val id = Uuid.random()
+        var idleCalls = 0
+        val session = ConversationSession(
+            id = id,
+            initial = Conversation.ofId(id),
+            scope = scope,
+            onIdle = { idleCalls++ },
+            idleTimeoutMs = 40L,
+        )
+        try {
+            session.acquire()
+            session.setJob(scope.launch(start = CoroutineStart.LAZY) {})
+            delay(140L)
+            assertTrue(session.isInUse)
+            assertEquals("Referenced session must not be idle-evicted", 0, idleCalls)
+
+            session.release()
+            withTimeout(2_000L) {
+                while (idleCalls == 0) delay(10L)
+            }
+            assertEquals(1, idleCalls)
         } finally {
             session.cleanup()
             scope.cancel()

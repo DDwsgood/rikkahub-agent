@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.extensions.workspace
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
@@ -10,8 +11,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -19,6 +23,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -33,6 +38,8 @@ class WorkspaceDetailVM(
     private val id: String,
     private val repository: WorkspaceRepository,
     private val terminalSessionManager: WorkspaceTerminalSessionManager,
+    private val installCoordinator: WorkspaceInstallCoordinator,
+    private val context: Context,
 ) : ViewModel() {
     private val _state = MutableStateFlow(WorkspaceDetailState())
     val state = _state.asStateFlow()
@@ -40,15 +47,26 @@ class WorkspaceDetailVM(
     private val _terminalState = MutableStateFlow(WorkspaceTerminalState())
     val terminalState = _terminalState.asStateFlow()
 
-    private val _installProgress = MutableStateFlow<RootfsInstallProgress?>(null)
-    val installProgress = _installProgress.asStateFlow()
-
-    private val _installError = MutableStateFlow<String?>(null)
-    val installError = _installError.asStateFlow()
+    private val installKey = "detail:$id"
+    private val installStateFlow = installCoordinator.stateFlow(installKey)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, WorkspaceInstallCoordinator.InstallState())
+    val installProgress = installStateFlow
+        .map { state ->
+            state.progress ?: if (state.installingCore) {
+                RootfsInstallProgress(stage = RootfsInstallStage.DOWNLOADING)
+            } else {
+                null
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val installError = installStateFlow
+        .map { it.error }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val sharedDirEnabled: Flow<Boolean> = repository.sharedDirEnabledFlow(id)
 
     private var refreshJob: Job? = null
+    private val childrenJobs = mutableMapOf<String, Job>()
     private val _folderExportResult = MutableStateFlow<WorkspaceFolderExportResult?>(null)
     val folderExportResult = _folderExportResult.asStateFlow()
 
@@ -65,6 +83,16 @@ class WorkspaceDetailVM(
     init {
         loadWorkspace()
         refresh()
+        viewModelScope.launch {
+            var wasInstalling = false
+            installStateFlow.collect { install ->
+                if (wasInstalling && !install.installingCore) {
+                    loadWorkspace()
+                    refresh()
+                }
+                wasInstalling = install.installingCore
+            }
+        }
     }
 
     fun selectArea(area: WorkspaceStorageArea) {
@@ -100,6 +128,8 @@ class WorkspaceDetailVM(
 
     fun refresh() {
         refreshJob?.cancel()
+        childrenJobs.values.forEach { it.cancel() }
+        childrenJobs.clear()
         val areaSnapshot = state.value.area
         val pathSnapshot = state.value.path
         refreshJob = viewModelScope.launch {
@@ -113,14 +143,18 @@ class WorkspaceDetailVM(
                     path = pathSnapshot,
                 )
             }.onSuccess { entries ->
-                _state.update { it.copy(entries = entries, loading = false) }
+                _state.update { current ->
+                    if (current.area != areaSnapshot || current.path != pathSnapshot) current
+                    else current.copy(entries = entries, loading = false)
+                }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                _state.update {
-                    it.copy(
+                _state.update { current ->
+                    if (current.area != areaSnapshot || current.path != pathSnapshot) current
+                    else current.copy(
                         entries = emptyList(),
                         loading = false,
-                        error = error.message ?: "加载工作区文件失败",
+                        error = error.message ?: context.getString(R.string.workspace_detail_error_load_failed),
                     )
                 }
             }
@@ -132,25 +166,34 @@ class WorkspaceDetailVM(
         if (!entry.isDirectory) return
         val path = entry.path
         if (path in state.value.expandedPaths) {
+            childrenJobs.remove(path)?.cancel()
             _state.update { it.copy(expandedPaths = it.expandedPaths - path) }
             return
         }
+        val areaSnapshot = state.value.area
         _state.update { it.copy(expandedPaths = it.expandedPaths + path) }
         if (path in state.value.childrenCache) return
-        viewModelScope.launch {
+        childrenJobs.remove(path)?.cancel()
+        val job = viewModelScope.launch {
             runCatching {
-                repository.listFiles(id = id, area = state.value.area, path = path)
+                repository.listFiles(id = id, area = areaSnapshot, path = path)
             }.onSuccess { children ->
-                _state.update { it.copy(childrenCache = it.childrenCache + (path to children)) }
+                _state.update { current ->
+                    if (current.area != areaSnapshot || path !in current.expandedPaths) current
+                    else current.copy(childrenCache = current.childrenCache + (path to children))
+                }
             }.onFailure { error ->
-                _state.update {
-                    it.copy(
-                        expandedPaths = it.expandedPaths - path,
-                        error = error.message ?: "加载工作区文件失败",
+                if (error is CancellationException) throw error
+                _state.update { current ->
+                    if (current.area != areaSnapshot) current
+                    else current.copy(
+                        expandedPaths = current.expandedPaths - path,
+                        error = error.message ?: context.getString(R.string.workspace_detail_error_load_failed),
                     )
                 }
             }
         }
+        childrenJobs[path] = job
     }
 
     fun delete(entry: WorkspaceFileEntry) {
@@ -165,7 +208,7 @@ class WorkspaceDetailVM(
             }.onSuccess {
                 refresh()
             }.onFailure { error ->
-                _state.update { it.copy(error = error.message ?: "删除失败") }
+                _state.update { it.copy(error = error.message ?: context.getString(R.string.workspace_detail_error_delete_failed)) }
             }
         }
     }
@@ -183,7 +226,7 @@ class WorkspaceDetailVM(
             }.onSuccess {
                 refresh()
             }.onFailure { error ->
-                _state.update { it.copy(error = error.message ?: "导入文件失败") }
+                _state.update { it.copy(error = error.message ?: context.getString(R.string.workspace_detail_error_import_failed)) }
             }
         }
     }
@@ -198,7 +241,7 @@ class WorkspaceDetailVM(
                     outputStream = outputStream,
                 )
             }.onFailure { error ->
-                _state.update { it.copy(error = error.message ?: "导出文件失败") }
+                _state.update { it.copy(error = error.message ?: context.getString(R.string.workspace_detail_error_export_failed)) }
             }
         }
     }
@@ -288,7 +331,7 @@ class WorkspaceDetailVM(
                     try {
                         val dirDocs = mutableMapOf<String, DocumentFile>()
                         dirDocs[entry.path] = destinationTree.createDirectory(entry.name)
-                            ?: error("Failed to create destination folder: ${entry.name}")
+                            ?: error(context.getString(R.string.workspace_detail_error_export_folder_create_failed, entry.name))
 
                         if (showProgress) {
                             _folderExportProgress.value = WorkspaceFolderExportProgress(
@@ -319,7 +362,7 @@ class WorkspaceDetailVM(
                                     Log.w(TAG, "Folder export: failed to create file ${item.sourcePath}")
                                 } else {
                                     runCatching {
-                                        val output = openOutputStream(fileDoc.uri) ?: error("Failed to open output stream")
+                                        val output = openOutputStream(fileDoc.uri) ?: error(context.getString(R.string.workspace_detail_error_open_output_stream))
                                         output.use { out ->
                                             repository.exportFile(id = id, area = area, path = item.sourcePath, outputStream = out)
                                         }
@@ -348,7 +391,7 @@ class WorkspaceDetailVM(
                 _folderExportResult.value = WorkspaceFolderExportResult(folderName = entry.name, failures = failures)
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                _state.update { it.copy(error = error.message ?: "导出文件夹失败") }
+                _state.update { it.copy(error = error.message ?: context.getString(R.string.workspace_detail_error_export_folder_failed)) }
             }
         }
     }
@@ -401,30 +444,23 @@ class WorkspaceDetailVM(
         }
     }
 
-    fun installRootfs(url: String) {
+    fun installRootfs(url: String, expectedSha256: String? = null) {
+        val normalizedUrl = url.trim()
+        if (normalizedUrl.isBlank()) return
+        installCoordinator.startRootfsInstall(
+            key = installKey,
+            workspaceId = id,
+            url = normalizedUrl,
+            expectedSha256 = expectedSha256?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        // Keep the local shell status/list fresh while the app-scoped install runs.
         viewModelScope.launch {
-            _installError.value = null
-            val workspace = state.value.workspace ?: return@launch
-            _installProgress.value = RootfsInstallProgress(stage = RootfsInstallStage.DOWNLOADING)
-            try {
-                terminalSessionManager.closeWorkspace(workspace.root)
-                repository.installRootfs(workspace.id, url) { progress ->
-                    _installProgress.value = progress
-                }
-                loadWorkspace()
-                refresh()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (error: Throwable) {
-                _installError.value = error.message ?: "Rootfs 安装失败"
-            } finally {
-                _installProgress.value = null
-            }
+            loadWorkspace()
         }
     }
 
     fun dismissInstallError() {
-        _installError.value = null
+        installCoordinator.clearError(installKey)
     }
 
     fun executeTerminalCommand(command: String) {
@@ -457,7 +493,7 @@ class WorkspaceDetailVM(
                 _terminalState.update {
                     it.copy(
                         running = false,
-                        history = it.history + WorkspaceTerminalEntry.Error(error.message ?: "命令执行失败"),
+                        history = it.history + WorkspaceTerminalEntry.Error(error.message ?: context.getString(R.string.workspace_detail_error_command_failed)),
                     )
                 }
             }

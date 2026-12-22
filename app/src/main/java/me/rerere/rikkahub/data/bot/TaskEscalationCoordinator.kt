@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
@@ -185,6 +187,65 @@ suspend fun awaitGenerationAndApprovalsIdle(
 }
 
 /**
+ * Like [awaitGenerationAndApprovalsIdle], but enforces [approvalTimeoutMs] over cumulative time
+ * spent paused waiting for clarification/approval — NOT over active generation. An unattended
+ * Cron run that nobody approves still fails closed by returning `false`, while an approved
+ * continuation that legitimately generates for longer than the timeout is never killed.
+ *
+ * Returns `true` once generation is idle and not paused; `false` when the approval-wait budget
+ * is exhausted. Cancellation propagates normally.
+ */
+suspend fun awaitGenerationAndApprovalsIdleWithApprovalTimeout(
+    generationJobFlow: Flow<Job?>,
+    isPausedFlow: Flow<Boolean>,
+    approvalTimeoutMs: Long,
+    nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+): Boolean {
+    if (approvalTimeoutMs <= 0L) return false
+    return coroutineScope {
+        // (idle, paused) snapshot collected from the production flows.
+        val states = MutableStateFlow<Pair<Boolean, Boolean>?>(null)
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            combine(generationJobFlow, isPausedFlow) { job, isPaused ->
+                (job == null) to isPaused
+            }.collect { states.value = it }
+        }
+        try {
+            var usedPausedMs = 0L
+            var pausedAtMs: Long? = null
+            while (true) {
+                val (idle, paused) = states.first { it != null }!!
+                if (paused) {
+                    if (pausedAtMs == null) pausedAtMs = nowMs()
+                    val elapsedPausedMs = (nowMs() - pausedAtMs!!).coerceAtLeast(0L)
+                    val remaining = approvalTimeoutMs - usedPausedMs - elapsedPausedMs
+                    if (remaining <= 0L) return@coroutineScope false
+                    val resumed = withTimeoutOrNull(remaining) {
+                        states.first { it != null && !it.second }
+                        true
+                    }
+                    if (resumed == null && states.value?.second == true) {
+                        return@coroutineScope false
+                    }
+                } else {
+                    pausedAtMs?.let { startedAt ->
+                        usedPausedMs += (nowMs() - startedAt).coerceAtLeast(0L)
+                    }
+                    pausedAtMs = null
+                    if (idle) return@coroutineScope true
+                    // Active generation: wait for a pause or completion without consuming budget.
+                    states.first { it != null && (it.first || it.second) }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } finally {
+            collector.cancel()
+        }
+    }
+}
+
+/**
  * Coordinates Suspend-Route-Resume escalations for isolated Task Sessions.
  *
  * When a running worker invokes `task_ask_clarification` or `task_request_capability`, the
@@ -199,6 +260,12 @@ class TaskEscalationCoordinator(
 ) {
     private val deferreds = ConcurrentHashMap<Uuid, CompletableDeferred<EscalationResolution>>()
     private val _pendingEscalations = MutableStateFlow<Map<Uuid, PendingTaskEscalation>>(emptyMap())
+    /**
+     * Serialises read-check-write of task_sessions.pending_request_json across register/clear/
+     * finally-cleanup paths so a superseded escalation's cleanup can never interleave between a
+     * new escalation's read and write.
+     */
+    private val dbMutex = Mutex()
 
     /** Live map of suspended tasks awaiting user or Main Bot resolution. */
     val pendingEscalations: StateFlow<Map<Uuid, PendingTaskEscalation>> = _pendingEscalations.asStateFlow()
@@ -211,6 +278,45 @@ class TaskEscalationCoordinator(
 
     fun getPending(taskConversationId: Uuid): PendingTaskEscalation? =
         _pendingEscalations.value[taskConversationId]
+
+    /**
+     * Startup reconciliation for escalation rows persisted by a previous process. In-memory
+     * [CompletableDeferred]s never survive process death, so any AWAITING_USER /
+     * AWAITING_APPROVAL row with no live waiter can never be resolved again. Close those rows
+     * safely as FAILED with an explanatory summary instead of leaving them stuck forever.
+     *
+     * Rows with a live deferred / pending entry in THIS process are skipped so normal
+     * in-flight suspension semantics are preserved.
+     */
+    suspend fun recoverOrphanedEscalations(
+        reason: String = "应用重启时任务正在等待用户确认，已安全终止；请重新发起任务。",
+        /** Only rows created before this process/engine timestamp are considered restart leftovers. */
+        createdBeforeMs: Long = Long.MAX_VALUE,
+    ): Int {
+        val rows = runCatching { taskSessionRepo.listAwaitingTasks() }.getOrNull() ?: return 0
+        var recovered = 0
+        for (row in rows) {
+            if (row.createdAtMs >= createdBeforeMs) continue
+            if (deferreds.containsKey(row.conversationId)) continue
+            if (_pendingEscalations.value.containsKey(row.conversationId)) continue
+            // Re-check status immediately before closing; a live task could have advanced.
+            val latest = runCatching { taskSessionRepo.getById(row.conversationId) }.getOrNull()
+                ?: continue
+            if (latest.createdAtMs >= createdBeforeMs) continue
+            if (!latest.status.isAwaiting) continue
+            if (deferreds.containsKey(latest.conversationId)) continue
+            runCatching {
+                taskSessionRepo.markFinished(
+                    conversationId = latest.conversationId,
+                    status = TaskSessionStatus.FAILED,
+                    summary = reason,
+                )
+            }.onSuccess { recovered++ }.onFailure { err ->
+                logSafe { Log.w(ESCALATION_TAG, "recoverOrphanedEscalations failed for ${latest.conversationId}", err) }
+            }
+        }
+        return recovered
+    }
 
     suspend fun awaitClarification(
         taskConversationId: Uuid,
@@ -292,11 +398,13 @@ class TaskEscalationCoordinator(
         // generation job finishes and sets _generationJob = null.
         _pendingEscalations.update { it + (taskConversationId to escalation) }
         runCatching {
-            taskSessionRepo.setPendingEscalation(
-                conversationId = taskConversationId,
-                status = TaskSessionStatus.AWAITING_APPROVAL,
-                escalation = escalation,
-            )
+            dbMutex.withLock {
+                taskSessionRepo.setPendingEscalation(
+                    conversationId = taskConversationId,
+                    status = TaskSessionStatus.AWAITING_APPROVAL,
+                    escalation = escalation,
+                )
+            }
         }.onFailure { err ->
             logSafe { Log.w(ESCALATION_TAG, "failed to persist tool approval wait for $taskConversationId", err) }
         }
@@ -336,22 +444,24 @@ class TaskEscalationCoordinator(
         val expectedId = "tool_$toolCallId"
         _pendingEscalations.update { current ->
             val active = current[taskConversationId]
-            if (active != null && (active.id == expectedId || active.kind == KIND_TOOL_APPROVAL)) {
+            if (active != null && active.id == expectedId) {
                 current - taskConversationId
             } else {
                 current
             }
         }
         runCatching {
-            val existing = taskSessionRepo.getById(taskConversationId)
-            if (existing != null && existing.status == TaskSessionStatus.AWAITING_APPROVAL &&
-                existing.pendingEscalation?.let { it.id == expectedId || it.kind == KIND_TOOL_APPROVAL } == true
-            ) {
-                taskSessionRepo.setPendingEscalation(
-                    conversationId = taskConversationId,
-                    status = TaskSessionStatus.RUNNING,
-                    escalation = null,
-                )
+            dbMutex.withLock {
+                val existing = taskSessionRepo.getById(taskConversationId)
+                if (existing != null && existing.status == TaskSessionStatus.AWAITING_APPROVAL &&
+                    existing.pendingEscalation?.id == expectedId
+                ) {
+                    taskSessionRepo.setPendingEscalation(
+                        conversationId = taskConversationId,
+                        status = TaskSessionStatus.RUNNING,
+                        escalation = null,
+                    )
+                }
             }
         }.onFailure { err ->
             logSafe { Log.w(ESCALATION_TAG, "failed to clear tool approval wait for $taskConversationId", err) }
@@ -415,11 +525,13 @@ class TaskEscalationCoordinator(
             ?.complete(EscalationResolution.Cancelled("superseded"))
 
         runCatching {
-            taskSessionRepo.setPendingEscalation(
-                conversationId = taskConversationId,
-                status = awaitingStatus,
-                escalation = normalized,
-            )
+            dbMutex.withLock {
+                taskSessionRepo.setPendingEscalation(
+                    conversationId = taskConversationId,
+                    status = awaitingStatus,
+                    escalation = normalized,
+                )
+            }
         }.onFailure { err ->
             logSafe { Log.w(ESCALATION_TAG, "failed to persist pending escalation for $taskConversationId", err) }
         }
@@ -444,26 +556,33 @@ class TaskEscalationCoordinator(
                     }
                 }
                 runCatching {
-                    val existing = taskSessionRepo.getById(taskConversationId)
-                    if (existing != null && !existing.status.isTerminal) {
-                        val nextStatus = when (outcome) {
-                            is EscalationResolution.Answered,
-                            is EscalationResolution.CapabilityDecision,
-                            -> TaskSessionStatus.RUNNING
+                    dbMutex.withLock {
+                        val existing = taskSessionRepo.getById(taskConversationId)
+                        // Only clean up the DB row still owned by THIS escalation. If a newer
+                        // escalation replaced it (supersede race), leave the new pending row and
+                        // its status untouched so memory and DB stay consistent.
+                        if (existing != null && !existing.status.isTerminal &&
+                            existing.pendingEscalation?.id == normalized.id
+                        ) {
+                            val nextStatus = when (outcome) {
+                                is EscalationResolution.Answered,
+                                is EscalationResolution.CapabilityDecision,
+                                -> TaskSessionStatus.RUNNING
 
-                            is EscalationResolution.Cancelled -> {
-                                if (existing.status.isAwaiting) TaskSessionStatus.CANCELLED else existing.status
-                            }
+                                is EscalationResolution.Cancelled -> {
+                                    if (existing.status.isAwaiting) TaskSessionStatus.CANCELLED else existing.status
+                                }
 
-                            null -> {
-                                if (existing.status.isAwaiting) TaskSessionStatus.CANCELLED else existing.status
+                                null -> {
+                                    if (existing.status.isAwaiting) TaskSessionStatus.CANCELLED else existing.status
+                                }
                             }
+                            taskSessionRepo.setPendingEscalation(
+                                conversationId = taskConversationId,
+                                status = nextStatus,
+                                escalation = null,
+                            )
                         }
-                        taskSessionRepo.setPendingEscalation(
-                            conversationId = taskConversationId,
-                            status = nextStatus,
-                            escalation = null,
-                        )
                     }
                 }.onFailure { err ->
                     logSafe { Log.w(ESCALATION_TAG, "failed to clear pending escalation for $taskConversationId", err) }

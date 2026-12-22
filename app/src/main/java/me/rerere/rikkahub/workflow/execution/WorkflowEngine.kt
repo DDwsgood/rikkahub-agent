@@ -1,7 +1,12 @@
 package me.rerere.rikkahub.workflow.execution
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -10,6 +15,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.rikkahub.data.ai.tools.HardlineCommandGuard
+import me.rerere.rikkahub.data.ai.tools.automationActionFailure
+import me.rerere.rikkahub.service.RunStoppedByUserException
+import me.rerere.rikkahub.service.runStoppableByUser
 import me.rerere.rikkahub.data.ai.tools.LocalTools
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.ModelTier
@@ -111,7 +119,7 @@ class WorkflowEngine(
     fun cancelWorkflowRun(taskConversationId: Uuid): Boolean {
         val job = activeWorkflowJobs.remove(taskConversationId) ?: return false
         cancelledTaskSessionIds.add(taskConversationId)
-        job.cancel(kotlinx.coroutines.CancellationException("Cancelled by user"))
+        job.cancel(RunStoppedByUserException())
         return true
     }
 
@@ -161,9 +169,15 @@ class WorkflowEngine(
         workflowId: String,
         scheduledTrigger: TriggerSpec.TimeCron?,
         beforeActions: (suspend () -> Unit)?,
-    ): FireOutcome = withContext(Dispatchers.IO) {
-        val lock = lockFor(workflowId)
-        lock.withLock { fireLocked(workflowId, scheduledTrigger, beforeActions) }
+    ): FireOutcome = runStoppableByUser(
+        // Stopping one run is a finished fire for the caller, so a scheduled trigger still
+        // arms its next slot.
+        onStopped = { FireOutcome(WorkflowRunStatus.FAILED, "cancelled_by_user", "") },
+    ) {
+        withContext(Dispatchers.IO) {
+            val lock = lockFor(workflowId)
+            lock.withLock { fireLocked(workflowId, scheduledTrigger, beforeActions) }
+        }
     }
 
     private suspend fun fireLocked(
@@ -185,57 +199,57 @@ class WorkflowEngine(
         val settings = settingsStore.awaitLoadedSettings()
         check(!settings.init) { "Workflow settings are unavailable" }
 
-        // Phase 24 — open the cross-pillar ledger row for this fire. Opened after the
-        // workflow loads so a `workflow_not_found` non-fire isn't recorded, but before the
-        // gate checks so a SKIPPED_* outcome is still visible in the ledger. domain_id is
-        // the workflow id; the ledger row is per-fire (a fresh row each time fire() runs).
-        val ledgerId = agentRunRepo.open(
-            kind = me.rerere.rikkahub.data.agentrun.AgentRunKind.Workflow,
-            domainId = workflowId,
-            metadata = buildJsonObject {
-                put("name", entity.name)
-                put("trigger", def.trigger::class.simpleName ?: "unknown")
-            },
-        )
-
-        val taskSession = buildWorkflowTaskSession(
-            conversationId = Uuid.random(),
-            workflowName = def.name,
-            ledgerId = ledgerId,
-            startedAtMs = firedAtMs,
-        )
-        upsertWorkflowTaskSessionBestEffort(taskSessionRepo, taskSession)
-
+        // Skipped/disabled/preflight/cooldown/daily-cap/condition failures are recorded only in
+        // workflow_runs history; they must NOT create AgentRun/TaskSession feed rows. Open the
+        // cross-pillar ledger and task feed row only once this fire will actually execute actions.
         if (!entity.enabled) {
-            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DISABLED, null, "", ledgerId, taskSession)
+            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DISABLED, null, "", null, null)
         }
 
         // Trigger runtime pre-flight — surface "this trigger needs setup" as an explicit
         // FAILED row in history so the user sees WHY the workflow doesn't fire instead of
-        // just "Never run". The audit found these were silently dying:
-        //  - geofence triggers without ACCESS_FINE_LOCATION + ACCESS_BACKGROUND_LOCATION
-        //  - notification_received without notification listener bound
-        //  - app_launched / app_closed without accessibility service running
+        // just "Never run".
         triggerRuntimeCheck(def.trigger)?.let { reason ->
-            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED, reason, "", ledgerId, taskSession)
+            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED, reason, "", null, null)
         }
 
         // Cooldown gate. NOTE: must use `lastActualFireAtMs` (most-recent SUCCESS/FAILED
         // from history) — NOT `entity.lastRunAtMs`, which gets overwritten on every
-        // attempt INCLUDING skips. Using the projected column would let SKIPPED_COOLDOWN
-        // fires push the cooldown window forward indefinitely; the cooldown could never
-        // be satisfied by waiting.
+        // attempt INCLUDING skips.
         val lastActualFireMs = if (def.cooldownSeconds > 0) repository.lastActualFireAtMs(workflowId) else null
         if (CooldownGate.isWithinCooldown(def.cooldownSeconds, lastActualFireMs, firedAtMs)) {
-            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_COOLDOWN, null, "", ledgerId, taskSession)
+            return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_COOLDOWN, null, "", null, null)
         }
 
-        // Daily-cap gate
+        // Daily-cap gate: count real SUCCESS/FAILED runs since local midnight (immune to
+        // cross-midnight projected column drift and concurrent-fire races). Fail closed on DB
+        // errors instead of treating an unreadable counter as 0 and bypassing the cap.
         if (def.maxRunsPerDay != null) {
-            val today = LocalDate.now(ZoneId.systemDefault()).toString()
-            val countedToday = if (entity.runsTodayDate == today) entity.runsTodayCount else 0
-            if (countedToday >= def.maxRunsPerDay) {
-                return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DAILY_CAP, null, "", ledgerId, taskSession)
+            when (
+                val cap = checkDailyCap(
+                    maxRunsPerDay = def.maxRunsPerDay,
+                    nowMs = firedAtMs,
+                    zoneId = ZoneId.systemDefault(),
+                    countCountedFiresSince = { id, sinceMs ->
+                        repository.countCountedFiresSince(id, sinceMs)
+                    },
+                    workflowId = workflowId,
+                )
+            ) {
+                DailyCapDecision.Allowed -> Unit
+                DailyCapDecision.Blocked -> return persistAndReturn(
+                    workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_DAILY_CAP, null, "", null, null,
+                )
+                is DailyCapDecision.DatabaseError -> return persistAndReturn(
+                    workflowId,
+                    firedAtMs,
+                    started,
+                    WorkflowRunStatus.FAILED,
+                    "daily_cap_check_failed:${cap.cause::class.simpleName}",
+                    "",
+                    null,
+                    null,
+                )
             }
         }
 
@@ -246,77 +260,87 @@ class WorkflowEngine(
             if (cr is ConditionEvaluator.Result.FailedAt) {
                 return persistAndReturn(
                     workflowId, firedAtMs, started, WorkflowRunStatus.SKIPPED_CONDITIONS,
-                    "condition[${cr.index}] failed: ${cr.reason}", "", ledgerId, taskSession,
+                    "condition[${cr.index}] failed: ${cr.reason}", "", null, null,
                 )
             }
         }
 
-        // Resolve assistant + tools. Prefer the persisted authoring assistant id (added by
-        // the audit-pass fix to remove "first matching assistant" non-determinism). If the
-        // workflow predates that fix (legacy null) OR the authoring assistant was deleted,
-        // fall back to "any assistant with Workflows toggle on" but log loudly — the user's
-        // intent might not match what we run.
-        val authoringAssistant = run {
-            val storedId = def.authoringAssistantId
-            val byId = if (storedId != null) {
-                settings.assistants.firstOrNull { it.id.toString() == storedId }
-            } else null
-            if (byId != null) {
-                byId
-            } else {
-                if (storedId != null) {
-                    Log.w(TAG, "fire: authoring assistant $storedId for workflow $workflowId no longer exists; falling back to first-with-Workflows")
-                }
-                settings.assistants.firstOrNull { asst ->
-                    asst.localTools.any { it is me.rerere.rikkahub.data.ai.tools.LocalToolOption.Workflows }
-                }
-            }
-        }
+        val authorId = resolveWorkflowAuthoringAssistantId(def, settings)
+        val authoringAssistant = settings.assistants.firstOrNull { it.id.toString() == authorId }
         if (authoringAssistant == null) {
             return persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED,
-                "no_workflows_assistant", "", ledgerId, taskSession)
+                "no_workflows_assistant", "", null, null)
         }
-        // Headless context — sub-agent recursion guard fires from workflow-action
-        // dispatch so a workflow's actions can't spawn a sub-agent that re-fires another
-        // workflow_run that re-spawns ad infinitum.
-        val tools = localTools.getTools(
-            authoringAssistant.localTools,
-            me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
-                callerAssistantId = authoringAssistant.id.toString(),
-                callerConversationId = null,  // headless workflow fire — no conv
-                callerWorkspaceId = authoringAssistant.workspaceId?.toString(),
-                isHeadless = true,
-            ),
-        )
 
-        // Execute the action sequence. ActionRunner enforces per-action timeout + HARDLINE.
-        beforeActions?.invoke()
+        val ledgerId = agentRunRepo.open(
+            kind = me.rerere.rikkahub.data.agentrun.AgentRunKind.Workflow,
+            domainId = workflowId,
+            metadata = buildJsonObject {
+                put("name", entity.name)
+                put("trigger", def.trigger::class.simpleName ?: "unknown")
+            },
+        )
+        val taskSession = buildWorkflowTaskSession(
+            conversationId = Uuid.random(),
+            workflowName = def.name,
+            ledgerId = ledgerId,
+            startedAtMs = firedAtMs,
+        )
+        upsertWorkflowTaskSessionBestEffort(taskSessionRepo, taskSession)
         val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         if (taskSession != null && currentJob != null) {
             activeWorkflowJobs[taskSession.conversationId] = currentJob
         }
         return try {
-            val result = actionRunner.run(def.actions, tools)
-            val status = if (result.success) WorkflowRunStatus.SUCCESS else WorkflowRunStatus.FAILED
-            persistAndReturn(workflowId, firedAtMs, started, status, result.error, result.summary, ledgerId, taskSession)
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            val wasUserCancelled = taskSession != null && cancelledTaskSessionIds.remove(taskSession.conversationId)
-            if (wasUserCancelled) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    persistAndReturn(
-                        workflowId = workflowId,
-                        firedAtMs = firedAtMs,
-                        startedNanos = started,
-                        status = WorkflowRunStatus.FAILED,
-                        error = "cancelled_by_user",
-                        summary = "工作流已手动取消",
-                        ledgerId = ledgerId,
-                        taskSession = taskSession,
-                        overrideTaskStatus = TaskSessionStatus.CANCELLED,
+            coroutineScope {
+                // Long-running action sequences (up to per-action timeouts) must keep the unified
+                // agent_runs ledger heartbeat fresh while they execute.
+                val heartbeatJob = launch(Dispatchers.IO) {
+                    me.rerere.rikkahub.data.agentrun.runPeriodicHeartbeat(
+                        intervalMs = me.rerere.rikkahub.data.agentrun.AgentRunDefaults.HEARTBEAT_INTERVAL_MS,
+                        ledgerIdProvider = { ledgerId },
+                        beat = { id ->
+                            runCatching { agentRunRepo.heartbeat(id) }
+                        },
                     )
                 }
+                try {
+                    beforeActions?.invoke()
+                    val tools = localTools.automationTools(
+                        context = me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
+                            callerAssistantId = authoringAssistant.id.toString(),
+                            callerConversationId = taskSession?.conversationId?.toString(),
+                            callerWorkspaceId = authoringAssistant.workspaceId?.toString(),
+                            isHeadless = true,
+                        ),
+                        intent = def.name,
+                    )
+                    val result = actionRunner.run(def.actions, tools)
+                    val status = if (result.success) WorkflowRunStatus.SUCCESS else WorkflowRunStatus.FAILED
+                    persistAndReturn(workflowId, firedAtMs, started, status, result.error, result.summary, ledgerId, taskSession)
+                } finally {
+                    withContext(NonCancellable) { heartbeatJob.cancelAndJoin() }
+                }
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            val wasUserCancelled = taskSession != null && cancelledTaskSessionIds.remove(taskSession.conversationId)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                persistAndReturn(
+                    workflowId = workflowId,
+                    firedAtMs = firedAtMs,
+                    startedNanos = started,
+                    status = WorkflowRunStatus.FAILED,
+                    error = if (wasUserCancelled) "cancelled_by_user" else "cancelled",
+                    summary = if (wasUserCancelled) "工作流已手动取消" else "工作流已中断",
+                    ledgerId = ledgerId,
+                    taskSession = taskSession,
+                    overrideTaskStatus = TaskSessionStatus.CANCELLED,
+                )
             }
             throw ce
+        } catch (e: Exception) {
+            persistAndReturn(workflowId, firedAtMs, started, WorkflowRunStatus.FAILED,
+                "action_failed:${e::class.simpleName}", "", ledgerId, taskSession)
         } finally {
             if (taskSession != null && currentJob != null) {
                 activeWorkflowJobs.remove(taskSession.conversationId, currentJob)
@@ -387,7 +411,7 @@ class WorkflowEngine(
         status: WorkflowRunStatus,
         error: String?,
         summary: String,
-        ledgerId: String,
+        ledgerId: String?,
         taskSession: TaskSession? = null,
         overrideTaskStatus: TaskSessionStatus? = null,
     ): FireOutcome {
@@ -407,11 +431,13 @@ class WorkflowEngine(
             status == WorkflowRunStatus.FAILED -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.failed
             else -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled
         }
-        agentRunRepo.markTerminal(
-            id = ledgerId,
-            status = ledgerStatus,
-            lastError = error ?: if (ledgerStatus == me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled) status.name else null,
-        )
+        ledgerId?.let { id ->
+            agentRunRepo.markTerminal(
+                id = id,
+                status = ledgerStatus,
+                lastError = error ?: if (ledgerStatus == me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled) status.name else null,
+            )
+        }
         if (taskSession != null) {
             val baseTerminal = completeWorkflowTaskSession(
                 session = taskSession,
@@ -450,11 +476,57 @@ class WorkflowEngine(
  * fire time, not the workflow row's projected lastRunAtMs (the projected column is
  * bumped on every attempt — including skips — so it can't be the cooldown anchor).
  */
+/**
+ * Single-Bot invariant: in Bot mode (after migration) workflows always run against the pinned
+ * Main Bot regardless of a legacy/model-supplied `authoringAssistantId`. Pre-migration rows
+ * keep their historical binding until migrated.
+ */
+internal fun resolveWorkflowAuthoringAssistantId(
+    definition: WorkflowDefinition,
+    settings: me.rerere.rikkahub.data.datastore.Settings,
+): String {
+    if (settings.botModeMigrated) {
+        return me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID.toString()
+    }
+    return definition.authoringAssistantId?.takeIf { it.isNotBlank() }
+        ?: me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID.toString()
+}
+
 internal object CooldownGate {
     fun isWithinCooldown(cooldownSeconds: Int, lastActualFireMs: Long?, nowMs: Long): Boolean {
         if (cooldownSeconds <= 0) return false
         if (lastActualFireMs == null) return false
         return nowMs < lastActualFireMs + cooldownSeconds * 1000L
+    }
+}
+
+internal sealed interface DailyCapDecision {
+    data object Allowed : DailyCapDecision
+    data object Blocked : DailyCapDecision
+    data class DatabaseError(val cause: Throwable) : DailyCapDecision
+}
+
+/**
+ * Daily-cap check in isolation. A DB failure returns [DailyCapDecision.DatabaseError] (never
+ * Allowed) so callers fail closed and the workflow engine records a failed fire without running
+ * any actions. Cancellation is rethrown.
+ */
+internal suspend fun checkDailyCap(
+    maxRunsPerDay: Int,
+    nowMs: Long,
+    zoneId: ZoneId,
+    workflowId: String,
+    countCountedFiresSince: suspend (String, Long) -> Int,
+): DailyCapDecision {
+    val startOfDayMs = java.time.Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+        .atStartOfDay(zoneId).toInstant().toEpochMilli()
+    return try {
+        val countedToday = countCountedFiresSince(workflowId, startOfDayMs)
+        if (countedToday >= maxRunsPerDay) DailyCapDecision.Blocked else DailyCapDecision.Allowed
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        DailyCapDecision.DatabaseError(t)
     }
 }
 
@@ -498,6 +570,11 @@ class WorkflowActionRunner {
             if (out == null) {
                 return RunResult(false,
                     "action $idx: ${action.tool} exceeded ${action.timeoutSeconds}s",
+                    outputs.joinToString("\n"))
+            }
+            automationActionFailure(out)?.let { failure ->
+                return RunResult(false,
+                    "action $idx: ${action.tool}: $failure".take(500),
                     outputs.joinToString("\n"))
             }
             // Surface the first ~200 chars of the tool's text output for the run history.

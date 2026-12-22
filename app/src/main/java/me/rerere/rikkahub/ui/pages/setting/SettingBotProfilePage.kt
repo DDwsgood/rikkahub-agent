@@ -41,14 +41,15 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiMagic
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Book01
-import me.rerere.hugeicons.stroke.LookTop
+import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.bot.MemoryCategory
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.mainMemoryOwner
+import me.rerere.rikkahub.ui.pages.setting.bot.rememberBotAssistantEditor
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.Tag
@@ -84,6 +85,7 @@ private val SOUL_PRESETS = listOf(
 fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
+    val botEditor = rememberBotAssistantEditor()
     val memoryRepository: MemoryRepository = koinInject()
     val owner = settings.mainMemoryOwner()
     val globalMemories by remember(owner) { memoryRepository.getMemoriesOfAssistantFlow(owner) }
@@ -94,9 +96,7 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
 
     // Pin Main Bot profile settings strictly to the Main Bot assistant so viewing an old
     // assistant conversation from History never hijacks Bot avatar or memory management.
-    val currentAssistant = settings.assistants.firstOrNull {
-        it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
-    } ?: settings.getCurrentAssistant()
+    val currentAssistant = settings.mainBotAssistant()
     val persistedName = settings.botName.trim().ifEmpty { "Rikka" }
     val persistedSoul = settings.botSoulPrompt
     val persistedUserNickname = settings.displaySetting.userNickname
@@ -171,18 +171,13 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                                 name = botNameDraft.ifBlank { "Rikka" },
                                 value = currentAssistant.avatar,
                                 onUpdate = { avatar ->
-                                    vm.updateSettings { latest ->
-                                        latest.copy(
-                                            assistants = latest.assistants.map { assistant ->
-                                                if (assistant.id == currentAssistant.id) {
-                                                    assistant.copy(
-                                                        avatar = avatar,
-                                                        useAssistantAvatar = true,
-                                                    )
-                                                } else {
-                                                    assistant
-                                                }
-                                            }
+                                    // Route through BotAssistantEditor so the replaced avatar is
+                                    // deleted only after the settings write commits and only if no
+                                    // assistant still references it.
+                                    botEditor.update { assistant ->
+                                        assistant.copy(
+                                            avatar = avatar,
+                                            useAssistantAvatar = true,
                                         )
                                     }
                                     scope.launch {
@@ -385,10 +380,10 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                 ) {
                     item(
                         onClick = {
-                            navController.navigate(Screen.AssistantMemory(currentAssistant.id.toString()))
+                            navController.navigate(Screen.SettingBotMemory)
                         },
                         leadingContent = { Icon(HugeIcons.Book01, null) },
-                        headlineContent = { Text(stringResource(R.string.setting_bot_profile_unified_memory_title)) },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_memory_title)) },
                         supportingContent = {
                             Text(
                                 stringResource(
@@ -434,11 +429,11 @@ fun SettingBotProfilePage(vm: SettingVM = koinViewModel()) {
                     )
 
                     item(
-                        onClick = { navController.navigate(Screen.Assistant) },
-                        leadingContent = { Icon(HugeIcons.LookTop, null) },
-                        headlineContent = { Text(stringResource(R.string.setting_legacy_assistant_title)) },
+                        onClick = { navController.navigate(Screen.SettingBotAdvanced()) },
+                        leadingContent = { Icon(HugeIcons.Settings02, null) },
+                        headlineContent = { Text(stringResource(R.string.setting_bot_advanced_title)) },
                         supportingContent = {
-                            Text(stringResource(R.string.setting_bot_profile_legacy_assistant_desc))
+                            Text(stringResource(R.string.setting_bot_advanced_desc))
                         },
                         trailingContent = {
                             Icon(

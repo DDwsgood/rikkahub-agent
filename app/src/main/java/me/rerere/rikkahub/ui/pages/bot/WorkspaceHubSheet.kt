@@ -95,6 +95,7 @@ import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceFileType
+import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceInstallCoordinator
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalTabsState
 import me.rerere.rikkahub.ui.pages.extensions.workspace.detectFileType
@@ -125,7 +126,7 @@ fun WorkspaceHubSheet(
     val taskArtifactRepo = koinInject<TaskArtifactRepository>()
     val terminalManager = koinInject<WorkspaceTerminalSessionManager>()
     val settingsStore = koinInject<SettingsStore>()
-    val appScope = koinInject<me.rerere.rikkahub.AppScope>()
+    val installCoordinator = koinInject<WorkspaceInstallCoordinator>()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -154,11 +155,26 @@ fun WorkspaceHubSheet(
     var sharedDirEnabled by remember(activeWorkspace?.id) { mutableStateOf(false) }
     var toolProbe by remember(activeWorkspace?.id) { mutableStateOf<WorkspaceRepository.CoreToolsProbeResult?>(null) }
     var isProbing by remember { mutableStateOf(false) }
-    var isInstallingToolchain by remember { mutableStateOf(false) }
-    var isInstallingCore by remember { mutableStateOf(false) }
-    var installProgress by remember { mutableStateOf<RootfsInstallProgress?>(null) }
-    var installError by remember { mutableStateOf<String?>(null) }
     var showConfirmRebuildDialog by remember { mutableStateOf(false) }
+    // Stable across the workspace being created/bound mid-install (the bound id prop changes).
+    val installKey = "hub-main-workspace"
+    val installState by installCoordinator.stateFlow(installKey)
+        .collectAsStateWithLifecycle(WorkspaceInstallCoordinator.InstallState())
+    val isInstallingToolchain = installState.installingToolchain
+    val isInstallingCore = installState.installingCore
+    val installProgress = installState.progress
+    val installError = installState.error
+
+    LaunchedEffect(installState.resultVersion) {
+        if (installState.resultVersion <= 0) return@LaunchedEffect
+        val message = installState.resultMessage ?: return@LaunchedEffect
+        toaster.show(
+            message,
+            type = if (installState.resultComplete) ToastType.Success else ToastType.Warning,
+        )
+        refreshTick++
+        installCoordinator.clearResult(installKey)
+    }
 
     LaunchedEffect(activeWorkspace?.id, activeWorkspace?.sdcardMode, activeWorkspace?.shellStatus, refreshTick) {
         val ws = activeWorkspace ?: return@LaunchedEffect
@@ -263,7 +279,7 @@ fun WorkspaceHubSheet(
         if (isProbing || isInstallingCore || isInstallingToolchain) return
         scope.launch {
             isProbing = true
-            installError = null
+            installCoordinator.clearError(installKey)
             toolProbe = runCatching { workspaceRepo.probeCoreTools(ws.id) }.getOrNull()
             isProbing = false
             val missing = toolProbe?.missingTools.orEmpty()
@@ -285,84 +301,16 @@ fun WorkspaceHubSheet(
     fun triggerInstallMissingToolchain() {
         val ws = activeWorkspace ?: return
         if (isInstallingToolchain || isInstallingCore) return
-        appScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-            isInstallingToolchain = true
-            installError = null
-            val res = workspaceRepo.installMissingToolchain(ws.id)
-            res.onSuccess { msg ->
-                toaster.show(msg, type = ToastType.Success)
-                refreshTick++
-            }.onFailure { err ->
-                installError = err.message ?: context.getString(R.string.workspace_hub_toolchain_err_net)
-                toaster.show(
-                    context.getString(R.string.workspace_hub_toolchain_toast_failed),
-                    type = ToastType.Error,
-                )
-            }
-            isInstallingToolchain = false
-        }
+        installCoordinator.startToolchainInstall(installKey, ws.id)
     }
 
     fun triggerCoreInstallOrRepair() {
-        if (isInstallingCore) return
-        appScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-            isInstallingCore = true
-            installError = null
-            installProgress = null
-            try {
-                val target = activeWorkspace ?: workspaceRepo.create("Bot Workspace")
-                val parsedId = runCatching { Uuid.parse(target.id) }.getOrNull()
-                if (parsedId != null) {
-                    settingsStore.update { cur ->
-                        cur.copy(
-                            assistants = cur.assistants.map { assistant ->
-                                if (assistant.id == DEFAULT_ASSISTANT_ID && assistant.workspaceId == null) {
-                                    assistant.copy(workspaceId = parsedId)
-                                } else {
-                                    assistant
-                                }
-                            },
-                        )
-                    }
-                }
-                val ok = workspaceRepo.installCoreRootfs(
-                    id = target.id,
-                    context = context,
-                    onProgress = { installProgress = it },
-                )
-                if (ok) {
-                    settingsStore.update { it.copy(prootSetupCompleted = true) }
-                    installProgress = null
-                    val toolchainRes = workspaceRepo.installMissingToolchain(target.id)
-                    toolchainRes.onSuccess { summary ->
-                        if (summary.startsWith("部分完成")) {
-                            installError = summary
-                            toaster.show(summary, type = ToastType.Warning)
-                        } else {
-                            toaster.show(
-                                context.getString(R.string.workspace_hub_core_ready),
-                                type = ToastType.Success,
-                            )
-                        }
-                    }.onFailure { err ->
-                        val msg = "PRoot 基础环境已就绪，但实用包预装未完成：${err.message.orEmpty()}"
-                        installError = msg
-                        toaster.show(msg, type = ToastType.Warning)
-                    }
-                    refreshTick++
-                } else {
-                    installError = context.getString(R.string.workspace_hub_err_no_target)
-                }
-            } catch (e: Throwable) {
-                installError = e.message ?: context.getString(R.string.workspace_hub_install_err_net)
-                toaster.show(
-                    context.getString(R.string.workspace_hub_core_install_failed),
-                    type = ToastType.Error,
-                )
-            } finally {
-                isInstallingCore = false
-            }
-        }
+        if (isInstallingCore || isInstallingToolchain) return
+        installCoordinator.startCoreInstall(
+            key = installKey,
+            workspaceId = activeWorkspace?.id,
+            settingsStore = settingsStore,
+        )
     }
 
     val isBusyInstalling = isInstallingCore || isInstallingToolchain
@@ -370,6 +318,7 @@ fun WorkspaceHubSheet(
         onDismissRequest = {
             if (!isBusyInstalling) onDismissRequest()
         },
+        sheetGesturesEnabled = !isBusyInstalling,
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Expanded,
             enabledValues = if (isBusyInstalling) setOf(SheetValue.Expanded) else setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -450,12 +399,6 @@ fun WorkspaceHubSheet(
                     onInstallMissingToolchain = ::triggerInstallMissingToolchain,
                     onInstallFresh = ::triggerCoreInstallOrRepair,
                     onRequestRebuild = { showConfirmRebuildDialog = true },
-                    onOpenAllWorkspaces = {
-                        if (!isBusyInstalling) {
-                            onDismissRequest()
-                            navController.navigate(Screen.Workspaces)
-                        }
-                    },
                     onOpenWorkspaceDetail = activeWorkspace?.let { ws ->
                         {
                             if (!isBusyInstalling) {
@@ -637,7 +580,6 @@ private fun WorkspaceHubStatusTab(
     onInstallMissingToolchain: () -> Unit,
     onInstallFresh: () -> Unit,
     onRequestRebuild: () -> Unit,
-    onOpenAllWorkspaces: () -> Unit,
     onOpenWorkspaceDetail: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -899,31 +841,16 @@ private fun WorkspaceHubStatusTab(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = onOpenAllWorkspaces,
-                modifier = Modifier.weight(1f),
+        if (onOpenWorkspaceDetail != null) {
+            FilledTonalButton(
+                onClick = onOpenWorkspaceDetail,
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    stringResource(R.string.workspace_hub_btn_all_workspaces),
+                    stringResource(R.string.workspace_hub_btn_mounts_details),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            if (onOpenWorkspaceDetail != null) {
-                FilledTonalButton(
-                    onClick = onOpenWorkspaceDetail,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        stringResource(R.string.workspace_hub_btn_mounts_details),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
         }
 

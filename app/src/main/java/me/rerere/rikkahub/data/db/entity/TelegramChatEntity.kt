@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.db.entity
 
 import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
@@ -10,7 +12,18 @@ import androidx.room.PrimaryKey
  * One chat → one active conversation. The /reset command (or telegram_reset_chat tool) clears
  * this row, so the next inbound message creates a fresh conversation.
  */
-@Entity(tableName = "telegram_chats")
+@Entity(
+    tableName = "telegram_chats",
+    foreignKeys = [
+        ForeignKey(
+            entity = ConversationEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["conversationId"],
+            onDelete = ForeignKey.CASCADE,
+        )
+    ],
+    indices = [Index(value = ["conversationId"])],
+)
 data class TelegramChatEntity(
     @PrimaryKey val chatId: Long,
     /** Stringified UUID of the in-app Conversation this chat is bound to. */

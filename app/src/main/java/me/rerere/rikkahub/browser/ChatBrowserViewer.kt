@@ -112,6 +112,10 @@ fun ChatBrowserCornerFab(
     }
 }
 
+/** Viewer state of [conversationId]'s own session, or null when it has no live tabs. */
+fun Map<String, BrowserSessionUiState>.liveSessionFor(conversationId: String): BrowserSessionUiState? =
+    get(conversationId)?.takeIf { it.isVisibleForConversation(conversationId) }
+
 /**
  * Clean full-screen interactive viewer over the AI's live multi-tab Chromium session.
  *
@@ -124,21 +128,22 @@ fun ChatBrowserViewerDialog(
     conversationId: String,
     onDismiss: () -> Unit,
 ) {
-    val uiState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
-    val sessionPair = remember(conversationId, uiState.conversationId) {
-        HeadlessBrowserSessionPool.findForConversation(conversationId)
+    val sessionStates by BrowserController.sessionUiStatesFlow().collectAsStateWithLifecycle()
+    val visibleState = sessionStates.liveSessionFor(conversationId)
+    if (visibleState == null) {
+        LaunchedEffect(conversationId) { onDismiss() }
+        return
     }
-    val session = sessionPair?.second
-
-    if (session == null || !uiState.hasLiveTabs) {
-        LaunchedEffect(Unit) { onDismiss() }
+    val session = HeadlessBrowserSessionPool.findForConversation(conversationId)?.second
+    if (session == null) {
+        LaunchedEffect(conversationId) { onDismiss() }
         return
     }
 
-    var addressText by remember { mutableStateOf(uiState.currentUrl) }
+    var addressText by remember { mutableStateOf(visibleState.currentUrl) }
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(uiState.currentUrl) {
-        addressText = uiState.currentUrl
+    LaunchedEffect(visibleState.currentUrl) {
+        addressText = visibleState.currentUrl
     }
 
     // Re-parent the live WebView back to its offscreen host on exit so AI keeps the exact session.
@@ -237,11 +242,11 @@ fun ChatBrowserViewerDialog(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .background(
-                                if (uiState.isDesktopUa) MaterialTheme.colorScheme.primaryContainer
+                                if (visibleState.isDesktopUa) MaterialTheme.colorScheme.primaryContainer
                                 else MaterialTheme.colorScheme.surfaceContainerHigh
                             )
                             .clickable {
-                                val nextPreset = if (uiState.isDesktopUa) "mobile" else "desktop"
+                                val nextPreset = if (visibleState.isDesktopUa) "mobile" else "desktop"
                                 session.setUserAgent(nextPreset, applyToAllTabs = false, reload = true)
                             }
                             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -251,12 +256,12 @@ fun ChatBrowserViewerDialog(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
-                                imageVector = if (uiState.isDesktopUa) HugeIcons.Earth else HugeIcons.SmartPhone01,
+                                imageVector = if (visibleState.isDesktopUa) HugeIcons.Earth else HugeIcons.SmartPhone01,
                                 contentDescription = "Toggle Desktop/Mobile UA",
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
-                                text = if (uiState.isDesktopUa) "PC" else "M",
+                                text = if (visibleState.isDesktopUa) "PC" else "M",
                                 fontSize = 11.sp,
                             )
                         }
@@ -272,7 +277,7 @@ fun ChatBrowserViewerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    uiState.tabs.forEach { tab ->
+                    visibleState.tabs.forEach { tab ->
                         val active = tab.isActive
                         val bg = if (active) {
                             MaterialTheme.colorScheme.primaryContainer
@@ -309,21 +314,24 @@ fun ChatBrowserViewerDialog(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.widthIn(max = 130.dp),
                             )
-                            if (uiState.tabs.size > 1) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clip(CircleShape)
-                                        .clickable { session.closeTab(tab.id) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = HugeIcons.Cancel01,
-                                        contentDescription = "Close tab",
-                                        tint = fg,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        val (closed, _) = session.closeTab(tab.id)
+                                        if (shouldDismissBrowserViewerAfterTabClose(closed, session.listTabs().size)) {
+                                            onDismiss()
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Cancel01,
+                                    contentDescription = "Close tab",
+                                    tint = fg,
+                                    modifier = Modifier.size(12.dp),
+                                )
                             }
                         }
                     }
@@ -344,9 +352,9 @@ fun ChatBrowserViewerDialog(
                     }
                 }
 
-                if (uiState.loadProgress in 1..99) {
+                if (visibleState.loadProgress in 1..99) {
                     LinearProgressIndicator(
-                        progress = { uiState.loadProgress / 100f },
+                        progress = { visibleState.loadProgress / 100f },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp),
@@ -356,7 +364,7 @@ fun ChatBrowserViewerDialog(
                 }
 
                 // Live re-parented Chromium WebView host
-                val activeTabId = uiState.activeTabId
+                val activeTabId = visibleState.activeTabId
                 AndroidView(
                     modifier = Modifier
                         .weight(1f)

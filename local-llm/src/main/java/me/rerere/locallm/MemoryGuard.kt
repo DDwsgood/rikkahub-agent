@@ -2,6 +2,7 @@ package me.rerere.locallm
 
 import android.app.ActivityManager
 import android.content.Context
+import kotlin.math.ceil
 
 /**
  * Bounds-check before loading a local model into memory. Loading a 4 GB model file on
@@ -38,7 +39,7 @@ object MemoryGuard {
         if (modelFileBytes <= budget) return Decision.Ok
         // Inverse of the budget formula: ceil(modelBytes / 0.7). Using ceil so the
         // reported number is never lower than what would actually be required.
-        val required = ((modelFileBytes / MODEL_BUDGET_FRACTION) + 0.5).toLong()
+        val required = ceil(modelFileBytes / MODEL_BUDGET_FRACTION).toLong()
         return Decision.TooLarge(
             modelFileBytes = modelFileBytes,
             availMemBytes = availMemBytes,
@@ -46,13 +47,17 @@ object MemoryGuard {
         )
     }
 
-    /**
-     * Production entry point. Reads the live availMem from ActivityManager.
-     */
-    fun canLoad(context: Context, modelFileBytes: Long): Decision {
+    /** Live available system memory in bytes, read from ActivityManager. */
+    fun availableMemoryBytes(context: Context): Long {
         val info = ActivityManager.MemoryInfo()
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         am.getMemoryInfo(info)
-        return decide(modelFileBytes, info.availMem)
+        return info.availMem
     }
+
+    /**
+     * Production entry point. Reads the live availMem from ActivityManager.
+     */
+    fun canLoad(context: Context, modelFileBytes: Long): Decision =
+        decide(modelFileBytes, availableMemoryBytes(context))
 }

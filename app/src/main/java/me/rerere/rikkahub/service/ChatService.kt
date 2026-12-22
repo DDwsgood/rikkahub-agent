@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -37,12 +38,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
@@ -75,6 +80,7 @@ import me.rerere.rikkahub.utils.sendNotification
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationHandler
+import me.rerere.rikkahub.data.ai.localizedGenerationFailure
 import me.rerere.rikkahub.data.ai.approval.ToolReviewAction
 import me.rerere.rikkahub.data.ai.reviewForPermissionMode
 import me.rerere.rikkahub.data.ai.mcp.McpManager
@@ -100,7 +106,6 @@ import me.rerere.rikkahub.data.ai.tools.createSkillTools
 import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
 import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
-import me.rerere.rikkahub.data.preferences.isWorkspaceToolName
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
@@ -119,6 +124,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.chatReasoning
 import me.rerere.rikkahub.data.datastore.rememberChatModel
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.DEFAULT_AUTO_MODEL_ID
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -126,6 +132,15 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCompactionContextLength
 import me.rerere.rikkahub.data.datastore.getContextCompactionTargetTokens
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.bot.CapabilityPack
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
+import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskSession
+import me.rerere.rikkahub.data.bot.TaskTriggerSource
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
+import me.rerere.rikkahub.data.bot.ModelTier
+import me.rerere.rikkahub.data.bot.TaskPresentationMode
+import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
@@ -145,6 +160,7 @@ import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.NetworkChangeMonitor
 import me.rerere.rikkahub.utils.applyPlaceholders
 import java.time.Instant
 import java.util.Locale
@@ -175,6 +191,8 @@ private const val MIN_AUTOMATIC_TAIL_BUDGET_TOKENS = 512
  * without turning Room into the stream's bottleneck.
  */
 private const val STREAMING_PERSIST_INTERVAL_MS = 500L
+/** After this idle gap between model rounds, evict stale idle OkHttp connections before the next request. */
+private const val STALE_CONNECTION_IDLE_GAP_MS = 20_000L
 
 private fun Throwable.isContextLimitError(): Boolean {
     val markers = listOf(
@@ -253,6 +271,7 @@ internal data class SendMessageTurn(
     val result: CompletableDeferred<SendMessageResult>,
     val job: Job?,
     val userNodeId: Uuid? = null,
+    val resumes: TurnResumes = TurnResumes(),
 )
 
 /**
@@ -423,6 +442,334 @@ internal fun isStalledTurn(succeeded: Boolean, lastMessage: UIMessage?): Boolean
     return lastMessage.parts.filterIsInstance<UIMessagePart.Text>().none { it.text.isNotBlank() }
 }
 
+/**
+ * Resolves the assistant profile for a conversation. In Bot mode every conversation (Main Bot,
+ * Task Sessions, scratchpad, and restored legacy history) pins the DEFAULT_ASSISTANT_ID row when
+ * present: a stale legacy `assistantId` must never silently swap workspaceId/enabledSkills/
+ * memory/MCP configuration back to a retired assistant. Pre-migration installs keep their own
+ * stored assistantId.
+ */
+internal fun resolveConversationAssistant(
+    settings: Settings,
+    conversationId: Uuid,
+    conversationAssistantId: Uuid?,
+): Assistant {
+    if (settings.botModeMigrated || conversationId == MAIN_BOT_CONVERSATION_ID) {
+        settings.getAssistantById(DEFAULT_ASSISTANT_ID)?.let { return it }
+    }
+    conversationAssistantId?.let { settings.getAssistantById(it) }?.let { return it }
+    return settings.getCurrentAssistant()
+}
+
+/**
+ * Observes the active generation job for [conversationId], switching to the replacement
+ * session's [ConversationSession.generationJob] whenever the session map changes. A captured
+ * StateFlow from an evicted session would stay permanently null and make approval-resume
+ * waiters return early even though the replacement session is generating.
+ */
+internal fun conversationGenerationJobFlow(
+    sessions: Map<Uuid, ConversationSession>,
+    sessionsVersion: Flow<Long>,
+    conversationId: Uuid,
+): Flow<Job?> = sessionsVersion
+    .flatMapLatest { sessions[conversationId]?.generationJob ?: flowOf(null) }
+    .distinctUntilChanged()
+
+/**
+ * Resolves the Pending tool targeted by an approval request, rejecting stale/forged requests.
+ * The pending tool is the source of truth for the approved tool name: when a caller supplies
+ * [requestedToolName] (e.g. the Web route or UI card) it must match the actual pending tool.
+ * Returns null when [toolCallId] is blank, no matching Pending tool exists on the selected
+ * turn branch, or the supplied name does not match.
+ */
+internal fun resolvePendingToolForApproval(
+    conversation: Conversation,
+    toolCallId: String,
+    requestedToolName: String? = null,
+): UIMessagePart.Tool? {
+    if (toolCallId.isBlank()) return null
+    val pendingTool = conversation.currentMessages
+        .asSequence()
+        .flatMap { it.parts.asSequence() }
+        .filterIsInstance<UIMessagePart.Tool>()
+        .firstOrNull { it.toolCallId == toolCallId && it.isPending }
+        ?: return null
+    if (pendingTool.toolName.isBlank()) return null
+    if (requestedToolName != null && requestedToolName != pendingTool.toolName) return null
+    return pendingTool
+}
+
+internal data class PendingToolApprovalUpdate(
+    val updatedConversation: Conversation,
+    val toolName: String,
+)
+
+/**
+ * Applies an approval/denial/answer to the validated Pending tool and returns the mutated
+ * conversation plus the actual tool name. Returns null when the request targets a tool that is
+ * no longer Pending or supplies a mismatched tool name, so callers can skip both the state
+ * mutation and any broader-scope grant.
+ */
+internal fun applyPendingToolApproval(
+    conversation: Conversation,
+    toolCallId: String,
+    approved: Boolean,
+    reason: String = "",
+    answer: String? = null,
+    requestedToolName: String? = null,
+): PendingToolApprovalUpdate? {
+    val pendingTool = resolvePendingToolForApproval(
+        conversation = conversation,
+        toolCallId = toolCallId,
+        requestedToolName = requestedToolName,
+    ) ?: return null
+    val newApprovalState = when {
+        answer != null -> ToolApprovalState.Answered(answer)
+        approved -> ToolApprovalState.Approved
+        else -> ToolApprovalState.Denied(reason)
+    }
+    val updatedNodes = conversation.messageNodes.map { node ->
+        node.copy(
+            messages = node.messages.map { msg ->
+                msg.copy(
+                    parts = msg.parts.map { part ->
+                        if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) {
+                            part.copy(approvalState = newApprovalState)
+                        } else part
+                    }
+                )
+            }
+        )
+    }
+    return PendingToolApprovalUpdate(
+        updatedConversation = conversation.copy(messageNodes = updatedNodes),
+        toolName = pendingTool.toolName,
+    )
+}
+
+/**
+ * Marks every non-terminal pending tool in [conversation] as cancelled by the user. Shared by
+ * stopGeneration and the interrupted-turn cleanup path so a stopped turn can never be resumed
+ * by an old approval card/button.
+ */
+internal fun cancelPendingToolsByUser(conversation: Conversation): Conversation {
+    var changed = false
+    val updatedNodes = conversation.messageNodes.map { node ->
+        node.copy(
+            messages = node.messages.map { msg ->
+                val updated = msg.finishPendingTools(::cancelToolByUser)
+                if (updated !== msg) changed = true
+                updated
+            }
+        )
+    }
+    return if (changed) conversation.copy(messageNodes = updatedNodes) else conversation
+}
+
+internal fun cancelToolByUser(tool: UIMessagePart.Tool): UIMessagePart.Tool {
+    return tool.copy(
+        output = listOf(
+            UIMessagePart.Text(
+                """{"status":"cancelled","error":"Generation cancelled by user before tool execution completed."}"""
+            )
+        )
+    )
+}
+
+/**
+ * Installs [key] via [ConcurrentHashMap.computeIfAbsent] and invokes [onInstalled] only after
+ * the new value is visible in the map. Running observers must never be notified from inside the
+ * mapping function: ConcurrentHashMap publishes the mapping only after the function returns, so
+ * a StateFlow-based observer could read a stale map and permanently miss the new session.
+ */
+internal fun <K : Any, V : Any> ConcurrentHashMap<K, V>.computeIfAbsentInstalled(
+    key: K,
+    create: () -> V,
+    onInstalled: (V) -> Unit,
+): V {
+    val existing = this[key]
+    if (existing != null) return existing
+    var createdValue: V? = null
+    val value = computeIfAbsent(key) {
+        create().also { createdValue = it }
+    }
+    if (createdValue === value) {
+        onInstalled(value)
+    }
+    return value
+}
+
+/**
+ * Whether stopping [conversationId] on behalf of a Telegram chat owns the whole shared session.
+ * For MAIN_BOT_CONVERSATION_ID, a foreign active job (phone or another Telegram chat) or a
+ * phone-owned pending approval must be left untouched. A different current job still belongs to
+ * this Telegram chat when the active turn origin/chat id match (for example the approval-resume
+ * generation job created after the initial job completed), and an idle Telegram-owned turn waiting
+ * for tool approval is ours too so its pending tools get cleaned up.
+ */
+internal fun shouldStopOwnedConversation(
+    conversationId: Uuid,
+    ownedJob: Job?,
+    currentJob: Job?,
+    activeTurnOrigin: ChatService.TurnOrigin,
+    activeTurnTelegramChatId: Long?,
+    requestingTelegramChatId: Long?,
+): Boolean {
+    if (conversationId != MAIN_BOT_CONVERSATION_ID) return true
+    if (ownedJob != null && currentJob === ownedJob) return true
+    if (activeTurnOrigin != ChatService.TurnOrigin.TELEGRAM) return false
+    return requestingTelegramChatId == null ||
+        activeTurnTelegramChatId == null ||
+        activeTurnTelegramChatId == requestingTelegramChatId
+}
+
+internal enum class SteerMessageDecision {
+    SteerActiveJob,
+    FallbackSend,
+    NotGenerating,
+    PendingApproval,
+}
+
+/**
+ * Decides how [ChatService.steerMessage] may deliver a mid-generation message. Steering is only
+ * allowed into a genuinely active, non-paused generation job. A conversation paused on a pending
+ * tool approval/escalation must NEVER fall through to a fresh `sendMessage` turn: that turn's
+ * interrupted-pending-tool cleanup would cancel the Pending tool and orphan its escalation.
+ */
+internal fun decideSteerMessage(
+    hasActiveGenerationJob: Boolean,
+    hasPendingApproval: Boolean,
+    fallbackToSend: Boolean,
+): SteerMessageDecision = when {
+    hasActiveGenerationJob && !hasPendingApproval -> SteerMessageDecision.SteerActiveJob
+    hasPendingApproval -> SteerMessageDecision.PendingApproval
+    fallbackToSend -> SteerMessageDecision.FallbackSend
+    else -> SteerMessageDecision.NotGenerating
+}
+
+/**
+ * Persists a ChatScope/Always approval grant on an independent NonCancellable coroutine so a
+ * rapid second tap or stop cannot drop it. Callers that immediately resume generation must
+ * join the returned job first: the resumed turn snapshots tool-approval state, and DataStore
+ * writes are only guaranteed visible after completion.
+ */
+internal fun launchApprovalScopeGrant(
+    scope: CoroutineScope,
+    conversationId: Uuid,
+    toolName: String,
+    approvalScope: ChatService.ApprovalScope,
+    preferences: me.rerere.rikkahub.data.preferences.ToolApprovalPreferences,
+): Job? {
+    if (approvalScope == ChatService.ApprovalScope.Once) return null
+    return scope.launch(NonCancellable) {
+        runCatching {
+            when (approvalScope) {
+                ChatService.ApprovalScope.ChatScope ->
+                    me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.grantForChat(conversationId, toolName)
+                ChatService.ApprovalScope.Always -> preferences.grantAlways(toolName)
+                ChatService.ApprovalScope.Once -> Unit
+            }
+        }.onFailure { Log.w(TAG, "approval grant write failed", it) }
+    }
+}
+
+/**
+ * Shared session classification for the normal generation path and `rerunTool`. Keeping both
+ * paths on one policy prevents reruns from falling back to legacy per-assistant tools or
+ * bypassing capability-pack/MCP gating when a conversation has no TaskSession row in Bot mode.
+ */
+internal data class SessionToolPolicy(
+    val sessionKind: SessionKind?,
+    val isMainBotSession: Boolean,
+    val isScratchpadSession: Boolean,
+    val isBotUnscopedSession: Boolean,
+    val activeTaskSession: TaskSession?,
+) {
+    val usesPackTools: Boolean
+        get() = activeTaskSession != null || isScratchpadSession || isBotUnscopedSession
+}
+
+internal fun resolveSessionToolPolicy(
+    conversationId: Uuid,
+    row: TaskSession?,
+    botModeMigrated: Boolean,
+): SessionToolPolicy {
+    val sessionKind = row?.sessionKind
+    // MAIN_BOT is not only the pinned phone/Telegram thread: explicit Web-created Main Bot
+    // conversations also carry a MAIN_BOT session row so they keep the full Main Bot surface
+    // (orchestration/memory/prompt) instead of falling into the strict-empty unscoped path.
+    val isMainBotSession = conversationId == MAIN_BOT_CONVERSATION_ID ||
+        sessionKind == SessionKind.MAIN_BOT
+    val isScratchpadSession = sessionKind == SessionKind.SCRATCHPAD
+    val activeTaskSession = row?.takeIf { it.sessionKind == SessionKind.TASK }
+    val isBotUnscopedSession = botModeMigrated && sessionKind == null && !isMainBotSession
+    return SessionToolPolicy(
+        sessionKind = sessionKind,
+        isMainBotSession = isMainBotSession,
+        isScratchpadSession = isScratchpadSession,
+        isBotUnscopedSession = isBotUnscopedSession,
+        activeTaskSession = activeTaskSession,
+    )
+}
+
+private val UNATTENDED_TASK_TRIGGERS = setOf(
+    TaskTriggerSource.CRON,
+    TaskTriggerSource.WORKFLOW,
+    TaskTriggerSource.EXTERNAL,
+)
+
+/**
+ * Whether the current LLM turn has no interactive approval/UI channel.
+ *
+ * `markBrowserHeadless` alone does NOT imply unattended: Telegram and user-dispatched Task
+ * sessions keep an approval channel and must stay interactive for MCP egress/stdio policy.
+ * `mark()` conversations (sub-agents, skill tests, memory curation) auto-approve and are
+ * unattended; autonomous Task sessions triggered by Cron/Workflow/External automation are
+ * unattended even when the worker only acquired the browser-headless token (Cron LLM runs use
+ * `markBrowserHeadless` with `shouldAutoApprove=false`). MCP egress/stdio policy keys off this
+ * flag.
+ */
+internal fun resolveSessionUnattended(
+    conversationId: Uuid,
+    activeTaskSession: TaskSession?,
+): Boolean {
+    if (me.rerere.rikkahub.data.ai.tools.HeadlessConversations.shouldAutoApprove(conversationId)) return true
+    val trigger = activeTaskSession?.triggerSource ?: return false
+    return trigger in UNATTENDED_TASK_TRIGGERS
+}
+
+/**
+ * Resolves live effective capability packs for a session:
+ * - scratchpad: global enabled packs;
+ * - Bot-mode unscoped session (non-main, no TaskSession row): strict empty set;
+ * - engine-tracked task: caller-supplied live authorized packs (already includes one-time
+ *   exceptions and immediate global revocation);
+ * - untracked task (e.g. after restart): `(grantedPacks ∩ liveGlobal) ∪ oneTimeExceptionPacks`.
+ */
+internal fun resolveEffectivePacksForSession(
+    policy: SessionToolPolicy,
+    liveGlobalEnabledPacks: Set<CapabilityPack>,
+    liveTrackedAuthorizedPacks: Set<CapabilityPack>? = null,
+): Set<CapabilityPack> {
+    if (policy.isScratchpadSession) return liveGlobalEnabledPacks
+    if (policy.isBotUnscopedSession) return emptySet()
+    if (liveTrackedAuthorizedPacks != null) return liveTrackedAuthorizedPacks
+    val task = policy.activeTaskSession ?: return emptySet()
+    return (task.grantedPacks intersect liveGlobalEnabledPacks) union task.oneTimeExceptionPacks
+}
+
+internal fun allowsWorkspaceToolsForPolicy(policy: SessionToolPolicy, packs: Set<CapabilityPack>?): Boolean = when {
+    policy.usesPackTools -> packs != null && CapabilityPack.WORKSPACE in packs
+    policy.isMainBotSession -> false
+    else -> true
+}
+
+internal fun allowsMcpToolsForPolicy(policy: SessionToolPolicy, packs: Set<CapabilityPack>?): Boolean = when {
+    policy.usesPackTools -> packs != null && CapabilityPack.PRIVACY_EXTERNAL in packs
+    policy.isMainBotSession -> false
+    else -> true
+}
+
 internal fun createForkConversation(
     source: Conversation,
     messageNodes: List<MessageNode>,
@@ -436,6 +783,71 @@ internal fun createForkConversation(
     workspaceCwd = source.workspaceCwd,
     folderId = source.folderId,
 )
+
+/**
+ * Builds the TaskSession row that preserves a fork's source session kind:
+ * - SCRATCHPAD: keep strict privacy isolation (empty capability packs, terminal row);
+ * - MAIN_BOT (pinned fixed id or an existing MAIN_BOT row): new random-id Main Bot conversation
+ *   must still resolve as Main Bot, not as a strict-empty unscoped Bot session. Mirrors
+ *   `webConversationSessionRow` fields (global packs, BALANCED tier, resolved model, direct
+ *   deliverable presentation, running status);
+ * - any ordinary/legacy conversation without one of those kinds: no row (never mis-tag).
+ */
+internal fun createForkTaskSessionRow(
+    sourceConversation: Conversation,
+    sourceTaskSession: TaskSession?,
+    forkConversation: Conversation,
+    settings: Settings?,
+    nowMs: Long = System.currentTimeMillis(),
+): TaskSession? {
+    val sourceKind = sourceTaskSession?.sessionKind
+    val isMainBotSource = sourceConversation.id == MAIN_BOT_CONVERSATION_ID ||
+        sourceKind == SessionKind.MAIN_BOT
+    return when {
+        sourceKind == SessionKind.SCRATCHPAD && sourceTaskSession != null -> TaskSession(
+            conversationId = forkConversation.id,
+            parentConversationId = sourceTaskSession.parentConversationId,
+            agentRunId = null,
+            sessionKind = SessionKind.SCRATCHPAD,
+            triggerSource = TaskTriggerSource.USER_DISPATCH,
+            title = forkConversation.title.ifBlank { sourceTaskSession.title },
+            modelTier = sourceTaskSession.modelTier,
+            resolvedModelId = sourceTaskSession.resolvedModelId,
+            grantedPacks = emptySet(),
+            presentationMode = sourceTaskSession.presentationMode,
+            status = TaskSessionStatus.SUCCEEDED,
+            createdAtMs = nowMs,
+            updatedAtMs = nowMs,
+            finishedAtMs = nowMs,
+        )
+        isMainBotSource -> {
+            val effectiveSettings = settings ?: return null
+            TaskSession(
+                conversationId = forkConversation.id,
+                parentConversationId = null,
+                agentRunId = null,
+                sessionKind = SessionKind.MAIN_BOT,
+                triggerSource = TaskTriggerSource.USER_DISPATCH,
+                title = forkConversation.title.ifBlank {
+                    sourceConversation.title.ifBlank { sourceTaskSession?.title.orEmpty() }
+                },
+                modelTier = ModelTier.BALANCED,
+                resolvedModelId = CapabilityPackCatalog.resolveModelId(
+                    settings = effectiveSettings,
+                    tier = ModelTier.BALANCED,
+                ),
+                grantedPacks = effectiveSettings.enabledCapabilityPacks,
+                oneTimeExceptionPacks = emptySet(),
+                presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+                status = TaskSessionStatus.RUNNING,
+                workspaceCwd = forkConversation.workspaceCwd,
+                createdAtMs = nowMs,
+                updatedAtMs = nowMs,
+            )
+        }
+        else -> null
+    }
+}
 
 data class ChatError(
     val id: Uuid = Uuid.random(),
@@ -736,6 +1148,10 @@ class ChatService(
         when (event) {
             Lifecycle.Event.ON_START -> {
                 _isForeground.value = true
+                // Returning to the foreground is a good point to drop idle sockets that may
+                // have gone stale while the process was backgrounded/dozing. OkHttp 5.x only
+                // closes connections without active calls, so in-flight SSE streams are safe.
+                NetworkChangeMonitor.evictIdleConnections("foreground_resume")
                 liveUpdates.keys.toList().forEach(::cancelLiveUpdateNotification)
             }
             Lifecycle.Event.ON_STOP -> {
@@ -789,31 +1205,35 @@ class ChatService(
     // ---- Session 管理 ----
 
     private fun getOrCreateSession(conversationId: Uuid): ConversationSession {
-        return sessions.computeIfAbsent(conversationId) { id ->
-            val settings = settingsStore.settingsFlow.value
-            ConversationSession(
-                id = id,
-                initial = Conversation.ofId(
-                    id = id,
-                    assistantId = settings.getCurrentAssistant().id
-                ),
-                scope = appScope,
-                onIdle = { removeSession(it) },
-                onGenerationFinished = { id, cause ->
-                    val session = sessions[id]
-                    if (cause != null) session?.messageQueue?.pause()
-                    if (session?.state?.value?.currentMessages?.any { message ->
-                            message.parts.any { it is UIMessagePart.Tool && it.isPending }
-                        } == true) {
-                        session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
-                    }
-                    appScope.launch { dispatchNextQueuedMessage(id) }
-                },
-            ).also {
-                _sessionsVersion.value++
-                Log.i(TAG, "createSession: $id (total: ${sessions.size + 1})")
-            }
-        }
+        return sessions.computeIfAbsentInstalled(
+            key = conversationId,
+            create = {
+                val settings = settingsStore.settingsFlow.value
+                ConversationSession(
+                    id = conversationId,
+                    initial = Conversation.ofId(
+                        id = conversationId,
+                        assistantId = resolveConversationAssistant(settings, conversationId, null).id
+                    ),
+                    scope = appScope,
+                    onIdle = { removeSession(it) },
+                    onGenerationFinished = { id, cause ->
+                        val session = sessions[id]
+                        if (cause != null) session?.messageQueue?.pause()
+                        if (session?.state?.value?.currentMessages?.any { message ->
+                                message.parts.any { it is UIMessagePart.Tool && it.isPending }
+                            } == true) {
+                            session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
+                        }
+                        appScope.launch { dispatchNextQueuedMessage(id) }
+                    },
+                )
+            },
+            onInstalled = {
+                _sessionsVersion.update { version -> version + 1 }
+                Log.i(TAG, "createSession: $conversationId (total: ${sessions.size})")
+            },
+        )
     }
 
     private fun removeSession(conversationId: Uuid) {
@@ -835,7 +1255,7 @@ class ChatService(
                 persistenceMutexes.remove(conversationId)
                 lastStreamingPersistAt.remove(conversationId)
             }
-            _sessionsVersion.value++
+            _sessionsVersion.update { version -> version + 1 }
             Log.i(TAG, "removeSession: $conversationId (remaining: ${sessions.size})")
         }
     }
@@ -855,7 +1275,7 @@ class ChatService(
         pendingStreamingPersistence.remove(conversationId)
         lastStreamingPersistAt.remove(conversationId)
         persistenceMutexes.remove(conversationId)
-        _sessionsVersion.value++
+        _sessionsVersion.update { version -> version + 1 }
         Log.i(TAG, "dropSession: $conversationId (remaining: ${sessions.size})")
     }
 
@@ -921,13 +1341,13 @@ class ChatService(
         return getOrCreateSession(conversationId).state
     }
 
-    fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> {
-        val session = sessions[conversationId] ?: return flowOf(null)
-        return session.generationJob
-    }
+    fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> =
+        conversationGenerationJobFlow(sessions, _sessionsVersion, conversationId)
 
     private val emptyWaitingTasksFlow =
         MutableStateFlow<me.rerere.rikkahub.data.bot.WaitingTasksState?>(null).asStateFlow()
+
+    internal fun currentGenerationJob(conversationId: Uuid): Job? = sessions[conversationId]?.getJob()
 
     fun getProcessingStatusFlow(conversationId: Uuid): StateFlow<String?> {
         return getOrCreateSession(conversationId).processingStatus
@@ -1003,7 +1423,7 @@ class ChatService(
             } else {
                 // 新建对话, 并添加预设消息
                 val currentSettings = settingsStore.awaitLoadedSettings()
-                val assistant = currentSettings.getCurrentAssistant()
+                val assistant = resolveConversationAssistant(currentSettings, conversationId, null)
                 val newConversation = Conversation.ofId(
                     id = conversationId,
                     assistantId = assistant.id,
@@ -1129,6 +1549,7 @@ class ChatService(
 
         val session = getOrCreateSession(conversationId)
         val assignedUserNodeId = Uuid.random()
+        val resumes = TurnResumes()
         var previousJob: Job? = null
 
         val job = launchGenerationJob(keepAliveInBackground = answer) {
@@ -1146,6 +1567,7 @@ class ChatService(
                     session.activeTurnTelegramChatId = telegramChatId
                     session.activeTurnReplyToMessageId = replyToMessageId
                     session.activeTurnAddendum = systemAddendum
+                    session.activeTurnResumes = resumes
                     session.pendingDelivery = null
 
                     val currentConversation = mutexFor(conversationId).withLock {
@@ -1163,8 +1585,11 @@ class ChatService(
                     // global current-assistant pointer — otherwise switching assistants mid-
                     // generation makes one conversation preprocess input with another's config.
                     val settings = settingsStore.awaitLoadedSettings()
-                    val assistant = settings.getAssistantById(currentConversation.assistantId)
-                        ?: settings.getCurrentAssistant()
+                    val assistant = resolveConversationAssistant(
+                        settings,
+                        conversationId,
+                        currentConversation.assistantId,
+                    )
                     val processedContent = preprocessUserInputParts(content, assistant)
 
                     // 添加消息到列表
@@ -1207,6 +1632,7 @@ class ChatService(
                         ?.id
                     if (!hasPendingToolAfter) {
                         session.activeTurnAddendum = null
+                        me.rerere.rikkahub.data.ai.config.AppConfigSession.clearSetupTurn(conversationId)
                     }
                     if (emitGenerationDone && generationError == null && hasPendingToolAfter) {
                         session.pendingDelivery = GenerationCompletionEvent(
@@ -1259,7 +1685,7 @@ class ChatService(
         previousJob = session.getJob()
         session.setJob(job)
         job.start()
-        return SendMessageTurn(result, job, userNodeId = assignedUserNodeId)
+        return SendMessageTurn(result, job, userNodeId = assignedUserNodeId, resumes = resumes)
     }
 
     // ---- 消息队列（上游 2.5.1：语音模式等入口按顺序发送） ----
@@ -1409,7 +1835,9 @@ class ChatService(
      * atomic), and any enqueue made after the last drain is caught by the job's
      * completion hook, which drains again when the generation job finishes.
      *
-     * Falls back to a plain [sendMessage] when no generation is running.
+     * Falls back to a plain [sendMessage] when no generation is running and no approval is
+     * pending. While a tool approval/escalation is pending this returns a `pending_approval`
+     * failure instead of starting a new turn (which would cancel the Pending tool).
      */
     fun steerMessage(
         conversationId: Uuid,
@@ -1417,16 +1845,36 @@ class ChatService(
         fallbackToSend: Boolean = true,
     ): CompletableDeferred<SendMessageResult> {
         val session = getOrCreateSession(conversationId)
-        val job = session.getJob()
-        if (job == null || !job.isActive || content.isEmptyInputMessage()) {
-            if (!fallbackToSend) {
-                return CompletableDeferred(
-                    SendMessageResult(success = false, errorMessage = "not_generating")
-                )
+        if (content.isEmptyInputMessage()) {
+            return if (fallbackToSend) {
+                sendMessage(conversationId, content)
+            } else {
+                CompletableDeferred(SendMessageResult(success = false, errorMessage = "not_generating"))
             }
-            // Not generating (or nothing to send): identical semantics to sendMessage.
-            return sendMessage(conversationId, content)
         }
+        val job = session.getJob()?.takeIf { it.isActive }
+        val hasPendingToolApproval = session.state.value.currentMessages.any { message ->
+            message.parts.any { part -> part is UIMessagePart.Tool && part.isPending }
+        }
+        val hasPendingEscalation = taskEscalationCoordinator?.getPending(conversationId) != null
+        when (
+            decideSteerMessage(
+                hasActiveGenerationJob = job != null,
+                hasPendingApproval = hasPendingToolApproval || hasPendingEscalation,
+                fallbackToSend = fallbackToSend,
+            )
+        ) {
+            SteerMessageDecision.NotGenerating -> return CompletableDeferred(
+                SendMessageResult(success = false, errorMessage = "not_generating")
+            )
+            SteerMessageDecision.PendingApproval -> return CompletableDeferred(
+                SendMessageResult(success = false, errorMessage = "pending_approval")
+            )
+            SteerMessageDecision.FallbackSend -> return sendMessage(conversationId, content)
+            SteerMessageDecision.SteerActiveJob -> Unit
+        }
+        val activeJob = job
+            ?: return CompletableDeferred(SendMessageResult(success = false, errorMessage = "not_generating"))
 
         val result = CompletableDeferred<SendMessageResult>()
 
@@ -1434,7 +1882,7 @@ class ChatService(
         // steer which misses every in-loop drain (e.g. enqueued during the very last
         // model call) is still picked up when the job finishes, because
         // invokeOnCompletion also fires immediately for an already-completed job.
-        job.invokeOnCompletion { cause ->
+        activeJob.invokeOnCompletion { cause ->
             if (cause is CancellationException || sessions[conversationId]?.isGenerating == true) {
                 // Cancelled turn: no follow-up — the message stays in the transcript and
                 // will be part of the next turn's context. New generation already
@@ -1448,8 +1896,11 @@ class ChatService(
             runCatching {
                 val settings = settingsStore.awaitLoadedSettings()
                 val conversation = getConversationFlow(conversationId).value
-                val assistant = settings.getAssistantById(conversation.assistantId)
-                    ?: settings.getCurrentAssistant()
+                val assistant = resolveConversationAssistant(
+                    settings,
+                    conversationId,
+                    conversation.assistantId,
+                )
                 val processedContent = preprocessUserInputParts(content, assistant)
                 val message = UIMessage(role = MessageRole.USER, parts = processedContent)
 
@@ -1541,6 +1992,8 @@ class ChatService(
         // re-read the global getCurrentAssistant() here or a mid-turn assistant switch makes the
         // router read fastPathRouterEnabled / localTools off the wrong assistant.
         if (!assistant.fastPathRouterEnabled) return false
+        // The legacy router does not carry live pack grants. Isolated sessions use the normal tool pipeline.
+        if (conversationId != MAIN_BOT_CONVERSATION_ID && taskSessionRepository?.getById(conversationId) != null) return false
 
         val userText = userParts.filterIsInstance<UIMessagePart.Text>().joinToString(" ") { it.text }.trim()
         if (userText.isBlank()) return false
@@ -1553,7 +2006,9 @@ class ChatService(
         // Fast-path is gated on !isHeadless above; pass the caller context so any tools the
         // router fires inherit the right assistant id (workflows / sub-agents / etc).
         val tools = localTools.getTools(
-            assistant.localTools,
+            if (conversationId == MAIN_BOT_CONVERSATION_ID) {
+                CapabilityPackCatalog.mainToolOptions(settingsStore.settingsFlow.value.enabledCapabilityPacks)
+            } else assistant.localTools,
             me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
                 callerAssistantId = assistant.id.toString(),
                 callerConversationId = conversationId.toString(),
@@ -1673,6 +2128,8 @@ class ChatService(
         val job = launchGenerationJob {
             try {
                 previousJob?.join()
+                // The regenerated answer is not part of the turn that is being replaced.
+                session.activeTurnResumes = null
                 val conversation = session.state.value
 
                 // Locate the message's node up front. indexOf returns -1 when the node is no
@@ -1757,29 +2214,14 @@ class ChatService(
         // generation never resumes. The YOLO toggle masked this because auto-approval
         // skips the Pending → handleToolApproval path entirely.
         val priorGenerationJob = session.getJob()
-
-        // Commit the broader-scope grant on a NonCancellable scope BEFORE the cancellable
-        // mutation block. Previous design ran grantAlways() inside the cancellable
-        // appScope.launch — a rapid second tap would cancel the first job and silently
-        // drop the persisted Always-Allow grant; the user thinks they granted it, the next
-        // prompt reappears. NonCancellable + before-launch-completion guarantees the write.
-        if (approved && toolName != null && scope != ApprovalScope.Once) {
-            appScope.launch(NonCancellable) {
-                runCatching {
-                    // Smart-cast on the surrounding `if` excluded Once already, so only
-                    // ChatScope and Always remain — the when is exhaustive without else.
-                    when (scope) {
-                        ApprovalScope.ChatScope -> me.rerere.rikkahub.data.ai.tools
-                            .ToolApprovalAllowList.grantForChat(conversationId, toolName)
-                        ApprovalScope.Always -> grantAlwaysScope(conversationId, toolName)
-                        ApprovalScope.Once -> Unit
-                    }
-                }.onFailure { Log.w(TAG, "approval grant write failed", it) }
-            }
-        }
+        // Set once the approval is applied; stays null for stale taps, which resume nothing.
+        var turnResumes: TurnResumes? = null
+        var resumeFailure: String? = null
 
         val job = launchGenerationJob {
             try {
+                var approvalGrantJob: Job? = null
+                var approvalApplied = false
                 convMutex.withLock {
                     // Hydrate from disk if the in-memory session is empty (post-restart
                     // path). Without this, the snapshot read below sees an empty
@@ -1789,35 +2231,44 @@ class ChatService(
 
                     afterPreviousGeneration(priorGenerationJob) {
                         val conversation = session.state.value
-                        // Ignore double taps and stale approvals for completed or inactive tools.
-                        if (conversation.currentMessages.none { message ->
-                                message.getTools().any { it.toolCallId == toolCallId && it.isPending }
-                            }) return@afterPreviousGeneration
-                        val newApprovalState = when {
-                            answer != null -> ToolApprovalState.Answered(answer)
-                            approved -> ToolApprovalState.Approved
-                            else -> ToolApprovalState.Denied(reason)
+                        // Ignore double taps, stale approvals for completed/cancelled tools,
+                        // and forged tool names. The actual pending tool is the source of
+                        // truth for what (if anything) may be granted broader scope.
+                        val approvalUpdate = applyPendingToolApproval(
+                            conversation = conversation,
+                            toolCallId = toolCallId,
+                            approved = approved,
+                            reason = reason,
+                            answer = answer,
+                            requestedToolName = toolName,
+                        )
+                        if (approvalUpdate == null) {
+                            Log.w(
+                                TAG,
+                                "ignoring approval for non-pending or mismatched tool conv=$conversationId call=$toolCallId name=$toolName",
+                            )
+                            return@afterPreviousGeneration
                         }
+                        turnResumes = session.activeTurnResumes
+                        saveConversation(conversationId, approvalUpdate.updatedConversation)
 
-                        // Update the tool approval state on the SPECIFIC tool that was
-                        // approved (already confirmed Pending above).
-                        val updatedNodes = conversation.messageNodes.map { node ->
-                            node.copy(
-                                messages = node.messages.map { msg ->
-                                    msg.copy(
-                                        parts = msg.parts.map { part ->
-                                            if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) {
-                                                part.copy(approvalState = newApprovalState)
-                                            } else part
-                                        }
-                                    )
-                                }
+                        // Only persist a broader-scope grant after a real Pending tool was
+                        // validated. NonCancellable survives a rapid second tap/stop, and the
+                        // resumed generation joins this job before snapshotting approval state.
+                        if (approved && scope != ApprovalScope.Once) {
+                            approvalGrantJob = launchApprovalScopeGrant(
+                                scope = appScope,
+                                conversationId = conversationId,
+                                toolName = approvalUpdate.toolName,
+                                approvalScope = scope,
+                                preferences = toolApprovalPreferences,
                             )
                         }
-                        val updatedConversation = conversation.copy(messageNodes = updatedNodes)
-                        saveConversation(conversationId, updatedConversation)
+                        approvalApplied = true
                     }
                 }
+                approvalGrantJob?.join()
+                if (!approvalApplied) return@launchGenerationJob
                 // Outside the mutex: check whether other tools in this turn are still awaiting
                 // approval. For background Task Sessions, atomically rotate the escalation to the
                 // next pending tool (zero pause flicker) or clear it WHILE this active generation
@@ -1850,6 +2301,7 @@ class ChatService(
                     val beforeResume = session.state.value.currentMessages.lastOrNull()
                     val resumeError = handleMessageComplete(conversationId)
                     if (resumeError != null) {
+                        resumeFailure = sendFailureResult(resumeError).errorMessage
                         me.rerere.rikkahub.data.bot.TaskExecutionRegistry.recordExecutionError(
                             conversationId = conversationId,
                             errorMessage = resumeError.message ?: resumeError::class.simpleName.orEmpty(),
@@ -1861,6 +2313,7 @@ class ChatService(
                         val delivery = session.pendingDelivery
                         session.pendingDelivery = null
                         session.activeTurnAddendum = null
+                        me.rerere.rikkahub.data.ai.config.AppConfigSession.clearSetupTurn(conversationId)
                         _generationDoneFlow.emit(conversationId)
                         val reply = session.state.value.currentMessages.lastOrNull()
                         if (delivery != null && resumeError == null && reply?.role == MessageRole.ASSISTANT &&
@@ -1871,6 +2324,7 @@ class ChatService(
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                resumeFailure = sendFailureResult(e).errorMessage
                 session.messageQueue.pause()
                 me.rerere.rikkahub.data.bot.TaskExecutionRegistry.recordExecutionError(
                     conversationId = conversationId,
@@ -1880,15 +2334,11 @@ class ChatService(
             }
         }
 
+        // Registered before setJob so the outcome is readable by the time the job flow clears.
+        job.invokeOnCompletion { cause ->
+            turnResumes?.recordFinished(resumeFailure ?: cause?.let { "cancelled: ${it.message}" })
+        }
         session.setJob(job, cancelPrevious = false)
-    }
-
-    /**
-     * Always-scope grant for [toolName]. All tools — including workspace tools — are governed
-     * uniformly by the global 3-tier permission system ([ToolApprovalPreferences]).
-     */
-    private suspend fun grantAlwaysScope(conversationId: Uuid, toolName: String) {
-        toolApprovalPreferences.grantAlways(toolName)
     }
 
     /** Outcome of [rerunTool]. [Failure.message] is a short, non-localized diagnostic
@@ -1968,7 +2418,11 @@ class ChatService(
                 }
 
                 val settings = settingsStore.settingsFlow.first()
-                val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
+                val assistant = resolveConversationAssistant(
+                    settings,
+                    conversationId,
+                    conversation.assistantId,
+                )
                 val model = settings.findModelById(
                     conversation.chatModelId ?: assistant.chatModelId ?: settings.chatModelId
                 ) ?: return RerunToolResult.Failure("no chat model selected")
@@ -2056,30 +2510,156 @@ class ChatService(
         conversation: Conversation,
         model: Model,
         settings: Settings,
-    ): List<Tool> = buildList {
-        if (assistant.enableWebSearch) {
-            addAll(createSearchTools(settings))
+    ): List<Tool> {
+        val row = taskSessionRepository?.getById(conversationId)
+        val policy = resolveSessionToolPolicy(
+            conversationId = conversationId,
+            row = row,
+            botModeMigrated = settings.botModeMigrated,
+        )
+        val isMainBotSession = policy.isMainBotSession
+        val activeTaskSession = policy.activeTaskSession
+        val isMemoryCurationSession = me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry
+            .isCurationSession(conversationId)
+        val liveGlobal = settingsStore.settingsFlow.value.enabledCapabilityPacks
+        val engine = taskSessionEngine
+        val tracked = if (engine != null && engine.tracksAuthorization(conversationId)) {
+            engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
+        } else {
+            null
         }
-        val invocationCtx = me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
+        fun currentPacks(): Set<CapabilityPack> =
+            resolveEffectivePacksForSession(policy, liveGlobal, tracked)
+        val initialPacks = if (policy.usesPackTools) currentPacks() else null
+        fun isToolCurrentlyAuthorized(toolName: String): Boolean {
+            if (isMainBotSession) {
+                return toolName != "post_notification" ||
+                    CapabilityPack.PHONE_DAILY in settingsStore.settingsFlow.value.enabledCapabilityPacks
+            }
+            return !policy.usesPackTools ||
+                CapabilityPackCatalog.isToolAllowedForPacks(toolName, currentPacks())
+        }
+
+        val effectiveAssistant = when {
+            isMemoryCurationSession -> assistant.copy(
+                enableMemory = false,
+                enableRecentChatsReference = false,
+                enabledSkills = emptySet(),
+            )
+            policy.isScratchpadSession -> assistant.copy(
+                enableMemory = false,
+                useGlobalMemory = false,
+                enableRecentChatsReference = false,
+                enabledSkills = assistant.enabledSkills - "agent-core",
+            )
+            activeTaskSession != null -> assistant.copy(
+                enableRecentChatsReference = false,
+                enabledSkills = assistant.enabledSkills - "agent-core",
+            )
+            isMainBotSession -> assistant.copy(
+                enabledSkills = assistant.enabledSkills - "agent-core",
+            )
+            else -> assistant
+        }
+        val skillCatalog = runCatching { skillManager.listSkills() }.getOrDefault(emptyList())
+        val hasEnabledJsSkill = CapabilityPackCatalog.hasEnabledJsSkill(
+            effectiveAssistant.enabledSkills,
+            skillCatalog,
+        )
+
+        val invocationCtx = ToolInvocationContext(
             callerAssistantId = assistant.id.toString(),
             callerConversationId = conversationId.toString(),
+            callerWorkspaceId = assistant.workspaceId?.toString(),
             isHeadless = me.rerere.rikkahub.data.ai.tools.HeadlessConversations.isHeadless(conversationId),
+            isUnattended = resolveSessionUnattended(conversationId, activeTaskSession),
             modelCanSeeImages = Modality.IMAGE in model.inputModalities,
+            isTaskSession = activeTaskSession != null,
+            allowBrowserInteract = when {
+                activeTaskSession != null ->
+                    CapabilityPack.BROWSER_INTERACT in initialPacks.orEmpty()
+                else ->
+                    CapabilityPack.BROWSER_INTERACT in settings.enabledCapabilityPacks
+            },
+            isToolAuthorized = if (policy.usesPackTools || isMainBotSession) {
+                ::isToolCurrentlyAuthorized
+            } else {
+                null
+            },
+            maxToolStepsOverride = 0,
         )
-        addAll(localTools.getTools(assistant.localTools, invocationCtx))
-        addAll(createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), conversation.workspaceCwd))
-        if (assistant.enabledSkills.isNotEmpty()) {
-            addAll(
-                createSkillTools(
-                    enabledSkills = assistant.enabledSkills,
-                    allSkills = skillManager.listSkills(),
-                    skillManager = skillManager,
-                )
+
+        if (isMemoryCurationSession && coreMemoryStore != null) {
+            val ownerId = if (assistant.useGlobalMemory) {
+                MemoryRepository.GLOBAL_MEMORY_ID
+            } else {
+                assistant.id.toString()
+            }
+            val isExcluded: suspend (Uuid) -> Boolean = { candidateId ->
+                val repo = taskSessionRepository
+                    ?: error("TaskSessionRepository unavailable for exclusion check")
+                val candidate = repo.getById(candidateId)
+                candidate != null && candidate.sessionKind != SessionKind.MAIN_BOT
+            }
+            return me.rerere.rikkahub.data.bot.buildMemoryCurationTools(
+                coreMemoryStore = coreMemoryStore,
+                memoryRepository = memoryRepository,
+                conversationRepository = conversationRepo,
+                memoryOwnerId = ownerId,
+                isConversationExcluded = isExcluded,
+                sessionId = conversationId,
             )
         }
-        mcpManager.getAllAvailableTools().forEach { (serverId, serverName, mcpTool) ->
-            val mcpToolName = me.rerere.rikkahub.data.ai.mcp.buildMcpToolName(serverId, serverName, mcpTool.name)
-            add(
+
+        val tools = mutableListOf<Tool>()
+        val localOptions = when {
+            policy.usesPackTools ->
+                CapabilityPackCatalog.localToolOptionsFor(initialPacks.orEmpty())
+            isMainBotSession ->
+                CapabilityPackCatalog.mainToolOptions(settings.enabledCapabilityPacks).let { base ->
+                    if (hasEnabledJsSkill && LocalToolOption.JsSkills !in base) {
+                        base + LocalToolOption.JsSkills
+                    } else {
+                        base
+                    }
+                }
+            else -> assistant.localTools
+        }
+        tools += localTools.getTools(localOptions, invocationCtx).filter { tool ->
+            when {
+                policy.usesPackTools ->
+                    CapabilityPackCatalog.isToolAllowedForPacks(tool.name, initialPacks.orEmpty())
+                isMainBotSession -> isToolCurrentlyAuthorized(tool.name)
+                else -> true
+            }
+        }
+
+        if (!isMemoryCurationSession && (assistant.enableWebSearch || activeTaskSession != null)) {
+            if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
+                tools += createSearchTools(settings)
+            }
+        }
+
+        if (allowsWorkspaceToolsForPolicy(policy, initialPacks)) {
+            tools += createWorkspaceToolsIfReady(
+                assistant.workspaceId?.toString(),
+                conversation.workspaceCwd,
+            )
+        }
+
+        if (!isMemoryCurationSession && effectiveAssistant.enabledSkills.isNotEmpty()) {
+            tools += createSkillTools(
+                enabledSkills = effectiveAssistant.enabledSkills,
+                allSkills = skillCatalog,
+                skillManager = skillManager,
+            )
+        }
+
+        val mcpTools = if (allowsMcpToolsForPolicy(policy, initialPacks)) {
+            mcpManager.getAllAvailableTools(assistant.id).map { (serverId, serverName, mcpTool) ->
+                val mcpToolName = me.rerere.rikkahub.data.ai.mcp.buildMcpToolName(
+                    serverId, serverName, mcpTool.name,
+                )
                 Tool(
                     name = mcpToolName,
                     description = mcpTool.description ?: "",
@@ -2088,10 +2668,250 @@ class ChatService(
                         me.rerere.rikkahub.data.ai.tools
                             .ToolApprovalDefaults.requiresApproval(mcpToolName) || mcpTool.needsApproval
                     },
-                    execute = { args -> mcpManager.callTool(assistant.id, serverId, mcpTool.name, args.jsonObject) },
+                    execute = { args ->
+                        mcpManager.callTool(
+                            assistantId = assistant.id,
+                            serverId = serverId,
+                            toolName = mcpTool.name,
+                            args = args.jsonObject,
+                            headless = invocationCtx.isHeadless,
+                            unattended = invocationCtx.isUnattended,
+                        )
+                    },
                 )
+            }
+        } else {
+            emptyList()
+        }
+        tools += mcpTools
+
+        val scratchpadExcluder: suspend () -> Set<Uuid> = {
+            runCatching { taskSessionRepository?.listScratchpadIds()?.toSet().orEmpty() }
+                .getOrDefault(emptySet())
+        }
+        if (!isMemoryCurationSession) {
+            tools += me.rerere.rikkahub.data.ai.tools.createConversationTools(
+                conversationRepo = conversationRepo,
+                assistantId = assistant.id,
+                currentConversationId = conversationId,
+                excludedConversationIdsProvider = scratchpadExcluder,
+                includeCrossConversationTools = !policy.isScratchpadSession &&
+                    activeTaskSession == null &&
+                    effectiveAssistant.enableRecentChatsReference,
             )
         }
+
+        if (isMainBotSession && !isMemoryCurationSession) {
+            if (taskSessionEngine != null && taskSessionRepository != null &&
+                taskArtifactRepository != null && taskEscalationCoordinator != null
+            ) {
+                tools += me.rerere.rikkahub.data.bot.mainBotOrchestrationTools(
+                    engine = taskSessionEngine,
+                    taskSessionRepo = taskSessionRepository,
+                    taskArtifactRepo = taskArtifactRepository,
+                    escalationCoordinator = taskEscalationCoordinator,
+                    workspaceRepo = workspaceRepository,
+                    settingsStore = settingsStore,
+                    parentConversationId = conversationId,
+                    turnRoutingProvider = { activeTurnRouting(conversationId) },
+                    toolReadinessProvider = { packs ->
+                        buildRerunTaskReadiness(assistant, invocationCtx, packs)
+                    },
+                )
+            }
+            if (effectiveAssistant.enableMemory) {
+                tools += me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool(toolName = "memory_search") {
+                    if (effectiveAssistant.useGlobalMemory) {
+                        memoryRepository.getGlobalMemories()
+                    } else {
+                        memoryRepository.getMemoriesOfAssistant(effectiveAssistant.id.toString())
+                    }
+                }
+            }
+            tools += Tool(
+                name = "task_tools",
+                description = "Inspect the authoritative Main Bot/worker tool catalog, enabled capability packs, and live runtime readiness (PRoot workspace, Embedded Termux, connected MCP). This grants no permissions.",
+                parameters = { me.rerere.ai.core.InputSchema.Obj(kotlinx.serialization.json.JsonObject(emptyMap())) },
+                execute = {
+                    val live = settingsStore.settingsFlow.value
+                    val packs = live.enabledCapabilityPacks
+                    val readiness = buildRerunTaskReadiness(assistant, invocationCtx, packs)
+                    val mainTools = buildSet {
+                        addAll(CapabilityPackCatalog.MAIN_BOT_LOCAL_TOOLS)
+                        addAll(CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS)
+                        if (CapabilityPack.PHONE_DAILY in packs) add("post_notification")
+                        if (CapabilityPack.WORKSPACE in packs || CapabilityPack.PHONE_DAILY in packs ||
+                            CapabilityPackCatalog.hasEnabledJsSkill(
+                                effectiveAssistant.enabledSkills,
+                                runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
+                            )
+                        ) add("run_js")
+                        if (assistant.enableWebSearch) {
+                            add("search_web")
+                            add("web_fetch")
+                            add("web_extract")
+                        }
+                        if (effectiveAssistant.enableMemory) add("memory_search")
+                    }.sorted()
+                    val payload = buildJsonObject {
+                        put("note", "Live inventory; does not grant Android permissions or authorization.")
+                        put("main_bot_tools", buildJsonArray { mainTools.forEach { add(it) } })
+                        put("baseline_tools", buildJsonArray {
+                            readiness.baselineTools.forEach { add(it) }
+                        })
+                        put("enabled_packs", buildJsonArray {
+                            CapabilityPack.entries.filter { it in packs }.map { it.wire }.sorted()
+                                .forEach { add(it) }
+                        })
+                        put("workspace_ready", readiness.workspaceReady)
+                        put("connected_mcp_tools", readiness.mcpToolCount)
+                        put("available_worker_tools", buildJsonArray {
+                            readiness.availableTools.forEach { add(it) }
+                        })
+                        put("unavailable", buildJsonArray {
+                            readiness.unavailableNotes.forEach { add(it) }
+                        })
+                    }
+                    listOf(UIMessagePart.Text(payload.toString()))
+                },
+            )
+        }
+
+        if (!isMemoryCurationSession && activeTaskSession != null &&
+            taskSessionEngine != null && taskArtifactRepository != null
+        ) {
+            val workerMemoryRecall = if (effectiveAssistant.enableMemory) {
+                listOf(
+                    me.rerere.rikkahub.data.ai.tools.buildMemoryRecallTool(toolName = "memory_recall") {
+                        if (effectiveAssistant.useGlobalMemory) {
+                            memoryRepository.getGlobalMemories()
+                        } else {
+                            memoryRepository.getMemoriesOfAssistant(effectiveAssistant.id.toString())
+                        }
+                    },
+                )
+            } else {
+                emptyList()
+            }
+            tools += me.rerere.rikkahub.data.bot.taskWorkerLifecycleTools(
+                engine = taskSessionEngine,
+                taskArtifactRepo = taskArtifactRepository,
+                taskConversationId = conversationId,
+                taskWorkspaceId = effectiveAssistant.workspaceId,
+            ) + workerMemoryRecall
+        }
+
+        // Keep code_mode available for rerunning an executed code_mode call.
+        val codemodeTools = (tools.filter { isCodeModeTool(it.name) && it.name != CODE_MODE_TOOL_NAME } + mcpTools)
+            .distinctBy { it.name }
+        if (!isMainBotSession || codemodeTools.isNotEmpty()) {
+            val discoveredToolNames = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+            val yoloSnapshot = toolApprovalPreferences.currentYolo()
+            val alwaysAllowedSnapshot = toolApprovalPreferences.current()
+            val isToolAutoApprovedSync: (String) -> Boolean = { toolName ->
+                if (toolName == "ask_user") {
+                    me.rerere.rikkahub.data.ai.tools.HeadlessConversations.shouldAutoApprove(conversationId)
+                } else {
+                    (invocationCtx.isHeadless && yoloSnapshot) ||
+                        me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+                            .shouldAutoApprove(conversationId) ||
+                        me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList
+                            .isAllowedForChat(conversationId, toolName) ||
+                        alwaysAllowedSnapshot.contains(toolName)
+                }
+            }
+            tools += createCodeModeTool(
+                codemodeTools = codemodeTools,
+                initialExposedToolNames = me.rerere.rikkahub.data.ai.tools
+                    .effectiveInitialExposedTools(settings.initialExposedTools),
+                onDiscovered = { names -> discoveredToolNames.addAll(names) },
+                isInnerToolAutoApproved = isToolAutoApprovedSync,
+                isHeadless = me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+                    .shouldAutoApprove(conversationId),
+                allowFetch = codemodeTools.any { it.name == "web_fetch" },
+                isToolAuthorized = { name -> isToolCurrentlyAuthorized(name) },
+                dynamicToolsProvider = { emptyList() },
+            )
+        }
+
+        return tools.distinctBy { it.name }
+    }
+
+    private suspend fun buildRerunTaskReadiness(
+        assistant: Assistant,
+        baseCtx: ToolInvocationContext,
+        packs: Set<CapabilityPack>,
+    ): me.rerere.rikkahub.data.bot.TaskToolReadiness {
+        val owner = settingsStore.settingsFlow.value.let { live ->
+            live.getAssistantById(assistant.id) ?: assistant
+        }
+        val workerCtx = baseCtx.copy(
+            isTaskSession = true,
+            isHeadless = true,
+            isToolAuthorized = { name -> CapabilityPackCatalog.isToolAllowedForPacks(name, packs) },
+        )
+        val workerNames = localTools.getTools(
+            CapabilityPackCatalog.localToolOptionsFor(packs),
+            workerCtx,
+        ).map { it.name }
+            .filter { CapabilityPackCatalog.isToolAllowedForPacks(it, packs) }
+            .distinct()
+            .sorted()
+        val workspaceNames = if (CapabilityPack.WORKSPACE in packs) {
+            runCatching { createWorkspaceToolsIfReady(owner.workspaceId?.toString()) }
+                .getOrDefault(emptyList())
+                .map { it.name }
+                .distinct()
+                .sorted()
+        } else {
+            emptyList()
+        }
+        val mcpNames = if (CapabilityPack.PRIVACY_EXTERNAL in packs) {
+            runCatching {
+                mcpManager.getAllAvailableTools(owner.id).map { (id, server, tool) ->
+                    buildMcpToolName(id, server, tool.name)
+                }
+            }.getOrDefault(emptyList()).distinct().sorted()
+        } else {
+            emptyList()
+        }
+        val packTools = CapabilityPack.entries.associate { pack ->
+            pack.wire to when {
+                pack !in packs -> emptyList()
+                pack == CapabilityPack.WORKSPACE -> workspaceNames
+                pack == CapabilityPack.PRIVACY_EXTERNAL ->
+                    (workerNames.filter { CapabilityPackCatalog.isToolAllowedForPacks(it, setOf(pack)) } + mcpNames)
+                        .distinct().sorted()
+                else -> workerNames.filter {
+                    CapabilityPackCatalog.isToolAllowedForPacks(it, setOf(pack))
+                }
+            }
+        }
+        val unavailable = buildList {
+            if (CapabilityPack.WORKSPACE in packs && workspaceNames.isEmpty()) {
+                add("workspace: PRoot not READY (or no bound workspace) — zero workspace tools mount")
+            }
+            if (CapabilityPack.PRIVACY_EXTERNAL in packs && mcpNames.isEmpty()) {
+                add("privacy_external: no connected MCP tools")
+            }
+            if (CapabilityPack.PHONE_DAILY in packs && !localTools.isEmbeddedTermuxInstalled()) {
+                add("phone_daily: Embedded Termux not installed — termux_*/whisper_*/transcribe_audio_file unavailable")
+            }
+            add("browser_get_cookies: always denied")
+            add("legacy subagent_* tools: retired in Bot mode (use task_dispatch)")
+        }
+        val available = (CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS +
+            packs.flatMap { packTools[it.wire].orEmpty() })
+            .distinct()
+            .sorted()
+        return me.rerere.rikkahub.data.bot.TaskToolReadiness(
+            availableTools = available,
+            baselineTools = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted(),
+            packTools = packTools,
+            unavailableNotes = unavailable,
+            workspaceReady = workspaceNames.isNotEmpty(),
+            mcpToolCount = mcpNames.size,
+        )
     }
 
     // ---- 处理消息补全 ----
@@ -2109,8 +2929,11 @@ class ChatService(
         // this generation was queued (multi-assistant crosstalk). Everything downstream
         // (model, memories, tools, sender name) keys off this resolved assistant.
         val initialConversation = getConversationFlow(conversationId).value
-        val selectedAssistant = settings.getAssistantById(initialConversation.assistantId)
-            ?: settings.getCurrentAssistant()
+        val selectedAssistant = resolveConversationAssistant(
+            settings,
+            conversationId,
+            initialConversation.assistantId,
+        )
         val model = settings.findModelById(
             initialConversation.chatModelId ?: selectedAssistant.chatModelId ?: settings.chatModelId
         )
@@ -2146,7 +2969,9 @@ class ChatService(
         }
 
         val senderName = if (assistant.useAssistantAvatar) {
-            assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+            (if (assistant.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID) settings.botName.trim() else "")
+                .ifEmpty { assistant.name }
+                .ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
         } else {
             model.displayName
         }
@@ -2179,7 +3004,7 @@ class ChatService(
             val conversation = getConversationFlow(conversationId).value
 
             try {
-                chatToolFactory.validateMcpServerNames()
+                chatToolFactory.validateMcpServerNames(assistant.id)
             } catch (error: InvalidMcpServerNamesException) {
                 sessions[conversationId]?.messageQueue?.pause()
                 val invalidNames = IllegalStateException(
@@ -2237,61 +3062,37 @@ class ChatService(
             }
 
             val sessionRow = taskSessionRepository?.getById(conversationId)
-            val sessionKind = sessionRow?.sessionKind
-            val isMainBotSession = conversationId == me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
-            val isScratchpadSession = sessionKind == me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD
-            val activeTaskSession = sessionRow
-                ?.takeIf { it.sessionKind == me.rerere.rikkahub.data.bot.SessionKind.TASK }
-
-            fun resolveEffectiveTaskPacks(): Set<me.rerere.rikkahub.data.bot.CapabilityPack> {
+            val sessionToolPolicy = resolveSessionToolPolicy(
+                conversationId = conversationId,
+                row = sessionRow,
+                botModeMigrated = settings.botModeMigrated,
+            )
+            val sessionKind = sessionToolPolicy.sessionKind
+            val isMainBotSession = sessionToolPolicy.isMainBotSession
+            val isScratchpadSession = sessionToolPolicy.isScratchpadSession
+            val activeTaskSession = sessionToolPolicy.activeTaskSession
+            val isBotUnscopedSession = sessionToolPolicy.isBotUnscopedSession
+            val usesPackTools = sessionToolPolicy.usesPackTools
+            fun resolveEffectiveTaskPacks(): Set<CapabilityPack> {
                 val liveGlobal = settingsStore.settingsFlow.value.enabledCapabilityPacks
                 val engine = taskSessionEngine
-                if (engine != null && engine.tracksAuthorization(conversationId)) {
-                    return engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
+                val tracked = if (engine != null && engine.tracksAuthorization(conversationId)) {
+                    engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
+                } else {
+                    null
                 }
-                val fallbackBase = activeTaskSession?.grantedPacks ?: emptySet()
-                return fallbackBase intersect liveGlobal
+                return resolveEffectivePacksForSession(sessionToolPolicy, liveGlobal, tracked)
             }
 
             fun isTaskToolCurrentlyAuthorized(toolName: String): Boolean {
-                if (activeTaskSession == null) return true
-                if (toolName in setOf(
-                        "task_report",
-                        "task_ask_clarification",
-                        "task_request_capability",
-                        "memory_recall",
-                        "conversation_history",
-                        "get_time_info",
-                        CODE_MODE_TOOL_NAME,
-                        "search_tools",
-                        "search_web",
-                        "web_fetch",
-                        "web_extract",
-                        "web_search",
-                        "get_skill",
-                        "load_skill",
-                        "read_skill",
-                    )
-                ) {
-                    return true
+                if (isMainBotSession) {
+                    return toolName != "post_notification" ||
+                        CapabilityPack.PHONE_DAILY in settingsStore.settingsFlow.value.enabledCapabilityPacks
                 }
-                val livePacks = resolveEffectiveTaskPacks()
-                if (toolName.startsWith("workspace_")) {
-                    return me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in livePacks
-                }
-                if (toolName == "termux_run_command") {
-                    return me.rerere.rikkahub.data.bot.CapabilityPack.PHONE_DAILY in livePacks
-                }
-                if (toolName.startsWith("mcp_")) {
-                    return me.rerere.rikkahub.data.bot.CapabilityPack.PRIVACY_EXTERNAL in livePacks
-                }
-                return me.rerere.rikkahub.data.bot.CapabilityPackCatalog.isToolAllowedForPacks(
-                    toolName = toolName,
-                    effectivePacks = livePacks,
-                )
+                return !usesPackTools || CapabilityPackCatalog.isToolAllowedForPacks(toolName, resolveEffectiveTaskPacks())
             }
 
-            val initialTaskPacks = if (activeTaskSession != null) resolveEffectiveTaskPacks() else null
+            val initialTaskPacks = if (usesPackTools) resolveEffectiveTaskPacks() else null
             val allowBrowserInteractForSession = when {
                 activeTaskSession != null -> me.rerere.rikkahub.data.bot.CapabilityPack.BROWSER_INTERACT in initialTaskPacks.orEmpty()
                 else -> me.rerere.rikkahub.data.bot.CapabilityPack.BROWSER_INTERACT in settings.enabledCapabilityPacks
@@ -2303,9 +3104,12 @@ class ChatService(
                 callerWorkspaceId = assistant.workspaceId?.toString(),
                 isHeadless = me.rerere.rikkahub.data.ai.tools.HeadlessConversations
                     .isHeadless(conversationId),
+                isUnattended = resolveSessionUnattended(conversationId, activeTaskSession),
                 modelCanSeeImages = Modality.IMAGE in model.inputModalities,
                 isTaskSession = activeTaskSession != null,
                 allowBrowserInteract = allowBrowserInteractForSession,
+                isToolAuthorized = if (usesPackTools || isMainBotSession) ::isTaskToolCurrentlyAuthorized else null,
+                // Tasks have no artificial step cap (maxTrips is a legacy display-only column).
                 maxToolStepsOverride = 0,
             )
             val effectiveInitialTools = me.rerere.rikkahub.data.ai.tools
@@ -2339,6 +3143,11 @@ class ChatService(
                 )
                 else -> assistant
             }
+            val skillCatalog = runCatching { skillManager.listSkills() }.getOrDefault(emptyList())
+            val hasEnabledJsSkill = CapabilityPackCatalog.hasEnabledJsSkill(
+                effectiveAssistant.enabledSkills,
+                skillCatalog,
+            )
             val allowMemoryWriteTool = when {
                 isMemoryCurationSession -> false
                 isScratchpadSession -> false
@@ -2347,7 +3156,7 @@ class ChatService(
             }
 
             val allLocalTools = when {
-                activeTaskSession != null -> {
+                usesPackTools -> {
                     val options = me.rerere.rikkahub.data.bot.CapabilityPackCatalog
                         .localToolOptionsFor(initialTaskPacks.orEmpty())
                     localTools.getTools(options, baseInvocationCtx)
@@ -2355,13 +3164,14 @@ class ChatService(
                         .toMutableList()
                 }
                 isMainBotSession -> {
-                    // Main Bot thin-orchestrator surface: lightweight direct tools + cron/workflow management
-                    val mainOptions = listOf(
-                        me.rerere.rikkahub.data.ai.tools.LocalToolOption.TimeInfo,
-                        me.rerere.rikkahub.data.ai.tools.LocalToolOption.AskUser,
-                        me.rerere.rikkahub.data.ai.tools.LocalToolOption.CronJobs,
-                        me.rerere.rikkahub.data.ai.tools.LocalToolOption.Workflows,
-                    )
+                    // Main Bot thin-orchestrator surface: lightweight direct tools + cron/workflow management.
+                    // JS skills are local assets; mount run_js whenever an enabled skill needs it.
+                    val mainOptions = CapabilityPackCatalog.mainToolOptions(settings.enabledCapabilityPacks)
+                        .let { base ->
+                            if (hasEnabledJsSkill && LocalToolOption.JsSkills !in base) {
+                                base + LocalToolOption.JsSkills
+                            } else base
+                        }
                     localTools.getTools(mainOptions, baseInvocationCtx).toMutableList()
                 }
                 else -> localTools.getTools(assistant.localTools, baseInvocationCtx).toMutableList()
@@ -2385,7 +3195,7 @@ class ChatService(
             // Embedded Termux belongs to PHONE_DAILY capability pack (host-side device & SDCard access);
             // never leak it into pure WORKSPACE-only task sessions or thin Main Bot.
             val allowEmbeddedTermux = when {
-                activeTaskSession != null -> me.rerere.rikkahub.data.bot.CapabilityPack.PHONE_DAILY in initialTaskPacks.orEmpty()
+                usesPackTools -> me.rerere.rikkahub.data.bot.CapabilityPack.PHONE_DAILY in initialTaskPacks.orEmpty()
                 isMainBotSession -> false
                 else -> true
             }
@@ -2409,7 +3219,7 @@ class ChatService(
             }
 
             val allowWorkspaceDirect = when {
-                activeTaskSession != null -> me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in initialTaskPacks.orEmpty()
+                usesPackTools -> me.rerere.rikkahub.data.bot.CapabilityPack.WORKSPACE in initialTaskPacks.orEmpty()
                 isMainBotSession -> false // Main Bot uses workspace_status / workspace_manage and delegates coding to Task Sessions
                 else -> true
             }
@@ -2436,7 +3246,7 @@ class ChatService(
             }
 
             val allowMcpTools = when {
-                activeTaskSession != null -> me.rerere.rikkahub.data.bot.CapabilityPack.PRIVACY_EXTERNAL in initialTaskPacks.orEmpty()
+                usesPackTools -> me.rerere.rikkahub.data.bot.CapabilityPack.PRIVACY_EXTERNAL in initialTaskPacks.orEmpty()
                 isMainBotSession -> false
                 else -> true
             }
@@ -2488,7 +3298,16 @@ class ChatService(
                             .ToolApprovalDefaults.requiresApproval(mcpToolName) ||
                             tool.needsApproval
                     },
-                    execute = { args -> mcpManager.callTool(assistant.id, serverId, tool.name, args.jsonObject) },
+                    execute = { args ->
+                        mcpManager.callTool(
+                            assistantId = assistant.id,
+                            serverId = serverId,
+                            toolName = tool.name,
+                            args = args.jsonObject,
+                            headless = baseInvocationCtx.isHeadless,
+                            unattended = baseInvocationCtx.isUnattended,
+                        )
+                    },
                 )
             }
 
@@ -2544,7 +3363,16 @@ class ChatService(
                                         .ToolApprovalDefaults.requiresApproval(mcpToolName) ||
                                         tool.needsApproval
                                 },
-                                execute = { args -> mcpManager.callTool(assistant.id, serverId, tool.name, args.jsonObject) },
+                                execute = { args ->
+                                    mcpManager.callTool(
+                                        assistantId = assistant.id,
+                                        serverId = serverId,
+                                        toolName = tool.name,
+                                        args = args.jsonObject,
+                                        headless = baseInvocationCtx.isHeadless,
+                                        unattended = baseInvocationCtx.isUnattended,
+                                    )
+                                },
                             )
                         }
                     }
@@ -2607,7 +3435,7 @@ class ChatService(
                 baseInvocationCtx.copy(
                     // P0-05: Hot-reload newly granted packs (including lazy MCP & Termux) AND enforce
                     // immediate live revocation across direct tools, resolvable tools, and CodeMode.
-                    isToolAuthorized = if (activeTaskSession != null) ::isTaskToolCurrentlyAuthorized else null,
+                    isToolAuthorized = baseInvocationCtx.isToolAuthorized,
                     dynamicToolsProvider = { resolveDynamicTaskTools() },
                     resolvableToolsProvider = {
                         val dynamic = resolveDynamicTaskTools()
@@ -2693,10 +3521,10 @@ class ChatService(
             } else {
                 emptyList()
             }
-            val skillTools = if (!isMemoryCurationSession && !isMainBotSession && effectiveAssistant.enabledSkills.isNotEmpty()) {
+            val skillTools = if (!isMemoryCurationSession && effectiveAssistant.enabledSkills.isNotEmpty()) {
                 createSkillTools(
                     enabledSkills = effectiveAssistant.enabledSkills,
-                    allSkills = skillManager.listSkills(),
+                    allSkills = skillCatalog,
                     skillManager = skillManager,
                 )
             } else {
@@ -2704,7 +3532,8 @@ class ChatService(
             }
 
             val isSetupSession = me.rerere.rikkahub.data.ai.config.AppConfigSession
-                .isSetupConversation(conversationId)
+                .isSetupConversation(conversationId) ||
+                me.rerere.rikkahub.data.ai.config.AppConfigSession.isSetupTurnArmed(conversationId)
 
             val codeModeTool = createCodeModeTool(
                 codemodeTools = codemodeTools,
@@ -2752,6 +3581,75 @@ class ChatService(
                 )
             }
 
+            suspend fun buildTaskReadiness(packs: Set<CapabilityPack>): me.rerere.rikkahub.data.bot.TaskToolReadiness {
+                val owner = settingsStore.settingsFlow.value.let { live ->
+                    live.getAssistantById(assistant.id) ?: assistant
+                }
+                val workerCtx = baseInvocationCtx.copy(
+                    isTaskSession = true,
+                    isHeadless = true,
+                    isToolAuthorized = { name -> CapabilityPackCatalog.isToolAllowedForPacks(name, packs) },
+                )
+                val workerNames = localTools.getTools(
+                    CapabilityPackCatalog.localToolOptionsFor(packs),
+                    workerCtx,
+                ).map { it.name }
+                    .filter { CapabilityPackCatalog.isToolAllowedForPacks(it, packs) }
+                    .distinct()
+                    .sorted()
+                val workspaceNames = if (CapabilityPack.WORKSPACE in packs) {
+                    runCatching { createWorkspaceToolsIfReady(owner.workspaceId?.toString()) }
+                        .getOrDefault(emptyList())
+                        .map { it.name }
+                        .distinct()
+                        .sorted()
+                } else emptyList()
+                val mcpNames = if (CapabilityPack.PRIVACY_EXTERNAL in packs) {
+                    runCatching {
+                        mcpManager.getAllAvailableTools(owner.id).map { (id, server, tool) ->
+                            buildMcpToolName(id, server, tool.name)
+                        }
+                    }.getOrDefault(emptyList()).distinct().sorted()
+                } else emptyList()
+                val packTools = CapabilityPack.entries.associate { pack ->
+                    pack.wire to when {
+                        pack !in packs -> emptyList()
+                        pack == CapabilityPack.WORKSPACE -> workspaceNames
+                        pack == CapabilityPack.PRIVACY_EXTERNAL ->
+                            (workerNames.filter { CapabilityPackCatalog.isToolAllowedForPacks(it, setOf(pack)) } + mcpNames)
+                                .distinct().sorted()
+                        else -> workerNames.filter {
+                            CapabilityPackCatalog.isToolAllowedForPacks(it, setOf(pack))
+                        }
+                    }
+                }
+                val unavailable = buildList {
+                    if (CapabilityPack.WORKSPACE in packs && workspaceNames.isEmpty()) {
+                        add("workspace: PRoot not READY (or no bound workspace) — zero workspace tools mount")
+                    }
+                    if (CapabilityPack.PRIVACY_EXTERNAL in packs && mcpNames.isEmpty()) {
+                        add("privacy_external: no connected MCP tools")
+                    }
+                    if (CapabilityPack.PHONE_DAILY in packs && !localTools.isEmbeddedTermuxInstalled()) {
+                        add("phone_daily: Embedded Termux not installed — termux_*/whisper_*/transcribe_audio_file unavailable")
+                    }
+                    add("browser_get_cookies: always denied")
+                    add("legacy subagent_* tools: retired in Bot mode (use task_dispatch)")
+                }
+                val available = (CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS +
+                    packs.flatMap { packTools[it.wire].orEmpty() })
+                    .distinct()
+                    .sorted()
+                return me.rerere.rikkahub.data.bot.TaskToolReadiness(
+                    availableTools = available,
+                    baselineTools = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted(),
+                    packTools = packTools,
+                    unavailableNotes = unavailable,
+                    workspaceReady = workspaceNames.isNotEmpty(),
+                    mcpToolCount = mcpNames.size,
+                )
+            }
+
             val botOrchestrationTools = if (
                 !isMemoryCurationSession &&
                 isMainBotSession &&
@@ -2782,7 +3680,70 @@ class ChatService(
                     settingsStore = settingsStore,
                     parentConversationId = conversationId,
                     turnRoutingProvider = { activeTurnRouting(conversationId) },
-                ) + conversationRecallTools + memoryRecallForMain
+                    toolReadinessProvider = { packs -> buildTaskReadiness(packs) },
+                ) + conversationRecallTools + memoryRecallForMain + Tool(
+                    name = "task_tools",
+                    description = "Inspect the authoritative Main Bot/worker tool catalog, enabled capability packs, and live runtime readiness (PRoot workspace, Embedded Termux, connected MCP). This grants no permissions.",
+                    parameters = { me.rerere.ai.core.InputSchema.Obj(kotlinx.serialization.json.JsonObject(emptyMap())) },
+                    execute = {
+                        val live = settingsStore.settingsFlow.value
+                        val packs = live.enabledCapabilityPacks
+                        val readiness = buildTaskReadiness(packs)
+                        val mainTools = buildSet {
+                            addAll(CapabilityPackCatalog.MAIN_BOT_LOCAL_TOOLS)
+                            addAll(CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS)
+                            if (CapabilityPack.PHONE_DAILY in packs) add("post_notification")
+                            if (CapabilityPack.WORKSPACE in packs || CapabilityPack.PHONE_DAILY in packs ||
+                                CapabilityPackCatalog.hasEnabledJsSkill(
+                                    effectiveAssistant.enabledSkills,
+                                    runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
+                                )
+                            ) add("run_js")
+                            if (assistant.enableWebSearch) {
+                                add("search_web")
+                                add("web_fetch")
+                                add("web_extract")
+                            }
+                            if (effectiveAssistant.enableMemory) add("memory_search")
+                        }.sorted()
+                        val payload = buildJsonObject {
+                            put("note", "Live inventory; does not grant Android permissions or authorization.")
+                            put("main_bot_tools", buildJsonArray { mainTools.forEach { add(it) } })
+                            put("baseline_tools", buildJsonArray {
+                                readiness.baselineTools.forEach { add(it) }
+                            })
+                            put("enabled_packs", buildJsonArray {
+                                CapabilityPack.entries.filter { it in packs }.map { it.wire }.sorted()
+                                    .forEach { add(it) }
+                            })
+                            put("packs", buildJsonObject {
+                                for (pack in CapabilityPack.entries) {
+                                    val enabled = pack in packs
+                                    val tools = if (enabled) readiness.packTools[pack.wire].orEmpty() else emptyList()
+                                    put(pack.wire, buildJsonObject {
+                                        put("enabled", enabled)
+                                        put("tools", buildJsonArray { tools.forEach { add(it) } })
+                                        put("status", when {
+                                            !enabled -> "disabled"
+                                            pack == CapabilityPack.WORKSPACE && !readiness.workspaceReady -> "not_ready: PRoot workspace not READY"
+                                            enabled && tools.isEmpty() -> "not_ready: no tools currently available"
+                                            else -> "ready"
+                                        })
+                                    })
+                                }
+                            })
+                            put("workspace_ready", readiness.workspaceReady)
+                            put("connected_mcp_tools", readiness.mcpToolCount)
+                            put("available_worker_tools", buildJsonArray {
+                                readiness.availableTools.forEach { add(it) }
+                            })
+                            put("unavailable", buildJsonArray {
+                                readiness.unavailableNotes.forEach { add(it) }
+                            })
+                        }
+                        listOf(UIMessagePart.Text(payload.toString()))
+                    },
+                )
             } else {
                 conversationRecallTools
             }
@@ -2866,6 +3827,12 @@ class ChatService(
                     presentationMode = activeTaskSession.presentationMode,
                     webSearchEnabled = true,
                 )
+                isSetupSession -> listOf(
+                    me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
+                        customSoulPrompt = settings.botSoulPrompt,
+                    ),
+                    me.rerere.rikkahub.data.ai.config.AppConfigSession.buildSetupSystemPrompt(),
+                ).joinToString("\n\n")
                 isMainBotSession -> me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
                     customSoulPrompt = settings.botSoulPrompt,
                 )
@@ -2875,18 +3842,12 @@ class ChatService(
             val effectiveSystemAddendum = when {
                 isMemoryCurationSession -> null
                 activeTaskSession != null -> {
-                    val workerDynamic = me.rerere.rikkahub.data.bot.BotPrompts.buildTaskWorkerDynamicContext(
-                        taskBrief = activeTaskSession.title,
-                        contextSlice = null,
-                        grantedPacks = initialTaskPacks.orEmpty(),
-                        workspaceCwd = conversation.workspaceCwd ?: activeTaskSession.workspaceCwd,
-                    )
-                    // P1-11: Preserve custom template / conversation system addendum for task workers.
-                    listOfNotNull(
-                        channelAddendum?.takeIf { it.isNotBlank() }
-                            ?: conversation.customSystemPrompt?.takeIf { it.isNotBlank() && !assistant.allowConversationSystemPrompt },
-                        workerDynamic,
-                    ).joinToString("\n\n")
+                    // The complete <task_brief> + <context_slice> + <execution_env> is delivered
+                    // as the task worker's first user message (TaskSessionEngine). Do not inject
+                    // a second, title-only <task_brief> here; keep only custom/addendum prompt.
+                    (channelAddendum?.takeIf { it.isNotBlank() }
+                        ?: conversation.customSystemPrompt?.takeIf { it.isNotBlank() && !assistant.allowConversationSystemPrompt })
+                        ?.takeIf { it.isNotBlank() }
                 }
                 isMainBotSession -> {
                     val allModels = settings.providers.filter { it.enabled }.flatMap { it.models }
@@ -2911,12 +3872,6 @@ class ChatService(
                     }.takeIf { it.isNotBlank() }
                     listOfNotNull(mainDynamic, recentTasksPrompt, channelAddendum).joinToString("\n\n")
                 }
-                isSetupSession -> {
-                    listOfNotNull(
-                        me.rerere.rikkahub.data.ai.config.AppConfigSession.buildSetupSystemPrompt(),
-                        baseSystemAddendum,
-                    ).joinToString("\n\n")
-                }
                 else -> baseSystemAddendum
             }
 
@@ -2939,6 +3894,8 @@ class ChatService(
                 } else current.updateCurrentMessages(messages)
             }
             val cancelledSnapshot = java.util.concurrent.atomic.AtomicReference<List<UIMessage>?>()
+            var lastModelRequestRealtimeMs = 0L
+            var lastObservedNetworkEpoch = NetworkChangeMonitor.currentNetworkEpoch()
             generationLoop.generateText(
                 onCancelledSnapshot = cancelledSnapshot::set,
                 onBackgroundToolPending = if (activeTaskSession != null) { pendingTool ->
@@ -2987,7 +3944,8 @@ class ChatService(
                     if (toolName == "ask_user") {
                         me.rerere.rikkahub.data.ai.tools.HeadlessConversations
                             .shouldAutoApprove(conversationId)
-                    } else if (isSetupSession && toolName in me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.NO_ALWAYS_ALLOW) {
+                    } else if (toolName in me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.NO_ALWAYS_ALLOW &&
+                        !me.rerere.rikkahub.data.ai.tools.HeadlessConversations.shouldAutoApprove(conversationId)) {
                         false
                     } else {
                         (baseInvocationCtx.isHeadless && toolApprovalPreferences.currentYolo()) ||
@@ -3002,7 +3960,7 @@ class ChatService(
                 currentPermissionMode = {
                     // P0-03: Isolated Task Sessions obey user's MANUAL / AUTO_REVIEW / FULL_ACCESS policy!
                     // Only truly unattended Cron/Workflow runs (shouldAutoApprove == true) bypass interactive mode.
-                    if ((baseInvocationCtx.isHeadless && activeTaskSession == null) || isSetupSession) {
+                    if ((me.rerere.rikkahub.data.ai.tools.HeadlessConversations.shouldAutoApprove(conversationId) && activeTaskSession == null) || isSetupSession) {
                         null
                     } else {
                         toolApprovalPreferences.currentPermissionMode()
@@ -3065,7 +4023,26 @@ class ChatService(
                     }
                 },
                 onBeforeModelRequest = {
-                    awaitForegroundWorkReady()
+                    val fgsReady = awaitForegroundWorkReady()
+                    val now = SystemClock.elapsedRealtime()
+                    val epoch = NetworkChangeMonitor.currentNetworkEpoch()
+                    val networkChanged = epoch != lastObservedNetworkEpoch
+                    val idleTooLong = lastModelRequestRealtimeMs > 0L &&
+                        now - lastModelRequestRealtimeMs >= STALE_CONNECTION_IDLE_GAP_MS
+                    if (networkChanged || idleTooLong) {
+                        NetworkChangeMonitor.evictIdleConnections(
+                            if (networkChanged) "network_epoch_changed" else "post_idle_gap"
+                        )
+                    }
+                    lastModelRequestRealtimeMs = now
+                    lastObservedNetworkEpoch = epoch
+                    if (!fgsReady && !isForeground.value) {
+                        Log.w(
+                            TAG,
+                            "Background model request without foreground-service readiness; " +
+                                "Doze/OEM may interrupt the connection (bounded retry will recover)",
+                        )
+                    }
                 },
                 messages = generationMessages,
                 assistant = effectiveAssistant,
@@ -3121,15 +4098,14 @@ class ChatService(
                     persistStreamingStateNow(conversationId, updateSearchIndex = true)
                     // Update TaskSession progress counters if this is an isolated Task Session.
                     if (activeTaskSession != null && taskSessionRepository != null) {
-                        val msgs = updatedConversation.currentMessages
-                        val trips = msgs.sumOf { m ->
-                            m.parts.count { p -> p is UIMessagePart.Tool }
-                        }
-                        val tIn = msgs.mapNotNull { it.usage?.promptTokens?.toLong() }.sum()
-                        val tOut = msgs.mapNotNull { it.usage?.completionTokens?.toLong() }.sum()
-                        runCatching {
-                            taskSessionRepository.updateProgress(conversationId, trips, tIn, tOut)
-                        }
+                        // Same counters the task engine persists, so the order of the two writes
+                        // cannot change the result. Scheduled runs have no other progress writer.
+                        me.rerere.rikkahub.data.bot.TaskExecutionRegistry.progressFor(conversationId)
+                            ?.let { (steps, tokensIn, tokensOut) ->
+                                runCatching {
+                                    taskSessionRepository.updateProgress(conversationId, steps, tokensIn, tokensOut)
+                                }
+                            }
                     }
                 }
                 // Tier 2 Shadow Compaction: after a clean interactive turn completes, asynchronously
@@ -3227,7 +4203,7 @@ class ChatService(
                 Log.w(TAG, "Context-limit retry compaction failed", it)
             }.getOrNull()
             if (forcedView?.compaction != null) {
-                forcedView.newlyCreatedAutoCompaction?.let { compaction ->
+                forcedView.newlyCreatedAutoCompaction?.takeUnless { conversationId == MAIN_BOT_CONVERSATION_ID }?.let { compaction ->
                     getConversationFlow(conversationId).value.currentMessages
                         .lastOrNull { it.role == MessageRole.ASSISTANT }
                         ?.let { sourceMessage ->
@@ -3275,7 +4251,8 @@ class ChatService(
             }
 
             it.printStackTrace()
-            addError(it, conversationId, title = context.getString(R.string.error_title_generation))
+            val surfacedFailure = localizedGenerationFailure(context, it)
+            addError(surfacedFailure, conversationId, title = context.getString(R.string.error_title_generation))
             Logging.log(TAG, "handleMessageComplete: $it")
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
@@ -3302,7 +4279,7 @@ class ChatService(
             }
         }.exceptionOrNull()?.let { failure ->
             if (failure is CancellationException) throw failure
-            return failure
+            return localizedGenerationFailure(context, failure)
         }
         return null
     }
@@ -3371,16 +4348,6 @@ class ChatService(
             // during the continuation, the historical tool call remains visible and replayable.
             saveConversation(conversationId, conversation.copy(messageNodes = messagesNodes))
         }
-    }
-
-    private fun cancelToolByUser(tool: UIMessagePart.Tool): UIMessagePart.Tool {
-        return tool.copy(
-            output = listOf(
-                UIMessagePart.Text(
-                    """{"status":"cancelled","error":"Generation cancelled by user before tool execution completed."}"""
-                )
-            )
-        )
     }
 
     private fun cancelToolByRecovery(tool: UIMessagePart.Tool): UIMessagePart.Tool {
@@ -3844,7 +4811,7 @@ class ChatService(
         }
 
         val messagesToCompress = buildList {
-            currentView.compaction?.let { add(ContextCompactionView.summaryMessage(it)) }
+            currentView.compaction?.takeIf { it.hasActiveSummary }?.let { add(ContextCompactionView.summaryMessage(it)) }
             addAll(
                 conversation.currentMessages.subList(
                     currentView.rawTailStartIndex,
@@ -3909,6 +4876,7 @@ class ChatService(
         val releaseForegroundWork = foregroundWorkTracker.acquire()
         return runCatching {
             awaitForegroundWorkReady()
+            shadowCompactionJobs.remove(conversationId)?.cancelAndJoin()
             compactionMutexFor(conversationId).withLock {
                 val latestConversation = getConversationFlow(conversationId).value
                     .takeIf { it.messageNodes.isNotEmpty() }
@@ -3932,12 +4900,12 @@ class ChatService(
                 // Existing compactions already cover the raw prefix. Advance their boundary only;
                 // regenerating from all raw history is both needlessly expensive and can overflow
                 // the compression model before it gets a chance to summarize anything.
-                val rawTailStartIndex = maxOf(
-                    currentView.rawTailStartIndex,
-                    requestedTailStart,
-                )
+                check(requestedTailStart > currentView.rawTailStartIndex) {
+                    context.getString(R.string.chat_page_compress_not_enough_messages)
+                }
+                val rawTailStartIndex = requestedTailStart
                 val messagesToCompress = buildList {
-                    currentView.compaction?.let { add(ContextCompactionView.summaryMessage(it)) }
+                    currentView.compaction?.takeIf { it.hasActiveSummary }?.let { add(ContextCompactionView.summaryMessage(it)) }
                     addAll(
                         allMessages.subList(
                             currentView.rawTailStartIndex,
@@ -3955,6 +4923,7 @@ class ChatService(
                     targetTokens = targetTokens.coerceAtLeast(1),
                     isAuto = false,
                 )
+                clearMicroCompactState(conversationId)
                 Unit
             }
         }.also {
@@ -3962,16 +4931,18 @@ class ChatService(
         }
     }
 
-    private suspend fun awaitForegroundWorkReady() {
+    private suspend fun awaitForegroundWorkReady(): Boolean {
         // Reassert the service for every model round. This is cheap when it is already running,
         // and recovers when an OEM reclaimed it between a tool result and the next request.
         ChatGenerationForegroundService.ensureStarted(context)
-        if (!ChatGenerationForegroundService.awaitReady()) {
+        val ready = ChatGenerationForegroundService.awaitReady()
+        if (!ready) {
             // Keep the operation usable on devices that reject FGS promotion, while making the
             // degraded path explicit in logs. Normal interactive sends wait only until the
             // service confirms startForeground() and wake-lock acquisition.
-            Log.w(TAG, "Chat foreground service was not ready before work started")
+            Log.w(TAG, "Chat foreground service was not ready before work started (degraded)")
         }
+        return ready
     }
 
     /**
@@ -4315,8 +5286,11 @@ class ChatService(
                 }
                 val latestSettings = settingsStore.settingsFlow.value
                 if (!latestSettings.enableAutoCompaction) return@launch
-                val latestAssistant = latestSettings.getAssistantById(latestConversation.assistantId)
-                    ?: latestSettings.getCurrentAssistant()
+                val latestAssistant = resolveConversationAssistant(
+                    latestSettings,
+                    conversationId,
+                    latestConversation.assistantId,
+                )
                 val memoryStillEnabled = allowMemoryExtraction &&
                     conversationId == me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID &&
                     latestAssistant.enableMemory
@@ -4402,7 +5376,9 @@ class ChatService(
             .substringAfter("__", missingDelimiterValue = pendingTool.toolName.removePrefix("mcp__"))
         context.sendNotification(
             channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
-            notificationId = 1,
+            // Distinct from generation-done (1) so an approval prompt isn't silently
+            // overwritten by a completed reply, or vice versa.
+            notificationId = 2,
         ) {
             title = senderName
             content = "${context.getString(R.string.setting_mcp_page_needs_approval)}: $toolName"
@@ -4415,7 +5391,7 @@ class ChatService(
 
     private fun getLiveUpdateNotificationId(conversationId: Uuid): Int {
         // +10000 keeps this space clear of the other fixed notification ids this app uses
-        // (generation-done = 1; WebServerService FGS = 2001; MediaPlaybackService FGS = 7001;
+        // (generation-done = 1; tool-approval = 2; WebServerService FGS = 2001; MediaPlaybackService FGS = 7001;
         // TelegramBotService FGS = 0xA1B2 = 41394): the sequence would need >31,394 concurrently
         // tracked conversations to reach the nearest of those, which never happens in practice.
         return notificationSequenceFor(conversationId) + 10000
@@ -4802,8 +5778,11 @@ class ChatService(
 
         val currentConversation = getConversationFlow(conversationId).value
         val settings = settingsStore.awaitLoadedSettings()
-        val assistant = settings.getAssistantById(currentConversation.assistantId)
-            ?: settings.getCurrentAssistant()
+        val assistant = resolveConversationAssistant(
+            settings,
+            conversationId,
+            currentConversation.assistantId,
+        )
         val processedParts = preprocessUserInputParts(parts, assistant)
         var edited = false
 
@@ -4862,32 +5841,43 @@ class ChatService(
 
         val forkConversation = createForkConversation(currentConversation, copiedNodes)
 
-        // P0-02: Preserve SCRATCHPAD privacy isolation on forked conversations BEFORE persisting
-        // the conversation row so no concurrent reader or prompt builder can observe it as normal.
+        // P0-02 / P1: Preserve the source session kind on forked conversations BEFORE persisting
+        // the conversation row so no concurrent reader or prompt builder can observe a SCRATCHPAD
+        // as normal or a MAIN_BOT fork as a strict-empty unscoped session.
         val sourceTaskSession = taskSessionRepository?.getById(conversationId)
-        if (sourceTaskSession?.sessionKind == me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD) {
-            val now = System.currentTimeMillis()
-            taskSessionRepository.upsert(
-                me.rerere.rikkahub.data.bot.TaskSession(
-                    conversationId = forkConversation.id,
-                    parentConversationId = sourceTaskSession.parentConversationId,
-                    agentRunId = null,
-                    sessionKind = me.rerere.rikkahub.data.bot.SessionKind.SCRATCHPAD,
-                    triggerSource = me.rerere.rikkahub.data.bot.TaskTriggerSource.USER_DISPATCH,
-                    title = forkConversation.title.ifBlank { sourceTaskSession.title },
-                    modelTier = sourceTaskSession.modelTier,
-                    resolvedModelId = sourceTaskSession.resolvedModelId,
-                    grantedPacks = emptySet(),
-                    presentationMode = sourceTaskSession.presentationMode,
-                    status = me.rerere.rikkahub.data.bot.TaskSessionStatus.SUCCEEDED,
-                    createdAtMs = now,
-                    updatedAtMs = now,
-                    finishedAtMs = now,
-                )
-            )
+        val forksMainBot = conversationId == MAIN_BOT_CONVERSATION_ID ||
+            sourceTaskSession?.sessionKind == SessionKind.MAIN_BOT
+        val settingsForFork = if (forksMainBot) {
+            settingsStore.awaitLoadedSettings()
+        } else {
+            null
         }
-
-        saveConversation(forkConversation.id, forkConversation)
+        val forkTaskSession = createForkTaskSessionRow(
+            sourceConversation = currentConversation,
+            sourceTaskSession = sourceTaskSession,
+            forkConversation = forkConversation,
+            settings = settingsForFork,
+        )
+        var sessionWriteAttempted = false
+        try {
+            if (forkTaskSession != null && taskSessionRepository != null) {
+                // Mark attempted first: TaskSessionRepository.upsert may materialize a minimal
+                // Conversation row before failing, which rollback must clean up too.
+                sessionWriteAttempted = true
+                taskSessionRepository.upsert(forkTaskSession)
+            }
+            saveConversation(forkConversation.id, forkConversation)
+        } catch (t: Throwable) {
+            if (sessionWriteAttempted) {
+                withContext(NonCancellable) {
+                    // Fork ids are brand new; remove any partially-created session/conversation
+                    // row so a failed fork does not leave a zombie session.
+                    runCatching { taskSessionRepository?.delete(forkConversation.id) }
+                    runCatching { conversationRepo.deleteConversation(forkConversation) }
+                }
+            }
+            throw t
+        }
         return forkConversation
     }
 
@@ -4930,23 +5920,42 @@ class ChatService(
         messageId: Uuid,
         failIfMissing: Boolean = true,
     ) {
-        val currentConversation = getConversationFlow(conversationId).value
-        val updatedConversation = buildConversationAfterMessageDelete(currentConversation, messageId)
+        mutexFor(conversationId).withLock {
+            persistenceMutexFor(conversationId).withLock {
+                ensureHydrated(conversationId)
+                val session = getOrCreateSession(conversationId)
+                val currentConversation = session.state.value
+                val updatedConversation = buildConversationAfterMessageDelete(currentConversation, messageId)
+                if (updatedConversation == null) {
+                    if (failIfMissing) {
+                        throw NotFoundException("Message not found")
+                    }
+                    return
+                }
 
-        if (updatedConversation == null) {
-            if (failIfMissing) {
-                throw NotFoundException("Message not found")
+                clearCompactionIfPrefixChanged(
+                    conversationId,
+                    before = currentConversation.messageNodes,
+                    after = updatedConversation.messageNodes,
+                    reason = "delete message",
+                )
+                // Not persistConversationSnapshot: it refuses empty snapshots, but removing the
+                // only message is a deliberate change to a conversation we have loaded.
+                if (conversationRepo.existsConversationById(conversationId)) {
+                    conversationRepo.updateConversation(updatedConversation)
+                }
+                session.hydrated = true
+                // Published only after the commit, on top of anything streamed in meanwhile.
+                val latest = session.state.value
+                updateConversation(
+                    conversationId,
+                    if (latest === currentConversation) updatedConversation
+                    else buildConversationAfterMessageDelete(latest, messageId) ?: latest,
+                )
+                // Deleting a message can remove the approval that was holding the queue back.
+                dispatchNextQueuedMessage(conversationId)
             }
-            return
         }
-
-        clearCompactionIfPrefixChanged(
-            conversationId,
-            before = currentConversation.messageNodes,
-            after = updatedConversation.messageNodes,
-            reason = "delete message",
-        )
-        saveConversation(conversationId, updatedConversation)
     }
 
     suspend fun deleteMessage(
@@ -5049,21 +6058,46 @@ class ChatService(
             // tools that are NOT already in a terminal state, so a hardline-blocked
             // Denied tool keeps its original reason rather than being relabeled as
             // "cancelled by user".
-            var changed = false
-            val updatedNodes = currentConversation.messageNodes.map { node ->
-                node.copy(
-                    messages = node.messages.map { msg ->
-                        val updated = msg.finishPendingTools(::cancelToolByUser)
-                        if (updated !== msg) changed = true
-                        updated
-                    }
-                )
-            }
-            if (!changed) return@withLock
+            val updatedConversation = cancelPendingToolsByUser(currentConversation)
+            if (updatedConversation === currentConversation) return@withLock
 
-            val updatedConversation = currentConversation.copy(messageNodes = updatedNodes)
             saveConversation(conversationId, updatedConversation)
         }
+        me.rerere.rikkahub.data.ai.config.AppConfigSession.clearSetupTurn(conversationId)
+    }
+
+    /**
+     * Stops only the generation turn owned by a specific surface (e.g. Telegram chat) without
+     * cancelling an unrelated phone/other-chat turn sharing MAIN_BOT_CONVERSATION_ID. Ownership
+     * is decided from the session's active turn origin/chat id, NOT by comparing the possibly
+     * stale [ownedJob] with the current job: after an approval resumes generation, [ownedJob]
+     * is the already-completed initial job while the current job is the resumed one owned by
+     * the same Telegram chat, which must be stopped. Only a foreign current job on MAIN_BOT
+     * leaves it running and cancels just [ownedJob]; non-MAIN conversations and an idle
+     * Telegram-owned pending approval delegate to [stopGeneration] so pending tools/queue are
+     * cleaned up too.
+     */
+    suspend fun stopGenerationForOwnedTurn(
+        conversationId: Uuid,
+        ownedJob: Job?,
+        requestingTelegramChatId: Long? = null,
+    ): Boolean {
+        val session = getOrCreateSession(conversationId)
+        val currentJob = session.getJob()
+        if (!shouldStopOwnedConversation(
+                conversationId = conversationId,
+                ownedJob = ownedJob,
+                currentJob = currentJob,
+                activeTurnOrigin = session.activeTurnOrigin,
+                activeTurnTelegramChatId = session.activeTurnTelegramChatId,
+                requestingTelegramChatId = requestingTelegramChatId,
+            )
+        ) {
+            ownedJob?.cancel()
+            return false
+        }
+        stopGeneration(conversationId)
+        return true
     }
 }
 

@@ -8,7 +8,6 @@ import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.extractContextForMatching
-import me.rerere.rikkahub.data.model.isTriggered
 import kotlin.uuid.Uuid
 
 /**
@@ -21,6 +20,9 @@ object PromptInjectionTransformer : InputMessageTransformer {
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
+        // Legacy per-assistant injections are disabled for Main Bot / Task Workers / Memory
+        // Curation by the caller so their canonical stable prompt prefix remains intact.
+        if (!ctx.allowLegacyPromptInjections) return messages
         return transformMessages(
             messages = messages,
             assistant = ctx.assistant,
@@ -106,13 +108,39 @@ internal fun collectInjections(
             lorebook.entries
                 .filter { entry ->
                     val context = extractContextForMatching(nonSystemMessages, entry.scanDepth)
-                    entry.isTriggered(context)
+                    entry.isTriggeredSafely(context)
                 }
                 .forEach { injections.add(it) }
         }
     }
 
     return injections
+}
+
+/**
+ * Bounded replacement for [PromptInjection.RegexInjection.isTriggered]: literal keywords
+ * stay plain `contains`, while regex keywords use the cached + time-bounded matcher so a
+ * user-authored ReDoS pattern cannot wedge the generation pipeline.
+ */
+internal fun PromptInjection.RegexInjection.isTriggeredSafely(context: String): Boolean {
+    if (!enabled) return false
+    if (constantActive) return true
+    if (keywords.isEmpty()) return false
+    return keywords.any { keyword ->
+        if (keyword.isEmpty()) {
+            false
+        } else if (useRegex) {
+            SafeRegex.contains(
+                pattern = keyword,
+                input = context,
+                ignoreCase = !caseSensitive,
+            )
+        } else if (caseSensitive) {
+            context.contains(keyword)
+        } else {
+            context.contains(keyword, ignoreCase = true)
+        }
+    }
 }
 
 /**
@@ -136,32 +164,42 @@ internal fun applyInjections(
 
         if (beforeContent.isNotEmpty() || afterContent.isNotEmpty()) {
             val systemMessage = result[systemIndex]
-            // Preserve the system message's multi-part structure. The assistant builds it as
-            // [stable, volatile] Text parts so OpenRouter prompt caching can anchor a
-            // cache_control breakpoint on the stable block; collapsing everything into one
-            // part (the old behaviour) busted that cache whenever any injection fired.
-            // Prepend BEFORE content to the first text part, append AFTER content to the last.
+            // Preserve the stable prompt block byte-for-byte. The caller builds the system
+            // message as [stable, volatile] Text parts; injections belong in the volatile
+            // block (or a new trailing volatile part when there is only one stable text part).
+            // Rewriting the first/stable part on every turn used to bust prompt caching.
             val parts = systemMessage.parts.toMutableList()
-            val firstText = parts.indexOfFirst { it is UIMessagePart.Text }
-            val lastText = parts.indexOfLast { it is UIMessagePart.Text }
-
-            if (firstText < 0) {
-                val combined = buildString {
-                    if (beforeContent.isNotEmpty()) append(beforeContent)
-                    if (afterContent.isNotEmpty()) {
-                        if (isNotEmpty()) appendLine()
-                        append(afterContent)
-                    }
-                }
-                parts.add(0, UIMessagePart.Text(combined))
-            } else {
-                if (beforeContent.isNotEmpty()) {
-                    val part = parts[firstText] as UIMessagePart.Text
-                    parts[firstText] = part.copy(text = beforeContent + "\n" + part.text)
-                }
+            val textIndices = parts.indices.filter { parts[it] is UIMessagePart.Text }
+            val combined = buildString {
+                if (beforeContent.isNotEmpty()) append(beforeContent)
                 if (afterContent.isNotEmpty()) {
-                    val part = parts[lastText] as UIMessagePart.Text
-                    parts[lastText] = part.copy(text = part.text + "\n" + afterContent)
+                    if (isNotEmpty()) appendLine()
+                    append(afterContent)
+                }
+            }
+            when {
+                textIndices.size >= 2 -> {
+                    val volatileIdx = textIndices.last()
+                    val existing = parts[volatileIdx] as UIMessagePart.Text
+                    val updated = buildString {
+                        if (beforeContent.isNotEmpty()) {
+                            append(beforeContent)
+                            if (existing.text.isNotEmpty()) appendLine()
+                        }
+                        append(existing.text)
+                        if (afterContent.isNotEmpty()) {
+                            if (isNotEmpty()) appendLine()
+                            append(afterContent)
+                        }
+                    }
+                    parts[volatileIdx] = existing.copy(text = updated)
+                }
+                textIndices.size == 1 -> {
+                    // Single-part system messages are the stable block; never mutate it.
+                    parts.add(UIMessagePart.Text(combined))
+                }
+                else -> {
+                    parts.add(0, UIMessagePart.Text(combined))
                 }
             }
 
@@ -245,6 +283,7 @@ private fun createMergedInjectionMessages(injections: List<PromptInjection>): Li
             val mergedContent = grouped.joinToString("\n") { it.content }
             when (role) {
                 MessageRole.ASSISTANT -> UIMessage.assistant(mergedContent)
+                MessageRole.SYSTEM -> UIMessage.system(mergedContent)
                 else -> UIMessage.user(mergedContent)
             }.copy(
                 isSynthetic = true,

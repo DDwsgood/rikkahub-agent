@@ -3,6 +3,15 @@ package me.rerere.rikkahub.data.db
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
+import me.rerere.rikkahub.data.db.migrations.AGENT_RUNS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.BACKFILL_INDEX_DDL as SHARED_BACKFILL_INDEX_DDL
+import me.rerere.rikkahub.data.db.migrations.SCHEDULED_JOB_RUNS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.Schema34Db
+import me.rerere.rikkahub.data.db.migrations.TASK_ARTIFACTS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.TASK_SESSIONS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.TELEGRAM_CHATS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.WORKFLOW_RUNS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.applyV34Schema
 import java.io.File
 
 /**
@@ -23,13 +32,18 @@ import java.io.File
  * This step runs once, right after the restore writes `rikka_hub.db`, on the raw file before
  * Room touches it:
  *  - It creates any of the fork-only tables that are missing, empty, with the exact schema
- *    Room expects (copied verbatim from app/schemas/.../32.json), so the file looks like a
+ *    Room expects (copied verbatim from app/schemas/.../34.json), so the file looks like a
  *    clean agent install for those tables.
  *  - It backfills the indices and columns that Room would normally add via the auto-migrations
  *    between the restored version and [EXPECTED_VERSION] (see [BACKFILL_INDEX_DDL] and the
  *    `chat_model_id` column below). Those auto-migrations never run on the "already current"
  *    path, since it jumps straight to [EXPECTED_VERSION] instead of walking the chain, so
  *    anything they would have added has to be recreated here too (issue #60).
+ *  - It applies the shared v34 upgrade ([applyV34Schema]): foreign-key table rebuilds for
+ *    favorites / telegram_chats / task_sessions / task_artifacts / workflow_runs /
+ *    scheduled_job_runs, missing indices, `task_sessions.one_time_packs_json` and
+ *    `agent_runs.heartbeat_at_ms`. This runs on the already-current path where Room would
+ *    otherwise skip Migration_33_34.
  *  - If the file is already at the fork's current schema (stamped at the matching version, or
  *    an upstream file whose shared tables already carry every modern column), it stamps Room's
  *    user_version and identity row to the fork's current values so Room opens the file with no
@@ -54,15 +68,15 @@ object ImportedDatabaseReconciler {
 
     /**
      * Room's schema version and identity hash for [AppDatabase]. Both are copied verbatim
-     * from app/schemas/me.rerere.rikkahub.data.db.AppDatabase/32.json (the identity hash also
+     * from app/schemas/me.rerere.rikkahub.data.db.AppDatabase/34.json (the identity hash also
      * appears in the generated AppDatabase_Impl RoomOpenDelegate). When the schema version is
      * bumped, update BOTH constants (and the table DDL below if the fork-only tables changed,
      * BACKFILL_INDEX_DDL if any entity gained/lost an index, and MODERN_COLUMN_SENTINELS if
      * newer *shared* conversation columns were added) or this reconciliation will silently stop
      * matching. `internal` so a JVM test can assert these stay in sync with the schema export.
      */
-    internal const val EXPECTED_VERSION = 33
-    internal const val EXPECTED_IDENTITY_HASH = "cb02aade560fd2798b3aa912a4b3a4ee"
+    internal const val EXPECTED_VERSION = 34
+    internal const val EXPECTED_IDENTITY_HASH = "ea54526f5bf5650f4e39932bffee5a9c"
 
     /**
      * Columns that a restored file must already have for its shared schema to be considered
@@ -95,51 +109,32 @@ object ImportedDatabaseReconciler {
         "ALTER TABLE `workspaces` ADD COLUMN `sdcard_mode` TEXT NOT NULL DEFAULT 'NONE'"
 
     /**
-     * Fork-only tables absent from an upstream backup, with their exact v25 create + index
-     * statements. Every statement is IF NOT EXISTS so running it against a genuine agent
-     * backup (where the tables already exist) is a no-op.
+     * Fork-only tables absent from an upstream backup, with their exact v34 create statements.
+     * Every statement is IF NOT EXISTS so running it against a genuine agent backup (where the
+     * tables already exist) is a no-op. Index creation lives in [BACKFILL_INDEX_DDL].
      */
     private val FORK_ONLY_DDL: List<String> = listOf(
         "CREATE TABLE IF NOT EXISTS `scheduled_jobs` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `prompt` TEXT, `assistantId` TEXT NOT NULL, `scheduleType` TEXT NOT NULL, `atUnixMs` INTEGER, `intervalSeconds` INTEGER, `enabled` INTEGER NOT NULL, `createdAtMs` INTEGER NOT NULL, `lastRunAtMs` INTEGER, `nextRunAtMs` INTEGER, `mode` TEXT NOT NULL DEFAULT 'llm', `actionsJson` TEXT, `cronExpression` TEXT, `timezone` TEXT, `startAtUnixMs` INTEGER, `endAtUnixMs` INTEGER, `maxRuns` INTEGER, `runsSoFar` INTEGER NOT NULL DEFAULT 0, `catchup` TEXT NOT NULL DEFAULT 'fire_once', `description` TEXT, `tags` TEXT, `schedulePrecision` TEXT NOT NULL DEFAULT 'flexible', PRIMARY KEY(`id`))",
-        "CREATE TABLE IF NOT EXISTS `scheduled_job_runs` (`id` TEXT NOT NULL, `jobId` TEXT NOT NULL, `mode` TEXT NOT NULL, `scheduledAtMs` INTEGER NOT NULL, `startedAtMs` INTEGER NOT NULL, `finishedAtMs` INTEGER, `outcome` TEXT NOT NULL, `conversationId` TEXT, `errorMessage` TEXT, PRIMARY KEY(`id`))",
+        SCHEDULED_JOB_RUNS_V34_CREATE_SQL,
         "CREATE TABLE IF NOT EXISTS `ssh_hosts` (`name` TEXT NOT NULL, `host` TEXT NOT NULL, `port` INTEGER NOT NULL, `user` TEXT NOT NULL, `password` TEXT, `privateKey` TEXT, `passphrase` TEXT, `createdAtMs` INTEGER NOT NULL, PRIMARY KEY(`name`))",
-        "CREATE TABLE IF NOT EXISTS `telegram_chats` (`chatId` INTEGER NOT NULL, `conversationId` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL, `lastMessageAtMs` INTEGER NOT NULL, PRIMARY KEY(`chatId`))",
+        TELEGRAM_CHATS_V34_CREATE_SQL,
         "CREATE TABLE IF NOT EXISTS `workflows` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `description` TEXT, `enabled` INTEGER NOT NULL DEFAULT 1, `definitionJson` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, `lastRunAtMs` INTEGER, `lastRunStatus` TEXT, `lastRunError` TEXT, `runsTodayCount` INTEGER NOT NULL DEFAULT 0, `runsTodayDate` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`id`))",
-        "CREATE TABLE IF NOT EXISTS `workflow_runs` (`rowId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `workflowId` TEXT NOT NULL, `firedAtMs` INTEGER NOT NULL, `status` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `errorMessage` TEXT)",
-        "CREATE INDEX IF NOT EXISTS `index_workflow_runs_workflowId_firedAtMs` ON `workflow_runs` (`workflowId`, `firedAtMs`)",
-        "CREATE TABLE IF NOT EXISTS `agent_runs` (`id` TEXT NOT NULL, `kind` TEXT NOT NULL, `domain_id` TEXT NOT NULL, `parent_run_id` TEXT, `status` TEXT NOT NULL, `created_at_ms` INTEGER NOT NULL, `updated_at_ms` INTEGER NOT NULL, `started_at_ms` INTEGER, `finished_at_ms` INTEGER, `last_error` TEXT, `metadata_json` TEXT, PRIMARY KEY(`id`))",
-        "CREATE INDEX IF NOT EXISTS `idx_runs_status` ON `agent_runs` (`status`)",
-        "CREATE INDEX IF NOT EXISTS `idx_runs_kind_dom` ON `agent_runs` (`kind`, `domain_id`)",
-        "CREATE INDEX IF NOT EXISTS `idx_runs_parent` ON `agent_runs` (`parent_run_id`)",
-        "CREATE INDEX IF NOT EXISTS `idx_runs_updated_at` ON `agent_runs` (`updated_at_ms`)",
-        "CREATE TABLE IF NOT EXISTS `task_sessions` (`conversation_id` TEXT NOT NULL, `parent_conversation_id` TEXT, `agent_run_id` TEXT, `session_kind` TEXT NOT NULL DEFAULT 'task', `trigger_source` TEXT NOT NULL DEFAULT 'user_dispatch', `title` TEXT NOT NULL DEFAULT '', `model_tier` TEXT NOT NULL DEFAULT 'balanced', `resolved_model_id` TEXT, `granted_packs_json` TEXT NOT NULL DEFAULT '[]', `presentation_mode` TEXT NOT NULL DEFAULT 'internal_report', `status` TEXT NOT NULL DEFAULT 'queued', `pending_request_json` TEXT, `summary` TEXT, `workspace_cwd` TEXT, `trip_count` INTEGER NOT NULL DEFAULT 0, `max_trips` INTEGER NOT NULL DEFAULT 15, `tokens_in` INTEGER NOT NULL DEFAULT 0, `tokens_out` INTEGER NOT NULL DEFAULT 0, `created_at_ms` INTEGER NOT NULL, `updated_at_ms` INTEGER NOT NULL, `finished_at_ms` INTEGER, PRIMARY KEY(`conversation_id`))",
-        "CREATE INDEX IF NOT EXISTS `index_task_sessions_session_kind_updated_at_ms` ON `task_sessions` (`session_kind`, `updated_at_ms`)",
-        "CREATE INDEX IF NOT EXISTS `index_task_sessions_status_updated_at_ms` ON `task_sessions` (`status`, `updated_at_ms`)",
-        "CREATE INDEX IF NOT EXISTS `index_task_sessions_parent_conversation_id` ON `task_sessions` (`parent_conversation_id`)",
-        "CREATE INDEX IF NOT EXISTS `index_task_sessions_agent_run_id` ON `task_sessions` (`agent_run_id`)",
-        "CREATE TABLE IF NOT EXISTS `task_artifacts` (`id` TEXT NOT NULL, `task_conversation_id` TEXT NOT NULL, `type` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `uri_or_path` TEXT, `content` TEXT, `mime_type` TEXT, `created_at_ms` INTEGER NOT NULL, PRIMARY KEY(`id`))",
-        "CREATE INDEX IF NOT EXISTS `index_task_artifacts_task_conversation_id_created_at_ms` ON `task_artifacts` (`task_conversation_id`, `created_at_ms`)",
-        "CREATE INDEX IF NOT EXISTS `index_task_artifacts_created_at_ms` ON `task_artifacts` (`created_at_ms`)",
+        WORKFLOW_RUNS_V34_CREATE_SQL,
+        AGENT_RUNS_V34_CREATE_SQL,
+        TASK_SESSIONS_V34_CREATE_SQL,
+        TASK_ARTIFACTS_V34_CREATE_SQL,
     )
 
     /**
-     * Indices the fork's 27->28 auto-migration adds on tables that already exist before that
-     * step (`ConversationEntity`, `MemoryEntity`) or that [FORK_ONLY_DDL] just created fresh
-     * (`scheduled_jobs`, `scheduled_job_runs`). That migration is a pure schema diff compiled
-     * from app/schemas/.../27.json and 28.json, so it never runs on the "already current" path
-     * below, which stamps the file straight to [EXPECTED_VERSION]: the indices would otherwise
-     * be silently missing (issue #60, `Found: indices = {}` on `ConversationEntity`). Every
-     * statement is `IF NOT EXISTS`, so running this against a database that already has the
-     * indices - including a genuine backup already on v30 - is a safe no-op that touches no data.
+     * Indices the fork's 27->28 auto-migration (and v34 schema) adds on tables that already
+     * exist before that step (`ConversationEntity`, `MemoryEntity`) or on fork/v34 tables.
+     * Those migrations never run on the "already current" path below, which stamps the file
+     * straight to [EXPECTED_VERSION]: the indices would otherwise be silently missing
+     * (issue #60, `Found: indices = {}` on `ConversationEntity`). Every statement is
+     * `IF NOT EXISTS`, so running this against a database that already has the indices is a
+     * safe no-op that touches no data.
      */
-    internal val BACKFILL_INDEX_DDL: List<String> = listOf(
-        "CREATE INDEX IF NOT EXISTS `index_ConversationEntity_assistant_id_is_pinned_update_at` ON `ConversationEntity` (`assistant_id`, `is_pinned`, `update_at`)",
-        "CREATE INDEX IF NOT EXISTS `index_ConversationEntity_is_pinned_update_at` ON `ConversationEntity` (`is_pinned`, `update_at`)",
-        "CREATE INDEX IF NOT EXISTS `index_MemoryEntity_assistant_id` ON `MemoryEntity` (`assistant_id`)",
-        "CREATE INDEX IF NOT EXISTS `index_scheduled_jobs_enabled` ON `scheduled_jobs` (`enabled`)",
-        "CREATE INDEX IF NOT EXISTS `index_scheduled_job_runs_jobId_startedAtMs` ON `scheduled_job_runs` (`jobId`, `startedAtMs`)",
-        "CREATE INDEX IF NOT EXISTS `index_scheduled_job_runs_jobId_outcome` ON `scheduled_job_runs` (`jobId`, `outcome`)",
-    )
+    internal val BACKFILL_INDEX_DDL: List<String> = SHARED_BACKFILL_INDEX_DDL
 
     /**
      * Call after a restore has written the database file, and only when the restore actually
@@ -192,7 +187,6 @@ object ImportedDatabaseReconciler {
                 db.beginTransaction()
                 try {
                     FORK_ONLY_DDL.forEach(db::execSQL)
-                    BACKFILL_INDEX_DDL.forEach(db::execSQL)
 
                     if (version == EXPECTED_VERSION || alreadyCurrent) {
                         // v32 adds the compaction table, chat_model_id and the two
@@ -251,6 +245,8 @@ object ImportedDatabaseReconciler {
                                 db.execSQL("ALTER TABLE `conversation_compaction` ADD COLUMN `pending_source_token_estimate` INTEGER NOT NULL DEFAULT 0")
                             }
                         }
+                        // v34: FKs/indices, one_time_packs_json and agent_runs.heartbeat_at_ms.
+                        applyV34Schema(FrameworkSchema34Db(db))
                         // No migration should run: the file is either already stamped at the
                         // fork's version, or it is an upstream file whose shared schema already
                         // matches it. Point Room's identity row and user_version at the fork so
@@ -282,19 +278,49 @@ object ImportedDatabaseReconciler {
         }
     }
 
-    /** True if [table] exists and has a column named [column]. Best-effort; false on error. */
-    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
-        return try {
-            db.rawQuery("PRAGMA table_info(`$table`)", null).use { cursor ->
-                val nameIndex = cursor.getColumnIndex("name")
+    private class FrameworkSchema34Db(private val db: SQLiteDatabase) : Schema34Db {
+        override fun execSQL(sql: String) = db.execSQL(sql)
+
+        override fun hasTable(table: String): Boolean = db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            arrayOf(table),
+        ).use { it.moveToFirst() }
+
+        override fun hasColumn(table: String, column: String): Boolean = db.rawQuery(
+            "PRAGMA table_info(`$table`)",
+            null,
+        ).use { cursor ->
+            val nameIndex = cursor.getColumnIndex("name")
+            var found = false
+            if (nameIndex >= 0) {
+                while (!found && cursor.moveToNext()) {
+                    found = cursor.getString(nameIndex) == column
+                }
+            }
+            found
+        }
+
+        override fun hasCascadeForeignKey(table: String, childColumn: String, parentTable: String): Boolean =
+            db.rawQuery("PRAGMA foreign_key_list(`$table`)", null).use { cursor ->
+                val parentIdx = cursor.getColumnIndex("table")
+                val fromIdx = cursor.getColumnIndex("from")
+                val onDeleteIdx = cursor.getColumnIndex("on_delete")
                 var found = false
-                if (nameIndex >= 0) {
+                if (parentIdx >= 0 && fromIdx >= 0 && onDeleteIdx >= 0) {
                     while (!found && cursor.moveToNext()) {
-                        found = cursor.getString(nameIndex) == column
+                        found = cursor.getString(parentIdx) == parentTable &&
+                            cursor.getString(fromIdx) == childColumn &&
+                            cursor.getString(onDeleteIdx).equals("CASCADE", ignoreCase = true)
                     }
                 }
                 found
             }
+    }
+
+    /** True if [table] exists and has a column named [column]. Best-effort; false on error. */
+    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
+        return try {
+            FrameworkSchema34Db(db).hasColumn(table, column)
         } catch (t: Throwable) {
             Log.w(TAG, "hasColumn: failed to inspect $table.$column", t)
             false
@@ -304,10 +330,7 @@ object ImportedDatabaseReconciler {
     /** True if [table] exists. Best-effort; false on error. */
     private fun tableExists(db: SQLiteDatabase, table: String): Boolean {
         return try {
-            db.rawQuery(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                arrayOf(table),
-            ).use { cursor -> cursor.moveToFirst() }
+            FrameworkSchema34Db(db).hasTable(table)
         } catch (t: Throwable) {
             Log.w(TAG, "tableExists: failed to check $table", t)
             false

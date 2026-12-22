@@ -14,6 +14,28 @@ import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.service.MediaPlaybackService
 import java.io.IOException
 
+private inline fun mediaErrorPayload(error: String, message: String?) = buildJsonObject {
+    put("success", false)
+    put("error", error)
+    if (!message.isNullOrBlank()) put("message", message)
+}
+
+private inline fun startMediaServiceSafely(context: Context, intent: android.content.Intent): String? =
+    try {
+        ContextCompat.startForegroundService(context, intent)
+        null
+    } catch (e: IOException) {
+        e.message ?: "io error"
+    } catch (e: IllegalStateException) {
+        e.message ?: "foreground service start not allowed"
+    } catch (e: IllegalArgumentException) {
+        e.message ?: "invalid argument"
+    } catch (e: SecurityException) {
+        e.message ?: "security error"
+    } catch (e: RuntimeException) {
+        e.message ?: "service start failed"
+    }
+
 fun playMediaTool(
     context: Context,
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
@@ -58,24 +80,18 @@ fun playMediaTool(
         val album = params["album"]?.jsonPrimitive?.contentOrNull
         val artworkUri = params["artwork_uri"]?.jsonPrimitive?.contentOrNull
 
-        val payload = try {
-            val intent = MediaPlaybackService.buildPlayIntent(
-                context, source, title, artist, album, artworkUri
-            )
-            ContextCompat.startForegroundService(context, intent)
+        val intent = MediaPlaybackService.buildPlayIntent(
+            context, source, title, artist, album, artworkUri
+        )
+        val startError = startMediaServiceSafely(context, intent)
+        val payload = if (startError == null) {
             buildJsonObject {
                 put("success", true)
                 put("source", source)
                 put("session_active", true)
             }
-        } catch (e: IOException) {
-            buildJsonObject { put("error", e.message ?: "io error") }
-        } catch (e: IllegalStateException) {
-            buildJsonObject { put("error", e.message ?: "illegal state") }
-        } catch (e: IllegalArgumentException) {
-            buildJsonObject { put("error", e.message ?: "invalid argument") }
-        } catch (e: SecurityException) {
-            buildJsonObject { put("error", e.message ?: "security error") }
+        } else {
+            mediaErrorPayload("start_failed", startError)
         }
         streamer.streamIfHeadless(invocationContext, "PlayMedia: ${source.take(60)}")
         listOf(UIMessagePart.Text(payload.toString()))
@@ -89,14 +105,25 @@ fun stopMediaTool(context: Context): Tool = Tool(
         InputSchema.Obj(properties = buildJsonObject { })
     },
     execute = {
-        val wasPlaying = MediaPlaybackService.instance?.isPlaying ?: false
-        val intent = android.content.Intent(context, MediaPlaybackService::class.java).apply {
-            action = MediaPlaybackService.ACTION_STOP
-        }
-        context.startService(intent)
-        val payload = buildJsonObject {
-            put("success", true)
-            put("was_playing", wasPlaying)
+        val svc = MediaPlaybackService.instance
+        val payload = if (svc == null) {
+            buildJsonObject {
+                put("success", false)
+                put("error", "no_session")
+                put("was_playing", false)
+            }
+        } else {
+            val wasPlaying = svc.isPlaying
+            try {
+                // Direct in-process control avoids background startService() restrictions.
+                svc.stopPlayback()
+                buildJsonObject {
+                    put("success", true)
+                    put("was_playing", wasPlaying)
+                }
+            } catch (e: Exception) {
+                mediaErrorPayload("stop_failed", e.message ?: e.javaClass.simpleName)
+            }
         }
         listOf(UIMessagePart.Text(payload.toString()))
     }
@@ -110,19 +137,26 @@ fun pauseMediaTool(context: Context): Tool = Tool(
     },
     execute = {
         val svc = MediaPlaybackService.instance
-        val state = when {
-            svc == null -> "no_session"
-            !svc.isPlaying -> "already_paused"
-            else -> {
-                val intent = android.content.Intent(context, MediaPlaybackService::class.java).apply {
-                    action = MediaPlaybackService.ACTION_PAUSE
-                }
-                context.startService(intent)
-                "paused"
+        val state: String
+        val success: Boolean
+        if (svc == null) {
+            state = "no_session"
+            success = false
+        } else if (!svc.isPlaying) {
+            state = "already_paused"
+            success = true
+        } else {
+            try {
+                svc.pausePlayback()
+                state = "paused"
+                success = true
+            } catch (e: Exception) {
+                val payload = mediaErrorPayload("pause_failed", e.message ?: e.javaClass.simpleName)
+                return@Tool listOf(UIMessagePart.Text(payload.toString()))
             }
         }
         val payload = buildJsonObject {
-            put("success", state != "no_session")
+            put("success", success)
             put("state", state)
         }
         listOf(UIMessagePart.Text(payload.toString()))
@@ -138,14 +172,16 @@ fun resumeMediaTool(context: Context): Tool = Tool(
     execute = {
         val svc = MediaPlaybackService.instance
         if (svc != null) {
-            // Live session — just nudge ACTION_PLAY (no source extra → resumePlayback).
+            // Live session — use the in-process service directly (no background startService).
             val state = if (svc.isPlaying) {
                 "already_playing"
             } else {
-                val intent = android.content.Intent(context, MediaPlaybackService::class.java).apply {
-                    action = MediaPlaybackService.ACTION_PLAY
+                try {
+                    svc.resumePlayback()
+                } catch (e: Exception) {
+                    val payload = mediaErrorPayload("resume_failed", e.message ?: e.javaClass.simpleName)
+                    return@Tool listOf(UIMessagePart.Text(payload.toString()))
                 }
-                context.startService(intent)
                 "playing"
             }
             return@Tool listOf(UIMessagePart.Text(buildJsonObject {
@@ -165,7 +201,10 @@ fun resumeMediaTool(context: Context): Tool = Tool(
                 artworkUri = snap.artworkUri,
                 startPositionMs = snap.positionMs,
             )
-            ContextCompat.startForegroundService(context, intent)
+            val startError = startMediaServiceSafely(context, intent)
+            if (startError != null) {
+                return@Tool listOf(UIMessagePart.Text(mediaErrorPayload("start_failed", startError).toString()))
+            }
             return@Tool listOf(UIMessagePart.Text(buildJsonObject {
                 put("success", true)
                 put("state", "resumed_from_snapshot")
@@ -205,16 +244,18 @@ fun seekMediaTool(context: Context): Tool = Tool(
             }
             listOf(UIMessagePart.Text(payload.toString()))
         } else {
-            val intent = android.content.Intent(context, MediaPlaybackService::class.java).apply {
-                action = MediaPlaybackService.ACTION_SEEK
-                putExtra(MediaPlaybackService.EXTRA_POSITION_MS, posMs)
+            try {
+                svc.seekTo(posMs)
+                val payload = buildJsonObject {
+                    put("success", true)
+                    put("position_ms", posMs)
+                }
+                listOf(UIMessagePart.Text(payload.toString()))
+            } catch (e: Exception) {
+                listOf(UIMessagePart.Text(
+                    mediaErrorPayload("seek_failed", e.message ?: e.javaClass.simpleName).toString()
+                ))
             }
-            context.startService(intent)
-            val payload = buildJsonObject {
-                put("success", true)
-                put("position_ms", posMs)
-            }
-            listOf(UIMessagePart.Text(payload.toString()))
         }
     }
 )

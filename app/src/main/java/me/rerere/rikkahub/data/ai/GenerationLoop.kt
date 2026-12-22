@@ -27,18 +27,21 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.service.AgentOverlay
+import me.rerere.rikkahub.service.ChatGenerationForegroundService
 import me.rerere.rikkahub.service.RikkaAccessibilityService
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
@@ -50,11 +53,13 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.core.accumulated
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.handleTextGenerationResult
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.redactSecrets
+import me.rerere.ai.util.sanitizeCustomHeaders
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
@@ -75,19 +80,40 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.utils.AndroidNetworkReadinessProbe
+import me.rerere.rikkahub.utils.GenerationNetworkRecovery
+import me.rerere.rikkahub.utils.NetworkChangeMonitor
 import me.rerere.rikkahub.utils.applyPlaceholders
+import java.io.EOFException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.channels.ClosedChannelException
+import java.nio.channels.UnresolvedAddressException
 import java.time.LocalDate
 import java.util.Locale
 import java.io.File
 import java.io.IOException
+import javax.net.ssl.SSLException
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
 private const val TAG = "GenerationHandler"
 private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
+
+/** Merges assistant and model custom headers; model entries win on duplicate names. */
+internal fun mergeCustomHeaders(
+    assistantHeaders: List<CustomHeader>,
+    modelHeaders: List<CustomHeader>,
+): List<CustomHeader> = (assistantHeaders + modelHeaders).sanitizeCustomHeaders()
+
 private const val TOOL_OUTPUT_PREVIEW_CHARS = 4 * 1024
 private const val GENERATION_STREAM_RETRY_INITIAL_DELAY_MS = 750L
 private const val GENERATION_STREAM_RETRY_MAX_DELAY_MS = 4_000L
+private const val NETWORK_RECOVERY_PER_ATTEMPT_MAX_WAIT_MS = 15_000L
 
 private val USER_CANCELLATION_MARKERS = listOf(
     "canceled by user",
@@ -121,6 +147,27 @@ private fun isCancellationFailure(failure: Throwable): Boolean =
  */
 internal fun shouldReportEmptyGenerationStream(receivedAnyChunk: Boolean): Boolean =
     !receivedAnyChunk
+
+/**
+ * Outcome of a clean (exception-free) stream completion:
+ * - [RETRYABLE_EMPTY]: no chunk arrived at all, likely a transport close that retries can recover.
+ * - [PERMANENT_EMPTY]: chunks arrived but none parsed to meaningful output; retrying cannot help.
+ * - [CONTINUE]: at least one meaningful chunk arrived; keep the normal result.
+ */
+internal enum class CleanStreamCompletionOutcome {
+    CONTINUE,
+    RETRYABLE_EMPTY,
+    PERMANENT_EMPTY,
+}
+
+internal fun classifyCleanStreamCompletion(
+    receivedAnyChunk: Boolean,
+    receivedMeaningfulOutput: Boolean,
+): CleanStreamCompletionOutcome = when {
+    shouldReportEmptyGenerationStream(receivedAnyChunk) -> CleanStreamCompletionOutcome.RETRYABLE_EMPTY
+    !receivedMeaningfulOutput -> CleanStreamCompletionOutcome.PERMANENT_EMPTY
+    else -> CleanStreamCompletionOutcome.CONTINUE
+}
 
 internal const val TASK_GENERATION_MAX_RETRIES = 12
 internal const val TASK_GENERATION_RETRY_WINDOW_MS = 60_000L
@@ -197,10 +244,185 @@ internal fun resolveRetryWindowBudget(
 }
 
 /**
+ * Pure recovery for a failed model step: only tools that never executed may be moved to Denied.
+ * Already-executed tools (notably `task_wait`, whose output is the completed task snapshot) keep
+ * their approval state and output so a later transport error cannot rewrite them as "Denied".
+ */
+internal fun markUnexecutedToolsFailedAfterGenerationError(
+    messages: List<UIMessage>,
+    failure: Throwable,
+): List<UIMessage> {
+    val lastMsg = messages.lastOrNull() ?: return messages
+    if (lastMsg.role != MessageRole.ASSISTANT) return messages
+    var changed = false
+    val newParts = lastMsg.parts.map { part ->
+        if (part is UIMessagePart.Tool &&
+            !part.isExecuted &&
+            (part.approvalState is ToolApprovalState.Auto ||
+                part.approvalState is ToolApprovalState.Pending)
+        ) {
+            changed = true
+            part.copy(
+                approvalState = ToolApprovalState.Denied(
+                    "generation_failed_before_execution: ${failure.javaClass.simpleName}: ${failure.message.orEmpty()}"
+                )
+            )
+        } else {
+            part
+        }
+    }
+    if (!changed) return messages
+    return messages.dropLast(1) + lastMsg.copy(parts = newParts)
+}
+
+/**
+ * Provider/model output occasionally carries duplicate or blank tool-call ids. The previous
+ * `check(callIds.size == callIds.toSet().size)` crashed the whole turn. Repair ids deterministically
+ * while preserving every tool call and its output so both calls can execute independently.
+ */
+internal fun repairDuplicateToolCallIds(messages: List<UIMessage>): List<UIMessage> {
+    var messagesChanged = false
+    val repaired = messages.map { msg ->
+        val tools = msg.parts.filterIsInstance<UIMessagePart.Tool>()
+        if (tools.isEmpty()) return@map msg
+        val reserved = tools.mapNotNull { it.toolCallId.takeIf(String::isNotBlank) }.toMutableSet()
+        val seen = HashSet<String>()
+        var duplicateCounter = 0
+        var msgChanged = false
+        val newParts = msg.parts.map { part ->
+            if (part !is UIMessagePart.Tool) {
+                part
+            } else {
+                val id = part.toolCallId
+                if (id.isNotBlank() && seen.add(id)) {
+                    part
+                } else {
+                    msgChanged = true
+                    duplicateCounter += 1
+                    val base = id.takeIf(String::isNotBlank)?.let { "$it-dup" } ?: "call"
+                    var candidate = "$base-$duplicateCounter"
+                    while (!reserved.add(candidate)) {
+                        duplicateCounter += 1
+                        candidate = "$base-$duplicateCounter"
+                    }
+                    seen.add(candidate)
+                    part.copy(toolCallId = candidate)
+                }
+            }
+        }
+        if (msgChanged) {
+            messagesChanged = true
+            msg.copy(parts = newParts)
+        } else {
+            msg
+        }
+    }
+    return if (messagesChanged) repaired else messages
+}
+
+/** Input/output tokens [after] gained over [before]; a different message counts in full. */
+internal fun usageAddedSince(before: UIMessage?, after: UIMessage): Pair<Long, Long> {
+    val total = after.usage?.accumulated() ?: return 0L to 0L
+    val base = before?.takeIf { it.id == after.id }?.usage?.accumulated()
+    return (total.promptTokens.toLong() - (base?.promptTokens ?: 0)).coerceAtLeast(0L) to
+        (total.completionTokens.toLong() - (base?.completionTokens ?: 0)).coerceAtLeast(0L)
+}
+
+internal fun canonicalToolInput(input: String): String {
+    val trimmed = input.trim().ifEmpty { "{}" }
+    return runCatching {
+        canonicalJsonElement(Json.parseToJsonElement(trimmed))
+    }.getOrElse {
+        trimmed.replace(Regex("\\s+"), " ")
+    }
+}
+
+private fun canonicalJsonElement(element: JsonElement): String = when (element) {
+    is JsonObject -> element.keys.sorted().joinToString(prefix = "{", postfix = "}") { key ->
+        "${JsonPrimitive(key)}:${canonicalJsonElement(element.getValue(key))}"
+    }
+    is JsonArray -> element.joinToString(prefix = "[", postfix = "]") { canonicalJsonElement(it) }
+    else -> element.toString()
+}
+
+internal fun toolCallSignature(toolName: String, input: String): String =
+    "$toolName::${canonicalToolInput(input)}"
+
+/** Counts loop_detected envelopes already injected earlier in the current user turn. */
+internal fun countLoopGuardTripsInTurn(messages: List<UIMessage>): Int {
+    val turnStart = messages.indexOfLast { it.role == MessageRole.USER }.coerceAtLeast(0)
+    return messages.subList(turnStart, messages.size).sumOf { msg ->
+        msg.parts.filterIsInstance<UIMessagePart.Tool>().count { tool ->
+            tool.isExecuted && tool.output.filterIsInstance<UIMessagePart.Text>().any { text ->
+                val obj = runCatching { Json.parseToJsonElement(text.text) as? JsonObject }.getOrNull()
+                (obj?.get("error") as? JsonPrimitive)?.content == "loop_detected"
+            }
+        }
+    }
+}
+
+internal enum class GenerationFailureKind {
+    UNKNOWN_HOST,
+    TIMEOUT,
+    UNREACHABLE,
+    DISCONNECTED,
+    OTHER,
+}
+
+internal fun classifyGenerationFailure(failure: Throwable): GenerationFailureKind {
+    val chain = generateSequence(failure) { it.cause }.take(8).toList()
+    if (chain.any { it is UnknownHostException }) return GenerationFailureKind.UNKNOWN_HOST
+    if (chain.any { it is SocketTimeoutException || it is TimeoutCancellationException }) {
+        return GenerationFailureKind.TIMEOUT
+    }
+    for (cause in chain) {
+        val text = (cause.message.orEmpty() + " " + cause.javaClass.simpleName).lowercase()
+        when {
+            "timed out" in text || "timeout" in text -> return GenerationFailureKind.TIMEOUT
+            "unreachable" in text || "no route" in text || "refused" in text ||
+                "failed to connect" in text || "econnrefused" in text || "enetunreach" in text ->
+                return GenerationFailureKind.UNREACHABLE
+            "abort" in text || "reset" in text || "broken pipe" in text ||
+                "socket closed" in text || "connection closed" in text || "stream closed" in text ||
+                "unexpected end of stream" in text || "shutdown" in text ||
+                "econnaborted" in text || "econnreset" in text ->
+                return GenerationFailureKind.DISCONNECTED
+            cause is ConnectException -> return GenerationFailureKind.UNREACHABLE
+            cause is SocketException -> return GenerationFailureKind.DISCONNECTED
+        }
+    }
+    return GenerationFailureKind.OTHER
+}
+
+internal fun generationNetworkErrorRes(kind: GenerationFailureKind): Int? = when (kind) {
+    GenerationFailureKind.UNKNOWN_HOST -> me.rerere.rikkahub.R.string.chat_generation_network_unknown_host
+    GenerationFailureKind.TIMEOUT -> me.rerere.rikkahub.R.string.chat_generation_network_timeout
+    GenerationFailureKind.UNREACHABLE -> me.rerere.rikkahub.R.string.chat_generation_network_unreachable
+    GenerationFailureKind.DISCONNECTED -> me.rerere.rikkahub.R.string.chat_generation_network_disconnected
+    GenerationFailureKind.OTHER -> null
+}
+
+internal class GenerationNetworkException(
+    message: String,
+    cause: Throwable,
+) : IOException(message, cause)
+
+internal fun localizedGenerationFailure(context: Context, failure: Throwable): Throwable {
+    if (failure is GenerationNetworkException) return failure
+    val resId = generationNetworkErrorRes(classifyGenerationFailure(failure)) ?: return failure
+    return GenerationNetworkException(context.getString(resId), failure)
+}
+
+/**
  * Pure retryable step driver used by [GenerationLoop.generateText] and directly testable in JVM
  * unit tests. Re-drains [drainSteer] before every attempt (including retries after rollback) so
  * concurrent user steer messages arriving during a failed attempt or retry backoff are included
  * in the retry request itself rather than dropped or overwritten.
+ *
+ * Interactive (main Bot / task_wait continuation) steps also get the bounded outer retry window,
+ * but unlike task workers they never replay an attempt once meaningful output has been emitted.
+ * [onBeforeRetry] receives the remaining window budget so callers can wait (bounded) for Doze /
+ * network recovery while keeping FGS/WakeLock alive.
  */
 internal suspend fun runTaskRetryableModelStep(
     initialMessages: List<UIMessage>,
@@ -214,6 +436,10 @@ internal suspend fun runTaskRetryableModelStep(
     sleepMs: suspend (Long) -> Unit = { delay(it) },
     attemptExecution: suspend (requestMessages: List<UIMessage>, budget: RetryWindowBudget) -> List<UIMessage>,
     currentAttemptMessages: () -> List<UIMessage>,
+    maxRetries: Int = TASK_GENERATION_MAX_RETRIES,
+    retryWindowMs: Long = TASK_GENERATION_RETRY_WINDOW_MS,
+    attemptProducedMeaningfulOutput: () -> Boolean = { false },
+    onBeforeRetry: suspend (remainingMs: Long) -> Unit = {},
 ): List<UIMessage> {
     var stepBaselineMessages = initialMessages
     val stepBaselineIds = stepBaselineMessages.mapTo(HashSet()) { it.id }
@@ -229,9 +455,9 @@ internal suspend fun runTaskRetryableModelStep(
             steered.forEach { stepBaselineIds.add(it.id) }
             onSteerInjected(stepBaselineMessages)
         }
-        val budget = resolveRetryWindowBudget(firstFailureMonotonicMs, monotonicClockMs())
+        val budget = resolveRetryWindowBudget(firstFailureMonotonicMs, monotonicClockMs(), retryWindowMs)
         val produced = try {
-            // Budget the entire attempt, including preparation. A deadline is a task
+            // Budget the entire attempt, including preparation. A deadline is a request
             // failure, not a cancellation of the parent generation or approval turn.
             when (budget) {
                 RetryWindowBudget.Initial -> attemptExecution(stepBaselineMessages, budget)
@@ -242,10 +468,20 @@ internal suspend fun runTaskRetryableModelStep(
             }
         } catch (attemptError: Throwable) {
             currentCoroutineContext().ensureActive()
-            val failure = if (isTaskSession && attemptError is TimeoutCancellationException) {
-                IOException("Task model request timed out", attemptError)
+            val failure = if (attemptError is TimeoutCancellationException) {
+                IOException("Model request timed out", attemptError)
             } else attemptError
-            if (!isTaskSession || !shouldRetryTaskGenerationFailure(attemptError, taskRetryAttempt)) {
+            val retryable = if (isTaskSession) {
+                shouldRetryTaskGenerationFailure(attemptError, taskRetryAttempt, maxRetries = maxRetries)
+            } else {
+                shouldRetryInteractiveGenerationFailure(
+                    failure = attemptError,
+                    retryAttempt = taskRetryAttempt,
+                    maxRetries = maxRetries,
+                    receivedMeaningfulOutput = attemptProducedMeaningfulOutput(),
+                )
+            }
+            if (!retryable) {
                 throw failure
             }
             lastFailure = failure
@@ -256,14 +492,23 @@ internal suspend fun runTaskRetryableModelStep(
             // onSteerInjected also clears stale authorization evidence.
             onRollback(stepBaselineMessages, rollbackIds)
             taskRetryAttempt++
-            val retryDelayMs = computeTaskRetryDelayMs(anchor, monotonicClockMs(), taskRetryAttempt)
-                ?: throw failure
+            val remainingWindowMs = (anchor + retryWindowMs - monotonicClockMs()).coerceAtLeast(0L)
+            if (remainingWindowMs <= 0L) throw failure
+            onBeforeRetry(remainingWindowMs)
+            currentCoroutineContext().ensureActive()
+            val retryDelayMs = computeTaskRetryDelayMs(
+                anchor,
+                monotonicClockMs(),
+                taskRetryAttempt,
+                maxRetries = maxRetries,
+                windowMs = retryWindowMs,
+            ) ?: throw failure
             onRetryScheduled(taskRetryAttempt, retryDelayMs, failure)
             if (retryDelayMs > 0L) sleepMs(retryDelayMs)
             continue
         }
         currentCoroutineContext().ensureActive()
-        if (produced == null) throw IOException("Task retry window exhausted", lastFailure)
+        if (produced == null) throw IOException("Model retry window exhausted", lastFailure)
         onRecovered()
         return produced
     }
@@ -294,7 +539,9 @@ internal fun shouldRetryGenerationStreamFailure(
     if (receivedMeaningfulOutput || retryAttempt >= maxRetries.coerceAtLeast(0).toLong()) {
         return false
     }
-    if (failure is ResponseStreamErrorException || isContextLimitFailure(failure)) {
+    if (generateSequence(failure) { it.cause }.take(8).any { it is ResponseStreamErrorException } ||
+        isContextLimitFailure(failure)
+    ) {
         return false
     }
     if (isNonRetryableClientError(failure)) {
@@ -306,6 +553,98 @@ internal fun shouldRetryGenerationStreamFailure(
     // Retry provider, parsing, and local processing failures alike. Cancellation is kept
     // out of the retry loop so stop-generation and parent-scope cancellation propagate.
     return !isCancellationFailure(failure)
+}
+
+/**
+ * Outer retry policy for interactive (main Bot / task_wait continuation) model steps.
+ * Never replays once meaningful output has already been emitted. Unlike the cheaper inner
+ * stream retry guard, this policy spends up to a 12-attempt / 60-second budget, so it only
+ * retries transient network/transport failures and retryable provider HTTP statuses.
+ * Deterministic programming, parsing, and state failures (NPE, IllegalStateException,
+ * serialization/JSON decoding errors, ...) fail immediately instead of burning quota/time.
+ */
+internal fun shouldRetryInteractiveGenerationFailure(
+    failure: Throwable,
+    retryAttempt: Int,
+    maxRetries: Int = TASK_GENERATION_MAX_RETRIES,
+    receivedMeaningfulOutput: Boolean = false,
+): Boolean {
+    if (failure is Error) return false
+    if (receivedMeaningfulOutput || retryAttempt >= maxRetries.coerceAtLeast(0)) return false
+    val chain = generateSequence(failure) { it.cause }.take(8).toList()
+    val cancellation = chain.firstOrNull { it is CancellationException }
+    if (cancellation != null) return cancellation is TimeoutCancellationException
+    if (isCancellationFailure(failure)) return false
+    if (chain.any { it is ResponseStreamErrorException } || isContextLimitFailure(failure)) return false
+    if (isNonRetryableClientError(failure)) return false
+    if (isQuotaExhaustedFailure(failure)) return false
+    return isRetryableInteractiveTransportFailure(failure, chain)
+}
+
+private fun isRetryableInteractiveTransportFailure(
+    failure: Throwable,
+    chain: List<Throwable>,
+): Boolean {
+    if (chain.any { it is GenerationNetworkException }) return true
+    if (chain.any { cause ->
+            cause is UnknownHostException ||
+                cause is SocketTimeoutException ||
+                cause is ConnectException ||
+                cause is SocketException ||
+                cause is ProtocolException ||
+                cause is InterruptedIOException ||
+                cause is EOFException ||
+                cause is SSLException ||
+                cause is ClosedChannelException ||
+                cause is UnresolvedAddressException
+        }
+    ) {
+        return true
+    }
+    // HttpException is already filtered for deterministic 4xx / context-limit / quota above;
+    // 5xx, the retryable 4xx codes, and unknown-status provider errors keep their retry budget.
+    if (chain.any { it is HttpException }) return true
+    // Generic IOExceptions are usually OkHttp/network transport failures. Only retry them when
+    // the shared classifier recognizes a transport reason (connection reset/abort, timeout,
+    // stream closed, ...) or they are our own empty-generation sentinel. Other IOException
+    // subtypes (SerializationException is not IOException, but local file/system IO can be)
+    // remain deterministic and fail fast.
+    if (chain.any { it is IOException }) {
+        if (classifyGenerationFailure(failure) != GenerationFailureKind.OTHER) return true
+        if (chain.any { it is IOException && it.message.orEmpty().contains("without meaningful output", ignoreCase = true) }) {
+            return true
+        }
+        if (chain.any { it is IOException && isRetryableProviderTransportMessage(it.message.orEmpty()) }) {
+            return true
+        }
+    }
+    // Several providers report non-streaming HTTP failures as a raw Exception/RuntimeException
+    // ("Failed to get response: 503 ..."), and Response API reports stream failures the same way
+    // through IOException. Recognize only those provider transport shapes and only for retryable
+    // HTTP statuses; subclasses (NPE, IllegalStateException, serialization errors) stay fail-fast.
+    if (chain.any {
+            it.javaClass == Exception::class.java || it.javaClass == RuntimeException::class.java
+        } &&
+        chain.any { isRetryableProviderTransportMessage(it.message.orEmpty()) }
+    ) {
+        return true
+    }
+    return false
+}
+
+private val HTTP_STATUS_IN_MESSAGE = Regex("""\(HTTP (\d{3})\)""")
+
+private fun isRetryableProviderTransportMessage(message: String): Boolean {
+    val trimmed = message.trim()
+    if (trimmed.startsWith("Failed to get response:", ignoreCase = true)) {
+        val status = trimmed.substringAfter(':').trim().takeWhile { it.isDigit() }.toIntOrNull()
+        return status == null || status >= 500 || status in RETRYABLE_4XX_STATUS_CODES
+    }
+    if (trimmed.startsWith("Response stream failed", ignoreCase = true)) {
+        val status = HTTP_STATUS_IN_MESSAGE.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return status == null || status >= 500 || status in RETRYABLE_4XX_STATUS_CODES
+    }
+    return trimmed.equals("Stream failed", ignoreCase = true)
 }
 
 // A 4xx other than the RETRYABLE_4XX_STATUS_CODES exceptions is deterministic: the same
@@ -373,17 +712,34 @@ private fun retryFailureReason(failure: Throwable): String =
         ?.take(240)
         ?: failure.javaClass.simpleName
 
+private fun generationFailureNetworkLabel(context: Context, failure: Throwable): String? {
+    val resId = generationNetworkErrorRes(classifyGenerationFailure(failure)) ?: return null
+    return context.getString(resId)
+}
+
 private fun retryStatusText(
     context: Context,
     retryNumber: Long,
     maxRetries: Int,
     failure: Throwable,
-): String = context.getString(
-    me.rerere.rikkahub.R.string.chat_page_retrying,
-    retryNumber,
-    maxRetries,
-    retryFailureReason(failure),
-)
+): String {
+    val networkLabel = generationFailureNetworkLabel(context, failure)
+    return if (networkLabel != null) {
+        context.getString(
+            me.rerere.rikkahub.R.string.chat_generation_network_retrying,
+            networkLabel,
+            retryNumber,
+            maxRetries,
+        )
+    } else {
+        context.getString(
+            me.rerere.rikkahub.R.string.chat_page_retrying,
+            retryNumber,
+            maxRetries,
+            retryFailureReason(failure),
+        )
+    }
+}
 
 private fun clearRetryStatus(processingStatus: MutableStateFlow<String?>) {
     processingStatus.value = null
@@ -508,6 +864,31 @@ internal suspend fun reviewForPermissionMode(
     }
 }
 
+/**
+ * Pure auto-execution decision shared by GenerationLoop and unit tests. Keeps the
+ * NO_ALWAYS_ALLOW guarantee even if a review callback ever returns ALLOW: in interactive
+ * non-FULL_ACCESS modes such tools must still pause for explicit user approval. Headless
+ * callers (mode == null with shouldAutoApprove) keep their existing auto-approval path.
+ */
+internal fun isAutoCallAllowed(
+    toolName: String,
+    mode: ChatPermissionMode?,
+    review: ToolReviewResult?,
+    effectiveNeedsApproval: Boolean,
+    autoApproved: Boolean,
+): Boolean {
+    val noAlwaysAllow = toolName in me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.NO_ALWAYS_ALLOW
+    if (review != null) {
+        if (review.action != ToolReviewAction.ALLOW) return false
+        if (noAlwaysAllow && mode != ChatPermissionMode.FULL_ACCESS) return false
+        return true
+    }
+    if (noAlwaysAllow && mode != null && mode != ChatPermissionMode.FULL_ACCESS && effectiveNeedsApproval) {
+        return false
+    }
+    return !effectiveNeedsApproval || autoApproved
+}
+
 internal suspend fun persistToolExecutionState(
     messages: List<UIMessage>,
     emit: suspend (GenerationChunk.Messages) -> Unit,
@@ -544,8 +925,9 @@ private const val LOOP_GUARD_REPEAT_THRESHOLD = 3
 
 // There is no generation-loop wall-clock budget or shared per-tool execution timeout.
 // Individual tools may enforce operation-specific timeouts. A single user turn terminates
-// when the model finishes or one of the bounded guards fires: maxToolSteps (model loop cap),
-// the loop guard (identical-call detection), or user Stop / coroutine cancellation.
+// when the model finishes or one of the bounded guards fires: the loop guard
+// (identical-call detection), hardline guard, or user Stop / coroutine cancellation. The
+// legacy maxToolSteps cap is fixed at 0 (unlimited) so long tasks are not truncated.
 
 /** A configured value of zero removes the per-turn tool-step limit. */
 internal fun hasToolStepBudgetRemaining(stepIndex: Int, maxSteps: Int): Boolean =
@@ -720,6 +1102,8 @@ class GenerationLoop(
     private val systemPromptBuilder: SystemPromptBuilder,
     private val coreMemoryStore: me.rerere.rikkahub.data.bot.CoreMemoryStore? = null,
 ) {
+    private val networkRecovery = GenerationNetworkRecovery(AndroidNetworkReadinessProbe(context))
+
     fun generateText(
         settings: Settings,
         model: Model,
@@ -729,8 +1113,8 @@ class GenerationLoop(
         assistant: Assistant,
         memories: List<AssistantMemory>? = null,
         tools: List<Tool> = emptyList(),
-        // Read live from the runtime holder, not captured once: the default expression is
-        // evaluated per call, so a settings change takes effect on the next turn.
+        // Fixed app-wide default (0 = no per-turn step limit). Kept as a parameter so callers
+        // with an explicit bounded budget (e.g. task/turn overrides) can still pass one.
         maxSteps: Int = ToolRuntimeLimits.maxToolSteps,
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         // Called after a tool result has been emitted and persisted, before the next model
@@ -809,14 +1193,19 @@ class GenerationLoop(
             if (newParts == msg.parts) msg else msg.copy(parts = newParts)
         }
 
-        var loopGuardTripCount = 0
+        var loopGuardTripCount = countLoopGuardTripsInTurn(messages)
         var userIntent = trustedUserIntent
 
         val convUuidForLimits = invocationContext?.callerConversationId?.let {
             runCatching { Uuid.parse(it) }.getOrNull()
         }
         val isTaskSession = invocationContext?.isTaskSession == true
-        val effectiveMaxSteps = 0 // No artificial step limit for tasks or conversations
+        val allowLegacyPromptInjections = conversationId?.let { id ->
+            id != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID &&
+                !isTaskSession &&
+                !me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.isCurationSession(id)
+        } ?: true
+        val effectiveMaxSteps = invocationContext?.maxToolStepsOverride ?: maxSteps
         var cumulativePromptTokens = convUuidForLimits?.let {
             me.rerere.rikkahub.data.bot.TaskExecutionRegistry.tokensInFor(it)
         } ?: 0L
@@ -827,7 +1216,29 @@ class GenerationLoop(
         var stepIndex = convUuidForLimits?.let {
             me.rerere.rikkahub.data.bot.TaskExecutionRegistry.usedStepsFor(it)
         } ?: 0
+        fun reportProgress() {
+            // Live task progress telemetry (step count & cumulative tokens persisted across
+            // approval pauses so resuming retains the exact remaining step budget).
+            if (convUuidForLimits != null) {
+                me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportStepProgress(
+                    conversationId = convUuidForLimits,
+                    steps = stepIndex,
+                    tokensIn = cumulativePromptTokens,
+                    tokensOut = cumulativeCompletionTokens,
+                )
+            }
+        }
+        fun recordCompletedStep() {
+            stepIndex += 1
+            reportProgress()
+        }
         while (hasToolStepBudgetRemaining(stepIndex, effectiveMaxSteps)) {
+            val repairedMessages = repairDuplicateToolCallIds(messages)
+            if (repairedMessages !== messages) {
+                messages = repairedMessages
+                emit(GenerationChunk.Messages(messages))
+            }
+            val messageBeforeRequest = messages.lastOrNull()
             // Repeated loop-guard trips mean the model is flailing: it bumps into the
             // guard, picks a different tool, that one also gets guarded, and so on. After
             // N trips we just stop — the model is not going to recover, and every extra
@@ -847,7 +1258,7 @@ class GenerationLoop(
                         json = json,
                         assistant = assistant,
                         repository = memoryRepo,
-                        isTaskWorker = false,
+                        isTaskWorker = isTaskSession,
                         today = prefixSnapshot?.pinnedDate ?: LocalDate.now(),
                     ).let(this::addAll)
                 }
@@ -893,6 +1304,14 @@ class GenerationLoop(
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
                 var mergedThisRound = false
+                val attemptHadMeaningfulOutput = java.util.concurrent.atomic.AtomicBoolean(false)
+                val maxRetriesForStep = if (isTaskSession) {
+                    TASK_GENERATION_MAX_RETRIES
+                } else if (settings.networkSetting.enableAutoRetry) {
+                    TASK_GENERATION_MAX_RETRIES
+                } else {
+                    0
+                }
                 try {
                     messages = runTaskRetryableModelStep(
                         initialMessages = messages,
@@ -917,19 +1336,51 @@ class GenerationLoop(
                             processingStatus.value = retryStatusText(
                                 context = context,
                                 retryNumber = retryNumber.toLong(),
-                                maxRetries = TASK_GENERATION_MAX_RETRIES,
+                                maxRetries = maxRetriesForStep.coerceAtLeast(1),
                                 failure = failure,
                             )
                             Log.w(
                                 TAG,
-                                "Task generation failed (attempt $retryNumber/$TASK_GENERATION_MAX_RETRIES); " +
+                                "Model generation failed (attempt $retryNumber/$maxRetriesForStep); " +
                                     "retrying in ${delayMs}ms (window=${TASK_GENERATION_RETRY_WINDOW_MS}ms)",
                                 failure,
                             )
                         },
                         onRecovered = { clearRetryStatus(processingStatus) },
+                        maxRetries = maxRetriesForStep,
+                        retryWindowMs = TASK_GENERATION_RETRY_WINDOW_MS,
+                        attemptProducedMeaningfulOutput = { attemptHadMeaningfulOutput.get() },
+                        onBeforeRetry = { remainingMs ->
+                            NetworkChangeMonitor.evictIdleConnections("generation_retry_after_failure")
+                            val waitMs = minOf(remainingMs, NETWORK_RECOVERY_PER_ATTEMPT_MAX_WAIT_MS)
+                            if (waitMs > 0L && !networkRecovery.isReady()) {
+                                Log.w(
+                                    TAG,
+                                    "model request retry waiting for network recovery " +
+                                        "(${networkRecovery.describeUnavailable()}) up to ${waitMs}ms",
+                                )
+                                val recovered = networkRecovery.awaitReady(
+                                    maxWaitMs = waitMs,
+                                    onWaiting = {
+                                        processingStatus.value = context.getString(
+                                            me.rerere.rikkahub.R.string.chat_generation_network_disconnected
+                                        )
+                                    },
+                                )
+                                if (recovered) {
+                                    Log.i(TAG, "network recovered; continuing bounded model retry")
+                                } else {
+                                    Log.w(
+                                        TAG,
+                                        "network still unavailable after ${waitMs}ms; " +
+                                            "retrying within bounded window",
+                                    )
+                                }
+                            }
+                        },
                         attemptExecution = { requestMessages, _ ->
                             mergedThisRound = false
+                            attemptHadMeaningfulOutput.set(false)
                             messages = requestMessages
                             val requestModel = if (currentPermissionMode() == ChatPermissionMode.AUTO_REVIEW) {
                                 model.copy(tools = emptySet())
@@ -953,7 +1404,13 @@ class GenerationLoop(
                                         context = context,
                                         model = model,
                                         assistant = assistant,
-                                        settings = settings
+                                        settings = settings,
+                                        conversationModeInjectionIds = conversationModeInjectionIds,
+                                        conversationLorebookIds = conversationLorebookIds,
+                                        processingStatus = processingStatus,
+                                        workspaceCwd = workspaceCwd,
+                                        pinnedDate = prefixSnapshot?.pinnedDate,
+                                        pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
                                     )
                                     emit(
                                         GenerationChunk.Messages(
@@ -962,11 +1419,18 @@ class GenerationLoop(
                                                 context = context,
                                                 model = model,
                                                 assistant = assistant,
-                                                settings = settings
+                                                settings = settings,
+                                                conversationModeInjectionIds = conversationModeInjectionIds,
+                                                conversationLorebookIds = conversationLorebookIds,
+                                                processingStatus = processingStatus,
+                                                workspaceCwd = workspaceCwd,
+                                                pinnedDate = prefixSnapshot?.pinnedDate,
+                                                pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
                                             )
                                         )
                                     )
                                 },
+                                onMeaningfulOutput = { attemptHadMeaningfulOutput.set(true) },
                                 transformers = inputTransformers,
                                 model = requestModel,
                                 providerImpl = providerImpl,
@@ -981,7 +1445,8 @@ class GenerationLoop(
                                 conversationLorebookIds = conversationLorebookIds,
                                 workspaceCwd = workspaceCwd,
                                 prefixSnapshot = prefixSnapshot,
-                                disableInnerStreamRetry = isTaskSession,
+                                disableInnerStreamRetry = true,
+                                allowLegacyPromptInjections = allowLegacyPromptInjections,
                             )
                             messages
                         },
@@ -992,24 +1457,12 @@ class GenerationLoop(
                     // own cancelToolByUser path that marks tools cancelled. We only need
                     // to handle non-cancel failures here.
                     if (t !is CancellationException) {
-                        // Server 5xx, JSON parse failure, OOM during chunk-merge, etc. Without
-                        // this transition, any tool already at Auto/Pending in the just-built
-                        // assistant message is stranded — the next user turn replays the
-                        // conversation with tool parts in an in-between state and downstream
-                        // filtering misbehaves. We mark them Denied with a generation_failed
-                        // envelope so the shape is deterministic on replay.
-                        val lastMsg = messages.lastOrNull()
-                        if (lastMsg != null) {
-                            val newParts = lastMsg.parts.map { part ->
-                                if (part is UIMessagePart.Tool &&
-                                    (part.approvalState is ToolApprovalState.Auto ||
-                                        part.approvalState is ToolApprovalState.Pending)) {
-                                    part.copy(approvalState = ToolApprovalState.Denied(
-                                        "generation_failed: ${t.javaClass.simpleName}: ${t.message.orEmpty()}"
-                                    ))
-                                } else part
-                            }
-                            messages = messages.dropLast(1) + lastMsg.copy(parts = newParts)
+                        // Server 5xx, transport abort, JSON parse failure, etc. Only tools
+                        // that never executed may be transitioned to Denied; already-executed
+                        // tools (notably task_wait) keep their output and original state.
+                        val failedMessages = markUnexecutedToolsFailedAfterGenerationError(messages, t)
+                        if (failedMessages !== messages) {
+                            messages = failedMessages
                             emit(GenerationChunk.Messages(messages))
                         }
                     } else if (mergedThisRound) {
@@ -1033,14 +1486,26 @@ class GenerationLoop(
                                     context = context,
                                     model = model,
                                     assistant = assistant,
-                                    settings = settings
+                                    settings = settings,
+                                    conversationModeInjectionIds = conversationModeInjectionIds,
+                                    conversationLorebookIds = conversationLorebookIds,
+                                    processingStatus = processingStatus,
+                                    workspaceCwd = workspaceCwd,
+                                    pinnedDate = prefixSnapshot?.pinnedDate,
+                                    pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
                                 )
                                 messages = messages.onGenerationFinish(
                                     transformers = outputTransformers,
                                     context = context,
                                     model = model,
                                     assistant = assistant,
-                                    settings = settings
+                                    settings = settings,
+                                    conversationModeInjectionIds = conversationModeInjectionIds,
+                                    conversationLorebookIds = conversationLorebookIds,
+                                    processingStatus = processingStatus,
+                                    workspaceCwd = workspaceCwd,
+                                    pinnedDate = prefixSnapshot?.pinnedDate,
+                                    pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
                                 )
                                 if (messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
                                     messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(
@@ -1061,24 +1526,49 @@ class GenerationLoop(
                     context = context,
                     model = model,
                     assistant = assistant,
-                    settings = settings
+                    settings = settings,
+                    conversationModeInjectionIds = conversationModeInjectionIds,
+                    conversationLorebookIds = conversationLorebookIds,
+                    processingStatus = processingStatus,
+                    workspaceCwd = workspaceCwd,
+                    pinnedDate = prefixSnapshot?.pinnedDate,
+                    pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
                 )
                 messages = messages.onGenerationFinish(
                     transformers = outputTransformers,
                     context = context,
                     model = model,
                     assistant = assistant,
-                    settings = settings
+                    settings = settings,
+                    conversationModeInjectionIds = conversationModeInjectionIds,
+                    conversationLorebookIds = conversationLorebookIds,
+                    processingStatus = processingStatus,
+                    workspaceCwd = workspaceCwd,
+                    pinnedDate = prefixSnapshot?.pinnedDate,
+                    pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
                 )
-                messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(
-                    finishedAt = Clock.System.now()
-                        .toLocalDateTime(TimeZone.currentSystemDefault())
-                )
+                if (messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
+                    messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(
+                        finishedAt = Clock.System.now()
+                            .toLocalDateTime(TimeZone.currentSystemDefault())
+                    )
+                }
+                val repairedAfterGeneration = repairDuplicateToolCallIds(messages)
+                if (repairedAfterGeneration !== messages) {
+                    messages = repairedAfterGeneration
+                }
                 emit(GenerationChunk.Messages(messages))
+
+                // Counted per request, not per completed step: a step that pauses for approval
+                // has already spent these tokens and resumes without another request.
+                val requestUsage = usageAddedSince(messageBeforeRequest, messages.last())
+                cumulativePromptTokens += requestUsage.first
+                cumulativeCompletionTokens += requestUsage.second
+                reportProgress()
 
                 val toolCalls = messages.last().getTools().filter { !it.isExecuted }
                 if (toolCalls.isEmpty()) {
-                    // no tool calls, break
+                    recordCompletedStep()
                     break
                 }
 
@@ -1121,11 +1611,14 @@ class GenerationLoop(
                 }
                 val effectiveNeedsApproval = needsApproval ||
                     (mode == ChatPermissionMode.MANUAL && tool.toolName in MANUAL_MODE_PROMPTED_WORKSPACE_TOOLS)
-                val allowed = if (review != null) {
-                    review.action == ToolReviewAction.ALLOW
-                } else {
-                    !effectiveNeedsApproval || isToolAutoApproved(tool.toolName)
-                }
+                val autoApproved = isToolAutoApproved(tool.toolName)
+                val allowed = isAutoCallAllowed(
+                    toolName = tool.toolName,
+                    mode = mode,
+                    review = review,
+                    effectiveNeedsApproval = effectiveNeedsApproval,
+                    autoApproved = autoApproved,
+                )
                 if (!allowed) return tool.awaitApprovalBeforeExecution()
                 approvedModes[tool.toolCallId] = mode
                 return tool
@@ -1254,7 +1747,7 @@ class GenerationLoop(
                         // tool with the same args multiple times in this turn. Refuse a
                         // repeat run and inject a "loop_detected" envelope so the model has
                         // to pivot to a different approach. Cost safety net.
-                        val signature = tool.toolName + "::" + tool.input
+                        val signature = toolCallSignature(tool.toolName, tool.input)
                         // "This turn" = since the most recent user message. Earlier
                         // identical calls in PREVIOUS turns aren't the model flailing
                         // now — they're history, and counting them produces a confusing
@@ -1273,7 +1766,7 @@ class GenerationLoop(
                                 .toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds()
                             msg.parts.filterIsInstance<UIMessagePart.Tool>()
                                 .filter { it.isExecuted }
-                                .map { PriorToolCall(it.toolName, it.toolName + "::" + it.input, epochMs) }
+                                .map { PriorToolCall(it.toolName, toolCallSignature(it.toolName, it.input), epochMs) }
                         }
                         val loopDecision = LoopGuard.evaluate(
                             priorCalls = priorCalls,
@@ -1367,6 +1860,7 @@ class GenerationLoop(
                             executedTools += tool.copy(output = listOf(toolNotFoundResult(tool.toolName, availableNames)))
                             return@forEach
                         }
+                        var executionStartedTool: UIMessagePart.Tool? = null
                         runCatching {
                             val args = parsedArgs.getOrThrow()
                             if (BuildConfig.DEBUG) {
@@ -1375,6 +1869,7 @@ class GenerationLoop(
                             // A buffered flow emission is not a disk acknowledgement. Wait for
                             // the collector to persist both manual and automatic execution marks.
                             val markedTool = tool.copy(executionStartedAt = System.currentTimeMillis())
+                            executionStartedTool = markedTool
                             messages = messages.withUpdatedTools(executedTools + markedTool)
                             if (persistToolState) {
                                 persistToolExecutionState(messages) { emit(it) }
@@ -1396,8 +1891,7 @@ class GenerationLoop(
                             // coroutine cancellation still interrupt execution mid-tool.
                             val effectiveMode = approvedModes[tool.toolCallId] ?: currentPermissionMode()
                             val allowCodeModeInnerTools =
-                                effectiveMode == ChatPermissionMode.AUTO_REVIEW ||
-                                    effectiveMode == ChatPermissionMode.FULL_ACCESS
+                                effectiveMode == ChatPermissionMode.FULL_ACCESS
                             val result = withContext(
                                 ToolExecutionApprovalContext(
                                     approvedByUser = tool.approvalState is ToolApprovalState.Approved,
@@ -1437,7 +1931,7 @@ class GenerationLoop(
                             // user-visible "java.lang.IllegalStateException at ..." walls
                             // for what was usually a one-line "name is required" problem.
                             Log.w(TAG, "tool ${tool.toolName} threw", it)
-                            executedTools += tool.copy(
+                            executedTools += (executionStartedTool ?: tool).copy(
                                 output = listOf(
                                     UIMessagePart.Text(
                                         json.encodeToString(
@@ -1482,6 +1976,12 @@ class GenerationLoop(
                 model = model,
                 assistant = assistant,
                 settings = settings,
+                conversationModeInjectionIds = conversationModeInjectionIds,
+                conversationLorebookIds = conversationLorebookIds,
+                processingStatus = processingStatus,
+                workspaceCwd = workspaceCwd,
+                pinnedDate = prefixSnapshot?.pinnedDate,
+                pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
             )
             if (persistStartRollback) {
                 persistToolExecutionState(updatedMessages) { emit(it) }
@@ -1501,22 +2001,7 @@ class GenerationLoop(
                 onBackgroundToolPending?.invoke(pausedTool)
                 break
             }
-            stepIndex += 1
-            // Live task progress telemetry (step count & cumulative tokens persisted across
-            // approval pauses so resuming retains the exact remaining step budget).
-            if (convUuidForLimits != null) {
-                val lastUsage = messages.lastOrNull()?.usage
-                if (lastUsage != null) {
-                    cumulativePromptTokens += lastUsage.promptTokens.toLong().coerceAtLeast(0L)
-                    cumulativeCompletionTokens += lastUsage.completionTokens.toLong().coerceAtLeast(0L)
-                }
-                me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportStepProgress(
-                    conversationId = convUuidForLimits,
-                    steps = stepIndex,
-                    tokensIn = cumulativePromptTokens,
-                    tokensOut = cumulativeCompletionTokens,
-                )
-            }
+            recordCompletedStep()
         }
 
     }
@@ -1524,10 +2009,24 @@ class GenerationLoop(
             // Reset per-turn navigation tracking and surface the overlay so the user
             // sees that automation is happening even when the agent runs from Telegram.
             AgentTurnTracker.reset()
-            AgentOverlay.show(context)
+            // Key the overlay reference by conversation so concurrent turns in different
+            // conversations (main chat + task worker + Telegram) are reference-counted per
+            // owner and the first finishing turn cannot hide an overlay another turn still
+            // needs. Callers without a conversation keep the legacy per-flow reference.
+            if (conversationId != null) {
+                AgentOverlay.showWithToken(context, conversationId.toString())
+            } else {
+                AgentOverlay.show(context)
+            }
+            conversationId?.let { ChatGenerationForegroundService.attachConversation(it.toString()) }
         }
         .onCompletion {
-            AgentOverlay.hide(context)
+            if (conversationId != null) {
+                AgentOverlay.hideWithToken(context, conversationId.toString())
+            } else {
+                AgentOverlay.hide(context)
+            }
+            conversationId?.let { ChatGenerationForegroundService.detachConversation(it.toString()) }
             handleAutoReturnAfterTurn()
         }
         .flowOn(Dispatchers.IO)
@@ -1601,6 +2100,8 @@ class GenerationLoop(
         workspaceCwd: String? = null,
         prefixSnapshot: ConversationPrefixCache.Snapshot? = null,
         disableInnerStreamRetry: Boolean = false,
+        allowLegacyPromptInjections: Boolean = true,
+        onMeaningfulOutput: () -> Unit = {},
     ) {
         val internalMessages = buildList {
             // Stable system prompt: when a session provides a canonical stable blueprint
@@ -1669,6 +2170,7 @@ class GenerationLoop(
             workspaceCwd = workspaceCwd,
             pinnedDate = prefixSnapshot?.pinnedDate,
             pinnedBatteryLevel = prefixSnapshot?.pinnedBatteryLevel,
+            allowLegacyPromptInjections = allowLegacyPromptInjections,
         )
 
         var messages: List<UIMessage> = messages
@@ -1684,10 +2186,7 @@ class GenerationLoop(
             },
             tools = tools,
             reasoningLevel = assistant.reasoningLevel,
-            customHeaders = buildList {
-                addAll(assistant.customHeaders)
-                addAll(model.customHeaders)
-            },
+            customHeaders = mergeCustomHeaders(assistant.customHeaders, model.customHeaders),
             customBody = buildList {
                 addAll(assistant.customBodies)
                 addAll(model.customBodies)
@@ -1706,7 +2205,8 @@ class GenerationLoop(
                 )
                 var receivedMeaningfulOutput = false
                 var receivedAnyChunk = false
-                val streamChunkHandler = StreamChunkHandler(model)
+                val streamAttemptBaseline = messages
+                var streamChunkHandler = StreamChunkHandler(model)
                 providerImpl.streamText(
                     providerSetting = provider,
                     messages = internalMessages,
@@ -1715,7 +2215,10 @@ class GenerationLoop(
                     // Update retry guards on the producer, before buffered delivery to the UI.
                     receivedAnyChunk = true
                     if (isMeaningfulStreamChunk(chunk)) {
-                        receivedMeaningfulOutput = true
+                        if (!receivedMeaningfulOutput) {
+                            receivedMeaningfulOutput = true
+                            onMeaningfulOutput()
+                        }
                         clearRetryStatus(processingStatus)
                     }
                 }.onCompletion { cause ->
@@ -1725,18 +2228,20 @@ class GenerationLoop(
                     // close after chunks arrived but none produced parseable parts is a permanent
                     // condition (unrecognized part shapes), not a transport hiccup, so it must not
                     // burn retries - log it and let the generation end normally with an empty reply.
-                    if (cause == null &&
-                        (shouldReportEmptyGenerationStream(receivedAnyChunk) ||
-                            (disableInnerStreamRetry && !receivedMeaningfulOutput))
-                    ) {
-                        throw IOException("Model stream closed without meaningful output")
-                    }
-                    if (cause == null && receivedAnyChunk && !receivedMeaningfulOutput) {
-                        Log.w(
-                            TAG,
-                            "streamText: stream closed after chunks arrived but none contained " +
-                                "parseable parts; ending without retry",
-                        )
+                    if (cause == null) {
+                        when (classifyCleanStreamCompletion(receivedAnyChunk, receivedMeaningfulOutput)) {
+                            CleanStreamCompletionOutcome.RETRYABLE_EMPTY -> {
+                                throw IOException("Model stream closed without meaningful output")
+                            }
+                            CleanStreamCompletionOutcome.PERMANENT_EMPTY -> {
+                                Log.w(
+                                    TAG,
+                                    "streamText: stream closed after chunks arrived but none contained " +
+                                        "parseable parts; ending without retry",
+                                )
+                            }
+                            CleanStreamCompletionOutcome.CONTINUE -> Unit
+                        }
                     }
                 }.retryWhen { cause, retryAttempt ->
                     val shouldRetry = shouldRetryGenerationStreamFailure(
@@ -1747,9 +2252,12 @@ class GenerationLoop(
                     )
                     if (shouldRetry) {
                         // A new attempt is about to start collecting from scratch: reset the
-                        // per-attempt "did anything arrive" flag so onCompletion's transport-failure
-                        // check reflects this attempt, not a chunk seen in an earlier one.
+                        // per-attempt flags/handler/merged message snapshot so fragments or
+                        // usage from this failed attempt can never leak into the retry.
                         receivedAnyChunk = false
+                        streamChunkHandler = StreamChunkHandler(model)
+                        messages = streamAttemptBaseline
+                        onMerged(messages)
                         val delayMs = generationStreamRetryDelayMs(retryAttempt)
                         processingStatus.value = retryStatusText(
                             context = context,
@@ -1804,6 +2312,9 @@ class GenerationLoop(
                 if (disableInnerStreamRetry && !hasMeaningfulAssistantOutput(result.message)) {
                     throw IOException("Model returned empty response without meaningful output")
                 }
+                if (hasMeaningfulAssistantOutput(result.message)) {
+                    onMeaningfulOutput()
+                }
                 messages = messages.handleTextGenerationResult(result = result, model = model)
                 onUpdateMessages(messages)
             }
@@ -1829,9 +2340,16 @@ class GenerationLoop(
         val fullText = textParts.joinToString("\n") { it.text }
         val preview = fullText.take(TOOL_OUTPUT_PREVIEW_CHARS)
 
-        val fileName = "${toolCallId}.txt"
-        val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
-        File(outputDir, fileName).writeText(fullText)
+        // Tool call IDs come from the provider, not from a trusted filename generator.
+        val fileName = "${Uuid.random()}.txt"
+        try {
+            me.rerere.workspace.WorkspaceSafeFiles.writeBytesNoFollow(
+                context.filesDir, "${FileFolders.TOOL_OUTPUTS}/$fileName", fullText.toByteArray(), overwrite = false,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not persist truncated tool output", e)
+            return listOf(UIMessagePart.Text("[Tool output truncated; full output unavailable]\n$preview")) + nonTextParts
+        }
 
         return listOf(
             UIMessagePart.Text(

@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -18,6 +19,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,16 +32,19 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.agentrun.AgentRunDefaults
 import me.rerere.rikkahub.data.agentrun.AgentRunKind
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
+import me.rerere.rikkahub.data.agentrun.HeartbeatThrottle
+import me.rerere.rikkahub.data.agentrun.runPeriodicHeartbeat
 import me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.local.AgentWorkspace
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
@@ -49,9 +57,28 @@ import me.rerere.rikkahub.subagent.SubAgentModelResolver
 import me.rerere.rikkahub.subagent.SubAgentProfileResolver
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 private const val ENGINE_TAG = "TaskSessionEngine"
+
+/**
+ * The assistant the Bot runs as. Concurrency limits live on this row (the task-template page
+ * pins its slider to it), so the engine reads the same one even when a legacy `assistantId`
+ * points at some other profile.
+ */
+private fun mainBotAssistant(settings: Settings): Assistant =
+    settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
+        ?: settings.assistants.firstOrNull()
+        ?: Assistant(id = DEFAULT_ASSISTANT_ID)
+
+private fun agentRunKindFor(triggerSource: TaskTriggerSource): AgentRunKind = when (triggerSource) {
+    TaskTriggerSource.CRON -> AgentRunKind.Cron
+    TaskTriggerSource.WORKFLOW -> AgentRunKind.Workflow
+    TaskTriggerSource.TELEGRAM -> AgentRunKind.Telegram
+    TaskTriggerSource.EXTERNAL -> AgentRunKind.ExternalAutomation
+    TaskTriggerSource.USER_DISPATCH -> AgentRunKind.SubAgent
+}
 
 /**
  * Lightweight process-scoped execution bridge connecting [TaskSessionEngine], [ChatService],
@@ -109,6 +136,11 @@ object TaskExecutionRegistry {
         progressListeners[conversationId]?.invoke(steps, tokensIn, tokensOut)
     }
 
+    /** Steps, input tokens and output tokens of the current run, or null when it is not tracked. */
+    fun progressFor(conversationId: Uuid): Triple<Int, Long, Long>? =
+        if (conversationId !in trackedTasks) null
+        else Triple(usedStepsFor(conversationId), tokensInFor(conversationId), tokensOutFor(conversationId))
+
     fun recordExecutionError(conversationId: Uuid, errorMessage: String) {
         if (errorMessage.isNotBlank() && conversationId in trackedTasks) {
             lastErrorByConv[conversationId] = errorMessage
@@ -136,15 +168,12 @@ data class TaskDispatchRequest(
     val title: String,
     val task: String,
     val capabilityPacks: Set<CapabilityPack> = emptySet(),
-    val modelTier: ModelTier = ModelTier.BALANCED,
+    val modelTier: ModelTier? = null,
     val modelOverride: String? = null,
     val templateName: String? = null,
-    val presentationMode: TaskPresentationMode = TaskPresentationMode.INTERNAL_REPORT,
+    val presentationMode: TaskPresentationMode? = null,
     val workspaceCwd: String? = null,
-    val runInBackground: Boolean = true,
     val triggerSource: TaskTriggerSource = TaskTriggerSource.USER_DISPATCH,
-    val maxTrips: Int? = null,
-    val timeoutSeconds: Int? = null,
     val notifyParentOnFinish: Boolean = true,
     val contextSlice: String? = null,
     val targetTelegramChatId: Long? = null,
@@ -161,6 +190,66 @@ sealed interface DispatchOutcome {
         val error: String,
         val detail: String,
     ) : DispatchOutcome
+}
+
+/** What a user or parent bot may currently send to a task session. */
+sealed interface TaskInteraction {
+    /** A turn owned by the engine is running and takes mid-run guidance. */
+    data object Steer : TaskInteraction
+
+    /** The session ended and a follow-up starts a new turn. */
+    data object Resume : TaskInteraction
+
+    data class Unavailable(val error: String, val detail: String) : TaskInteraction
+}
+
+/**
+ * Single rule behind the task cards, the detail page and `task_steer`.
+ *
+ * [runsInEngine] is false for scheduled runs, whose job lives in their worker: they cannot be
+ * steered while running, but a finished one that held a conversation can be continued. A
+ * scheduled run in direct mode only has an empty placeholder conversation ([hasMessages]).
+ */
+internal fun decideTaskInteraction(
+    session: TaskSession,
+    runsInEngine: Boolean,
+    pendingEscalationKind: String?,
+    hasMessages: Boolean,
+): TaskInteraction = when {
+    session.sessionKind != SessionKind.TASK -> TaskInteraction.Unavailable(
+        "not_a_task_session",
+        "Conversation ${session.conversationId} is '${session.sessionKind.wire}', not a task session",
+    )
+    session.triggerSource == TaskTriggerSource.WORKFLOW -> TaskInteraction.Unavailable(
+        "workflow_session_not_steerable",
+        "Workflow-driven task sessions cannot be steered or resumed through task_steer",
+    )
+    runsInEngine && session.status.isTerminal ->
+        TaskInteraction.Unavailable("task_already_terminal", "Task is already terminal")
+    // Never steer a task suspended on a pending escalation: with a tool-approval wait there is
+    // no active ChatService job, so steering would either fall back to a new turn (cancelling
+    // the Pending tool) or queue behind a suspended tool.
+    runsInEngine && (pendingEscalationKind != null || session.status.isAwaiting) -> TaskInteraction.Unavailable(
+        "pending_escalation",
+        "Task is awaiting ${pendingEscalationKind ?: session.status.wire}; " +
+            "resolve the pending approval or clarification instead of steering.",
+    )
+    runsInEngine -> TaskInteraction.Steer
+    // P1-08: Never launch a parallel resume turn over a non-terminal externally-driven run.
+    !session.status.isTerminal -> TaskInteraction.Unavailable(
+        "task_not_terminal",
+        "Task is still ${session.status.wire} outside this engine; wait for it or cancel it first",
+    )
+    session.triggerSource == TaskTriggerSource.CRON && !hasMessages -> TaskInteraction.Unavailable(
+        "direct_run_not_resumable",
+        "This scheduled run executed a fixed action list without a model conversation, so there is nothing to continue",
+    )
+    else -> TaskInteraction.Resume
+}
+
+sealed interface SteerTaskOutcome {
+    data object Steered : SteerTaskOutcome
+    data class Rejected(val error: String, val detail: String) : SteerTaskOutcome
 }
 
 @Serializable
@@ -201,6 +290,15 @@ data class TaskReportPayload(
     val submittedAtMs: Long = System.currentTimeMillis(),
 )
 
+internal data class TaskParentEventEnqueueRequest(
+    val conversationId: Uuid,
+    val text: String,
+    val telegramChatId: Long?,
+    val replyToMessageId: Long?,
+    val sourceTaskId: Uuid?,
+    val deliveredArtifactIds: Set<String> = emptySet(),
+)
+
 /**
  * Unified execution engine for isolated [SessionKind.TASK] sessions dispatched by the Main Bot,
  * [me.rerere.rikkahub.service.CronJobWorker], or [me.rerere.rikkahub.workflow.execution.WorkflowEngine].
@@ -225,6 +323,7 @@ class TaskSessionEngine internal constructor(
     private val escalationCoordinator: TaskEscalationCoordinator,
     private val scope: CoroutineScope,
     private val permissionModeProvider: suspend () -> ChatPermissionMode,
+    private val deleteConversation: suspend (Uuid) -> Unit = {},
 ) {
     constructor(
         taskSessionRepo: TaskSessionRepository,
@@ -251,7 +350,24 @@ class TaskSessionEngine internal constructor(
             }.getOrNull()
             runCatching { prefs?.currentPermissionMode() }.getOrNull() ?: ChatPermissionMode.AUTO_REVIEW
         },
+        deleteConversation = { id ->
+            conversationRepo.getConversationById(id)?.let { conversationRepo.deleteConversation(it) }
+        },
     )
+
+    init {
+        // Startup safety net: close awaiting task rows created before this process/engine
+        // started that have no live in-memory waiter (otherwise UI/DB would stay AWAITING_*
+        // forever). Rows created after this timestamp belong to the current process.
+        val engineCreatedAtMs = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                escalationCoordinator.recoverOrphanedEscalations(
+                    createdBeforeMs = engineCreatedAtMs,
+                )
+            }
+        }
+    }
     /**
      * Resolved lazily via Koin (matching [me.rerere.rikkahub.subagent.SubAgentEngine]) to break the
      * `ChatService -> LocalTools -> TaskSessionEngine -> ChatService` construction cycle.
@@ -268,19 +384,25 @@ class TaskSessionEngine internal constructor(
     private val chatService: ChatService
         get() = chatServiceProvider()
 
+    /**
+     * Test-only seam replacing the ChatService round-trip inside a task turn so the JVM tests
+     * can exercise heartbeat/progress/finalization without constructing ChatService.
+     * Production leaves this null.
+     */
+    internal var taskTurnExecutorForTest: (suspend (TaskSession) -> SendMessageResult?)? = null
+    internal var activeTaskSteerForTest: (suspend (Uuid, String) -> SendMessageResult)? = null
+    internal var stopGenerationForTest: (suspend (Uuid) -> Unit)? = null
+    internal var parentEventEnqueuerForTest: ((TaskParentEventEnqueueRequest) -> Unit)? = null
+
     private val activeJobs = ConcurrentHashMap<Uuid, Job>()
     private val grantedPacksByTask = ConcurrentHashMap<Uuid, MutableSet<CapabilityPack>>()
     private val oneTimeExceptionPacksByTask = ConcurrentHashMap<Uuid, MutableSet<CapabilityPack>>()
     private val seenGlobalPacksByTask = ConcurrentHashMap<Uuid, Set<CapabilityPack>>()
     private val deliveryTargetsByTask = ConcurrentHashMap<Uuid, Pair<Long?, Long?>>()
-    // Resume hints are process-local; never retain a row for every task ever dispatched.
-    private val timeoutSecondsByTask = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<Uuid, Int>(128, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, Int>?) = size > 128
-        },
-    )
     private val taskReports = ConcurrentHashMap<Uuid, TaskReportPayload>()
     private val ledgerIds = ConcurrentHashMap<Uuid, String>()
+    private val finalizeMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    private val cancelRequestedTasks = ConcurrentHashMap.newKeySet<Uuid>()
     private val dispatchMutex = Mutex()
     private val parentDeliveryMutexes = ConcurrentHashMap<Uuid, Mutex>()
     // Monotonic StateFlow version bumped on every task status/report/cancel/external-finish/escalation
@@ -288,14 +410,70 @@ class TaskSessionEngine internal constructor(
     // zero lost wakeups even if a task finishes or cancels between DB read and suspension.
     private val taskStateVersion = MutableStateFlow(0L)
     private val waitingStateByParent = ConcurrentHashMap<Uuid, MutableStateFlow<WaitingTasksState?>>()
-    private val awaitedTaskIdsByParent = ConcurrentHashMap<Uuid, MutableSet<Uuid>>()
+    private data class WaitRegistration(
+        val token: Long,
+        val taskIds: List<Uuid>,
+        val titles: List<String>,
+        val startedAtMs: Long,
+    )
+    private val waitRegistrationsByParent =
+        ConcurrentHashMap<Uuid, ConcurrentHashMap<Long, WaitRegistration>>()
+    /** Per-parent lock guarding registration add/remove + waiting-state publication atomically. */
+    private val waitLocksByParent = ConcurrentHashMap<Uuid, Any>()
+    private fun waitLockFor(parentConversationId: Uuid): Any =
+        waitLocksByParent.computeIfAbsent(parentConversationId) { Any() }
+    private val nextWaitToken = AtomicLong(0L)
     private val userInterruptVersionByParent = ConcurrentHashMap<Uuid, MutableStateFlow<Long>>()
+    private val taskHeadlessTokens = ConcurrentHashMap<Uuid, String>()
+    private val packPersistMutex = Mutex()
+    private data class PackGrantSnapshot(
+        val granted: Set<CapabilityPack>,
+        val oneTime: Set<CapabilityPack>,
+    )
+    private val packPersistLock = Any()
+    private val pendingPackPersistJobs = ConcurrentHashMap.newKeySet<Job>()
+    /** Guarded by [packPersistLock]. */
+    private val pendingPackPersistJobsByTask = mutableMapOf<Uuid, MutableSet<Job>>()
+    /**
+     * Terminal grant snapshot captured just before live maps are cleared on task completion.
+     * Guarded by [packPersistLock]. Keeps queued persistence jobs from mistaking a completed
+     * task's cleared maps for an empty grant set and overwriting the DB with empty JSON.
+     */
+    private val finishedPackSnapshots = mutableMapOf<Uuid, PackGrantSnapshot>()
 
     fun observeWaitingTasks(parentConversationId: Uuid): StateFlow<WaitingTasksState?> =
         waitingStateByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(null) }.asStateFlow()
 
     fun isWaitingForTasks(parentConversationId: Uuid): Boolean =
         waitingStateByParent[parentConversationId]?.value != null
+
+    /** Caller must hold [waitLockFor] for [parentConversationId]. */
+    private fun publishWaitingStateLocked(parentConversationId: Uuid) {
+        val flow = waitingStateByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(null) }
+        val registrations = waitRegistrationsByParent[parentConversationId]
+            ?.values
+            ?.sortedBy { it.token }
+            .orEmpty()
+        if (registrations.isEmpty()) {
+            flow.value = null
+            return
+        }
+        val taskIds = LinkedHashSet<Uuid>()
+        val titleByTask = LinkedHashMap<Uuid, String>()
+        var earliestStartedAtMs = Long.MAX_VALUE
+        for (reg in registrations) {
+            earliestStartedAtMs = minOf(earliestStartedAtMs, reg.startedAtMs)
+            reg.taskIds.forEachIndexed { idx, id ->
+                taskIds += id
+                titleByTask.putIfAbsent(id, reg.titles.getOrElse(idx) { id.toString().take(8) })
+            }
+        }
+        flow.value = WaitingTasksState(
+            taskIds = taskIds.toList(),
+            taskTitles = taskIds.map { titleByTask[it] ?: it.toString().take(8) },
+            startedAtMs = if (earliestStartedAtMs == Long.MAX_VALUE) System.currentTimeMillis() else earliestStartedAtMs,
+        )
+    }
 
     private fun userInterruptFlowFor(parentConversationId: Uuid): MutableStateFlow<Long> =
         userInterruptVersionByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(0L) }
@@ -311,7 +489,24 @@ class TaskSessionEngine internal constructor(
     }
 
     internal fun isTaskBeingAwaitedByParent(parentConversationId: Uuid, taskId: Uuid): Boolean =
-        awaitedTaskIdsByParent[parentConversationId]?.contains(taskId) == true
+        synchronized(waitLockFor(parentConversationId)) {
+            waitRegistrationsByParent[parentConversationId]
+                ?.values
+                ?.any { taskId in it.taskIds } == true
+        }
+
+    /** Changes whenever [interactionFor] may answer differently for some task. */
+    val taskChanges: StateFlow<Long> = taskStateVersion.asStateFlow()
+
+    fun interactionFor(session: TaskSession, hasMessages: Boolean): TaskInteraction = decideTaskInteraction(
+        session = session,
+        runsInEngine = isTaskActive(session.conversationId),
+        pendingEscalationKind = (
+            escalationCoordinator.getPending(session.conversationId)
+                ?: session.pendingEscalation?.takeIf { session.status.isAwaiting }
+            )?.kind,
+        hasMessages = hasMessages,
+    )
 
     private fun signalTaskStateChanged(@Suppress("UNUSED_PARAMETER") taskConversationId: Uuid) {
         taskStateVersion.update { it + 1L }
@@ -379,17 +574,24 @@ class TaskSessionEngine internal constructor(
             initialSessions[tid] = session
         }
 
-        val stateFlow = waitingStateByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(null) }
         val interruptFlow = userInterruptFlowFor(parentConversationId)
         val entryInterruptVersion = interruptFlow.value
-        val awaitedSet = ConcurrentHashMap.newKeySet<Uuid>().apply { addAll(uniqueIds) }
-        awaitedTaskIdsByParent[parentConversationId] = awaitedSet
-        stateFlow.value = WaitingTasksState(
-            taskIds = uniqueIds,
-            taskTitles = uniqueIds.map { tid ->
-                initialSessions[tid]?.title?.takeIf { it.isNotBlank() } ?: tid.toString().take(8)
-            },
-        )
+        val waitToken = nextWaitToken.incrementAndGet()
+        val registrations = synchronized(waitLockFor(parentConversationId)) {
+            val map = waitRegistrationsByParent.computeIfAbsent(parentConversationId) {
+                ConcurrentHashMap()
+            }
+            map[waitToken] = WaitRegistration(
+                token = waitToken,
+                taskIds = uniqueIds,
+                titles = uniqueIds.map { tid ->
+                    initialSessions[tid]?.title?.takeIf { it.isNotBlank() } ?: tid.toString().take(8)
+                },
+                startedAtMs = System.currentTimeMillis(),
+            )
+            publishWaitingStateLocked(parentConversationId)
+            map
+        }
 
         val observedSessions = LinkedHashMap<Uuid, TaskSession>(uniqueIds.size)
         suspend fun evaluateCondition(): String? {
@@ -401,11 +603,10 @@ class TaskSessionEngine internal constructor(
                 check(session.sessionKind == SessionKind.TASK) { "Session $tid is not a task session" }
                 observedSessions[tid] = session
                 val liveEscalation = escalationCoordinator.getPending(tid) ?: session.pendingEscalation
-                if (liveEscalation != null &&
-                    liveEscalation.kind == TaskEscalationCoordinator.KIND_CLARIFICATION &&
-                    liveEscalation.canParentAnswer &&
-                    session.status == TaskSessionStatus.AWAITING_USER
-                ) {
+                // Any persisted/in-memory escalation (parent-answerable clarification, direct-user
+                // clarification, capability approval, or per-tool approval) is a parent-visible
+                // action point. Wake the Main Bot instead of blocking until all tasks finish.
+                if (liveEscalation != null || session.status.isAwaiting) {
                     earlyOutcome = "task_needs_parent_action"
                 }
                 val done = session.status.isTerminal && !isTaskActive(tid)
@@ -482,8 +683,16 @@ class TaskSessionEngine internal constructor(
         } catch (e: Exception) {
             return TaskWaitResult("error", emptyList(), "task_lookup_failed", e.message ?: e::class.simpleName)
         } finally {
-            awaitedTaskIdsByParent.remove(parentConversationId, awaitedSet)
-            stateFlow.value = null
+            // Remove ONLY this wait's token under the per-parent lock so a concurrent new
+            // task_wait cannot register into the map between the emptiness check and removal,
+            // and its newly published waiting state cannot be overwritten with null.
+            synchronized(waitLockFor(parentConversationId)) {
+                registrations.remove(waitToken)
+                if (registrations.isEmpty()) {
+                    waitRegistrationsByParent.remove(parentConversationId, registrations)
+                }
+                publishWaitingStateLocked(parentConversationId)
+            }
         }
     }
 
@@ -496,20 +705,77 @@ class TaskSessionEngine internal constructor(
     fun effectivePacksFor(conversationId: Uuid): Set<CapabilityPack> =
         grantedPacksByTask[conversationId]?.toSet() ?: emptySet()
 
-    fun registerExternalSession(session: TaskSession) {
+    fun registerExternalSession(
+        session: TaskSession,
+        globalEnabledPacks: Set<CapabilityPack>? = null,
+    ) {
         grantedPacksByTask[session.conversationId] = ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
             addAll(session.grantedPacks)
+        }
+        oneTimeExceptionPacksByTask[session.conversationId] =
+            ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
+                addAll(session.oneTimeExceptionPacks)
+            }
+        // External Cron/direct sessions own an agent_runs ledger row opened by their worker;
+        // register it so escalation suspend/resume and cancelTask keep the ledger in sync.
+        session.agentRunId?.takeIf { it.isNotBlank() }?.let { ledgerId ->
+            ledgerIds[session.conversationId] = ledgerId
+        }
+        // Capture the global pack snapshot at registration so a global ON->OFF toggle before
+        // the first tool step is still detected as a revocation (null preserves legacy
+        // restart semantics where only persisted grants are known).
+        if (globalEnabledPacks != null) {
+            seenGlobalPacksByTask[session.conversationId] = globalEnabledPacks
         }
         signalTaskStateChanged(session.conversationId)
     }
 
     fun finishExternalSession(id: Uuid) {
-        grantedPacksByTask.remove(id)
+        finishPackGrantsTracking(id)
         seenGlobalPacksByTask.remove(id)
-        oneTimeExceptionPacksByTask.remove(id)
+        deliveryTargetsByTask.remove(id)
+        taskReports.remove(id)
+        ledgerIds.remove(id)
+        releaseTaskHeadlessToken(id)
+        ConversationSystemAddendum.clear(id)
         TaskExecutionRegistry.unregisterTaskLimits(id)
         escalationCoordinator.cancelAllForTask(id, "task_finished")
         signalTaskStateChanged(id)
+    }
+
+    /**
+     * Captures the terminal pack-grant snapshot and queues one final persistence write BEFORE
+     * clearing the live maps. This serialises cleanup against previously scheduled persistence
+     * jobs: those jobs now read this snapshot instead of mistaking the cleared maps for empty
+     * sets, so a just-revoked grant is still persisted (as the revoked non-empty remainder)
+     * and can never be overwritten with `[]`.
+     */
+    private fun finishPackGrantsTracking(id: Uuid) {
+        val granted = grantedPacksByTask[id]
+        val oneTime = oneTimeExceptionPacksByTask[id]
+        val hasLiveState = granted != null || oneTime != null
+        if (hasLiveState) {
+            val snapshot = PackGrantSnapshot(
+                granted = granted?.toSet().orEmpty(),
+                oneTime = oneTime?.toSet().orEmpty(),
+            )
+            synchronized(packPersistLock) {
+                finishedPackSnapshots[id] = snapshot
+            }
+            schedulePackGrantsPersistence(id)
+        }
+        grantedPacksByTask.remove(id)
+        oneTimeExceptionPacksByTask.remove(id)
+        if (hasLiveState) {
+            synchronized(packPersistLock) {
+                // If the final job already finished before the maps were cleared, its
+                // completion callback saw the maps still present and deliberately kept the
+                // snapshot; now that the maps are gone, clear it so it cannot linger.
+                if (!pendingPackPersistJobsByTask.containsKey(id)) {
+                    finishedPackSnapshots.remove(id)
+                }
+            }
+        }
     }
 
     fun tracksAuthorization(id: Uuid): Boolean = grantedPacksByTask.containsKey(id)
@@ -534,6 +800,7 @@ class TaskSessionEngine internal constructor(
             if (revoked.isNotEmpty()) {
                 grantedPacksByTask[conversationId]?.removeAll(revoked)
                 oneTimeExceptionPacksByTask[conversationId]?.removeAll(revoked)
+                schedulePackGrantsPersistence(conversationId)
             }
         }
         val taskGranted = grantedPacksByTask[conversationId]?.toSet() ?: emptySet()
@@ -543,8 +810,120 @@ class TaskSessionEngine internal constructor(
 
     /** Explicitly revokes [pack] across all running tasks (including any one-time exceptions). */
     fun revokePackForAllActiveTasks(pack: CapabilityPack) {
+        val affected = (grantedPacksByTask.keys + oneTimeExceptionPacksByTask.keys).toSet()
         grantedPacksByTask.values.forEach { it.remove(pack) }
         oneTimeExceptionPacksByTask.values.forEach { it.remove(pack) }
+        if (affected.isEmpty()) return
+        affected.forEach(::schedulePackGrantsPersistence)
+    }
+
+    /**
+     * Serialises pack-grant persistence through [packPersistMutex] and re-reads the live sets
+     * (or the terminal snapshot captured at cleanup) INSIDE the lock at write time. A delayed
+     * older write therefore always persists the current state instead of a stale snapshot, so
+     * rapid revoke/approve transitions cannot re-grant a revoked capability pack after restart,
+     * and a job queued before task completion still writes the terminal non-empty snapshot.
+     */
+    private fun schedulePackGrantsPersistence(conversationId: Uuid) {
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            runCatching { persistPackGrantsNow(conversationId) }
+        }
+        synchronized(packPersistLock) {
+            pendingPackPersistJobs.add(job)
+            pendingPackPersistJobsByTask
+                .getOrPut(conversationId) { mutableSetOf() }
+                .add(job)
+        }
+        job.invokeOnCompletion {
+            synchronized(packPersistLock) {
+                pendingPackPersistJobs.remove(job)
+                val jobs = pendingPackPersistJobsByTask[conversationId]
+                if (jobs != null) {
+                    jobs.remove(job)
+                    if (jobs.isEmpty()) {
+                        pendingPackPersistJobsByTask.remove(conversationId)
+                        // Drop the terminal snapshot only after every queued writer has
+                        // finished AND the live maps are already gone, so no later queued
+                        // job can observe "no map" without the terminal snapshot.
+                        if (!grantedPacksByTask.containsKey(conversationId) &&
+                            !oneTimeExceptionPacksByTask.containsKey(conversationId)
+                        ) {
+                            finishedPackSnapshots.remove(conversationId)
+                        }
+                    }
+                }
+            }
+        }
+        job.start()
+    }
+
+    private suspend fun persistPackGrantsNow(conversationId: Uuid) {
+        packPersistMutex.withLock {
+            val existing = runCatching { taskSessionRepo.getById(conversationId) }.getOrNull()
+            // Only write grants for a task row that still exists; if the task was deleted,
+            // an UPDATE would no-op anyway, and re-reading after removal stays consistent.
+            if (existing == null) return@withLock
+            val snapshot = currentPackSnapshotForPersistence(conversationId) ?: return@withLock
+            runCatching {
+                taskSessionRepo.updatePackGrants(conversationId, snapshot.granted, snapshot.oneTime)
+            }
+        }
+    }
+
+    /**
+     * Returns the live grant sets when the task is still tracked; once cleanup removed them,
+     * falls back to the captured terminal snapshot instead of interpreting missing maps as
+     * empty sets. Returns null only when no state was ever tracked/captured for this task.
+     */
+    private fun currentPackSnapshotForPersistence(conversationId: Uuid): PackGrantSnapshot? {
+        val granted = grantedPacksByTask[conversationId]
+        val oneTime = oneTimeExceptionPacksByTask[conversationId]
+        if (granted != null && oneTime != null) {
+            return PackGrantSnapshot(
+                granted = granted.toSet(),
+                oneTime = oneTime.toSet(),
+            )
+        }
+        // Missing one/both live maps can mean cleanup is between removing the two maps, after
+        // it already published the terminal snapshot (always published BEFORE map removal).
+        synchronized(packPersistLock) {
+            finishedPackSnapshots[conversationId]?.let { return it }
+        }
+        // No terminal snapshot: only use the live snapshot when a map is actually present. If
+        // both maps are gone and no snapshot exists, never default to an empty grant write.
+        val grantedAfter = grantedPacksByTask[conversationId]
+        val oneTimeAfter = oneTimeExceptionPacksByTask[conversationId]
+        if (grantedAfter == null && oneTimeAfter == null) return null
+        return PackGrantSnapshot(
+            granted = grantedAfter?.toSet().orEmpty(),
+            oneTime = oneTimeAfter?.toSet().orEmpty(),
+        )
+    }
+
+    /** Test hook: awaits all fire-and-forget pack persistence writes currently queued. */
+    internal suspend fun awaitPackPersistenceForTest() {
+        while (true) {
+            val jobs = pendingPackPersistJobs.toList()
+            if (jobs.isEmpty()) return
+            jobs.joinAll()
+            if (pendingPackPersistJobs.isEmpty()) return
+        }
+    }
+
+    /** Test hook exposing the in-memory active ledger id for a task conversation. */
+    internal fun ledgerIdForTest(conversationId: Uuid): String? = ledgerIds[conversationId]
+
+    private fun acquireTaskHeadlessToken(id: Uuid) {
+        val token = "task:${Uuid.random()}"
+        taskHeadlessTokens[id] = token
+        HeadlessConversations.acquireBrowserHeadless(id, token)
+    }
+
+    private fun releaseTaskHeadlessToken(id: Uuid) {
+        // Only release our own token. Legacy `unmark()` would wipe browser-headless tokens owned
+        // by other concurrent callers (e.g. Telegram/Cron) on the same conversation id.
+        val token = taskHeadlessTokens.remove(id) ?: return
+        HeadlessConversations.releaseBrowserHeadless(id, token)
     }
 
     fun isTaskActive(conversationId: Uuid): Boolean = activeJobs.containsKey(conversationId)
@@ -557,10 +936,9 @@ class TaskSessionEngine internal constructor(
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) { run() }
         activeJobs[id] = job
         job.invokeOnCompletion {
-            HeadlessConversations.unmark(id)
+            releaseTaskHeadlessToken(id)
             TaskExecutionRegistry.unregisterTaskLimits(id)
-            grantedPacksByTask.remove(id)
-            oneTimeExceptionPacksByTask.remove(id)
+            finishPackGrantsTracking(id)
             seenGlobalPacksByTask.remove(id)
             deliveryTargetsByTask.remove(id)
             taskReports.remove(id)
@@ -569,6 +947,7 @@ class TaskSessionEngine internal constructor(
             activeJobs.remove(id, job)
             signalTaskStateChanged(id)
         }
+        signalTaskStateChanged(id)
         job.start()
     }
 
@@ -595,7 +974,7 @@ class TaskSessionEngine internal constructor(
         if (
             parentConversationId != null &&
             parentConversationId != MAIN_BOT_CONVERSATION_ID &&
-            (isHeadlessSafe(parentConversationId) || grantedPacksByTask.containsKey(parentConversationId))
+            (isHeadlessDispatchParent(parentConversationId) || grantedPacksByTask.containsKey(parentConversationId))
         ) {
             return DispatchOutcome.Rejected(
                 error = "no_recursion",
@@ -605,7 +984,7 @@ class TaskSessionEngine internal constructor(
 
         val settings = readSettings()
         val concurrencyLimit = runCatching {
-            settings.getCurrentAssistant().maxConcurrentSubAgents
+            mainBotAssistant(settings).maxConcurrentSubAgents
         }.getOrDefault(MAX_CONCURRENT_TASKS).coerceIn(1, MAX_CONCURRENT_TASKS)
 
         val profileResolution = SubAgentProfileResolver.resolve(request.templateName, settings.subAgents)
@@ -623,11 +1002,7 @@ class TaskSessionEngine internal constructor(
         // Strict least-privilege attenuation: never grant packs outside user's global capability switches.
         val effectivePacks = settings.enabledCapabilityPacks intersect requestedPacks
 
-        val effectiveTier = if (request.modelTier != ModelTier.BALANCED) {
-            request.modelTier
-        } else {
-            template?.modelTier ?: request.modelTier
-        }
+        val effectiveTier = request.modelTier ?: template?.modelTier ?: ModelTier.BALANCED
 
         val overrideUuid = if (!request.modelOverride.isNullOrBlank()) {
             when (val res = SubAgentModelResolver.resolve(request.modelOverride, settings.providers)) {
@@ -645,13 +1020,14 @@ class TaskSessionEngine internal constructor(
             settings = settings,
             tier = effectiveTier,
             overrideModelId = overrideUuid,
+        ) ?: return DispatchOutcome.Rejected(
+            "no_compatible_model",
+            "No enabled chat model satisfies task requirements (tool capability and context window). Configure a compatible model first.",
         )
 
-        val effectivePresentationMode = if (request.presentationMode != TaskPresentationMode.INTERNAL_REPORT) {
-            request.presentationMode
-        } else {
-            template?.presentationMode ?: request.presentationMode
-        }
+        val effectivePresentationMode = request.presentationMode
+            ?: template?.presentationMode
+            ?: TaskPresentationMode.INTERNAL_REPORT
 
         val effectiveWorkspaceCwd = request.workspaceCwd?.trim()?.takeIf { it.isNotEmpty() }
             ?: template?.workspaceCwd?.trim()?.takeIf { it.isNotEmpty() }
@@ -659,14 +1035,17 @@ class TaskSessionEngine internal constructor(
         // Tasks have no artificial step or total-duration cap (0 = unlimited).
         val effectiveMaxTrips = 0
 
-        val effectiveAssistantId = template?.assistantId
-            ?.takeIf { id -> settings.assistants.any { it.id == id } }
-            ?: DEFAULT_ASSISTANT_ID
+        // Single-Main-Bot invariant: legacy template.assistantId bindings must never swap a
+        // task back to a retired assistant's workspace/skills/memory/MCP configuration.
+        val effectiveAssistantId = DEFAULT_ASSISTANT_ID
 
         val normalizedTitle = request.title.trim().ifEmpty { cleanedTask.take(60) }
         val taskConvId = Uuid.random()
         val effectiveParentId = parentConversationId ?: MAIN_BOT_CONVERSATION_ID
         val now = System.currentTimeMillis()
+        // AgentRun.parent_run_id references an agent_runs.id, NOT a conversation UUID. Resolve
+        // the parent task's ledger id when available; Main Bot has no ledger row -> null.
+        val parentLedgerId: String? = parentLedgerIdFor(parentConversationId)
 
         // Atomic concurrency reservation using configured subAgentMaxConcurrent (no race).
         return dispatchMutex.withLock {
@@ -676,81 +1055,128 @@ class TaskSessionEngine internal constructor(
                     detail = "已达并发上限（$concurrencyLimit 个同时运行中的任务），请等待完成或停止旧任务。",
                 )
             }
-            val agentRunKind = when (request.triggerSource) {
-                TaskTriggerSource.CRON -> AgentRunKind.Cron
-                TaskTriggerSource.WORKFLOW -> AgentRunKind.Workflow
-                TaskTriggerSource.TELEGRAM -> AgentRunKind.Telegram
-                TaskTriggerSource.EXTERNAL -> AgentRunKind.ExternalAutomation
-                TaskTriggerSource.USER_DISPATCH -> AgentRunKind.SubAgent
-            }
-            val agentRunId = agentRunRepo.open(
-                kind = agentRunKind,
-                domainId = taskConvId.toString(),
-                parentRunId = effectiveParentId.toString(),
-                status = AgentRunStatus.queued,
-                metadata = buildJsonObject {
-                    put("title", normalizedTitle)
-                    put("trigger_source", request.triggerSource.wire)
-                    put("model_tier", effectiveTier.wire)
-                    put("run_in_background", request.runInBackground)
-                },
-            )
-            ledgerIds[taskConvId] = agentRunId
+            val agentRunKind = agentRunKindFor(request.triggerSource)
+            var agentRunId: String? = null
+            var conversationInserted = false
+            var sessionUpserted = false
+            try {
+                val openedLedgerId = agentRunRepo.open(
+                    kind = agentRunKind,
+                    domainId = taskConvId.toString(),
+                    parentRunId = parentLedgerId,
+                    status = AgentRunStatus.queued,
+                    metadata = buildJsonObject {
+                        put("title", normalizedTitle)
+                        put("trigger_source", request.triggerSource.wire)
+                        put("model_tier", effectiveTier.wire)
+                        put("parent_conversation_id", effectiveParentId.toString())
+                    },
+                )
+                agentRunId = openedLedgerId
+                ledgerIds[taskConvId] = openedLedgerId
 
-            val initialSession = TaskSession(
-                conversationId = taskConvId,
-                parentConversationId = effectiveParentId,
-                agentRunId = agentRunId,
-                sessionKind = SessionKind.TASK,
-                triggerSource = request.triggerSource,
-                title = normalizedTitle,
-                modelTier = effectiveTier,
-                resolvedModelId = resolvedModelId,
-                grantedPacks = effectivePacks,
-                presentationMode = effectivePresentationMode,
-                status = TaskSessionStatus.QUEUED,
-                workspaceCwd = effectiveWorkspaceCwd,
-                maxTrips = effectiveMaxTrips,
-                createdAtMs = now,
-                updatedAtMs = now,
-            )
+                val initialSession = TaskSession(
+                    conversationId = taskConvId,
+                    parentConversationId = effectiveParentId,
+                    agentRunId = openedLedgerId,
+                    sessionKind = SessionKind.TASK,
+                    triggerSource = request.triggerSource,
+                    title = normalizedTitle,
+                    modelTier = effectiveTier,
+                    resolvedModelId = resolvedModelId,
+                    grantedPacks = effectivePacks,
+                    oneTimeExceptionPacks = emptySet(),
+                    presentationMode = effectivePresentationMode,
+                    status = TaskSessionStatus.QUEUED,
+                    workspaceCwd = effectiveWorkspaceCwd,
+                    maxTrips = 0,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                )
 
-            val livePacks = ConcurrentHashMap.newKeySet<CapabilityPack>().apply { addAll(effectivePacks) }
-            grantedPacksByTask[taskConvId] = livePacks
-            oneTimeExceptionPacksByTask.remove(taskConvId)
-            seenGlobalPacksByTask[taskConvId] = settings.enabledCapabilityPacks
-            deliveryTargetsByTask[taskConvId] = request.targetTelegramChatId to request.replyToTelegramMessageId
-            taskReports.remove(taskConvId)
+                val livePacks = ConcurrentHashMap.newKeySet<CapabilityPack>().apply { addAll(effectivePacks) }
+                grantedPacksByTask[taskConvId] = livePacks
+                oneTimeExceptionPacksByTask[taskConvId] = ConcurrentHashMap.newKeySet()
+                seenGlobalPacksByTask[taskConvId] = settings.enabledCapabilityPacks
+                deliveryTargetsByTask[taskConvId] = request.targetTelegramChatId to request.replyToTelegramMessageId
+                taskReports.remove(taskConvId)
 
-            val customPrompt = template?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
-            if (customPrompt != null) {
-                // Inject template prompt via ConversationSystemAddendum so it ALWAYS applies
-                // regardless of assistant.enableCustomSystemPrompt.
-                ConversationSystemAddendum.set(taskConvId, customPrompt)
-            }
-            val conversation = Conversation.ofId(
-                id = taskConvId,
-                assistantId = effectiveAssistantId,
-                newConversation = true,
-            ).copy(
-                title = normalizedTitle,
-                chatModelId = resolvedModelId,
-                workspaceCwd = effectiveWorkspaceCwd,
-                customSystemPrompt = customPrompt,
-            )
-            insertConversation(conversation)
-            taskSessionRepo.upsert(initialSession)
+                val customPrompt = template?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }
+                if (customPrompt != null) {
+                    // Inject template prompt via ConversationSystemAddendum so it ALWAYS applies
+                    // regardless of assistant.enableCustomSystemPrompt.
+                    ConversationSystemAddendum.set(taskConvId, customPrompt)
+                }
+                val conversation = Conversation.ofId(
+                    id = taskConvId,
+                    assistantId = effectiveAssistantId,
+                    newConversation = true,
+                ).copy(
+                    title = normalizedTitle,
+                    chatModelId = resolvedModelId,
+                    workspaceCwd = effectiveWorkspaceCwd,
+                    customSystemPrompt = customPrompt,
+                )
+                insertConversation(conversation)
+                conversationInserted = true
+                taskSessionRepo.upsert(initialSession)
+                sessionUpserted = true
 
-            launchTask(taskConvId) {
-                executeTask(
-                    session = initialSession,
-                    taskBrief = cleanedTask,
-                    contextSlice = request.contextSlice,
-                    runInBackground = true,
-                    notifyParentOnFinish = request.notifyParentOnFinish,
+                launchTask(taskConvId) {
+                    executeTask(
+                        session = initialSession,
+                        taskBrief = cleanedTask,
+                        contextSlice = request.contextSlice,
+                        runInBackground = true,
+                        notifyParentOnFinish = request.notifyParentOnFinish,
+                    )
+                }
+                DispatchOutcome.Dispatched(initialSession)
+            } catch (ce: CancellationException) {
+                rollbackDispatch(taskConvId, agentRunId, conversationInserted, sessionUpserted)
+                throw ce
+            } catch (t: Throwable) {
+                rollbackDispatch(taskConvId, agentRunId, conversationInserted, sessionUpserted)
+                DispatchOutcome.Rejected(
+                    error = "dispatch_failed",
+                    detail = "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
                 )
             }
-            DispatchOutcome.Dispatched(initialSession)
+        }
+    }
+
+    private suspend fun rollbackDispatch(
+        taskConvId: Uuid,
+        agentRunId: String?,
+        conversationInserted: Boolean,
+        sessionUpserted: Boolean,
+    ) {
+        // A cancelled dispatch coroutine is already in cancelling state: every suspend DB/ledger
+        // call below would immediately throw and leave zombie rows unless executed NonCancellable.
+        withContext(NonCancellable) {
+            runCatching { activeJobs.remove(taskConvId)?.cancel() }
+            ledgerIds.remove(taskConvId)
+            grantedPacksByTask.remove(taskConvId)
+            oneTimeExceptionPacksByTask.remove(taskConvId)
+            seenGlobalPacksByTask.remove(taskConvId)
+            deliveryTargetsByTask.remove(taskConvId)
+            taskReports.remove(taskConvId)
+            releaseTaskHeadlessToken(taskConvId)
+            ConversationSystemAddendum.clear(taskConvId)
+            TaskExecutionRegistry.unregisterTaskLimits(taskConvId)
+            val sessionExists = sessionUpserted ||
+                runCatching { taskSessionRepo.getById(taskConvId) != null }.getOrDefault(false)
+            if (sessionExists) {
+                runCatching { taskSessionRepo.delete(taskConvId) }
+            }
+            val conversationExists = conversationInserted ||
+                runCatching { getConversationById(taskConvId) != null }.getOrDefault(false)
+            if (conversationExists) {
+                runCatching { deleteConversation(taskConvId) }
+            }
+            agentRunId?.let { id ->
+                runCatching { agentRunRepo.markTerminal(id, AgentRunStatus.failed, "dispatch_rollback") }
+            }
         }
     }
 
@@ -762,70 +1188,249 @@ class TaskSessionEngine internal constructor(
     suspend fun steerTask(
         taskConversationId: Uuid,
         message: String,
-    ): Boolean {
+    ): Boolean = steerTaskDetailed(taskConversationId, message) is SteerTaskOutcome.Steered
+
+    private suspend fun deliverActiveTaskSteer(
+        taskConversationId: Uuid,
+        message: String,
+    ): SendMessageResult {
+        val testHook = activeTaskSteerForTest
+        if (testHook != null) return testHook(taskConversationId, message)
+        return chatService.steerMessage(
+            conversationId = taskConversationId,
+            content = listOf(UIMessagePart.Text(message)),
+            fallbackToSend = false,
+        ).await()
+    }
+
+    suspend fun steerTaskDetailed(
+        taskConversationId: Uuid,
+        message: String,
+    ): SteerTaskOutcome {
         val cleaned = message.trim()
-        if (cleaned.isEmpty()) return false
-        val session = taskSessionRepo.getById(taskConversationId) ?: return false
-        if (session.sessionKind != SessionKind.TASK || session.triggerSource == TaskTriggerSource.WORKFLOW) return false
-
-        if (isTaskActive(taskConversationId)) {
-            if (session.status.isTerminal || activeJobs[taskConversationId]?.isActive != true) return false
-            chatService.steerMessage(taskConversationId, listOf(UIMessagePart.Text(cleaned)))
-            return true
+        if (cleaned.isEmpty()) {
+            return SteerTaskOutcome.Rejected("invalid_message", "message must not be blank")
+        }
+        val session = runCatching { taskSessionRepo.getById(taskConversationId) }
+            .getOrElse { t ->
+                return SteerTaskOutcome.Rejected(
+                    "task_lookup_failed",
+                    "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
+                )
+            }
+            ?: return SteerTaskOutcome.Rejected("unknown_task_id", "No task session found with id $taskConversationId")
+        // Read once up front: the conversation only matters for sessions this engine is not running.
+        val backingConversation = if (isTaskActive(taskConversationId)) null else {
+            runCatching { getConversationById(taskConversationId) }.getOrNull()
+        }
+        val interaction = interactionFor(session, backingConversation?.messageNodes?.isNotEmpty() == true)
+        if (interaction is TaskInteraction.Unavailable) {
+            return SteerTaskOutcome.Rejected(interaction.error, interaction.detail)
         }
 
-        // P1-08: Never launch a parallel resume turn over a non-terminal externally-driven run
-        // (such as an active Cron execution whose job lives in WorkManager rather than activeJobs).
-        if (!session.status.isTerminal) {
-            return false
+        if (interaction == TaskInteraction.Steer) {
+            if (activeJobs[taskConversationId]?.isActive != true) {
+                return SteerTaskOutcome.Rejected("task_not_running", "Task worker is no longer active")
+            }
+            return runCatching {
+                val result = deliverActiveTaskSteer(taskConversationId, cleaned)
+                if (result.success) {
+                    SteerTaskOutcome.Steered
+                } else {
+                    val error = if (result.errorMessage == "pending_approval") {
+                        "pending_escalation"
+                    } else {
+                        "steer_failed"
+                    }
+                    SteerTaskOutcome.Rejected(
+                        error,
+                        result.errorMessage?.takeIf { it.isNotBlank() } ?: "steer rejected",
+                    )
+                }
+            }.getOrElse { t ->
+                if (t is CancellationException) throw t
+                SteerTaskOutcome.Rejected(
+                    "steer_failed",
+                    "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
+                )
+            }
         }
 
-        // Only resume if a real backing Conversation exists in Room (direct-mode cron has no chat).
-        if (getConversationById(taskConversationId) == null) return false
+        if (backingConversation == null) {
+            return SteerTaskOutcome.Rejected(
+                "no_conversation",
+                "Task has no backing chat conversation to resume",
+            )
+        }
 
-        val settings = readSettings()
+        val settings = runCatching { readSettings() }.getOrElse { t ->
+            return SteerTaskOutcome.Rejected(
+                "settings_unavailable",
+                "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
+            )
+        }
         val concurrencyLimit = runCatching {
-            settings.getCurrentAssistant().maxConcurrentSubAgents
+            mainBotAssistant(settings).maxConcurrentSubAgents
         }.getOrDefault(MAX_CONCURRENT_TASKS).coerceIn(1, MAX_CONCURRENT_TASKS)
 
         // P1-11: Enforce the exact same atomic concurrency cap on resumeTask as on initial dispatch.
-        val resumed = dispatchMutex.withLock {
-            if (isTaskActive(taskConversationId) || activeTaskCount() >= concurrencyLimit) {
-                return@withLock false
+        return dispatchMutex.withLock {
+            if (isTaskActive(taskConversationId)) {
+                return@withLock SteerTaskOutcome.Rejected("task_already_active", "Task is already running")
             }
+            if (activeTaskCount() >= concurrencyLimit) {
+                return@withLock SteerTaskOutcome.Rejected(
+                    "concurrency_cap_reached",
+                    "已达并发上限（$concurrencyLimit 个同时运行中的任务），请等待完成或停止旧任务。",
+                )
+            }
+            val priorGranted = grantedPacksByTask[taskConversationId]
+            val priorOneTime = oneTimeExceptionPacksByTask[taskConversationId]
+            val priorSeenGlobal = seenGlobalPacksByTask[taskConversationId]
+            val priorDelivery = deliveryTargetsByTask[taskConversationId]
+            val priorReport = taskReports[taskConversationId]
+            val priorLedgerId = ledgerIds[taskConversationId]
+            // Restore persisted one-time exceptions so resume/restart never washes them away.
+            val restoredOneTime = session.oneTimeExceptionPacks.toMutableSet()
             val livePacks = ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
                 addAll(session.grantedPacks intersect settings.enabledCapabilityPacks)
+                addAll(restoredOneTime)
+            }
+            val liveOneTime = ConcurrentHashMap.newKeySet<CapabilityPack>().apply {
+                addAll(restoredOneTime)
             }
             grantedPacksByTask[taskConversationId] = livePacks
-            oneTimeExceptionPacksByTask.remove(taskConversationId)
+            oneTimeExceptionPacksByTask[taskConversationId] = liveOneTime
             seenGlobalPacksByTask[taskConversationId] = settings.enabledCapabilityPacks
             // A follow-up is a new, local turn. Never inherit the initial chat's delivery target.
             deliveryTargetsByTask.remove(taskConversationId)
             taskReports.remove(taskConversationId)
 
-            val resumedSession = session.copy(
-                status = TaskSessionStatus.RUNNING,
-                grantedPacks = livePacks.toSet(),
-                pendingEscalation = null,
-                finishedAtMs = null,
-                updatedAtMs = System.currentTimeMillis(),
-            )
-            taskSessionRepo.upsert(resumedSession)
+            var newAgentRunId: String? = null
+            var sessionUpserted = false
+            try {
+                // The prior terminal ledger row is immutable history; the resumed turn needs a
+                // fresh in-flight row so heartbeat/status/terminal writes are not no-ops and boot
+                // recovery can find a stranded resumed turn.
+                val previousRunId = session.agentRunId?.takeIf { it.isNotBlank() }
+                if (previousRunId != null) {
+                    // Terminal history rows are left untouched (markTerminal is idempotent);
+                    // a stray in-flight prior row from a crashed finish is closed as superseded.
+                    agentRunRepo.markTerminal(previousRunId, AgentRunStatus.failed, "superseded_by_resume")
+                }
+                val openedLedgerId = agentRunRepo.open(
+                    kind = agentRunKindFor(session.triggerSource),
+                    domainId = taskConversationId.toString(),
+                    parentRunId = parentLedgerIdFor(session.parentConversationId),
+                    status = AgentRunStatus.queued,
+                    metadata = buildJsonObject {
+                        put("title", session.title)
+                        put("trigger_source", session.triggerSource.wire)
+                        put("model_tier", session.modelTier.wire)
+                        put("resumed", true)
+                        if (previousRunId != null) put("previous_run_id", previousRunId)
+                        session.parentConversationId?.let { put("parent_conversation_id", it.toString()) }
+                    },
+                )
+                newAgentRunId = openedLedgerId
+                ledgerIds[taskConversationId] = openedLedgerId
 
-            launchTask(taskConversationId) {
-                executeResumedTurn(
-                    session = resumedSession,
-                    steerPrompt = cleaned,
+                val resumedSession = session.copy(
+                    agentRunId = openedLedgerId,
+                    status = TaskSessionStatus.RUNNING,
+                    grantedPacks = livePacks.toSet(),
+                    oneTimeExceptionPacks = liveOneTime.toSet(),
+                    pendingEscalation = null,
+                    finishedAtMs = null,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                // Mark as attempted first: if the write fails after partially persisting,
+                // rollback must still restore the original terminal row.
+                sessionUpserted = true
+                taskSessionRepo.upsert(resumedSession)
+                launchTask(taskConversationId) {
+                    executeResumedTurn(
+                        session = resumedSession,
+                        steerPrompt = cleaned,
+                    )
+                }
+                SteerTaskOutcome.Steered
+            } catch (ce: CancellationException) {
+                rollbackSteer(
+                    taskConversationId, session, priorGranted, priorOneTime, priorSeenGlobal,
+                    priorDelivery, priorReport, priorLedgerId, newAgentRunId, sessionUpserted,
+                )
+                throw ce
+            } catch (t: Throwable) {
+                rollbackSteer(
+                    taskConversationId, session, priorGranted, priorOneTime, priorSeenGlobal,
+                    priorDelivery, priorReport, priorLedgerId, newAgentRunId, sessionUpserted,
+                )
+                SteerTaskOutcome.Rejected(
+                    "resume_failed",
+                    "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
                 )
             }
-            true
         }
-        return resumed
+    }
+
+    private suspend fun rollbackSteer(
+        taskId: Uuid,
+        originalSession: TaskSession,
+        priorGranted: MutableSet<CapabilityPack>?,
+        priorOneTime: MutableSet<CapabilityPack>?,
+        priorSeenGlobal: Set<CapabilityPack>?,
+        priorDelivery: Pair<Long?, Long?>?,
+        priorReport: TaskReportPayload?,
+        priorLedgerId: String?,
+        newAgentRunId: String?,
+        sessionUpserted: Boolean,
+    ) {
+        // Restore the original terminal row / ledger mapping even when the caller coroutine was
+        // cancelled mid-upsert; otherwise the resumed RUNNING row and new ledger row stay stuck.
+        withContext(NonCancellable) {
+            runCatching { activeJobs.remove(taskId)?.cancel() }
+            if (priorGranted != null) grantedPacksByTask[taskId] = priorGranted else grantedPacksByTask.remove(taskId)
+            if (priorOneTime != null) oneTimeExceptionPacksByTask[taskId] = priorOneTime else oneTimeExceptionPacksByTask.remove(taskId)
+            if (priorSeenGlobal != null) seenGlobalPacksByTask[taskId] = priorSeenGlobal else seenGlobalPacksByTask.remove(taskId)
+            if (priorDelivery != null) deliveryTargetsByTask[taskId] = priorDelivery else deliveryTargetsByTask.remove(taskId)
+            if (priorReport != null) taskReports[taskId] = priorReport else taskReports.remove(taskId)
+            if (priorLedgerId != null) ledgerIds[taskId] = priorLedgerId else ledgerIds.remove(taskId)
+            if (sessionUpserted) {
+                runCatching { taskSessionRepo.upsert(originalSession) }
+            }
+            newAgentRunId?.let { runId ->
+                runCatching { agentRunRepo.markTerminal(runId, AgentRunStatus.failed, "steer_rollback") }
+            }
+        }
     }
 
     /** Alias for resuming a completed/failed interactive task cleanly through the engine. */
     suspend fun resumeTask(taskConversationId: Uuid, message: String): Boolean =
         steerTask(taskConversationId, message)
+
+    suspend fun cancelTasksForParent(parentConversationId: Uuid): Int {
+        val tasks = runCatching { taskSessionRepo.listTasks(limit = 200) }.getOrDefault(emptyList())
+        var count = 0
+        for (task in tasks) {
+            if (task.parentConversationId != parentConversationId) continue
+            if (!task.status.isActive && !isTaskActive(task.conversationId)) continue
+            if (cancelTask(task.conversationId)) count++
+        }
+        return count
+    }
+
+    private fun finalizeMutexFor(taskConversationId: Uuid): Mutex =
+        finalizeMutexes.computeIfAbsent(taskConversationId) { Mutex() }
+
+    private suspend fun stopTaskGeneration(taskConversationId: Uuid) {
+        val testHook = stopGenerationForTest
+        if (testHook != null) {
+            testHook(taskConversationId)
+        } else {
+            chatService.stopGeneration(taskConversationId)
+        }
+    }
 
     suspend fun cancelTask(taskConversationId: Uuid): Boolean {
         val session = taskSessionRepo.getById(taskConversationId)
@@ -842,29 +1447,74 @@ class TaskSessionEngine internal constructor(
             return false
         }
 
-        escalationCoordinator.cancelAllForTask(taskConversationId, "cancelled")
-        if (hasLiveEngineJob) {
-            runCatching { chatService.stopGeneration(taskConversationId) }
-                .onFailure { logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", it) } }
-            job.cancel(CancellationException("Task cancelled"))
-        }
+        return withContext(NonCancellable) {
+            val finalizeMutex = finalizeMutexFor(taskConversationId)
+            // Claim cancellation intent BEFORE touching the escalation or worker job, under the
+            // same mutex the worker uses to finalize. A worker that has already entered its
+            // terminal block completes naturally and cancelTask observes that terminal status;
+            // otherwise the worker can never finalize SUCCEEDED / notify the parent.
+            finalizeMutex.withLock { cancelRequestedTasks.add(taskConversationId) }
+            try {
+                val latestBeforeCancel = runCatching { taskSessionRepo.getById(taskConversationId) }.getOrNull()
+                if (latestBeforeCancel != null &&
+                    latestBeforeCancel.status.isTerminal &&
+                    latestBeforeCancel.status != TaskSessionStatus.CANCELLED
+                ) {
+                    // The worker completed naturally before this cancellation could claim the
+                    // terminal outcome (it may have been finishing while we waited on the lock).
+                    return@withContext false
+                }
+                if (hasLiveEngineJob) {
+                    // Keep the escalation paused while cancelling/joining the engine worker so
+                    // awaitGenerationAndApprovalsIdle cannot wake into the success path during
+                    // the window between clearing the pause and cancelling the job.
+                    job?.cancel(CancellationException("Task cancelled"))
+                    runCatching { job?.join() }
+                }
 
-        taskSessionRepo.markFinished(
-            conversationId = taskConversationId,
-            status = TaskSessionStatus.CANCELLED,
-            summary = session?.summary?.takeIf { it.isNotBlank() } ?: "任务已取消。",
-        )
-        ledgerIds.remove(taskConversationId)?.let { ledgerId ->
-            agentRunRepo.markTerminal(ledgerId, AgentRunStatus.cancelled, "cancelled")
+                // Worker has exited (or there is no engine job): wake/cancel any escalation
+                // waiters, then stop the underlying ChatService turn/pending tools.
+                escalationCoordinator.cancelAllForTask(taskConversationId, "cancelled")
+                if (hasLiveEngineJob) {
+                    runCatching { stopTaskGeneration(taskConversationId) }
+                        .onFailure { logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", it) } }
+                }
+
+                var cancelled = true
+                finalizeMutex.withLock {
+                    val latest = runCatching { taskSessionRepo.getById(taskConversationId) }.getOrNull()
+                    if (latest != null && latest.status.isTerminal && latest.status != TaskSessionStatus.CANCELLED) {
+                        // Worker finished naturally before cancellation could take effect: never
+                        // overwrite its real terminal row or ledger.
+                        cancelled = false
+                    } else {
+                        if (latest?.status != TaskSessionStatus.CANCELLED) {
+                            taskSessionRepo.markFinished(
+                                conversationId = taskConversationId,
+                                status = TaskSessionStatus.CANCELLED,
+                                summary = latest?.summary?.takeIf { it.isNotBlank() } ?: "任务已取消。",
+                            )
+                        }
+                        ledgerIds.remove(taskConversationId)?.let { ledgerId ->
+                            agentRunRepo.markTerminal(ledgerId, AgentRunStatus.cancelled, "cancelled")
+                        }
+                    }
+                }
+                if (!hasLiveEngineJob && cancelled) {
+                    finishPackGrantsTracking(taskConversationId)
+                    seenGlobalPacksByTask.remove(taskConversationId)
+                    deliveryTargetsByTask.remove(taskConversationId)
+                    taskReports.remove(taskConversationId)
+                    releaseTaskHeadlessToken(taskConversationId)
+                    ConversationSystemAddendum.clear(taskConversationId)
+                    TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
+                }
+                signalTaskStateChanged(taskConversationId)
+                cancelled
+            } finally {
+                cancelRequestedTasks.remove(taskConversationId)
+            }
         }
-        if (job == null) {
-            grantedPacksByTask.remove(taskConversationId)
-            oneTimeExceptionPacksByTask.remove(taskConversationId)
-            seenGlobalPacksByTask.remove(taskConversationId)
-            TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
-        }
-        signalTaskStateChanged(taskConversationId)
-        return true
     }
 
     /**
@@ -900,9 +1550,7 @@ class TaskSessionEngine internal constructor(
 
         if (eligibleForAutoGrant) {
             currentPacks.add(requestedPack)
-            runCatching {
-                taskSessionRepo.updateGrantedPacks(taskConversationId, currentPacks.toSet())
-            }
+            runCatching { persistPackGrantsNow(taskConversationId) }
             return EscalationResolution.CapabilityDecision(
                 approved = true,
                 grantGlobally = false,
@@ -931,9 +1579,24 @@ class TaskSessionEngine internal constructor(
             agentRunRepo.setStatus(ledgerId, AgentRunStatus.awaiting_approval)
         }
 
+        val session = runCatching { taskSessionRepo.getById(taskConversationId) }.getOrNull()
+        val parentTarget = session?.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
         val decision = escalationCoordinator.awaitCapabilityGrant(
             taskConversationId = taskConversationId,
             escalation = escalation,
+            onRegistered = {
+                signalTaskStateChanged(taskConversationId)
+                if (!isTaskBeingAwaitedByParent(parentTarget, taskConversationId)) {
+                    scope.launch(Dispatchers.IO) {
+                        notifyParentCapabilityRequest(
+                            parentConversationId = parentTarget,
+                            taskConversationId = taskConversationId,
+                            taskTitle = session?.title.orEmpty().ifBlank { taskConversationId.toString().take(8) },
+                            escalation = escalation,
+                        )
+                    }
+                }
+            },
         )
 
         if (decision !is EscalationResolution.Cancelled) {
@@ -948,16 +1611,24 @@ class TaskSessionEngine internal constructor(
                     current.copy(enabledCapabilityPacks = current.enabledCapabilityPacks + requestedPack)
                 }
             } else {
-                // Record explicit one-time task exception so dynamicToolsProvider activates this
-                // pack for THIS task even while the global toggle stays OFF (P1-07).
-                oneTimeExceptionPacksByTask
-                    .computeIfAbsent(taskConversationId) { ConcurrentHashMap.newKeySet() }
-                    .add(requestedPack)
+                // Record an explicit one-time task exception ONLY when this pack is globally OFF
+                // at grant time, so dynamicToolsProvider can activate it for THIS task while the
+                // global toggle stays OFF (P1-07). If the pack is already globally ON (e.g. a
+                // high-risk pack or MANUAL mode bypassed auto-grant), it belongs only in
+                // grantedPacks and stays governed by the global switch — recording it as a
+                // persisted one-time exception would resurrect it after global ON -> OFF via
+                // resume/restart.
+                val globallyEnabledAtGrant = runCatching { readSettings() }
+                    .getOrElse { settings }
+                    .enabledCapabilityPacks
+                if (requestedPack !in globallyEnabledAtGrant) {
+                    oneTimeExceptionPacksByTask
+                        .computeIfAbsent(taskConversationId) { ConcurrentHashMap.newKeySet() }
+                        .add(requestedPack)
+                }
             }
             currentPacks.add(requestedPack)
-            runCatching {
-                taskSessionRepo.updateGrantedPacks(taskConversationId, currentPacks.toSet())
-            }
+            runCatching { persistPackGrantsNow(taskConversationId) }
         }
 
         return decision
@@ -991,7 +1662,7 @@ class TaskSessionEngine internal constructor(
             escalation = normalized,
             onRegistered = {
                 signalTaskStateChanged(taskConversationId)
-                if (normalized.canParentAnswer && !isTaskBeingAwaitedByParent(parentTarget, taskConversationId)) {
+                if (!isTaskBeingAwaitedByParent(parentTarget, taskConversationId)) {
                     scope.launch(Dispatchers.IO) {
                         notifyParentClarificationRequest(
                             parentConversationId = parentTarget,
@@ -1037,10 +1708,18 @@ class TaskSessionEngine internal constructor(
         )
     }
 
+    private suspend fun parentLedgerIdFor(parentConversationId: Uuid?): String? =
+        parentConversationId?.let { pid ->
+            ledgerIds[pid] ?: runCatching { taskSessionRepo.getById(pid)?.agentRunId }.getOrNull()
+        }?.takeIf { it.isNotBlank() }
+
     private suspend fun executeResumedTurn(
         session: TaskSession,
         steerPrompt: String,
     ) {
+        val convId = session.conversationId
+        // The resumed turn owns a newly opened ledger row; move it from queued to running.
+        ledgerIds[convId]?.let { agentRunRepo.setStatus(it, AgentRunStatus.running) }
         runTaskTurn(
             session = session,
             promptText = steerPrompt,
@@ -1054,29 +1733,83 @@ class TaskSessionEngine internal constructor(
         shouldNotifyParent: Boolean,
     ) {
         val convId = session.conversationId
-        runCatching { chatService.initializeConversation(convId, updateGlobalAssistant = false) }
+        if (taskTurnExecutorForTest != null) {
+            runTaskTurnInternal(session, promptText, shouldNotifyParent, convId)
+            return
+        }
+        // Pin the session for the entire turn, including approval pauses and resumed
+        // generation, so the 5s idle reaper cannot evict it mid-turn.
+        chatService.addConversationReference(convId)
+        try {
+            runTaskTurnInternal(session, promptText, shouldNotifyParent, convId)
+        } finally {
+            chatService.removeConversationReference(convId)
+        }
+    }
+
+    private suspend fun runTaskTurnInternal(
+        session: TaskSession,
+        promptText: String,
+        shouldNotifyParent: Boolean,
+        convId: Uuid,
+    ) {
+        val turnExecutor = taskTurnExecutorForTest
+        if (turnExecutor == null) {
+            runCatching { chatService.initializeConversation(convId, updateGlobalAssistant = false) }
+        }
         val baselineMessageCount = runCatching {
             getConversationById(convId)?.messageNodes?.size ?: 0
         }.getOrDefault(0)
         // P0-03: markBrowserHeadless runs without foreground UI popup while STILL enforcing
         // user approval policies (MANUAL / AUTO_REVIEW / CodeMode) — NEVER auto-approves!
-        HeadlessConversations.markBrowserHeadless(convId)
+        acquireTaskHeadlessToken(convId)
+        val pendingProgress = MutableStateFlow<Triple<Int, Long, Long>?>(null)
+        val heartbeatThrottle = HeartbeatThrottle(AgentRunDefaults.HEARTBEAT_INTERVAL_MS / 2)
+        val progressJob = scope.launch(Dispatchers.IO) {
+            pendingProgress.filterNotNull().conflate().collect { value ->
+                val (steps, tokensIn, tokensOut) = value
+                persistTaskProgressUpdate(
+                    taskSessionRepo = taskSessionRepo,
+                    agentRunRepo = agentRunRepo,
+                    conversationId = convId,
+                    ledgerId = ledgerIds[convId],
+                    heartbeatThrottle = heartbeatThrottle,
+                    steps = steps,
+                    tokensIn = tokensIn,
+                    tokensOut = tokensOut,
+                )
+                // Mark this snapshot consumed only if no newer progress arrived while the DB
+                // write was in flight; otherwise keep the newer value for the next iteration
+                // and/or the NonCancellable final flush.
+                pendingProgress.compareAndSet(value, null)
+            }
+        }
+        val heartbeatJob = scope.launch(Dispatchers.IO) {
+            runPeriodicHeartbeat(
+                intervalMs = AgentRunDefaults.HEARTBEAT_INTERVAL_MS,
+                ledgerIdProvider = { ledgerIds[convId] },
+                beat = { ledgerId -> runCatching { agentRunRepo.heartbeat(ledgerId) } },
+            )
+        }
         TaskExecutionRegistry.registerTaskLimits(
             conversationId = convId,
             maxSteps = 0, // No step cap
             onStepProgress = { steps, tokensIn, tokensOut ->
-                scope.launch(Dispatchers.IO) {
-                    runCatching { taskSessionRepo.updateProgress(convId, steps, tokensIn, tokensOut) }
-                }
+                pendingProgress.value = Triple(steps, tokensIn, tokensOut)
             },
         )
         try {
-            val sendDeferred = chatService.sendMessage(convId, listOf(UIMessagePart.Text(promptText)))
-            val sendResult: SendMessageResult? = runCatching { sendDeferred.await() }.getOrNull()
-            awaitGenerationAndApprovalsIdle(
-                generationJobFlow = chatService.getGenerationJobStateFlow(convId),
-                isPausedFlow = escalationCoordinator.isPausedFlow(convId),
-            )
+            val sendResult: SendMessageResult? = if (turnExecutor != null) {
+                turnExecutor(session)
+            } else {
+                val sendDeferred = chatService.sendMessage(convId, listOf(UIMessagePart.Text(promptText)))
+                val result = awaitTaskSendResult(sendDeferred)
+                awaitGenerationAndApprovalsIdle(
+                    generationJobFlow = chatService.getGenerationJobStateFlow(convId),
+                    isPausedFlow = escalationCoordinator.isPausedFlow(convId),
+                )
+                result
+            }
 
             val submittedReport = taskReports[convId]
             val persistedArtifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList())
@@ -1118,56 +1851,107 @@ class TaskSessionEngine internal constructor(
             }
 
             val guardedSummary = guardRunawaySummary(convId, rawSummary)
-
-            // The persisted terminal summary is authoritative for task_wait, even after restart.
-            taskSessionRepo.markFinished(convId, finalStatus, guardedSummary)
-            ledgerIds.remove(convId)?.let { ledgerId ->
-                val ledgerStatus = if (finalStatus == TaskSessionStatus.SUCCEEDED) {
-                    AgentRunStatus.succeeded
-                } else {
-                    AgentRunStatus.failed
-                }
-                agentRunRepo.markTerminal(
-                    id = ledgerId,
-                    status = ledgerStatus,
-                    lastError = if (finalStatus == TaskSessionStatus.FAILED) guardedSummary.take(400) else null,
-                )
-            }
-
             val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
-            if (shouldNotifyParent && !isTaskBeingAwaitedByParent(parentId, convId)) {
-                notifyParentCompletion(
-                    session = session,
-                    finalStatus = finalStatus,
-                    summary = guardedSummary,
-                    artifacts = finalArtifacts,
-                    suggestedMemories = suggestedMemories,
-                )
+
+            // Terminal writes, ledger sync, and parent notification are serialized with cancelTask
+            // under the per-task finalize mutex and run NonCancellable once the outcome is claimed.
+            // If cancellation was requested first, abort into the cancellation catch instead of
+            // ever emitting a success notification/ledger.
+            withContext(NonCancellable) {
+                finalizeMutexFor(convId).withLock {
+                    if (cancelRequestedTasks.contains(convId)) {
+                        throw CancellationException("Task cancelled before finalization")
+                    }
+                    // The persisted terminal summary is authoritative for task_wait, even after restart.
+                    taskSessionRepo.markFinished(convId, finalStatus, guardedSummary)
+                    ledgerIds.remove(convId)?.let { ledgerId ->
+                        val ledgerStatus = if (finalStatus == TaskSessionStatus.SUCCEEDED) {
+                            AgentRunStatus.succeeded
+                        } else {
+                            AgentRunStatus.failed
+                        }
+                        agentRunRepo.markTerminal(
+                            id = ledgerId,
+                            status = ledgerStatus,
+                            lastError = if (finalStatus == TaskSessionStatus.FAILED) guardedSummary.take(400) else null,
+                        )
+                    }
+
+                    if (shouldNotifyParent && !isTaskBeingAwaitedByParent(parentId, convId)) {
+                        notifyParentCompletion(
+                            session = session,
+                            finalStatus = finalStatus,
+                            summary = guardedSummary,
+                            artifacts = finalArtifacts,
+                            suggestedMemories = suggestedMemories,
+                        )
+                    }
+                }
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 escalationCoordinator.cancelAllForTask(convId, "cancelled")
-                val existing = runCatching { taskSessionRepo.getById(convId) }.getOrNull()
-                if (existing == null || !existing.status.isTerminal) {
-                    taskSessionRepo.markFinished(convId, TaskSessionStatus.CANCELLED, "Task cancelled.")
+                finalizeMutexFor(convId).withLock {
+                    val existing = runCatching { taskSessionRepo.getById(convId) }.getOrNull()
+                    val naturalTerminal = existing?.status?.let { it.isTerminal && it != TaskSessionStatus.CANCELLED } == true
+                    if (!naturalTerminal) {
+                        if (existing?.status != TaskSessionStatus.CANCELLED) {
+                            taskSessionRepo.markFinished(convId, TaskSessionStatus.CANCELLED, "Task cancelled.")
+                        }
+                        ledgerIds.remove(convId)?.let {
+                            agentRunRepo.markTerminal(it, AgentRunStatus.cancelled, "cancelled")
+                        }
+                    }
                 }
-                ledgerIds.remove(convId)?.let { agentRunRepo.markTerminal(it, AgentRunStatus.cancelled, "cancelled") }
             }
             throw ce
         } catch (t: Throwable) {
             logSafe { Log.w(ENGINE_TAG, "Task execution failed for $convId", t) }
             val errorText = "${t::class.simpleName}: ${t.message.orEmpty()}"
             withContext(NonCancellable) {
-                taskSessionRepo.markFinished(convId, TaskSessionStatus.FAILED, errorText)
-                ledgerIds.remove(convId)?.let { agentRunRepo.markTerminal(it, AgentRunStatus.failed, errorText) }
-                val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
-                if (shouldNotifyParent && !isTaskBeingAwaitedByParent(parentId, convId)) {
-                    notifyParentCompletion(
-                        session = session,
-                        finalStatus = TaskSessionStatus.FAILED,
-                        summary = errorText,
-                        artifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList()),
-                        suggestedMemories = emptyList(),
+                finalizeMutexFor(convId).withLock {
+                    if (cancelRequestedTasks.contains(convId)) {
+                        val existing = runCatching { taskSessionRepo.getById(convId) }.getOrNull()
+                        if (existing == null || !existing.status.isTerminal) {
+                            taskSessionRepo.markFinished(convId, TaskSessionStatus.CANCELLED, "Task cancelled.")
+                        }
+                        ledgerIds.remove(convId)?.let {
+                            agentRunRepo.markTerminal(it, AgentRunStatus.cancelled, "cancelled")
+                        }
+                    } else {
+                        taskSessionRepo.markFinished(convId, TaskSessionStatus.FAILED, errorText)
+                        ledgerIds.remove(convId)?.let {
+                            agentRunRepo.markTerminal(it, AgentRunStatus.failed, errorText)
+                        }
+                        val parentId = session.parentConversationId ?: MAIN_BOT_CONVERSATION_ID
+                        if (shouldNotifyParent && !isTaskBeingAwaitedByParent(parentId, convId)) {
+                            notifyParentCompletion(
+                                session = session,
+                                finalStatus = TaskSessionStatus.FAILED,
+                                summary = errorText,
+                                artifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList()),
+                                suggestedMemories = emptyList(),
+                            )
+                        }
+                    }
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { heartbeatJob.cancelAndJoin() }
+            }
+            // Serialize progress writes and persist the newest progress snapshot after the
+            // collector has stopped, so concurrent per-step DB writes can neither reorder nor
+            // overwrite progress with a stale value. MUST run inside NonCancellable: when the
+            // turn was cancelled, a plain cancelAndJoin() would immediately throw and leave the
+            // collector running while the final snapshot races it.
+            flushTaskProgressOnTurnEnd(progressJob, pendingProgress) { finalProgress ->
+                runCatching {
+                    taskSessionRepo.updateProgress(
+                        convId,
+                        finalProgress.first,
+                        finalProgress.second,
+                        finalProgress.third,
                     )
                 }
             }
@@ -1197,14 +1981,15 @@ class TaskSessionEngine internal constructor(
             runCatching {
                 // Serialize delivery, preserve explicit Telegram routing target (null => phone-local),
                 // bind exact artifact IDs for this delivery, and NEVER interrupt an active user turn.
-                chatService.enqueueTaskEvent(
-                    conversationId = parentId,
-                    text = eventMessage,
-                    origin = ChatService.TurnOrigin.TASK,
-                    telegramChatId = deliveryTarget?.first,
-                    replyToMessageId = deliveryTarget?.second,
-                    sourceTaskId = session.conversationId,
-                    deliveredArtifactIds = artifacts.map { it.id }.toSet(),
+                enqueueParentTaskEvent(
+                    TaskParentEventEnqueueRequest(
+                        conversationId = parentId,
+                        text = eventMessage,
+                        telegramChatId = deliveryTarget?.first,
+                        replyToMessageId = deliveryTarget?.second,
+                        sourceTaskId = session.conversationId,
+                        deliveredArtifactIds = artifacts.map { it.id }.toSet(),
+                    )
                 )
             }.onFailure { err ->
                 logSafe { Log.w(ENGINE_TAG, "Failed to notify parent $parentId of task ${session.conversationId}", err) }
@@ -1233,30 +2018,91 @@ class TaskSessionEngine internal constructor(
                 appendLine("建议默认项：$it")
             }
             appendLine()
-            append(
-                "如果你能根据长期笔记或近期上下文直接确认答案，请调用 " +
-                    "`task_answer(task_id=\"$taskConversationId\", escalation_id=\"${escalation.id}\", answer=\"...\")` 立即恢复任务；" +
-                    "否则请简明转问用户或等待用户在卡片上回复。"
-            )
+            if (escalation.canParentAnswer) {
+                append(
+                    "如果你能根据长期笔记或近期上下文直接确认答案，请调用 " +
+                        "`task_answer(task_id=\"$taskConversationId\", escalation_id=\"${escalation.id}\", answer=\"...\")` 立即恢复任务；" +
+                        "否则请简明转问用户或等待用户在卡片上回复。"
+                )
+            } else {
+                append(
+                    "该澄清要求用户本人直接确认（can_parent_answer=false），主 Bot 不能代为回答；" +
+                        "请告知用户点击任务卡片或通过 `task_steer` 提供答案，子任务会保持挂起等待。"
+                )
+            }
         }
+        enqueueTaskEventToParent(
+            parentConversationId = parentConversationId,
+            taskConversationId = taskConversationId,
+            prompt = prompt,
+        )
+    }
+
+    private suspend fun notifyParentCapabilityRequest(
+        parentConversationId: Uuid,
+        taskConversationId: Uuid,
+        taskTitle: String,
+        escalation: PendingTaskEscalation,
+    ) {
+        if (isHeadlessSafe(parentConversationId)) return
+        val packLabel = escalation.requestedPack?.wire ?: "unknown"
+        val prompt = buildString {
+            appendLine("[系统事件 · 子任务申请能力授权]")
+            appendLine("任务：$taskTitle（ID: $taskConversationId）")
+            appendLine("申请能力包：$packLabel")
+            if (escalation.blockingReason.isNotBlank()) appendLine("原因：${escalation.blockingReason}")
+            escalation.targetScope?.takeIf { it.isNotBlank() }?.let { appendLine("作用范围：$it") }
+            appendLine()
+            append("子任务已挂起，等待用户在任务卡片或 Telegram 审批卡片上授权/拒绝。Main Bot 无法代替用户授权。")
+        }
+        enqueueTaskEventToParent(
+            parentConversationId = parentConversationId,
+            taskConversationId = taskConversationId,
+            prompt = prompt,
+        )
+    }
+
+    private suspend fun enqueueTaskEventToParent(
+        parentConversationId: Uuid,
+        taskConversationId: Uuid,
+        prompt: String,
+    ) {
         val deliveryTarget = deliveryTargetsByTask[taskConversationId]
         val mutex = parentDeliveryMutexes.computeIfAbsent(parentConversationId) { Mutex() }
         mutex.withLock {
             runCatching {
-                if (escalationCoordinator.getPending(taskConversationId)?.id == escalation.id) {
-                    chatService.enqueueTaskEvent(
-                        conversationId = parentConversationId,
-                        text = prompt,
-                        origin = ChatService.TurnOrigin.TASK,
-                        telegramChatId = deliveryTarget?.first,
-                        replyToMessageId = deliveryTarget?.second,
-                        sourceTaskId = taskConversationId,
+                if (escalationCoordinator.getPending(taskConversationId) != null) {
+                    enqueueParentTaskEvent(
+                        TaskParentEventEnqueueRequest(
+                            conversationId = parentConversationId,
+                            text = prompt,
+                            telegramChatId = deliveryTarget?.first,
+                            replyToMessageId = deliveryTarget?.second,
+                            sourceTaskId = taskConversationId,
+                        )
                     )
                 }
             }.onFailure { err ->
-                logSafe { Log.w(ENGINE_TAG, "Failed to route clarification request to parent $parentConversationId", err) }
+                logSafe { Log.w(ENGINE_TAG, "Failed to route task event to parent $parentConversationId", err) }
             }
         }
+    }
+
+    private fun enqueueParentTaskEvent(request: TaskParentEventEnqueueRequest) {
+        val testSink = parentEventEnqueuerForTest
+        if (testSink != null) {
+            testSink(request)
+            return
+        }
+        chatService.enqueueTaskEvent(
+            conversationId = request.conversationId,
+            text = request.text,
+            origin = ChatService.TurnOrigin.TASK,
+            telegramChatId = request.telegramChatId,
+            replyToMessageId = request.replyToMessageId,
+            sourceTaskId = request.sourceTaskId,
+            deliveredArtifactIds = request.deliveredArtifactIds,
+        )
     }
 
     private suspend fun harvestFinalText(conversationId: Uuid, minNodeExclusive: Int = 0): String = runCatching {
@@ -1284,6 +2130,10 @@ class TaskSessionEngine internal constructor(
     }.getOrDefault("")
 
     private fun isHeadlessSafe(conversationId: Uuid): Boolean =
+        shouldSuppressTaskParentEvent(conversationId)
+
+    /** Recursion guard keeps the broader browser-headless definition (any headless parent). */
+    private fun isHeadlessDispatchParent(conversationId: Uuid): Boolean =
         runCatching { HeadlessConversations.isHeadless(conversationId) }.getOrDefault(false)
 
     companion object {
@@ -1324,7 +2174,7 @@ class TaskSessionEngine internal constructor(
 
             val savedPath = runCatching {
                 val baseDir = outputDir ?: runCatching {
-                    File(AgentWorkspace.rootPath(), "task-reports")
+                    AgentWorkspace.taskReportsDir()
                 }.getOrElse {
                     File(System.getProperty("java.io.tmpdir"), "rikkahub-task-reports")
                 }
@@ -1390,6 +2240,69 @@ class TaskSessionEngine internal constructor(
         }.trimEnd()
     }
 }
+
+/**
+ * Awaits the send-message handle while preserving coroutine cancellation semantics: a
+ * non-cancellation failure maps to `null` (existing best-effort handling), but
+ * [CancellationException] must propagate so cancelling a task cannot fall through to the
+ * terminal-success harvesting path.
+ */
+internal suspend fun awaitTaskSendResult(deferred: Deferred<SendMessageResult>): SendMessageResult? =
+    try {
+        deferred.await()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        logSafe { Log.w(ENGINE_TAG, "Task sendMessage failed before completion", t) }
+        null
+    }
+
+/**
+ * Persists one conflated task progress update while refreshing the linked agent_runs heartbeat
+ * at a bounded rate. Failures are best-effort so a ledger hiccup never aborts the task turn.
+ */
+internal suspend fun persistTaskProgressUpdate(
+    taskSessionRepo: TaskSessionRepository,
+    agentRunRepo: AgentRunRepository,
+    conversationId: Uuid,
+    ledgerId: String?,
+    heartbeatThrottle: HeartbeatThrottle,
+    steps: Int,
+    tokensIn: Long,
+    tokensOut: Long,
+) {
+    if (heartbeatThrottle.shouldBeat() && ledgerId != null) {
+        runCatching { agentRunRepo.heartbeat(ledgerId) }
+    }
+    runCatching { taskSessionRepo.updateProgress(conversationId, steps, tokensIn, tokensOut) }
+}
+
+/**
+ * Cancels the progress collector and awaits its termination inside [NonCancellable] before
+ * writing the final snapshot. Without NonCancellable, a cancelled caller's `cancelAndJoin()`
+ * throws immediately and the final write races an in-flight stale collector write.
+ */
+internal suspend fun flushTaskProgressOnTurnEnd(
+    progressJob: Job,
+    pendingProgress: StateFlow<Triple<Int, Long, Long>?>,
+    persistFinal: suspend (Triple<Int, Long, Long>) -> Unit,
+) {
+    withContext(NonCancellable) {
+        runCatching { progressJob.cancelAndJoin() }
+        pendingProgress.value?.let { finalProgress ->
+            runCatching { persistFinal(finalProgress) }
+        }
+    }
+}
+
+/**
+ * Parent-session events (task completion/clarification/capability) are suppressed only for
+ * truly no-UI headless sessions (`mark()` / auto-approve). Browser-headless tokens (Telegram or
+ * browser routing on a shared MAIN_BOT) still have an approval/chat channel and MUST receive
+ * parent events through the normal queue.
+ */
+internal fun shouldSuppressTaskParentEvent(conversationId: Uuid): Boolean =
+    runCatching { HeadlessConversations.shouldAutoApprove(conversationId) }.getOrDefault(false)
 
 private inline fun logSafe(block: () -> Unit) {
     runCatching { block() }

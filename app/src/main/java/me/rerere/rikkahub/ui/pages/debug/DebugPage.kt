@@ -76,7 +76,7 @@ fun DebugPage(vm: DebugVM = koinViewModel()) {
             )
         }
     ) { contentPadding ->
-        val state = rememberPagerState { 3 }
+        val state = rememberPagerState { 2 }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -107,17 +107,6 @@ fun DebugPage(vm: DebugVM = koinViewModel()) {
                         Text("Colors")
                     }
                 )
-                Tab(
-                    selected = state.currentPage == 2,
-                    onClick = {
-                        scope.launch {
-                            state.animateScrollToPage(2)
-                        }
-                    },
-                    text = {
-                        Text("Logging")
-                    }
-                )
             }
             HorizontalPager(
                 state = state,
@@ -128,7 +117,6 @@ fun DebugPage(vm: DebugVM = koinViewModel()) {
                 when (page) {
                     0 -> MainPage(vm)
                     1 -> ColorsPage()
-                    2 -> Box {}
                 }
             }
         }
@@ -195,7 +183,9 @@ private fun MainPage(vm: DebugVM) {
             onClick = {
                 vm.updateSettings { latest ->
                     latest.copy(
-                        chatModelId = Uuid.random()
+                        chatModelId = Uuid.NIL,
+                        fastModelId = Uuid.NIL,
+                        deepModelId = null,
                     )
                 }
             }

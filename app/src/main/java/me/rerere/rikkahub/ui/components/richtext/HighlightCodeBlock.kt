@@ -72,8 +72,11 @@ import me.rerere.hugeicons.stroke.Eye
 import me.rerere.hugeicons.stroke.View
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.ui.components.webview.WEB_VIEW_BASE_URL
 import me.rerere.rikkahub.ui.components.webview.WebView
 import me.rerere.rikkahub.ui.components.webview.WebViewContentCache
+import me.rerere.rikkahub.ui.components.webview.SandboxWebViewFlags
+import me.rerere.rikkahub.ui.components.webview.previewWebViewSandboxFlags
 import me.rerere.rikkahub.ui.components.webview.rememberWebViewState
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalSettings
@@ -524,10 +527,17 @@ private fun CodeBlockPreview(
     language: String,
     modifier: Modifier = Modifier,
 ) {
+    val previewHtml = remember(code, language) {
+        buildCodePreviewHtml(code = code, language = language)
+    }
+    val sandbox = remember(language) {
+        codePreviewSandboxFlags(language)
+    }
     val state = rememberWebViewState(
-        data = buildCodePreviewHtml(code = code, language = language),
-        baseUrl = "https://rikkahub.local",
+        data = previewHtml,
+        baseUrl = WEB_VIEW_BASE_URL,
         mimeType = "text/html",
+        sandbox = sandbox,
         settings = {
             builtInZoomControls = true
             displayZoomControls = false
@@ -542,12 +552,42 @@ private fun CodeBlockPreview(
     )
 }
 
-private fun buildCodePreviewHtml(code: String, language: String): String {
+internal fun codePreviewSandboxFlags(language: String): SandboxWebViewFlags =
+    previewWebViewSandboxFlags(javaScriptEnabled = language.lowercase() == "html")
+
+private const val CODE_PREVIEW_HTML_CSP =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+        "img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; " +
+        "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+private const val CODE_PREVIEW_SVG_CSP =
+    "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; " +
+        "img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; " +
+        "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+private val HTML_HEAD_OPEN_REGEX = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+private val HTML_OPEN_REGEX = Regex("<html(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+
+internal fun buildCodePreviewHtml(code: String, language: String): String {
     return if (language == "svg") {
-        """<!DOCTYPE html><html><body style="margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;">$code</body></html>"""
+        """<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="$CODE_PREVIEW_SVG_CSP"></head><body style="margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;">$code</body></html>"""
     } else {
-        code
+        val cspMeta = """<meta http-equiv="Content-Security-Policy" content="$CODE_PREVIEW_HTML_CSP">"""
+        when {
+            HTML_HEAD_OPEN_REGEX.containsMatchIn(code) ->
+                insertAfterFirstMatch(HTML_HEAD_OPEN_REGEX, code, cspMeta)
+            HTML_OPEN_REGEX.containsMatchIn(code) ->
+                insertAfterFirstMatch(HTML_OPEN_REGEX, code, "<head>$cspMeta</head>")
+            else ->
+                """<!DOCTYPE html><html><head><meta charset="utf-8">$cspMeta</head><body>$code</body></html>"""
+        }
     }
+}
+
+private fun insertAfterFirstMatch(regex: Regex, input: String, insertion: String): String {
+    val match = regex.find(input) ?: return input
+    val end = match.range.last + 1
+    return input.substring(0, end) + insertion + input.substring(end)
 }
 
 class HighlightCodeVisualTransformation(

@@ -25,7 +25,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
@@ -35,9 +35,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.locallm.AcceleratorProbe
 import me.rerere.locallm.BuildConfig
+import me.rerere.locallm.MemoryGuard
+import me.rerere.locallm.ModelInstall
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.concurrent.CancellationException
+import java.io.OutputStream
 import java.util.concurrent.TimeUnit
 
 /** Role labels used in [Turn] signatures. Kept as plain strings so [turnSignature] is a
@@ -84,6 +86,9 @@ sealed interface StreamEvent {
      *  `MessageCallback` uses. Downstream computes deltas itself. */
     data class Delta(val cumulative: String) : StreamEvent
 
+    /** Cumulative content of the model's `thought` channel (reasoning / thinking). */
+    data class Thinking(val cumulative: String) : StreamEvent
+
     /** Tool calls the model emitted this turn, in the order the model produced them. */
     data class ToolCalls(val calls: List<RuntimeToolCall>) : StreamEvent
 }
@@ -104,7 +109,7 @@ sealed interface TurnPlan {
  * Thrown when a `.litertlm` model file is structurally broken in a way that retrying
  * with a different accelerator won't fix (e.g. corrupt tokenizer data, invalid magic
  * number, schema mismatch). Callers should treat [modelPath] as permanently unloadable,
- * delete the file from disk, and remove it from the provider's models list.
+ * report the load failure without deleting the model or its configuration.
  */
 class LiteRtModelCorruptException(
     val modelPath: String,
@@ -134,6 +139,102 @@ class LiteRtVisionUnavailableException(
     "LiteRT vision encoder failed to initialise on this device's GPU: ${cause.message}",
     cause,
 )
+
+internal enum class EngineReusePlan {
+    REUSE_WARM_CONVERSATION,
+    RECREATE_CONVERSATION,
+    COLD_LOAD,
+}
+
+/**
+ * Pure reuse decision used by [LiteRtRuntime.ensureLoaded]. Keeping this separate makes the
+ * MemoryGuard ordering testable: only [EngineReusePlan.COLD_LOAD] allocates a new native
+ * engine; warm reuse and conversation-only rebuilds keep the existing engine.
+ */
+internal fun planEngineReuse(
+    hasLoadedModel: Boolean,
+    engineKeyMatches: Boolean,
+    conversationKeyMatches: Boolean,
+): EngineReusePlan = when {
+    hasLoadedModel && engineKeyMatches && conversationKeyMatches -> EngineReusePlan.REUSE_WARM_CONVERSATION
+    hasLoadedModel && engineKeyMatches -> EngineReusePlan.RECREATE_CONVERSATION
+    else -> EngineReusePlan.COLD_LOAD
+}
+
+/**
+ * Applies [MemoryGuard] only to cold loads. Loading a model consumes memory, so after the
+ * first load the device's remaining available RAM often falls below the guard threshold;
+ * re-checking it on warm reuse (or a conversation-only rebuild on the same engine) would
+ * falsely refuse to continue an already-loaded conversation.
+ */
+internal fun memoryDecisionForLoad(
+    plan: EngineReusePlan,
+    modelFileBytes: Long,
+    availMemBytes: Long,
+): MemoryGuard.Decision =
+    if (plan == EngineReusePlan.COLD_LOAD) {
+        MemoryGuard.decide(modelFileBytes, availMemBytes)
+    } else {
+        MemoryGuard.Decision.Ok
+    }
+
+/**
+ * Small seam over the LiteRT-LM SDK's final [Engine]/[Conversation] classes. The runtime's
+ * load / swap / rebuild state machine stays in Kotlin, so wrapping only the native handle
+ * operations lets JVM unit tests exercise failure and rollback paths without loading the
+ * native library.
+ */
+internal interface LiteRtNativeSdk {
+    fun supportsSpeculativeDecoding(modelPath: String): Boolean
+    fun createEngine(config: EngineConfig): LiteRtEngineHandle
+}
+
+internal interface LiteRtEngineHandle {
+    fun initialize()
+    fun createConversation(config: ConversationConfig): LiteRtConversationHandle
+    fun close()
+}
+
+internal interface LiteRtConversationHandle {
+    fun sendMessageAsync(
+        contents: Contents,
+        callback: MessageCallback,
+        extra: Map<String, Any>,
+    )
+
+    fun cancelProcess()
+    fun close()
+}
+
+private object RealLiteRtSdk : LiteRtNativeSdk {
+    override fun supportsSpeculativeDecoding(modelPath: String): Boolean =
+        Capabilities(modelPath).use { it.hasSpeculativeDecodingSupport() }
+
+    override fun createEngine(config: EngineConfig): LiteRtEngineHandle =
+        SdkLiteRtEngine(Engine(config))
+}
+
+private class SdkLiteRtEngine(private val engine: Engine) : LiteRtEngineHandle {
+    override fun initialize() = engine.initialize()
+    override fun createConversation(config: ConversationConfig): LiteRtConversationHandle =
+        SdkLiteRtConversation(engine.createConversation(config))
+    override fun close() = engine.close()
+}
+
+private class SdkLiteRtConversation(
+    private val conversation: Conversation,
+) : LiteRtConversationHandle {
+    override fun sendMessageAsync(
+        contents: Contents,
+        callback: MessageCallback,
+        extra: Map<String, Any>,
+    ) {
+        conversation.sendMessageAsync(contents, callback, extra)
+    }
+
+    override fun cancelProcess() = conversation.cancelProcess()
+    override fun close() = conversation.close()
+}
 
 /**
  * Wraps Google's LiteRT-LM runtime (`com.google.ai.edge.litertlm:litertlm-android`, version
@@ -175,9 +276,31 @@ class LiteRtVisionUnavailableException(
  * A single [mutex] serialises all access. The mutex is held for the full duration of each
  * inference, so [LoadedModel.processed] is only ever touched by one coroutine at a time.
  */
-class LiteRtRuntime(private val context: Context) {
+class LiteRtRuntime private constructor(
+    private val context: Context?,
+    private val sdk: LiteRtNativeSdk,
+    private val availableMemoryBytes: () -> Long,
+) {
+    constructor(context: Context) : this(
+        context = context,
+        sdk = RealLiteRtSdk,
+        availableMemoryBytes = { MemoryGuard.availableMemoryBytes(context.applicationContext) },
+    )
+
+    /** JVM-test seam; fake SDK implementations must not require Android framework state. */
+    internal constructor(
+        sdk: LiteRtNativeSdk,
+        availableMemoryBytes: () -> Long,
+    ) : this(context = null, sdk = sdk, availableMemoryBytes = availableMemoryBytes)
+
+    private fun requireContext(): Context =
+        context ?: error("LiteRtRuntime Android Context is unavailable")
 
     private val mutex = Mutex()
+    /** Serialises conversation/engine pointer access and native cancel/close calls so
+     *  stop() cannot race closeIfLoaded()/idle teardown (without blocking on the long mutex). */
+    private val conversationGuard = Any()
+    @Volatile
     private var loaded: LoadedModel? = null
 
     /**
@@ -200,27 +323,24 @@ class LiteRtRuntime(private val context: Context) {
     // instead of leaving it blacklisted forever.
 
     private val crashMarkers by lazy {
-        context.getSharedPreferences("litert_accel_crash", Context.MODE_PRIVATE)
+        requireContext().getSharedPreferences("litert_accel_crash", Context.MODE_PRIVATE)
     }
-
-    /** Key of the marker currently on disk, so repeat turns skip a redundant write. */
-    @Volatile private var armedMarkerKey: String? = null
 
     private fun crashMarkerKey(modelPath: String, accel: String): String =
         "${BuildConfig.LITERTLM_SDK_VERSION}|$accel|${File(modelPath).name}"
 
-    private fun armCrashMarker(modelPath: String, accel: String) {
-        if (accel == "CPU") return
+    private fun armCrashMarker(modelPath: String, accel: String): String? {
+        if (accel == "CPU") return null
         val key = crashMarkerKey(modelPath, accel)
-        if (armedMarkerKey == key) return
         // commit(), not apply(): a native fault can easily beat an async write to disk.
         crashMarkers.edit().putBoolean(key, true).commit()
-        armedMarkerKey = key
+        return key
     }
 
-    private fun disarmCrashMarker() {
-        val key = armedMarkerKey ?: return
-        armedMarkerKey = null
+    /** Removes exactly [key]; never clears an unrelated (e.g. prior-process GPU) marker
+     *  when the current engine is a CPU fallback. */
+    private fun disarmCrashMarker(key: String?) {
+        if (key == null) return
         crashMarkers.edit().remove(key).commit()
     }
 
@@ -295,17 +415,20 @@ class LiteRtRuntime(private val context: Context) {
         idleTeardownJob = idleScope.launch {
             kotlinx.coroutines.delay(delay)
             mutex.withLock {
-                val current = loaded ?: return@withLock
-                val sinceLastUseMs = android.os.SystemClock.elapsedRealtime() - current.lastUseAtMs
-                if (sinceLastUseMs >= delay) {
-                    android.util.Log.i(
-                        "LiteRtRuntime",
-                        "armIdleTeardown: idle ${sinceLastUseMs}ms >= ${delay}ms; closing engine",
-                    )
-                    try { current.conversation.close() } catch (_: Throwable) {}
-                    try { current.engine.close() } catch (_: Throwable) {}
-                    loaded = null
-                    lastTelemetry = null
+                synchronized(conversationGuard) {
+                    val current = loaded ?: return@withLock
+                    val sinceLastUseMs = android.os.SystemClock.elapsedRealtime() - current.lastUseAtMs
+                    if (sinceLastUseMs >= delay) {
+                        android.util.Log.i(
+                            "LiteRtRuntime",
+                            "armIdleTeardown: idle ${sinceLastUseMs}ms >= ${delay}ms; closing engine",
+                        )
+                        disarmCrashMarker(current.armedCrashMarkerKey)
+                        try { current.conversation.close() } catch (_: Throwable) {}
+                        try { current.engine.close() } catch (_: Throwable) {}
+                        loaded = null
+                        lastTelemetry = null
+                    }
                 }
             }
         }
@@ -339,6 +462,9 @@ class LiteRtRuntime(private val context: Context) {
         val topK: Int,
         val topP: Double,
         val temperature: Double,
+        /** Stable fingerprint of the declared tool names + schemas. Changing tools must
+         *  rebuild the Conversation (otherwise the warm conversation keeps stale schema). */
+        val toolsFingerprint: String,
     )
 
     /** Everything needed to (re)build a [Conversation] for the cold path without re-deriving
@@ -356,8 +482,8 @@ class LiteRtRuntime(private val context: Context) {
         val engineKey: EngineKey,
         var conversationKey: ConversationKey,
         var conversationSpec: ConversationSpec,
-        val engine: Engine,
-        var conversation: Conversation,
+        val engine: LiteRtEngineHandle,
+        var conversation: LiteRtConversationHandle,
         /** Captured from `Capabilities.hasSpeculativeDecodingSupport()` at engine build
          *  time. Persisted so we can surface it on warm-reuse paths too. */
         val fileSupportsSpeculativeDecoding: Boolean,
@@ -371,6 +497,14 @@ class LiteRtRuntime(private val context: Context) {
         /** Monotonic timestamp of the last [streamTurns] invocation. The idle-teardown
          *  watchdog ([armIdleTeardown]) uses this to decide whether to close the engine. */
         @Volatile var lastUseAtMs: Long = android.os.SystemClock.elapsedRealtime(),
+        /** Crash marker key owned by this engine instance (null for CPU engines). */
+        var armedCrashMarkerKey: String? = null,
+        /** Identifies the currently active callback generation; stale native callbacks
+         *  from a cancelled turn must not mutate processed state or close a newer turn. */
+        var activeTurnToken: Any? = null,
+        /** Set when a cancelled native generation did not confirm completion before the
+         *  bounded wait; the next turn recreates the Conversation before reuse. */
+        var needsColdRecreate: Boolean = false,
     )
 
     /**
@@ -392,7 +526,6 @@ class LiteRtRuntime(private val context: Context) {
             msg.contains("Invalid magic number", ignoreCase = true) ||
             msg.contains("Failed to decompress", ignoreCase = true) ||
             msg.contains("No KV cache inputs found", ignoreCase = true) ||
-            msg.contains("FAILED_PRECONDITION", ignoreCase = true) ||
             (msg.contains("INVALID_ARGUMENT", ignoreCase = true) &&
                 (msg.contains("tokenizer", ignoreCase = true) ||
                  msg.contains("Section not found", ignoreCase = true) ||
@@ -407,7 +540,7 @@ class LiteRtRuntime(private val context: Context) {
      * Gallery's `LlmChatModelHelper.kt`: both labels share the QNN delegate loader path.
      */
     private fun acceleratorToBackend(accel: String): Backend = when (accel) {
-        "QNN", "NPU", "TPU" -> Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+        "QNN", "NPU", "TPU" -> Backend.NPU(nativeLibraryDir = requireContext().applicationInfo.nativeLibraryDir)
         "GPU" -> Backend.GPU()
         else -> Backend.CPU()
     }
@@ -440,17 +573,29 @@ class LiteRtRuntime(private val context: Context) {
         visionAccelerator: String = "gpu",
         systemInstructionText: String? = null,
         tools: List<ToolProvider> = emptyList(),
+        toolsFingerprint: String = "",
         constrainedDecoding: Boolean = false,
         topK: Int = 64,
         topP: Double = 0.95,
         temperature: Double = 1.0,
     ): LoadOutcome = mutex.withLock {
+        if (maxNumTokens <= 0) {
+            throw IllegalArgumentException("maxNumTokens must be positive (got $maxNumTokens)")
+        }
+        val modelFile = File(modelPath)
+        if (!modelFile.exists() || !modelFile.isFile) {
+            throw IllegalStateException("Model file is not present: $modelPath")
+        }
+        val modelBytes = modelFile.length()
+        if (modelBytes <= 0L) {
+            throw IllegalStateException("Model file is empty: $modelPath")
+        }
         // Use in-session fallback if a prior GPU→CPU retry already succeeded this session.
         // forceCpu wins over a non-null preferredAccel.
         val requestedAccel = if (forceCpu) "CPU"
         else sessionFallbackAccelerator
             ?: preferredAccel
-            ?: AcceleratorProbe.probeLiteRt(context)
+            ?: AcceleratorProbe.probeLiteRt(requireContext())
         // A prior run on this accelerator took the process down mid-inference. There is no
         // safe way to retry it, so stay on CPU until the SDK version changes.
         val accel = if (crashedPreviously(modelPath, requestedAccel)) {
@@ -467,7 +612,7 @@ class LiteRtRuntime(private val context: Context) {
 
         // Probe the file for speculative-decoding support BEFORE building the engine.
         val supportsSpeculativeDecoding = try {
-            Capabilities(modelPath).use { it.hasSpeculativeDecodingSupport() }
+            sdk.supportsSpeculativeDecoding(modelPath)
         } catch (_: Throwable) {
             false
         }
@@ -490,6 +635,7 @@ class LiteRtRuntime(private val context: Context) {
             topK = topK,
             topP = topP,
             temperature = temperature,
+            toolsFingerprint = toolsFingerprint,
         )
         val desiredConversationSpec = ConversationSpec(
             systemInstruction = systemInstruction,
@@ -501,51 +647,78 @@ class LiteRtRuntime(private val context: Context) {
         )
 
         val current = loaded
-        if (current != null && current.engineKey == desiredEngineKey) {
-            if (current.conversationKey == desiredConversationKey) {
+        val reusePlan = planEngineReuse(
+            hasLoadedModel = current != null,
+            engineKeyMatches = current != null && current.engineKey == desiredEngineKey,
+            conversationKeyMatches = current != null && current.conversationKey == desiredConversationKey,
+        )
+        if (reusePlan != EngineReusePlan.COLD_LOAD) {
+            val reused = requireNotNull(current)
+            if (reusePlan == EngineReusePlan.REUSE_WARM_CONVERSATION) {
                 // Full reuse — Engine AND Conversation kept. The KV cache (and therefore
                 // [processed]) is left intact so the next streamTurns can warm-continue.
                 return@withLock LoadOutcome(
                     accelerator = accel,
-                    visionEnabled = current.engineKey.supportImage,
+                    visionEnabled = reused.engineKey.supportImage,
                     visionFellBackToTextOnly = false,
-                    fileSupportsSpeculativeDecoding = current.fileSupportsSpeculativeDecoding,
-                    speculativeDecodingEngaged = current.speculativeDecodingEngaged,
+                    fileSupportsSpeculativeDecoding = reused.fileSupportsSpeculativeDecoding,
+                    speculativeDecodingEngaged = reused.speculativeDecodingEngaged,
                 )
             }
             // Engine kept, Conversation config changed — recreate just the Conversation.
-            // The KV cache is gone, so [processed] must be cleared.
-            try { current.conversation.close() } catch (_: Throwable) {}
-            current.conversation = createConversationWithFlags(
-                engine = current.engine,
-                backend = acceleratorToBackend(current.engineKey.accelerator),
-                spec = desiredConversationSpec,
-            )
-            current.conversationKey = desiredConversationKey
-            current.conversationSpec = desiredConversationSpec
-            current.processed.clear()
+            // Prepare the replacement BEFORE closing the current conversation: if creation
+            // fails, the old conversation stays alive and the unchanged key makes the next
+            // ensureLoaded retry the rebuild instead of leaving a closed handle installed.
+            // The KV cache is gone after a successful swap, so [processed] is cleared then.
+            synchronized(conversationGuard) {
+                val replacement = createConversationWithFlags(
+                    engine = reused.engine,
+                    backend = acceleratorToBackend(reused.engineKey.accelerator),
+                    spec = desiredConversationSpec,
+                )
+                val previous = reused.conversation
+                reused.conversation = replacement
+                reused.conversationKey = desiredConversationKey
+                reused.conversationSpec = desiredConversationSpec
+                reused.processed.clear()
+                reused.needsColdRecreate = false
+                try { previous.close() } catch (_: Throwable) {}
+            }
             return@withLock LoadOutcome(
                 accelerator = accel,
-                visionEnabled = current.engineKey.supportImage,
+                visionEnabled = reused.engineKey.supportImage,
                 visionFellBackToTextOnly = false,
-                fileSupportsSpeculativeDecoding = current.fileSupportsSpeculativeDecoding,
-                speculativeDecodingEngaged = current.speculativeDecodingEngaged,
+                fileSupportsSpeculativeDecoding = reused.fileSupportsSpeculativeDecoding,
+                speculativeDecodingEngaged = reused.speculativeDecodingEngaged,
             )
         }
 
-        // Engine swap path: tear down any prior Engine + Conversation.
-        try { current?.conversation?.close() } catch (_: Throwable) {}
-        try { current?.engine?.close() } catch (_: Throwable) {}
-        loaded = null
+        // Cold load only: MemoryGuard gates allocating a new engine. Warm reuse above is
+        // deliberately never blocked by RAM consumed by the already-loaded model. Checked
+        // before tearing down any prior engine so a refused switch keeps it warm.
+        val memory = memoryDecisionForLoad(
+            plan = reusePlan,
+            modelFileBytes = modelBytes,
+            availMemBytes = availableMemoryBytes(),
+        )
+        if (memory is MemoryGuard.Decision.TooLarge) {
+            throw IllegalStateException(
+                "This model needs about ${memory.requiredFreeBytes / 1_000_000}MB free " +
+                    "but only ${memory.availMemBytes / 1_000_000}MB is available. " +
+                    "Close other apps or pick a smaller model."
+            )
+        }
 
+        // Engine swap path: prepare the replacement Engine + Conversation BEFORE tearing
+        // down any prior pair, mirroring LlamaCppRuntime.load. A failed switch therefore
+        // keeps the previously loaded model warm and usable instead of leaving the runtime
+        // unloaded. MemoryGuard above already accounts for holding both pairs until swap.
         // Try the preferred accelerator first; fall back to CPU if it isn't already CPU.
-        // Arm the durable marker first: engine init is one of the two places a broken GPU
-        // delegate can fault, and a fault here leaves nothing for the runCatching to see.
-        armCrashMarker(modelPath, accel)
         val firstAttempt = runCatching {
             tryLoadWithBackend(desiredEngineKey, accel, desiredConversationSpec)
         }
         val loadResult = firstAttempt.getOrElse { firstError ->
+            if (firstError is kotlinx.coroutines.CancellationException) throw firstError
             val classified = classifyEngineError(modelPath, firstError)
             // Vision executor failed (typically Adreno 7xx + OEM linker namespace blocking
             // libvndksupport.so → OpenCL discovery fails → OpenGL fallback hits the 0.11
@@ -570,16 +743,19 @@ class LiteRtRuntime(private val context: Context) {
                     }
                 } catch (retryError: Throwable) {
                     // Text-only retry ALSO failed → the model just won't load on this
-                    // device. Surface the original vision-unavailable error so the
-                    // user message names the right root cause.
-                    throw classifyEngineError(
+                    // device. Surface a typed vision-unavailable error carrying BOTH the
+                    // original vision failure and the retry failure.
+                    val typed = LiteRtVisionUnavailableException(
                         modelPath,
                         RuntimeException(
                             "LiteRT engine could not load this model even with vision " +
-                                "disabled. Underlying: ${retryError.message}",
+                                "disabled. Underlying: ${retryError.message}; " +
+                                "original vision error: ${firstError.message}",
                             retryError,
-                        )
+                        ),
                     )
+                    runCatching { typed.addSuppressed(firstError) }
+                    throw typed
                 }
             } else if (accel == "CPU") {
                 throw classifyEngineError(
@@ -621,14 +797,17 @@ class LiteRtRuntime(private val context: Context) {
                         try {
                             tryLoadWithBackend(textOnlyCpuKey, "CPU", desiredConversationSpec)
                         } catch (lastError: Throwable) {
-                            throw classifyEngineError(
+                            val typed = LiteRtVisionUnavailableException(
                                 modelPath,
                                 RuntimeException(
                                     "LiteRT engine could not load this model on this device " +
-                                        "even with vision disabled. Underlying: ${lastError.message}",
+                                        "even with vision disabled. Underlying: ${lastError.message}; " +
+                                        "original vision error: ${cpuError.message}",
                                     lastError,
-                                )
+                                ),
                             )
+                            runCatching { typed.addSuppressed(cpuError) }
+                            throw typed
                         }
                     } else {
                         throw classifyEngineError(
@@ -652,18 +831,32 @@ class LiteRtRuntime(private val context: Context) {
             sessionFallbackAccelerator = loadResult.accelerator
         }
 
-        loaded = LoadedModel(
-            engineKey = desiredEngineKey.copy(
-                accelerator = loadResult.accelerator,
-                supportImage = loadResult.supportImage,
-            ),
-            conversationKey = desiredConversationKey,
-            conversationSpec = desiredConversationSpec,
-            engine = loadResult.engine,
-            conversation = loadResult.conversation,
-            fileSupportsSpeculativeDecoding = supportsSpeculativeDecoding,
-            speculativeDecodingEngaged = effectiveSpeculativeDecoding,
-        )
+        // The replacement is fully usable now. Publish it and only then release the old
+        // pair. Keep the old crash marker if it has the same key as the new engine's marker
+        // (same file + accelerator with different engine config): disarming it would
+        // erase the marker just armed by the successful replacement.
+        synchronized(conversationGuard) {
+            val previous = loaded
+            val oldMarkerKey = previous?.armedCrashMarkerKey
+            if (oldMarkerKey != null && oldMarkerKey != loadResult.armedCrashMarkerKey) {
+                disarmCrashMarker(oldMarkerKey)
+            }
+            loaded = LoadedModel(
+                engineKey = desiredEngineKey.copy(
+                    accelerator = loadResult.accelerator,
+                    supportImage = loadResult.supportImage,
+                ),
+                conversationKey = desiredConversationKey,
+                conversationSpec = desiredConversationSpec,
+                engine = loadResult.engine,
+                conversation = loadResult.conversation,
+                fileSupportsSpeculativeDecoding = supportsSpeculativeDecoding,
+                speculativeDecodingEngaged = effectiveSpeculativeDecoding,
+                armedCrashMarkerKey = loadResult.armedCrashMarkerKey,
+            )
+            try { previous?.conversation?.close() } catch (_: Throwable) {}
+            try { previous?.engine?.close() } catch (_: Throwable) {}
+        }
         android.util.Log.i(
             "LiteRtRuntime",
             "ensureLoaded: accel=${loadResult.accelerator} visionEnabled=${loadResult.supportImage} " +
@@ -680,12 +873,14 @@ class LiteRtRuntime(private val context: Context) {
     }
 
     private class LoadResult(
-        val engine: Engine,
-        val conversation: Conversation,
+        val engine: LiteRtEngineHandle,
+        val conversation: LiteRtConversationHandle,
         val accelerator: String,
         /** The resolved supportImage value (may differ from the requested value when the
          *  runtime had to fall back to text-only after the vision executor failed). */
         val supportImage: Boolean,
+        /** Crash marker still armed for this engine (non-CPU only); disarmed by first token. */
+        val armedCrashMarkerKey: String?,
     )
 
     /**
@@ -733,7 +928,7 @@ class LiteRtRuntime(private val context: Context) {
         val visionBackend: Backend? = if (engineKey.supportImage) {
             when (engineKey.visionAccelerator) {
                 "cpu" -> Backend.CPU()
-                "npu", "tpu" -> Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+                "npu", "tpu" -> Backend.NPU(nativeLibraryDir = requireContext().applicationInfo.nativeLibraryDir)
                 else -> Backend.GPU()
             }
         } else null
@@ -751,36 +946,81 @@ class LiteRtRuntime(private val context: Context) {
             audioBackend = audioBackend,
             maxNumTokens = engineKey.maxNumTokens,
             cacheDir = if (engineKey.modelPath.startsWith("/data/local/tmp"))
-                context.getExternalFilesDir(null)?.absolutePath
+                requireContext().getExternalFilesDir(null)?.absolutePath
             else null,
         )
 
-        val engine = withContext(Dispatchers.IO) {
-            // The flag dance: set BEFORE constructing the Engine, reset AFTER initialize().
-            ExperimentalFlags.enableSpeculativeDecoding = engineKey.speculativeDecoding
-            val e = try {
-                Engine(engineConfig).also { built ->
-                    try {
-                        built.initialize()
-                    } catch (t: Throwable) {
-                        // Close the partially-constructed engine to release its native
-                        // handle before propagating.
-                        try { built.close() } catch (_: Throwable) {}
-                        throw t
+        // Arm the durable crash marker for this attempt. A native SIGSEGV kills the process
+        // before Kotlin's finally runs, leaving the marker on disk; a normal exception runs
+        // the finally and disarms it so transient init failures do not permanently force CPU.
+        val markerKey = armCrashMarker(engineKey.modelPath, accel)
+        var success = false
+        var engineToCleanup: LiteRtEngineHandle? = null
+        try {
+            val engine = withContext(Dispatchers.IO) {
+                // The flag dance: set BEFORE constructing the Engine, reset AFTER initialize().
+                ExperimentalFlags.enableSpeculativeDecoding = engineKey.speculativeDecoding
+                val e = try {
+                    sdk.createEngine(engineConfig).also { built ->
+                        // Publish the handle before blocking in initialize(): if cancellation
+                        // lands while initialize() is running, withContext throws on exit and
+                        // the outer catch must still be able to close this native engine.
+                        engineToCleanup = built
+                        try {
+                            built.initialize()
+                        } catch (t: Throwable) {
+                            // Close the partially-constructed engine to release its native
+                            // handle before propagating.
+                            try { built.close() } catch (_: Throwable) {}
+                            engineToCleanup = null
+                            throw t
+                        }
                     }
+                } finally {
+                    ExperimentalFlags.enableSpeculativeDecoding = false
                 }
-            } finally {
-                ExperimentalFlags.enableSpeculativeDecoding = false
+                e
             }
-            e
-        }
+            engineToCleanup = engine
 
-        val conv = createConversationWithFlags(
-            engine = engine,
-            backend = backend,
-            spec = conversationSpec,
-        )
-        return LoadResult(engine, conv, accel, engineKey.supportImage)
+            val conv = try {
+                createConversationWithFlags(
+                    engine = engine,
+                    backend = backend,
+                    spec = conversationSpec,
+                )
+            } catch (t: Throwable) {
+                runCatching { engine.close() }
+                engineToCleanup = null
+                throw t
+            }
+            // Ownership transfers to LoadResult. Clear the cleanup reference BEFORE returning
+            // so a later cancellation cannot close an engine the runtime now keeps using.
+            engineToCleanup = null
+            success = true
+            return LoadResult(engine, conv, accel, engineKey.supportImage, markerKey)
+        } catch (t: Throwable) {
+            val unclaimed = engineToCleanup
+            engineToCleanup = null
+            if (unclaimed != null) {
+                withContext(NonCancellable) {
+                    runCatching { unclaimed.close() }
+                }
+            }
+            throw t
+        } finally {
+            if (!success) {
+                // If the still-loaded old engine owns this exact marker key (same model
+                // file + accelerator with a different engine config), a failed replacement
+                // attempt must not clear the old engine's crash guard.
+                val markerStillOwnedByLoaded = markerKey != null && synchronized(conversationGuard) {
+                    loaded?.armedCrashMarkerKey == markerKey
+                }
+                if (!markerStillOwnedByLoaded) {
+                    disarmCrashMarker(markerKey)
+                }
+            }
+        }
     }
 
     /**
@@ -792,10 +1032,10 @@ class LiteRtRuntime(private val context: Context) {
      */
     @OptIn(ExperimentalApi::class)
     private fun createConversationWithFlags(
-        engine: Engine,
+        engine: LiteRtEngineHandle,
         backend: Backend,
         spec: ConversationSpec,
-    ): Conversation {
+    ): LiteRtConversationHandle {
         ExperimentalFlags.enableConversationConstrainedDecoding = spec.constrainedDecoding
         return try {
             engine.createConversation(
@@ -824,15 +1064,21 @@ class LiteRtRuntime(private val context: Context) {
         }
     }
 
-    /** Close + rebuild the live Conversation in place, clearing its KV cache. Caller must
-     *  hold [mutex] and must clear [LoadedModel.processed] itself. */
+    /** Rebuild the live Conversation, clearing its KV cache. Caller must hold [mutex] and
+     *  must clear [LoadedModel.processed] itself.
+     *
+     *  The replacement is created before closing the current conversation. If creation
+     *  fails, the old conversation remains installed and alive and a later attempt can
+     *  retry; the instance never keeps a reference to a closed handle. */
     private fun recreateConversationLocked(instance: LoadedModel) {
-        try { instance.conversation.close() } catch (_: Throwable) {}
-        instance.conversation = createConversationWithFlags(
+        val replacement = createConversationWithFlags(
             engine = instance.engine,
             backend = acceleratorToBackend(instance.engineKey.accelerator),
             spec = instance.conversationSpec,
         )
+        val previous = instance.conversation
+        instance.conversation = replacement
+        try { previous.close() } catch (_: Throwable) {}
     }
 
     /**
@@ -880,7 +1126,7 @@ class LiteRtRuntime(private val context: Context) {
         }.getOrDefault(Process.THREAD_PRIORITY_DEFAULT)
         val hintSession = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching {
-                val phm = context.getSystemService(PerformanceHintManager::class.java)
+                val phm = requireContext().getSystemService(PerformanceHintManager::class.java)
                 phm?.createHintSession(intArrayOf(callerTid), 50_000_000L)  // 50 ms target
             }.getOrNull()
         } else null
@@ -894,6 +1140,13 @@ class LiteRtRuntime(private val context: Context) {
 
             val hasMedia = images.isNotEmpty() || audioClips.isNotEmpty()
             val historySignatures = history.map { it.signature }
+            if (instance.needsColdRecreate) {
+                synchronized(conversationGuard) {
+                    recreateConversationLocked(instance)
+                    instance.processed.clear()
+                    instance.needsColdRecreate = false
+                }
+            }
             val plan = planTurns(instance.processed, historySignatures, hasMedia)
 
             val inputText: String = when (plan) {
@@ -902,17 +1155,22 @@ class LiteRtRuntime(private val context: Context) {
                     // ensureLoaded may have kept a warm Conversation that this turn cannot
                     // reuse (a /new, an edit, a regeneration, a tool round-trip, or media).
                     // Recreate it to clear the KV cache, then send the full history.
-                    recreateConversationLocked(instance)
-                    instance.processed.clear()
+                    synchronized(conversationGuard) {
+                        recreateConversationLocked(instance)
+                        instance.processed.clear()
+                    }
                     coldBlob
                 }
             }
 
             val conv = instance.conversation
             // The other place a broken GPU delegate faults: it can survive engine init and
-            // only die once real work is submitted. Re-arm for every turn; the first token
-            // below disarms.
-            armCrashMarker(instance.engineKey.modelPath, instance.engineKey.accelerator)
+            // only die once real work is submitted. Arm the marker for THIS engine only; CPU
+            // fallbacks never touch a prior-process GPU marker. The first token disarms it.
+            instance.armedCrashMarkerKey = armCrashMarker(
+                instance.engineKey.modelPath,
+                instance.engineKey.accelerator,
+            )
             // Build Contents in Gallery's order: images and audio first, text last.
             val contentList = mutableListOf<Content>()
             for (image in images) contentList.add(Content.ImageBytes(image.toPngByteArray()))
@@ -926,90 +1184,111 @@ class LiteRtRuntime(private val context: Context) {
             // budget for this call.
             val telemetryInputChars = inputText.length
             val callStartedNs = System.nanoTime()
-            // Set once the SDK reports the generation finished (either way). Read from the
-            // flow's coroutine in awaitClose to tell a natural end from a cancellation.
-            val generationFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+            val turnToken = Any()
             var firstMessageNs: Long = 0L
             var lastCumulative = ""
             // How many of the message's tool calls have already been forwarded. The SDK
             // re-delivers the full list on each callback, so forward only the new tail.
             var emittedToolCalls = 0
-            conv.sendMessageAsync(
-                Contents.of(contentList),
-                object : MessageCallback {
-                    override fun onMessage(message: Message) {
-                        if (firstMessageNs == 0L) {
-                            firstMessageNs = System.nanoTime()
-                            // The accelerator got through init and prefill and produced a
-                            // token, so it is not the one that kills the process.
-                            disarmCrashMarker()
-                        }
-                        message.channels["thought"]?.let { thinking ->
-                            if (thinking.isNotEmpty()) onThinking?.invoke(thinking)
-                        }
-                        val text = message.toString()
-                        if (text.isNotEmpty()) {
-                            lastCumulative = text
-                            trySend(StreamEvent.Delta(text))
-                        }
-                        val calls = message.toolCalls
-                        if (calls.size > emittedToolCalls) {
-                            val fresh = calls.drop(emittedToolCalls).map { call ->
-                                RuntimeToolCall(
-                                    name = call.name,
-                                    argumentsJson = argumentsToJson(call.arguments),
-                                )
-                            }
-                            emittedToolCalls = calls.size
-                            trySend(StreamEvent.ToolCalls(fresh))
-                        }
-                    }
-                    override fun onDone() {
-                        // The Conversation's KV cache now holds [history…] + the assistant
-                        // turn just generated. Record that so the NEXT call can warm-continue
-                        // if it is a clean single-turn append. Mutating [processed] here is
-                        // safe: the mutex is held for this whole streamTurns invocation.
-                        instance.processed.clear()
-                        instance.processed.addAll(historySignatures)
-                        instance.processed.add(turnSignature(ROLE_ASSISTANT, lastCumulative))
-                        // Stamp telemetry for the provider to read + persist.
-                        val endNs = System.nanoTime()
-                        val prefillMs = if (firstMessageNs > 0L)
-                            (firstMessageNs - callStartedNs) / 1_000_000L else 0L
-                        val decodeMs = if (firstMessageNs > 0L)
-                            (endNs - firstMessageNs) / 1_000_000L else 0L
-                        lastTelemetry = StreamTelemetry(
-                            prefillMs = prefillMs,
-                            decodeMs = decodeMs,
-                            inputCharCount = telemetryInputChars,
-                            outputCharCount = lastCumulative.length,
-                            specDecodingEngaged = instance.speculativeDecodingEngaged,
+            runCallbackTurn(
+                cancelWaitTimeoutMs = NATIVE_CANCEL_WAIT_MS,
+                onStart = { handle ->
+                    instance.activeTurnToken = turnToken
+                    try {
+                        conv.sendMessageAsync(
+                            Contents.of(contentList),
+                            object : MessageCallback {
+                                override fun onMessage(message: Message) {
+                                    if (instance.activeTurnToken !== turnToken) return
+                                    if (firstMessageNs == 0L) {
+                                        firstMessageNs = System.nanoTime()
+                                        // The accelerator got through init and prefill and
+                                        // produced a token, so it is not the one that kills the
+                                        // process.
+                                        val marker = instance.armedCrashMarkerKey
+                                        instance.armedCrashMarkerKey = null
+                                        disarmCrashMarker(marker)
+                                    }
+                                    message.channels["thought"]?.let { thinking ->
+                                        if (thinking.isNotEmpty()) {
+                                            onThinking?.invoke(thinking)
+                                            handle.emit(StreamEvent.Thinking(thinking))
+                                        }
+                                    }
+                                    val text = message.toString()
+                                    if (text.isNotEmpty()) {
+                                        lastCumulative = text
+                                        handle.emit(StreamEvent.Delta(text))
+                                    }
+                                    val calls = message.toolCalls
+                                    if (calls.size > emittedToolCalls) {
+                                        val fresh = calls.drop(emittedToolCalls).map { call ->
+                                            RuntimeToolCall(
+                                                name = call.name,
+                                                argumentsJson = argumentsToJson(call.arguments),
+                                            )
+                                        }
+                                        emittedToolCalls = calls.size
+                                        handle.emit(StreamEvent.ToolCalls(fresh))
+                                    }
+                                }
+
+                                override fun onDone() {
+                                    if (instance.activeTurnToken !== turnToken) return
+                                    val marker = instance.armedCrashMarkerKey
+                                    instance.armedCrashMarkerKey = null
+                                    disarmCrashMarker(marker)
+                                    // The Conversation's KV cache now holds [history…] + the
+                                    // assistant turn just generated. Record that so the NEXT
+                                    // call can warm-continue if it is a clean single-turn append.
+                                    instance.processed.clear()
+                                    instance.processed.addAll(historySignatures)
+                                    instance.processed.add(
+                                        turnSignature(ROLE_ASSISTANT, lastCumulative),
+                                    )
+                                    // Stamp telemetry for the provider to read + persist.
+                                    val endNs = System.nanoTime()
+                                    val prefillMs = if (firstMessageNs > 0L)
+                                        (firstMessageNs - callStartedNs) / 1_000_000L else 0L
+                                    val decodeMs = if (firstMessageNs > 0L)
+                                        (endNs - firstMessageNs) / 1_000_000L else 0L
+                                    lastTelemetry = StreamTelemetry(
+                                        prefillMs = prefillMs,
+                                        decodeMs = decodeMs,
+                                        inputCharCount = telemetryInputChars,
+                                        outputCharCount = lastCumulative.length,
+                                        specDecodingEngaged = instance.speculativeDecodingEngaged,
+                                    )
+                                    instance.lastUseAtMs =
+                                        android.os.SystemClock.elapsedRealtime()
+                                    handle.complete()
+                                }
+
+                                override fun onError(throwable: Throwable) {
+                                    if (instance.activeTurnToken !== turnToken) return
+                                    val marker = instance.armedCrashMarkerKey
+                                    instance.armedCrashMarkerKey = null
+                                    disarmCrashMarker(marker)
+                                    // The KV-cache state is now unknown — force next turn cold.
+                                    instance.processed.clear()
+                                    instance.lastUseAtMs =
+                                        android.os.SystemClock.elapsedRealtime()
+                                    handle.fail(throwable)
+                                }
+                            },
+                            emptyMap(),
                         )
-                        instance.lastUseAtMs = android.os.SystemClock.elapsedRealtime()
-                        generationFinished.set(true)
-                        close()
-                    }
-                    override fun onError(throwable: Throwable) {
-                        // The KV-cache state is now unknown — force the next turn cold.
-                        instance.processed.clear()
-                        instance.lastUseAtMs = android.os.SystemClock.elapsedRealtime()
-                        generationFinished.set(true)
-                        if (throwable is CancellationException) close() else close(throwable)
+                    } catch (t: Throwable) {
+                        val marker = instance.armedCrashMarkerKey
+                        instance.armedCrashMarkerKey = null
+                        disarmCrashMarker(marker)
+                        if (instance.activeTurnToken === turnToken) {
+                            instance.activeTurnToken = null
+                        }
+                        throw t
                     }
                 },
-                emptyMap(),
-            )
-            awaitClose {
-                // Reached either because the SDK finished (the callbacks close the channel
-                // above) or because the collector went away first: the user hit stop, or
-                // the surface collecting this flow was torn down.
-                //
-                // In the second case the native generation is STILL RUNNING: it keeps the
-                // GPU busy writing into a channel nobody reads, and because the mutex is
-                // released as soon as this block returns, the next turn can call
-                // sendMessageAsync on a Conversation that has not finished the previous
-                // one. Cancel it so stopping actually stops.
-                if (!generationFinished.get()) {
+                onCancel = {
                     android.util.Log.i(
                         "LiteRtRuntime",
                         "stream cancelled before completion; cancelling native generation",
@@ -1018,10 +1297,29 @@ class LiteRtRuntime(private val context: Context) {
                         .onFailure {
                             android.util.Log.w("LiteRtRuntime", "cancelProcess failed", it)
                         }
-                    // The KV cache now holds a partial turn, so the next turn must go cold.
-                    instance.processed.clear()
-                }
-            }
+                },
+                onCancelResult = { confirmed ->
+                    // Reached because the collector cancelled first (user hit stop, the
+                    // surface collecting this flow was torn down, or a timeout cancelled it).
+                    // LiteRT-LM's cancelProcess may close or mark the session unusable, so
+                    // the next turn must recreate the Conversation.
+                    if (instance.activeTurnToken === turnToken) {
+                        if (!confirmed) {
+                            android.util.Log.w(
+                                "LiteRtRuntime",
+                                "native cancel did not confirm within ${NATIVE_CANCEL_WAIT_MS}ms; marking conversation for cold recreate",
+                            )
+                            // Stale callbacks must not touch a newer turn's state.
+                            instance.activeTurnToken = null
+                        }
+                        val marker = instance.armedCrashMarkerKey
+                        instance.armedCrashMarkerKey = null
+                        disarmCrashMarker(marker)
+                        instance.needsColdRecreate = true
+                        instance.processed.clear()
+                    }
+                },
+            )
         } } finally {
             runCatching { hintSession?.close() }
             runCatching { Process.setThreadPriority(callerTid, originalPriority) }
@@ -1036,30 +1334,128 @@ class LiteRtRuntime(private val context: Context) {
      * generating. Does NOT tear down the Engine or Conversation; the runtime stays warm.
      */
     fun stop() {
-        try { loaded?.conversation?.cancelProcess() } catch (_: Throwable) {}
+        synchronized(conversationGuard) {
+            try { loaded?.conversation?.cancelProcess() } catch (_: Throwable) {}
+        }
     }
 
     /**
-     * Tear down the currently loaded engine + conversation, if any.
+     * Tear down the currently loaded engine + conversation, if any. Cancels any running
+     * generation first so the mutex wait cannot be stalled by a long generation.
      */
     suspend fun closeIfLoaded() {
+        stop()
         idleTeardownJob?.cancel()
         idleTeardownJob = null
         mutex.withLock {
-            try { loaded?.conversation?.close() } catch (_: Throwable) {}
-            try { loaded?.engine?.close() } catch (_: Throwable) {}
-            loaded = null
-            lastTelemetry = null
+            synchronized(conversationGuard) {
+                disarmCrashMarker(loaded?.armedCrashMarkerKey)
+                try { loaded?.conversation?.close() } catch (_: Throwable) {}
+                try { loaded?.engine?.close() } catch (_: Throwable) {}
+                loaded = null
+                lastTelemetry = null
+            }
+        }
+    }
+
+    /** Path of the model backing the currently loaded engine, or null when none is loaded. */
+    fun loadedModelPath(): String? = synchronized(conversationGuard) {
+        loaded?.engineKey?.modelPath
+    }
+
+    /**
+     * Closes the loaded engine only when it belongs to [modelPath]; a different loaded model
+     * is left warm and untouched. Returns true iff a matching engine was closed.
+     */
+    suspend fun closeIfModelLoaded(modelPath: String): Boolean {
+        val matched = synchronized(conversationGuard) {
+            val current = loaded
+            if (current == null ||
+                !ModelInstall.isSameModelPath(current.engineKey.modelPath, modelPath)
+            ) {
+                false
+            } else {
+                try { current.conversation.cancelProcess() } catch (_: Throwable) {}
+                true
+            }
+        }
+        if (!matched) return false
+        idleTeardownJob?.cancel()
+        idleTeardownJob = null
+        return mutex.withLock {
+            synchronized(conversationGuard) {
+                val current = loaded
+                if (current == null ||
+                    !ModelInstall.isSameModelPath(current.engineKey.modelPath, modelPath)
+                ) {
+                    return@withLock false
+                }
+                disarmCrashMarker(current.armedCrashMarkerKey)
+                try { current.conversation.close() } catch (_: Throwable) {}
+                try { current.engine.close() } catch (_: Throwable) {}
+                loaded = null
+                lastTelemetry = null
+                true
+            }
         }
     }
 
     private fun Bitmap.toPngByteArray(): ByteArray {
-        val stream = ByteArrayOutputStream()
-        this.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        validatePngDimensions(width, height)?.let { reason ->
+            throw IllegalArgumentException("Image cannot be sent to the local model: $reason")
+        }
+        val stream = BoundedByteArrayOutputStream(MAX_PNG_BYTES)
+        val ok = this.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        if (!ok) {
+            throw IllegalStateException("Failed to encode image as PNG")
+        }
         return stream.toByteArray()
     }
 
+    private class BoundedByteArrayOutputStream(private val maxBytes: Int) : OutputStream() {
+        private val delegate = ByteArrayOutputStream()
+        private var written = 0
+
+        override fun write(b: Int) {
+            ensureCapacity(1)
+            delegate.write(b)
+            written += 1
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            ensureCapacity(len)
+            delegate.write(b, off, len)
+            written += len
+        }
+
+        private fun ensureCapacity(extra: Int) {
+            if (written + extra > maxBytes) {
+                throw java.io.IOException("PNG exceeds ${maxBytes / (1024 * 1024)}MiB limit")
+            }
+        }
+
+        fun toByteArray(): ByteArray = delegate.toByteArray()
+    }
+
     companion object {
+        private const val NATIVE_CANCEL_WAIT_MS = 5_000L
+        private const val MAX_PNG_DIMENSION = 4096
+        private const val MAX_PNG_PIXELS = 8_000_000L
+        private const val MAX_PNG_BYTES = 8 * 1024 * 1024
+
+        /** Returns a user-readable reason if [width] x [height] is too large, else null. */
+        internal fun validatePngDimensions(width: Int, height: Int): String? {
+            if (width <= 0 || height <= 0) return "invalid image dimensions ${width}x${height}"
+            if (width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) {
+                return "image dimensions ${width}x${height} exceed ${MAX_PNG_DIMENSION}px limit"
+            }
+            val pixels = width.toLong() * height.toLong()
+            if (pixels > MAX_PNG_PIXELS) {
+                return "image has $pixels pixels, above the $MAX_PNG_PIXELS pixel limit"
+            }
+            return null
+        }
+
         /**
          * Pure decision function: given the signatures the live Conversation has already
          * consumed ([processed]) and the caller's full [historySignatures], decide whether

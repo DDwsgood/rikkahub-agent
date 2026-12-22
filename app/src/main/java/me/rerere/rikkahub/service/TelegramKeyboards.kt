@@ -12,6 +12,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 /**
@@ -33,6 +34,148 @@ const val APPROVAL_CB_ONCE: String = "1"
 const val APPROVAL_CB_CHAT: String = "2"
 const val APPROVAL_CB_ALWAYS: String = "3"
 const val APPROVAL_CB_DENY: String = "4"
+
+/** Inline-keyboard prefix for background TaskSession escalation prompts (tool approval /
+ *  capability request / clarification). callback_data is "esc:<short-token>:<action>".
+ *  Telegram caps callback_data at 64 bytes; the numeric token keeps this well under. */
+const val ESCALATION_CB_PREFIX: String = "esc:"
+const val ESCALATION_ACTION_ALLOW_ONCE: String = "a"
+const val ESCALATION_ACTION_ALLOW_GLOBAL: String = "g"
+const val ESCALATION_ACTION_DENY: String = "d"
+const val ESCALATION_ACTION_OPTION_PREFIX: String = "o"
+
+internal object EscalationPickRegistry {
+    /** Prompt buttons older than this are treated as expired and evicted. */
+    const val TOKEN_TTL_MS: Long = 24L * 60 * 60 * 1000
+
+    /** Hard cap so long-running Telegram services cannot accumulate orphaned tokens. */
+    const val MAX_ENTRIES: Int = 256
+
+    data class Target(
+        val taskConversationId: Uuid,
+        val escalationId: String,
+        val kind: String,
+        val createdAtMs: Long = System.currentTimeMillis(),
+    )
+
+    private val byToken = ConcurrentHashMap<String, Target>()
+    private val nextToken = AtomicLong(0)
+
+    @Synchronized
+    fun register(
+        taskConversationId: Uuid,
+        escalationId: String,
+        kind: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        pruneExpiredLocked(nowMs)
+        while (byToken.size >= MAX_ENTRIES) {
+            val oldest = byToken.entries.minWithOrNull(
+                compareBy<Map.Entry<String, Target>> { it.value.createdAtMs }
+                    .thenBy { it.key.toLongOrNull() ?: Long.MAX_VALUE }
+            ) ?: break
+            byToken.remove(oldest.key)
+        }
+        val token = nextToken.incrementAndGet().toString()
+        byToken[token] = Target(taskConversationId, escalationId, kind, nowMs)
+        return token
+    }
+
+    /** Looks up and consumes a token; expired or already-handled tokens return null. */
+    @Synchronized
+    fun resolve(token: String, nowMs: Long = System.currentTimeMillis()): Target? {
+        val target = byToken.remove(token) ?: return null
+        return target.takeUnless { nowMs - it.createdAtMs > TOKEN_TTL_MS }
+    }
+
+    @Synchronized
+    fun remove(token: String) {
+        byToken.remove(token)
+    }
+
+    @Synchronized
+    fun removeForTask(taskConversationId: Uuid) {
+        val matching = byToken.entries
+            .filter { it.value.taskConversationId == taskConversationId }
+            .map { it.key }
+        matching.forEach { byToken.remove(it) }
+    }
+
+    @Synchronized
+    fun pruneExpired(nowMs: Long = System.currentTimeMillis()) {
+        pruneExpiredLocked(nowMs)
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val expired = byToken.entries
+            .filter { nowMs - it.value.createdAtMs > TOKEN_TTL_MS }
+            .map { it.key }
+        expired.forEach { byToken.remove(it) }
+    }
+
+    @Synchronized
+    fun count(): Int = byToken.size
+
+    @Synchronized
+    fun clear() {
+        byToken.clear()
+    }
+}
+
+internal fun buildEscalationApprovalKeyboard(
+    token: String,
+    kind: String,
+    options: List<String> = emptyList(),
+): JsonObject? = when (kind) {
+    me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL -> buildJsonObject {
+        put("inline_keyboard", buildJsonArray {
+            addJsonArray {
+                addJsonObject {
+                    put("text", "✅ Allow once")
+                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_ONCE")
+                }
+                addJsonObject {
+                    put("text", "❌ Deny")
+                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_DENY")
+                }
+            }
+        })
+    }
+    me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST -> buildJsonObject {
+        put("inline_keyboard", buildJsonArray {
+            addJsonArray {
+                addJsonObject {
+                    put("text", "✅ Allow once")
+                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_ONCE")
+                }
+                addJsonObject {
+                    put("text", "🌐 Allow globally")
+                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_GLOBAL")
+                }
+                addJsonObject {
+                    put("text", "❌ Deny")
+                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_DENY")
+                }
+            }
+        })
+    }
+    me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CLARIFICATION -> {
+        val trimmed = options.filter { it.isNotBlank() }.take(6)
+        if (trimmed.isEmpty()) null else buildJsonObject {
+            put("inline_keyboard", buildJsonArray {
+                trimmed.forEachIndexed { idx, opt ->
+                    addJsonArray {
+                        addJsonObject {
+                            put("text", clampForButton(opt))
+                            put("callback_data", "$ESCALATION_CB_PREFIX$token:${ESCALATION_ACTION_OPTION_PREFIX}$idx")
+                        }
+                    }
+                }
+            })
+        }
+    }
+    else -> null
+}
 
 /** Inline-keyboard prefix for an interactive ask_user (clarify) question. callback_data is
  *  "clr:<qIdx>:<sel>:<toolCallId>" where sel is an option index or "o" (type your own answer).

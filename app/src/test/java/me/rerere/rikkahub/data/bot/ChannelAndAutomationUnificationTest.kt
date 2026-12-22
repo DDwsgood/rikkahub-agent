@@ -598,6 +598,25 @@ class ChannelAndAutomationUnificationTest {
             publish()
         }
 
+        override suspend fun updatePackGrants(
+            conversationId: String,
+            grantedPacksJson: String,
+            oneTimePacksJson: String,
+            updatedAtMs: Long,
+        ) {
+            rows.computeIfPresent(conversationId) { _, old ->
+                old.copy(
+                    grantedPacksJson = grantedPacksJson,
+                    oneTimePacksJson = oneTimePacksJson,
+                    updatedAtMs = updatedAtMs,
+                )
+            }
+            publish()
+        }
+
+        override suspend fun listAwaitingTasks(): List<TaskSessionEntity> =
+            rows.values.filter { it.sessionKind == "task" && it.status in setOf("awaiting_user", "awaiting_approval") }
+
         override suspend fun updateProgress(
             conversationId: String,
             tripCount: Int,

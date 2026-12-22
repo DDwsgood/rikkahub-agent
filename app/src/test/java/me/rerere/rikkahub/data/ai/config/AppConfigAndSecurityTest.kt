@@ -85,7 +85,7 @@ class AppConfigAndSecurityTest {
         assertTrue(shouldBlockBrowserNavigation("weibo", "https://m.weibo.cn"))
         assertTrue(shouldBlockBrowserNavigation("intent", "https://example.com"))
         assertTrue(shouldBlockBrowserNavigation("file", "https://example.com"))
-        assertFalse(shouldBlockBrowserNavigation("file", "file:///android_asset/card.html"))
+        assertTrue(shouldBlockBrowserNavigation("file", "file:///android_asset/card.html"))
     }
 
     @Test

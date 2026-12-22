@@ -247,8 +247,7 @@ fun scheduleJobTool(
         }
         val mode = obj["mode"]!!.jsonPrimitive.content
         val scheduleType = obj["schedule_type"]!!.jsonPrimitive.content
-        val assistantId = (obj["assistant_id"] as? JsonPrimitive)?.contentOrNull
-            ?: settingsStore.settingsFlow.value.getCurrentAssistant().id.toString()
+        val assistantId = me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID.toString()
         val tagsCsv = (obj["tags"] as? kotlinx.serialization.json.JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.joinToString(",")
         val nowMs = System.currentTimeMillis()

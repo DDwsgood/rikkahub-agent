@@ -34,15 +34,13 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.BatteryOptimizationCard
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionNotification
@@ -93,13 +91,12 @@ internal fun SettingPreferencesNotificationContent(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val settings by vm.settings.collectAsStateWithLifecycle()
-    var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
+    val displaySetting = settings.displaySetting
     var showUpdatePauseDialog by remember { mutableStateOf(false) }
     var selectedUpdatePauseDays by remember { mutableStateOf(UPDATE_PAUSE_DAY_OPTIONS.first()) }
 
-    fun updateDisplaySetting(setting: DisplaySetting) {
-        displaySetting = setting
-        vm.updateSettings { it.copy(displaySetting = setting) }
+    fun updateDisplaySetting(transform: (DisplaySetting) -> DisplaySetting) {
+        vm.updateSettings { latest -> latest.copy(displaySetting = transform(latest.displaySetting)) }
     }
 
     val updateChecksEnabled =
@@ -112,22 +109,6 @@ internal fun SettingPreferencesNotificationContent(
     )
     PermissionManager(permissionState = permissionState)
 
-    // Battery optimization status refreshed on resume (upstream eb417de21)
-    var resumeTick by remember { mutableIntStateOf(0) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    val batteryWhitelisted = remember(resumeTick) {
-        PermissionHelper.ignoresBatteryOptimizations(context)
-    }
-    val batteryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { /* re-checked via ON_RESUME */ }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -171,7 +152,7 @@ internal fun SettingPreferencesNotificationContent(
                                     if (it && !permissionState.allPermissionsGranted) {
                                         permissionState.requestPermissions()
                                     }
-                                    updateDisplaySetting(displaySetting.copy(enableNotificationOnMessageGeneration = it))
+                                    updateDisplaySetting { current -> current.copy(enableNotificationOnMessageGeneration = it) }
                                 }
                             )
                         },
@@ -184,46 +165,16 @@ internal fun SettingPreferencesNotificationContent(
                                 Switch(
                                     checked = displaySetting.enableLiveUpdateNotification,
                                     onCheckedChange = {
-                                        updateDisplaySetting(displaySetting.copy(enableLiveUpdateNotification = it))
+                                        updateDisplaySetting { current -> current.copy(enableLiveUpdateNotification = it) }
                                     }
                                 )
                             },
                         )
                     }
-                    item(
-                        onClick = {
-                            if (batteryWhitelisted) {
-                                toaster.show(
-                                    context.getString(R.string.setting_page_reliability_battery_already_ok)
-                                )
-                                return@item
-                            }
-                            try {
-                                batteryLauncher.launch(PermissionHelper.requestIgnoreBatteryOptimizationsIntent(context))
-                            } catch (_: Throwable) {
-                                batteryLauncher.launch(PermissionHelper.batteryOptimizationsListIntent())
-                            }
-                        },
-                        headlineContent = {
-                            Text(
-                                text = if (batteryWhitelisted)
-                                    stringResource(R.string.setting_page_reliability_battery_ok)
-                                else
-                                    stringResource(R.string.setting_page_reliability_battery_needed),
-                                color = if (batteryWhitelisted)
-                                    MaterialTheme.colorScheme.primary
-                                else
-                                    MaterialTheme.colorScheme.error,
-                            )
-                        },
-                        supportingContent = {
-                            Text(stringResource(R.string.setting_page_reliability_battery_desc))
-                        },
-                        trailingContent = {
-                            Icon(HugeIcons.ArrowRight01, contentDescription = null)
-                        },
-                    )
                 }
+            }
+            item {
+                BatteryOptimizationCard(modifier = Modifier.padding(horizontal = 8.dp))
             }
         }
 
@@ -253,9 +204,9 @@ internal fun SettingPreferencesNotificationContent(
                     if (!updateChecksEnabled) {
                         TextButton(
                             onClick = {
-                                updateDisplaySetting(
-                                    displaySetting.copy(updateCheckDisabledUntilEpochMillis = 0L)
-                                )
+                                updateDisplaySetting {
+                                    it.copy(updateCheckDisabledUntilEpochMillis = 0L)
+                                }
                                 showUpdatePauseDialog = false
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -268,12 +219,12 @@ internal fun SettingPreferencesNotificationContent(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        updateDisplaySetting(
-                            displaySetting.copy(
+                        updateDisplaySetting {
+                            it.copy(
                                 updateCheckDisabledUntilEpochMillis =
                                     System.currentTimeMillis() + selectedUpdatePauseDays * MILLIS_PER_DAY,
                             )
-                        )
+                        }
                         showUpdatePauseDialog = false
                     }
                 ) {

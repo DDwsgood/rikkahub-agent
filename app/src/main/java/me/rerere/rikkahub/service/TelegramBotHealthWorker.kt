@@ -38,9 +38,16 @@ class TelegramBotHealthWorker(
     private val telegramPrefs: TelegramBotPreferences by inject()
 
     override suspend fun doWork(): Result {
-        val cfg = runCatching { telegramPrefs.current() }.getOrNull()
-        if (cfg == null || !cfg.isUsable) {
-            Log.i(TAG, "doWork: bot disabled or unconfigured, no-op")
+        val cfg = try {
+            telegramPrefs.current()
+        } catch (t: Throwable) {
+            Log.w(TAG, "doWork: failed to read bot prefs; will retry on next periodic pass", t)
+            return Result.success()
+        }
+        if (!cfg.isUsable) {
+            Log.i(TAG, "doWork: bot disabled or unconfigured, cancelling periodic health work")
+            runCatching { cancel(applicationContext) }
+                .onFailure { Log.w(TAG, "doWork: failed to cancel health worker", it) }
             return Result.success()
         }
         if (isServiceRunning()) {

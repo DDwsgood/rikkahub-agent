@@ -8,6 +8,7 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ModelType
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.web.BadRequestException
@@ -30,14 +31,19 @@ fun Route.settingsRoutes(
         post("/assistant") {
             val request = call.receive<UpdateAssistantRequest>()
             val assistantId = request.assistantId.toUuid("assistantId")
+            if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
-            settingsStore.updateAssistant(assistantId)
+            settingsStore.update { settings ->
+                if (settings.assistants.none { it.id == assistantId }) throw NotFoundException("Assistant not found")
+                settings.copy(assistantId = assistantId)
+            }
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
         }
 
         post("/assistant/model") {
             val request = call.receive<UpdateAssistantModelRequest>()
             val assistantId = request.assistantId.toUuid("assistantId")
+            if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
             val modelId = request.modelId.toUuid("modelId")
 
             val settings = settingsStore.settingsFlow.value
@@ -58,6 +64,7 @@ fun Route.settingsRoutes(
         post("/assistant/thinking-budget") {
             val request = call.receive<UpdateAssistantReasoningLevelRequest>()
             val assistantId = request.assistantId.toUuid("assistantId")
+            if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
             val settings = settingsStore.settingsFlow.value
             if (settings.assistants.none { it.id == assistantId }) {
@@ -71,6 +78,7 @@ fun Route.settingsRoutes(
         post("/assistant/mcp") {
             val request = call.receive<UpdateAssistantMcpServersRequest>()
             val assistantId = request.assistantId.toUuid("assistantId")
+            if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
             val settings = settingsStore.settingsFlow.value
             if (settings.assistants.none { it.id == assistantId }) {
@@ -90,6 +98,7 @@ fun Route.settingsRoutes(
         post("/assistant/injections") {
             val request = call.receive<UpdateAssistantInjectionsRequest>()
             val assistantId = request.assistantId.toUuid("assistantId")
+            if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
             val settings = settingsStore.settingsFlow.value
             if (settings.assistants.none { it.id == assistantId }) {
@@ -128,6 +137,7 @@ fun Route.settingsRoutes(
         post("/search/enabled") {
             val request = call.receive<UpdateSearchEnabledRequest>()
             val assistantId = request.assistantId.toUuid("assistantId")
+            if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
             val settings = settingsStore.settingsFlow.value
             if (settings.assistants.none { it.id == assistantId }) {

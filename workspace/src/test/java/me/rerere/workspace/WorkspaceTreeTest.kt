@@ -40,6 +40,17 @@ class WorkspaceTreeTest {
     }
 
     @Test
+    fun `tree paths are relative to the root even when starting in a subdirectory`() {
+        val root = Files.createTempDirectory("workspace-tree-subpath-test").toFile()
+        val fileSystem = WorkspaceFileSystem()
+        fileSystem.writeText(root, "sub/inside.txt", "x")
+
+        val result = fileSystem.tree(root, path = "sub")
+
+        assertEquals(listOf("sub/inside.txt"), result.entries.map { it.path })
+    }
+
+    @Test
     fun `entry count beyond maxListEntries is truncated`() {
         val root = Files.createTempDirectory("workspace-tree-cap-test").toFile()
         val fileSystem = WorkspaceFileSystem(WorkspaceConfig(maxListEntries = 3))

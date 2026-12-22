@@ -1,5 +1,6 @@
 package me.rerere.llamacpp
 
+import kotlin.math.ceil
 import kotlin.math.roundToLong
 
 /**
@@ -109,7 +110,9 @@ object ContextPlanner {
             (info.nEmbdHeadK * cache.bytesPerElement + info.nEmbdHeadV * cache.bytesPerElement)
         val kvCache = info.nLayers.toDouble() * effectiveCtx * perToken
         val computeBuffer = (info.nVocab.toDouble() + info.nEmbd) * N_UBATCH * 4
-        return ((info.weightsBytes + kvCache + computeBuffer) * HEADROOM_WITH_METADATA).roundToLong()
+        // Round memory estimates UP: underestimating a few bytes on a tight device can
+        // pick a context that fails allocation / gets the process killed.
+        return ceil((info.weightsBytes + kvCache + computeBuffer) * HEADROOM_WITH_METADATA).toLong()
     }
 
     /**
@@ -121,7 +124,8 @@ object ContextPlanner {
      * apart into disagreeing about what the input half of the context actually holds.
      */
     fun inputByteBudget(nCtx: Int): Int {
-        val inputTokens = (nCtx * (1.0 - RESPONSE_RESERVE)).toInt() - HISTORY_HEADROOM_TOKENS
+        val inputTokens = (ceil(nCtx * (1.0 - RESPONSE_RESERVE)).toInt() - HISTORY_HEADROOM_TOKENS)
+            .coerceAtLeast(0)
         return inputTokens * BYTES_PER_TOKEN
     }
 
@@ -139,10 +143,13 @@ object ContextPlanner {
      * already-loaded model.
      */
     fun replanForRequest(nCtx: Int, tools: List<ToolDeclaration>, systemPromptBytes: Int): RequestPlan {
-        val kept = fitTools(nCtx, tools, systemPromptBytes)
+        // Negative reservations cannot exist; treating them as larger budget would let an
+        // underflowed counter push the request past the planned context.
+        val safeSystemPromptBytes = systemPromptBytes.coerceAtLeast(0)
+        val kept = fitTools(nCtx, tools, safeSystemPromptBytes)
         return RequestPlan(
             droppedToolNames = kept.dropped,
-            reservedInputBytes = systemPromptBytes + kept.keptBytes,
+            reservedInputBytes = safeSystemPromptBytes + kept.keptBytes,
         )
     }
 
@@ -168,11 +175,12 @@ object ContextPlanner {
         val dropped = mutableListOf<String>()
         var fitting = true
         for (tool in tools) {
-            if (!fitting || used + tool.jsonBytes > availableBytes) {
+            val toolBytes = tool.jsonBytes.coerceAtLeast(0)
+            if (!fitting || used + toolBytes > availableBytes) {
                 fitting = false
                 dropped += tool.name
             } else {
-                used += tool.jsonBytes
+                used += toolBytes
             }
         }
         return ToolFit(dropped = dropped, keptBytes = used)

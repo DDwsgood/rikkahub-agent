@@ -10,7 +10,6 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.common.http.AcceptLanguageBuilder
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.AppScope
-import me.rerere.rikkahub.data.ai.AIRequestInterceptor
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.ai.transformers.AssistantTemplateLoader
 import me.rerere.rikkahub.data.ai.GenerationLoop
@@ -46,6 +45,7 @@ import me.rerere.rikkahub.data.network.SettingsSocks5Authenticator
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.search.SearchService
 import me.rerere.rikkahub.data.sync.S3Sync
+import me.rerere.rikkahub.utils.NetworkChangeMonitor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -74,8 +74,13 @@ val dataSourceModule = module {
     single {
         PebbleEngine.Builder()
             .loader(get<AssistantTemplateLoader>())
-            .defaultLocale(Locale.getDefault())
+            // Fixed locale + output cap: renders stay byte-stable across devices and a
+            // runaway loop/macro cannot balloon memory. Method access uses Pebble 4.1.1's
+            // BlacklistMethodAccessValidator (blocks classes/reflection/thread/runtime).
+            .defaultLocale(Locale.US)
             .autoEscaping(false)
+            .cacheActive(true)
+            .maxRenderedSize(64_000)
             .build()
     }
 
@@ -177,6 +182,7 @@ val dataSourceModule = module {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.MINUTES)
             .writeTimeout(120, TimeUnit.SECONDS)
+            .pingInterval(30, TimeUnit.SECONDS)
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
@@ -222,7 +228,6 @@ val dataSourceModule = module {
                 }
             }
             .addNetworkInterceptor(RequestLoggingInterceptor())
-            .addInterceptor(AIRequestInterceptor())
             .apply {
                 // HEADERS-level logging prints Authorization: Bearer <api-key> to logcat.
                 // Debug-only so release builds never leak provider keys to logcat.
@@ -232,7 +237,10 @@ val dataSourceModule = module {
                     })
                 }
             }
-            .build().also { SearchService.init(it, get()) }
+            .build().also {
+                NetworkChangeMonitor.register(it)
+                SearchService.init(it, get())
+            }
         client
     }
 
@@ -241,10 +249,12 @@ val dataSourceModule = module {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.MINUTES)
             .writeTimeout(120, TimeUnit.SECONDS)
+            .pingInterval(30, TimeUnit.SECONDS)
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
+            .also { NetworkChangeMonitor.register(it) }
     }
 
     single<OkHttpClient>(named("grok")) {
@@ -252,10 +262,12 @@ val dataSourceModule = module {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.MINUTES)
             .writeTimeout(120, TimeUnit.SECONDS)
+            .pingInterval(30, TimeUnit.SECONDS)
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
+            .also { NetworkChangeMonitor.register(it) }
     }
 
     single<OkHttpClient>(named("gemini")) {
@@ -263,10 +275,12 @@ val dataSourceModule = module {
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.MINUTES)
             .writeTimeout(120, TimeUnit.SECONDS)
+            .pingInterval(30, TimeUnit.SECONDS)
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
+            .also { NetworkChangeMonitor.register(it) }
     }
 
     single {
@@ -394,13 +408,14 @@ val dataSourceModule = module {
 
     single<HttpClient> {
         HttpClient(OkHttp) {
+            followRedirects = false
             engine {
                 config {
                     connectTimeout(20, TimeUnit.SECONDS)
                     readTimeout(10, TimeUnit.MINUTES)
                     writeTimeout(120, TimeUnit.SECONDS)
-                    followSslRedirects(true)
-                    followRedirects(true)
+                    followSslRedirects(false)
+                    followRedirects(false)
                     retryOnConnectionFailure(true)
                 }
             }

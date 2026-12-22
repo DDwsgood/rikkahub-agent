@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -20,8 +22,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -30,18 +34,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
 import me.rerere.rikkahub.data.ai.tools.local.TermuxIntegration
+import me.rerere.rikkahub.data.preferences.TermuxDefaults
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.pages.setting.clampTimeoutDisplayValue
+import me.rerere.rikkahub.ui.pages.setting.resolveTimeoutInputOnFocusLost
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 
@@ -50,8 +62,10 @@ import org.koin.androidx.compose.koinViewModel
  *
  *  1. Status — integration indicators with tap actions (Termux installed, RUN_COMMAND
  *     permission request, Open Termux, verify smoke test).
- *  2. Timeouts — command timeout, max tool steps per turn, verify smoke-test timeout.
- *  3. Defaults & limits — working directory, stdout/stderr caps, apt-wrap toggle.
+ *  2. Timeouts — verify smoke-test timeout (the former per-turn tool-step cap is fixed at
+ *     unlimited and no longer exposed).
+ *  3. Defaults & limits — working directory, apt-wrap toggle (stdout/stderr caps are
+ *     enforced by the tool capture path and no longer exposed here).
  *  4. Help — expandable setup instructions for allow-external-apps=true.
  */
 @Composable
@@ -64,11 +78,22 @@ fun SettingTermuxPage(
     val config by vm.config.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    // State-backed so the UI refreshes after permission grants or verify actions.
+    // State-backed so the UI refreshes after permission grants, verify actions, or returning
+    // from system settings / Termux.
     var integrationState by remember { mutableStateOf(TermuxIntegration.State.NOT_INSTALLED) }
     var lastVerifiedOk by remember { mutableStateOf(false) }
+    var verifying by remember { mutableStateOf(false) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(refreshTick) {
         integrationState = TermuxIntegration.state(ctx)
         lastVerifiedOk = TermuxIntegration.lastVerifiedOkAtMs > 0L
     }
@@ -192,41 +217,54 @@ fun SettingTermuxPage(
                 )
                 item(
                     onClick = {
+                        if (verifying) return@item
                         // Re-run smoke test on tap.
                         scope.launch {
-                            val result = TermuxIntegration.verify(ctx, timeoutMs = config.verifyTimeoutMs)
-                            if (result == TermuxIntegration.VerifyResult.Ok) {
-                                TermuxIntegration.markVerifiedOk()
+                            verifying = true
+                            try {
+                                val result = TermuxIntegration.verify(ctx, timeoutMs = config.verifyTimeoutMs)
+                                if (result == TermuxIntegration.VerifyResult.Ok) {
+                                    TermuxIntegration.markVerifiedOk()
+                                }
+                                lastVerifiedOk = TermuxIntegration.lastVerifiedOkAtMs > 0L
+                                integrationState = TermuxIntegration.state(ctx)
+                                val msg = when (result) {
+                                    TermuxIntegration.VerifyResult.Ok -> ctx.getString(R.string.setting_termux_verify_ok)
+                                    TermuxIntegration.VerifyResult.NotInstalled -> ctx.getString(R.string.setting_termux_verify_not_installed)
+                                    TermuxIntegration.VerifyResult.NoPermission -> ctx.getString(R.string.setting_termux_verify_no_permission)
+                                    TermuxIntegration.VerifyResult.AllowExternalAppsMissing -> ctx.getString(R.string.setting_termux_verify_allow_external_apps)
+                                    is TermuxIntegration.VerifyResult.UnexpectedOutput -> ctx.getString(R.string.setting_termux_verify_unexpected_output)
+                                    is TermuxIntegration.VerifyResult.OtherError -> ctx.getString(R.string.setting_termux_verify_other_error, result.message)
+                                }
+                                val type = if (result == TermuxIntegration.VerifyResult.Ok) ToastType.Success else ToastType.Error
+                                toaster.show(msg, type = type)
+                            } finally {
+                                verifying = false
                             }
-                            lastVerifiedOk = TermuxIntegration.lastVerifiedOkAtMs > 0L
-                            integrationState = TermuxIntegration.state(ctx)
-                            val msg = when (result) {
-                                TermuxIntegration.VerifyResult.Ok -> ctx.getString(R.string.setting_termux_verify_ok)
-                                TermuxIntegration.VerifyResult.NotInstalled -> ctx.getString(R.string.setting_termux_verify_not_installed)
-                                TermuxIntegration.VerifyResult.NoPermission -> ctx.getString(R.string.setting_termux_verify_no_permission)
-                                TermuxIntegration.VerifyResult.AllowExternalAppsMissing -> ctx.getString(R.string.setting_termux_verify_allow_external_apps)
-                                is TermuxIntegration.VerifyResult.UnexpectedOutput -> ctx.getString(R.string.setting_termux_verify_unexpected_output)
-                                is TermuxIntegration.VerifyResult.OtherError -> ctx.getString(R.string.setting_termux_verify_other_error, result.message)
-                            }
-                            val type = if (result == TermuxIntegration.VerifyResult.Ok) ToastType.Success else ToastType.Error
-                            toaster.show(msg, type = type)
                         }
                     },
                     headlineContent = { Text(stringResource(R.string.setting_termux_status_verify)) },
                     supportingContent = {
                         Text(
-                            if (lastVerifiedOk) stringResource(R.string.setting_termux_status_verify_ok)
-                            else stringResource(R.string.setting_termux_status_verify_unknown)
+                            when {
+                                verifying -> stringResource(R.string.setting_termux_status_verifying)
+                                lastVerifiedOk -> stringResource(R.string.setting_termux_status_verify_ok)
+                                else -> stringResource(R.string.setting_termux_status_verify_unknown)
+                            }
                         )
                     },
                     leadingContent = {
-                        StatusDot(
-                            color = when {
-                                lastVerifiedOk -> StatusColor.Green
-                                integrationState == TermuxIntegration.State.READY -> StatusColor.Orange
-                                else -> StatusColor.Red
-                            }
-                        )
+                        if (verifying) {
+                            CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
+                        } else {
+                            StatusDot(
+                                color = when {
+                                    lastVerifiedOk -> StatusColor.Green
+                                    integrationState == TermuxIntegration.State.READY -> StatusColor.Orange
+                                    else -> StatusColor.Red
+                                }
+                            )
+                        }
                     },
                 )
             }
@@ -242,6 +280,13 @@ fun SettingTermuxPage(
                         TimeoutInput(
                             currentValue = config.verifyTimeoutMs / 1_000L,
                             unitLabel = stringResource(R.string.setting_termux_unit_seconds),
+                            normalize = { value ->
+                                clampTimeoutDisplayValue(
+                                    value = value,
+                                    unitMs = 1_000L,
+                                    clampMs = TermuxDefaults::clampVerifyTimeoutMs,
+                                )
+                            },
                             onCommit = vm::setVerifyTimeoutSeconds,
                         )
                     },
@@ -296,7 +341,7 @@ private fun StatusDot(color: StatusColor) {
         StatusColor.Red    -> MaterialTheme.colorScheme.error
     }
     // Simple colored circle. size() is required — without it the Canvas measures 0x0 and
-    // nothing renders. Matches the Canvas(Modifier.size(10.dp)) pattern in AssistantLocalToolPage.
+    // nothing renders.
     androidx.compose.foundation.Canvas(
         modifier = Modifier
             .size(10.dp)
@@ -316,26 +361,33 @@ private fun TimeoutInput(
     currentValue: Long,
     unitLabel: String,
     maxDigits: Int = 6,
+    normalize: (Long) -> Long,
     onCommit: (Long) -> Unit,
 ) {
     var text by remember(currentValue) { mutableStateOf(currentValue.toString()) }
+    val focusManager = LocalFocusManager.current
 
     OutlinedTextField(
         value = text,
         onValueChange = { new -> text = new.filter { it.isDigit() }.take(maxDigits) },
         singleLine = true,
         suffix = { Text(unitLabel, style = MaterialTheme.typography.bodySmall) },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Number,
+            imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
         modifier = Modifier
             .width(148.dp)
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {
-                    val parsed = text.toLongOrNull()
-                    if (parsed != null && parsed != currentValue) {
-                        onCommit(parsed)
-                    } else {
-                        text = currentValue.toString()
-                    }
+                    val resolved = resolveTimeoutInputOnFocusLost(
+                        text = text,
+                        currentValue = currentValue,
+                        normalize = normalize,
+                    )
+                    text = resolved.displayText
+                    resolved.valueToCommit?.let(onCommit)
                 }
             },
     )
@@ -351,12 +403,15 @@ private fun WorkingDirInput(
     onCommit: (String) -> Unit,
 ) {
     var text by remember(currentValue) { mutableStateOf(currentValue) }
+    val focusManager = LocalFocusManager.current
 
     OutlinedTextField(
         value = text,
         onValueChange = { text = it },
         singleLine = true,
         textStyle = MaterialTheme.typography.bodySmall,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
         modifier = Modifier
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {

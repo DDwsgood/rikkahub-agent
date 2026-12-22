@@ -21,8 +21,6 @@ class FavoriteRepository(
 
     suspend fun deleteByRefKey(refKey: String): Int = dao.deleteByRefKey(refKey)
 
-    suspend fun deleteById(id: String): Int = dao.deleteById(id)
-
     suspend fun upsert(entity: FavoriteEntity) = dao.upsert(entity)
 
     suspend fun addNodeFavorite(target: NodeFavoriteTarget): FavoriteEntity {

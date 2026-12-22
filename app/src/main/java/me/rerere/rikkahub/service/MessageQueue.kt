@@ -45,7 +45,30 @@ internal fun unreferencedQueuedAttachmentUrls(
 /** Pending input is kept outside conversation history until dispatched. */
 class MessageQueuePausedException : IllegalStateException()
 
-class MessageQueue {
+/** Raised on reply waiters whose queue item was rejected or evicted at the capacity bound. */
+class MessageQueueFullException(
+    message: String = "Message queue is full",
+) : IllegalStateException(message)
+
+const val DEFAULT_MESSAGE_QUEUE_CAPACITY = 200
+
+/**
+ * Task completion/escalation events and automated cron briefings are prioritized over
+ * ordinary user input when the queue is at capacity and are also dispatched even while the
+ * queue is paused, so a paused voice queue can never permanently strand them.
+ */
+internal fun QueuedMessage.isCriticalQueueEvent(): Boolean =
+    sourceTaskId != null ||
+        origin == ChatService.TurnOrigin.TASK ||
+        origin == ChatService.TurnOrigin.CRON
+
+class MessageQueue(
+    private val maxCapacity: Int = DEFAULT_MESSAGE_QUEUE_CAPACITY,
+) {
+    init {
+        require(maxCapacity > 0) { "maxCapacity must be positive" }
+    }
+
     private val mutableState = MutableStateFlow(MessageQueueState())
     val state = mutableState.asStateFlow()
 
@@ -65,27 +88,61 @@ class MessageQueue {
             reply?.complete(null)
             return
         }
-        mutableState.value = state.value.copy(
-            messages = state.value.messages + QueuedMessage(
-                parts = parts.toList(),
-                answer = answer,
-                reply = reply,
-                origin = origin,
-                telegramChatId = telegramChatId,
-                replyToMessageId = replyToMessageId,
-                sourceTaskId = sourceTaskId,
-                deliveredArtifactIds = deliveredArtifactIds,
-                systemAddendum = systemAddendum,
-            ),
+        val incoming = QueuedMessage(
+            parts = parts.toList(),
+            answer = answer,
+            reply = reply,
+            origin = origin,
+            telegramChatId = telegramChatId,
+            replyToMessageId = replyToMessageId,
+            sourceTaskId = sourceTaskId,
+            deliveredArtifactIds = deliveredArtifactIds,
+            systemAddendum = systemAddendum,
         )
+        val current = state.value
+        if (current.messages.size >= maxCapacity) {
+            val full = MessageQueueFullException("Message queue is full (capacity=$maxCapacity)")
+            if (!incoming.isCriticalQueueEvent()) {
+                // Backpressure ordinary input instead of letting a paused queue grow forever.
+                reply?.completeExceptionally(full)
+                return
+            }
+            // Critical task events must survive: evict the oldest non-critical, non-editing entry.
+            val evictIndex = current.messages.indexOfFirst {
+                !it.isCriticalQueueEvent() && !it.isEditing
+            }.takeIf { it >= 0 } ?: current.messages.indexOfFirst { !it.isEditing }
+            if (evictIndex < 0) {
+                reply?.completeExceptionally(full)
+                return
+            }
+            val evicted = current.messages[evictIndex]
+            evicted.reply?.completeExceptionally(full)
+            val nextMessages = current.messages.toMutableList().apply {
+                removeAt(evictIndex)
+                add(incoming)
+            }
+            mutableState.value = current.copy(messages = nextMessages)
+            return
+        }
+        mutableState.value = current.copy(messages = current.messages + incoming)
     }
 
     @Synchronized
     fun takeNext(): QueuedMessage? {
         val current = state.value
-        if (current.paused) return null
-        val next = current.messages.firstOrNull()?.takeUnless { it.isEditing } ?: return null
-        mutableState.value = current.copy(messages = current.messages.drop(1))
+        val nextIndex = if (current.paused) {
+            // Pausing only holds back ordinary queued input for manual resume. Critical
+            // task/cron events must still be delivered (bypassing ordinary entries/edits).
+            current.messages.indexOfFirst { it.isCriticalQueueEvent() && !it.isEditing }
+        } else {
+            val head = current.messages.firstOrNull() ?: return null
+            if (head.isEditing) return null
+            0
+        }
+        if (nextIndex < 0) return null
+        val next = current.messages[nextIndex]
+        val remaining = current.messages.toMutableList().apply { removeAt(nextIndex) }
+        mutableState.value = current.copy(messages = remaining)
         return next
     }
 
@@ -129,6 +186,7 @@ class MessageQueue {
         state.value.messages.forEach { it.reply?.completeExceptionally(MessageQueuePausedException()) }
     }
 
+    @Synchronized
     fun failReplyWaiters(message: String) {
         state.value.messages.forEach {
             it.reply?.completeExceptionally(IllegalStateException(message))

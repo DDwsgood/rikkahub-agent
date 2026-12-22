@@ -1,9 +1,12 @@
 package me.rerere.locallm.litert
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Model
@@ -17,6 +20,9 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import android.content.Context
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.util.audioBytes
 import me.rerere.ai.util.toBitmap
 import me.rerere.locallm.LocalRuntime
@@ -60,85 +66,114 @@ internal fun decideImageForwarding(
 )
 
 /**
+ * Narrow preference surface used by [LiteRtProvider]. Extracted so JVM tests can drive
+ * request serialization and persistence behaviour without a DataStore/Android Context.
+ */
+internal interface LiteRtProviderPreferences {
+    suspend fun installedModels(): Map<String, String>
+    suspend fun hiddenModels(): Set<String>
+    suspend fun accelerator(): String?
+    suspend fun forceCpu(): Boolean
+    suspend fun maxNumTokensOverride(): Int?
+    suspend fun isVisionUnavailable(fileName: String): Boolean
+    suspend fun setAccelerator(accel: String)
+    suspend fun setVisionUnavailable(fileName: String)
+    suspend fun setPerfTelemetry(sample: LocalRuntimePreferences.PerfSample)
+}
+
+private class DataStoreLiteRtProviderPreferences(
+    private val prefs: LocalRuntimePreferences,
+) : LiteRtProviderPreferences {
+    override suspend fun installedModels(): Map<String, String> =
+        prefs.installedModels(LocalRuntime.LiteRT)
+
+    override suspend fun hiddenModels(): Set<String> =
+        prefs.hiddenModels(LocalRuntime.LiteRT)
+
+    override suspend fun accelerator(): String? =
+        prefs.acceleratorFlow(LocalRuntime.LiteRT).first()
+
+    override suspend fun forceCpu(): Boolean =
+        prefs.forceCpu(LocalRuntime.LiteRT)
+
+    override suspend fun maxNumTokensOverride(): Int? =
+        prefs.maxNumTokensOverride(LocalRuntime.LiteRT)
+
+    override suspend fun isVisionUnavailable(fileName: String): Boolean =
+        prefs.isVisionUnavailable(LocalRuntime.LiteRT, fileName)
+
+    override suspend fun setAccelerator(accel: String) =
+        prefs.setAccelerator(LocalRuntime.LiteRT, accel)
+
+    override suspend fun setVisionUnavailable(fileName: String) =
+        prefs.setVisionUnavailable(LocalRuntime.LiteRT, fileName)
+
+    override suspend fun setPerfTelemetry(sample: LocalRuntimePreferences.PerfSample) =
+        prefs.setPerfTelemetry(LocalRuntime.LiteRT, sample)
+}
+
+/**
  * Implements the existing Provider interface so any assistant can pick a LiteRT
  * model the same way it picks an OpenAI / Claude model. Routes inference through
  * [LiteRtRuntime] and tool calls through [LiteRtToolPrefix].
- *
- * When [LiteRtRuntime.ensureLoaded] throws [LiteRtModelCorruptException], this provider
- * self-heals: the broken file is deleted from disk, removed from [LocalRuntimePreferences],
- * and removed from [ProviderSetting.LiteRtLocal.models] via [settingsUpdater]. The caller
- * receives a user-readable [RuntimeException] explaining what happened.
  *
  * @param settingsUpdater Suspend lambda that lets the provider mutate the persisted
  *   [ProviderSetting] list without coupling the `local-llm` module to `SettingsStore`
  *   directly. Supply `{ fn -> settingsStore.update { old -> old.copy(providers = fn(old.providers)) } }`
  *   from the DI layer.
  */
-class LiteRtProvider(
+class LiteRtProvider internal constructor(
     private val context: Context,
     private val runtime: LiteRtRuntime,
-    private val prefs: LocalRuntimePreferences,
+    private val prefs: LiteRtProviderPreferences,
     private val settingsUpdater: suspend (transform: (List<ProviderSetting>) -> List<ProviderSetting>) -> Unit,
 ) : Provider<ProviderSetting.LiteRtLocal> {
 
+    constructor(
+        context: Context,
+        runtime: LiteRtRuntime,
+        prefs: LocalRuntimePreferences,
+        settingsUpdater: suspend (transform: (List<ProviderSetting>) -> List<ProviderSetting>) -> Unit,
+    ) : this(
+        context = context,
+        runtime = runtime,
+        prefs = DataStoreLiteRtProviderPreferences(prefs),
+        settingsUpdater = settingsUpdater,
+    )
+
     /**
-     * Self-heal a permanently corrupt model: delete the file from disk, remove it from
-     * [LocalRuntimePreferences], and remove it from the provider's models list in settings.
-     * After cleanup, throws a user-readable [RuntimeException] so the chat surface can
-     * display an appropriate error message.
+     * Serializes load-configuration + inference across concurrent requests. [LiteRtRuntime]
+     * internally locks [LiteRtRuntime.ensureLoaded] and [LiteRtRuntime.streamTurns]
+     * separately; without this outer lock another request can switch the model or rebuild
+     * the conversation between one request's `ensureLoaded` and its `streamTurns`, causing
+     * that request to run with another model/session configuration.
      */
-    private suspend fun handleCorruptModel(corrupt: LiteRtModelCorruptException): Nothing {
-        val file = java.io.File(corrupt.modelPath)
-        val fileName = file.name
-        Log.w(TAG, "Model file is corrupt — auto-removing: $fileName (${corrupt.modelPath})")
+    private val requestMutex = Mutex()
 
-        // 1. Delete the file from disk (best-effort; log if it fails).
-        runCatching { file.delete() }.onFailure { e ->
-            Log.e(TAG, "Failed to delete corrupt model file: ${corrupt.modelPath}", e)
-        }
-
-        // 2. Remove from the installed-models DataStore index.
-        runCatching { prefs.removeInstalledModel(LocalRuntime.LiteRT, fileName) }.onFailure { e ->
-            Log.e(TAG, "Failed to remove model from prefs: $fileName", e)
-        }
-
-        // 3. Remove the matching Model entry from ProviderSetting.LiteRtLocal.models so the
-        //    entry disappears from the chat picker without requiring a manual delete.
-        runCatching {
-            settingsUpdater { providers ->
-                providers.map { p ->
-                    if (p is ProviderSetting.LiteRtLocal) {
-                        val target = p.models.firstOrNull { it.modelId == fileName }
-                        if (target != null) p.delModel(target) else p
-                    } else {
-                        p
-                    }
-                }
-            }
-        }.onFailure { e ->
-            Log.e(TAG, "Failed to remove model from provider settings: $fileName", e)
-        }
-
+    // Runtime incompatibility and device failures are not proof of file corruption.
+    private fun handleCorruptModel(corrupt: LiteRtModelCorruptException): Nothing {
+        val fileName = java.io.File(corrupt.modelPath).name
         throw RuntimeException(
-            "The model file \"$fileName\" could not be loaded because it is corrupt or " +
-            "incompatible with this runtime version. The file has been removed automatically. " +
-            "Pick a different model in Settings → Providers → Local · LiteRT, or tap " +
-            "\"Install default\" to download the recommended model.",
+            "Could not load $fileName. Check model compatibility or reinstall it in Settings. " +
+                "The model file and its settings have been preserved.",
             corrupt,
         )
     }
 
     override suspend fun listModels(providerSetting: ProviderSetting.LiteRtLocal): List<Model> {
-        val installed = prefs.installedModels(LocalRuntime.LiteRT)
-        return installed.map { (fileName, _) ->
-            Model(
-                modelId = fileName,
-                // The chat picker shows this. Raw filenames like
-                // "Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.litertlm" are
-                // unreadable next to cloud model names, so prefer the catalog's label.
-                displayName = LiteRtCatalog.displayNameFor(fileName),
-            )
-        }
+        val installed = prefs.installedModels()
+        val hidden = runCatching { prefs.hiddenModels() }.getOrDefault(emptySet())
+        return installed
+            .filterKeys { it !in hidden }
+            .map { (fileName, _) ->
+                Model(
+                    modelId = fileName,
+                    // The chat picker shows this. Raw filenames like
+                    // "Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.litertlm" are
+                    // unreadable next to cloud model names, so prefer the catalog's label.
+                    displayName = LiteRtCatalog.displayNameFor(fileName),
+                )
+            }
     }
 
     override suspend fun generateText(
@@ -163,7 +198,7 @@ class LiteRtProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> = flow {
-        val installed = prefs.installedModels(LocalRuntime.LiteRT)
+        val installed = prefs.installedModels()
         val modelPath = installed[params.model.modelId]
             ?: throw IllegalStateException("Model ${params.model.modelId} not installed")
 
@@ -181,10 +216,10 @@ class LiteRtProvider(
         // Pass the cached accelerator so ensureLoaded does not re-probe on every turn.
         // Probe runs once at install/re-detect time and is persisted; reading it here
         // avoids the System.loadLibrary("qnn_delegate_jni") call on every generation.
-        val cachedAccel = prefs.acceleratorFlow(LocalRuntime.LiteRT).first()
+        val cachedAccel = prefs.accelerator()
         // Honor the per-runtime force-CPU override. Default true after the LiteRT-LM
         // 0.11.0 GPU/NNAPI native crashes; users opt back in via the settings toggle.
-        val forceCpu = prefs.forceCpu(LocalRuntime.LiteRT)
+        val forceCpu = prefs.forceCpu()
 
         // Per-model defaults curated to mirror Gallery's `model_allowlists/1_0_13.json`
         // (topK / topP / temperature / maxTokens / multimodal flags / speculative decoding).
@@ -215,7 +250,7 @@ class LiteRtProvider(
 
         // User-set max-context override. Lets capable models (Gemma 4 E2B = 32k) use more
         // than Gallery's curated default, but never past the ceiling above.
-        val maxNumTokensOverride = prefs.maxNumTokensOverride(LocalRuntime.LiteRT)
+        val maxNumTokensOverride = prefs.maxNumTokensOverride()
         val requestedMaxNumTokens = maxNumTokensOverride ?: config.maxTokens
         val effectiveMaxNumTokens = engineContextTokens(requestedMaxNumTokens, contextCeiling)
         if (contextCeiling != null && requestedMaxNumTokens > contextCeiling) {
@@ -244,6 +279,10 @@ class LiteRtProvider(
         //
         // A 1.5B model can't usefully consume agent-core's persona docs anyway — the
         // model lacks the capacity to follow that level of instruction.
+        val contextTokens = effectiveMaxNumTokens
+        val systemBudget = systemMessageCharBudget(contextTokens)
+        val historyBudget = historyCharBudget(contextTokens)
+
         val systemTextsRaw = messages
             .filter { it.role == MessageRole.SYSTEM }
             .map { msg ->
@@ -251,8 +290,8 @@ class LiteRtProvider(
             }
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
-        val trimmedSystemTexts = if (systemTextsRaw.length > SYSTEM_MESSAGE_CHAR_BUDGET) {
-            systemTextsRaw.take(SYSTEM_MESSAGE_CHAR_BUDGET) + "\n…(truncated for local model context)"
+        val trimmedSystemTexts = if (systemTextsRaw.length > systemBudget) {
+            systemTextsRaw.take(systemBudget) + "\n…(truncated for local model context)"
         } else {
             systemTextsRaw
         }
@@ -275,7 +314,6 @@ class LiteRtProvider(
         // the catalog deliberately allocates less than the file can hold, so the two numbers
         // differ by 8x on the Gemma 4 entries. A tool that does not fit is skipped rather
         // than truncated: half a JSON schema would render a malformed declaration.
-        val contextTokens = effectiveMaxNumTokens
         val toolCharBudget = toolDeclarationCharBudget(contextTokens)
         var toolCharsUsed = 0
         val droppedTools = mutableListOf<String>()
@@ -333,7 +371,7 @@ class LiteRtProvider(
             it.role != MessageRole.SYSTEM && it.role != MessageRole.TOOL
         }
         var coldBlob = renderColdBlob(trimmed)
-        while (coldBlob.length > HISTORY_CHAR_BUDGET && trimmed.size > 1) {
+        while (coldBlob.length > historyBudget && trimmed.size > 1) {
             trimmed = trimmed.drop(1)
             coldBlob = renderColdBlob(trimmed)
         }
@@ -355,7 +393,7 @@ class LiteRtProvider(
         // doomed engine init per cold load. The user can clear the flag via Settings →
         // Local · LiteRT if they update GPU drivers or move to a capable device.
         val visionPersistentlyUnavailable = runCatching {
-            prefs.isVisionUnavailable(LocalRuntime.LiteRT, params.model.modelId)
+            prefs.isVisionUnavailable(params.model.modelId)
         }.getOrDefault(false)
         // Also honor the per-model config field [LiteRtModelConfig.visionAccelerator] —
         // when null we never try the GPU vision backend even if the model file contains
@@ -366,229 +404,270 @@ class LiteRtProvider(
             !visionPersistentlyUnavailable
 
         // ---- Engine load with full per-model + per-call config ----
-        val outcome = try {
-            runtime.ensureLoaded(
-                modelPath = modelPath,
-                preferredAccel = cachedAccel,
-                forceCpu = forceCpu,
-                maxNumTokens = effectiveMaxNumTokens,
-                supportImage = effectiveSupportImage,
-                supportAudio = config.supportsAudio,
-                // Match Google AI Edge Gallery: speculative decoding is an explicit user
-                // opt-in (their `ConfigKeys.ENABLE_SPECULATIVE_DECODING` defaults to false).
-                // Forcing it on whenever the model file supports it has been a candidate
-                // contributor to GPU init regressions on Adreno-class devices; matching
-                // Gallery removes that variable. Re-enable if/when we expose a settings
-                // toggle and the user explicitly opts in.
-                speculativeDecoding = false,
-                visionAccelerator = config.visionAccelerator ?: "gpu",
-                systemInstructionText = combinedSystem.ifBlank { null },
-                tools = nativeTools,
-                // Constrained decoding ON when this turn carries tools — matches Gallery's
-                // tool-task behaviour. The SDK projects the model's output into the @Tool
-                // call grammar so Gemma actually invokes runTool(...) via the bridge
-                // instead of producing free-form "I can't do that" text. OFF for plain
-                // chat turns to avoid biasing normal language.
-                constrainedDecoding = params.tools.isNotEmpty(),
-                topK = config.topK,
-                topP = config.topP,
-                temperature = config.temperature,
-            )
-        } catch (corrupt: LiteRtModelCorruptException) {
-            handleCorruptModel(corrupt)
-        } catch (t: Throwable) {
-            throw translateSdkError(t, effectiveMaxNumTokens)
-        }
-        val resolvedAccel = outcome.accelerator
-        // Persist whatever the runtime actually used. Without this, the in-runtime
-        // GPU -> CPU fallback only sticks for the current process: every cold start
-        // re-probes the (known-broken-on-this-device) GPU and wastes ~1 s before
-        // landing on CPU again. By persisting we also surface the truth to the
-        // Doctor and Settings UI ("running on CPU because GPU failed at init").
-        if (resolvedAccel != cachedAccel) {
-            runCatching { prefs.setAccelerator(LocalRuntime.LiteRT, resolvedAccel) }
-                .onFailure { Log.w(TAG, "setAccelerator($resolvedAccel) failed", it) }
-        }
-        // If the runtime had to drop vision to text-only on this load, persist that so the
-        // next load skips the doomed GPU vision attempt up front. Only stamp on a true
-        // fallback — not when we already skipped vision because of the persisted flag.
-        if (outcome.visionFellBackToTextOnly && !visionPersistentlyUnavailable) {
-            Log.w(TAG, "Vision encoder unavailable on this device for ${params.model.modelId}; " +
-                "persisting decision so future loads skip the GPU vision attempt")
-            runCatching {
-                prefs.setVisionUnavailable(LocalRuntime.LiteRT, params.model.modelId)
-            }.onFailure { Log.w(TAG, "setVisionUnavailable failed", it) }
-        }
+        requestMutex.withLock {
+            val outcome = try {
+                runtime.ensureLoaded(
+                    modelPath = modelPath,
+                    preferredAccel = cachedAccel,
+                    forceCpu = forceCpu,
+                    maxNumTokens = effectiveMaxNumTokens,
+                    supportImage = effectiveSupportImage,
+                    supportAudio = config.supportsAudio,
+                    // Match Google AI Edge Gallery: speculative decoding is an explicit user
+                    // opt-in (their `ConfigKeys.ENABLE_SPECULATIVE_DECODING` defaults to false).
+                    // Forcing it on whenever the model file supports it has been a candidate
+                    // contributor to GPU init regressions on Adreno-class devices; matching
+                    // Gallery removes that variable. Re-enable if/when we expose a settings
+                    // toggle and the user explicitly opts in.
+                    speculativeDecoding = false,
+                    visionAccelerator = config.visionAccelerator ?: "gpu",
+                    systemInstructionText = combinedSystem.ifBlank { null },
+                    tools = nativeTools,
+                    toolsFingerprint = declarations.joinToString("|") { "${it.declarationJson.length}:${it.declarationJson.hashCode()}" },
+                    // Constrained decoding ON when this turn carries tools — matches Gallery's
+                    // tool-task behaviour. The SDK projects the model's output into the @Tool
+                    // call grammar so Gemma actually invokes runTool(...) via the bridge
+                    // instead of producing free-form "I can't do that" text. OFF for plain
+                    // chat turns to avoid biasing normal language.
+                    constrainedDecoding = params.tools.isNotEmpty(),
+                    topK = config.topK,
+                    topP = config.topP,
+                    temperature = config.temperature,
+                )
+            } catch (corrupt: LiteRtModelCorruptException) {
+                handleCorruptModel(corrupt)
+            } catch (t: Throwable) {
+                throw translateSdkError(t, effectiveMaxNumTokens)
+            }
+            val resolvedAccel = outcome.accelerator
+            // Persist whatever the runtime actually used. Without this, the in-runtime
+            // GPU -> CPU fallback only sticks for the current process: every cold start
+            // re-probes the (known-broken-on-this-device) GPU and wastes ~1 s before
+            // landing on CPU again. By persisting we also surface the truth to the
+            // Doctor and Settings UI ("running on CPU because GPU failed at init").
+            if (resolvedAccel != cachedAccel) {
+                try {
+                    prefs.setAccelerator(resolvedAccel)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(TAG, "setAccelerator($resolvedAccel) failed", t)
+                }
+            }
+            // If the runtime had to drop vision to text-only on this load, persist that so the
+            // next load skips the doomed GPU vision attempt up front. Only stamp on a true
+            // fallback — not when we already skipped vision because of the persisted flag.
+            if (outcome.visionFellBackToTextOnly && !visionPersistentlyUnavailable) {
+                Log.w(TAG, "Vision encoder unavailable on this device for ${params.model.modelId}; " +
+                    "persisting decision so future loads skip the GPU vision attempt")
+                try {
+                    prefs.setVisionUnavailable(params.model.modelId)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(TAG, "setVisionUnavailable failed", t)
+                }
+            }
 
-        // ---- Stream + cumulative→delta conversion ----
-        //
-        // The SDK's MessageCallback.onMessage emits the CUMULATIVE response so far
-        // (Gallery's `partialResult` is consumed via a REPLACE-the-content path). But
-        // RikkaHub's downstream chunk-handling APPENDS each Text part (see
-        // UIMessage.appendChunk in ai/ui/Message.kt: incoming Text parts are concatenated
-        // onto the previous Text part). Emitting cumulative chunks straight through would
-        // duplicate the response geometrically. So we hold the previous cumulative and
-        // emit only the new suffix as the delta.
-        //
-        // We also collect the full cumulative response so we can extract tool-call blocks
-        // at end-of-stream (see the comment block right after the collect{} below for why
-        // we do this once at the end rather than incrementally like AICoreProvider does).
-        val streamId = "litert-${System.currentTimeMillis()}"
-        // One stable id for the whole turn's prose (the vision-dropped note, if any, plus
-        // every generation delta) so StreamChunkHandler appends them into a single Text part,
-        // matching the old positional-append merge behaviour.
-        val textId = "$streamId-text"
-        var previousCumulative = ""
-        val fullResponseBuilder = StringBuilder()
+            // ---- Stream + cumulative→delta conversion ----
+            //
+            // The SDK's MessageCallback.onMessage emits the CUMULATIVE response so far
+            // (Gallery's `partialResult` is consumed via a REPLACE-the-content path). But
+            // RikkaHub's downstream chunk-handling APPENDS each Text part (see
+            // UIMessage.appendChunk in ai/ui/Message.kt: incoming Text parts are concatenated
+            // onto the previous Text part). Emitting cumulative chunks straight through would
+            // duplicate the response geometrically. So we hold the previous cumulative and
+            // emit only the new suffix as the delta.
+            //
+            // We also collect the full cumulative response so we can extract tool-call blocks
+            // at end-of-stream (see the comment block right after the collect{} below for why
+            // we do this once at the end rather than incrementally like AICoreProvider does).
+            val streamId = "litert-${System.currentTimeMillis()}"
+            // One stable id for the whole turn's prose (the vision-dropped note, if any, plus
+            // every generation delta) so StreamChunkHandler appends them into a single Text part,
+            // matching the old positional-append merge behaviour.
+            val textId = "$streamId-text"
+            var previousCumulative = ""
+            val fullResponseBuilder = StringBuilder()
 
-        // Extract images + audio from the LAST USER message only (the new turn). Earlier
-        // turns' media is already represented in the conversation prefix via the cold-blob
-        // text render; the SDK's vision/audio executors only consume current-turn input.
-        // Decode here so the runtime gets ready-to-use Bitmaps / encoded audio bytes and
-        // doesn't have to know about content URIs.
-        val lastUser = messages.lastOrNull { it.role == MessageRole.USER }
-        val userImageParts = lastUser?.parts
-            ?.filterIsInstance<UIMessagePart.Image>()
-            .orEmpty()
-        // Gate image forwarding on the ACTUAL post-load vision state (outcome.visionEnabled),
-        // NOT the pre-load effectiveSupportImage. ensureLoaded may have fallen back to a
-        // text-only engine when the GPU vision executor failed to init; forwarding image bytes
-        // to an engine with no vision executor crashes the native runtime (SIGSEGV in
-        // liblitertlm_jni.so). See [decideImageForwarding].
-        val imageDecision = decideImageForwarding(
-            modelImageCapable = config.supportsImage && config.visionAccelerator != null,
-            visionEnabledPostLoad = outcome.visionEnabled,
-            userSentImages = userImageParts.isNotEmpty(),
-        )
-        val turnImages: List<android.graphics.Bitmap> = if (imageDecision.forwardImages) {
-            userImageParts.mapNotNull { it.toBitmap(context) }
-        } else {
-            // Vision unavailable / not supported by this model — drop image parts. When the
-            // user actually attached images to a vision-capable model, the note below tells
-            // them why; otherwise it's a silent no-op (text-only model, no attachment).
-            emptyList()
-        }
-        val turnAudio: List<ByteArray> = if (config.supportsAudio) {
-            lastUser?.parts
-                ?.filterIsInstance<UIMessagePart.Audio>()
-                ?.mapNotNull { it.audioBytes(context) }
+            // Extract images + audio from the LAST USER message only (the new turn). Earlier
+            // turns' media is already represented in the conversation prefix via the cold-blob
+            // text render; the SDK's vision/audio executors only consume current-turn input.
+            // Decode here so the runtime gets ready-to-use Bitmaps / encoded audio bytes and
+            // doesn't have to know about content URIs.
+            val lastUser = messages.lastOrNull { it.role == MessageRole.USER }
+            val userImageParts = lastUser?.parts
+                ?.filterIsInstance<UIMessagePart.Image>()
                 .orEmpty()
-        } else {
-            emptyList()
-        }
-        if (turnImages.isNotEmpty() || turnAudio.isNotEmpty()) {
-            Log.i(
-                TAG,
-                "streamText: forwarding ${turnImages.size} image(s) + ${turnAudio.size} " +
-                    "audio clip(s) to runtime for modelId=${params.model.modelId}",
+            // Gate image forwarding on the ACTUAL post-load vision state (outcome.visionEnabled),
+            // NOT the pre-load effectiveSupportImage. ensureLoaded may have fallen back to a
+            // text-only engine when the GPU vision executor failed to init; forwarding image bytes
+            // to an engine with no vision executor crashes the native runtime (SIGSEGV in
+            // liblitertlm_jni.so). See [decideImageForwarding].
+            val imageDecision = decideImageForwarding(
+                modelImageCapable = config.supportsImage && config.visionAccelerator != null,
+                visionEnabledPostLoad = outcome.visionEnabled,
+                userSentImages = userImageParts.isNotEmpty(),
             )
-        }
+            val turnImages: List<android.graphics.Bitmap> = if (imageDecision.forwardImages) {
+                try {
+                    userImageParts.mapNotNull { it.toBitmap(context) }
+                } catch (t: Throwable) {
+                    throw translateSdkError(t, effectiveMaxNumTokens)
+                }
+            } else {
+                // Vision unavailable / not supported by this model — drop image parts. When the
+                // user actually attached images to a vision-capable model, log it; the note is
+                // deliberately not injected into the assistant reply text.
+                emptyList()
+            }
+            val turnAudio: List<ByteArray> = if (config.supportsAudio) {
+                lastUser?.parts
+                    ?.filterIsInstance<UIMessagePart.Audio>()
+                    ?.mapNotNull { it.audioBytes(context) }
+                    .orEmpty()
+            } else {
+                emptyList()
+            }
+            if (turnImages.isNotEmpty() || turnAudio.isNotEmpty()) {
+                Log.i(
+                    TAG,
+                    "streamText: forwarding ${turnImages.size} image(s) + ${turnAudio.size} " +
+                        "audio clip(s) to runtime for modelId=${params.model.modelId}",
+                )
+            }
 
-        // The user attached image(s) to a vision-capable model whose encoder couldn't
-        // initialise on this device, so they were dropped above. Tell the user once, in-line,
-        // so a text-only reply to an image prompt isn't silently confusing.
-        if (imageDecision.noteImagesDropped) {
-            Log.w(
-                TAG,
-                "vision not live post-load for ${params.model.modelId}; dropped " +
-                    "${userImageParts.size} image(s), noting it to the user",
-            )
-            emit(StreamChunk.TextDelta(textId, VISION_DROPPED_NOTE))
-        }
+            // The user attached image(s) to a vision-capable model whose encoder couldn't
+            // initialise on this device, so they were dropped above. Tell the user once, in-line,
+            // so a text-only reply to an image prompt isn't silently confusing.
+            if (imageDecision.noteImagesDropped) {
+                Log.w(
+                    TAG,
+                    "vision not live post-load for ${params.model.modelId}; dropped " +
+                        "${userImageParts.size} image(s) (notice kept out of assistant text)",
+                )
+            }
 
-        var toolCallCount = 0
-        run {
-            try {
-                runtime.streamTurns(
-                    history = turns,
-                    coldBlob = coldBlob,
-                    images = turnImages,
-                    audioClips = turnAudio,
-                ).collect { event ->
-                    when (event) {
-                        is StreamEvent.Delta -> {
-                            val cumulative = event.cumulative
-                            // Defensive: if the SDK ever emits a non-monotonic cumulative (e.g.
-                            // after an internal retry or template re-tokenisation), treat the new
-                            // payload as a fresh start, emitting it whole as the delta rather than
-                            // computing a negative-length suffix that would silently drop
-                            // characters.
-                            val delta = if (cumulative.startsWith(previousCumulative)) {
-                                cumulative.substring(previousCumulative.length)
-                            } else {
-                                cumulative
+            val reasoningId = "$streamId-reasoning"
+            var previousThinking = ""
+            var reasoningStarted = false
+            var toolCallCount = 0
+            run {
+                try {
+                    runtime.streamTurns(
+                        history = turns,
+                        coldBlob = coldBlob,
+                        images = turnImages,
+                        audioClips = turnAudio,
+                    ).collect { event ->
+                        when (event) {
+                            is StreamEvent.Delta -> {
+                                val cumulative = event.cumulative
+                                // Defensive: if the SDK ever emits a non-monotonic cumulative (e.g.
+                                // after an internal retry or template re-tokenisation), treat the new
+                                // payload as a fresh start, emitting it whole as the delta rather than
+                                // computing a negative-length suffix that would silently drop
+                                // characters.
+                                val delta = if (cumulative.startsWith(previousCumulative)) {
+                                    cumulative.substring(previousCumulative.length)
+                                } else {
+                                    cumulative
+                                }
+                                previousCumulative = cumulative
+                                fullResponseBuilder.setLength(0)
+                                fullResponseBuilder.append(cumulative)
+
+                                if (delta.isNotEmpty()) {
+                                    emit(StreamChunk.TextDelta(textId, delta))
+                                }
                             }
-                            previousCumulative = cumulative
-                            fullResponseBuilder.setLength(0)
-                            fullResponseBuilder.append(cumulative)
 
-                            if (delta.isNotEmpty()) {
-                                emit(StreamChunk.TextDelta(textId, delta))
+                            is StreamEvent.Thinking -> {
+                                val cumulative = event.cumulative
+                                val delta = if (cumulative.startsWith(previousThinking)) {
+                                    cumulative.substring(previousThinking.length)
+                                } else {
+                                    cumulative
+                                }
+                                previousThinking = cumulative
+                                if (delta.isNotEmpty()) {
+                                    if (!reasoningStarted) {
+                                        reasoningStarted = true
+                                        emit(StreamChunk.ReasoningStart(reasoningId))
+                                    }
+                                    emit(StreamChunk.ReasoningDelta(reasoningId, delta))
+                                }
                             }
-                        }
 
-                        is StreamEvent.ToolCalls -> {
-                            // Republish as ordinary tool parts. GenerationHandler picks these
-                            // up and runs its HARDLINE -> approval -> timeout pipeline, then
-                            // re-invokes this provider with the results in the history. The
-                            // SDK gives no call id, so mint one that is unique within the
-                            // stream. GenerationHandler matches parts by it.
-                            event.calls.forEach { call ->
-                                val id = "$streamId-tool-${toolCallCount++}"
-                                Log.i(TAG, "model requested tool '${call.name}' (id=$id)")
-                                emit(StreamChunk.ToolCallStart(id = id, toolName = call.name))
-                                emit(StreamChunk.ToolCallDelta(id = id, inputDelta = call.argumentsJson))
+                            is StreamEvent.ToolCalls -> {
+                                // Republish as ordinary tool parts. GenerationHandler picks these
+                                // up and runs its HARDLINE -> approval -> timeout pipeline, then
+                                // re-invokes this provider with the results in the history. The
+                                // SDK gives no call id, so mint one that is unique within the
+                                // stream. GenerationHandler matches parts by it.
+                                event.calls.forEach { call ->
+                                    val id = "$streamId-tool-${toolCallCount++}"
+                                    Log.i(TAG, "model requested tool '${call.name}' (id=$id)")
+                                    emit(StreamChunk.ToolCallStart(id = id, toolName = call.name))
+                                    emit(StreamChunk.ToolCallDelta(id = id, inputDelta = call.argumentsJson))
+                                }
                             }
                         }
                     }
+                } catch (t: Throwable) {
+                    // Translate the LiteRT-LM SDK's raw native-error text into something the user
+                    // and the chat error surface can act on. The most common one — "Input token
+                    // ids are too long. Exceeding the maximum number of tokens allowed: N >= M"
+                    // — looks scary but means "your conversation is bigger than this model can
+                    // hold". Surface that with a recovery hint.
+                    throw translateSdkError(t, effectiveMaxNumTokens)
+                } finally {
+                    if (reasoningStarted) {
+                        runCatching { emit(StreamChunk.ReasoningEnd(reasoningId)) }
+                    }
+                    turnImages.forEach { bmp ->
+                        runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                    }
                 }
-            } catch (t: Throwable) {
-                // Translate the LiteRT-LM SDK's raw native-error text into something the user
-                // and the chat error surface can act on. The most common one — "Input token
-                // ids are too long. Exceeding the maximum number of tokens allowed: N >= M"
-                // — looks scary but means "your conversation is bigger than this model can
-                // hold". Surface that with a recovery hint.
-                throw translateSdkError(t, effectiveMaxNumTokens)
             }
-        }
 
-        // ---- Persist tok/s telemetry --------------------------------------------------
-        // After a clean stream the runtime stamps lastTelemetry with prefill / decode
-        // timings and character counts. Persist it per-model so the Settings page can
-        // render "Last gen: 12.4 tok/s prefill, 2.7 tok/s decode" without re-running
-        // inference. Best-effort: a write failure must never break the user's reply.
-        runtime.lastTelemetry?.let { tele ->
-            // Only persist samples with non-trivial timings — a zero-decode case would
-            // be the SDK emitting no tokens, which is already a bug we want to see
-            // elsewhere; persisting tps=0 muddies the rolling average.
-            if (tele.decodeMs > 100 && tele.outputCharCount > 0) {
-                runCatching {
-                    prefs.setPerfTelemetry(
-                        LocalRuntime.LiteRT,
-                        LocalRuntimePreferences.PerfSample(
-                            modelId = params.model.modelId,
-                            prefillTps = tele.prefillTps,
-                            decodeTps = tele.decodeTps,
-                            specDecodingEngaged = tele.specDecodingEngaged,
-                            sampledAtMs = System.currentTimeMillis(),
-                        ),
+            // ---- Persist tok/s telemetry --------------------------------------------------
+            // After a clean stream the runtime stamps lastTelemetry with prefill / decode
+            // timings and character counts. Persist it per-model so the Settings page can
+            // render "Last gen: 12.4 tok/s prefill, 2.7 tok/s decode" without re-running
+            // inference. Best-effort: a write failure must never break the user's reply.
+            runtime.lastTelemetry?.let { tele ->
+                // Only persist samples with non-trivial timings — a zero-decode case would
+                // be the SDK emitting no tokens, which is already a bug we want to see
+                // elsewhere; persisting tps=0 muddies the rolling average.
+                if (tele.decodeMs > 100 && tele.outputCharCount > 0) {
+                    runCatching {
+                        prefs.setPerfTelemetry(
+                            LocalRuntimePreferences.PerfSample(
+                                modelId = params.model.modelId,
+                                prefillTps = tele.prefillTps,
+                                decodeTps = tele.decodeTps,
+                                specDecodingEngaged = tele.specDecodingEngaged,
+                                sampledAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    }.onFailure { Log.w(TAG, "setPerfTelemetry failed", it) }
+                    Log.i(
+                        TAG,
+                        "telemetry: prefill=${"%.2f".format(tele.prefillTps)} tok/s decode=${"%.2f".format(tele.decodeTps)} tok/s " +
+                            "(prefillMs=${tele.prefillMs} decodeMs=${tele.decodeMs} inChars=${tele.inputCharCount} outChars=${tele.outputCharCount} " +
+                            "specDecoding=${tele.specDecodingEngaged})",
                     )
-                }.onFailure { Log.w(TAG, "setPerfTelemetry failed", it) }
-                Log.i(
-                    TAG,
-                    "telemetry: prefill=${"%.2f".format(tele.prefillTps)} tok/s decode=${"%.2f".format(tele.decodeTps)} tok/s " +
-                        "(prefillMs=${tele.prefillMs} decodeMs=${tele.decodeMs} inChars=${tele.inputCharCount} outChars=${tele.outputCharCount} " +
-                        "specDecoding=${tele.specDecodingEngaged})",
-                )
+                }
             }
-        }
 
-        // Close the stream. Tool calls were republished as tool parts above and have NOT
-        // run yet: the host executes them after applying approval and the HARDLINE floor,
-        // then calls back in with the results. Reporting "tool_calls" is what tells the
-        // agent loop to do that; reporting "stop" would end the turn with the model's
-        // request silently dropped.
-        emit(StreamChunk.Finish(finishReason = if (toolCallCount > 0) "tool_calls" else "stop"))
+            // Close the stream. Tool calls were republished as tool parts above and have NOT
+            // run yet: the host executes them after applying approval and the HARDLINE floor,
+            // then calls back in with the results. Reporting "tool_calls" is what tells the
+            // agent loop to do that; reporting "stop" would end the turn with the model's
+            // request silently dropped.
+            emit(StreamChunk.Finish(finishReason = if (toolCallCount > 0) "tool_calls" else "stop"))
+        }
     }
 
     /**
@@ -600,38 +679,7 @@ class LiteRtProvider(
      * `<tool_call>…</tool_call>` / `<tool_result>…</tool_result>` shape the prompt prefix
      * teaches the model, preserving prompt-engineered tool-calling continuity across turns.
      */
-    private fun renderTurnRawText(msg: UIMessage): String = buildString {
-        when (msg.role) {
-            MessageRole.USER -> {
-                append(
-                    msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-                )
-            }
-            MessageRole.ASSISTANT -> {
-                // Walk the parts in order so an assistant turn that interleaves text +
-                // tool calls is reconstructed faithfully.
-                for (part in msg.parts) {
-                    when (part) {
-                        is UIMessagePart.Text -> append(part.text)
-                        is UIMessagePart.Tool -> {
-                            val callJson = """{"name":"${part.toolName}","arguments":${part.input.ifBlank { "{}" }}}"""
-                            append("<tool_call>").append(callJson).append("</tool_call>")
-                            if (part.isExecuted) {
-                                val outText = part.output
-                                    .filterIsInstance<UIMessagePart.Text>()
-                                    .joinToString("") { it.text }
-                                if (outText.isNotEmpty()) {
-                                    append("\n<tool_result>").append(outText).append("</tool_result>")
-                                }
-                            }
-                        }
-                        else -> { /* image/audio/document parts not yet wired into LiteRT input */ }
-                    }
-                }
-            }
-            else -> { /* SYSTEM / TOOL are filtered out by the caller */ }
-        }
-    }
+    private fun renderTurnRawText(msg: UIMessage): String = renderLiteRtTurnRawText(msg)
 
     /** Convert a message into a [Turn] for the runtime's warm/cold KV-cache decision. */
     private fun UIMessage.toTurn(): Turn {
@@ -751,12 +799,6 @@ class LiteRtProvider(
     }
 
     companion object {
-        /** In-chat note shown once when the user attached image(s) to a vision-capable model
-         *  whose vision encoder could not initialise on this device (text-only fallback). */
-        private const val VISION_DROPPED_NOTE =
-            "[Note: this model's vision encoder is unavailable on this device, so attached " +
-                "images were not analysed. Replying from text only.]\n\n"
-
         /** Hard char-cap for the joined SYSTEM-message text. Tight on purpose: we
          *  want the user's actual system prompt ("You are X") to land, but NOT
          *  agent-core's auto-loaded skill body (~3-5k tokens of persona + tool
@@ -769,23 +811,29 @@ class LiteRtProvider(
         /** Rough chars-per-token used to turn a model's token context into a char budget. */
         private const val CHARS_PER_TOKEN = 4
 
+        internal fun systemMessageCharBudget(contextTokens: Int): Int {
+            val inputCharBudget = contextTokens.coerceAtLeast(0) * CHARS_PER_TOKEN / 2
+            return minOf(SYSTEM_MESSAGE_CHAR_BUDGET, inputCharBudget / 5).coerceAtLeast(0)
+        }
+
+        internal fun historyCharBudget(contextTokens: Int): Int {
+            val inputCharBudget = contextTokens.coerceAtLeast(0) * CHARS_PER_TOKEN / 2
+            val remaining = (inputCharBudget - systemMessageCharBudget(contextTokens)).coerceAtLeast(0)
+            return minOf(HISTORY_CHAR_BUDGET, remaining / 2).coerceAtLeast(0)
+        }
+
         /**
          * Char budget for the joined native tool declarations, scaled to the model's
-         * context the way the system prompt and history already are.
-         *
-         * Declarations are prompt text: the chat template renders every one of them ahead
-         * of the conversation. Leaving them uncapped let an assistant with a large enabled
-         * tool set push tens of thousands of characters of JSON schema into a model whose
-         * whole context is a few thousand tokens, which is far more than the 3.5k chars
-         * system + history are allowed between them.
-         *
-         * Half the context is reserved for the response; the system prompt and history
-         * budgets come off the input half first, and the declarations get what is left.
+         * context the way the system prompt and history already are. Never negative: tiny
+         * contexts get whatever remains after proportional system/history allocations
+         * (e.g. a 1280-token window still gets ~1030 chars for key tool declarations).
          */
-        internal fun toolDeclarationCharBudget(contextTokens: Int): Int =
-            (contextTokens * CHARS_PER_TOKEN / 2) -
-                SYSTEM_MESSAGE_CHAR_BUDGET -
-                HISTORY_CHAR_BUDGET
+        internal fun toolDeclarationCharBudget(contextTokens: Int): Int {
+            val inputCharBudget = contextTokens.coerceAtLeast(0) * CHARS_PER_TOKEN / 2
+            return (inputCharBudget -
+                systemMessageCharBudget(contextTokens) -
+                historyCharBudget(contextTokens)).coerceAtLeast(0)
+        }
 
         /**
          * The context the engine is actually configured with: what was asked for, clamped to
@@ -795,5 +843,63 @@ class LiteRtProvider(
          */
         internal fun engineContextTokens(requestedMaxTokens: Int, contextCeiling: Int?): Int =
             contextCeiling?.let { minOf(requestedMaxTokens, it) } ?: requestedMaxTokens
+    }
+}
+
+/**
+ * Renders one UIMessage into the raw text handed to the LiteRT runtime's chat template.
+ * Tool call names/arguments are JSON-escaped via kotlinx.serialization and non-text parts
+ * become explicit placeholders instead of disappearing silently.
+ */
+internal fun renderLiteRtTurnRawText(msg: UIMessage): String = buildString {
+    fun nonTextPlaceholder(part: UIMessagePart): String? = when (part) {
+        is UIMessagePart.Image -> "[image]"
+        is UIMessagePart.Audio -> "[audio]"
+        is UIMessagePart.Video -> "[video]"
+        is UIMessagePart.Document -> "[document: ${part.fileName}]"
+        is UIMessagePart.Reasoning -> "[reasoning]"
+        else -> null
+    }
+    when (msg.role) {
+        MessageRole.USER -> {
+            for (part in msg.parts) {
+                if (part is UIMessagePart.Text) append(part.text)
+                else nonTextPlaceholder(part)?.let { append(it) }
+            }
+        }
+        MessageRole.ASSISTANT -> {
+            for (part in msg.parts) {
+                when (part) {
+                    is UIMessagePart.Text -> append(part.text)
+                    is UIMessagePart.Tool -> {
+                        val arguments = runCatching {
+                            kotlinx.serialization.json.Json.parseToJsonElement(part.input.ifBlank { "{}" })
+                        }.getOrElse {
+                            JsonPrimitive(part.input)
+                        }
+                        val callJson = buildJsonObject {
+                            put("name", part.toolName)
+                            put("arguments", arguments)
+                        }.toString()
+                        append("<tool_call>").append(callJson).append("</tool_call>")
+                        if (part.isExecuted) {
+                            val outText = buildString {
+                                for (o in part.output) {
+                                    if (o is UIMessagePart.Text) append(o.text)
+                                    else nonTextPlaceholder(o)?.let { append(it) }
+                                }
+                            }
+                            if (outText.isNotEmpty()) {
+                                append("\n<tool_result>")
+                                    .append(outText.replace("</tool_result>", "&lt;/tool_result&gt;"))
+                                    .append("</tool_result>")
+                            }
+                        }
+                    }
+                    else -> nonTextPlaceholder(part)?.let { append(it) }
+                }
+            }
+        }
+        else -> { /* SYSTEM / TOOL are filtered out by the caller */ }
     }
 }

@@ -1,10 +1,12 @@
 package me.rerere.rikkahub.data.ai.mcp.control
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -22,14 +24,17 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.rikkahub.data.ai.mcp.McpOAuthState
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.ai.mcp.McpTool
 import me.rerere.rikkahub.data.ai.mcp.buildMcpToolName
+import me.rerere.rikkahub.data.ai.mcp.serverUrl
+import me.rerere.rikkahub.data.ai.mcp.withOAuthClearedIfEndpointChanged
 import me.rerere.rikkahub.data.ai.tools.HardlineCommandGuard
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.Assistant
 import kotlin.uuid.Uuid
 
@@ -51,6 +56,32 @@ import kotlin.uuid.Uuid
 private const val DEFAULT_CONNECT_TIMEOUT_SECONDS = 15
 private const val MAX_CONNECT_TIMEOUT_SECONDS = 60
 private const val MAX_STDIO_ENV = 32
+private const val ROLLBACK_SETTINGS_VISIBILITY_TIMEOUT_MS = 2_000L
+
+/** Minimal runtime surface the control tools need, extractable for JVM tests. */
+internal interface McpControlConnection {
+    val syncingStatus: StateFlow<Map<Uuid, McpStatus>>
+    fun markNextConnectionHeadless(serverId: Uuid, headless: Boolean)
+    suspend fun addClient(config: McpServerConfig, headless: Boolean = false)
+    suspend fun removeClient(config: McpServerConfig)
+    suspend fun forceResync(serverId: Uuid, headless: Boolean = false)
+}
+
+private fun McpManager.asControlConnection(): McpControlConnection {
+    val manager = this
+    return object : McpControlConnection {
+        override val syncingStatus: StateFlow<Map<Uuid, McpStatus>>
+            get() = manager.syncingStatus
+        override fun markNextConnectionHeadless(serverId: Uuid, headless: Boolean) =
+            manager.markNextConnectionHeadless(serverId, headless)
+        override suspend fun addClient(config: McpServerConfig, headless: Boolean) =
+            manager.addClient(config, headless = headless)
+        override suspend fun removeClient(config: McpServerConfig) =
+            manager.removeClient(config)
+        override suspend fun forceResync(serverId: Uuid, headless: Boolean) =
+            manager.forceResync(serverId, headless = headless)
+    }
+}
 
 /** ---------- Shared helpers ---------- */
 
@@ -68,12 +99,23 @@ private fun okEnv(builder: kotlinx.serialization.json.JsonObjectBuilder.() -> Un
 }
 
 /**
+ * Waits for the settings StateFlow to reflect a just-committed server config before calling
+ * McpManager.addClient (which re-reads settingsFlow.value as the source of truth).
+ */
+private suspend fun SettingsStore.awaitServerConfig(
+    serverId: Uuid,
+    predicate: (McpServerConfig) -> Boolean = { true },
+): Boolean = withTimeoutOrNull(ROLLBACK_SETTINGS_VISIBILITY_TIMEOUT_MS) {
+    settingsFlow.first { s -> s.mcpServers.any { it.id == serverId && predicate(it) } }
+} != null
+
+/**
  * Render the canonical server-view envelope used by mcp_add / mcp_update / mcp_test results
  * and as elements of mcp_list. Always redacts headers — the LLM doesn't need plain bytes
  * back since it just typed them. If the server isn't registered with the manager, status
  * defaults to DISABLED (the user can have a config in settings with enable=false).
  */
-private fun serverViewEnvelope(
+internal fun serverViewEnvelope(
     config: McpServerConfig,
     status: McpStatus?,
     builder: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit = {},
@@ -81,12 +123,19 @@ private fun serverViewEnvelope(
     put("id", config.id.toString())
     put("name", config.commonOptions.name)
     put("transport", transportLabel(config))
-    put("url", urlOf(config))
+    put(
+        "url",
+        if (config is McpServerConfig.StdioTransportServer) {
+            urlOf(config)
+        } else {
+            McpApprovalRenderer.redactDisplayUrl(urlOf(config))
+        },
+    )
     put("enabled", config.commonOptions.enable)
     val (statusLabel, errorMessage) = renderStatus(config.commonOptions.enable, status)
     put("status", statusLabel)
     put("tool_count", config.commonOptions.tools.size)
-    if (errorMessage != null) put("error", errorMessage)
+    if (errorMessage != null) put("error", McpApprovalRenderer.redactMessage(errorMessage))
     putJsonArray("headers") {
         McpHeaderRedactor.redactHeaders(config.commonOptions.headers).forEach { (n, v) ->
             addJsonObject {
@@ -97,8 +146,8 @@ private fun serverViewEnvelope(
     }
     if (config is McpServerConfig.StdioTransportServer) {
         put("workspace_id", config.workspaceId)
-        put("command", config.command)
-        putJsonArray("args") { config.args.forEach { add(it) } }
+        put("command", McpApprovalRenderer.redactStdioCommand(config.command))
+        putJsonArray("args") { McpApprovalRenderer.redactStdioArgs(config.args).forEach { add(it) } }
         put("cwd", config.cwd)
         // env 值不返回给 LLM, 只暴露 key 集合 (与审批渲染一致)
         putJsonArray("env_keys") { config.env.keys.sorted().forEach { add(it) } }
@@ -115,7 +164,7 @@ private fun transportLabel(config: McpServerConfig): String = when (config) {
 private fun urlOf(config: McpServerConfig): String = when (config) {
     is McpServerConfig.SseTransportServer -> config.url
     is McpServerConfig.StreamableHTTPServer -> config.url
-    is McpServerConfig.StdioTransportServer -> config.command
+    is McpServerConfig.StdioTransportServer -> McpApprovalRenderer.redactStdioCommand(config.command)
 }
 
 private fun renderStatus(enabled: Boolean, status: McpStatus?): Pair<String, String?> {
@@ -143,7 +192,7 @@ private fun parseHeaders(raw: JsonElement?): List<Pair<String, String>> {
 
 private fun parseUuid(raw: String?): Uuid? = raw?.let { runCatching { Uuid.parse(it.trim()) }.getOrNull() }
 
-private fun Settings.callingAssistantId(callerId: Uuid?): Uuid = callerId ?: getCurrentAssistant().id
+private fun Settings.callingAssistantId(callerId: Uuid?): Uuid = callerId ?: DEFAULT_ASSISTANT_ID
 
 private fun Settings.callingAssistantMcpServers(callerId: Uuid?): Set<Uuid> =
     assistants.find { it.id == callingAssistantId(callerId) }?.mcpServers.orEmpty()
@@ -200,12 +249,14 @@ private fun buildConfig(
     args: List<String> = emptyList(),
     cwd: String = "",
     env: Map<String, String> = emptyMap(),
+    oauth: McpOAuthState? = null,
 ): McpServerConfig {
     val common = McpCommonOptions(
         enable = enabled,
         name = name,
         headers = headers,
         tools = existingTools,
+        oauth = oauth,
     )
     return when (transport) {
         "sse" -> McpServerConfig.SseTransportServer(id = id, commonOptions = common, url = url)
@@ -228,6 +279,7 @@ private fun validateStdioFields(
     workspaceId: String,
     command: String,
     args: List<String>,
+    cwd: String = "",
     env: Map<String, String>,
 ): McpControlValidation.Result<Unit> {
     if (workspaceId.isBlank()) {
@@ -248,14 +300,26 @@ private fun validateStdioFields(
             "env exceeds $MAX_STDIO_ENV entries (got ${env.size})"
         )
     }
+    if (McpControlValidation.containsControlCharacter(command, allowTab = false) ||
+        args.any { McpControlValidation.containsControlCharacter(it, allowTab = false) } ||
+        McpControlValidation.containsControlCharacter(workspaceId, allowTab = false) ||
+        (cwd.isNotEmpty() && McpControlValidation.containsControlCharacter(cwd, allowTab = false))
+    ) {
+        return McpControlValidation.Result.Reject(
+            "invalid_command",
+            "stdio workspace/command/args/cwd may not contain NUL or control characters"
+        )
+    }
     for ((key, value) in env) {
         if (key.isBlank()) {
             return McpControlValidation.Result.Reject("invalid_env_key", "env key may not be blank")
         }
-        if (key.contains('\r') || key.contains('\n') || value.contains('\r') || value.contains('\n')) {
+        if (McpControlValidation.containsControlCharacter(key, allowTab = false) ||
+            McpControlValidation.containsControlCharacter(value, allowTab = true)
+        ) {
             return McpControlValidation.Result.Reject(
                 "invalid_env_value",
-                "env key/value may not contain CR or LF"
+                "env key/value may not contain NUL or control characters"
             )
         }
     }
@@ -302,19 +366,35 @@ private data class StdioFields(
 )
 
 /**
- * Wait until the manager reports a terminal status (Connected or Error) for [serverId], or
- * the timeout elapses. Returns the last observed status (which may still be Connecting if
- * the timeout was hit — caller renders that as CONNECTING and the LLM can poll with
- * mcp_test).
+ * Wait until the manager reports a terminal status for [serverId], or the timeout elapses.
+ * WaitingForWorkspace and NeedsAuthorization are terminal for the current attempt: they
+ * cannot become Connected without an external event (rootfs install / user OAuth), so
+ * waiting for the full timeout would just stall the LLM uselessly.
  */
-private suspend fun awaitTerminal(manager: McpManager, serverId: Uuid, timeoutMs: Long): McpStatus? {
+/**
+ * True when [config] is allowed to connect under the strict unattended MCP egress policy.
+ * Stdio servers require an interactive workspace, and loopback/private HTTP endpoints are
+ * rejected by [McpUrlGuard] in headless mode.
+ */
+internal fun canConnectUnderHeadlessPolicy(config: McpServerConfig): Boolean = when (config) {
+    is McpServerConfig.StdioTransportServer -> false
+    else -> McpUrlGuard.check(config.serverUrl, headless = true) is McpUrlGuard.Result.Ok
+}
+
+internal fun isMcpTerminalStatus(status: McpStatus?): Boolean = when (status) {
+    McpStatus.Connected,
+    McpStatus.NeedsAuthorization,
+    McpStatus.WaitingForWorkspace,
+    is McpStatus.Error -> true
+    else -> false
+}
+
+private suspend fun awaitTerminal(manager: McpControlConnection, serverId: Uuid, timeoutMs: Long): McpStatus? {
     return withTimeoutOrNull(timeoutMs) {
         while (true) {
             val s = manager.syncingStatus.value[serverId]
-            when (s) {
-                McpStatus.Connected, is McpStatus.Error -> return@withTimeoutOrNull s
-                else -> delay(150)
-            }
+            if (isMcpTerminalStatus(s)) return@withTimeoutOrNull s
+            delay(150)
         }
         @Suppress("UNREACHABLE_CODE") null
     } ?: manager.syncingStatus.value[serverId]
@@ -379,7 +459,14 @@ internal fun classifyMcpError(message: String): Pair<String, String> {
 
 /** ---------- Tool factories ---------- */
 
-fun mcpListTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid?): Tool = Tool(
+fun mcpListTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid?): Tool =
+    buildMcpListTool(settingsStore, manager.asControlConnection(), callerId)
+
+internal fun buildMcpListTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid?,
+): Tool = Tool(
     name = "mcp_list",
     description = """
         List all configured MCP servers with their connection status and tool counts. Read-only.
@@ -405,7 +492,14 @@ fun mcpListTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uui
     },
 )
 
-fun mcpGetTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid?): Tool = Tool(
+fun mcpGetTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid?): Tool =
+    buildMcpGetTool(settingsStore, manager.asControlConnection(), callerId)
+
+internal fun buildMcpGetTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid?,
+): Tool = Tool(
     name = "mcp_get",
     description = """
         Return the full configuration of a single MCP server by id, including its redacted
@@ -449,7 +543,19 @@ fun mcpGetTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
     },
 )
 
-fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid?): Tool = Tool(
+fun mcpAddTool(
+    settingsStore: SettingsStore,
+    manager: McpManager,
+    callerId: Uuid?,
+    isHeadless: () -> Boolean,
+): Tool = buildMcpAddTool(settingsStore, manager.asControlConnection(), callerId, isHeadless)
+
+internal fun buildMcpAddTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid?,
+    isHeadless: () -> Boolean,
+): Tool = Tool(
     name = "mcp_add",
     description = """
         Add a new MCP server. Pass transport="sse" or "streamable_http" with an http(s)
@@ -537,6 +643,7 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
     needsApproval = { true },
     execute = { args ->
         val params = args.jsonObject
+        val headless = isHeadless()
         val transport = params["transport"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
             ?: return@Tool errEnv("invalid_transport", "transport is required and must be 'sse', 'streamable_http', or 'stdio'")
         if (transport != "sse" && transport != "streamable_http" && transport != "stdio") {
@@ -553,7 +660,7 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
             .coerceIn(1, MAX_CONNECT_TIMEOUT_SECONDS)
 
         if (transport == "stdio") {
-            if (McpUrlGuard.currentlyHeadless()) {
+            if (headless) {
                 return@Tool errEnv(
                     "stdio_requires_interactive",
                     "stdio MCP servers require an interactive context (the user must be present); " +
@@ -564,14 +671,14 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
             if (rawUrl.isBlank()) {
                 return@Tool errEnv("invalid_url", "url is required for $transport transport")
             }
-            val urlCheck = McpUrlGuard.check(rawUrl, headless = McpUrlGuard.currentlyHeadless())
+            val urlCheck = McpUrlGuard.check(rawUrl, headless = headless)
             if (urlCheck is McpUrlGuard.Result.Reject) {
                 return@Tool errEnv(urlCheck.error, urlCheck.detail)
             }
         }
         val stdio = if (transport == "stdio") parseStdioParams(params) else null
         if (stdio != null) {
-            val stdioCheck = validateStdioFields(stdio.workspaceId, stdio.command, stdio.args, stdio.env)
+            val stdioCheck = validateStdioFields(stdio.workspaceId, stdio.command, stdio.args, stdio.cwd, stdio.env)
             if (stdioCheck is McpControlValidation.Result.Reject) {
                 return@Tool errEnv(stdioCheck.error, stdioCheck.detail)
             }
@@ -600,6 +707,9 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
             cwd = stdio?.cwd ?: "",
             env = stdio?.env ?: emptyMap(),
         )
+        if (enabled) {
+            manager.markNextConnectionHeadless(newId, headless)
+        }
         settingsStore.update { old ->
             old.copy(
                 mcpServers = old.mcpServers + config,
@@ -609,7 +719,8 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
             )
         }
         if (enabled) {
-            manager.addClient(config)
+            settingsStore.awaitServerConfig(newId) { it == config }
+            manager.addClient(config, headless = headless)
             awaitTerminal(manager, newId, timeoutSec * 1000L)
         }
         val finalStatus = manager.syncingStatus.value[newId]
@@ -627,14 +738,19 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
                 )
             }
             val (kind, hint) = classifyMcpError(finalStatus.message)
+            val safeError = McpApprovalRenderer.redactMessage(finalStatus.message)
             return@Tool errEnv(
                 kind,
-                "MCP add failed: ${finalStatus.message}. $hint Server config rolled back; you can retry with the same name.",
+                "MCP add failed: $safeError. $hint Server config rolled back; you can retry with the same name.",
                 extra = mapOf(
-                    "raw_error" to kotlinx.serialization.json.JsonPrimitive(finalStatus.message),
-                    "name" to kotlinx.serialization.json.JsonPrimitive(name),
-                    "url" to kotlinx.serialization.json.JsonPrimitive(
-                        if (transport == "stdio") (stdio?.command ?: "") else rawUrl.trim()
+                    "raw_error" to JsonPrimitive(safeError),
+                    "name" to JsonPrimitive(name),
+                    "url" to JsonPrimitive(
+                        if (transport == "stdio") {
+                            McpApprovalRenderer.redactStdioCommand(stdio?.command ?: "")
+                        } else {
+                            McpApprovalRenderer.redactDisplayUrl(rawUrl.trim())
+                        }
                     ),
                 ),
             )
@@ -645,7 +761,19 @@ fun mcpAddTool(settingsStore: SettingsStore, manager: McpManager, callerId: Uuid
     },
 )
 
-fun mcpUpdateTool(settingsStore: SettingsStore, manager: McpManager): Tool = Tool(
+fun mcpUpdateTool(
+    settingsStore: SettingsStore,
+    manager: McpManager,
+    callerId: Uuid? = null,
+    isHeadless: () -> Boolean,
+): Tool = buildMcpUpdateTool(settingsStore, manager.asControlConnection(), callerId, isHeadless)
+
+internal fun buildMcpUpdateTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid? = null,
+    isHeadless: () -> Boolean,
+): Tool = Tool(
     name = "mcp_update",
     description = """
         Replace an existing MCP server's configuration in one shot. Body matches mcp_add plus
@@ -695,6 +823,7 @@ fun mcpUpdateTool(settingsStore: SettingsStore, manager: McpManager): Tool = Too
     needsApproval = { true },
     execute = { args ->
         val params = args.jsonObject
+        val headless = isHeadless()
         val rawId = params["id"]?.jsonPrimitive?.contentOrNull
         val serverId = parseUuid(rawId)
             ?: return@Tool errEnv("invalid_id", "id is required and must be a valid UUID; got '$rawId'")
@@ -714,7 +843,7 @@ fun mcpUpdateTool(settingsStore: SettingsStore, manager: McpManager): Tool = Too
         val old = all.firstOrNull { it.id == serverId }
             ?: return@Tool errEnv("unknown_mcp_server_id", "no MCP server registered with id $serverId")
         if (transport == "stdio") {
-            if (McpUrlGuard.currentlyHeadless()) {
+            if (headless) {
                 return@Tool errEnv(
                     "stdio_requires_interactive",
                     "stdio MCP servers require an interactive context (the user must be present); " +
@@ -725,14 +854,14 @@ fun mcpUpdateTool(settingsStore: SettingsStore, manager: McpManager): Tool = Too
             if (rawUrl.isBlank()) {
                 return@Tool errEnv("invalid_url", "url is required for $transport transport")
             }
-            val urlCheck = McpUrlGuard.check(rawUrl, headless = McpUrlGuard.currentlyHeadless())
+            val urlCheck = McpUrlGuard.check(rawUrl, headless = headless)
             if (urlCheck is McpUrlGuard.Result.Reject) {
                 return@Tool errEnv(urlCheck.error, urlCheck.detail)
             }
         }
         val stdio = if (transport == "stdio") parseStdioParams(params) else null
         if (stdio != null) {
-            val stdioCheck = validateStdioFields(stdio.workspaceId, stdio.command, stdio.args, stdio.env)
+            val stdioCheck = validateStdioFields(stdio.workspaceId, stdio.command, stdio.args, stdio.cwd, stdio.env)
             if (stdioCheck is McpControlValidation.Result.Reject) {
                 return@Tool errEnv(stdioCheck.error, stdioCheck.detail)
             }
@@ -759,22 +888,81 @@ fun mcpUpdateTool(settingsStore: SettingsStore, manager: McpManager): Tool = Too
             args = stdio?.args ?: emptyList(),
             cwd = stdio?.cwd ?: "",
             env = stdio?.env ?: emptyMap(),
-        )
+            oauth = old.commonOptions.oauth,
+        ).let { updated ->
+            // Never send an old authorization token to a new endpoint; only reuse OAuth
+            // client/authorization state when transport and server URL are unchanged.
+            updated.withOAuthClearedIfEndpointChanged(old)
+        }
         manager.removeClient(old)
+        if (enabled) {
+            manager.markNextConnectionHeadless(serverId, headless)
+        }
         settingsStore.update { s ->
             s.copy(mcpServers = s.mcpServers.map { if (it.id == serverId) newConfig else it })
         }
         if (enabled) {
-            manager.addClient(newConfig)
+            settingsStore.awaitServerConfig(serverId) { it == newConfig }
+            manager.addClient(newConfig, headless = headless)
             awaitTerminal(manager, serverId, timeoutSec * 1000L)
         }
         val finalConfig = settingsStore.settingsFlow.value.mcpServers.firstOrNull { it.id == serverId } ?: newConfig
         val finalStatus = manager.syncingStatus.value[serverId]
+        if (finalStatus is McpStatus.Error) {
+            // A failed update must not replace a previously working server configuration.
+            val (kind, hint) = classifyMcpError(finalStatus.message)
+            val safeError = McpApprovalRenderer.redactMessage(finalStatus.message)
+            manager.removeClient(newConfig)
+            // The restored config may be a stdio server or a loopback endpoint that is only
+            // allowed in an interactive context (for example when a headless caller failed to
+            // switch it to a remote HTTP URL). Reconnect it under the interactive policy so
+            // rollback actually restores the previously working server instead of leaving it
+            // permanently broken; headless calls still reject it at call time.
+            val rollbackHeadless = headless && canConnectUnderHeadlessPolicy(old)
+            if (old.commonOptions.enable) {
+                manager.markNextConnectionHeadless(serverId, rollbackHeadless)
+            }
+            settingsStore.update { s ->
+                s.copy(mcpServers = s.mcpServers.map { if (it.id == serverId) old else it })
+            }
+            // Wait briefly for the settings StateFlow to expose the restored config so the old
+            // client can be reconnected deterministically (the settings-flow reconciler also
+            // picks up the restored config as a fallback).
+            val restoredVisible = settingsStore.awaitServerConfig(serverId) { it == old }
+            if (old.commonOptions.enable && restoredVisible) {
+                manager.addClient(old, headless = rollbackHeadless)
+            }
+            return@Tool errEnv(
+                kind,
+                "MCP update failed: $safeError. $hint Previous server configuration restored.",
+                extra = mapOf(
+                    "raw_error" to JsonPrimitive(safeError),
+                    "name" to JsonPrimitive(old.commonOptions.name),
+                    "url" to JsonPrimitive(
+                        if (old is McpServerConfig.StdioTransportServer) {
+                            McpApprovalRenderer.redactStdioCommand(old.command)
+                        } else {
+                            McpApprovalRenderer.redactDisplayUrl(old.serverUrl)
+                        }
+                    ),
+                ),
+            )
+        }
         listOf(UIMessagePart.Text(serverViewEnvelope(finalConfig, finalStatus).toString()))
     },
 )
 
-fun mcpDeleteTool(settingsStore: SettingsStore, manager: McpManager): Tool = Tool(
+fun mcpDeleteTool(
+    settingsStore: SettingsStore,
+    manager: McpManager,
+    callerId: Uuid? = null,
+): Tool = buildMcpDeleteTool(settingsStore, manager.asControlConnection(), callerId)
+
+internal fun buildMcpDeleteTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid? = null,
+): Tool = Tool(
     name = "mcp_delete",
     description = """
         Remove an MCP server. Disconnects the client, cancels any pending reconnect, and
@@ -797,14 +985,13 @@ fun mcpDeleteTool(settingsStore: SettingsStore, manager: McpManager): Tool = Too
         val old = all.firstOrNull { it.id == serverId }
             ?: return@Tool errEnv("unknown_mcp_server_id", "no MCP server registered with id $serverId")
         manager.removeClient(old)
-        settingsStore.update { s -> s.copy(mcpServers = s.mcpServers.filter { it.id != serverId }) }
-        // Drop any assistant references to this server so the LLM doesn't keep trying to
-        // call its (now-orphan) tools. Mirrors the cleanup done by PreferencesStore.
+        // Delete the config and every assistant reference in a single transactional update.
         settingsStore.update { s ->
             s.copy(
+                mcpServers = s.mcpServers.filter { it.id != serverId },
                 assistants = s.assistants.map { a ->
                     a.copy(mcpServers = a.mcpServers.filter { it != serverId }.toSet())
-                }
+                },
             )
         }
         okEnv {
@@ -815,7 +1002,19 @@ fun mcpDeleteTool(settingsStore: SettingsStore, manager: McpManager): Tool = Too
     },
 )
 
-fun mcpSetEnabledTool(settingsStore: SettingsStore, manager: McpManager): Tool = Tool(
+fun mcpSetEnabledTool(
+    settingsStore: SettingsStore,
+    manager: McpManager,
+    callerId: Uuid? = null,
+    isHeadless: () -> Boolean,
+): Tool = buildMcpSetEnabledTool(settingsStore, manager.asControlConnection(), callerId, isHeadless)
+
+internal fun buildMcpSetEnabledTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid? = null,
+    isHeadless: () -> Boolean,
+): Tool = Tool(
     name = "mcp_set_enabled",
     description = """
         Toggle a server's enabled flag. Disabling tears down its client; enabling reconnects.
@@ -832,6 +1031,7 @@ fun mcpSetEnabledTool(settingsStore: SettingsStore, manager: McpManager): Tool =
     needsApproval = { true },
     execute = { args ->
         val params = args.jsonObject
+        val headless = isHeadless()
         val rawId = params["id"]?.jsonPrimitive?.contentOrNull
         val serverId = parseUuid(rawId)
             ?: return@Tool errEnv("invalid_id", "id is required and must be a valid UUID; got '$rawId'")
@@ -842,12 +1042,18 @@ fun mcpSetEnabledTool(settingsStore: SettingsStore, manager: McpManager): Tool =
             ?: return@Tool errEnv("unknown_mcp_server_id", "no MCP server registered with id $serverId")
         // 与 mcp_add/mcp_update 一致: headless (定时任务/子代理/工作流) 下禁止启用 stdio
         // 本地进程 —— 它会无提示地拉起一个 workspace rootfs 内的进程
-        if (enabled && old is McpServerConfig.StdioTransportServer && McpUrlGuard.currentlyHeadless()) {
+        if (enabled && old is McpServerConfig.StdioTransportServer && headless) {
             return@Tool errEnv(
                 "stdio_requires_interactive",
                 "stdio MCP servers require an interactive context (the user must be present); " +
                     "this call is running headless"
             )
+        }
+        if (enabled && old !is McpServerConfig.StdioTransportServer) {
+            val urlCheck = McpUrlGuard.check(old.serverUrl, headless = headless)
+            if (urlCheck is McpUrlGuard.Result.Reject) {
+                return@Tool errEnv(urlCheck.error, urlCheck.detail)
+            }
         }
         if (old.commonOptions.enable == enabled) {
             // No-op: still return the current view so the LLM knows.
@@ -858,6 +1064,9 @@ fun mcpSetEnabledTool(settingsStore: SettingsStore, manager: McpManager): Tool =
             )
         }
         val newConfig = old.clone(commonOptions = old.commonOptions.copy(enable = enabled))
+        if (enabled) {
+            manager.markNextConnectionHeadless(serverId, headless)
+        }
         settingsStore.update { s ->
             s.copy(mcpServers = s.mcpServers.map { if (it.id == serverId) newConfig else it })
         }
@@ -871,7 +1080,19 @@ fun mcpSetEnabledTool(settingsStore: SettingsStore, manager: McpManager): Tool =
     },
 )
 
-fun mcpTestTool(settingsStore: SettingsStore, manager: McpManager): Tool = Tool(
+fun mcpTestTool(
+    settingsStore: SettingsStore,
+    manager: McpManager,
+    callerId: Uuid? = null,
+    isHeadless: () -> Boolean,
+): Tool = buildMcpTestTool(settingsStore, manager.asControlConnection(), callerId, isHeadless)
+
+internal fun buildMcpTestTool(
+    settingsStore: SettingsStore,
+    manager: McpControlConnection,
+    callerId: Uuid? = null,
+    isHeadless: () -> Boolean,
+): Tool = Tool(
     name = "mcp_test",
     description = """
         Force a re-connect + tool re-sync for a server right now and report the result. Read-only
@@ -891,6 +1112,7 @@ fun mcpTestTool(settingsStore: SettingsStore, manager: McpManager): Tool = Tool(
     },
     execute = { args ->
         val params = args.jsonObject
+        val headless = isHeadless()
         val rawId = params["id"]?.jsonPrimitive?.contentOrNull
         val serverId = parseUuid(rawId)
             ?: return@Tool errEnv("invalid_id", "id is required and must be a valid UUID; got '$rawId'")
@@ -901,7 +1123,21 @@ fun mcpTestTool(settingsStore: SettingsStore, manager: McpManager): Tool = Tool(
         if (!current.commonOptions.enable) {
             return@Tool errEnv("server_disabled", "server '${current.commonOptions.name}' is disabled; enable it first with mcp_set_enabled")
         }
-        manager.forceResync(serverId)
+        if (current is McpServerConfig.StdioTransportServer && headless) {
+            return@Tool errEnv(
+                "stdio_requires_interactive",
+                "stdio MCP servers require an interactive context (the user must be present); " +
+                    "this call is running headless"
+            )
+        }
+        if (current !is McpServerConfig.StdioTransportServer) {
+            val urlCheck = McpUrlGuard.check(current.serverUrl, headless = headless)
+            if (urlCheck is McpUrlGuard.Result.Reject) {
+                return@Tool errEnv(urlCheck.error, urlCheck.detail)
+            }
+        }
+        manager.markNextConnectionHeadless(serverId, headless)
+        manager.forceResync(serverId, headless = headless)
         awaitTerminal(manager, serverId, timeoutSec * 1000L)
         val finalConfig = settingsStore.settingsFlow.value.mcpServers.firstOrNull { it.id == serverId } ?: current
         val finalStatus = manager.syncingStatus.value[serverId]
@@ -945,7 +1181,7 @@ fun mcpListToolsTool(settingsStore: SettingsStore, callerId: Uuid?): Tool = Tool
         // #88: same resolution as mcp_list / McpManager.getAllAvailableTools(). Not-enabled
         // servers stay in the listing (kept above, unchanged) — this only adds the flag so
         // the gap is diagnosable rather than filtering it away.
-        val assistantServerIds = settings.getCurrentAssistant().mcpServers
+        val assistantServerIds = settings.callingAssistantMcpServers(callerId)
         val arr = buildJsonArray {
             for (server in targets) {
                 val enabledForAssistant = isEnabledForAssistant(server.id, assistantServerIds)
@@ -974,7 +1210,10 @@ fun mcpListToolsTool(settingsStore: SettingsStore, callerId: Uuid?): Tool = Tool
     },
 )
 
-fun mcpSetToolApprovalTool(settingsStore: SettingsStore): Tool = Tool(
+fun mcpSetToolApprovalTool(
+    settingsStore: SettingsStore,
+    callerId: Uuid? = null,
+): Tool = Tool(
     name = "mcp_set_tool_approval",
     description = """
         Set the needsApproval flag on a single MCP tool exposed by a given server. Useful

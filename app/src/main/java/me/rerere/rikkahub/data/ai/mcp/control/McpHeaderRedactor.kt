@@ -26,17 +26,51 @@ object McpHeaderRedactor {
     private val SENSITIVE_HEADER_NAMES: Set<String> = setOf(
         "authorization",
         "proxy-authorization",
+        "proxy-authenticate",
+        "www-authenticate",
         "x-api-key",
+        "api-key",
         "x-api-token",
         "x-auth-token",
         "x-access-token",
+        "x-auth",
+        "x-access-key",
+        "x-secret-key",
+        "x-goog-api-key",
+        "private-token",
+        "x-gitlab-token",
+        "x-gitlab-private-token",
+        "x-hub-signature",
+        "x-hub-signature-256",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "x-session-token",
+        "x-client-secret",
+        "x-csrf-token",
+        "x-xsrf-token",
         "cookie",
         "set-cookie",
-        "x-csrf-token",
     )
 
-    fun isSensitive(headerName: String): Boolean =
-        headerName.trim().lowercase() in SENSITIVE_HEADER_NAMES
+    private val SENSITIVE_HEADER_SUFFIXES = listOf(
+        "-token",
+        "-api-key",
+        "-secret",
+        "-secret-key",
+        "-access-key",
+        "-credential",
+        "-signature",
+    )
+
+    fun isSensitive(headerName: String): Boolean {
+        val lower = headerName.trim().lowercase()
+        if (lower in SENSITIVE_HEADER_NAMES) return true
+        return lower.contains("secret") ||
+            lower.contains("password") ||
+            lower.contains("credential") ||
+            lower.endsWith("-signature") ||
+            SENSITIVE_HEADER_SUFFIXES.any(lower::endsWith)
+    }
 
     /**
      * Redact the value of one header. For sensitive names, returns `…<last4>` if the value

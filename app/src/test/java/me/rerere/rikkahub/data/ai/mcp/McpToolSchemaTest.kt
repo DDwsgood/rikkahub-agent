@@ -10,6 +10,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class McpToolSchemaTest {
+    @Test(expected = IllegalArgumentException::class)
+    fun `branching references share an expansion budget`() {
+        val defs = (1..20).joinToString(",") { i ->
+            val child = "{\"\$ref\":\"#/\$defs/N${i - 1}\"}"
+            "\"N$i\":{\"anyOf\":[$child,$child]}"
+        }
+        convert("{\"x\":{\"\$ref\":\"#/\$defs/N20\"}}", "{$defs}")
+    }
+
     private fun json(text: String): JsonObject = Json.parseToJsonElement(text).jsonObject
 
     private fun convert(properties: String, defs: String? = null): JsonObject {
@@ -149,5 +158,33 @@ class McpToolSchemaTest {
 
         assertEquals(json("""{"trigger": {"description": "kept"}, "remote": {}}"""), result)
         assertFalse(result.toString().contains("\$ref"))
+    }
+
+    @Test
+    fun `json pointer fragment percent decoding handles spaces and plus signs`() {
+        val result = convert(
+            properties = """
+                {
+                  "spaced": {"${'$'}ref": "#/${'$'}defs/Foo%20Bar"},
+                  "plus": {"${'$'}ref": "#/${'$'}defs/a+b"}
+                }
+            """,
+            defs = """
+                {
+                  "Foo Bar": {"type": "string"},
+                  "a+b": {"type": "integer"}
+                }
+            """,
+        )
+        assertEquals(json("""{"spaced":{"type":"string"},"plus":{"type":"integer"}}"""), result)
+    }
+
+    @Test
+    fun `invalid percent escape ref degrades instead of throwing`() {
+        val result = convert(
+            properties = """{"trigger": {"${'$'}ref": "#/${'$'}defs/Bad%ZZ"}}""",
+            defs = """{"Bad%ZZ": {"type": "string"}}""",
+        )
+        assertEquals(json("""{"trigger": {}}"""), result)
     }
 }

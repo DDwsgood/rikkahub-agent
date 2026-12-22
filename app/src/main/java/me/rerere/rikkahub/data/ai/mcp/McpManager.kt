@@ -23,9 +23,9 @@ import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.event.AppEventBus
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -33,8 +33,15 @@ import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceShellStatus
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import me.rerere.rikkahub.data.ai.net.withEgressGuard
+import me.rerere.rikkahub.data.ai.net.withMcpEgressGuard
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
+
+private const val MAX_MCP_IMAGE_BYTES = 16L * 1024 * 1024
+private const val MAX_MCP_IMAGE_BASE64_CHARS = ((MAX_MCP_IMAGE_BYTES + 2) / 3) * 4
+private const val MAX_MCP_TEXT_CHARS = 1_000_000
+private const val MCP_TEXT_TRUNCATION_SUFFIX = "\n…[truncated]"
 
 /**
  * MCP 子系统的公共入口。
@@ -49,16 +56,29 @@ class McpManager(
     private val workspaceRepository: WorkspaceRepository,
     appEventBus: AppEventBus,
 ) {
-    private val okHttpClient = OkHttpClient.Builder()
+    private val baseOkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(120, TimeUnit.SECONDS)
-        .followSslRedirects(true)
-        .followRedirects(true)
+        .followSslRedirects(false)
+        .followRedirects(false)
         .build()
         .also { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) }
 
-    private val httpClient = HttpClient(OkHttp) {
+    // Connection-time SSRF/DNS guard for MCP sessions. Interactive loopback (Termux/mcp-proxy)
+    // stays reachable; headless connections use a separate client that also rejects hostnames
+    // resolving to loopback. Link-local/metadata, RFC1918/CGNAT/ULA and ambiguous literals are
+    // blocked on DNS results and literal-IP redirect hops in both modes. Long-lived SSE streams
+    // keep their read timeout.
+    private val interactiveOkHttpClient = createMcpOkHttpClient(baseOkHttpClient, headless = false)
+        .also { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) }
+    private val headlessOkHttpClient = createMcpOkHttpClient(baseOkHttpClient, headless = true)
+        .also { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) }
+    private val interactiveHttpClient = buildMcpHttpClient(interactiveOkHttpClient)
+    private val headlessHttpClient = buildMcpHttpClient(headlessOkHttpClient)
+
+    private fun buildMcpHttpClient(okHttpClient: OkHttpClient): HttpClient = HttpClient(OkHttp) {
+        followRedirects = false
         engine {
             preconfigured = okHttpClient
         }
@@ -79,16 +99,20 @@ class McpManager(
     private val oauthCoordinator = McpOAuthCoordinator(
         settingsStore = settingsStore,
         appScope = appScope,
-        oauthClient = OAuthHttpClient(okHttpClient),
-        discoveryClient = McpOAuthDiscoveryClient(okHttpClient),
+        oauthClient = OAuthHttpClient(baseOkHttpClient.withEgressGuard()),
+        discoveryClient = McpOAuthDiscoveryClient(baseOkHttpClient),
         callbackServer = oauthCallbackServer,
         authorizationLauncher = CustomTabsOAuthAuthorizationLauncher,
         updateStatus = statusStore::update,
+        statusProvider = { id -> statusStore.status.value[id] },
+        onAuthorized = { id -> connectAuthorized(id) },
     )
     private val sessionRegistry = McpSessionRegistry(
         settingsStore = settingsStore,
         appScope = appScope,
-        httpClient = httpClient,
+        httpClientProvider = { headless ->
+            if (headless) headlessHttpClient else interactiveHttpClient
+        },
         oauthCoordinator = oauthCoordinator,
         statusStore = statusStore,
         workspaceRepository = workspaceRepository,
@@ -138,10 +162,9 @@ class McpManager(
 
     fun getStatus(config: McpServerConfig): Flow<McpStatus> = sessionRegistry.getStatus(config.id)
 
-    fun getAllAvailableTools(assistantId: Uuid? = null): List<Triple<Uuid, String, McpTool>> {
+    fun getAllAvailableTools(assistantId: Uuid = DEFAULT_ASSISTANT_ID): List<Triple<Uuid, String, McpTool>> {
         val settings = settingsStore.settingsFlow.value
-        val assistant = if (assistantId == null) settings.getCurrentAssistant()
-        else settings.assistants.find { it.id == assistantId } ?: return emptyList()
+        val assistant = settings.assistants.find { it.id == assistantId } ?: return emptyList()
         // 只暴露当前真正 Connected 的 server 工具: 断线 / WaitingForWorkspace / rootfs
         // 重装期间, 持久化配置里的旧工具不得再注入模型 (调用会失败或指向已关闭的进程)。
         val connectedServers = sessionRegistry.getConnectedServerIds()
@@ -154,7 +177,17 @@ class McpManager(
             }
     }
 
-    suspend fun callTool(assistantId: Uuid, serverId: Uuid, toolName: String, args: JsonObject): List<UIMessagePart> {
+    suspend fun callTool(
+        assistantId: Uuid,
+        serverId: Uuid,
+        toolName: String,
+        args: JsonObject,
+        headless: Boolean = false,
+        // Strict no-user egress/stdio policy. Defaults to headless for callers that only
+        // carry the browser-headless flag; new call sites should pass the distinct
+        // unattended flag from ToolInvocationContext.
+        unattended: Boolean = headless,
+    ): List<UIMessagePart> {
         // A declaration can outlive a permission edit while generation/review is suspended.
         val settings = settingsStore.settingsFlow.value
         val serverAuthorized = settings.assistants.any { it.id == assistantId && serverId in it.mcpServers }
@@ -166,31 +199,46 @@ class McpManager(
             return listOf(UIMessagePart.Text("MCP tool is no longer enabled for this assistant."))
         }
         val result = try {
-            sessionRegistry.callTool(serverId, toolName, args)
+            sessionRegistry.callTool(serverId, toolName, args, headless = unattended)
         } catch (e: CancellationException) {
             throw e
         } catch (e: McpClientUnavailableException) {
-            return listOf(UIMessagePart.Text("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"))
+            val message = me.rerere.rikkahub.data.ai.mcp.control.McpApprovalRenderer
+                .redactMessage(e.message ?: e.javaClass.name)
+            return listOf(UIMessagePart.Text("Failed to execute MCP tool: $message"))
         }
         return result.content.map { content ->
             when (content) {
-                is TextContent -> UIMessagePart.Text(content.text)
+                is TextContent -> UIMessagePart.Text(capMcpText(content.text))
                 is ImageContent -> convertImageContentToFilePart(content)
-                else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
+                else -> UIMessagePart.Text(capMcpText(JsonInstant.encodeToString(content)))
             }
         }
     }
 
-    suspend fun addClient(config: McpServerConfig) = sessionRegistry.addClient(config)
+    fun markNextConnectionHeadless(serverId: Uuid, headless: Boolean) =
+        sessionRegistry.markNextConnectionHeadless(serverId, headless)
+
+    suspend fun addClient(config: McpServerConfig, headless: Boolean = false) =
+        sessionRegistry.addClient(config, headless = headless)
 
     suspend fun removeClient(config: McpServerConfig) = sessionRegistry.removeClient(config)
 
     suspend fun syncAll() = sessionRegistry.syncAll()
 
-    suspend fun forceResync(serverId: Uuid) = sessionRegistry.forceResync(serverId)
+    suspend fun forceResync(serverId: Uuid, headless: Boolean = false) =
+        sessionRegistry.forceResync(serverId, headless = headless)
 
     fun startAuthorization(config: McpServerConfig, context: Context) {
         oauthCoordinator.startAuthorization(config, context)
+    }
+
+    private suspend fun connectAuthorized(serverId: Uuid) {
+        val config = settingsStore.settingsFlow.value.mcpServers.find { it.id == serverId } ?: return
+        // Authorization is always launched from the interactive Settings UI, so the resulting
+        // connection must not inherit a previous headless context.
+        sessionRegistry.markNextConnectionHeadless(serverId, false)
+        sessionRegistry.addClient(config, headless = false)
     }
 
     fun cancelAuthorization(config: McpServerConfig) {
@@ -198,12 +246,31 @@ class McpManager(
     }
 
     suspend fun clearAuthorization(config: McpServerConfig) {
+        sessionRegistry.markNextConnectionHeadless(config.id, false)
         val freshConfig = oauthCoordinator.clearAuthorization(config)
-        sessionRegistry.addClient(freshConfig)
+        sessionRegistry.addClient(freshConfig, headless = false)
     }
 
-    private suspend fun convertImageContentToFilePart(image: ImageContent): UIMessagePart.Image {
-        val bytes = Base64.decode(image.data)
+    private fun capMcpText(text: String): String =
+        if (text.length > MAX_MCP_TEXT_CHARS) {
+            text.take(MAX_MCP_TEXT_CHARS) + MCP_TEXT_TRUNCATION_SUFFIX
+        } else {
+            text
+        }
+
+    private suspend fun convertImageContentToFilePart(image: ImageContent): UIMessagePart {
+        if (image.data.length.toLong() > MAX_MCP_IMAGE_BASE64_CHARS) {
+            return UIMessagePart.Text(
+                "[MCP image omitted: encoded payload exceeds ${MAX_MCP_IMAGE_BYTES / (1024 * 1024)} MiB]"
+            )
+        }
+        val bytes = runCatching { Base64.decode(image.data) }.getOrNull()
+            ?: return UIMessagePart.Text("[MCP image omitted: invalid base64 payload]")
+        if (bytes.size.toLong() > MAX_MCP_IMAGE_BYTES) {
+            return UIMessagePart.Text(
+                "[MCP image omitted: payload exceeds ${MAX_MCP_IMAGE_BYTES / (1024 * 1024)} MiB]"
+            )
+        }
         val extension = android.webkit.MimeTypeMap.getSingleton()
             .getExtensionFromMimeType(image.mimeType) ?: "bin"
         val entity = filesManager.saveUploadFromBytes(
@@ -229,3 +296,22 @@ fun buildMcpToolName(serverId: Uuid, serverName: String, toolName: String): Stri
     val serverSlug = serverId.toString().take(8).replace("-", "")
     return "mcp__" + serverSlug + "_" + serverName + "__" + toolName
 }
+
+/**
+ * Builds the OkHttp client used for one MCP connection mode. Headless connections reject
+ * loopback DNS answers (including hostnames that resolve to 127.0.0.1/::1); interactive
+ * connections keep the existing controlled loopback allowance for local mcp-proxy setups.
+ */
+internal fun createMcpOkHttpClient(
+    base: OkHttpClient,
+    headless: Boolean,
+    dns: okhttp3.Dns = okhttp3.Dns.SYSTEM,
+): OkHttpClient = base.withMcpEgressGuard(
+    allowLoopback = !headless,
+    dns = dns,
+).newBuilder()
+    // Never share the connection pool between interactive and headless MCP clients: a
+    // pooled loopback connection opened interactively must not let a headless call bypass
+    // the per-mode DNS guard.
+    .connectionPool(okhttp3.ConnectionPool())
+    .build()

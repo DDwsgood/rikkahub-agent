@@ -70,7 +70,7 @@ class BrowserPreferences(private val context: Context) {
         )
     }
 
-    /** Single-task timeout (ms). Missing-key safe; always clamped into the supported range. */
+    /** Browser task idle timeout (ms). Missing-key safe; always clamped into the supported range. */
     fun singleTaskTimeoutFlow(): Flow<Long> = store.data.map { prefs ->
         BrowserToolDefaults.clampSingleTaskTimeoutMs(
             prefs[singleTaskTimeoutKey] ?: BrowserToolDefaults.DEFAULT_SINGLE_TASK_TIMEOUT_MS
@@ -83,7 +83,7 @@ class BrowserPreferences(private val context: Context) {
         store.edit { it[perToolTimeoutKey] = BrowserToolDefaults.clampPerToolTimeoutMs(ms) }
     }
 
-    /** Persist the single-task timeout. Input is clamped before write. */
+    /** Persist the browser task idle timeout. Input is clamped before write. */
     suspend fun setSingleTaskTimeoutMs(ms: Long) {
         store.edit { it[singleTaskTimeoutKey] = BrowserToolDefaults.clampSingleTaskTimeoutMs(ms) }
     }

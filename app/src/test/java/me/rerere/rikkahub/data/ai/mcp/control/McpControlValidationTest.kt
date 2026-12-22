@@ -104,4 +104,22 @@ class McpControlValidationTest {
         )
         assertTrue(r is McpControlValidation.Result.Ok)
     }
+
+    @Test fun `header value NUL and other control characters rejected`() {
+        for (value in listOf("abc\u0000def", "abc\u0001def", "abc\u007fdef", "abc\ndef")) {
+            val r = McpControlValidation.validateHeaders(listOf("X-Test" to value))
+            assertEquals("invalid_header_value", (r as McpControlValidation.Result.Reject).error)
+        }
+        // Horizontal tab is allowed in header values.
+        assertTrue(McpControlValidation.validateHeaders(listOf("X-Test" to "a\tb")) is McpControlValidation.Result.Ok)
+    }
+
+    @Test fun `control character helper covers NUL C0 and DEL but allows tab when requested`() {
+        assertTrue(McpControlValidation.containsControlCharacter("\u0000"))
+        assertTrue(McpControlValidation.containsControlCharacter("\u001f"))
+        assertTrue(McpControlValidation.containsControlCharacter("\u007f"))
+        assertTrue(McpControlValidation.containsControlCharacter("\t"))
+        assertTrue(!McpControlValidation.containsControlCharacter("\t", allowTab = true))
+        assertTrue(!McpControlValidation.containsControlCharacter("normal value"))
+    }
 }

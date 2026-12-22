@@ -30,6 +30,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.db.entity.ScheduledJobRunEntity
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.ScheduledJobRunRepository
 import org.koin.core.component.KoinComponent
@@ -55,6 +56,28 @@ private const val TAG = "CronReconcileWorker"
  * scheduler and reported back so this worker can [Result.retry] idempotently instead of the
  * failure being silently swallowed.
  */
+internal const val STRANDED_RUN_GRACE_MS = 30L * 60_000L
+
+/**
+ * Gives every run that never finished within [STRANDED_RUN_GRACE_MS] a terminal outcome and
+ * returns the updated rows. [recordDiagnostics] failures never stop the sweep.
+ */
+internal suspend fun closeStrandedRuns(
+    runRepo: ScheduledJobRunRepository,
+    nowMs: Long,
+    recordDiagnostics: suspend (ScheduledJobRunEntity) -> Unit,
+): List<ScheduledJobRunEntity> =
+    runRepo.getStranded(stalenessMs = nowMs - STRANDED_RUN_GRACE_MS).map { row ->
+        val closed = row.copy(
+            finishedAtMs = nowMs,
+            outcome = "process_killed_replay",
+            errorMessage = "worker terminated mid-execute",
+        )
+        runRepo.update(closed)
+        runCatching { recordDiagnostics(closed) }
+        closed
+    }
+
 class CronReconcileWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -72,6 +95,13 @@ class CronReconcileWorker(
 
     override suspend fun doWork(): Result {
         val kind = inputData.getString(KEY_KIND) ?: KIND_BOOT
+        val packageReplaced = inputData.getBoolean(KEY_PACKAGE_REPLACED, false)
+        // Wait for restore/recovery/migration/orphan sweep before touching schedules/outbox;
+        // fail closed (retry) if startup failed rather than reading half-restored data.
+        if (!me.rerere.rikkahub.awaitBackgroundStartupReady()) {
+            Log.w(TAG, "startup not ready; retrying reconciliation kind=$kind")
+            return Result.retry()
+        }
 
         if (kind == KIND_OUTBOX_RECOVERY) {
             return try {
@@ -238,34 +268,34 @@ class CronReconcileWorker(
                     AgentKeepaliveService.start(applicationContext)
                 }
             }.onFailure { Log.e(TAG, "keepalive boot restart failed", it) }
-            runCatching { me.rerere.rikkahub.workflow.trigger.WorkflowBootDispatcher.onBoot() }
-                .onFailure { Log.e(TAG, "workflow boot dispatch failed", it) }
+            // A package update is not a device boot: firing boot_completed workflows on
+            // every app upgrade would replay them unexpectedly. Keep cron/keepalive revive
+            // behavior, but only dispatch boot workflows for a real boot.
+            if (!packageReplaced) {
+                runCatching {
+                    val job = me.rerere.rikkahub.workflow.trigger.WorkflowBootDispatcher.onBoot()
+                    if (job != null) {
+                        // Hold the worker for a bounded head-start so boot workflows begin
+                        // before WorkManager marks this reconcile successful and the process can die.
+                        kotlinx.coroutines.withTimeoutOrNull(120_000L) { job.join() }
+                    }
+                }.onFailure { Log.e(TAG, "workflow boot dispatch failed", it) }
+            }
         }
 
         return if (retry) Result.retry() else Result.success()
     }
 
     private suspend fun sweepStrandedRunRows() {
-        val cutoff = System.currentTimeMillis() - 30L * 60_000L
-        val stranded = runRepo.getStranded(stalenessMs = cutoff)
-        if (stranded.isEmpty()) return
-
-        for (row in stranded) {
-            val nowMs = System.currentTimeMillis()
-            runRepo.update(row.copy(
-                finishedAtMs = nowMs,
-                outcome = "process_killed_replay",
-                errorMessage = "worker terminated mid-execute",
-            ))
-            runCatching {
-                diagnosticsStore.markStrandedTerminal(
-                    runId = row.id,
-                    outcome = "process_killed_replay",
-                    finishedAtMs = nowMs,
-                    deliveryResult = "process_terminated",
-                )
-            }
+        val stranded = closeStrandedRuns(runRepo, System.currentTimeMillis()) { row ->
+            diagnosticsStore.markStrandedTerminal(
+                runId = row.id,
+                outcome = row.outcome,
+                finishedAtMs = row.finishedAtMs ?: System.currentTimeMillis(),
+                deliveryResult = "process_terminated",
+            )
         }
+        if (stranded.isEmpty()) return
 
         // Single aggregate notification per boot rather than one per stranded row.
         val jobNames = stranded
@@ -331,6 +361,7 @@ class CronReconcileWorker(
 
     companion object {
         const val KEY_KIND = "cron_reconcile_kind"
+        const val KEY_PACKAGE_REPLACED = "package_replaced"
         const val KIND_BOOT = "boot"
         const val KIND_TIME = "time"
         const val KIND_PERMISSION = "permission"

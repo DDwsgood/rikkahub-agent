@@ -16,13 +16,18 @@ import me.rerere.rikkahub.data.db.migrations.Migration_29_32
 import me.rerere.rikkahub.data.db.migrations.Migration_30_32
 import me.rerere.rikkahub.data.db.migrations.Migration_31_32
 import me.rerere.rikkahub.data.db.migrations.Migration_32_33
+import me.rerere.rikkahub.data.db.migrations.Migration_33_34
 
 /** Shared schema, migrations and extensions for the app and staged backup validation. */
 internal object AppDatabaseFactory {
-    fun create(context: Context, name: String = SQLiteConfiguration.DATABASE_NAME): AppDatabase =
+    fun create(
+        context: Context,
+        name: String = SQLiteConfiguration.DATABASE_NAME,
+        awaitStartupGate: Boolean = true,
+    ): AppDatabase =
         Room.databaseBuilder(context, AppDatabase::class.java, name)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            .addMigrations(Migration_6_7, Migration_11_12, Migration_13_14, Migration_14_15, Migration_15_16, Migration_23_24, Migration_28_29, Migration_29_32, Migration_30_32, Migration_31_32, Migration_32_33)
+            .addMigrations(Migration_6_7, Migration_11_12, Migration_13_14, Migration_14_15, Migration_15_16, Migration_23_24, Migration_28_29, Migration_29_32, Migration_30_32, Migration_31_32, Migration_32_33, Migration_33_34)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: SupportSQLiteDatabase) {
                     // Both steps below are best-effort FTS setup: a failure here (missing dict
@@ -50,11 +55,12 @@ internal object AppDatabaseFactory {
 
                     try {
                         db.execSQL(me.rerere.rikkahub.data.db.fts.MESSAGE_FTS_CREATE_SQL.trimIndent())
+                        db.execSQL(me.rerere.rikkahub.data.db.fts.MEMORY_FTS_CREATE_SQL.trimIndent())
                     } catch (e: Exception) {
-                        android.util.Log.e("DataSourceModule", "onOpen: message_fts table creation failed", e)
+                        android.util.Log.e("DataSourceModule", "onOpen: search fts table creation failed", e)
                     }
                 }
             })
-            .openHelperFactory(SQLiteConfiguration.openHelperFactory(context))
+            .openHelperFactory(SQLiteConfiguration.openHelperFactory(context, awaitStartupGate))
             .build()
 }

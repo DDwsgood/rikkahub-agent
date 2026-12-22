@@ -218,7 +218,7 @@ class FileManagerToolTest {
     @Test fun `write_text_file overwrite replaces content atomically without temp leftovers`() {
         // Regression: the truncate path now writes a temp sibling then renames over the
         // target. Verify content is replaced and no .rkwr- temp is left behind. The truncate
-        // path never touches Context, so the ghost NULL_CONTEXT is safe here.
+        // path never touches Context, so the placeholder NULL_CONTEXT is safe here.
         val f = tmp.newFile("atomic.txt")
         f.writeText("old contents")
         val result = invokeTool(
@@ -231,6 +231,16 @@ class FileManagerToolTest {
     }
 
     // ========== delete_file ==========
+
+    @Test fun `recursive delete unlinks symlinks and preserves outside contents`() {
+        val dir = tmp.newFolder("selected")
+        val outside = tmp.newFolder("outside").resolve("keep").apply { writeText("keep") }
+        java.nio.file.Files.createSymbolicLink(dir.resolve("link").toPath(), outside.parentFile!!.toPath())
+        val result = invokeTool(deleteFileTool(), """{"path":"${dir.absolutePath}","recursive":true}""")
+        assertEquals("true", result["success"]?.jsonPrimitive?.content)
+        assertEquals("keep", outside.readText())
+        assertEquals(false, dir.exists())
+    }
 
     @Test fun `delete_file removes a file`() {
         val f = tmp.newFile("del.txt")
@@ -431,5 +441,163 @@ class FileManagerToolTest {
                 tool.description.contains("content://"),
             )
         }
+    }
+
+    // ========== symlink / traversal / bounds hardening ==========
+
+    @Test fun `recursive list and find skip symlinked directories`() {
+        val root = tmp.newFolder("walk-root")
+        val outside = tmp.newFolder("walk-outside")
+        File(outside, "leaked-secret.txt").writeText("do-not-list")
+        File(root, "real.txt").writeText("ok")
+        java.nio.file.Files.createSymbolicLink(root.resolve("link-dir").toPath(), outside.toPath())
+
+        val listResult = invokeTool(listFilesTool(),
+            """{"path":"${root.absolutePath}","recursive":true,"limit":100}""")
+        assertFalse(listResult.toString().contains("leaked-secret"))
+        assertTrue(listResult.toString().contains("real.txt"))
+
+        val findResult = invokeTool(findFilesTool(),
+            """{"root":"${root.absolutePath}","query":"leaked","recursive":true}""")
+        assertFalse(findResult.toString().contains("leaked-secret"))
+    }
+
+    @Test fun `find_files terminates on symlink loop`() {
+        val root = tmp.newFolder("loop-root")
+        File(root, "file.txt").writeText("x")
+        java.nio.file.Files.createSymbolicLink(root.resolve("self").toPath(), root.toPath())
+        val result = invokeTool(findFilesTool(),
+            """{"root":"${root.absolutePath}","query":"file.txt","recursive":true}""")
+        assertNull(result["error"])
+        assertTrue(result.toString().contains("file.txt"))
+    }
+
+    @Test fun `list_files supports path glob for nested files`() {
+        val root = tmp.newFolder("glob-root")
+        File(root, "docs/nested").mkdirs()
+        File(root, "docs/nested/report.pdf").writeText("pdf")
+        File(root, "docs/readme.txt").writeText("txt")
+        val result = invokeTool(listFilesTool(),
+            """{"path":"${root.absolutePath}","pattern":"**/*.pdf","recursive":true}""")
+        val text = result.toString()
+        assertTrue(text.contains("report.pdf"))
+        assertFalse(text.contains("readme.txt"))
+    }
+
+    @Test fun `copy_file rejects directory into itself and same path`() {
+        val src = tmp.newFolder("copy-self")
+        File(src, "a.txt").writeText("a")
+        val intoSub = invokeTool(copyFileTool(),
+            """{"src":"${src.absolutePath}","dst":"${File(src, "sub").absolutePath}"}""")
+        assertEquals("target_inside_source", intoSub["error"]?.jsonPrimitive?.content)
+        assertFalse(File(src, "sub").exists())
+
+        val file = tmp.newFile("copy-same.txt").apply { writeText("x") }
+        val same = invokeTool(copyFileTool(),
+            """{"src":"${file.absolutePath}","dst":"${file.absolutePath}","overwrite":true}""")
+        assertEquals("target_inside_source", same["error"]?.jsonPrimitive?.content)
+        assertEquals("x", file.readText())
+    }
+
+    @Test fun `move_file rejects directory into itself`() {
+        val src = tmp.newFolder("move-self")
+        File(src, "a.txt").writeText("a")
+        val result = invokeTool(moveFileTool(),
+            """{"src":"${src.absolutePath}","dst":"${File(src, "nested").absolutePath}"}""")
+        assertEquals("target_inside_source", result["error"]?.jsonPrimitive?.content)
+        assertTrue(File(src, "a.txt").isFile)
+    }
+
+    @Test fun `copy_file rejects symlink source`() {
+        val outside = tmp.newFile("copy-outside.txt").apply { writeText("secret") }
+        val link = File(tmp.root, "copy-link.txt")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), outside.toPath())
+        val result = invokeTool(copyFileTool(),
+            """{"src":"${link.absolutePath}","dst":"${tmp.root.absolutePath}/out.txt"}""")
+        assertEquals("path_blocked", result["error"]?.jsonPrimitive?.content)
+        assertFalse(File(tmp.root, "out.txt").exists())
+    }
+
+    @Test fun `read_file refuses final symlink and does not leak target content`() {
+        val target = tmp.newFile("symlink-target.txt").apply { writeText("sensitive-target") }
+        val link = File(tmp.root, "symlink-read.txt")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), target.toPath())
+
+        val result = invokeTool(readFileTool(), """{"path":"${link.absolutePath}"}""")
+        assertEquals("path_blocked", result["error"]?.jsonPrimitive?.content)
+        assertFalse(result.toString().contains("sensitive-target"))
+    }
+
+    @Test fun `write_text_file refuses final symlink and leaves target untouched`() {
+        val target = tmp.newFile("write-target.txt").apply { writeText("keep") }
+        val link = File(tmp.root, "symlink-write.txt")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), target.toPath())
+
+        val result = invokeTool(
+            writeTextFileTool(NULL_CONTEXT),
+            """{"path":"${link.absolutePath}","content":"overwrite-attempt","overwrite":true}""",
+        )
+        assertEquals("path_blocked", result["error"]?.jsonPrimitive?.content)
+        assertEquals("keep", target.readText())
+    }
+
+    @Test fun `tools block own app sensitive private storage`() {
+        val db = "/data/data/${me.rerere.rikkahub.BuildConfig.APPLICATION_ID}/databases/rikka_hub.db"
+        val datastore = "/data/data/${me.rerere.rikkahub.BuildConfig.APPLICATION_ID}/files/datastore/settings.preferences_pb"
+        assertEquals(
+            "path_blocked",
+            invokeTool(readFileTool(), """{"path":"$db"}""")["error"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "path_blocked",
+            invokeTool(
+                writeTextFileTool(NULL_CONTEXT),
+                """{"path":"$datastore","content":"x","overwrite":true}""",
+            )["error"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "path_blocked",
+            invokeTool(
+                writeBinaryFileTool(),
+                """{"path":"$db","base64_content":"aGVsbG8=","overwrite":true}""",
+            )["error"]?.jsonPrimitive?.content,
+        )
+    }
+
+    @Test fun `base64 decoder enforces decoded size cap`() {
+        val ok = decodeBase64Bounded("aGVsbG8=", maxBytes = 5)
+        assertTrue(ok is Base64DecodeOutcome.Success)
+        val tooLarge = decodeBase64Bounded("aGVsbG8=", maxBytes = 4)
+        assertTrue(tooLarge is Base64DecodeOutcome.Failure)
+        assertEquals("too_large", (tooLarge as Base64DecodeOutcome.Failure).code)
+        val bad = decodeBase64Bounded("!!!")
+        assertTrue(bad is Base64DecodeOutcome.Failure)
+        assertEquals("bad_base64", (bad as Base64DecodeOutcome.Failure).code)
+    }
+
+    @Test fun `file_info include_hash computes sha256 and enforces size cap`() {
+        val f = tmp.newFile("hash.txt").apply { writeText("hello") }
+        val result = invokeTool(fileInfoTool(),
+            """{"path":"${f.absolutePath}","include_hash":true}""")
+        assertEquals(
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            result["sha256"]?.jsonPrimitive?.content,
+        )
+        val error = org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            sha256FileLimited(f, maxBytes = 3)
+        }
+        assertTrue(error.message.orEmpty().contains("too large"))
+    }
+
+    @Test fun `shared storage predicate covers removable volumes but not system or temp paths`() {
+        assertTrue(isSharedStoragePath("/sdcard/DCIM/a.jpg"))
+        assertTrue(isSharedStoragePath("/storage/emulated/0/a.jpg"))
+        assertTrue(isSharedStoragePath("/storage/self/primary/a.jpg"))
+        assertTrue(isSharedStoragePath("/storage/1234-5678/DCIM/a.jpg"))
+        assertFalse(isSharedStoragePath("/storage"))
+        assertFalse(isSharedStoragePath("/storage/"))
+        assertFalse(isSharedStoragePath("/storage//evil"))
+        assertFalse(isSharedStoragePath("/tmp/a.txt"))
+        assertFalse(isSharedStoragePath("/data/user/0/app/files"))
     }
 }

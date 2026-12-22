@@ -2,6 +2,7 @@ package me.rerere.rikkahub.workflow.db
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -12,8 +13,8 @@ import androidx.room.PrimaryKey
  * truth — projected columns must be re-derived on every write.
  *
  * Triggered triggers (broadcast receivers, geofence client, etc.) read [enabled] off this
- * row — the auth/disable cycle does NOT round-trip through the JSON because that would
- * spam pointless rewrites.
+ * row for fast filtering, while WorkflowRepository.setEnabled keeps the JSON definition's
+ * `enabled` field in sync so loaded domain definitions never drift from the row state.
  */
 @Entity(tableName = "workflows")
 data class WorkflowEntity(
@@ -37,12 +38,22 @@ data class WorkflowEntity(
 )
 
 /**
- * One row per workflow fire. Capped at 100 rows per workflow via
- * [WorkflowRunDao.trim] called from the engine post-fire.
+ * One row per workflow fire, bounded per workflow by [WorkflowRunDao.trim] after every fire.
  */
 @Entity(
     tableName = "workflow_runs",
-    indices = [Index(value = ["workflowId", "firedAtMs"])],
+    foreignKeys = [
+        ForeignKey(
+            entity = WorkflowEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["workflowId"],
+            onDelete = ForeignKey.CASCADE,
+        )
+    ],
+    indices = [
+        Index(value = ["workflowId", "firedAtMs"]),
+        Index(value = ["workflowId"]),
+    ],
 )
 data class WorkflowRunEntity(
     @PrimaryKey(autoGenerate = true) val rowId: Long = 0,

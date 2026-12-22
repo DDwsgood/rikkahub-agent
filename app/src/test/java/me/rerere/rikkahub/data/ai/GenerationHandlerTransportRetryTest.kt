@@ -3,7 +3,10 @@ package me.rerere.rikkahub.data.ai
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import me.rerere.ai.provider.providers.openai.ResponseStreamErrorException
+import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.util.HttpException
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,6 +20,59 @@ class GenerationHandlerTransportRetryTest {
     @Test
     fun `still reports an empty stream when zero chunks arrived`() {
         assertTrue(shouldReportEmptyGenerationStream(receivedAnyChunk = false))
+    }
+
+    @Test
+    fun `clean stream completion classification matches the onCompletion branches`() {
+        assertEquals(
+            CleanStreamCompletionOutcome.RETRYABLE_EMPTY,
+            classifyCleanStreamCompletion(receivedAnyChunk = false, receivedMeaningfulOutput = false),
+        )
+        assertEquals(
+            CleanStreamCompletionOutcome.PERMANENT_EMPTY,
+            classifyCleanStreamCompletion(receivedAnyChunk = true, receivedMeaningfulOutput = false),
+        )
+        assertEquals(
+            "partial/complete output must continue normally",
+            CleanStreamCompletionOutcome.CONTINUE,
+            classifyCleanStreamCompletion(receivedAnyChunk = true, receivedMeaningfulOutput = true),
+        )
+    }
+
+    @Test
+    fun `meaningless stream chunks do not count as meaningful output`() {
+        assertFalse(isMeaningfulStreamChunk(StreamChunk.Finish(finishReason = "stop")))
+        assertFalse(isMeaningfulStreamChunk(StreamChunk.TextStart(id = "t1")))
+        assertFalse(isMeaningfulStreamChunk(StreamChunk.TextEnd(id = "t1")))
+        assertFalse(isMeaningfulStreamChunk(StreamChunk.ToolCallStart(id = "call", toolName = "")))
+        assertFalse(isMeaningfulStreamChunk(StreamChunk.Annotations(emptyList())))
+        assertTrue(isMeaningfulStreamChunk(StreamChunk.TextDelta(id = "t1", text = "partial")))
+        assertTrue(isMeaningfulStreamChunk(StreamChunk.ReasoningDelta(id = "r1", text = "thinking")))
+        assertTrue(isMeaningfulStreamChunk(StreamChunk.ToolCallDelta(id = "call", inputDelta = "{")))
+        assertTrue(
+            isMeaningfulStreamChunk(
+                StreamChunk.Annotations(listOf(UIMessageAnnotation.UrlCitation(title = "Example", url = "https://example.org")))
+            )
+        )
+    }
+
+    @Test
+    fun `main bot and task retry policies cover empty streams partial output and retry budget`() {
+        val emptyStream = IOException("Model stream closed without meaningful output")
+        assertTrue(shouldRetryInteractiveGenerationFailure(emptyStream, retryAttempt = 0))
+        assertTrue("main bot retries empty stream before max budget", shouldRetryInteractiveGenerationFailure(emptyStream, 11, maxRetries = 12))
+        assertFalse("main bot stops at retry budget", shouldRetryInteractiveGenerationFailure(emptyStream, 12, maxRetries = 12))
+        assertFalse(
+            "partial output must not be replayed by main bot",
+            shouldRetryInteractiveGenerationFailure(emptyStream, 0, receivedMeaningfulOutput = true),
+        )
+        assertTrue(shouldRetryTaskGenerationFailure(emptyStream, retryAttempt = 0))
+        assertTrue("task retries empty stream before max budget", shouldRetryTaskGenerationFailure(emptyStream, 11, maxRetries = 12))
+        assertFalse("task stops at retry budget", shouldRetryTaskGenerationFailure(emptyStream, 12, maxRetries = 12))
+        assertFalse(
+            "cancelled main bot never retries",
+            shouldRetryInteractiveGenerationFailure(CancellationException("stopped"), 0),
+        )
     }
 
     @Test

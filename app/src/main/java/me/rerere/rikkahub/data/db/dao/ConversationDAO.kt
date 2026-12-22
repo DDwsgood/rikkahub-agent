@@ -12,34 +12,57 @@ import me.rerere.rikkahub.data.repository.LightConversationEntity
 
 data class HistorySessionKind(val id: String, val kind: String)
 
+/**
+ * Scratchpad and Task conversations are internal Bot bookkeeping threads, not regular user
+ * conversations. Generic list/paging/search queries exclude them; History explicitly uses
+ * [getAllLightIncludingPrivate] and joins [historyKinds] so its scratchpad/task tabs still work.
+ */
+private const val VISIBLE_CONVERSATION_FILTER =
+    "NOT EXISTS (SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = conversationentity.id " +
+        "AND ts.session_kind IN ('scratchpad', 'task'))"
+
 @Dao
 interface ConversationDAO {
+    @Query("SELECT EXISTS(SELECT 1 FROM task_sessions WHERE conversation_id = :id AND session_kind IN ('scratchpad', 'task'))")
+    suspend fun isPrivateSession(id: String): Boolean
+
     @Query("SELECT conversation_id AS id, session_kind AS kind FROM task_sessions")
     fun historyKinds(): Flow<List<HistorySessionKind>>
 
-    @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getAll(): Flow<List<ConversationEntity>>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getAllLight(): Flow<List<LightConversationEntity>>
 
-    @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
+    /** Unfiltered list for HistoryPage, which explicitly exposes Scratchpad/Task filters. */
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
+    fun getAllLightIncludingPrivate(): Flow<List<LightConversationEntity>>
+
+    @Query("SELECT * FROM conversationentity WHERE " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getAllPaging(): PagingSource<Int, ConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistant(assistantId: String): Flow<List<ConversationEntity>>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
+    /** Unfiltered assistant listing used only by bulk assistant deletion. */
+    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
+    suspend fun getAllConversationsOfAssistant(assistantId: String): List<ConversationEntity>
+
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getUnfiledConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE folder_id = :folderId ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE folder_id = :folderId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfFolderPaging(folderId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
+    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
     suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>
+
+    @Query("SELECT * FROM conversationentity WHERE update_at >= :cutoffMs AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY update_at DESC LIMIT :limit")
+    suspend fun getConversationsUpdatedSince(cutoffMs: Long, limit: Int): List<ConversationEntity>
 
     @Query(
         """
@@ -48,7 +71,7 @@ interface ConversationDAO {
         FROM conversationentity c
         LEFT JOIN task_sessions ts ON c.id = ts.conversation_id
         WHERE c.assistant_id = :assistantId
-          AND (ts.session_kind IS NULL OR ts.session_kind != 'scratchpad')
+          AND (ts.session_kind IS NULL OR ts.session_kind NOT IN ('scratchpad', 'task'))
         ORDER BY c.is_pinned DESC, c.update_at DESC
         LIMIT :limit
         """
@@ -58,16 +81,16 @@ interface ConversationDAO {
         limit: Int,
     ): List<LightConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE title LIKE '%' || :searchText || '%' ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversations(searchText: String): Flow<List<ConversationEntity>>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE title LIKE '%' || :searchText || '%' ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsPaging(searchText: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistant(assistantId: String, searchText: String): Flow<List<ConversationEntity>>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistantPaging(assistantId: String, searchText: String): PagingSource<Int, LightConversationEntity>
 
     @Query("SELECT * FROM conversationentity WHERE id = :id")
@@ -91,16 +114,13 @@ interface ConversationDAO {
     @Delete
     suspend fun delete(conversation: ConversationEntity)
 
-    @Query("UPDATE conversationentity SET nodes = '[]' WHERE id = :id")
-    suspend fun resetConversationNodes(id: String)
-
     @Query("DELETE FROM conversationentity WHERE id = :id")
     suspend fun deleteById(id: String)
 
     @Query("DELETE FROM conversationentity")
     suspend fun deleteAll()
 
-    @Query("SELECT * FROM conversationentity WHERE is_pinned = 1 ORDER BY update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE is_pinned = 1 AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY update_at DESC")
     fun getPinnedConversations(): Flow<List<ConversationEntity>>
 
     @Query("UPDATE conversationentity SET is_pinned = :isPinned WHERE id = :id")
@@ -128,10 +148,17 @@ interface ConversationDAO {
     suspend fun countAll(): Int
 
     @Query(
+        "SELECT COUNT(*) FROM conversationentity c " +
+            "LEFT JOIN task_sessions ts ON c.id = ts.conversation_id " +
+            "WHERE ts.session_kind IS NULL OR ts.session_kind NOT IN ('scratchpad', 'task')"
+    )
+    suspend fun countVisibleConversations(): Int
+
+    @Query(
         "SELECT strftime('%Y-%m-%d', create_at/1000, 'unixepoch', 'localtime') AS day, " +
             "COUNT(*) AS count " +
             "FROM conversationentity " +
-            "WHERE create_at >= :startMillis " +
+            "WHERE create_at >= :startMillis AND " + VISIBLE_CONVERSATION_FILTER + " " +
             "GROUP BY day"
     )
     suspend fun getConversationCountPerDay(startMillis: Long): List<ConversationDayCount>

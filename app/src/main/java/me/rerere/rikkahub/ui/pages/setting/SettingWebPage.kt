@@ -48,7 +48,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dokar.sonner.ToastType
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.rikkahub.R
@@ -106,16 +108,30 @@ fun SettingWebPage() {
 
     var pendingStart by remember { mutableStateOf(false) }
 
+    val portValue = portText.toIntOrNull()
+    val portValid = portValue != null && portValue in 1024..65535
+    val effectivePort = portValue?.takeIf { portValid } ?: settings.webServerPort
+
     fun startWebServer() {
         val intent = Intent(context, WebServerService::class.java).apply {
             action = WebServerService.ACTION_START
-            putExtra(WebServerService.EXTRA_PORT, settings.webServerPort)
+            putExtra(WebServerService.EXTRA_PORT, effectivePort)
             putExtra(WebServerService.EXTRA_LOCALHOST_ONLY, settings.webServerLocalhostOnly)
         }
-        context.startForegroundService(intent)
-        scope.launch {
-            settingsStore.update { it.copy(webServerEnabled = true) }
+        val result = runCatching { ContextCompat.startForegroundService(context, intent) }
+        if (result.isFailure) {
+            val err = result.exceptionOrNull()
+            toaster.show(
+                context.getString(
+                    R.string.setting_page_web_server_start_failed,
+                    err?.message ?: err?.javaClass?.simpleName.orEmpty(),
+                ),
+                type = ToastType.Error,
+            )
+            return
         }
+        // webServerEnabled is persisted by WebServerService only after the server actually
+        // binds; a bind failure rolls it back to false instead of triggering health retries.
     }
 
     LaunchedEffect(permissionState.allPermissionsGranted) {
@@ -144,6 +160,7 @@ fun SettingWebPage() {
                 onClick = {
                     if (serverState.isLoading) return@ExtendedFloatingActionButton
                     if (!serverState.isRunning) {
+                        if (!portValid) return@ExtendedFloatingActionButton
                         if (permissionState.allPermissionsGranted) {
                             startWebServer()
                         } else {
@@ -154,7 +171,18 @@ fun SettingWebPage() {
                         val intent = Intent(context, WebServerService::class.java).apply {
                             action = WebServerService.ACTION_STOP
                         }
-                        context.startService(intent)
+                        val stopResult = runCatching { context.startService(intent) }
+                        if (stopResult.isFailure) {
+                            val err = stopResult.exceptionOrNull()
+                            toaster.show(
+                                context.getString(
+                                    R.string.setting_page_web_server_stop_failed,
+                                    err?.message ?: err?.javaClass?.simpleName.orEmpty(),
+                                ),
+                                type = ToastType.Error,
+                            )
+                            return@ExtendedFloatingActionButton
+                        }
                         scope.launch {
                             settingsStore.update { it.copy(webServerEnabled = false) }
                         }
@@ -182,6 +210,7 @@ fun SettingWebPage() {
                         }
                     )
                 },
+                expanded = serverState.isRunning || portValid,
                 containerColor = if (serverState.isRunning) {
                     MaterialTheme.colorScheme.errorContainer
                 } else {

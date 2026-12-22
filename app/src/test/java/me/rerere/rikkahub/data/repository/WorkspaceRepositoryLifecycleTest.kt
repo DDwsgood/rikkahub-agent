@@ -23,8 +23,12 @@ import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceSdcardMode
 import me.rerere.workspace.WorkspaceShellContext
 import me.rerere.workspace.WorkspaceShellRunner
+import me.rerere.workspace.WorkspaceShellStatus
+import me.rerere.workspace.WorkspaceStorageArea
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -96,6 +100,143 @@ class WorkspaceRepositoryLifecycleTest {
             scope = scope,
             settingsFlowRawOverride = null,
         )
+    }
+
+    @Test
+    fun revokedSharedAccessTeardownDecisionOnlyMatchesRealMountRisk() {
+        // Regression (W6): a workspace created without All-Files Access has stored mode NONE
+        // and is not marked explicit; it never could mount /sdcard, so ON_RESUME must not
+        // kill its terminals/background/managed processes.
+        assertFalse(
+            shouldTeardownWorkspaceForRevokedSharedAccess(
+                hasAllFilesAccess = false,
+                sdcardMode = WorkspaceSdcardMode.NONE,
+                sharedDirEnabled = false,
+                sdcardMayHaveBeenMounted = false,
+                revocationAlreadyHandled = false,
+            )
+        )
+        // If it resolved a non-NONE mount while permission was granted, revocation must teardown once.
+        assertTrue(
+            shouldTeardownWorkspaceForRevokedSharedAccess(
+                hasAllFilesAccess = false,
+                sdcardMode = WorkspaceSdcardMode.NONE,
+                sharedDirEnabled = false,
+                sdcardMayHaveBeenMounted = true,
+                revocationAlreadyHandled = false,
+            )
+        )
+        // Configured /sdcard or /shared workspaces still teardown when permission is revoked.
+        assertTrue(
+            shouldTeardownWorkspaceForRevokedSharedAccess(
+                hasAllFilesAccess = false,
+                sdcardMode = WorkspaceSdcardMode.READ_WRITE,
+                sharedDirEnabled = false,
+                sdcardMayHaveBeenMounted = false,
+                revocationAlreadyHandled = false,
+            )
+        )
+        assertTrue(
+            shouldTeardownWorkspaceForRevokedSharedAccess(
+                hasAllFilesAccess = false,
+                sdcardMode = WorkspaceSdcardMode.NONE,
+                sharedDirEnabled = true,
+                sdcardMayHaveBeenMounted = false,
+                revocationAlreadyHandled = false,
+            )
+        )
+        // Once handled for this revocation, repeated ON_RESUME checks must not repeat-kill.
+        assertFalse(
+            shouldTeardownWorkspaceForRevokedSharedAccess(
+                hasAllFilesAccess = false,
+                sdcardMode = WorkspaceSdcardMode.READ_WRITE,
+                sharedDirEnabled = true,
+                sdcardMayHaveBeenMounted = true,
+                revocationAlreadyHandled = true,
+            )
+        )
+        // With permission granted nothing is torn down even for a configured workspace.
+        assertFalse(
+            shouldTeardownWorkspaceForRevokedSharedAccess(
+                hasAllFilesAccess = true,
+                sdcardMode = WorkspaceSdcardMode.READ_WRITE,
+                sharedDirEnabled = true,
+                sdcardMayHaveBeenMounted = true,
+                revocationAlreadyHandled = false,
+            )
+        )
+    }
+
+    @Test
+    fun freshRootfsPatchFailureDoesNotPublishReadyStatus() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val id = "ws-fresh-patch-fail"
+        val workspace = WorkspaceEntity(
+            id = id,
+            name = "FreshPatchFail",
+            root = "wsfreshfail",
+            createdAt = 1L,
+            updatedAt = 1L,
+            shellStatus = WorkspaceShellStatus.DISABLED.name,
+        )
+        val dao = FakeWorkspaceDao(listOf(workspace))
+        val manager = WorkspaceManager(baseDir = tempFolder.newFolder("ws_fresh_patch_fail"))
+        manager.ensureWorkspace("wsfreshfail")
+
+        val tarFile = File(tempFolder.newFolder("fresh_archive"), "rootfs.tar.gz")
+        java.util.zip.GZIPOutputStream(tarFile.outputStream()).use { out ->
+            fun writeEntry(name: String, type: Char, data: ByteArray) {
+                val header = ByteArray(512)
+                name.toByteArray().copyInto(header, 0)
+                "0000755".toByteArray().copyInto(header, 100)
+                data.size.toString(8).padStart(11, '0').toByteArray().copyInto(header, 124)
+                header[156] = type.code.toByte()
+                out.write(header)
+                out.write(data)
+                out.write(ByteArray((512 - data.size % 512) % 512))
+            }
+            writeEntry("bin/", '5', ByteArray(0))
+            writeEntry("bin/sh", '0', "#!/bin/sh\n".toByteArray())
+            out.write(ByteArray(1024))
+        }
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(tarFile.readBytes())
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/rootfs.tar.gz") { exchange ->
+            exchange.sendResponseHeaders(200, tarFile.length())
+            exchange.responseBody.use { it.write(tarFile.readBytes()) }
+            exchange.close()
+        }
+        server.start()
+        val repo = WorkspaceRepository(
+            dao = dao,
+            manager = manager,
+            rootfsInstaller = RootfsInstaller(
+                manager = manager,
+                patchAction = { throw IllegalStateException("simulated patch failure") },
+            ),
+            settingsStore = newSettingsStore(scope),
+        )
+        try {
+            val failure = runCatching {
+                repo.installRootfs(
+                    id = id,
+                    url = "http://127.0.0.1:${server.address.port}/rootfs.tar.gz",
+                    expectedSha256 = sha,
+                )
+            }.exceptionOrNull()
+            assertTrue("expected patch failure, got $failure", failure is IllegalStateException)
+            assertFalse("failed fresh install must not leave rootfs", manager.hasRootfs("wsfreshfail"))
+            assertEquals(
+                "a failed fresh install must never publish READY",
+                WorkspaceShellStatus.BROKEN.name,
+                dao.getById(id)!!.shellStatus,
+            )
+        } finally {
+            server.stop(0)
+            scope.cancel()
+        }
     }
 
     @Test
@@ -205,6 +346,118 @@ class WorkspaceRepositoryLifecycleTest {
         } finally {
             resumeUpdate.complete(Unit)
             process.destroyForcibly()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installRootfsRejectsPlaintextRemoteUrlBeforeMutatingShellStatus() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val entity = WorkspaceEntity(
+            id = "ws-http",
+            name = "HTTP",
+            root = "wshttp",
+            createdAt = 1L,
+            updatedAt = 1L,
+            shellStatus = WorkspaceShellStatus.READY.name,
+        )
+        val dao = FakeWorkspaceDao(listOf(entity))
+        val manager = WorkspaceManager(baseDir = tempFolder.newFolder("ws_http_base"))
+        manager.ensureWorkspace("wshttp")
+        val repo = WorkspaceRepository(
+            dao = dao,
+            manager = manager,
+            rootfsInstaller = RootfsInstaller(manager),
+            settingsStore = newSettingsStore(scope),
+        )
+        try {
+            val failure = runCatching {
+                repo.installRootfs(
+                    id = "ws-http",
+                    url = "http://example.com/rootfs.tar.gz",
+                    expectedSha256 = "a".repeat(64),
+                )
+            }.exceptionOrNull()
+            assertTrue("expected IllegalArgumentException, got $failure", failure is IllegalArgumentException)
+            assertTrue(failure!!.message.orEmpty().contains("https"))
+            assertEquals(
+                "invalid URL must be rejected before shell status becomes INSTALLING/BROKEN",
+                WorkspaceShellStatus.READY.name,
+                dao.getById("ws-http")!!.shellStatus,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun rootfsInstallLogUrlRedactsUserInfoAndSensitiveQueryParams() {
+        val redacted = WorkspaceRepository.redactRootfsUrlForLog(
+            "https://alice:SUPER_SECRET_PW@example.com/rootfs.tar.gz?token=TOKEN_SECRET&mirror=ok"
+        )
+        assertFalse(redacted.contains("alice"))
+        assertFalse(redacted.contains("SUPER_SECRET_PW"))
+        assertFalse(redacted.contains("TOKEN_SECRET"))
+        assertTrue(redacted.contains("***@example.com"))
+        assertTrue(redacted.contains("mirror=ok"))
+    }
+
+    @Test
+    fun defaultSha256ForUrlMapsBuiltInCoreAndUbuntuDefaultsOnly() {
+        assertNotNull(
+            WorkspaceRepository.defaultSha256ForUrl(me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_AARCH64_URL)
+        )
+        assertNotNull(
+            WorkspaceRepository.defaultSha256ForUrl(me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_X86_64_URL)
+        )
+        assertNotNull(
+            WorkspaceRepository.defaultSha256ForUrl(
+                "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz"
+            )
+        )
+        assertNull(WorkspaceRepository.defaultSha256ForUrl("https://example.com/custom-rootfs.tar.gz"))
+    }
+
+    @Test
+    fun rootfsAndPreviewReadsEnforceStreamingSizeCaps() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val baseDir = tempFolder.newFolder("ws_base_read_caps")
+        val entity = WorkspaceEntity(
+            id = "ws-read",
+            name = "Read",
+            root = "wsread",
+            createdAt = 1L,
+            updatedAt = 1L,
+        )
+        val dao = FakeWorkspaceDao(listOf(entity))
+        val manager = WorkspaceManager(baseDir = baseDir)
+        manager.ensureWorkspace("wsread")
+        val repo = WorkspaceRepository(
+            dao = dao,
+            manager = manager,
+            rootfsInstaller = RootfsInstaller(manager),
+            settingsStore = newSettingsStore(scope),
+        )
+        try {
+            manager.writeRootfsTextNoFollow("wsread", "/workspace/note.txt", "0123456789")
+            assertEquals(
+                "0123456789",
+                String(repo.readRootfsBytes("ws-read", "/workspace/note.txt", 10), Charsets.UTF_8),
+            )
+            assertTrue(
+                "stream longer than maxBytes must fail",
+                runCatching { repo.readRootfsBytes("ws-read", "/workspace/note.txt", 9) }.isFailure,
+            )
+
+            File(manager.linuxDir("wsread"), "etc/note.txt").apply {
+                parentFile.mkdirs()
+                writeText("hello")
+            }
+            assertEquals(
+                "hello",
+                repo.readTextForPreview("ws-read", WorkspaceStorageArea.LINUX, "etc/note.txt"),
+            )
+        } finally {
             scope.cancel()
         }
     }

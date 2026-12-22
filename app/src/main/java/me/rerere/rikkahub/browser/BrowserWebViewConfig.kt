@@ -5,6 +5,37 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 
 /**
+ * Security-sensitive file/local-content switches shared by the foreground browser,
+ * headless browser and skill preview WebViews. Pure data so JVM tests can assert the
+ * "no cross-file access" invariant without constructing an Android WebView.
+ *
+ * Normal http(s) browsing never needs `file://` access, and skill local pages are served
+ * from a per-skill virtual https origin through [androidx.webkit.WebViewAssetLoader]
+ * instead of `file://`. Android deprecated `setAllowFileAccessFromFileURLs` in API 30 and
+ * recommends disabling all file-access flags in favor of WebViewAssetLoader.
+ */
+internal data class BrowserWebViewSecurityFlags(
+    val allowFileAccess: Boolean = false,
+    val allowFileAccessFromFileURLs: Boolean = false,
+    val allowUniversalAccessFromFileURLs: Boolean = false,
+    val allowContentAccess: Boolean = false,
+)
+
+internal val BROWSER_WEBVIEW_SECURITY_FLAGS = BrowserWebViewSecurityFlags()
+
+internal fun applyBrowserWebViewSecurity(
+    settings: WebSettings,
+    flags: BrowserWebViewSecurityFlags = BROWSER_WEBVIEW_SECURITY_FLAGS,
+) {
+    settings.allowFileAccess = flags.allowFileAccess
+    @Suppress("DEPRECATION")
+    settings.allowFileAccessFromFileURLs = flags.allowFileAccessFromFileURLs
+    @Suppress("DEPRECATION")
+    settings.allowUniversalAccessFromFileURLs = flags.allowUniversalAccessFromFileURLs
+    settings.allowContentAccess = flags.allowContentAccess
+}
+
+/**
  * Single source of truth for WebView settings shared by the foreground browser
  * ([BrowserView]) and the headless browser ([HeadlessBrowserSession]).
  *
@@ -35,19 +66,10 @@ internal fun configureWebViewForRikka(webView: WebView) {
         // sites that store IndexedDB shadow data via the old WebSQL fallback.
         @Suppress("DEPRECATION")
         databaseEnabled = true
-        // Phase 20D needs this — skill webview cards produce file:// URLs into the
-        // app's private data dir. Cross-origin protection still applies via the
-        // file:// unique-origin rule (http(s) pages can't fetch file:// content).
-        allowFileAccess = true
-        // Required for skill webview assets: when a skill's viewer page (e.g.
-        // virtual-piano's ui.html) is opened from a file:// URL it needs to load
-        // sibling asset files (audio, images, sub-pages) also via file://. Without
-        // this flag the WebView blocks those requests silently (no error, just empty
-        // <audio> elements). This only enables file:// → file:// sub-resource loads;
-        // http(s) pages still cannot reach app-private file:// paths.
-        @Suppress("DEPRECATION")
-        allowFileAccessFromFileURLs = true
-        allowContentAccess = false
+        // No file:// or content:// access for any browser WebView. Skill pages are
+        // served from their own virtual https origin by WebViewAssetLoader so sibling
+        // assets still load while app-private files stay unreachable.
+        applyBrowserWebViewSecurity(this)
         useWideViewPort = true
         loadWithOverviewMode = true
         setSupportMultipleWindows(false)

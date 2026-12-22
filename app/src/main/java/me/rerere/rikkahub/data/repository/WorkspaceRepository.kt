@@ -142,6 +142,26 @@ class WorkspaceRepository(
     private val mountLifecycleLocks = ConcurrentHashMap<String, Mutex>()
     private fun mountLockFor(id: String): Mutex = mountLifecycleLocks.computeIfAbsent(id) { Mutex() }
 
+    /**
+     * Tracks workspaces that resolved a non-NONE shared-storage mount while All-Files Access
+     * was granted in this process. A workspace created without permission and never granted
+     * permission never enters this set, so per-resume checks no longer kill its processes.
+     * In-memory is sufficient because revocation only matters for currently running PRoot
+     * processes (which die with the app process).
+     */
+    private val sdcardMountPossibleIds = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * Workspaces already torn down for the current missing-permission period. Keeps
+     * WorkspaceDetailPage ON_RESUME from repeatedly killing freshly started (now mount-less)
+     * shells/background processes while the permission remains revoked.
+     */
+    private val sharedAccessRevocationHandledIds = ConcurrentHashMap.newKeySet<String>()
+
+    /** Serializes package-manager/toolchain mutations per workspace (independent from mount lock). */
+    private val toolchainLocks = ConcurrentHashMap<String, Mutex>()
+    private fun toolchainLockFor(id: String): Mutex = toolchainLocks.computeIfAbsent(id) { Mutex() }
+
     /** 设置工作区的共享存储挂载模式 (NONE / READ_ONLY / READ_WRITE)。 */
     suspend fun setSdcardMode(id: String, mode: WorkspaceSdcardMode): Boolean = mountLockFor(id).withLock {
         val workspace = dao.getById(id) ?: return@withLock false
@@ -156,6 +176,20 @@ class WorkspaceRepository(
             // Reapplying a restricted mode also reclaims processes left by an earlier failed attempt.
             if (changed || mode != WorkspaceSdcardMode.READ_WRITE) {
                 teardownProcessesForWorkspaceLocked(id, workspace.root)
+            }
+            val hasAccess = context != null && PermissionHelper.hasAllFilesAccess(context)
+            if (!hasAccess && context != null) {
+                // The setter already tore down all processes while permission is missing;
+                // future ON_RESUME checks must not repeat-kill mount-less processes.
+                sdcardMountPossibleIds.remove(id)
+                sharedAccessRevocationHandledIds.add(id)
+            } else if (hasAccess) {
+                sharedAccessRevocationHandledIds.remove(id)
+                if (mode == WorkspaceSdcardMode.NONE) {
+                    sdcardMountPossibleIds.remove(id)
+                } else {
+                    sdcardMountPossibleIds.add(id)
+                }
             }
         }
         true
@@ -174,8 +208,13 @@ class WorkspaceRepository(
     suspend fun effectiveSdcardMode(workspace: WorkspaceEntity): WorkspaceSdcardMode {
         val ctx = context ?: return workspace.sdcardModeEnum()
         if (!PermissionHelper.hasAllFilesAccess(ctx)) return WorkspaceSdcardMode.NONE
+        sharedAccessRevocationHandledIds.remove(workspace.id)
         val explicit = sharedDirPreferences?.isSdcardModeExplicit(workspace.id) == true
-        return if (explicit) workspace.sdcardModeEnum() else WorkspaceSdcardMode.READ_WRITE
+        val mode = if (explicit) workspace.sdcardModeEnum() else WorkspaceSdcardMode.READ_WRITE
+        if (mode != WorkspaceSdcardMode.NONE) {
+            sdcardMountPossibleIds.add(workspace.id)
+        }
+        return mode
     }
 
     /** 当前工作区的有效共享存储挂载模式 (workspace 不存在时按 NONE 处理)。 */
@@ -195,28 +234,46 @@ class WorkspaceRepository(
         withContext(NonCancellable) {
             sharedDirPreferences?.setEnabled(id, enabled)
             teardownProcessesForWorkspaceLocked(id, workspace.root)
+            if (context != null && PermissionHelper.hasAllFilesAccess(context)) {
+                sharedAccessRevocationHandledIds.remove(id)
+            } else if (context != null) {
+                sharedAccessRevocationHandledIds.add(id)
+            }
         }
     }
 
     /**
      * Reclaims active PRoot processes if shared storage permission was revoked externally while
-     * `/shared` or `/sdcard` was enabled, preventing old sessions from holding stale mounts.
+     * `/shared` or `/sdcard` was actually configured/used, preventing old sessions from holding
+     * stale mounts. Called on WorkspaceDetailPage ON_RESUME: a workspace that never had the
+     * all-files permission (stored mode NONE, default never enabled) must not have its
+     * terminals/background/managed processes killed on every resume.
      */
     suspend fun teardownProcessesIfSharedAccessRevoked(id: String) = mountLockFor(id).withLock {
         val ctx = context ?: return@withLock
-        if (PermissionHelper.hasAllFilesAccess(ctx)) return@withLock
         val workspace = dao.getById(id) ?: return@withLock
-        val mayHaveSdcardMount = workspace.sdcardModeEnum() != WorkspaceSdcardMode.NONE ||
-            sharedDirPreferences?.isSdcardModeExplicit(id) != true
-        if (isSharedDirEnabled(id) || mayHaveSdcardMount) {
+        if (PermissionHelper.hasAllFilesAccess(ctx)) {
+            sharedAccessRevocationHandledIds.remove(id)
+            return@withLock
+        }
+        val shouldTeardown = shouldTeardownWorkspaceForRevokedSharedAccess(
+            hasAllFilesAccess = false,
+            sdcardMode = workspace.sdcardModeEnum(),
+            sharedDirEnabled = isSharedDirEnabled(id),
+            sdcardMayHaveBeenMounted = sdcardMountPossibleIds.contains(id),
+            revocationAlreadyHandled = sharedAccessRevocationHandledIds.contains(id),
+        )
+        if (shouldTeardown) {
             teardownProcessesForWorkspaceLocked(id, workspace.root)
+            sdcardMountPossibleIds.remove(id)
+            sharedAccessRevocationHandledIds.add(id)
         }
     }
 
     /**
-     * Global permission-revocation sweep invoked from Application lifecycle resume so revoking
-     * shared-storage permission from OS Settings tears down stale PRoot sessions even when the
-     * user never re-opens WorkspaceDetailPage.
+     * Global permission-revocation sweep invoked from Application lifecycle resume only when
+     * All-Files Access transitions from granted to revoked, so stale PRoot sessions are torn
+     * down even when the user never re-opens WorkspaceDetailPage.
      */
     suspend fun reconcileAllSharedAccessRevocations() {
         val ctx = context ?: return
@@ -224,10 +281,17 @@ class WorkspaceRepository(
         val workspaces = runCatching { dao.getAll() }.getOrDefault(emptyList())
         for (workspace in workspaces) {
             mountLockFor(workspace.id).withLock {
-                val mayHaveSdcardMount = workspace.sdcardModeEnum() != WorkspaceSdcardMode.NONE ||
-                    sharedDirPreferences?.isSdcardModeExplicit(workspace.id) != true
-                if (isSharedDirEnabled(workspace.id) || mayHaveSdcardMount) {
+                val shouldTeardown = shouldTeardownWorkspaceForRevokedSharedAccess(
+                    hasAllFilesAccess = false,
+                    sdcardMode = workspace.sdcardModeEnum(),
+                    sharedDirEnabled = isSharedDirEnabled(workspace.id),
+                    sdcardMayHaveBeenMounted = sdcardMountPossibleIds.contains(workspace.id),
+                    revocationAlreadyHandled = sharedAccessRevocationHandledIds.contains(workspace.id),
+                )
+                if (shouldTeardown) {
                     teardownProcessesForWorkspaceLocked(workspace.id, workspace.root)
+                    sdcardMountPossibleIds.remove(workspace.id)
+                    sharedAccessRevocationHandledIds.add(workspace.id)
                 }
             }
         }
@@ -279,6 +343,27 @@ class WorkspaceRepository(
     }
 
     /**
+     * Serializes terminal rootfs preparation, bind-mount snapshot, and PTY start with rootfs
+     * installs and mount-policy mutations. Callers may invoke the unlocked snapshot helper
+     * inside [block] without re-acquiring the non-reentrant mount lock.
+     */
+    internal suspend fun <T> withTerminalCreationLock(
+        id: String,
+        block: suspend () -> T,
+    ): T = mountLockFor(id).withLock { block() }
+
+    internal suspend fun terminalBindMountsSnapshotLocked(id: String): TerminalMountSnapshot {
+        val generation = me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalRegistry.currentGeneration(id)
+        val workspace = dao.getById(id) ?: return TerminalMountSnapshot(generation, emptyList())
+        val extra = extraBindMountsFor(workspace)
+        val terminalSdcardMode = effectiveProotSdcardMode(effectiveSdcardMode(workspace))
+        return TerminalMountSnapshot(
+            generation = generation,
+            bindMounts = manager.effectiveBindMounts(terminalSdcardMode, extra),
+        )
+    }
+
+    /**
      * Effective bind mounts for interactive terminal sessions.
      *
      * Because PRoot bind mounts are kernel-writable and an interactive bash session bypasses the
@@ -286,14 +371,7 @@ class WorkspaceRepository(
      * `sdcardMode == READ_WRITE` (never mounted in `READ_ONLY` mode).
      */
     suspend fun terminalBindMountsSnapshot(id: String): TerminalMountSnapshot = mountLockFor(id).withLock {
-        val generation = me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalRegistry.currentGeneration(id)
-        val workspace = dao.getById(id) ?: return@withLock TerminalMountSnapshot(generation, emptyList())
-        val extra = extraBindMountsFor(workspace)
-        val terminalSdcardMode = effectiveProotSdcardMode(effectiveSdcardMode(workspace))
-        TerminalMountSnapshot(
-            generation = generation,
-            bindMounts = manager.effectiveBindMounts(terminalSdcardMode, extra),
-        )
+        terminalBindMountsSnapshotLocked(id)
     }
 
     suspend fun terminalBindMounts(id: String): List<WorkspaceBindMount> =
@@ -379,6 +457,17 @@ class WorkspaceRepository(
         }
     }
 
+    suspend fun createFolderInRootfs(id: String, path: String): WorkspaceFileEntry = withContext(Dispatchers.IO) {
+        val normalized = WorkspacePublicExport.normalizeRootfsPath(path)
+        mountLockFor(id).withLock {
+            val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+            val mode = effectiveSdcardMode(workspace)
+            val extra = extraBindMountsFor(workspace)
+            requireRootfsWritableForPolicy(mode = mode, extraBindMounts = extra, normalizedPath = normalized, displayPath = path)
+            manager.createRootfsFolderNoFollow(workspace.root, normalized, mode, extra)
+        }
+    }
+
     /**
      * P1-17 / P1-18: Non-destructive probe of core Linux binaries currently installed inside the
      * workspace's PRoot rootfs. Never stops running processes or modifies files.
@@ -441,152 +530,154 @@ class WorkspaceRepository(
      * and `/workspace` files.
      */
     suspend fun installMissingToolchain(id: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-            val probe = probeCoreTools(id)
-            if (!probe.rootfsReady) error("PRoot Linux 基础环境尚未安装")
-
-            val linuxDir = manager.linuxDir(workspace.root)
-            fun rootfsHas(rel: String): Boolean {
-                val p = java.io.File(linuxDir, rel).toPath()
-                return java.nio.file.Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-            }
-
-            // Re-run patcher with current DNS before package manager network calls
-            val dnsServers = context?.let { ctx ->
-                runCatching {
-                    val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
-                    cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
-                        ?.mapNotNull { it.hostAddress?.substringBefore('%') }
-                        ?.filter { it.isNotBlank() }
-                        .orEmpty()
-                }.getOrDefault(emptyList())
-            }.orEmpty()
+        toolchainLockFor(id).withLock {
             runCatching {
-                me.rerere.workspace.RootfsPatcher().patch(
-                    linuxDir,
-                    me.rerere.workspace.RootfsPatchOptions(nameservers = dnsServers),
-                )
-            }
+                val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+                val probe = probeCoreTools(id)
+                if (!probe.rootfsReady) error("PRoot Linux 基础环境尚未安装")
 
-            val isAlpine = rootfsHas("sbin/apk") || rootfsHas("usr/bin/apk") || rootfsHas("etc/alpine-release")
-            val isDebianLike = rootfsHas("usr/bin/apt-get") || rootfsHas("bin/apt-get")
-
-            val missingAuto = probe.missingTools.filterNot { it in MANUAL_ONLY_PROBE_BINARIES }
-            val needsUv = "uv" in probe.missingTools
-            if (missingAuto.isEmpty() && !needsUv) {
-                return@runCatching "常用工具均已就绪"
-            }
-
-            if (missingAuto.isNotEmpty()) {
-                val installCmd: String
-                if (isAlpine) {
-                    val apkPackages = buildList {
-                        add("ca-certificates")
-                        if ("bash" in missingAuto) add("bash")
-                        if ("rg" in missingAuto) add("ripgrep")
-                        if ("fd" in missingAuto) add("fd")
-                        if ("jq" in missingAuto) add("jq")
-                        if ("git" in missingAuto) add("git")
-                        if ("ssh" in missingAuto) add("openssh-client")
-                        if ("curl" in missingAuto) add("curl")
-                        if ("zip" in missingAuto) add("zip")
-                        if ("node" in missingAuto) add("nodejs")
-                        if ("python3" in missingAuto) add("python3")
-                    }
-                    // Ensure community repo is uncommented before apk update, then install requested packages
-                    installCmd = buildString {
-                        append("if [ -f /etc/apk/repositories ]; then ")
-                        append("sed -i 's|^#\\(https\\?://.*/community\\)|\\1|' /etc/apk/repositories; ")
-                        append("fi && apk update && apk add --no-cache ")
-                        append(apkPackages.joinToString(" "))
-                    }
-                } else if (isDebianLike) {
-                    val aptPackages = buildList {
-                        add("ca-certificates")
-                        if ("bash" in missingAuto) add("bash")
-                        if ("rg" in missingAuto) add("ripgrep")
-                        if ("fd" in missingAuto) add("fd-find")
-                        if ("jq" in missingAuto) add("jq")
-                        if ("git" in missingAuto) add("git")
-                        if ("ssh" in missingAuto) add("openssh-client")
-                        if ("curl" in missingAuto) add("curl")
-                        if ("zip" in missingAuto) add("zip")
-                        if ("node" in missingAuto) add("nodejs")
-                        if ("python3" in missingAuto) add("python3")
-                    }
-                    installCmd = buildString {
-                        append("DEBIAN_FRONTEND=noninteractive apt-get update && ")
-                        append("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ")
-                        append(aptPackages.joinToString(" "))
-                        append(" && if command -v fdfind >/dev/null 2>&1 && ! command -v fd >/dev/null 2>&1; then ")
-                        append("mkdir -p /usr/local/bin && ln -sf \"\$(command -v fdfind)\" /usr/local/bin/fd; fi")
-                        append(" && apt-get clean")
-                    }
-                } else {
-                    error("未检测到支持的包管理器（仅支持 Alpine apk 或 Debian/Ubuntu apt-get）")
+                val linuxDir = manager.linuxDir(workspace.root)
+                fun rootfsHas(rel: String): Boolean {
+                    val p = java.io.File(linuxDir, rel).toPath()
+                    return java.nio.file.Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
                 }
 
-                val res = executeCommand(id = id, command = installCmd, cwd = "", timeoutMillis = 600_000L)
-                if (res.exitCode != 0) {
-                    error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(400)}")
+                // Re-run patcher with current DNS before package manager network calls
+                val dnsServers = context?.let { ctx ->
+                    runCatching {
+                        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+                        cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
+                            ?.mapNotNull { it.hostAddress?.substringBefore('%') }
+                            ?.filter { it.isNotBlank() }
+                            .orEmpty()
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
+                runCatching {
+                    me.rerere.workspace.RootfsPatcher().patch(
+                        linuxDir,
+                        me.rerere.workspace.RootfsPatchOptions(nameservers = dnsServers),
+                    )
                 }
-            }
 
-            // Install `uv` even when it is the ONLY missing utility; try official apk first on Alpine,
-            // then fall back to Astral's standalone installer when curl is present.
-            var uvErrorDetail: String? = null
-            if (needsUv) {
-                val uvCmd = if (isAlpine) {
-                    "((apk update >/dev/null 2>&1 || true) && apk add --no-cache uv) || " +
-                        "(command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh && " +
-                        "[ -x /root/.local/bin/uv ] && mkdir -p /usr/local/bin && ln -sf /root/.local/bin/uv /usr/local/bin/uv)"
-                } else {
-                    "command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh && " +
-                        "[ -x /root/.local/bin/uv ] && mkdir -p /usr/local/bin && ln -sf /root/.local/bin/uv /usr/local/bin/uv"
+                val isAlpine = rootfsHas("sbin/apk") || rootfsHas("usr/bin/apk") || rootfsHas("etc/alpine-release")
+                val isDebianLike = rootfsHas("usr/bin/apt-get") || rootfsHas("bin/apt-get")
+
+                val missingAuto = probe.missingTools.filterNot { it in MANUAL_ONLY_PROBE_BINARIES }
+                val needsUv = "uv" in probe.missingTools
+                if (missingAuto.isEmpty() && !needsUv) {
+                    return@runCatching "常用工具均已就绪"
                 }
-                val uvRes = runCatching {
-                    executeCommand(id = id, command = uvCmd, cwd = "", timeoutMillis = 180_000L)
+
+                if (missingAuto.isNotEmpty()) {
+                    val installCmd: String
+                    if (isAlpine) {
+                        val apkPackages = buildList {
+                            add("ca-certificates")
+                            if ("bash" in missingAuto) add("bash")
+                            if ("rg" in missingAuto) add("ripgrep")
+                            if ("fd" in missingAuto) add("fd")
+                            if ("jq" in missingAuto) add("jq")
+                            if ("git" in missingAuto) add("git")
+                            if ("ssh" in missingAuto) add("openssh-client")
+                            if ("curl" in missingAuto) add("curl")
+                            if ("zip" in missingAuto) add("zip")
+                            if ("node" in missingAuto) add("nodejs")
+                            if ("python3" in missingAuto) add("python3")
+                        }
+                        // Ensure community repo is uncommented before apk update, then install requested packages
+                        installCmd = buildString {
+                            append("if [ -f /etc/apk/repositories ]; then ")
+                            append("sed -i 's|^#\\(https\\?://.*/community\\)|\\1|' /etc/apk/repositories; ")
+                            append("fi && apk update && apk add --no-cache ")
+                            append(apkPackages.joinToString(" "))
+                        }
+                    } else if (isDebianLike) {
+                        val aptPackages = buildList {
+                            add("ca-certificates")
+                            if ("bash" in missingAuto) add("bash")
+                            if ("rg" in missingAuto) add("ripgrep")
+                            if ("fd" in missingAuto) add("fd-find")
+                            if ("jq" in missingAuto) add("jq")
+                            if ("git" in missingAuto) add("git")
+                            if ("ssh" in missingAuto) add("openssh-client")
+                            if ("curl" in missingAuto) add("curl")
+                            if ("zip" in missingAuto) add("zip")
+                            if ("node" in missingAuto) add("nodejs")
+                            if ("python3" in missingAuto) add("python3")
+                        }
+                        installCmd = buildString {
+                            append("DEBIAN_FRONTEND=noninteractive apt-get update && ")
+                            append("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ")
+                            append(aptPackages.joinToString(" "))
+                            append(" && if command -v fdfind >/dev/null 2>&1 && ! command -v fd >/dev/null 2>&1; then ")
+                            append("mkdir -p /usr/local/bin && ln -sf \"\$(command -v fdfind)\" /usr/local/bin/fd; fi")
+                            append(" && apt-get clean")
+                        }
+                    } else {
+                        error("未检测到支持的包管理器（仅支持 Alpine apk 或 Debian/Ubuntu apt-get）")
+                    }
+
+                    val res = executeCommand(id = id, command = installCmd, cwd = "", timeoutMillis = 600_000L)
+                    if (res.exitCode != 0) {
+                        error("安装失败 (exit=${res.exitCode}): ${res.stderr.ifBlank { res.stdout }.take(400)}")
+                    }
+                }
+
+                // Install `uv` even when it is the ONLY missing utility; try official apk first on Alpine,
+                // then fall back to Astral's standalone installer when curl is present.
+                var uvErrorDetail: String? = null
+                if (needsUv) {
+                    val uvCmd = if (isAlpine) {
+                        "((apk update >/dev/null 2>&1 || true) && apk add --no-cache uv) || " +
+                            "(command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh && " +
+                            "[ -x /root/.local/bin/uv ] && mkdir -p /usr/local/bin && ln -sf /root/.local/bin/uv /usr/local/bin/uv)"
+                    } else {
+                        "command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh && " +
+                            "[ -x /root/.local/bin/uv ] && mkdir -p /usr/local/bin && ln -sf /root/.local/bin/uv /usr/local/bin/uv"
+                    }
+                    val uvRes = runCatching {
+                        executeCommand(id = id, command = uvCmd, cwd = "", timeoutMillis = 180_000L)
+                    }.getOrNull()
+                    if (uvRes == null || uvRes.exitCode != 0) {
+                        uvErrorDetail = uvRes?.stderr?.ifBlank { uvRes.stdout }?.take(200)
+                    }
+                }
+
+                // Verify actual command availability inside PRoot after installation (`command -v`)
+                // combined with filesystem probe, rather than trusting package-manager exit codes alone.
+                val verifyCmd = CORE_PROBE_BINARIES.joinToString("; ") { bin ->
+                    if (bin == "fd") {
+                        "(command -v fd >/dev/null 2>&1 || command -v fdfind >/dev/null 2>&1) && echo OK:fd"
+                    } else {
+                        "command -v $bin >/dev/null 2>&1 && echo OK:$bin"
+                    }
+                }
+                val verifiedInShell = runCatching {
+                    val vRes = executeCommand(id = id, command = verifyCmd, cwd = "", timeoutMillis = 30_000L)
+                    vRes.stdout.lineSequence()
+                        .map { it.trim() }
+                        .filter { it.startsWith("OK:") }
+                        .map { it.removePrefix("OK:") }
+                        .toSet()
                 }.getOrNull()
-                if (uvRes == null || uvRes.exitCode != 0) {
-                    uvErrorDetail = uvRes?.stderr?.ifBlank { uvRes.stdout }?.take(200)
-                }
-            }
 
-            // Verify actual command availability inside PRoot after installation (`command -v`)
-            // combined with filesystem probe, rather than trusting package-manager exit codes alone.
-            val verifyCmd = CORE_PROBE_BINARIES.joinToString("; ") { bin ->
-                if (bin == "fd") {
-                    "(command -v fd >/dev/null 2>&1 || command -v fdfind >/dev/null 2>&1) && echo OK:fd"
+                val afterProbe = probeCoreTools(id)
+                val effectiveInstalled = if (!verifiedInShell.isNullOrEmpty()) {
+                    CORE_PROBE_BINARIES.filter { it in verifiedInShell }
                 } else {
-                    "command -v $bin >/dev/null 2>&1 && echo OK:$bin"
+                    afterProbe.installedTools
                 }
-            }
-            val verifiedInShell = runCatching {
-                val vRes = executeCommand(id = id, command = verifyCmd, cwd = "", timeoutMillis = 30_000L)
-                vRes.stdout.lineSequence()
-                    .map { it.trim() }
-                    .filter { it.startsWith("OK:") }
-                    .map { it.removePrefix("OK:") }
-                    .toSet()
-            }.getOrNull()
-
-            val afterProbe = probeCoreTools(id)
-            val effectiveInstalled = if (!verifiedInShell.isNullOrEmpty()) {
-                CORE_PROBE_BINARIES.filter { it in verifiedInShell }
-            } else {
-                afterProbe.installedTools
-            }
-            val stillMissing = CORE_PROBE_BINARIES.filterNot { it in effectiveInstalled }
-            val newlyInstalled = effectiveInstalled.filterNot { it in probe.installedTools }
-            if (newlyInstalled.isEmpty() && stillMissing.isNotEmpty()) {
-                val detail = uvErrorDetail?.let { "：$it" }.orEmpty()
-                error("工具预装未生效，仍缺少：${stillMissing.joinToString(", ")}$detail")
-            }
-            if (stillMissing.isEmpty()) {
-                "常用工具已全部就绪（新增：${newlyInstalled.joinToString(", ")}）"
-            } else {
-                "部分完成：已安装 ${newlyInstalled.joinToString(", ")}；仍缺少：${stillMissing.joinToString(", ")}"
+                val stillMissing = CORE_PROBE_BINARIES.filterNot { it in effectiveInstalled }
+                val newlyInstalled = effectiveInstalled.filterNot { it in probe.installedTools }
+                if (newlyInstalled.isEmpty() && stillMissing.isNotEmpty()) {
+                    val detail = uvErrorDetail?.let { "：$it" }.orEmpty()
+                    error("工具预装未生效，仍缺少：${stillMissing.joinToString(", ")}$detail")
+                }
+                if (stillMissing.isEmpty()) {
+                    "常用工具已全部就绪（新增：${newlyInstalled.joinToString(", ")}）"
+                } else {
+                    "部分完成：已安装 ${newlyInstalled.joinToString(", ")}；仍缺少：${stillMissing.joinToString(", ")}"
+                }
             }
         }
     }
@@ -601,8 +692,7 @@ class WorkspaceRepository(
         context: android.content.Context,
         onProgress: (RootfsInstallProgress) -> Unit = {},
     ): Boolean {
-        val workspace = dao.getById(id) ?: return false
-        val isX8664 = android.os.Build.SUPPORTED_ABIS.firstOrNull()?.contains("x86_64") == true
+        val isX8664 = (android.os.Build.SUPPORTED_ABIS ?: emptyArray()).firstOrNull()?.contains("x86_64") == true
         val arch = if (isX8664) "x86_64" else "aarch64"
         val assetPath = "workspace/rootfs-$arch.tar.xz"
         val fallbackUrl = if (isX8664) {
@@ -615,78 +705,123 @@ class WorkspaceRepository(
         } else {
             me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_AARCH64_SHA256
         }
-        updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
-        try {
-            runInterruptible(Dispatchers.IO) {
-                rootfsInstaller.installFromAssetOrUrl(
-                    root = workspace.root,
-                    assetName = assetPath,
-                    openBundledAsset = { name -> runCatching { context.assets.open(name) }.getOrNull() },
-                    url = fallbackUrl,
-                    expectedSha256 = expectedSha256.takeIf { it.isNotBlank() },
-                    onProgress = onProgress,
-                )
+        return mountLockFor(id).withLock {
+            val workspace = dao.getById(id) ?: return@withLock false
+            // Invalidate every existing terminal snapshot/session before replacing the rootfs
+            // and serialize the whole install with terminal creation and mount-policy changes.
+            me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalRegistry
+                .bumpGenerationAndFinishAll(id)
+            updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    rootfsInstaller.installFromAssetOrUrl(
+                        root = workspace.root,
+                        assetName = assetPath,
+                        // Let RootfsInstaller treat only FileNotFoundException (missing asset) as
+                        // a fallback to the download URL; real resource/open errors must surface.
+                        openBundledAsset = { name -> context.assets.open(name) },
+                        url = fallbackUrl,
+                        expectedSha256 = expectedSha256.takeIf { it.isNotBlank() },
+                        onProgress = onProgress,
+                    )
+                }
+                updateShellState(workspace, WorkspaceShellStatus.READY.name)
+                true
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { restoreShellState(workspace) }
+                throw e
+            } catch (e: InterruptedException) {
+                withContext(NonCancellable) { restoreShellState(workspace) }
+                throw CancellationException("Core rootfs install cancelled").also { it.initCause(e) }
+            } catch (e: Throwable) {
+                runCatching {
+                    Log.e(TAG, "installCoreRootfs failed: workspace=${workspace.id}, arch=$arch", e)
+                }
+                // P1-15: If download/hash/staging failed BEFORE modifying an intact existing rootfs,
+                // keep READY instead of falsely marking a working environment BROKEN.
+                val fallbackStatus = if (manager.hasRootfs(workspace.root)) {
+                    WorkspaceShellStatus.READY.name
+                } else {
+                    WorkspaceShellStatus.BROKEN.name
+                }
+                updateShellState(workspace, fallbackStatus)
+                throw e
             }
-            updateShellState(workspace, WorkspaceShellStatus.READY.name)
-            return true
-        } catch (e: CancellationException) {
-            withContext(NonCancellable) { restoreShellState(workspace) }
-            throw e
-        } catch (e: InterruptedException) {
-            withContext(NonCancellable) { restoreShellState(workspace) }
-            throw CancellationException("Core rootfs install cancelled").also { it.initCause(e) }
-        } catch (e: Throwable) {
-            Log.e(TAG, "installCoreRootfs failed: workspace=${workspace.id}, arch=$arch", e)
-            // P1-15: If download/hash/staging failed BEFORE modifying an intact existing rootfs,
-            // keep READY instead of falsely marking a working environment BROKEN.
-            val fallbackStatus = if (manager.hasRootfs(workspace.root)) {
-                WorkspaceShellStatus.READY.name
-            } else {
-                WorkspaceShellStatus.BROKEN.name
-            }
-            updateShellState(workspace, fallbackStatus)
-            throw e
         }
     }
 
     suspend fun installRootfs(
         id: String,
         url: String,
+        expectedSha256: String? = null,
         onProgress: (RootfsInstallProgress) -> Unit = {},
     ): Boolean {
-        val workspace = dao.getById(id) ?: return false
-        updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
-        // 重装会替换整个 rootfs: RootfsInstaller.install 在 WorkspaceManager 的进程
-        // 生命周期锁内先 killAllBackground + closeAllManagedProcesses, 再解压替换,
-        // 安装全程与 startBackground / startManagedProcess / deleteWorkspace 互斥,
-        // 不会残留持有旧 rootfs fd 的进程或安装到一半的孤儿目录。
-        try {
-            // runInterruptible 让协程取消转成线程中断, 打断 install 内阻塞的下载/解压循环
-            runInterruptible(Dispatchers.IO) {
-                rootfsInstaller.install(workspace.root, url, onProgress)
+        if (dao.getById(id) == null) return false
+        // Enforce the HTTPS/local-loopback policy at this internal boundary too, before
+        // changing shell status, so non-UI callers cannot trigger a plaintext remote install.
+        RootfsInstaller.requireAllowedDownloadUrl(url)
+        // Remote rootfs downloads must be verified. Callers may pass an explicit digest;
+        // the built-in core URLs fall back to the compile-time pinned digest so reinstalling
+        // the default rootfs from the UI stays verified without an extra field.
+        val effectiveSha256 = expectedSha256?.takeIf { it.isNotBlank() } ?: defaultSha256ForUrl(url)
+        val installed = mountLockFor(id).withLock {
+            val workspace = dao.getById(id) ?: return@withLock false
+            // Bump the mount generation and finish all live interactive terminals under the lock
+            // so no PTY stays attached to the old rootfs and in-flight terminal snapshots are
+            // rejected instead of escaping teardown.
+            me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalRegistry
+                .bumpGenerationAndFinishAll(id)
+            updateShellState(workspace, WorkspaceShellStatus.INSTALLING.name)
+            // 重装会替换整个 rootfs: RootfsInstaller.install 在 WorkspaceManager 的进程
+            // 生命周期锁内先 killAllBackground + closeAllManagedProcesses, 再解压替换,
+            // 安装全程与 startBackground / startManagedProcess / deleteWorkspace 互斥,
+            // 不会残留持有旧 rootfs fd 的进程或安装到一半的孤儿目录。
+            try {
+                // runInterruptible 让协程取消转成线程中断, 打断 install 内阻塞的下载/解压循环
+                runInterruptible(Dispatchers.IO) {
+                    rootfsInstaller.install(workspace.root, url, effectiveSha256, onProgress)
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    restoreShellState(workspace)
+                }
+                throw e
+            } catch (e: InterruptedException) {
+                withContext(NonCancellable) {
+                    restoreShellState(workspace)
+                }
+                throw CancellationException("Rootfs install cancelled").also { it.initCause(e) }
+            } catch (e: Throwable) {
+                runCatching {
+                    Log.e(
+                        TAG,
+                        "installRootfs failed: workspace=${workspace.id}, root=${workspace.root}, " +
+                            "url=${redactRootfsUrlForLog(url)}",
+                        e,
+                    )
+                }
+                val fallbackStatus = if (manager.hasRootfs(workspace.root)) {
+                    WorkspaceShellStatus.READY.name
+                } else {
+                    WorkspaceShellStatus.BROKEN.name
+                }
+                updateShellState(workspace, fallbackStatus)
+                throw e
             }
             updateShellState(workspace, WorkspaceShellStatus.READY.name)
-            return true
-        } catch (e: CancellationException) {
-            withContext(NonCancellable) {
-                restoreShellState(workspace)
-            }
-            throw e
-        } catch (e: InterruptedException) {
-            withContext(NonCancellable) {
-                restoreShellState(workspace)
-            }
-            throw CancellationException("Rootfs install cancelled").also { it.initCause(e) }
-        } catch (e: Throwable) {
-            Log.e(TAG, "installRootfs failed: workspace=${workspace.id}, root=${workspace.root}, url=$url", e)
-            val fallbackStatus = if (manager.hasRootfs(workspace.root)) {
-                WorkspaceShellStatus.READY.name
-            } else {
-                WorkspaceShellStatus.BROKEN.name
-            }
-            updateShellState(workspace, fallbackStatus)
-            throw e
+            true
         }
+        if (!installed) return false
+        // Mirror the onboarding/Hub flow: a custom rootfs may lack the common tools
+        // (bash/rg/fd/jq/git/...); install them best-effort after the rootfs is ready.
+        // Deliberately outside the mount lock: installMissingToolchain runs executeCommand,
+        // which acquires mountLockFor(id) itself.
+        installMissingToolchain(id).onFailure { error ->
+            runCatching {
+                Log.w(TAG, "installRootfs toolchain setup incomplete: workspace=$id", error)
+            }
+        }
+        return true
     }
 
     suspend fun listFiles(
@@ -739,10 +874,11 @@ class WorkspaceRepository(
                 require(size <= MAX_PREVIEW_BYTES) {
                     "文件过大, 无法预览 (${size} bytes)"
                 }
-                ByteArrayOutputStream().use { out ->
-                    manager.exportFile(workspace.root, path, area, out)
-                    out.toString(Charsets.UTF_8.name())
-                }
+                // Re-check the byte budget while streaming: the file can grow after the
+                // stat above (TOCTOU), and special sources may report an unreliable size.
+                val out = BoundedByteArrayOutputStream(MAX_PREVIEW_BYTES, path)
+                manager.exportFile(workspace.root, path, area, out)
+                String(out.toByteArray(), Charsets.UTF_8)
             }
         }
     }
@@ -818,6 +954,32 @@ class WorkspaceRepository(
     }
 
     /**
+     * 按 Rootfs 内绝对路径读取有大小上限的文件内容: 在挂载锁内一次性完成路径解析与
+     * 流式导出, 写入超过 [maxBytes] 立即失败 (不依赖导出前的 stat 检查, 避免 TOCTOU)。
+     */
+    suspend fun readRootfsBytes(
+        id: String,
+        path: String,
+        maxBytes: Long,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val normalized = WorkspacePublicExport.normalizeRootfsPath(path)
+        mountLockFor(id).withLock {
+            val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+            val extra = extraBindMountsFor(workspace)
+            manager.ensureWorkspace(workspace.root)
+            val out = BoundedByteArrayOutputStream(maxBytes, path)
+            manager.exportRootfsFile(
+                workspace.root,
+                normalized,
+                out,
+                effectiveSdcardMode(workspace),
+                extra,
+            )
+            out.toByteArray()
+        }
+    }
+
+    /**
      * Exports a file from the workspace's [area] into Android's public Downloads folder
      * (`Download/RikkaHub/<workspace>/`). Uses MediaStore.Downloads on Android 10+ (zero
      * storage permissions required).
@@ -866,9 +1028,17 @@ class WorkspaceRepository(
         id: String,
         path: String,
     ): WorkspaceTreeResult = withContext(Dispatchers.IO) {
-        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        manager.ensureWorkspace(workspace.root)
-        manager.rootfsTree(workspace.root, path)
+        mountLockFor(id).withLock {
+            val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+            val extra = extraBindMountsFor(workspace)
+            manager.ensureWorkspace(workspace.root)
+            manager.rootfsTree(
+                root = workspace.root,
+                path = path,
+                sdcardMode = effectiveSdcardMode(workspace),
+                extraBindMounts = extra,
+            )
+        }
     }
 
     suspend fun deleteFile(
@@ -882,6 +1052,15 @@ class WorkspaceRepository(
             manager.deleteFile(workspace.root, path, recursive, area)
         }
         return deleted
+    }
+
+    /**
+     * 清空该工作区客机 `/tmp` (宿主 `tmp/guest`) 的内容, 不触碰 `/workspace`、
+     * proot 自身暂存文件或 rootfs 重装备份。不需要 shell 就绪。
+     */
+    suspend fun clearGuestTempDir(id: String): Boolean = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext false
+        manager.clearGuestTempDir(workspace.root)
     }
 
     suspend fun moveFile(
@@ -980,7 +1159,14 @@ class WorkspaceRepository(
                 val effectiveSdcardMode = effectiveProotSdcardMode(effectiveSdcardMode(workspace))
                 val extra = extraBindMountsFor(workspace)
                 manager.ensureWorkspace(workspace.root)
-                manager.startBackground(workspace.root, command, cwd, effectiveSdcardMode, extra)
+                manager.startBackground(
+                    root = workspace.root,
+                    command = command,
+                    cwd = cwd,
+                    sdcardMode = effectiveSdcardMode,
+                    extraBindMounts = extra,
+                    shellCompatibilityMode = workspace.shellCompatibilityMode,
+                )
             }
         }
     }
@@ -1124,6 +1310,10 @@ class WorkspaceRepository(
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
 
+        /** Redacts URL userinfo and secret query parameters before logging a failed install URL. */
+        internal fun redactRootfsUrlForLog(url: String): String =
+            me.rerere.rikkahub.data.ai.RequestLogRedaction.redactUrl(url)
+
         /**
          * PRoot bind mounts are always kernel-writable at the app UID, so ALL PRoot processes
          * (foreground shell, background daemons, interactive terminal) ONLY mount `/sdcard` when
@@ -1134,5 +1324,86 @@ class WorkspaceRepository(
         internal fun effectiveProotSdcardMode(mode: WorkspaceSdcardMode): WorkspaceSdcardMode =
             if (mode == WorkspaceSdcardMode.READ_WRITE) WorkspaceSdcardMode.READ_WRITE
             else WorkspaceSdcardMode.NONE
+
+        internal fun defaultSha256ForUrl(url: String): String? {
+            val trimmed = url.trim()
+            val candidate = when (trimmed) {
+                me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_AARCH64_URL ->
+                    me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_AARCH64_SHA256
+                me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_X86_64_URL ->
+                    me.rerere.rikkahub.BuildConfig.CORE_ROOTFS_X86_64_SHA256
+                UBUNTU_BASE_2404_AMD64_URL -> UBUNTU_BASE_2404_AMD64_SHA256
+                UBUNTU_BASE_2404_ARM64_URL -> UBUNTU_BASE_2404_ARM64_SHA256
+                else -> null
+            }
+            return candidate?.takeIf { it.isNotBlank() }
+        }
+
+        private const val UBUNTU_BASE_2404_AMD64_URL =
+            "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz"
+        private const val UBUNTU_BASE_2404_ARM64_URL =
+            "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz"
+        private const val UBUNTU_BASE_2404_AMD64_SHA256 =
+            "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9"
+        private const val UBUNTU_BASE_2404_ARM64_SHA256 =
+            "7b2dced6dd56ad5e4a813fa25c8de307b655fdabc6ea9213175a92c48dabb048"
     }
+}
+
+/**
+ * Pure decision rule for tearing down processes after shared-storage permission is revoked.
+ * A workspace only "may have a shared mount" when it has an explicit/non-NONE stored mode,
+ * `/shared` is enabled, or it actually resolved a non-NONE mount while permission was granted
+ * in this process. A workspace created without permission and never configured must not be
+ * torn down on every ON_RESUME, and a revocation already handled must not repeat-kill new
+ * (necessarily mount-less) processes until permission is granted again.
+ */
+internal fun shouldTeardownWorkspaceForRevokedSharedAccess(
+    hasAllFilesAccess: Boolean,
+    sdcardMode: WorkspaceSdcardMode,
+    sharedDirEnabled: Boolean,
+    sdcardMayHaveBeenMounted: Boolean,
+    revocationAlreadyHandled: Boolean,
+): Boolean {
+    if (hasAllFilesAccess) return false
+    if (revocationAlreadyHandled) return false
+    return sharedDirEnabled ||
+        sdcardMode != WorkspaceSdcardMode.NONE ||
+        sdcardMayHaveBeenMounted
+}
+
+/**
+ * In-memory sink that enforces [maxBytes] while [WorkspaceSafeFiles.exportFileNoFollow] streams
+ * into it. `close()` is intentionally a no-op because the exporter closes the sink via `use`.
+ */
+private class BoundedByteArrayOutputStream(
+    private val maxBytes: Long,
+    private val displayPath: String,
+) : OutputStream() {
+    private val delegate = ByteArrayOutputStream()
+    private var total = 0L
+
+    private fun account(delta: Long) {
+        total += delta
+        if (total > maxBytes) {
+            throw IllegalArgumentException(
+                "File is too large to read: $displayPath (max $maxBytes bytes)"
+            )
+        }
+    }
+
+    override fun write(b: Int) {
+        account(1)
+        delegate.write(b)
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len <= 0) return
+        account(len.toLong())
+        delegate.write(b, off, len)
+    }
+
+    override fun close() = Unit
+
+    fun toByteArray(): ByteArray = delegate.toByteArray()
 }

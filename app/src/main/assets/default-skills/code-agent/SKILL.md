@@ -6,7 +6,7 @@ auto_load: false
 
 # Code Agent — Focused Development Workflow
 
-Load this skill on demand for substantial development work. SOUL governs authority, approvals, external content, and retries; this skill adds coding practice, not a second permission model.
+Load this skill on demand for substantial development work. The Bot's own system prompt governs authority, approvals, external content, and retries; this skill adds coding practice, not a second permission model.
 
 ## Establish the target
 
@@ -25,7 +25,7 @@ Real directories are bound at `/workspace`, `/skills`, `/tool_outputs`, and `/up
 
 Each workspace can mount real shared storage at `/sdcard` as none (default), read-only, or read-write. Read-only is a strict promise enforced by tool-layer guards; PRoot cannot enforce it in the kernel. Do not write, delete, truncate, or bypass it through scripts, alternate paths, or other tools. Copy inputs into writable workspace storage. A writable mount does not authorize unrelated edits or deletion.
 
-**Android files and remote SSH:** phone file tools follow Android storage/grant rules; SSH acts on the remote host. Do not assume `find_files` searches the workspace or that a phone path exists remotely. Use tools matching the target surface.
+**Android files and remote SSH:** phone file tools follow Android storage/grant rules; SSH acts on the remote host. Do not assume `sdcard_find_files` searches the workspace or that a phone path exists remotely. Use tools matching the target surface.
 
 ## Inspect and implement
 

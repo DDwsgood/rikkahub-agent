@@ -12,7 +12,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.telegram.TelegramCallbackQuery
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import me.rerere.rikkahub.data.telegram.TelegramIncomingMessage
@@ -200,6 +203,13 @@ internal suspend fun TelegramBotService.handleResetCommand(chatId: Long) {
     try { client.sendMessage(chatId, msg) } catch (_: Throwable) {}
 }
 
+internal fun Settings.telegramActiveAssistant(): Assistant =
+    if (botModeMigrated) {
+        assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID } ?: getCurrentAssistant()
+    } else {
+        getCurrentAssistant()
+    }
+
 internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
     val mapping = chatRepo.getByChatId(chatId)
     if (mapping == null) {
@@ -210,10 +220,9 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
         try { client.sendMessage(chatId, "🛑 Could not resolve the conversation id. Try /new.") } catch (_: Throwable) {}
         return
     }
-    activeGenerationJobsByChat.remove(chatId)?.cancel()
-    if (convId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
-        chatService.stopGeneration(convId)
-    }
+    val ownedJob = activeGenerationJobsByChat.remove(chatId)
+    ownedJob?.cancel()
+    chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
     // ALSO cancel the handleLlmTurn coroutine if it's parked waiting for a new
     // generation that won't come (typical when /stop is sent during the gap between
     // approval iterations). Without this, the per-chat mutex stays held forever.
@@ -229,8 +238,12 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
             .get<me.rerere.rikkahub.subagent.SubAgentRegistry>()
             .cancelAllForParent(convId.toString())
     }.getOrDefault(0)
-    val msg = if (cancelledSubAgents > 0) {
-        "🛑 Generation cancelled (also stopped $cancelledSubAgents sub-agent${if (cancelledSubAgents == 1) "" else "s"}). Send a new message when you're ready."
+    val cancelledTasks = runCatching {
+        taskSessionEngine.cancelTasksForParent(convId)
+    }.getOrDefault(0)
+    val cancelledTotal = cancelledSubAgents + cancelledTasks
+    val msg = if (cancelledTotal > 0) {
+        "🛑 Generation cancelled (also stopped $cancelledTotal background task${if (cancelledTotal == 1) "" else "s"}). Send a new message when you're ready."
     } else {
         "🛑 Generation cancelled. Send a new message when you're ready."
     }
@@ -239,7 +252,7 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
 
 internal suspend fun TelegramBotService.handleStatusCommand(chatId: Long) {
     val s = settingsStore.settingsFlow.value
-    val assistant = s.getCurrentAssistant()
+    val assistant = s.telegramActiveAssistant()
     val effectiveModelId = assistant.chatModelId ?: s.chatModelId
     val provider = s.providers.firstOrNull { p -> p.models.any { it.id == effectiveModelId } }
     val model = provider?.models?.firstOrNull { it.id == effectiveModelId }
@@ -251,12 +264,17 @@ internal suspend fun TelegramBotService.handleStatusCommand(chatId: Long) {
     val cfg = cfgSafe()
     val whitelistCount = cfg?.whitelist?.size ?: 0
     val whitelistLabel = if (whitelistCount == 1) "1 chat" else "$whitelistCount chats"
+    val assistantLabel = if (s.botModeMigrated) {
+        s.botName.trim().ifBlank { "Rikka Bot" }
+    } else {
+        assistant.name.ifBlank { "(default)" }
+    }
 
     val msg = buildString {
         appendLine("📊 RikkaHub agent status")
         appendLine()
         appendLine("${if (isRunning) "🟢" else "🔴"} Service: ${if (isRunning) "running" else "stopped"}")
-        appendLine("👤 Assistant: ${assistant.name.ifBlank { "(default)" }}")
+        appendLine("👤 Assistant: $assistantLabel")
         appendLine("🧠 Model: $modelLabel ($providerLabel)")
         appendLine("⚡ Max output tokens: $tokenLabel")
         append("✅ Whitelist: $whitelistLabel")
@@ -270,7 +288,7 @@ internal suspend fun TelegramBotService.handleStatusCommand(chatId: Long) {
  */
 internal fun TelegramBotService.activeModelDisplay(): Pair<String, String> {
     val s = settingsStore.settingsFlow.value
-    val assistant = s.getCurrentAssistant()
+    val assistant = s.telegramActiveAssistant()
     val effectiveModelId = assistant.chatModelId ?: s.chatModelId
     val provider = s.providers.firstOrNull { p -> p.models.any { it.id == effectiveModelId } }
     val model = provider?.models?.firstOrNull { it.id == effectiveModelId }
@@ -287,7 +305,7 @@ internal suspend fun TelegramBotService.cfgSafe(): me.rerere.rikkahub.data.teleg
 
 internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: String) {
     val s = settingsStore.settingsFlow.value
-    val assistant = s.getCurrentAssistant()
+    val assistant = s.telegramActiveAssistant()
     val enabledProviders = s.providers
         .filter { it.enabled }
         .filter { p -> p.models.any { it.type == me.rerere.ai.provider.ModelType.CHAT } }
@@ -383,12 +401,15 @@ internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: St
     }
 
     val (provider, model) = match
-    // Update the assistant's chatModelId so the next turn uses this model.
+    // In Bot mode always update the pinned Main Bot assistant + unified chatModelId source so
+    // legacy getCurrentAssistant() pointers cannot leave Telegram on a stale model.
     settingsStore.update { settings ->
+        val targetId = if (settings.botModeMigrated) DEFAULT_ASSISTANT_ID else assistant.id
         settings.copy(
+            chatModelId = if (settings.botModeMigrated) model.id else settings.chatModelId,
             assistants = settings.assistants.map {
-                if (it.id == assistant.id) it.copy(chatModelId = model.id) else it
-            }
+                if (it.id == targetId) it.copy(chatModelId = model.id) else it
+            },
         )
     }
     try {
@@ -399,7 +420,7 @@ internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: St
 
 internal suspend fun TelegramBotService.handleRateLimitCommand(chatId: Long, arg: String) {
     val s = settingsStore.settingsFlow.value
-    val assistant = s.getCurrentAssistant()
+    val assistant = s.telegramActiveAssistant()
     if (arg.isBlank()) {
         val current = assistant.maxTokens?.let { "$it tokens" } ?: "provider default (unlimited within model context)"
         val msg = """
@@ -442,9 +463,10 @@ internal suspend fun TelegramBotService.handleRateLimitCommand(chatId: Long, arg
         return
     }
     settingsStore.update { settings ->
+        val targetId = if (settings.botModeMigrated) DEFAULT_ASSISTANT_ID else assistant.id
         settings.copy(
             assistants = settings.assistants.map {
-                if (it.id == assistant.id) it.copy(maxTokens = newCap) else it
+                if (it.id == targetId) it.copy(maxTokens = newCap) else it
             }
         )
     }
@@ -512,10 +534,9 @@ internal suspend fun TelegramBotService.hasInFlightApprovedTool(chatId: Long): B
 internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
     val mapping = chatRepo.getByChatId(chatId) ?: return
     val convId = runCatching { Uuid.parse(mapping.conversationId) }.getOrNull() ?: return
-    activeGenerationJobsByChat.remove(chatId)?.cancel()
-    if (convId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
-        chatService.stopGeneration(convId)
-    }
+    val ownedJob = activeGenerationJobsByChat.remove(chatId)
+    ownedJob?.cancel()
+    chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
     turnJobs.remove(chatId)?.let { runCatching { it.cancelAndJoin() } }
     cancelStaleApprovalKeyboards(chatId, reason = "auto-cancelled by new message")
     runCatching {

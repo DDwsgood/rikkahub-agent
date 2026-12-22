@@ -1,10 +1,15 @@
 package me.rerere.rikkahub.workflow.tools
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.workflow.model.ConditionSpec
 import me.rerere.rikkahub.workflow.model.TriggerSpec
 import me.rerere.rikkahub.workflow.model.WorkflowAction
@@ -46,12 +51,14 @@ object WorkflowApprovalRenderer {
             "workflow_delete" -> return renderDelete(argsJson, html = false)
             "workflow_set_enabled" -> return renderSetEnabled(argsJson, html = false)
             "workflow_run" -> return renderRunNow(argsJson, html = false)
-            else -> return argsJson  // unknown — fall through to default
+            else -> return renderRedactedRawArgs(argsJson)  // unknown — fail closed on secrets
         }
-        val def = parseDefinition(argsJson) ?: return argsJson
+        val def = parseDefinition(argsJson) ?: return renderRedactedRawArgs(argsJson)
+        val binding = workflowBindingContextSummary(def.authoringAssistantId, currentSettingsOrNull())
         val sb = StringBuilder()
         sb.appendLine("$verb workflow \"${def.name}\"")
         sb.appendLine()
+        sb.appendLine("Bound assistant: $binding")
         sb.appendLine("When: ${triggerSummary(def.trigger)}")
         sb.appendLine("Only if: ${
             if (def.conditions.isEmpty()) "always"
@@ -78,12 +85,14 @@ object WorkflowApprovalRenderer {
             "workflow_delete" -> return renderDelete(argsJson, html = true)
             "workflow_set_enabled" -> return renderSetEnabled(argsJson, html = true)
             "workflow_run" -> return renderRunNow(argsJson, html = true)
-            else -> return escapeHtml(argsJson)
+            else -> return escapeHtml(renderRedactedRawArgs(argsJson))
         }
-        val def = parseDefinition(argsJson) ?: return escapeHtml(argsJson)
+        val def = parseDefinition(argsJson) ?: return escapeHtml(renderRedactedRawArgs(argsJson))
+        val binding = workflowBindingContextSummary(def.authoringAssistantId, currentSettingsOrNull())
         val sb = StringBuilder()
         sb.appendLine("<b>$verb workflow \"${escapeHtml(def.name)}\"</b>")
         sb.appendLine()
+        sb.appendLine("<b>Bound assistant:</b> ${escapeHtml(binding)}")
         sb.appendLine("<b>When:</b> ${escapeHtml(triggerSummary(def.trigger))}")
         sb.appendLine("<b>Only if:</b> ${
             if (def.conditions.isEmpty()) "always"
@@ -107,6 +116,76 @@ object WorkflowApprovalRenderer {
         val defStr = (obj["definition"] as? JsonObject)?.toString() ?: argsJson
         return WorkflowJson.parseStored(defStr)
     }
+
+    private fun currentSettingsOrNull(): Settings? = runCatching {
+        org.koin.core.context.GlobalContext.getOrNull()
+            ?.getOrNull<SettingsStore>()
+            ?.settingsFlow
+            ?.value
+            ?.takeIf { !it.init }
+    }.getOrNull()
+
+    /**
+     * Human-readable binding context shown on approval cards and Telegram approvals.
+     * In Bot mode the engine always runs workflows as the pinned Main Bot; legacy/model
+     * supplied authoring ids are surfaced only as an explicit "ignored" note.
+     */
+    internal fun workflowBindingContextSummary(
+        requestedAuthoringAssistantId: String?,
+        settings: Settings?,
+    ): String {
+        val mainId = DEFAULT_ASSISTANT_ID.toString()
+        // workflow_create/update always stamp the pinned Main Bot server-side; show that
+        // effective binding even if the model tried to request a legacy assistant id.
+        val effectiveId = mainId
+        val assistant = settings?.assistants?.firstOrNull { it.id.toString() == effectiveId }
+        val name = assistant?.name?.takeIf { it.isNotBlank() }
+        val assistantLabel = if (name != null) {
+            "Main Bot \"$name\" ($mainId)"
+        } else {
+            "Main Bot ($mainId)"
+        }
+        val workspaceText = when (val workspace = assistant?.workspaceId) {
+            null -> "default workspace (no explicit workspace bound)"
+            else -> "workspace $workspace"
+        }
+        val requested = requestedAuthoringAssistantId?.takeIf { it.isNotBlank() }
+        val ignoredNote = if (requested != null && requested != effectiveId) {
+            "; requested $requested ignored in single-bot mode"
+        } else {
+            ""
+        }
+        return "$assistantLabel, $workspaceText$ignoredNote"
+    }
+
+    private fun renderRedactedRawArgs(argsJson: String): String {
+        val element = runCatching { Json.parseToJsonElement(argsJson) }.getOrNull()
+            ?: return redactStringValue(argsJson).take(2000)
+        return renderRedactedElement(element, depth = 0)
+    }
+
+    private fun renderRedactedElement(value: JsonElement, depth: Int): String {
+        if (depth > 6) return "\"…\""
+        return when (value) {
+            is JsonObject -> value.entries.joinToString(", ", "{", "}") { (k, v) ->
+                if (isSensitiveKey(k)) {
+                    "\"${escapeKey(k)}\":\"***\""
+                } else {
+                    "\"${escapeKey(k)}\":${renderRedactedElement(v, depth + 1)}"
+                }
+            }.take(2000)
+            is JsonArray -> value.joinToString(", ", "[", "]") { item ->
+                renderRedactedElement(item, depth + 1)
+            }.take(2000)
+            is JsonPrimitive -> {
+                val raw = value.contentOrNull.orEmpty()
+                "\"${redactStringValue(raw).take(120)}\""
+            }
+        }
+    }
+
+    private fun escapeKey(key: String): String =
+        key.replace("\\", "\\\\").replace("\"", "\\\"")
 
     private fun triggerSummary(t: TriggerSpec): String = when (t) {
         is TriggerSpec.TimeCron -> when {
@@ -181,15 +260,48 @@ object WorkflowApprovalRenderer {
     private fun actionArgsHint(action: WorkflowAction): String {
         if (action.args.isEmpty()) return ""
         val pairs = action.args.entries.joinToString(", ") { (k, v) ->
-            val str = if (isSensitiveKey(k)) {
-                "***"
-            } else when (v) {
-                is JsonPrimitive -> v.contentOrNull?.take(40).orEmpty()
-                else -> v.toString().take(40)
+            if (isSensitiveKey(k)) {
+                "$k=\"***\""
+            } else {
+                "$k=${renderRedactedValue(v, depth = 0)}"
             }
-            "$k=\"$str\""
         }
         return pairs.take(80) + if (pairs.length > 80) "…" else ""
+    }
+
+    private fun renderRedactedValue(value: JsonElement, depth: Int): String {
+        if (depth > 4) return "\"…\""
+        return when (value) {
+            is JsonObject -> value.entries.joinToString(", ", "{", "}") { (k, v) ->
+                if (isSensitiveKey(k)) "$k=\"***\""
+                else "$k=${renderRedactedValue(v, depth + 1)}"
+            }.take(120)
+            is JsonArray -> value.joinToString(", ", "[", "]") { item ->
+                renderRedactedValue(item, depth + 1)
+            }.take(120)
+            is JsonPrimitive -> {
+                val raw = value.contentOrNull.orEmpty()
+                "\"${redactStringValue(raw).take(60)}\""
+            }
+        }
+    }
+
+    private val BEARER_TOKEN_REGEX = Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}""")
+    private val KV_SECRET_REGEX = Regex(
+        """(?i)((?:token|secret|password|passwd|api[_-]?key|authorization|cookie)\s*[:=]\s*)([^\s"',;]+)""",
+    )
+    private val URL_USERINFO_REGEX = Regex("""(https?://)([^:@/\s]+):([^@/\s]+)@""")
+    private val URL_QUERY_SECRET_REGEX = Regex(
+        """(?i)([?&](?:token|access_token|refresh_token|key|api_key|secret|signature|sig|password)=)([^&#\s]+)""",
+    )
+
+    private fun redactStringValue(value: String): String {
+        var out = value
+        out = URL_USERINFO_REGEX.replace(out, "$1[REDACTED]:[REDACTED]@")
+        out = URL_QUERY_SECRET_REGEX.replace(out, "$1***")
+        out = BEARER_TOKEN_REGEX.replace(out, "Bearer ***")
+        out = KV_SECRET_REGEX.replace(out, "$1***")
+        return out
     }
 
     /**

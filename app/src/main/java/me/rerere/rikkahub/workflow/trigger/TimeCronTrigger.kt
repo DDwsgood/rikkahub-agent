@@ -270,6 +270,7 @@ internal class TimeCronTriggerFamily internal constructor(
     private val engineCallbackFallback: () -> TriggerFireCallback = {
         TimeCronWorkerHelper.resolveEngineCallback()
     },
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) : WorkflowTriggerFamily {
 
     constructor(context: Context, scope: CoroutineScope) : this(
@@ -436,8 +437,9 @@ internal class TimeCronTriggerFamily internal constructor(
                 if (hasLegacyOneShot) workAdapter.cancelLegacyWork(wf.id)
                 workAdapter.cancelOneShotWork(wf.id)
 
-                val nextFireMs = computeNextFireMs(spec, zone, System.currentTimeMillis())
-                val delayMs = (nextFireMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                val now = nowMs()
+                val nextFireMs = computeNextFireMs(spec, zone, now)
+                val delayMs = (nextFireMs - now).coerceAtLeast(0L)
                 val policy = if (!isNew && !hasLegacyOneShot && activeLegacy.any { it.isPeriodic }) {
                     ExistingPeriodicWorkPolicy.UPDATE
                 } else {
@@ -494,8 +496,9 @@ internal class TimeCronTriggerFamily internal constructor(
             TimeCronPolicy.LegacyOneShotMigrationAction.ENQUEUE_NEW_ONLY -> Unit
         }
 
-        val nextFireMs = computeNextFireMs(spec, zone, System.currentTimeMillis())
-        val delayMs = (nextFireMs - System.currentTimeMillis()).coerceAtLeast(60_000L)
+        val now = nowMs()
+        val nextFireMs = computeNextFireMs(spec, zone, now)
+        val delayMs = (nextFireMs - now).coerceAtLeast(60_000L)
         val policy = when {
             isNew -> ExistingWorkPolicy.KEEP
             appendAfterCurrent -> ExistingWorkPolicy.APPEND_OR_REPLACE
@@ -567,7 +570,7 @@ internal class TimeCronTriggerFamily internal constructor(
         if (!spec.timeOfDay.isNullOrBlank() && spec.daysOfWeek.isNotEmpty()) {
             val zone = spec.timezone?.let { runCatching { ZoneId.of(it) }.getOrNull() }
                 ?: ZoneId.systemDefault()
-            val today = ZonedDateTime.now(zone).dayOfWeek
+            val today = java.time.Instant.ofEpochMilli(nowMs()).atZone(zone).dayOfWeek
             if (today !in spec.daysOfWeek.map { isoDow(it) }) {
                 runCatching { Log.d(TAG, "time_cron: $workflowId skipped, $today not in days_of_week") }
                 shouldFire = false
@@ -575,7 +578,7 @@ internal class TimeCronTriggerFamily internal constructor(
         }
         if (!needsOneShotRenewal || workerExecutionId == null) {
             if (shouldFire) (fireCallback ?: engineCallbackFallback()).onScheduledFire(wf.id, spec) {}
-            if (needsOneShotRenewal) {
+            if (needsOneShotRenewal && isScheduleUnchanged(wf)) {
                 scheduleWork(wf, isNew = false, appendAfterCurrent = true, rethrowOnFailure = true)
             }
             return
@@ -586,7 +589,7 @@ internal class TimeCronTriggerFamily internal constructor(
             workflowId = wf.id,
             phase = TimeCronSlotPhase.CLAIMED,
             renewalTag = renewalTagFor(workerExecutionId),
-            updatedAtMs = System.currentTimeMillis(),
+            updatedAtMs = nowMs(),
         )
 
         if (shouldFire) {
@@ -597,14 +600,21 @@ internal class TimeCronTriggerFamily internal constructor(
 
         val fired = claim.copy(
             phase = TimeCronSlotPhase.FIRED_PENDING_RENEWAL,
-            updatedAtMs = System.currentTimeMillis(),
+            updatedAtMs = nowMs(),
         )
         firedSlotStore.upsert(fired)
         renewClaimedSlot(wf, fired)
     }
 
+    /**
+     * Actions can run for minutes, during which the workflow may have been disabled, deleted or
+     * rescheduled. [sync] owns the work for a changed plan, so the old one must not be re-armed.
+     */
+    private suspend fun isScheduleUnchanged(wf: WorkflowDefinition): Boolean =
+        repoFallbackLookup(wf.id)?.trigger == wf.trigger
+
     private suspend fun renewClaimedSlot(wf: WorkflowDefinition, checkpoint: TimeCronSlotCheckpoint) {
-        if (!workAdapter.hasActiveRenewal(wf.id, checkpoint.renewalTag)) {
+        if (isScheduleUnchanged(wf) && !workAdapter.hasActiveRenewal(wf.id, checkpoint.renewalTag)) {
             scheduleWork(
                 wf = wf,
                 isNew = false,
@@ -616,7 +626,7 @@ internal class TimeCronTriggerFamily internal constructor(
         firedSlotStore.upsert(
             checkpoint.copy(
                 phase = TimeCronSlotPhase.RENEWED,
-                updatedAtMs = System.currentTimeMillis(),
+                updatedAtMs = nowMs(),
             )
         )
     }
@@ -654,12 +664,10 @@ internal class TimeCronTriggerFamily internal constructor(
                     else -> null
                 }
             }
-            return when (cron) {
-                "@hourly" -> 60L * 60 * 1000
-                "@daily", "@midnight" -> 24L * 60 * 60 * 1000
-                "@weekly" -> 7L * 24 * 60 * 60 * 1000
-                else -> null
-            }
+            // Standard calendar nicknames (@hourly/@daily/@midnight/@weekly) are NOT derived
+            // as fixed periods here: they take the same calendar-aligned one-shot renewal path
+            // as 5-field cron expressions so nextExecution honors wall-clock/DST boundaries.
+            return null
         }
 
         fun computeNextFireMs(spec: TriggerSpec.TimeCron, zone: ZoneId, nowMs: Long): Long {
@@ -677,11 +685,18 @@ internal class TimeCronTriggerFamily internal constructor(
                 }
                 return candidate.toInstant().toEpochMilli()
             }
-            derivePeriodMs(spec)?.let { return nowMs + it }
-            spec.cron?.trim()?.takeIf { it.isNotBlank() }?.let { cron ->
-                me.rerere.rikkahub.service.CronExpressionParser.parse(cron).getOrNull()?.let { parsed ->
-                    me.rerere.rikkahub.service.CronExpressionParser.nextExecution(parsed, now)
-                        ?.let { return it.toInstant().toEpochMilli() }
+            val cron = spec.cron?.trim()?.takeIf { it.isNotBlank() }
+            if (cron != null) {
+                // @every duration aliases are interval-based anchored at creation time, not
+                // calendar cron boundaries; all standard nicknames and 5-field expressions use
+                // cron-utils nextExecution so @hourly/@daily/@weekly align to :00 / 00:00 / Sun 00:00.
+                if (cron.startsWith("@every ")) {
+                    derivePeriodMs(spec)?.let { return nowMs + it }
+                } else {
+                    me.rerere.rikkahub.service.CronExpressionParser.parse(cron).getOrNull()?.let { parsed ->
+                        me.rerere.rikkahub.service.CronExpressionParser.nextExecution(parsed, now)
+                            ?.let { return it.toInstant().toEpochMilli() }
+                    }
                 }
             }
             return nowMs + 60L * 60 * 1000

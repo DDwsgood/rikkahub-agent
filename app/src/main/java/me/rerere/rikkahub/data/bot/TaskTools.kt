@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.bot
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -21,7 +22,6 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
@@ -68,6 +68,40 @@ private fun encodePendingEscalation(pending: PendingTaskEscalation): JsonObject 
     put("created_at_ms", pending.createdAtMs)
 }
 
+/**
+ * Runtime tool/readiness snapshot supplied by the host (ChatService) for task introspection.
+ * Default only knows the static catalog; ChatService injects live workspace/MCP/Termux state.
+ */
+data class TaskToolReadiness(
+    val availableTools: List<String> = emptyList(),
+    val baselineTools: List<String> = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted(),
+    val packTools: Map<String, List<String>> = emptyMap(),
+    val unavailableNotes: List<String> = listOf(
+        "workspace_ready=false (PRoot status not supplied by caller)",
+        "connected_mcp_tools=0 (MCP status not supplied by caller)",
+    ),
+    val workspaceReady: Boolean = false,
+    val mcpToolCount: Int = 0,
+)
+
+internal fun staticTaskToolReadiness(packs: Set<CapabilityPack>): TaskToolReadiness {
+    val packTools = packs.associate { it.wire to CapabilityPackCatalog.workerToolsForPack(it) }
+    val available = (CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS + packTools.values.flatten())
+        .distinct()
+        .sorted()
+    return TaskToolReadiness(
+        availableTools = available,
+        baselineTools = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted(),
+        packTools = packTools,
+        unavailableNotes = buildList {
+            if (CapabilityPack.WORKSPACE in packs) add("workspace_ready=false (PRoot not verified)")
+            if (CapabilityPack.PRIVACY_EXTERNAL in packs) add("connected_mcp_tools=0 (MCP not verified)")
+        },
+        workspaceReady = false,
+        mcpToolCount = 0,
+    )
+}
+
 // =================================================================================================
 // Main Bot Orchestration Tools
 // =================================================================================================
@@ -81,14 +115,15 @@ fun mainBotOrchestrationTools(
     settingsStore: SettingsStore,
     parentConversationId: Uuid? = MAIN_BOT_CONVERSATION_ID,
     turnRoutingProvider: () -> Pair<Long?, Long?> = { null to null },
+    toolReadinessProvider: suspend (Set<CapabilityPack>) -> TaskToolReadiness = { packs -> staticTaskToolReadiness(packs) },
 ): List<Tool> = listOf(
-    taskDispatchTool(engine, settingsStore, parentConversationId, turnRoutingProvider),
+    taskDispatchTool(engine, settingsStore, parentConversationId, turnRoutingProvider, toolReadinessProvider),
     taskWaitTool(engine, parentConversationId),
     taskListTool(taskSessionRepo),
-    taskInspectTool(taskSessionRepo, taskArtifactRepo),
+    taskInspectTool(taskSessionRepo, taskArtifactRepo, toolReadinessProvider),
     taskSteerTool(engine),
     taskAnswerTool(escalationCoordinator),
-    taskCancelTool(engine),
+    taskCancelTool(engine, taskSessionRepo),
     workspaceStatusTool(workspaceRepo, settingsStore),
     workspaceManageTool(workspaceRepo, settingsStore),
 )
@@ -109,6 +144,7 @@ fun taskDispatchTool(
     settingsStore: SettingsStore,
     parentConversationId: Uuid? = MAIN_BOT_CONVERSATION_ID,
     turnRoutingProvider: () -> Pair<Long?, Long?> = { null to null },
+    toolReadinessProvider: suspend (Set<CapabilityPack>) -> TaskToolReadiness = { packs -> staticTaskToolReadiness(packs) },
 ): Tool {
     val enabledTemplates = runCatching {
         SubAgentProfileResolver.enabledProfiles(settingsStore.settingsFlow.value.subAgents)
@@ -167,6 +203,7 @@ fun taskDispatchTool(
                             add("fast")
                             add("balanced")
                             add("deep")
+                            add("custom")
                         })
                         put(
                             "description",
@@ -235,10 +272,12 @@ fun taskDispatchTool(
                 )
             }
 
-            val modelTier = ModelTier.fromWire(obj["model_tier"]?.jsonPrimitive?.contentOrNull)
-            val presentationMode = TaskPresentationMode.fromWire(
-                obj["presentation_mode"]?.jsonPrimitive?.contentOrNull
-            )
+            val modelTier = obj["model_tier"]?.jsonPrimitive?.contentOrNull
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let(ModelTier::fromWire)
+            val presentationMode = obj["presentation_mode"]?.jsonPrimitive?.contentOrNull
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let(TaskPresentationMode::fromWire)
             val (activeTgChatId, activeTgReplyToId) = turnRoutingProvider()
 
             val request = TaskDispatchRequest(
@@ -250,7 +289,6 @@ fun taskDispatchTool(
                 templateName = obj["template"]?.jsonPrimitive?.contentOrNull,
                 presentationMode = presentationMode,
                 workspaceCwd = obj["workspace_cwd"]?.jsonPrimitive?.contentOrNull,
-                runInBackground = true,
                 contextSlice = obj["context_slice"]?.jsonPrimitive?.contentOrNull,
                 targetTelegramChatId = activeTgChatId,
                 replyToTelegramMessageId = activeTgReplyToId,
@@ -260,6 +298,8 @@ fun taskDispatchTool(
                 is DispatchOutcome.Rejected -> toolError(outcome.error, outcome.detail)
                 is DispatchOutcome.Dispatched -> {
                     val s = outcome.session
+                    val readiness = runCatching { toolReadinessProvider(s.grantedPacks) }
+                        .getOrDefault(staticTaskToolReadiness(s.grantedPacks))
                     toolJson(buildJsonObject {
                         put("task_id", s.conversationId.toString())
                         put("title", s.title)
@@ -271,6 +311,16 @@ fun taskDispatchTool(
                         })
                         put("presentation_mode", s.presentationMode.wire)
                         put("run_in_background", true)
+                        put("workspace_ready", readiness.workspaceReady)
+                        put("connected_mcp_tools", readiness.mcpToolCount)
+                        put("available_tools", buildJsonArray {
+                            readiness.availableTools.forEach { add(it) }
+                        })
+                        if (readiness.unavailableNotes.isNotEmpty()) {
+                            put("unavailable", buildJsonArray {
+                                readiness.unavailableNotes.forEach { add(it) }
+                            })
+                        }
                     })
                 }
             }
@@ -386,10 +436,14 @@ fun taskListTool(taskSessionRepo: TaskSessionRepository): Tool = Tool(
                         put("model_tier", task.modelTier.wire)
                         put("trigger_source", task.triggerSource.wire)
                         put("trip_count", task.tripCount)
-                        put("max_trips", task.maxTrips)
                         put("granted_packs", buildJsonArray {
                             task.grantedPacks.sortedBy { it.wire }.forEach { add(it.wire) }
                         })
+                        if (task.oneTimeExceptionPacks.isNotEmpty()) {
+                            put("one_time_packs", buildJsonArray {
+                                task.oneTimeExceptionPacks.sortedBy { it.wire }.forEach { add(it.wire) }
+                            })
+                        }
                         put("updated_at_ms", task.updatedAtMs)
                         task.pendingEscalation?.let { put("pending_escalation", encodePendingEscalation(it)) }
                     }
@@ -402,6 +456,7 @@ fun taskListTool(taskSessionRepo: TaskSessionRepository): Tool = Tool(
 fun taskInspectTool(
     taskSessionRepo: TaskSessionRepository,
     taskArtifactRepo: TaskArtifactRepository,
+    toolReadinessProvider: suspend (Set<CapabilityPack>) -> TaskToolReadiness = { packs -> staticTaskToolReadiness(packs) },
 ): Tool = Tool(
     name = "task_inspect",
     description = "Inspect a Task Session's summary, status, granted packs, progress, and artifact metadata (never dumps raw full logs or raw HTML).",
@@ -424,7 +479,15 @@ fun taskInspectTool(
 
         val session = taskSessionRepo.getById(taskId)
             ?: return@Tool toolError("unknown_task_id", "No task session found with id $rawId")
+        if (session.sessionKind != SessionKind.TASK) {
+            return@Tool toolError(
+                "not_a_task_session",
+                "Conversation $rawId is '${session.sessionKind.wire}', not a task session",
+            )
+        }
         val artifacts = taskArtifactRepo.listForTask(taskId)
+        val readiness = runCatching { toolReadinessProvider(session.grantedPacks) }
+            .getOrDefault(staticTaskToolReadiness(session.grantedPacks))
 
         toolJson(buildJsonObject {
             put("task_id", session.conversationId.toString())
@@ -437,9 +500,13 @@ fun taskInspectTool(
             put("granted_packs", buildJsonArray {
                 session.grantedPacks.sortedBy { it.wire }.forEach { add(it.wire) }
             })
+            if (session.oneTimeExceptionPacks.isNotEmpty()) {
+                put("one_time_packs", buildJsonArray {
+                    session.oneTimeExceptionPacks.sortedBy { it.wire }.forEach { add(it.wire) }
+                })
+            }
             session.workspaceCwd?.let { put("workspace_cwd", it) }
             put("trip_count", session.tripCount)
-            put("max_trips", session.maxTrips)
             put("tokens_in", session.tokensIn)
             put("tokens_out", session.tokensOut)
             put("created_at_ms", session.createdAtMs)
@@ -447,6 +514,16 @@ fun taskInspectTool(
             session.finishedAtMs?.let { put("finished_at_ms", it) }
             session.summary?.let { put("summary", it) }
             session.pendingEscalation?.let { put("pending_escalation", encodePendingEscalation(it)) }
+            put("workspace_ready", readiness.workspaceReady)
+            put("connected_mcp_tools", readiness.mcpToolCount)
+            put("available_tools", buildJsonArray {
+                readiness.availableTools.forEach { add(it) }
+            })
+            if (readiness.unavailableNotes.isNotEmpty()) {
+                put("unavailable", buildJsonArray {
+                    readiness.unavailableNotes.forEach { add(it) }
+                })
+            }
             put("artifacts", buildJsonArray {
                 artifacts.forEach { add(encodeArtifactMetadata(it)) }
             })
@@ -482,20 +559,19 @@ fun taskSteerTool(engine: TaskSessionEngine): Tool = Tool(
             ?.takeIf { it.isNotEmpty() }
             ?: return@Tool toolError("invalid_message", "message must not be blank")
 
-        val ok = engine.steerTask(taskId, message)
-        if (!ok) {
-            return@Tool toolError("unknown_task_id", "No task session found with id $rawId")
+        when (val outcome = engine.steerTaskDetailed(taskId, message)) {
+            is SteerTaskOutcome.Steered -> toolJson(buildJsonObject {
+                put("ok", true)
+                put("task_id", rawId)
+            })
+            is SteerTaskOutcome.Rejected -> toolError(outcome.error, outcome.detail)
         }
-        toolJson(buildJsonObject {
-            put("ok", true)
-            put("task_id", rawId)
-        })
     },
 )
 
 fun taskAnswerTool(escalationCoordinator: TaskEscalationCoordinator): Tool = Tool(
     name = "task_answer",
-    description = "Answer a suspended Task Session's `task_ask_clarification` directly when you already know the answer from L1 Bot Notes or context.",
+    description = "Answer a suspended Task Session's `task_ask_clarification` directly when you already know the answer from long-term memory or conversation context.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -506,6 +582,10 @@ fun taskAnswerTool(escalationCoordinator: TaskEscalationCoordinator): Tool = Too
                 put("answer", buildJsonObject {
                     put("type", "string")
                     put("description", "Clear, direct answer to resume the suspended task.")
+                })
+                put("escalation_id", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Optional pending escalation id; rejects stale cards for a newer question.")
                 })
             },
             required = listOf("task_id", "answer"),
@@ -552,9 +632,12 @@ fun taskAnswerTool(escalationCoordinator: TaskEscalationCoordinator): Tool = Too
     },
 )
 
-fun taskCancelTool(engine: TaskSessionEngine): Tool = Tool(
+fun taskCancelTool(
+    engine: TaskSessionEngine,
+    taskSessionRepo: TaskSessionRepository,
+): Tool = Tool(
     name = "task_cancel",
-    description = "Cancel a running or awaiting Task Session and clear any pending escalations.",
+    description = "Cancel a running or awaiting Task Session and clear any pending escalations. Only TASK sessions can be cancelled; Main Bot and scratchpad sessions are rejected.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -572,6 +655,14 @@ fun taskCancelTool(engine: TaskSessionEngine): Tool = Tool(
         val taskId = runCatching { Uuid.parse(rawId) }.getOrNull()
             ?: return@Tool toolError("invalid_task_id", "task_id is not a valid UUID: $rawId")
 
+        val session = taskSessionRepo.getById(taskId)
+            ?: return@Tool toolError("unknown_task_id", "No task session found with id $rawId")
+        if (session.sessionKind != SessionKind.TASK) {
+            return@Tool toolError(
+                "not_a_task_session",
+                "Conversation $rawId is '${session.sessionKind.wire}', not a task session",
+            )
+        }
         val cancelled = engine.cancelTask(taskId)
         toolJson(buildJsonObject {
             put("ok", cancelled)
@@ -676,7 +767,9 @@ fun workspaceManageTool(
     settingsStore: SettingsStore,
 ): Tool = Tool(
     name = "workspace_manage",
-    description = "Safely manage workspace processes and directories. Supported actions: list_processes, kill_process, clean_tmp, create_dir, list_dir. Deliberately refuses modifying sdcard_mode without explicit human approval in Settings.",
+    description = "Safely manage workspace processes and directories. Supported actions: list_processes, kill_process, clean_tmp, create_dir, list_dir. " +
+        "Temporary/scratch files live in /tmp (cleared on app restart and by clean_tmp); deliverables belong in /workspace, which clean_tmp never touches. " +
+        "Deliberately refuses modifying sdcard_mode without explicit human approval in Settings.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -767,24 +860,12 @@ fun workspaceManageTool(
             }
 
             "clean_tmp" -> {
-                val workspaceTmpRemoved = runCatching {
-                    workspaceRepo.deleteFile(target.id, WorkspaceStorageArea.FILES, ".tmp", recursive = true)
-                }.getOrDefault(false)
-                var rootfsTmpCleaned = false
-                if (target.shellStatus == WorkspaceShellStatus.READY.name) {
-                    val cmdRes = runCatching {
-                        workspaceRepo.executeCommand(
-                            id = target.id,
-                            command = "find /tmp -mindepth 1 -maxdepth 3 -delete 2>/dev/null; true",
-                        )
-                    }.getOrNull()
-                    rootfsTmpCleaned = cmdRes?.exitCode == 0
-                }
+                val cleaned = runCatching { workspaceRepo.clearGuestTempDir(target.id) }.getOrDefault(false)
                 toolJson(buildJsonObject {
-                    put("ok", true)
+                    put("ok", cleaned)
                     put("workspace_id", target.id)
-                    put("workspace_dot_tmp_removed", workspaceTmpRemoved)
-                    put("rootfs_tmp_cleaned", rootfsTmpCleaned)
+                    put("cleared_path", "/tmp")
+                    put("kept", "/workspace")
                 })
             }
 
@@ -803,14 +884,13 @@ fun workspaceManageTool(
                     )
                 }
                 val absPath = if (relPath.isEmpty()) "/workspace" else "/workspace/$relPath"
-                val result = workspaceRepo.executeCommand(
-                    id = target.id,
-                    command = "mkdir -p -- ${shellSingleQuote(absPath)}",
-                )
-                if (result.exitCode != 0) {
+                try {
+                    workspaceRepo.createFolderInRootfs(target.id, absPath)
+                } catch (err: Throwable) {
                     return@Tool toolError(
                         error = "create_dir_failed",
-                        detail = result.stderr.ifBlank { result.stdout }.ifBlank { "exit code ${result.exitCode}" },
+                        detail = err.message?.takeIf { it.isNotBlank() }
+                            ?: "${err::class.simpleName}: create_dir failed",
                     )
                 }
                 toolJson(buildJsonObject {
@@ -938,7 +1018,7 @@ fun taskReportTool(
         val obj = args.jsonObject
         val statusRaw = obj["status"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
             ?: return@Tool toolError("invalid_status", "status is required (succeeded or failed)")
-        val status = when (statusRaw) {
+        val requestedStatus = when (statusRaw) {
             "succeeded", "success", "ok", "done" -> TaskSessionStatus.SUCCEEDED
             "failed", "failure", "error" -> TaskSessionStatus.FAILED
             else -> return@Tool toolError("invalid_status", "status must be 'succeeded' or 'failed', got '$statusRaw'")
@@ -948,16 +1028,17 @@ fun taskReportTool(
             ?: return@Tool toolError("invalid_summary", "summary is required and must not be blank")
 
         val now = System.currentTimeMillis()
-        val rawArtifacts = parseArtifacts(
+        val parsedArtifacts = parseArtifactsStrict(
             raw = obj["artifacts"],
             taskConversationId = taskConversationId,
             nowMs = now,
         )
+        val rawArtifacts = parsedArtifacts.artifacts
         val liveGlobalPacks = runCatching {
             org.koin.java.KoinJavaComponent.getKoin()
                 .get<SettingsStore>()
                 .settingsFlow.value.enabledCapabilityPacks
-        }.getOrDefault(CapabilityPack.entries.toSet())
+        }.getOrDefault(emptySet())
         val hasWorkspaceAccess = CapabilityPack.WORKSPACE in
             engine.resolveLiveAuthorizedPacks(taskConversationId, liveGlobalPacks)
         val staging = stageAndSanitizeArtifactsStrict(
@@ -966,6 +1047,8 @@ fun taskReportTool(
             taskWorkspaceId = taskWorkspaceId,
             hasWorkspaceAccess = hasWorkspaceAccess,
         )
+        val allRejected = parsedArtifacts.rejectedReasons + staging.rejectedReasons
+        val status = if (allRejected.isEmpty()) requestedStatus else TaskSessionStatus.FAILED
         val artifacts = staging.staged
         val suggestedMemories = parseSuggestedMemories(obj["suggested_memories"])
 
@@ -984,12 +1067,12 @@ fun taskReportTool(
         )
 
         toolJson(buildJsonObject {
-            put("ok", staging.rejectedReasons.isEmpty())
+            put("ok", allRejected.isEmpty())
             put("status", status.wire)
             put("artifact_ids", buildJsonArray { artifacts.forEach { add(it.id) } })
             put("artifacts_saved", artifacts.size)
-            if (staging.rejectedReasons.isNotEmpty()) {
-                put("rejected_artifacts", buildJsonArray { staging.rejectedReasons.forEach { add(it) } })
+            if (allRejected.isNotEmpty()) {
+                put("rejected_artifacts", buildJsonArray { allRejected.forEach { add(it) } })
             }
             put("suggested_memories_count", suggestedMemories.size)
         })
@@ -1158,21 +1241,75 @@ fun taskRequestCapabilityTool(
 // Internal helpers
 // =================================================================================================
 
-internal fun parseArtifacts(
+internal data class ArtifactParseResult(
+    val artifacts: List<TaskArtifact>,
+    val rejectedReasons: List<String> = emptyList(),
+)
+
+private fun JsonElement?.primitiveTextOrNull(): String? =
+    (this as? JsonPrimitive)?.contentOrNull
+
+/**
+ * Strictly validates LLM-supplied artifact entries. Previously malformed entries (wrong shape,
+ * missing/unknown type, missing title) were silently dropped via `mapNotNull`, letting a
+ * `task_report(status="succeeded")` return `ok:true` and finalize the task as SUCCEEDED with
+ * missing deliverables. Every malformed entry now contributes a rejection reason, matching
+ * the existing staging rejection contract (ok=false, status=failed).
+ */
+internal fun parseArtifactsStrict(
     raw: JsonElement?,
     taskConversationId: Uuid,
     nowMs: Long = System.currentTimeMillis(),
-): List<TaskArtifact> {
-    val array = raw as? JsonArray ?: return emptyList()
+): ArtifactParseResult {
+    if (raw == null) return ArtifactParseResult(emptyList())
+    if (raw is JsonNull) {
+        return ArtifactParseResult(
+            artifacts = emptyList(),
+            rejectedReasons = listOf("artifacts: expected array, got null"),
+        )
+    }
+    val array = raw as? JsonArray ?: return ArtifactParseResult(
+        artifacts = emptyList(),
+        rejectedReasons = listOf("artifacts: expected array"),
+    )
     val seenIds = HashSet<String>()
-    return array.mapNotNull { elem ->
-        val obj = elem as? JsonObject ?: return@mapNotNull null
-        val typeWire = obj["type"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-        val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return@mapNotNull null
+    val artifacts = mutableListOf<TaskArtifact>()
+    val rejected = mutableListOf<String>()
+    array.forEachIndexed { index, elem ->
+        val obj = elem as? JsonObject
+        if (obj == null) {
+            rejected += "artifact[$index]: expected object"
+            return@forEachIndexed
+        }
+        val typeWire = obj["type"].primitiveTextOrNull()?.trim()
+        if (typeWire.isNullOrEmpty()) {
+            rejected += "artifact[$index]: missing_type"
+            return@forEachIndexed
+        }
+        val type = ArtifactType.entries.firstOrNull {
+            it.wire.equals(typeWire, ignoreCase = true) || it.name.equals(typeWire, ignoreCase = true)
+        }
+        if (type == null) {
+            rejected += "artifact[$index]: invalid_type($typeWire)"
+            return@forEachIndexed
+        }
+        val title = obj["title"].primitiveTextOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        if (title == null) {
+            rejected += "artifact[$index]: missing_title"
+            return@forEachIndexed
+        }
+        val malformedField = listOf("id", "description", "uri_or_path", "content", "mime_type")
+            .firstOrNull { key ->
+                val value = obj[key]
+                value != null && value !is JsonNull && value !is JsonPrimitive
+            }
+        if (malformedField != null) {
+            rejected += "artifact[$index]: invalid_$malformedField"
+            return@forEachIndexed
+        }
         // P1-13: Mint a globally unique, immutable artifact ID per submission so neither
         // prefix-sharing tasks nor repeated reports from the same task can overwrite prior cards.
-        val labelSlug = obj["id"]?.jsonPrimitive?.contentOrNull?.trim()
+        val labelSlug = obj["id"].primitiveTextOrNull()?.trim()
             ?.replace(Regex("[^A-Za-z0-9_-]"), "_")
             ?.trim('_')
             ?.take(16)
@@ -1182,19 +1319,27 @@ internal fun parseArtifacts(
             val nonce = Uuid.random().toString().replace("-", "").take(12)
             uniqueId = if (labelSlug != null) "art_${nonce}_$labelSlug" else "art_$nonce"
         } while (!seenIds.add(uniqueId))
-        TaskArtifact(
+        artifacts += TaskArtifact(
             id = uniqueId,
             taskConversationId = taskConversationId,
-            type = ArtifactType.fromWire(typeWire),
+            type = type,
             title = title,
-            description = obj["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
-            uriOrPath = obj["uri_or_path"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
-            content = obj["content"]?.jsonPrimitive?.contentOrNull,
-            mimeType = obj["mime_type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            description = obj["description"].primitiveTextOrNull()?.trim().orEmpty(),
+            uriOrPath = obj["uri_or_path"].primitiveTextOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+            content = obj["content"].primitiveTextOrNull(),
+            mimeType = obj["mime_type"].primitiveTextOrNull()?.trim()?.takeIf { it.isNotEmpty() },
             createdAtMs = nowMs,
         )
     }
+    return ArtifactParseResult(artifacts = artifacts, rejectedReasons = rejected)
 }
+
+internal fun parseArtifacts(
+    raw: JsonElement?,
+    taskConversationId: Uuid,
+    nowMs: Long = System.currentTimeMillis(),
+): List<TaskArtifact> =
+    parseArtifactsStrict(raw, taskConversationId, nowMs).artifacts
 
 private val SENSITIVE_ARTIFACT_PATH_REGEX = Regex(
     "(?:^|[/\\\\])(?:\\.env(?:\\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|\\.ssh|\\.gnupg)(?:$|[/\\\\])",
@@ -1269,11 +1414,9 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                     continue
                 }
                 if (filesDir == null) {
-                    if (rawPath.contains("..")) {
-                        rejected += "${artifact.title}: path_traversal_blocked"
-                    } else {
-                        staged += artifact
-                    }
+                    // Fail closed: without a managed app files root we cannot prove the path is
+                    // inside an allowed task/managed directory.
+                    rejected += "${artifact.title}: app_files_dir_unavailable"
                     continue
                 }
 
@@ -1428,5 +1571,3 @@ private fun normalizeWorkspaceRelativePath(raw: String): String? {
     if (segments.any { it == ".." }) return null
     return segments.joinToString("/")
 }
-
-private fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"

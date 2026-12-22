@@ -122,13 +122,42 @@ class PendingRestoreTest {
         try {
             restore().apply { error("Settings must not be applied with an invalid journal") }
             error("Expected failure")
-        } catch (_: SerializationException) {
+        } catch (e: RestoreRecoveryRequiredException) {
             // Startup must stop because the live files may already have been replaced.
+            assertTrue(e.cause is SerializationException)
         }
 
         assertTrue(pending.isDirectory)
         assertEquals("old database", File(pending, "originals/database/rikka_hub").readText())
         assertEquals("new database", database().readText())
+    }
+
+    @Test fun failedRollbackKeepsPendingAndThrowsRecoveryRequired() = runBlocking {
+        write(database(), "old database")
+        write(File(temporary.root, "files/upload/photo"), "old photo")
+        stage(restore())
+        val pending = File(temporary.root, "restore/pending")
+        try {
+            restore().apply {
+                // Break the payload parent path so rollback cannot move the installed file back.
+                val payloadUpload = File(pending, "payload/files/upload")
+                assertTrue(payloadUpload.deleteRecursively())
+                payloadUpload.writeText("not a directory")
+                throw IOException("Disk full while writing settings")
+            }
+            error("Expected failure")
+        } catch (e: RestoreRecoveryRequiredException) {
+            assertTrue("cause should be the original failure", e.cause is IOException)
+            assertTrue("rollback error must be preserved as suppressed", !e.cause!!.suppressed.isEmpty())
+        }
+
+        // Live files are partially restored, so pending and originals must remain for recovery
+        // and the caller must block startup instead of opening this database.
+        assertTrue(pending.isDirectory)
+        assertEquals("new database", database().readText())
+        assertEquals("old database", File(pending, "originals/database/rikka_hub").readText())
+        assertEquals("old photo", File(pending, "originals/files/upload/photo").readText())
+        assertEquals("new photo", File(temporary.root, "files/upload/photo").readText())
     }
 
     @Test fun restartResumesInstallationInterruptedBeforeCommit() = runBlocking {
@@ -160,8 +189,41 @@ class PendingRestoreTest {
         assertEquals("font", File(temporary.root, "files/fonts/custom.ttf").readText())
     }
 
+    @Test fun staleFailedRestoreIsolationDirsAreCleanedWhileRecentEvidenceAndPendingSurvive() = runBlocking {
+        val root = File(temporary.root, "restore")
+        val oldFailed = File(root, "failed-old")
+        write(File(oldFailed, "payload/files/upload/secret-photo"), "sensitive payload")
+        write(File(oldFailed, "originals/files/upload/secret-photo"), "sensitive original")
+        val freshFailed = File(root, "failed-fresh")
+        write(File(freshFailed, "payload/files/upload/recent"), "recent evidence")
+        val pending = File(root, "pending")
+        write(File(pending, "journal.json"), "{}")
+        val now = System.currentTimeMillis()
+        assertTrue(oldFailed.setLastModified(now - FAILED_RESTORE_RETENTION_MS - 60_000))
+        assertTrue(pending.setLastModified(now - FAILED_RESTORE_RETENTION_MS - 60_000))
+
+        restore().cleanupAbandoned(now)
+
+        assertFalse("stale failed isolation dir must be purged", oldFailed.exists())
+        assertTrue("fresh failed evidence must survive for diagnosis", freshFailed.isDirectory)
+        assertEquals("recent evidence", File(freshFailed, "payload/files/upload/recent").readText())
+        assertTrue("fail-safe pending recovery dir must never be cleaned here", pending.isDirectory)
+        assertEquals("{}", File(pending, "journal.json").readText())
+    }
+
+    @Test fun abandonedPreparingAndCompletedDirsAreCleanedOnApply() = runBlocking {
+        val root = File(temporary.root, "restore")
+        write(File(root, "preparing-abandoned/payload/x"), "stale")
+        write(File(root, "completed-finished/payload/y"), "stale")
+        assertFalse(restore().apply { error("must not restore") })
+        assertFalse(File(root, "preparing-abandoned").exists())
+        assertFalse(File(root, "completed-finished").exists())
+    }
+
     @Test fun cannotReplaceAlreadyPendingRestore() {
+        assertFalse(restore().hasPending())
         stage(restore())
+        assertTrue(restore().hasPending())
         assertThrows(IllegalStateException::class.java) { restore().createStagingDirectory() }
     }
 

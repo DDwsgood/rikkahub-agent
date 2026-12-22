@@ -17,36 +17,37 @@ class QuickMessagesVM(
         .stateIn(viewModelScope, SharingStarted.Lazily, Settings.dummy())
 
     fun addQuickMessage(title: String, content: String) {
-        updateQuickMessages(
-            settings.value.quickMessages + QuickMessage(
-                title = title,
-                content = content,
-            )
-        )
-    }
-
-    fun updateQuickMessage(updated: QuickMessage) {
-        updateQuickMessages(
-            settings.value.quickMessages.map { quickMessage ->
-                if (quickMessage.id == updated.id) updated else quickMessage
-            }
-        )
-    }
-
-    fun deleteQuickMessage(id: Uuid) {
-        updateQuickMessages(
-            settings.value.quickMessages.filterNot { quickMessage ->
-                quickMessage.id == id
-            }
-        )
-    }
-
-    private fun updateQuickMessages(quickMessages: List<QuickMessage>) {
-        val validIds = quickMessages.map { it.id }.toSet()
         viewModelScope.launch {
             settingsStore.update { settings ->
                 settings.copy(
-                    quickMessages = quickMessages,
+                    quickMessages = settings.quickMessages + QuickMessage(
+                        title = title,
+                        content = content,
+                    )
+                )
+            }
+        }
+    }
+
+    fun updateQuickMessage(updated: QuickMessage) {
+        viewModelScope.launch {
+            settingsStore.update { settings ->
+                settings.copy(
+                    quickMessages = settings.quickMessages.map { quickMessage ->
+                        if (quickMessage.id == updated.id) updated else quickMessage
+                    }
+                )
+            }
+        }
+    }
+
+    fun deleteQuickMessage(id: Uuid) {
+        viewModelScope.launch {
+            settingsStore.update { settings ->
+                val remaining = settings.quickMessages.filterNot { it.id == id }
+                val validIds = remaining.map { it.id }.toSet()
+                settings.copy(
+                    quickMessages = remaining,
                     assistants = settings.assistants.map { assistant ->
                         assistant.copy(
                             quickMessageIds = assistant.quickMessageIds.filter { it in validIds }.toSet()
@@ -56,4 +57,5 @@ class QuickMessagesVM(
             }
         }
     }
+
 }

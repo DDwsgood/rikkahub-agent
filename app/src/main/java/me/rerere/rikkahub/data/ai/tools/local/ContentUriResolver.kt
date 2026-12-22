@@ -55,14 +55,21 @@ object ContentUriSafetyGuard {
  * Resolves a `content://` URI to a [DocumentFile] for read / write / list operations and
  * exposes stream-copy primitives the file tools + archive tools share.
  */
+/** True when [target] equals [held] or is a child path under it (path-boundary safe). */
+internal fun isContentUriWithinGrant(target: String, held: String): Boolean {
+    val t = target.trimEnd('/')
+    val h = held.trimEnd('/')
+    if (h.isEmpty()) return false
+    return t == h || t.startsWith("$h/")
+}
+
 object ContentUriResolver {
 
     /** True if the OS holds a persisted tree-URI permission covering [uri]. */
     private fun hasTreeGrant(context: Context, uri: Uri): Boolean = runCatching {
         val target = uri.toString()
         context.contentResolver.persistedUriPermissions.any { perm ->
-            val held = perm.uri.toString()
-            target == held || target.startsWith(held)
+            isContentUriWithinGrant(target, perm.uri.toString())
         }
     }.getOrDefault(false)
 

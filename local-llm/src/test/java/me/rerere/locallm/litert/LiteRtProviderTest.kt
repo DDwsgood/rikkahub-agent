@@ -4,6 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Pure-decision-function tests for [LiteRtProvider]'s image-forwarding gate.
@@ -88,6 +91,60 @@ class LiteRtProviderTest {
  * whose whole context is a few thousand tokens. The engine does not bounds-check that: it
  * faults inside the native executor rather than returning a context-overflow error.
  */
+class LiteRtTurnRenderTest {
+    @Test
+    fun `tool names and arguments are escaped and non-text parts keep placeholders`() {
+        val message = me.rerere.ai.ui.UIMessage(
+            role = me.rerere.ai.core.MessageRole.ASSISTANT,
+            parts = listOf(
+                me.rerere.ai.ui.UIMessagePart.Text("hello\n"),
+                me.rerere.ai.ui.UIMessagePart.Tool(
+                    toolCallId = "1",
+                    toolName = "weird\"name\\with\nnewline",
+                    input = """{"q":"a\"b"}""",
+                    output = listOf(me.rerere.ai.ui.UIMessagePart.Image("file:///x.png")),
+                ),
+                me.rerere.ai.ui.UIMessagePart.Document("file:///d", "report.pdf"),
+            ),
+        )
+        val rendered = renderLiteRtTurnRawText(message)
+        // Parse the emitted <tool_call> JSON back to prove escaping is valid.
+        val callJson = rendered.substringAfter("<tool_call>").substringBefore("</tool_call>")
+        val parsed = Json.parseToJsonElement(callJson) as JsonObject
+        assertEquals(
+            "weird\"name\\with\nnewline",
+            (parsed["name"] as JsonPrimitive).content,
+        )
+        val arguments = parsed["arguments"] as JsonObject
+        assertEquals("a\"b", (arguments["q"] as JsonPrimitive).content)
+        assertTrue(rendered.contains("<tool_result>[image]</tool_result>"))
+        assertTrue(rendered.contains("[document: report.pdf]"))
+    }
+
+    @Test
+    fun `user turn preserves non-text placeholders instead of dropping them`() {
+        val message = me.rerere.ai.ui.UIMessage(
+            role = me.rerere.ai.core.MessageRole.USER,
+            parts = listOf(
+                me.rerere.ai.ui.UIMessagePart.Text("look "),
+                me.rerere.ai.ui.UIMessagePart.Image("content://img"),
+                me.rerere.ai.ui.UIMessagePart.Audio("file:///a.mp3"),
+            ),
+        )
+        assertEquals("look [image][audio]", renderLiteRtTurnRawText(message))
+    }
+
+    @Test
+    fun `tiny contexts still get strictly positive tool budget and large budgets do not grow unbounded`() {
+        assertTrue(LiteRtProvider.toolDeclarationCharBudget(0) == 0)
+        assertTrue(LiteRtProvider.toolDeclarationCharBudget(1280) > 0)
+        val tiny = LiteRtProvider.toolDeclarationCharBudget(1280)
+        assertTrue(
+            500 + LiteRtProvider.historyCharBudget(1280) + tiny <= 1280 * 4 / 2
+        )
+    }
+}
+
 class LiteRtToolDeclarationBudgetTest {
 
     private fun budget(contextTokens: Int) =
@@ -108,10 +165,16 @@ class LiteRtToolDeclarationBudgetTest {
     }
 
     @Test
-    fun `budget goes non-positive for a context too small to hold any tool`() {
-        // 1280t (qwen3 ekv1280) -> 2560 - 3500 < 0, so no tool is declared at all rather
-        // than one being forced in over budget.
-        assertTrue("tiny context yields no tool room", budget(1280) <= 0)
+    fun `tiny context keeps a proportional positive tool budget instead of negative`() {
+        // 1280t input half = 2560 chars; system gets 500, history gets half the remainder
+        // (1030), leaving 1030 chars for key tool declarations (never negative).
+        val tiny = budget(1280)
+        assertTrue("tiny context must still reserve non-negative tool room, got $tiny", tiny > 0)
+        assertEquals(1030, tiny)
+        assertTrue(
+            "system + history + tools must fit the input half",
+            500 + 1030 + tiny <= 1280 * 4 / 2,
+        )
     }
 
     @Test

@@ -12,15 +12,48 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.rikkahub.utils.JsonInstant
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+
+private const val MAX_CHERRY_DATA_JSON_BYTES = 64L * 1024 * 1024
+
+internal fun readZipEntryTextBounded(
+    zip: ZipFile,
+    entry: ZipEntry,
+    maxBytes: Long = MAX_CHERRY_DATA_JSON_BYTES,
+): String {
+    require(!entry.isDirectory) { "Invalid Cherry Studio backup: data.json is a directory" }
+    if (entry.size > maxBytes) {
+        throw IllegalArgumentException("Invalid Cherry Studio backup: data.json is too large")
+    }
+    return zip.getInputStream(entry).use { input ->
+        readStreamTextBounded(input, maxBytes, entry.name)
+    }
+}
+
+internal fun readStreamTextBounded(input: InputStream, maxBytes: Long, name: String): String {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    var total = 0L
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        require(total <= maxBytes) { "Invalid Cherry Studio backup: $name is too large" }
+        output.write(buffer, 0, read)
+    }
+    return output.toString(Charsets.UTF_8.name())
+}
 
 object CherryStudioProviderImporter {
     fun importProviders(file: File): List<ProviderSetting> {
         val dataJson = ZipFile(file).use { zip ->
             val entry = zip.getEntry("data.json")
                 ?: throw IllegalArgumentException("Invalid Cherry Studio backup: data.json not found")
-            zip.getInputStream(entry).bufferedReader().use { it.readText() }
+            readZipEntryTextBounded(zip, entry)
         }
 
         val root = JsonInstant.parseToJsonElement(dataJson).jsonObject

@@ -30,6 +30,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.BatteryOptimizationCard
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -47,26 +48,6 @@ import me.rerere.rikkahub.utils.plus
  * these ROMs, so the page is deliberately honest about needing manual confirmation.
  */
 @Composable
-fun SettingReliabilityPage() {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_reliability)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { innerPadding ->
-        SettingReliabilityContent(contentPadding = innerPadding)
-    }
-}
-
-@Composable
 internal fun SettingReliabilityContent(
     contentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
@@ -74,23 +55,6 @@ internal fun SettingReliabilityContent(
     val toaster = LocalToaster.current
     val rom = remember { RomUtils.detect() }
 
-    // Re-check battery whitelist on every resume — returning from the system prompt or the
-    // settings page flips the row without a rebuild.
-    var resumeTick by remember { mutableIntStateOf(0) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    val whitelisted = remember(resumeTick) {
-        PermissionHelper.ignoresBatteryOptimizations(context)
-    }
-    val batteryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { /* result ignored — re-checked via ON_RESUME */ }
 
     val guideRes = when (rom.rom) {
         RomUtils.Rom.HYPEROS, RomUtils.Rom.MIUI -> R.string.setting_page_reliability_guide_xiaomi
@@ -212,44 +176,6 @@ internal fun SettingReliabilityContent(
                         },
                     )
                     item(
-                        onClick = {
-                            if (whitelisted) {
-                                toaster.show(
-                                    context.getString(R.string.setting_page_reliability_battery_already_ok)
-                                )
-                                return@item
-                            }
-                            val intent = PermissionHelper.requestIgnoreBatteryOptimizationsIntent(context)
-                            try {
-                                batteryLauncher.launch(intent)
-                            } catch (_: Throwable) {
-                                // Some OEMs reject ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS;
-                                // fall back to the system-wide list page.
-                                batteryLauncher.launch(PermissionHelper.batteryOptimizationsListIntent())
-                            }
-                        },
-                        headlineContent = {
-                            Text(
-                                text = if (whitelisted)
-                                    stringResource(R.string.setting_page_reliability_battery_ok)
-                                else
-                                    stringResource(R.string.setting_page_reliability_battery_needed),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = if (whitelisted)
-                                    MaterialTheme.colorScheme.primary
-                                else
-                                    MaterialTheme.colorScheme.error,
-                            )
-                        },
-                        supportingContent = {
-                            Text(
-                                text = stringResource(R.string.setting_page_reliability_battery_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                    )
-                    item(
                         onClick = { context.openUrl("https://dontkillmyapp.com/") },
                         headlineContent = {
                             Text(
@@ -266,6 +192,9 @@ internal fun SettingReliabilityContent(
                         },
                     )
                 }
+            }
+            item {
+                BatteryOptimizationCard(modifier = Modifier.padding(horizontal = 8.dp))
             }
         }
 }

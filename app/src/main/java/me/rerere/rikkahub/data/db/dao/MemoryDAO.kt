@@ -17,9 +17,6 @@ interface MemoryDAO {
     suspend fun getMemoriesOfAssistant(assistantId: String): List<MemoryEntity>
 
     @Query("SELECT * FROM memoryentity")
-    fun getAllMemoriesFlow(): Flow<List<MemoryEntity>>
-
-    @Query("SELECT * FROM memoryentity")
     suspend fun getAllMemories(): List<MemoryEntity>
 
     @Query("SELECT * FROM memoryentity WHERE id = :id")
@@ -38,12 +35,12 @@ interface MemoryDAO {
     @Transaction
     suspend fun updateContent(
         id: Int,
-        expectedOwnerId: String?,
+        expectedOwnerId: String,
         content: String,
         category: String?,
         pinned: Boolean?,
     ): MemoryEntity {
-        val old = getMemoryById(id)?.takeIf { expectedOwnerId == null || it.assistantId == expectedOwnerId }
+        val old = getMemoryById(id)?.takeIf { it.assistantId == expectedOwnerId }
             ?: error("Memory record #$id not found")
         val updated = old.copy(
             content = content,

@@ -42,16 +42,30 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.webview.WEB_VIEW_BASE_URL
 import me.rerere.rikkahub.ui.components.webview.WebView
 import me.rerere.rikkahub.ui.components.webview.WebViewContentCache
+import me.rerere.rikkahub.ui.components.webview.previewWebViewSandboxFlags
 import me.rerere.rikkahub.ui.components.webview.rememberWebViewState
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 
+/**
+ * All cached-HTML previews (Markdown preview, fullscreen interactive cards, HTML/SVG code
+ * previews, Mermaid fullscreen) are untrusted documents and must always run in the
+ * sandbox. The generic URL branch keeps normal browsing behavior unless a caller opts in.
+ */
+internal fun isSandboxedPreviewRequest(url: String, contentId: String, sandboxed: Boolean): Boolean =
+    sandboxed || contentId.isNotEmpty()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WebViewPage(url: String, contentId: String) {
+fun WebViewPage(url: String, contentId: String, sandboxed: Boolean = contentId.isNotEmpty()) {
     val context = LocalContext.current
+    val useSandbox = isSandboxedPreviewRequest(url, contentId, sandboxed)
+    val sandboxFlags = remember(useSandbox) {
+        if (useSandbox) previewWebViewSandboxFlags() else null
+    }
     val state = if (url.isNotEmpty()) {
         rememberWebViewState(
             url = url,
+            sandbox = sandboxFlags,
             settings = {
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -66,6 +80,7 @@ fun WebViewPage(url: String, contentId: String) {
             data = content,
             baseUrl = WEB_VIEW_BASE_URL,
             mimeType = "text/html",
+            sandbox = sandboxFlags,
             settings = {
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -88,8 +103,8 @@ fun WebViewPage(url: String, contentId: String) {
             TopAppBar(
                 title = {
                     Text(
-                        text = state.pageTitle?.takeIf { it.isNotEmpty() } ?: state.currentUrl
-                        ?: "",
+                        text = state.pageTitle?.takeIf { it.isNotEmpty() }
+                            ?: (if (useSandbox) "" else state.currentUrl.orEmpty()),
                         maxLines = 1,
                         style = MaterialTheme.typography.titleSmall
                     )
@@ -119,18 +134,20 @@ fun WebViewPage(url: String, contentId: String) {
                             expanded = showDropdown,
                             onDismissRequest = { showDropdown = false }
                         ) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.skill_webview_card_open)) },
-                                leadingIcon = { Icon(HugeIcons.Earth, contentDescription = null) },
-                                onClick = {
-                                    showDropdown = false
-                                    state.currentUrl?.let { url ->
-                                        if (url.isNotBlank()) {
-                                            urlHandler.openUri(url)
+                            if (!useSandbox) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.skill_webview_card_open)) },
+                                    leadingIcon = { Icon(HugeIcons.Earth, contentDescription = null) },
+                                    onClick = {
+                                        showDropdown = false
+                                        state.currentUrl?.let { url ->
+                                            if (url.isNotBlank()) {
+                                                urlHandler.openUri(url)
+                                            }
                                         }
                                     }
-                                }
-                            )
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.webview_console_logs)) },
                                 leadingIcon = { Icon(HugeIcons.Bug01, contentDescription = null) },

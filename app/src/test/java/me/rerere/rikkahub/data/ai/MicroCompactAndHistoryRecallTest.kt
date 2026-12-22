@@ -13,10 +13,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.createConversationHistoryToolWithLoader
-import me.rerere.rikkahub.data.bot.BotPrompts
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
-import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
@@ -285,15 +283,7 @@ class MicroCompactAndHistoryRecallTest {
     }
 
     @Test
-    fun `Perf3 memory prompt enforces 4500 char budget prioritizing pinned notes and MemoryRepository bumps version`() = runBlocking {
-        val pinned = AssistantMemory(id = 1, content = "PINNED_CRITICAL_RULE", category = "preferences", pinned = true)
-        val manyUnpinned = (2..60).map { i ->
-            AssistantMemory(id = i, content = "Note #$i " + "x".repeat(160), category = "projects", pinned = false)
-        }
-        val prompt = BotPrompts.buildCategorizedMemoryPrompt(manyUnpinned + pinned)
-        assertTrue("Pinned note must survive budget truncation", prompt.contains("PINNED_CRITICAL_RULE"))
-        assertTrue("Memory prompt must stay within budget cap (<= 4600 chars), actual=${prompt.length}", prompt.length <= 4_600)
-
+    fun `MemoryRepository bumps version on add update delete`() = runBlocking {
         val repo = MemoryRepository(InMemoryDao())
         val v0 = repo.currentVersion()
         val added = repo.addMemory(MemoryRepository.GLOBAL_MEMORY_ID, "hello")
@@ -313,7 +303,6 @@ class MicroCompactAndHistoryRecallTest {
         private val flow = MutableStateFlow<List<MemoryEntity>>(emptyList())
         override fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<MemoryEntity>> = flow
         override suspend fun getMemoriesOfAssistant(assistantId: String): List<MemoryEntity> = rows.values.toList()
-        override fun getAllMemoriesFlow(): Flow<List<MemoryEntity>> = flow
         override suspend fun getAllMemories(): List<MemoryEntity> = rows.values.toList()
         override suspend fun getMemoryById(id: Int): MemoryEntity? = rows[id]
         override suspend fun insertMemory(memory: MemoryEntity): Long {

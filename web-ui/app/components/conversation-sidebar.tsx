@@ -12,7 +12,6 @@ import {
   Languages,
   Moon,
   MoreHorizontal,
-  MoveRight,
   Palette,
   ArrowUp,
   Pencil,
@@ -27,15 +26,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { InfiniteScrollArea } from "~/components/extended/infinite-scroll-area";
-import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "~/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -47,7 +38,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
-import { ScrollArea } from "~/components/ui/scroll-area";
 import {
   Sidebar,
   SidebarContent,
@@ -71,14 +61,8 @@ import { ConversationSearchButton } from "~/components/conversation-search-butto
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { getAssistantDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
-import { clearWebAuthToken } from "~/services/api";
-import type {
-  AssistantAvatar,
-  AssistantProfile,
-  AssistantTag,
-  ConversationListDto,
-  FolderDto,
-} from "~/types";
+import { logoutWebSession } from "~/services/api";
+import type { AssistantAvatar, AssistantProfile, ConversationListDto, FolderDto } from "~/types";
 
 const THEME_OPTIONS: Array<{
   value: Theme;
@@ -198,14 +182,10 @@ export interface ConversationSidebarProps {
   loadMore: () => void;
   userName: string;
   userAvatar?: AssistantAvatar | null;
-  assistants: AssistantProfile[];
-  assistantTags: AssistantTag[];
-  currentAssistantId: string | null;
+  currentAssistant: AssistantProfile | null;
   onSelect: (id: string) => void;
-  onAssistantChange: (assistantId: string) => Promise<void>;
   onPin?: (id: string) => Promise<void>;
   onRegenerateTitle?: (id: string) => Promise<void>;
-  onMoveToAssistant?: (id: string, assistantId: string) => Promise<void>;
   onUpdateTitle?: (id: string, title: string) => Promise<void>;
   onDelete?: (id: string) => Promise<void>;
   onCreateConversation?: () => void;
@@ -222,12 +202,10 @@ export interface ConversationSidebarProps {
 interface ConversationListRowProps {
   conversation: ConversationListDto;
   isActive: boolean;
-  assistants: AssistantProfile[];
   folders: FolderDto[];
   onSelect: (id: string) => void;
   onPin?: (id: string) => Promise<void>;
   onRegenerateTitle?: (id: string) => Promise<void>;
-  onMoveToAssistant?: (id: string, assistantId: string) => Promise<void>;
   onMoveToFolder?: (conversationId: string, folderId: string | null) => Promise<void>;
   onUpdateTitle?: (id: string, title: string) => Promise<void>;
   onDelete?: (id: string) => Promise<void>;
@@ -237,12 +215,10 @@ const ConversationListRow = React.memo(
   ({
     conversation,
     isActive,
-    assistants,
     folders,
     onSelect,
     onPin,
     onRegenerateTitle,
-    onMoveToAssistant,
     onMoveToFolder,
     onUpdateTitle,
     onDelete,
@@ -251,15 +227,9 @@ const ConversationListRow = React.memo(
     const [menuOpen, setMenuOpen] = React.useState(false);
     const [pendingAction, setPendingAction] = React.useState<string | null>(null);
 
-    const moveTargets = React.useMemo(
-      () => assistants.filter((assistant) => assistant.id !== conversation.assistantId),
-      [assistants, conversation.assistantId],
-    );
-
     const hasMenuAction = Boolean(
       onPin ||
       onRegenerateTitle ||
-      onMoveToAssistant ||
       onMoveToFolder ||
       onUpdateTitle ||
       onDelete,
@@ -419,48 +389,6 @@ const ConversationListRow = React.memo(
                     <Pencil className="size-4" />
                     <span>{t("conversation_sidebar.edit_title")}</span>
                   </DropdownMenuItem>
-                )}
-
-                {onMoveToAssistant && (
-                  <DropdownMenuSub>
-                    <DropdownMenuSubTrigger
-                      disabled={pendingAction !== null || moveTargets.length === 0}
-                    >
-                      <MoveRight className="size-4" />
-                      <span>{t("conversation_sidebar.move_to_assistant")}</span>
-                    </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent>
-                      {moveTargets.length === 0 ? (
-                        <DropdownMenuItem disabled>
-                          {t("conversation_sidebar.no_available_assistants")}
-                        </DropdownMenuItem>
-                      ) : (
-                        moveTargets.map((assistant) => (
-                          <DropdownMenuItem
-                            key={assistant.id}
-                            disabled={pendingAction !== null}
-                            onSelect={(event) => {
-                              event.preventDefault();
-                              void runAction(
-                                `move:${assistant.id}`,
-                                async () => {
-                                  await onMoveToAssistant(conversation.id, assistant.id);
-                                },
-                                {
-                                  success: t("conversation_sidebar.moved_to_assistant", {
-                                    assistant: getAssistantDisplayName(assistant.name),
-                                  }),
-                                  error: t("conversation_sidebar.move_conversation_failed"),
-                                },
-                              );
-                            }}
-                          >
-                            {getAssistantDisplayName(assistant.name)}
-                          </DropdownMenuItem>
-                        ))
-                      )}
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
                 )}
 
                 {onMoveToFolder && (
@@ -762,14 +690,10 @@ export const ConversationSidebar = React.memo(
     loadMore,
     userName,
     userAvatar,
-    assistants,
-    assistantTags,
-    currentAssistantId,
+    currentAssistant,
     onSelect,
-    onAssistantChange,
     onPin,
     onRegenerateTitle,
-    onMoveToAssistant,
     onUpdateTitle,
     onDelete,
     onCreateConversation,
@@ -786,11 +710,7 @@ export const ConversationSidebar = React.memo(
     const { theme, setTheme, colorTheme, setColorTheme, customThemeCss, setCustomThemeCss } =
       useTheme();
 
-    const [pickerOpen, setPickerOpen] = React.useState(false);
     const [customThemeOpen, setCustomThemeOpen] = React.useState(false);
-    const [selectedTagIds, setSelectedTagIds] = React.useState<string[]>([]);
-    const [switchingAssistantId, setSwitchingAssistantId] = React.useState<string | null>(null);
-    const [switchError, setSwitchError] = React.useState<string | null>(null);
     const [showBackToTop, setShowBackToTop] = React.useState(false);
 
     const currentTheme = theme;
@@ -809,56 +729,9 @@ export const ConversationSidebar = React.memo(
       [setColorTheme, setCustomThemeCss, t],
     );
 
-    const currentAssistant = React.useMemo(
-      () =>
-        assistants.find((assistant) => assistant.id === currentAssistantId) ??
-        assistants[0] ??
-        null,
-      [assistants, currentAssistantId],
-    );
-
     const groupedItems = React.useMemo(
       () => groupConversations(conversations, t, i18n.resolvedLanguage ?? i18n.language),
       [conversations, i18n.resolvedLanguage, i18n.language, t],
-    );
-
-    const filteredAssistants = React.useMemo(() => {
-      if (selectedTagIds.length === 0) {
-        return assistants;
-      }
-      return assistants.filter((assistant) =>
-        assistant.tags.some((tagId) => selectedTagIds.includes(tagId)),
-      );
-    }, [assistants, selectedTagIds]);
-
-    const toggleTag = React.useCallback((tagId: string) => {
-      setSelectedTagIds((current) =>
-        current.includes(tagId) ? current.filter((id) => id !== tagId) : [...current, tagId],
-      );
-    }, []);
-
-    const handleAssistantSelect = React.useCallback(
-      async (assistantId: string) => {
-        if (assistantId === currentAssistantId) {
-          setPickerOpen(false);
-          return;
-        }
-        setSwitchError(null);
-        setSwitchingAssistantId(assistantId);
-        try {
-          await onAssistantChange(assistantId);
-          setPickerOpen(false);
-        } catch (switchAssistantError) {
-          if (switchAssistantError instanceof Error) {
-            setSwitchError(switchAssistantError.message);
-          } else {
-            setSwitchError(t("conversation_sidebar.switch_assistant_failed"));
-          }
-        } finally {
-          setSwitchingAssistantId(null);
-        }
-      },
-      [currentAssistantId, onAssistantChange, t],
     );
 
     const handleBackToTop = React.useCallback(() => {
@@ -867,11 +740,22 @@ export const ConversationSidebar = React.memo(
       scrollContainer.scrollTo({ top: 0, behavior: "smooth" });
     }, []);
 
+    const [webLoggingOut, setWebLoggingOut] = React.useState(false);
     const handleWebLogout = React.useCallback(() => {
-      clearWebAuthToken();
-      toast.success(t("conversation_sidebar.web_session_cleared"));
-      window.location.reload();
-    }, [t]);
+      if (webLoggingOut) return;
+      setWebLoggingOut(true);
+      void (async () => {
+        const serverCleared = await logoutWebSession();
+        if (serverCleared) {
+          toast.success(t("conversation_sidebar.web_session_cleared"));
+          window.location.reload();
+          return;
+        }
+        toast.error(t("conversation_sidebar.web_session_clear_failed"));
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        window.location.reload();
+      })();
+    }, [webLoggingOut, t]);
 
     React.useEffect(() => {
       const scrollContainer = document.getElementById("conversationScrollTarget");
@@ -987,12 +871,10 @@ export const ConversationSidebar = React.memo(
                       key={item.id}
                       conversation={item}
                       isActive={item.id === activeId}
-                      assistants={assistants}
                       folders={folders}
                       onSelect={onSelect}
                       onPin={onPin}
                       onRegenerateTitle={onRegenerateTitle}
-                      onMoveToAssistant={onMoveToAssistant}
                       onMoveToFolder={onMoveToFolder}
                       onUpdateTitle={onUpdateTitle}
                       onDelete={onDelete}
@@ -1019,108 +901,21 @@ export const ConversationSidebar = React.memo(
           </SidebarGroup>
         </SidebarContent>
         <SidebarFooter>
-          <Dialog
-            open={pickerOpen}
-            onOpenChange={(open) => {
-              setPickerOpen(open);
-              if (!open) {
-                setSwitchError(null);
-              }
-            }}
-          >
-            <DialogTrigger asChild>
-              <Button
-                variant="outline"
-                className="w-full justify-start gap-2 text-foreground"
-                type="button"
-              >
-                {currentAssistant ? (
-                  <>
-                    <UIAvatar
-                      key={currentAssistant.id}
-                      size="sm"
-                      name={getAssistantDisplayName(currentAssistant.name)}
-                      avatar={currentAssistant.avatar}
-                    />
-                    <span className="truncate">
-                      {getAssistantDisplayName(currentAssistant.name)}
-                    </span>
-                  </>
-                ) : (
-                  <span className="truncate">{t("conversation_sidebar.select_assistant")}</span>
-                )}
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
-              <DialogHeader className="border-b px-6 py-4">
-                <DialogTitle>{t("conversation_sidebar.select_assistant")}</DialogTitle>
-              </DialogHeader>
-              <div className="space-y-4 px-6 py-4">
-                {assistantTags.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {assistantTags.map((tag) => {
-                      const selected = selectedTagIds.includes(tag.id);
-                      return (
-                        <Button
-                          key={tag.id}
-                          type="button"
-                          size="sm"
-                          variant={selected ? "default" : "outline"}
-                          onClick={() => toggleTag(tag.id)}
-                        >
-                          {tag.name}
-                        </Button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {switchError && (
-                  <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                    {switchError}
-                  </div>
-                )}
-
-                <ScrollArea className="h-[380px]">
-                  <div className="space-y-2">
-                    {filteredAssistants.map((assistant) => {
-                      const selected = assistant.id === currentAssistantId;
-                      const switching = switchingAssistantId === assistant.id;
-                      const displayName = getAssistantDisplayName(assistant.name);
-                      return (
-                        <button
-                          key={assistant.id}
-                          type="button"
-                          className="flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition hover:bg-muted"
-                          onClick={() => void handleAssistantSelect(assistant.id)}
-                          disabled={switchingAssistantId !== null}
-                        >
-                          <UIAvatar size="sm" name={displayName} avatar={assistant.avatar} />
-                          <span className="min-w-0 flex-1 truncate text-sm">{displayName}</span>
-                          {selected && !switching && (
-                            <Badge variant="secondary" className="gap-1">
-                              <Check className="size-3" />
-                              {t("conversation_sidebar.current")}
-                            </Badge>
-                          )}
-                          {switching && (
-                            <Badge variant="secondary" className="text-xs">
-                              {t("conversation_sidebar.switching")}
-                            </Badge>
-                          )}
-                        </button>
-                      );
-                    })}
-                    {filteredAssistants.length === 0 && (
-                      <div className="rounded-md border border-dashed px-3 py-8 text-center text-sm text-muted-foreground">
-                        {t("conversation_sidebar.no_assistants_by_tag")}
-                      </div>
-                    )}
-                  </div>
-                </ScrollArea>
-              </div>
-            </DialogContent>
-          </Dialog>
+          <div className="flex w-full items-center gap-2 rounded-md border px-3 py-2 text-foreground">
+            {currentAssistant ? (
+              <>
+                <UIAvatar
+                  key={currentAssistant.id}
+                  size="sm"
+                  name={getAssistantDisplayName(currentAssistant.name)}
+                  avatar={currentAssistant.avatar}
+                />
+                <span className="truncate">{getAssistantDisplayName(currentAssistant.name)}</span>
+              </>
+            ) : (
+              <span className="truncate">{t("display.default_assistant")}</span>
+            )}
+          </div>
 
           <CustomThemeDialog
             open={customThemeOpen}
@@ -1137,6 +932,7 @@ export const ConversationSidebar = React.memo(
                 className="text-foreground"
                 type="button"
                 onClick={handleWebLogout}
+                disabled={webLoggingOut}
                 aria-label={t("conversation_sidebar.clear_web_session")}
                 title={t("conversation_sidebar.clear_web_session")}
               >

@@ -105,9 +105,9 @@ import me.rerere.hugeicons.stroke.SecurityLock
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.datastore.chatReasoning
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -167,7 +167,7 @@ internal fun ChatInput(
     onStopVoiceMode: () -> Unit = {},
 ) {
     val toaster = LocalToaster.current
-    val assistant = settings.getCurrentAssistant()
+    val assistant = settings.mainBotAssistant()
     val hazeTintColor = MaterialTheme.colorScheme.surfaceContainerLow
     val inputHazeStyle = HazeBlurStyle.Material3 {
         blurRadius(12.dp)
@@ -177,12 +177,13 @@ internal fun ChatInput(
     val focusManager = LocalFocusManager.current
 
     val containerShape = MaterialTheme.shapes.largeIncreased
+    val mainBotModel = settings.mainBotChatModel()
     val modelListState = rememberModelListState(
-        modelId = assistant.chatModelId ?: settings.chatModelId,
+        modelId = mainBotModel?.id ?: assistant.chatModelId ?: settings.chatModelId,
         providers = settings.providers,
         type = ModelType.CHAT,
     )
-    val model = settings.getCurrentChatModel()
+    val model = mainBotModel
     val choices = remember(model, settings.providers) {
         model?.reasoningChoices(model.findProvider(settings.providers)).orEmpty()
     }
@@ -591,7 +592,7 @@ private fun TextInputRow(
     onSendMessage: () -> Unit,
 ) {
     val settings = LocalSettings.current
-    val assistant = settings.getCurrentAssistant()
+    val assistant = settings.mainBotAssistant()
     val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
         settings.getQuickMessagesOfAssistant(assistant)
     }

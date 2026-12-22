@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.browser.BrowserPreferences
 import me.rerere.rikkahub.browser.BrowserToolDefaults
 import java.io.File
@@ -32,7 +33,7 @@ class SettingBrowserViewModel(
         initialValue = BrowserToolDefaults.DEFAULT_PER_TOOL_TIMEOUT_MS,
     )
 
-    /** Single-task timeout, in milliseconds. Always clamped into the supported range. */
+    /** Browser task idle timeout (idle takeover/release), in milliseconds. Always clamped. */
     val singleTaskTimeoutMs: StateFlow<Long> = prefs.singleTaskTimeoutFlow().stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -48,7 +49,7 @@ class SettingBrowserViewModel(
         viewModelScope.launch { prefs.setPerToolTimeoutMs(seconds * 1_000L) }
     }
 
-    /** Persist a single-task timeout given in minutes. Clamping happens in [BrowserPreferences]. */
+    /** Persist the browser task idle timeout given in minutes. Clamping happens in [BrowserPreferences]. */
     fun setSingleTaskTimeoutMinutes(minutes: Long) {
         viewModelScope.launch { prefs.setSingleTaskTimeoutMs(minutes * 60_000L) }
     }
@@ -60,22 +61,26 @@ class SettingBrowserViewModel(
      * Done on Dispatchers.IO; the cookie API on the main thread is safe but the dir
      * recursion isn't. [onDone] fires on the main thread once both have completed.
      */
-    fun clearBrowsingData(context: Context, onDone: () -> Unit) {
+    fun clearBrowsingData(context: Context, onDone: (Result<Unit>) -> Unit) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val profileResult = withContext(Dispatchers.IO) {
                 runCatching {
                     val profileDir = File(context.filesDir, "browser-profile")
-                    if (profileDir.exists()) {
-                        profileDir.deleteRecursively()
+                    if (profileDir.exists() && !profileDir.deleteRecursively()) {
+                        error(context.getString(R.string.setting_browser_clear_delete_failed))
                     }
-                    profileDir.mkdirs()
+                    if (!profileDir.exists() && !profileDir.mkdirs()) {
+                        error(context.getString(R.string.setting_browser_clear_recreate_failed))
+                    }
                 }
             }
-            // CookieManager removeAllCookies dispatches its callback on the main thread; we
-            // don't need the callback's value, just need to issue the call.
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            onDone()
+            val result = profileResult.mapCatching {
+                // CookieManager removeAllCookies dispatches its callback on the main thread;
+                // flush persists synchronously after clearing.
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            }
+            onDone(result)
         }
     }
 }

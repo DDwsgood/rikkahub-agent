@@ -150,7 +150,6 @@ private val TOOL_DISPLAY_NAME_RES: Map<String, Int> = mapOf(
     "set_volume" to R.string.tool_display_set_volume,
     "set_torch" to R.string.tool_display_set_torch,
     "vibrate" to R.string.tool_display_vibrate,
-    "show_toast" to R.string.tool_display_show_toast,
     "set_wallpaper" to R.string.tool_display_set_wallpaper,
     "take_photo" to R.string.tool_display_take_photo,
     "record_audio" to R.string.tool_display_record_audio,

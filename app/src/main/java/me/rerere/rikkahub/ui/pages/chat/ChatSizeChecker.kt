@@ -13,6 +13,7 @@ import androidx.compose.ui.res.stringResource
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Conversation
+import kotlin.uuid.Uuid
 
 // 消息节点数量警告阈值
 const val MESSAGE_NODE_WARNING_THRESHOLD = 768
@@ -26,28 +27,75 @@ data class ConversationSizeInfo(
     val showWarning: Boolean
 )
 
+internal enum class ConversationSizeWarningKind {
+    None,
+    MessageCount,
+    InputTokens,
+    Both,
+}
+
+internal fun ConversationSizeInfo.warningKind(): ConversationSizeWarningKind = when {
+    exceedNodeCountThreshold && exceedInputTokenThreshold -> ConversationSizeWarningKind.Both
+    exceedInputTokenThreshold -> ConversationSizeWarningKind.InputTokens
+    exceedNodeCountThreshold -> ConversationSizeWarningKind.MessageCount
+    else -> ConversationSizeWarningKind.None
+}
+
+internal fun ConversationSizeInfo.dialogMessageRes(): Int = when (warningKind()) {
+    ConversationSizeWarningKind.Both -> R.string.chat_size_dialog_content_both
+    ConversationSizeWarningKind.InputTokens -> R.string.chat_size_dialog_content_input_tokens
+    ConversationSizeWarningKind.MessageCount,
+    ConversationSizeWarningKind.None -> R.string.chat_size_dialog_content
+}
+
+internal data class ConversationSizeInfoKey(
+    val nodeCount: Int,
+    val lastNodeId: Uuid?,
+    val lastAssistantInputTokens: Int,
+)
+
+internal fun Conversation.lastAssistantInputTokens(): Int = messageNodes.asReversed()
+    .map { it.currentMessage }
+    .firstOrNull { it.role == MessageRole.ASSISTANT }
+    ?.usage
+    ?.promptTokens
+    ?: 0
+
+internal fun conversationSizeInfoKey(conversation: Conversation): ConversationSizeInfoKey =
+    ConversationSizeInfoKey(
+        nodeCount = conversation.messageNodes.size,
+        lastNodeId = conversation.messageNodes.lastOrNull()?.id,
+        lastAssistantInputTokens = conversation.lastAssistantInputTokens(),
+    )
+
+internal fun resolveConversationSizeInfo(
+    nodeCount: Int,
+    lastAssistantInputTokens: Int,
+): ConversationSizeInfo {
+    val exceedNodeCountThreshold = nodeCount > MESSAGE_NODE_WARNING_THRESHOLD
+    val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
+    return ConversationSizeInfo(
+        nodeCount = nodeCount,
+        lastAssistantInputTokens = lastAssistantInputTokens,
+        exceedNodeCountThreshold = exceedNodeCountThreshold,
+        exceedInputTokenThreshold = exceedInputTokenThreshold,
+        showWarning = exceedNodeCountThreshold || exceedInputTokenThreshold
+    )
+}
+
+internal fun resolveConversationSizeInfo(conversation: Conversation): ConversationSizeInfo =
+    resolveConversationSizeInfo(
+        nodeCount = conversation.messageNodes.size,
+        lastAssistantInputTokens = conversation.lastAssistantInputTokens(),
+    )
+
 @Composable
 fun rememberConversationSizeInfo(conversation: Conversation): ConversationSizeInfo {
-    // Key by node count + last node's id to avoid list-reference comparison on every recomp.
-    val nodesKey = conversation.messageNodes.size.toString() +
-        (conversation.messageNodes.lastOrNull()?.id?.toString() ?: "")
-    return remember(nodesKey) {
-        val nodeCount = conversation.messageNodes.size
-        val lastAssistantInputTokens = conversation.messageNodes.asReversed()
-            .map { it.currentMessage }
-            .firstOrNull { it.role == MessageRole.ASSISTANT }
-            ?.usage
-            ?.promptTokens
-            ?: 0
-        val exceedNodeCountThreshold = nodeCount > MESSAGE_NODE_WARNING_THRESHOLD
-        val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
-        ConversationSizeInfo(
-            nodeCount = nodeCount,
-            lastAssistantInputTokens = lastAssistantInputTokens,
-            exceedNodeCountThreshold = exceedNodeCountThreshold,
-            exceedInputTokenThreshold = exceedInputTokenThreshold,
-            showWarning = exceedNodeCountThreshold && exceedInputTokenThreshold
-        )
+    // Streaming updates replace the current message in-place while preserving the node id, so
+    // the token count must be part of the key or the warning stays stale until a new node arrives.
+    val key = conversationSizeInfoKey(conversation)
+    return remember(key) {
+        resolveConversationSizeInfo(key.nodeCount, key.lastAssistantInputTokens)
     }
 }
 
@@ -56,6 +104,23 @@ fun ConversationSizeWarningDialog(
     sizeInfo: ConversationSizeInfo,
     onDismiss: () -> Unit
 ) {
+    val messageRes = sizeInfo.dialogMessageRes()
+    val messageText = when (sizeInfo.warningKind()) {
+        ConversationSizeWarningKind.Both -> stringResource(
+            messageRes,
+            sizeInfo.nodeCount,
+            sizeInfo.lastAssistantInputTokens,
+        )
+        ConversationSizeWarningKind.InputTokens -> stringResource(
+            messageRes,
+            sizeInfo.lastAssistantInputTokens,
+        )
+        ConversationSizeWarningKind.MessageCount,
+        ConversationSizeWarningKind.None -> stringResource(
+            messageRes,
+            sizeInfo.nodeCount,
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
@@ -69,7 +134,7 @@ fun ConversationSizeWarningDialog(
             Text(text = stringResource(R.string.chat_size_dialog_title))
         },
         text = {
-            Text(text = stringResource(R.string.chat_size_dialog_content, sizeInfo.nodeCount))
+            Text(text = messageText)
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {

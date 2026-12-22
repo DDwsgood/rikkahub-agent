@@ -45,6 +45,7 @@ data class WorkspaceShellContext(
     val cwd: String,
     val filesDir: File,
     val linuxDir: File,
+    /** 宿主暂存目录 `<workspace>/tmp` (proot 的 PROOT_TMP_DIR); 客机 `/tmp` 绑定的是其下的 `guest/`。 */
     val tempDir: File,
     val workingDir: File,
     val timeoutMillis: Long,

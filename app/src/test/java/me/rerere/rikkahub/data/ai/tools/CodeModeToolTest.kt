@@ -230,8 +230,8 @@ class CodeModeToolTest {
     }
 
     @Test
-    fun `inner tool approval allows gated tools when AUTO_REVIEW or FULL_ACCESS flag is set`() {
-        // Manual mode (allowCodeModeInnerTools = false): gated tool without user approval is blocked.
+    fun `inner tool approval allows gated tools only with an explicit grant or full access`() {
+        // Manual and auto-review modes (allowCodeModeInnerTools = false): gated tool without user approval is blocked.
         assertFalse(
             isCodeModeInnerToolAllowed(
                 toolName = "scan_media",
@@ -242,7 +242,7 @@ class CodeModeToolTest {
                 isInnerToolAutoApproved = { false },
             )
         )
-        // AUTO_REVIEW / FULL_ACCESS (allowCodeModeInnerTools = true): passes without user prompt.
+        // FULL_ACCESS (allowCodeModeInnerTools = true): passes without user prompt.
         assertTrue(
             isCodeModeInnerToolAllowed(
                 toolName = "scan_media",
@@ -253,10 +253,17 @@ class CodeModeToolTest {
                 isInnerToolAutoApproved = { false },
             )
         )
-        // Even NO_ALWAYS_ALLOW tools pass under AUTO_REVIEW / FULL_ACCESS (hardline guard runs before this).
+        for (name in listOf("web_fetch", "mcp_add", "browser_eval_js", "mcp_set_enabled")) {
+            assertFalse(isCodeModeInnerToolAllowed(name, true, false, false, false) { false })
+            assertTrue(isCodeModeInnerToolAllowed(name, true, true, false, false) { false })
+            if (name != "web_fetch") {
+                assertFalse(isCodeModeInnerToolAllowed(name, true, false, false, false) { true })
+            }
+        }
+        // Even NO_ALWAYS_ALLOW tools pass under FULL_ACCESS (hardline guard runs before this).
         assertTrue(
             isCodeModeInnerToolAllowed(
-                toolName = "send_sms",
+                toolName = "mcp_add",
                 needsApproval = true,
                 approvedByUser = false,
                 allowCodeModeInnerTools = true,
@@ -264,5 +271,133 @@ class CodeModeToolTest {
                 isInnerToolAutoApproved = { false },
             )
         )
+    }
+
+    @Test
+    fun `trace redaction recursively masks nested secrets env and URL tokens`() {
+        val args = kotlinx.serialization.json.Json.parseToJsonElement(
+            """
+            {
+              "outer": {"api_key": "SECRET_NESTED", "safe": "kept"},
+              "items": [{"token": "SECRET_LIST"}],
+              "env": {"PATH": "/bin", "GITHUB_TOKEN": "SECRET_ENV"},
+              "headers": [{"name": "Authorization", "value": "Bearer SECRET_HEADER"}],
+              "url": "https://example.com/a?token=SECRET_URL_TOKEN&q=kept",
+              "long": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+            """.trimIndent()
+        ).let { it as kotlinx.serialization.json.JsonObject }
+        val redacted = redactCodeModeTraceArgs(args)
+        val encoded = redacted.toString()
+        for (secret in listOf("SECRET_NESTED", "SECRET_LIST", "SECRET_ENV", "SECRET_HEADER", "SECRET_URL_TOKEN")) {
+            assertFalse("leaked $secret", encoded.contains(secret))
+        }
+        assertTrue(encoded.contains("kept"))
+        assertTrue(encoded.contains("PATH")) // env keys kept, values masked
+        assertFalse(encoded.contains("/bin"))
+        val longValue = (redacted["long"] as kotlinx.serialization.json.JsonPrimitive).content
+        assertTrue(longValue.length <= 201)
+    }
+
+    @Test
+    fun `static approval analyzer catches optional chaining aliases and destructuring`() {
+        val tools = mapOf(
+            "get_time_info" to dummyTool("get_time_info", approval = false),
+            "send_sms" to dummyTool("send_sms", approval = true),
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """tools?.send_sms({ to: "1", body: "x" })""",
+                tools,
+                { false },
+            )
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """const t = tools; t.send_sms({ to: "1", body: "x" })""",
+                tools,
+                { false },
+            )
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """let t; t = tools; t["send" + "_sms"]({})""",
+                tools,
+                { false },
+            )
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """const { send_sms } = tools; send_sms({})""",
+                tools,
+                { false },
+            )
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """const { ...all } = tools; all.send_sms({})""",
+                tools,
+                { false },
+            )
+        )
+        assertTrue(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """globalThis.tools?.send_sms({})""",
+                tools,
+                { false },
+            )
+        )
+        // Read-only tools through an alias still stay approval-free.
+        assertFalse(
+            CodeModeApprovalAnalyzer.requiresApproval(
+                """const t = tools; t?.get_time_info({})""",
+                tools,
+                { false },
+            )
+        )
+    }
+
+    @Test
+    fun `interrupt gate remembers cancellation before install and aborts worker before evaluate`() {
+        val gate = CodeModeInterruptGate()
+        gate.cancel()
+        var interrupts = 0
+        assertTrue(gate.isCancelled())
+        assertFalse(
+            "install must report already-cancelled and interrupt immediately",
+            gate.install { interrupts++ },
+        )
+        assertEquals(1, interrupts)
+        // Repeated cancel is idempotent; install still stays false without duplicate interrupts.
+        gate.cancel()
+        assertFalse(gate.install { interrupts++ })
+        assertEquals(1, interrupts)
+    }
+
+    @Test
+    fun `interrupt gate forwards cancellation after install exactly once`() {
+        val gate = CodeModeInterruptGate()
+        var interrupts = 0
+        assertFalse(gate.isCancelled())
+        assertTrue(gate.install { interrupts++ })
+        assertEquals(0, interrupts)
+        gate.cancel()
+        assertEquals(1, interrupts)
+        assertTrue(gate.isCancelled())
+    }
+
+    @Test
+    fun `runtime cancel before interrupt install is compensated immediately after install`() {
+        val gate = CodeModeInterruptGate()
+        val runtime = CodeModeRuntimeControl(
+            deadlineMs = System.currentTimeMillis() + 5_000L,
+            fetchEnabled = false,
+            onCancel = { gate.cancel() },
+        )
+        runtime.cancel()
+        assertTrue(runtime.isCancelled())
+        var interrupts = 0
+        assertFalse(gate.install { interrupts++ })
+        assertEquals(1, interrupts)
     }
 }

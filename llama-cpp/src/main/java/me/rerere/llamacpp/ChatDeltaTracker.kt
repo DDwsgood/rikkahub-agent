@@ -17,12 +17,16 @@ data class ChatDelta(
  *
  * llama.cpp re-parses the entire generated text each time, so every parse restates
  * everything seen so far. The chat surface needs only what is new.
+ *
+ * [reservedCallIds] are the call ids already present in the conversation. Numbering restarts
+ * at position 0 for every request, so a generated id must not land on an earlier call.
  */
-class ChatDeltaTracker {
+class ChatDeltaTracker(private val reservedCallIds: Set<String> = emptySet()) {
 
     private var emittedText = ""
     private var emittedReasoning = ""
     private val emittedCalls = mutableSetOf<String>()
+    private val emittedPositions = mutableSetOf<Int>()
 
     /**
      * Consumes one whole-message parse and returns what changed since the last call.
@@ -49,7 +53,8 @@ class ChatDeltaTracker {
      * call with no arguments at all is not flushed, since there is nothing to surface.
      */
     fun consume(parsedJson: String, isPartial: Boolean = true): ChatDelta {
-        val obj = JSONObject(parsedJson)
+        val obj = runCatching { JSONObject(parsedJson) }.getOrNull()
+            ?: return ChatDelta("", "", emptyList())
         val content = obj.optString("content", "")
         val reasoning = obj.optString("reasoning_content", "")
 
@@ -61,25 +66,46 @@ class ChatDeltaTracker {
         val completed = mutableListOf<ParsedToolCall>()
         val calls = obj.optJSONArray("tool_calls")
         if (calls != null) {
-            for (i in 0 until calls.length()) {
-                val call = calls.getJSONObject(i)
+            val callObjects = (0 until calls.length()).mapNotNull { i ->
+                calls.optJSONObject(i)?.let { i to it }
+            }
+            // optString(key, fallback) only falls back when the key is absent or
+            // JSON null, not when it is present but blank. A model that emits an
+            // empty "id" for every call would otherwise collapse them all onto the
+            // same generated id, silently dropping every call after the first.
+            // Pre-collect explicit ids so a generated id can never collide with one.
+            val explicitIds = callObjects.mapNotNull { (_, call) ->
+                call.optString("id", "").takeIf { it.isNotBlank() }
+            }.toSet()
+            for ((i, call) in callObjects) {
+                // Every parse restates the calls in order, so the position identifies a call
+                // even when the model never gave it an id.
+                if (i in emittedPositions) continue
                 val fn = call.optJSONObject("function") ?: continue
-                // optString(key, fallback) only falls back when the key is absent or
-                // JSON null, not when it is present but blank. A model that emits an
-                // empty "id" for every call would otherwise collapse them all onto the
-                // same generated id, silently dropping every call after the first.
-                val id = call.optString("id", "").ifBlank { "call_$i" }
-                if (emittedCalls.contains(id)) {
-                    continue
+                val explicitId = call.optString("id", "")
+                val id = if (explicitId.isNotBlank() && explicitId !in emittedCalls) {
+                    explicitId
+                } else {
+                    var candidate = "call_$i"
+                    var suffix = 1
+                    while (candidate in explicitIds || candidate in emittedCalls || candidate in reservedCallIds) {
+                        candidate = "call_${i}_${suffix++}"
+                    }
+                    candidate
                 }
-                val arguments = fn.optString("arguments", "")
-                val complete = isCompleteJson(arguments)
-                val shouldEmit = complete || (!isPartial && arguments.isNotBlank())
+                val rawArguments = fn.optString("arguments", "")
+                val complete = isCompleteJson(rawArguments)
+                // A zero-argument tool call may carry an empty arguments string. On the
+                // final parse it must still be surfaced as `{}` instead of being silently
+                // dropped; while streaming we wait because arguments may still arrive.
+                val shouldEmit = complete || !isPartial
                 if (!shouldEmit) {
                     continue
                 }
+                val arguments = rawArguments.ifBlank { "{}" }
 
                 emittedCalls += id
+                emittedPositions += i
                 completed += ParsedToolCall(id, fn.optString("name", ""), arguments)
             }
         }

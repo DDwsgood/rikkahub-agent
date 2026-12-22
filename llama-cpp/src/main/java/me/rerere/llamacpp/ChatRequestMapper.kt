@@ -13,51 +13,115 @@ import org.json.JSONObject
 
 /**
  * Converts the app's messages and tools into the OpenAI-shaped request that
- * llama.cpp's chat template layer consumes. The shape is deliberately the same one the
- * app already builds for Chat Completions, so there is one wire format to reason about.
+ * llama.cpp's chat template layer consumes.
  */
+/** Thrown when the non-droppable prompt (system + newest turn) exceeds the model budget. */
+class PromptBudgetExceededException(message: String) : IllegalStateException(message)
+
 object ChatRequestMapper {
 
-    fun toRequestJson(messages: List<UIMessage>, tools: List<Tool>): String {
+    fun toRequestJson(
+        messages: List<UIMessage>,
+        tools: List<Tool>,
+        temperature: Float? = null,
+        topP: Float? = null,
+        enableThinking: Boolean? = null,
+    ): String {
         val root = JSONObject()
         root.put("messages", messagesArray(messages))
-        // Absent rather than empty: an empty array makes some templates emit a tool
-        // preamble describing no tools at all.
         if (tools.isNotEmpty()) {
             root.put("tools", toolsArray(tools))
         }
+        temperature?.let { root.put("temperature", it.toDouble()) }
+        topP?.let { root.put("top_p", it.toDouble()) }
+        enableThinking?.let { root.put("enable_thinking", it) }
         return root.toString()
     }
 
     /**
-     * Drops the oldest turns until the rendered conversation fits [budgetBytes].
+     * Drops the oldest non-system turn groups until the serialized `messages` array fits
+     * [budgetBytes]. [budgetBytes] is the budget for the whole serialized messages array,
+     * including system messages; the caller already reserves tool schemas separately. This
+     * intentionally counts the system prompt exactly once (its actual JSON wire size).
      *
-     * The newest non-system turn is always kept, even if it alone exceeds the budget:
-     * sending a conversation with no user turn breaks the chat template, and an
-     * overflowing prompt that produces a readable error beats that. System messages are
-     * kept too, since the template needs them and they are already capped by the
-     * planner's budget.
+     * A turn group is an assistant message plus any immediately following TOOL-role
+     * messages, so trimming can never leave a tool result orphaned or a tool_calls message
+     * without its result. System messages and the newest non-system group are always kept.
+     * If the unavoidable payload (system prompt + newest group) still exceeds the budget this
+     * throws [PromptBudgetExceededException] instead of silently sending an oversized prompt.
+     * Sizes are computed once per group (O(N)) and include the exact array brackets/commas.
      */
     fun trimToBudget(messages: List<UIMessage>, budgetBytes: Int): List<UIMessage> {
         if (messages.isEmpty()) return messages
+        val budget = budgetBytes.coerceAtLeast(0)
 
-        fun sizeOf(list: List<UIMessage>): Int =
-            messagesArray(list).toString().toByteArray().size
-
-        var working = messages
-        // Stop once only one non-system turn remains: that survivor is always the
-        // newest one, since each iteration only ever removes the oldest, and it must
-        // never be dropped even if it alone pushes the request over budget.
-        var droppableCount = working.count { it.role != MessageRole.SYSTEM }
-        while (droppableCount > 1 && sizeOf(working) > budgetBytes) {
-            // Drop the oldest non-system turn.
-            val index = working.indexOfFirst { it.role != MessageRole.SYSTEM }
-            if (index < 0) break
-            working = working.toMutableList().apply { removeAt(index) }
-            droppableCount--
+        data class Group(val indices: List<Int>, val wireSizes: List<Int>, val droppable: Boolean) {
+            val wireBytes: Int get() = wireSizes.sum()
+            val wireCount: Int get() = wireSizes.size
         }
-        return working
+
+        fun wireSizesOf(indices: List<Int>): List<Int> {
+            val array = messagesArray(indices.map { messages[it] })
+            return buildList(array.length()) {
+                for (k in 0 until array.length()) {
+                    add(wireMessage(array.getJSONObject(k)))
+                }
+            }
+        }
+
+        val groups = mutableListOf<Group>()
+        var i = 0
+        while (i < messages.size) {
+            val message = messages[i]
+            if (message.role == MessageRole.SYSTEM) {
+                groups += Group(listOf(i), wireSizesOf(listOf(i)), droppable = false)
+                i++
+                continue
+            }
+            val indices = mutableListOf(i)
+            if (message.role == MessageRole.ASSISTANT) {
+                var j = i + 1
+                while (j < messages.size && messages[j].role == MessageRole.TOOL) {
+                    indices += j
+                    j++
+                }
+            }
+            groups += Group(indices, wireSizesOf(indices), droppable = true)
+            i = indices.last() + 1
+        }
+
+        var totalWireBytes = groups.sumOf { it.wireBytes }
+        var totalWireCount = groups.sumOf { it.wireCount }
+        fun serializedBytes(): Int =
+            2 + totalWireBytes + (totalWireCount - 1).coerceAtLeast(0)
+
+        if (serializedBytes() <= budget) return messages
+
+        val newestDroppable = groups.indexOfLast { it.droppable }
+        val dropped = mutableSetOf<Int>()
+        while (serializedBytes() > budget) {
+            val victimIndex = groups.indices.firstOrNull { index ->
+                index != newestDroppable &&
+                    groups[index].droppable &&
+                    groups[index].indices.none { it in dropped }
+            } ?: break
+            val victim = groups[victimIndex]
+            dropped += victim.indices
+            totalWireBytes -= victim.wireBytes
+            totalWireCount -= victim.wireCount
+        }
+        val remainingBytes = serializedBytes()
+        if (remainingBytes > budget) {
+            throw PromptBudgetExceededException(
+                "Prompt requires $remainingBytes bytes but the model budget allows $budget bytes " +
+                    "after reserving tool schemas",
+            )
+        }
+        if (dropped.isEmpty()) return messages
+        return messages.filterIndexed { index, _ -> index !in dropped }
     }
+
+    private fun wireMessage(obj: JSONObject): Int = obj.toString().toByteArray(Charsets.UTF_8).size
 
     fun toolDeclarations(tools: List<Tool>): List<ToolDeclaration> {
         val array = toolsArray(tools)
@@ -81,6 +145,21 @@ object ChatRequestMapper {
         return array
     }
 
+    /** Render non-text content as explicit placeholders instead of silently dropping it. */
+    private fun placeholdersFor(parts: List<UIMessagePart>): String = buildString {
+        for (part in parts) {
+            when (part) {
+                is UIMessagePart.Text -> append(part.text)
+                is UIMessagePart.Image -> append("[image]")
+                is UIMessagePart.Audio -> append("[audio]")
+                is UIMessagePart.Video -> append("[video]")
+                is UIMessagePart.Document -> append("[document: ${part.fileName}]")
+                is UIMessagePart.Reasoning -> append("[reasoning]")
+                else -> Unit
+            }
+        }
+    }
+
     private fun addPlainMessage(array: JSONArray, message: UIMessage) {
         val role = when (message.role) {
             MessageRole.USER -> "user"
@@ -88,22 +167,13 @@ object ChatRequestMapper {
             MessageRole.TOOL -> "tool"
             MessageRole.ASSISTANT -> "assistant" // handled by addAssistantMessages
         }
-        val text = message.parts
-            .filterIsInstance<UIMessagePart.Text>()
-            .joinToString("") { it.text }
+        val text = placeholdersFor(message.parts)
         array.put(JSONObject().put("role", role).put("content", text))
     }
 
     /**
      * Splits an assistant message on tool boundaries using the same grouping the app's
-     * own Chat Completions provider uses, so a turn that talks, calls a tool, then talks
-     * again becomes three messages (assistant, tool, assistant) with the tool result
-     * sitting between the two assistant turns, instead of one message that glues both
-     * texts together and announces the call before the result exists. Also guarantees
-     * every entry in a group's tool_calls has a matching tool message, because
-     * [groupPartsByToolBoundary] only ever groups executed tools into [PartGroup.Tools];
-     * an unexecuted (pending-approval) tool part lands in [PartGroup.Content] instead and
-     * is silently dropped, exactly like the reference does.
+     * own Chat Completions provider uses.
      */
     private fun addAssistantMessages(array: JSONArray, message: UIMessage) {
         val groups = groupPartsByToolBoundary(message.parts)
@@ -125,14 +195,12 @@ object ChatRequestMapper {
             }
         }
 
-        // Trailing text after the last tool call, or the whole message when it never
-        // called a tool at all.
         assistantMessage(contentBuffer, emptyList())?.let { array.put(it) }
     }
 
     /** Null when there is nothing to say and nothing was called, matching the reference. */
     private fun assistantMessage(contentParts: List<UIMessagePart>, tools: List<UIMessagePart.Tool>): JSONObject? {
-        val text = contentParts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        val text = placeholdersFor(contentParts)
         if (text.isBlank() && tools.isEmpty()) return null
 
         val obj = JSONObject().put("role", "assistant").put("content", text)
@@ -147,8 +215,6 @@ object ChatRequestMapper {
                             "function",
                             JSONObject()
                                 .put("name", part.toolName)
-                                // Normalized the same way ChatCompletionsAPI does, so a
-                                // stream cut mid-argument never sends broken JSON.
                                 .put("arguments", part.inputAsJson().toString()),
                         )
                 )
@@ -159,9 +225,7 @@ object ChatRequestMapper {
     }
 
     private fun toolResultMessage(tool: UIMessagePart.Tool): JSONObject {
-        val output = tool.output
-            .filterIsInstance<UIMessagePart.Text>()
-            .joinToString("") { it.text }
+        val output = placeholdersFor(tool.output)
         return JSONObject()
             .put("role", "tool")
             .put("name", tool.toolName)
@@ -172,9 +236,6 @@ object ChatRequestMapper {
     private fun toolsArray(tools: List<Tool>): JSONArray {
         val array = JSONArray()
         for (tool in tools) {
-            // parameters is a lambda returning InputSchema?, and InputSchema is
-            // @Serializable, so encode it with kotlinx and re-read it as org.json to
-            // keep one JSON object model in this file.
             val schema = tool.parameters()
             val schemaJson = if (schema == null) {
                 JSONObject().put("type", "object").put("properties", JSONObject())

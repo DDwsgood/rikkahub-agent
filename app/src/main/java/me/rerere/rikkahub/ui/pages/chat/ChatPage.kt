@@ -87,14 +87,15 @@ import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
+import me.rerere.rikkahub.browser.liveSessionFor
 import me.rerere.rikkahub.browser.ChatBrowserCornerFab
 import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.TaskEscalationCoordinator
+import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.findAssistantById
 import me.rerere.rikkahub.data.datastore.findProvider
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
@@ -105,11 +106,15 @@ import me.rerere.rikkahub.ui.pages.bot.BotCompactTaskStrip
 import me.rerere.rikkahub.ui.pages.bot.MainSessionInspectorSheet
 import me.rerere.rikkahub.ui.pages.bot.ProotOnboardingSheet
 import me.rerere.rikkahub.ui.pages.bot.WorkspaceHubSheet
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
+import me.rerere.rikkahub.ui.pages.setting.bot.withMainBotReasoningLevel
 import me.rerere.rikkahub.utils.navigateToMainBot
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
+import me.rerere.rikkahub.ui.components.ai.ConversationCompressionDialog
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
@@ -151,6 +156,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val enableWebSearch by vm.enableWebSearch.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
+    val taskSessionRepo: TaskSessionRepository = koinInject()
+    val taskSession by taskSessionRepo.observeById(id).collectAsStateWithLifecycle(initialValue = null)
+    val sessionKind = resolveChatSessionKind(
+        isMainBot = id == MAIN_BOT_CONVERSATION_ID,
+        taskRowKind = taskSession?.sessionKind,
+    )
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
@@ -184,7 +195,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
     }
 
-    val startVoiceMode = rememberVoiceModeStarter(vm, setting)
+    val startVoiceMode = rememberVoiceModeStarter(vm, setting, sessionKind)
 
     val inputState = vm.inputState
 
@@ -266,6 +277,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     onClearAllErrors = { vm.clearAllErrors() },
                     externalOpenWorkspaceHub = showWorkspaceHubFromDrawer,
                     onConsumeExternalOpenWorkspaceHub = { showWorkspaceHubFromDrawer = false },
+                    sessionKind = sessionKind,
                 )
             }
         }
@@ -304,6 +316,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     onClearAllErrors = { vm.clearAllErrors() },
                     externalOpenWorkspaceHub = showWorkspaceHubFromDrawer,
                     onConsumeExternalOpenWorkspaceHub = { showWorkspaceHubFromDrawer = false },
+                    sessionKind = sessionKind,
                 )
             }
             BackHandler(drawerState.isOpen) {
@@ -334,6 +347,7 @@ private fun ChatPageContent(
     onClearAllErrors: () -> Unit,
     externalOpenWorkspaceHub: Boolean = false,
     onConsumeExternalOpenWorkspaceHub: () -> Unit = {},
+    sessionKind: SessionKind? = null,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -344,22 +358,31 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     val backgroundHazeState = rememberHazeState()
-    val assistant = setting.getCurrentAssistant()
+    val isMainBot = isMainBotChatSession(
+        isMainBotById = conversation.id == MAIN_BOT_CONVERSATION_ID,
+        sessionKind = sessionKind,
+    )
+    val isScratchpad = sessionKind.isScratchpad()
+    val isTaskSession = sessionKind.isTaskSession()
+    val assistant = remember(setting.assistants, conversation.assistantId, isMainBot) {
+        if (isMainBot) setting.mainBotAssistant()
+        else setting.findAssistantById(conversation.assistantId) ?: setting.mainBotAssistant()
+    }
     var showFilesSheet by remember { mutableStateOf(false) }
     var showMainInspector by remember { mutableStateOf(false) }
+    var showInspectorCompression by remember(conversation.id) { mutableStateOf(false) }
     var expandTasksSheetRequest by remember { mutableStateOf(false) }
     var onboardingDismissedThisSession by rememberSaveable { mutableStateOf(false) }
     val activeTasks by taskSessionRepo.observeActiveTasks().collectAsStateWithLifecycle(initialValue = emptyList())
     val pendingEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
     val workspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
-    val isMainBot = conversation.id == MAIN_BOT_CONVERSATION_ID
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
         setting = setting,
         onAttachmentAdded = { showFilesSheet = false },
     )
     val allowAudioVideoAttachments =
-        setting.getCurrentChatModel()?.findProvider(setting.providers) is ProviderSetting.Google
+        currentChatModel?.findProvider(setting.providers) is ProviderSetting.Google
 
     val completionProviders = remember(assistant.workspaceId, conversation.workspaceCwd, workspaceRepository) {
         assistant.workspaceId?.let { workspaceId ->
@@ -373,7 +396,7 @@ private fun ChatPageContent(
         }.orEmpty()
     }
 
-    TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
+    TTSAutoPlay(vm = vm, setting = setting, conversation = conversation, sessionKind = sessionKind)
 
     var showWorkspaceFilesSheet by remember { mutableStateOf(false) }
     LaunchedEffect(externalOpenWorkspaceHub) {
@@ -394,9 +417,9 @@ private fun ChatPageContent(
         activeTasks.forEach { if (it.status.isAwaiting) ids += it.conversationId }
         ids.size
     }
-    val browserSessionState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
+    val browserSessionStates by BrowserController.sessionUiStatesFlow().collectAsStateWithLifecycle()
     var showBrowserViewer by remember { mutableStateOf(false) }
-    val showBrowserFab = browserSessionState.isVisibleForConversation(conversation.id.toString())
+    val showBrowserFab = browserSessionStates.liveSessionFor(conversation.id.toString()) != null
 
     Surface(
         color = MaterialTheme.colorScheme.background,
@@ -417,6 +440,7 @@ private fun ChatPageContent(
                     drawerState = drawerState,
                     previewMode = previewMode,
                     isMainBot = isMainBot,
+                    sessionKind = sessionKind,
                     activeTaskCount = activeTasks.size,
                     awaitingCount = awaitingCount,
                     workspaceReady = workspaceReady,
@@ -450,8 +474,8 @@ private fun ChatPageContent(
                     enableSearch = enableWebSearch,
                     onUpdateSearchMode = { mode ->
                         vm.updateSettings { latest ->
-                            val current = latest.getCurrentAssistant()
-                            val model = latest.getCurrentChatModel()
+                            val current = latest.mainBotAssistant()
+                            val model = latest.mainBotChatModel()
                             latest.copy(
                                 assistants = latest.assistants.map { assistant ->
                                     if (assistant.id == current.id) {
@@ -531,13 +555,13 @@ private fun ChatPageContent(
                         }
                         inputState.clearInput()
                     },
-                    onUpdateChatModel = {
-                        vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
+                    onUpdateChatModel = { model ->
+                        vm.setChatModel(model)
                     },
                     attachmentActions = attachmentPickerActions,
                     onUpdateReasoning = { model, level ->
                         vm.updateSettings { latest ->
-                            latest.copy(modelReasoningLevels = latest.modelReasoningLevels + (model.id to level))
+                            latest.withMainBotReasoningLevel(model.id, level)
                         }
                     },
                     onUpdateSearchService = { index ->
@@ -601,9 +625,16 @@ private fun ChatPageContent(
                                     inputState.setContents(it.parts)
                                 },
                                 onForkMessage = {
-                                    scope.launch {
-                                        val fork = vm.forkMessage(message = it)
-                                        navigateToChatPage(navController, chatId = fork.id)
+                                    if (isTaskSession) {
+                                        toaster.show(
+                                            context.getString(R.string.chat_fork_task_unsupported),
+                                            type = ToastType.Warning,
+                                        )
+                                    } else {
+                                        scope.launch {
+                                            val fork = vm.forkMessage(message = it)
+                                            navigateToChatPage(navController, chatId = fork.id)
+                                        }
                                     }
                                 },
                                 onDelete = {
@@ -668,7 +699,7 @@ private fun ChatPageContent(
                 // Positioned above the input area at BottomEnd (opposite top-left of input).
                 ChatBrowserCornerFab(
                     visible = showBrowserFab,
-                    tabCount = browserSessionState.tabs.size,
+                    tabCount = browserSessionStates.liveSessionFor(conversation.id.toString())?.tabs.orEmpty().size,
                     onClick = { showBrowserViewer = true },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -694,15 +725,23 @@ private fun ChatPageContent(
             )
         }
 
+        if (showInspectorCompression) {
+            ConversationCompressionDialog(
+                conversation = conversation,
+                onDismiss = { showInspectorCompression = false },
+                onConfirm = { prompt, target, keep -> vm.handleCompressContext(prompt, target, keep) },
+            )
+        }
+
         if (showMainInspector) {
             MainSessionInspectorSheet(
                 conversation = conversation,
                 settings = setting,
                 isMainBot = isMainBot,
+                sessionKind = sessionKind,
                 onCompressNow = {
-                    scope.launch {
-                        vm.handleCompressContext("", 1200, 12)
-                    }
+                    showMainInspector = false
+                    showInspectorCompression = true
                 },
                 onDismissRequest = { showMainInspector = false },
             )
@@ -724,6 +763,8 @@ private fun ChatPageContent(
                 assistant = assistant,
                 vm = vm,
                 attachmentPickerActions = attachmentPickerActions,
+                sessionKind = sessionKind,
+                isMainBot = isMainBot,
                 onStartVoiceMode = onStartVoiceMode,
                 onDismiss = { showFilesSheet = false },
             )
@@ -739,6 +780,8 @@ private fun ChatFilesPickerSheet(
     assistant: Assistant,
     vm: ChatVM,
     attachmentPickerActions: ChatAttachmentPickerActions,
+    sessionKind: SessionKind?,
+    isMainBot: Boolean,
     onStartVoiceMode: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -764,6 +807,7 @@ private fun ChatFilesPickerSheet(
     ) {
         FilesPicker(
             conversation = conversation,
+            isMainBot = isMainBot,
             state = inputState,
             assistant = assistant,
             mcpManager = vm.mcpManager,
@@ -798,6 +842,7 @@ private fun ChatFilesPickerSheet(
             onPickAudio = attachmentPickerActions.onPickAudio,
             onPickFile = attachmentPickerActions.onPickFile,
             onStartVoiceMode = if (
+                isVoiceModeAllowedForSession(sessionKind) &&
                 setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
                 voiceState.phase == VoicePhase.Off
             ) {
@@ -820,6 +865,7 @@ private fun TopBar(
     bigScreen: Boolean,
     previewMode: Boolean,
     isMainBot: Boolean,
+    sessionKind: SessionKind?,
     activeTaskCount: Int,
     awaitingCount: Int,
     workspaceReady: Boolean,
@@ -881,8 +927,10 @@ private fun TopBar(
         },
         title = {
             val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
-            val model = settings.getCurrentChatModel()
+            val model = settings.mainBotChatModel()
             val botName = settings.botName.ifBlank { "Rikka" }
+            val isScratchpad = sessionKind.isScratchpad()
+            val isTaskSession = sessionKind.isTaskSession()
             Surface(
                 onClick = {
                     if (isMainBot) {
@@ -901,10 +949,8 @@ private fun TopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (isMainBot) {
-                        val mainBotAssistant = settings.assistants.firstOrNull {
-                            it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
-                        } ?: settings.getCurrentAssistant()
+                    if (isMainBot || !isScratchpad) {
+                        val mainBotAssistant = settings.mainBotAssistant()
                         UIAvatar(
                             name = botName,
                             value = mainBotAssistant.avatar,
@@ -917,19 +963,30 @@ private fun TopBar(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Text(
-                                text = if (isMainBot) botName else conversation.title.ifBlank { stringResource(R.string.bot_scratchpad_title) },
+                                text = when {
+                                    isMainBot -> botName
+                                    else -> conversation.title.ifBlank {
+                                        when {
+                                            isScratchpad -> stringResource(R.string.bot_scratchpad_title)
+                                            isTaskSession -> stringResource(R.string.bot_task_badge)
+                                            else -> stringResource(R.string.favorite_page_untitled_conversation)
+                                        }
+                                    }
+                                },
                                 maxLines = 1,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (!isMainBot) {
+                            if (!isMainBot && (isScratchpad || isTaskSession)) {
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
                                     color = MaterialTheme.colorScheme.secondaryContainer,
                                 ) {
                                     Text(
-                                        text = stringResource(R.string.bot_scratchpad_badge),
+                                        text = stringResource(
+                                            if (isTaskSession) R.string.bot_task_badge else R.string.bot_scratchpad_badge
+                                        ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -941,7 +998,7 @@ private fun TopBar(
                         // BotCompactTaskStrip — TopBar cleanly displays model/session status while
                         // BotCompactTaskStrip acts as the single pending-task action bar.
                         val statusText = when {
-                            !isMainBot -> model?.displayName ?: stringResource(R.string.bot_scratchpad_subtitle)
+                            isScratchpad -> model?.displayName ?: stringResource(R.string.bot_scratchpad_subtitle)
                             else -> model?.displayName ?: stringResource(R.string.chat_bot_no_model_selected)
                         }
                         Text(

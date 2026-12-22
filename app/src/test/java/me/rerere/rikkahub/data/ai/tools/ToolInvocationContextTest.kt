@@ -18,6 +18,7 @@ class ToolInvocationContextTest {
         assertNull(ToolInvocationContext.EMPTY.callerAssistantId)
         assertNull(ToolInvocationContext.EMPTY.callerConversationId)
         assertFalse(ToolInvocationContext.EMPTY.isHeadless)
+        assertFalse(ToolInvocationContext.EMPTY.isUnattended)
     }
 
     @Test fun `default constructor matches EMPTY`() {

@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,9 +32,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.DisposableEffect
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
@@ -41,7 +46,9 @@ import me.rerere.rikkahub.service.ActionLogEntry
 import me.rerere.rikkahub.service.RikkaAccessibilityService
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.launchSystemIntentSafely
 import me.rerere.rikkahub.ui.theme.CustomColors
 import java.io.File
 import java.io.FileOutputStream
@@ -53,26 +60,6 @@ import java.io.FileOutputStream
  * the LLM.
  */
 @Composable
-fun SettingAccessibilityPage() {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_accessibility)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { innerPadding ->
-        SettingAccessibilityContent(contentPadding = innerPadding)
-    }
-}
-
-@Composable
 internal fun SettingAccessibilityContent(
     contentPadding: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(0.dp),
 ) {
@@ -80,20 +67,24 @@ internal fun SettingAccessibilityContent(
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
 
-    // Re-read the live service singleton on every recomposition; when it appears or
-    // disappears, the running flag and lastActions flow recollect themselves.
-    val svc = remember(AccessibilityServiceHandle.isRunning()) {
-        RikkaAccessibilityService.instance
+    // Poll the live service singleton so connect/disconnect in system settings is reflected
+    // without a manual page reload (the service has no instanceFlow).
+    val svc by produceState<RikkaAccessibilityService?>(
+        initialValue = RikkaAccessibilityService.instance,
+    ) {
+        while (true) {
+            value = RikkaAccessibilityService.instance
+            delay(500)
+        }
     }
-
-    // Pull StateFlows from the live service if present; otherwise show empty defaults.
-    val runningFlow: StateFlow<Boolean> = svc?.running
-        ?: remember { MutableStateFlow(false) }
+    val emptyRunningFlow = remember { MutableStateFlow(false) }
+    val emptyActionsFlow = remember { MutableStateFlow<List<ActionLogEntry>>(emptyList()) }
+    val runningFlow: StateFlow<Boolean> = remember(svc) { svc?.running ?: emptyRunningFlow }
     val running by runningFlow.collectAsStateWithLifecycle()
 
-    val actionsFlow: StateFlow<List<ActionLogEntry>> = svc?.lastActions
-        ?: remember { MutableStateFlow(emptyList()) }
+    val actionsFlow: StateFlow<List<ActionLogEntry>> = remember(svc) { svc?.lastActions ?: emptyActionsFlow }
     val actions by actionsFlow.collectAsStateWithLifecycle()
+    var previewScreenshotPath by remember { mutableStateOf<String?>(null) }
 
     val captureOkFmt = stringResource(R.string.setting_page_accessibility_capture_ok_toast)
     val captureFailFmt = stringResource(R.string.setting_page_accessibility_capture_fail_toast)
@@ -146,9 +137,12 @@ internal fun SettingAccessibilityContent(
                 }
                 item(
                     onClick = {
-                        context.startActivity(
-                            PermissionHelper.accessibilitySettingsIntent()
-                        )
+                        if (!launchSystemIntentSafely(context, PermissionHelper.accessibilitySettingsIntent())) {
+                            toaster.show(
+                                context.getString(R.string.setting_intent_unavailable),
+                                type = ToastType.Error,
+                            )
+                        }
                     },
                     headlineContent = {
                         Text(stringResource(R.string.setting_page_accessibility_open_settings))
@@ -183,8 +177,13 @@ internal fun SettingAccessibilityContent(
                             val intent = Intent(
                                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                 Uri.parse("package:${context.packageName}")
-                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.startActivity(intent)
+                            )
+                            if (!launchSystemIntentSafely(context, intent)) {
+                                toaster.show(
+                                    context.getString(R.string.setting_intent_unavailable),
+                                    type = ToastType.Error,
+                                )
+                            }
                         },
                         headlineContent = {
                             Text(stringResource(R.string.setting_page_accessibility_overlay_open_settings))
@@ -211,23 +210,50 @@ internal fun SettingAccessibilityContent(
                                 )
                                 return@launch
                             }
-                            val result = live.captureScreenshot(0)
+                            val result = runCatching { live.captureScreenshot(0) }
+                                .getOrElse {
+                                    RikkaAccessibilityService.ScreenshotOutcome.Failure(
+                                        it.message ?: "exception"
+                                    )
+                                }
                             when (result) {
                                 is RikkaAccessibilityService.ScreenshotOutcome.Success -> {
-                                    val cacheDir = File(context.cacheDir, "screenshots")
-                                        .apply { mkdirs() }
-                                    val ts = System.currentTimeMillis()
-                                    val file = File(cacheDir, "diag-$ts.png")
-                                    try {
-                                        FileOutputStream(file).use { os ->
-                                            result.bitmap.compress(
-                                                android.graphics.Bitmap.CompressFormat.PNG, 100, os
-                                            )
+                                    val bitmap = result.bitmap
+                                    val savedFile = try {
+                                        withContext(Dispatchers.IO) {
+                                            val cacheDir = File(context.cacheDir, "screenshots")
+                                                .apply { mkdirs() }
+                                            val ts = System.currentTimeMillis()
+                                            val file = File(cacheDir, "diag-$ts.png")
+                                            FileOutputStream(file).use { os ->
+                                                check(bitmap.compress(
+                                                    android.graphics.Bitmap.CompressFormat.PNG, 100, os
+                                                )) { "compress_failed" }
+                                            }
+                                            // Keep the newest few diagnostic captures and prune older ones.
+                                            cacheDir.listFiles { f ->
+                                                f.isFile && f.name.startsWith("diag-") && f.name.endsWith(".png")
+                                            }?.sortedByDescending { it.lastModified() }
+                                                ?.drop(3)
+                                                ?.forEach { it.delete() }
+                                            file
                                         }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        null
                                     } finally {
-                                        result.bitmap.recycle()
+                                        bitmap.recycle()
                                     }
-                                    toaster.show(String.format(captureOkFmt, file.name))
+                                    if (savedFile == null) {
+                                        toaster.show(
+                                            String.format(captureFailFmt, context.getString(R.string.setting_page_accessibility_capture_write_failed)),
+                                            type = ToastType.Error,
+                                        )
+                                    } else {
+                                        previewScreenshotPath = savedFile.absolutePath
+                                        toaster.show(String.format(captureOkFmt, savedFile.name))
+                                    }
                                 }
                                 is RikkaAccessibilityService.ScreenshotOutcome.Failure -> {
                                     toaster.show(
@@ -279,6 +305,13 @@ internal fun SettingAccessibilityContent(
                 }
             }
         }
+
+    previewScreenshotPath?.let { path ->
+        ImagePreviewDialog(
+            images = listOf(path),
+            onDismissRequest = { previewScreenshotPath = null },
+        )
+    }
 }
 
 @Composable

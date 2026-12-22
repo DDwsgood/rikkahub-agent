@@ -32,14 +32,14 @@ fun navigateToChatPage(
     nodeId: Uuid? = null,
 ) {
     Log.i(TAG, "navigateToChatPage: navigate to $chatId")
-    navigator.clearAndNavigate(
+    navigator.navigate(
         Screen.Chat(
             id = chatId.toString(),
             text = initText,
             files = initFiles.map { it.toString() },
             nodeId = nodeId?.toString(),
         )
-    )
+    ) { launchSingleTop = true }
 }
 
 fun Context.copyMessageToClipboard(message: UIMessage) {

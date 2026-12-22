@@ -13,4 +13,7 @@ export interface TokenUsage {
   completionTokens: number;
   cachedTokens: number;
   totalTokens: number;
+  priorPromptTokens?: number;
+  priorCompletionTokens?: number;
+  priorCachedTokens?: number;
 }

@@ -12,10 +12,10 @@ class ScheduledJobRunRepository(private val dao: ScheduledJobRunDao) {
     suspend fun getStranded(stalenessMs: Long) = dao.getStranded(stalenessMs)
     suspend fun insert(row: ScheduledJobRunEntity) = dao.insert(row)
     suspend fun update(row: ScheduledJobRunEntity): Int = dao.update(row)
+    suspend fun updateCountingSuccess(row: ScheduledJobRunEntity, isManual: Boolean): Int =
+        dao.updateCountingSuccess(row, isManual)
     suspend fun trim(jobId: String, keep: Int) = dao.trim(jobId, keep)
     suspend fun deleteAllForJob(jobId: String) = dao.deleteAllForJob(jobId)
-    suspend fun getMostRecent(jobId: String) = dao.getMostRecent(jobId)
     suspend fun getMostRecentNonSkipForSlot(jobId: String, slotMs: Long) =
         dao.getMostRecentNonSkipForSlot(jobId, slotMs)
-    suspend fun countSuccessful(jobId: String) = dao.countSuccessful(jobId)
 }

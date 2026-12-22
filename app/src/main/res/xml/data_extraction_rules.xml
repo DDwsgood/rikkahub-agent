@@ -2,31 +2,47 @@
 <!--
    Cloud-backup + device-transfer rules (API 31+).
 
-   Default: nothing is backed up. We explicitly include only `files/upload/`
-   so the user's saved attachments survive a device move; everything else
-   stays on-device.
+   Policy (deny-by-default, matching backup_rules.xml and the in-app backup boundary):
+   - Include only small, user-authored data: `files/upload/`, core Bot portrait
+     memory (`datastore/core_memory.preferences_pb`), and workflow time-cron slot
+     checkpoints (`datastore/workflow_timecron_slot_checkpoints.preferences_pb`).
+   - Exclude `<exclude>` entries take precedence over includes (Android Auto
+     Backup documentation), so every sensitive DataStore is excluded explicitly
+     as defense-in-depth even though include-only mode already drops them.
 
-   Why deny-by-default: this app stores LLM-agent state that includes
-   credentials we cannot afford to walk off the device. Specifically:
-     - SSH host secrets (passwords + private keys) live in the Room DB
-       under `databases/`. Plaintext today (encrypting at rest is queued).
+   Why deny-by-default: this app stores LLM-agent state that includes credentials
+   we cannot afford to walk off the device. Specifically:
+     - SSH host secrets (passwords + private keys) live in the Room DB under
+       `databases/`. Plaintext today (encrypting at rest is queued).
      - The Telegram bot token lives in `datastore/telegram_bot.preferences_pb`.
-     - LLM provider API keys live in the settings DataStore under
-       `datastore/`.
-     - `files/known_hosts` carries SSH host-key trust state — exfilling
-       this lets an attacker downgrade-attack you on next connect.
-
-   `<exclude>` is an explicit defence-in-depth even though the cloud-backup
-   block is empty (which already excludes-by-default) — anyone editing this
-   file later who adds an `<include domain="root" .../>` would otherwise
-   silently re-enable backup of these paths.
+     - LLM provider API keys / web password live in `datastore/settings.preferences_pb`.
+     - `files/known_hosts` carries SSH host-key trust state — exfilling this lets
+       an attacker downgrade-attack you on next connect.
+     - WebView cookies/localStorage live under `browser-profile/`.
+   Workspace/PRoot/task-artifact trees and the full Room database are intentionally
+   excluded from Android Auto Backup (25 MB quota + credential safety) and are
+   covered by the in-app backup/restore flow instead.
 -->
 <data-extraction-rules>
   <cloud-backup>
     <include domain="file" path="upload/" />
+    <include domain="file" path="datastore/core_memory.preferences_pb" />
+    <include domain="file" path="datastore/workflow_timecron_slot_checkpoints.preferences_pb" />
     <exclude domain="database" />
     <exclude domain="sharedpref" />
-    <exclude domain="file" path="datastore/" />
+    <!-- Sensitive DataStores: API keys, Telegram token, automation grants, tool approval. -->
+    <exclude domain="file" path="datastore/settings.preferences_pb" />
+    <exclude domain="file" path="datastore/telegram_bot.preferences_pb" />
+    <exclude domain="file" path="datastore/external_automation.preferences_pb" />
+    <exclude domain="file" path="datastore/storage_volume_grants.preferences_pb" />
+    <exclude domain="file" path="datastore/termux_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/schedule_delivery_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/tool_approval.preferences_pb" />
+    <exclude domain="file" path="datastore/workspace_shared_dir_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/browser_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/schedule_run_diagnostics.preferences_pb" />
+    <exclude domain="file" path="datastore/local_runtime_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/notification_listener.preferences_pb" />
     <exclude domain="file" path="known_hosts" />
     <!-- Pass 3: WebView cookies + localStorage. Auth tokens MUST not walk off the device. -->
     <exclude domain="file" path="browser-profile/" />
@@ -34,12 +50,35 @@
     <exclude domain="file" path="local-models/" />
     <!-- Jieba FTS dictionary: reproducible from assets, no user data. -->
     <exclude domain="file" path="simple_dict/" />
+    <!-- Large/device-bound trees: covered by the in-app backup, not Auto Backup. -->
+    <exclude domain="file" path="workspace/" />
+    <exclude domain="file" path="workspaces/" />
+    <exclude domain="file" path="task_artifacts/" />
+    <exclude domain="file" path="skills/" />
+    <exclude domain="file" path="fonts/" />
+    <exclude domain="file" path="images/" />
+    <exclude domain="file" path="chat_drafts/" />
+    <exclude domain="file" path="termux/" />
   </cloud-backup>
   <device-transfer>
     <include domain="file" path="upload/" />
+    <include domain="file" path="datastore/core_memory.preferences_pb" />
+    <include domain="file" path="datastore/workflow_timecron_slot_checkpoints.preferences_pb" />
     <exclude domain="database" />
     <exclude domain="sharedpref" />
-    <exclude domain="file" path="datastore/" />
+    <!-- Sensitive DataStores: same list as cloud-backup; never transfer credentials. -->
+    <exclude domain="file" path="datastore/settings.preferences_pb" />
+    <exclude domain="file" path="datastore/telegram_bot.preferences_pb" />
+    <exclude domain="file" path="datastore/external_automation.preferences_pb" />
+    <exclude domain="file" path="datastore/storage_volume_grants.preferences_pb" />
+    <exclude domain="file" path="datastore/termux_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/schedule_delivery_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/tool_approval.preferences_pb" />
+    <exclude domain="file" path="datastore/workspace_shared_dir_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/browser_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/schedule_run_diagnostics.preferences_pb" />
+    <exclude domain="file" path="datastore/local_runtime_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/notification_listener.preferences_pb" />
     <exclude domain="file" path="known_hosts" />
     <!-- Pass 3: same reasoning as cloud-backup; never transfer browser auth state. -->
     <exclude domain="file" path="browser-profile/" />
@@ -48,5 +87,14 @@
     <exclude domain="file" path="local-models/" />
     <!-- Jieba FTS dictionary: reproducible from assets. -->
     <exclude domain="file" path="simple_dict/" />
+    <!-- Large/device-bound trees: covered by the in-app backup, not Auto Backup. -->
+    <exclude domain="file" path="workspace/" />
+    <exclude domain="file" path="workspaces/" />
+    <exclude domain="file" path="task_artifacts/" />
+    <exclude domain="file" path="skills/" />
+    <exclude domain="file" path="fonts/" />
+    <exclude domain="file" path="images/" />
+    <exclude domain="file" path="chat_drafts/" />
+    <exclude domain="file" path="termux/" />
   </device-transfer>
 </data-extraction-rules>

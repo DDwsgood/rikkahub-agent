@@ -1,14 +1,28 @@
 package me.rerere.rikkahub.skills
 
+import me.rerere.rikkahub.data.ai.mcp.control.McpUrlGuard
+import me.rerere.rikkahub.data.ai.net.withEgressGuard
 import me.rerere.rikkahub.data.files.SkillFrontmatterParser
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.files.SkillMetadata
+import me.rerere.rikkahub.data.files.SkillMetadataError
+import me.rerere.rikkahub.data.files.SkillMetadataValidation
+import me.rerere.rikkahub.data.files.validateSkillMetadataContent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.net.URI
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * Phase 16 — narrow interface seam over SkillManager so JVM tests can supply a
@@ -32,17 +46,23 @@ interface SkillSaver {
  *    `{"hermes_skill":` or `{"name": "...", "schema_version":` envelope. Body is
  *    transformed: title → name, prompt + steps → markdown body, tool aliases mapped.
  *
- * URL guard: only http(s), no loopback, no `localhost`, no `0.0.0.0`, no IPv4-mapped IPv6.
- * Mirrors the McpUrlGuard pattern from Phase 10. Headless context is irrelevant here
- * (this is always a user-driven action).
+ * URL guard: only http(s); loopback, private/link-local/CGNAT/ULA literals, and ambiguous
+ * numeric forms are rejected statically via [McpUrlGuard], and the guarded OkHttp client
+ * re-validates DNS/private literals on every redirect hop via [withEgressGuard]. Response
+ * reads are bounded to [MAX_BODY_BYTES] and cooperatively cancellable (Call.cancel on
+ * coroutine cancellation; 30s callTimeout on the client).
  *
  * Source URL is persisted as `source-url:` in the saved skill's frontmatter so the user
  * can audit where each skill came from in Settings.
  */
 class SkillUrlImporter(
     private val skillManager: SkillSaver,
-    private val httpClient: OkHttpClient = defaultClient(),
+    httpClient: OkHttpClient = defaultClient(),
 ) {
+
+    /** Guarded client: every hop re-checks DNS/literal-IP targets and enforces callTimeout. */
+    private val client: OkHttpClient =
+        httpClient.withEgressGuard(allowPrivate = false, allowLoopback = false)
 
     /** Convenience constructor for production wiring — bridges the SkillManager. */
     constructor(skillManager: SkillManager) : this(skillManager.asSaver())
@@ -55,15 +75,36 @@ class SkillUrlImporter(
     enum class SkillFormat { NATIVE, OPENCLAW, HERMES }
 
     suspend fun importFromUrl(url: String, overrideName: String? = null): Result {
-        val urlCheck = checkUrl(url)
+        val targetUrl = url.trim()
+        val urlCheck = checkUrl(targetUrl)
         if (urlCheck != null) return Result.Err(urlCheck.first, urlCheck.second)
 
-        val raw = try {
-            fetch(url)
+        return try {
+            when (val fetched = fetch(targetUrl)) {
+                is FetchResult.Body ->
+                    importFromText(fetched.text, sourceLabel = targetUrl, overrideName = overrideName)
+                is FetchResult.HttpError ->
+                    Result.Err("fetch_failed", "HTTP ${fetched.code}")
+                FetchResult.TooLarge -> Result.Err(
+                    "body_too_large",
+                    "skill body exceeds ${MAX_BODY_BYTES / 1024}KB cap",
+                )
+                is FetchResult.Error -> {
+                    val failure = fetched.failure
+                    val detail = failure.message ?: "network error"
+                    val code = when {
+                        detail.contains("blocked_private_address") -> "blocked_private_address"
+                        failure is InterruptedIOException -> "timeout"
+                        else -> "fetch_failed"
+                    }
+                    Result.Err(code, detail)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
-            return Result.Err("fetch_failed", t.message ?: "network error")
+            Result.Err("fetch_failed", t.message ?: "network error")
         }
-        return importFromText(raw, sourceLabel = url, overrideName = overrideName)
     }
 
     /**
@@ -101,8 +142,9 @@ class SkillUrlImporter(
                 "URL returned HTML, not a skill file. Use the raw SKILL.md URL (e.g. raw.githubusercontent.com path), not the web page URL."
             )
         }
-        if (raw.length > MAX_BODY_BYTES) return Result.Err("body_too_large",
-            "skill body exceeds ${MAX_BODY_BYTES / 1024}KB cap (got ${raw.length / 1024}KB)")
+        val rawBytes = raw.toByteArray(Charsets.UTF_8)
+        if (rawBytes.size > MAX_BODY_BYTES) return Result.Err("body_too_large",
+            "skill body exceeds ${MAX_BODY_BYTES / 1024}KB cap (got ${rawBytes.size / 1024}KB)")
 
         val sourceForFrontmatter = sourceLabel?.takeIf { it.isNotBlank() } ?: "imported"
         val format = detectFormat(raw)
@@ -128,6 +170,17 @@ class SkillUrlImporter(
         // the source-declared name and the override only changes the directory.
         val finalBody = if (overrideName != null && overrideName.isNotBlank())
             rewriteFrontmatterName(withSourceUrl, name) else withSourceUrl
+        val validation = validateSkillMetadataContent(finalBody, File(name))
+        if (validation is SkillMetadataValidation.Invalid) {
+            return when (validation.error) {
+                SkillMetadataError.MISSING_NAME ->
+                    Result.Err("missing_name", "imported skill has no 'name'")
+                SkillMetadataError.INVALID_NAME ->
+                    Result.Err("invalid_name", "skill name must be 1..40 chars, [a-z0-9-_] (got '$name')")
+                SkillMetadataError.MISSING_DESCRIPTION ->
+                    Result.Err("missing_description", "imported skill has no 'description'")
+            }
+        }
 
         val metadata = skillManager.saveSkill(name, finalBody)
             ?: return Result.Err("save_failed", "could not write skill files")
@@ -150,17 +203,47 @@ class SkillUrlImporter(
         return rewritten + rest
     }
 
-    private fun fetch(url: String): String {
+    private sealed interface FetchResult {
+        data class Body(val text: String) : FetchResult
+        data class HttpError(val code: Int) : FetchResult
+        data object TooLarge : FetchResult
+        data class Error(val failure: Throwable) : FetchResult
+    }
+
+    private suspend fun fetch(url: String): FetchResult {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "rikkahub-agent/skill-importer")
             .header("Accept", "text/markdown, text/plain, application/json, */*")
             .build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw RuntimeException("HTTP ${resp.code}")
-            }
-            return resp.body.string()
+        val call = client.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(FetchResult.Error(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                FetchResult.HttpError(resp.code)
+                            } else {
+                                val source = resp.body.source()
+                                if (source.request(MAX_BODY_BYTES + 1L)) {
+                                    FetchResult.TooLarge
+                                } else {
+                                    FetchResult.Body(source.readByteArray().toString(Charsets.UTF_8))
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        FetchResult.Error(t)
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
         }
     }
 
@@ -307,9 +390,39 @@ class SkillUrlImporter(
         if (scheme != "http" && scheme != "https") {
             return "unsupported_url_scheme" to "only http(s) URLs are accepted, got '$scheme'"
         }
-        val host = uri.host ?: return "invalid_url" to "missing host"
-        if (isLoopback(host)) return "loopback_host_rejected" to "loopback / non-routable hosts are not allowed for skill imports"
-        return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: extractRawHost(url)
+        if (host.isNullOrBlank()) return "invalid_url" to "missing host"
+        // Canonical/ambiguous numeric literals are checked before anything resolves the host:
+        // Java's URI parser returns a null host for short forms like `127.1`, so use the raw
+        // authority host extracted above.
+        if (McpUrlGuard.isAmbiguousHostLiteral(host.removeSurrounding("[", "]").trimEnd('.'))) {
+            return "ambiguous_host" to "Ambiguous IP literal ($host) is not accepted"
+        }
+        if (isLoopback(host)) {
+            return "loopback_host_rejected" to "loopback / non-routable hosts are not allowed for skill imports"
+        }
+        // Run the shared guard in interactive mode so private/metadata addresses keep their
+        // `blocked_private_address` code.
+        return when (val guard = McpUrlGuard.check(url, headless = false)) {
+            McpUrlGuard.Result.Ok -> null
+            is McpUrlGuard.Result.Reject -> guard.error to guard.detail
+        }
+    }
+
+    /** Extract the raw authority host, preserving non-canonical numeric forms URI.host drops. */
+    private fun extractRawHost(url: String): String? {
+        val schemeEnd = url.indexOf("://").takeIf { it >= 0 } ?: return null
+        val authority = url.substring(schemeEnd + 3)
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+        if (authority.isBlank()) return null
+        if (authority.startsWith('[')) {
+            val end = authority.indexOf(']')
+            return if (end > 1) authority.substring(0, end + 1) else null
+        }
+        return authority.substringBefore(':').takeIf { it.isNotBlank() }
     }
 
     /** Public for testability. */
@@ -343,8 +456,11 @@ class SkillUrlImporter(
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
+            .followSslRedirects(true)
             .build()
+            .withEgressGuard(allowPrivate = false, allowLoopback = false)
             .also { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) }
     }
 }

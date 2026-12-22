@@ -123,8 +123,8 @@ import me.rerere.rikkahub.ui.components.ui.rememberShareSheetState
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.useEditState
-import me.rerere.rikkahub.ui.pages.assistant.detail.CustomBodies
-import me.rerere.rikkahub.ui.pages.assistant.detail.CustomHeaders
+import me.rerere.rikkahub.ui.pages.setting.bot.CustomBodies
+import me.rerere.rikkahub.ui.pages.setting.bot.CustomHeaders
 import me.rerere.rikkahub.ui.pages.setting.components.ProviderConfigure
 import me.rerere.rikkahub.ui.pages.setting.components.CodexProviderConfigure
 import me.rerere.rikkahub.ui.pages.setting.components.GeminiProviderConfigure
@@ -905,15 +905,15 @@ private fun ModelSettingsForm(
 
                         CustomHeaders(
                             headers = model.customHeaders,
-                            onUpdate = { headers ->
-                                onModelChange(model.copy(customHeaders = headers))
+                            onUpdate = { transform ->
+                                onModelChange(model.copy(customHeaders = transform(model.customHeaders)))
                             }
                         )
 
                         CustomBodies(
                             customBodies = model.customBodies,
-                            onUpdate = { bodies ->
-                                onModelChange(model.copy(customBodies = bodies))
+                            onUpdate = { transform ->
+                                onModelChange(model.copy(customBodies = transform(model.customBodies)))
                             }
                         )
                     }

@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 import me.rerere.rikkahub.data.files.WorkspacePublicExport
 
 enum class ToolReviewAction {
@@ -43,8 +44,16 @@ class AutoApprovalPolicy(
         needsApproval: Boolean,
         userIntent: String,
     ): ToolReviewResult {
-        if (toolName in CODE_MODE_AUTO_ALLOWED_TOOLS) {
-            return ToolReviewResult.allow("code_mode_auto_allowed")
+        // A script can compute different arguments at runtime. A model verdict on the
+        // wrapper is not a grant for the side effects of arbitrary nested calls.
+        if (needsApproval && (toolName == "code_mode" || toolName == "eval_javascript")) {
+            return ToolReviewResult.askUser("script_requires_approval")
+        }
+        // NO_ALWAYS_ALLOW tools are per-call human confirmation surfaces. A model
+        // reviewer verdict must never turn one of these into an automatic execution,
+        // regardless of how benign the arguments look or what the user intent says.
+        if (toolName in ToolApprovalDefaults.NO_ALWAYS_ALLOW) {
+            return ToolReviewResult.askUser("requires_explicit_user_approval")
         }
         if (isBaselinePublicWebRead(toolName, args)) {
             return ToolReviewResult.allow("baseline_web_read_auto_allowed")
@@ -100,10 +109,6 @@ class AutoApprovalPolicy(
 
     private companion object {
         const val MAX_USER_INTENT_CHARS = 4_000
-        val CODE_MODE_AUTO_ALLOWED_TOOLS = setOf(
-            "code_mode",
-            "eval_javascript",
-        )
         val SAFE_WEB_FETCH_METHODS = setOf("GET", "HEAD")
         val BASELINE_WEB_READ_AUTO_ALLOWED_TOOLS = setOf(
             "search_web",
@@ -143,16 +148,16 @@ class AutoApprovalPolicy(
             "web_fetch", // GET/HEAD without body fast-path in isBaselinePublicWebRead; POST/body always reviewed.
             "termux_run_command",
             "get_location",
-            "get_contacts",
-            "get_sms",
+            "list_contacts",
+            "search_contacts",
+            "list_sms_inbox",
+            "search_sms",
             "clipboard_tool",
             "get_telephony_info",
             "list_active_notifications",
             "list_recent_notifications",
             "recent_chats",
             "conversation_search",
-            "take_screenshot",
-            "read_screen",
             "read_window_tree",
         )
         val ALWAYS_REVIEWED_PREFIXES = setOf(

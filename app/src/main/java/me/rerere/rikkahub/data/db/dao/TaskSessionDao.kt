@@ -48,7 +48,7 @@ interface TaskSessionDao {
         "UPDATE task_sessions SET status = 'failed', summary = :reason, pending_request_json = NULL, " +
             "updated_at_ms = :nowMs, finished_at_ms = :nowMs " +
             "WHERE session_kind = 'task' AND status IN ('queued', 'running', 'awaiting_user', 'awaiting_approval') " +
-            "AND created_at_ms < :createdBeforeMs"
+            "AND created_at_ms < :createdBeforeMs AND updated_at_ms < :createdBeforeMs"
     )
     suspend fun markStaleActiveTasksInterrupted(
         reason: String,
@@ -67,6 +67,24 @@ interface TaskSessionDao {
 
     @Query("UPDATE task_sessions SET granted_packs_json = :grantedPacksJson, updated_at_ms = :updatedAtMs WHERE conversation_id = :conversationId")
     suspend fun updateGrantedPacks(conversationId: String, grantedPacksJson: String, updatedAtMs: Long)
+
+    @Query(
+        "UPDATE task_sessions SET granted_packs_json = :grantedPacksJson, " +
+            "one_time_packs_json = :oneTimePacksJson, updated_at_ms = :updatedAtMs " +
+            "WHERE conversation_id = :conversationId"
+    )
+    suspend fun updatePackGrants(
+        conversationId: String,
+        grantedPacksJson: String,
+        oneTimePacksJson: String,
+        updatedAtMs: Long,
+    )
+
+    @Query(
+        "SELECT * FROM task_sessions WHERE session_kind = 'task' " +
+            "AND status IN ('awaiting_user', 'awaiting_approval') ORDER BY updated_at_ms DESC"
+    )
+    suspend fun listAwaitingTasks(): List<TaskSessionEntity>
 
     @Query("UPDATE task_sessions SET trip_count = :tripCount, tokens_in = :tokensIn, tokens_out = :tokensOut, updated_at_ms = :updatedAtMs WHERE conversation_id = :conversationId")
     suspend fun updateProgress(conversationId: String, tripCount: Int, tokensIn: Long, tokensOut: Long, updatedAtMs: Long)

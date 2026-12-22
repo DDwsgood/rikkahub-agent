@@ -17,12 +17,17 @@ import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import me.rerere.rikkahub.data.bot.TaskExecutionRegistry
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
@@ -33,6 +38,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.CronJobWakeActivity
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.awaitBackgroundStartupReady
 import me.rerere.rikkahub.data.agentrun.AgentRunKind
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
@@ -47,8 +53,11 @@ import me.rerere.rikkahub.data.bot.TaskPresentationMode
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskSessionStatus
 import me.rerere.rikkahub.data.bot.TaskTriggerSource
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findAssistantById
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.db.entity.ScheduledJobRunEntity
 import me.rerere.rikkahub.data.model.Conversation
@@ -95,6 +104,155 @@ internal suspend fun awaitLlmTurn(turn: SendMessageTurn): SendMessageResult {
             }
         }
     }
+}
+
+/** Outcome of awaiting a Cron LLM turn with a paused-only approval budget. */
+internal sealed interface CronTurnWaitOutcome {
+    data class Completed(
+        val result: SendMessageResult,
+        /** Cumulative paused time already charged against the approval budget. */
+        val pausedUsedMs: Long,
+    ) : CronTurnWaitOutcome
+
+    data class ApprovalTimedOut(
+        val pausedUsedMs: Long,
+    ) : CronTurnWaitOutcome
+}
+
+/**
+ * Awaits [turn]'s result while charging ONLY time spent paused on a pending clarification,
+ * capability request, or tool approval escalation against [approvalTimeoutMs]. Active generation
+ * never consumes the budget, while a tool that suspends inside the generation job awaiting
+ * `TaskEscalationCoordinator` (result never completes, job stays active) still times out
+ * fail-closed. The caller is responsible for cancelling [turn] and writing the terminal state
+ * when [CronTurnWaitOutcome.ApprovalTimedOut] is returned.
+ */
+internal suspend fun awaitCronTurnResultWithPausedTimeout(
+    turn: SendMessageTurn,
+    isPausedFlow: Flow<Boolean>,
+    approvalTimeoutMs: Long,
+    nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+): CronTurnWaitOutcome {
+    if (approvalTimeoutMs <= 0L) return CronTurnWaitOutcome.ApprovalTimedOut(0L)
+    if (turn.result.isCompleted) {
+        return CronTurnWaitOutcome.Completed(turn.result.await(), 0L)
+    }
+    return coroutineScope {
+        val resultDone = MutableStateFlow(false)
+        val states = MutableStateFlow<Pair<Boolean, Boolean>?>(null) // paused to completed
+        val resultWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            turn.result.join()
+            resultDone.value = true
+        }
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            combine(isPausedFlow, resultDone) { paused, done -> paused to done }
+                .collect { states.value = it }
+        }
+        try {
+            var usedPausedMs = 0L
+            var pausedAtMs: Long? = null
+            while (true) {
+                val (paused, done) = states.first { it != null }!!
+                if (done) {
+                    pausedAtMs?.let { startedAt ->
+                        usedPausedMs += (nowMs() - startedAt).coerceAtLeast(0L)
+                        pausedAtMs = null
+                    }
+                    return@coroutineScope CronTurnWaitOutcome.Completed(turn.result.await(), usedPausedMs)
+                }
+                if (paused) {
+                    if (pausedAtMs == null) pausedAtMs = nowMs()
+                    val elapsedPausedMs = (nowMs() - pausedAtMs!!).coerceAtLeast(0L)
+                    val remaining = approvalTimeoutMs - usedPausedMs - elapsedPausedMs
+                    if (remaining <= 0L) {
+                        val total = (usedPausedMs + elapsedPausedMs).coerceAtLeast(0L)
+                        return@coroutineScope CronTurnWaitOutcome.ApprovalTimedOut(total)
+                    }
+                    val next = withTimeoutOrNull(remaining) {
+                        states.first { it != null && (it.second || !it.first) }
+                    }
+                    if (next == null) {
+                        if (states.value?.second == true) {
+                            val elapsed = (nowMs() - pausedAtMs!!).coerceAtLeast(0L)
+                            val total = (usedPausedMs + elapsed).coerceAtLeast(0L)
+                            return@coroutineScope CronTurnWaitOutcome.Completed(turn.result.await(), total)
+                        }
+                        if (states.value?.first == true) {
+                            val elapsed = (nowMs() - pausedAtMs!!).coerceAtLeast(0L)
+                            val total = (usedPausedMs + elapsed).coerceAtLeast(0L)
+                            return@coroutineScope CronTurnWaitOutcome.ApprovalTimedOut(total)
+                        }
+                    }
+                } else {
+                    pausedAtMs?.let { startedAt ->
+                        usedPausedMs += (nowMs() - startedAt).coerceAtLeast(0L)
+                        pausedAtMs = null
+                    }
+                    // Active generation: wake on completion or a newly pending escalation.
+                    states.first { it != null && (it.second || it.first) }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            CronTurnWaitOutcome.ApprovalTimedOut(usedPausedMs)
+        } finally {
+            collector.cancel()
+            resultWatcher.cancel()
+        }
+    }
+}
+
+/**
+ * Fail-closed Cron approval-timeout finalization shared by the in-generation escalation timeout
+ * and the post-turn approval idle timeout. Runs under [NonCancellable] so cancellation of the
+ * worker cannot leave the turn/job/escalation or TaskSession half-finalized. Callers must invoke
+ * this exactly once and return immediately afterwards so no duplicate terminal state is written.
+ */
+internal suspend fun finalizeCronApprovalTimeout(
+    conversationId: Uuid,
+    turnJob: Job?,
+    errorMessage: String,
+    cancelAllForTask: (Uuid, String) -> Unit,
+    stopGeneration: suspend (Uuid) -> Unit,
+    markTaskFailed: suspend (Uuid, String) -> Unit,
+    notifyTaskStateChanged: (Uuid) -> Unit,
+) {
+    withContext(NonCancellable) {
+        cancelAllForTask(conversationId, "approval_timeout")
+        runCatching { stopGeneration(conversationId) }
+        if (turnJob != null) {
+            runCatching {
+                turnJob.cancel(CancellationException("Cron approval timeout"))
+                turnJob.join()
+            }
+        }
+        runCatching { markTaskFailed(conversationId, errorMessage) }
+        notifyTaskStateChanged(conversationId)
+    }
+}
+
+/**
+ * Resolves the assistant a scheduled job executes as. In Bot mode every job runs as the Main
+ * Bot regardless of the legacy `assistantId` column (migrated rows are also rewritten to
+ * DEFAULT_ASSISTANT_ID, but the runtime pin protects restored/old backups too). Pre-migration
+ * installs keep the legacy per-job assistant.
+ */
+internal fun resolveScheduledJobAssistantId(
+    job: ScheduledJobEntity,
+    settings: Settings?,
+): Uuid? {
+    if (settings?.botModeMigrated == true) return DEFAULT_ASSISTANT_ID
+    return runCatching { Uuid.parse(job.assistantId) }.getOrNull()
+}
+
+internal fun resolveScheduledJobAssistant(
+    job: ScheduledJobEntity,
+    settings: Settings,
+): Assistant? {
+    if (settings.botModeMigrated) {
+        return settings.findAssistantById(DEFAULT_ASSISTANT_ID) ?: settings.assistants.firstOrNull()
+    }
+    val id = runCatching { Uuid.parse(job.assistantId) }.getOrNull() ?: return null
+    return settings.findAssistantById(id)
 }
 
 /**
@@ -179,6 +337,17 @@ internal enum class ConcurrentSkipDecision { SUCCESS, RETRY }
 internal fun decideConcurrentSkip(isManual: Boolean): ConcurrentSkipDecision =
     if (isManual) ConcurrentSkipDecision.SUCCESS else ConcurrentSkipDecision.RETRY
 
+/** Best-effort terminal write for a Cron worker's agent_runs ledger row on cancellation. */
+internal suspend fun markCronLedgerTerminal(
+    agentRunRepo: AgentRunRepository,
+    ledgerId: String?,
+    status: AgentRunStatus,
+    errorMessage: String? = null,
+) {
+    ledgerId ?: return
+    runCatching { agentRunRepo.markTerminal(ledgerId, status, errorMessage) }
+}
+
 /**
  * Tracks which jobs currently have a worker actively running. Prevents two
  * concurrent fires from racing on the same job — the second one writes a
@@ -223,8 +392,10 @@ object ActiveCronRunRegistry {
 
     fun cancel(taskId: Uuid): Boolean {
         val handle = active.remove(taskId) ?: return false
+        // Cancel the run first: once the turn or approval is torn down, a run that is still
+        // active would report that as its own failure.
+        handle.job?.cancel(RunStoppedByUserException())
         runCatching { handle.onCancel() }
-        handle.job?.cancel(CancellationException("Cron task cancelled by user"))
         return true
     }
 }
@@ -288,6 +459,12 @@ internal fun buildCronTaskSession(
     updatedAtMs = nowMs,
 )
 
+internal const val OUTCOME_CANCELLED = "cancelled"
+
+/** Outcomes the user asked for; they are neither a success nor worth a failure alert. */
+internal fun isIntentionalNonRun(outcome: String): Boolean =
+    outcome == "skipped" || outcome == OUTCOME_CANCELLED
+
 class CronJobWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -308,6 +485,7 @@ class CronJobWorker(
     private val agentRunRepo: AgentRunRepository by inject()
     private val diagnosticsStore: ScheduleRunDiagnosticsStore by inject()
     private val deliveryPrefs: me.rerere.rikkahub.data.preferences.ScheduleDeliveryPreferences by inject()
+    private val telegramPreferences: me.rerere.rikkahub.data.telegram.TelegramBotPreferences by inject()
 
     /** Required for expedited exact-alarm work on Android 11 and lower. */
     override suspend fun getForegroundInfo(): ForegroundInfo {
@@ -323,6 +501,13 @@ class CronJobWorker(
 
     override suspend fun doWork(): Result {
         val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
+        // Never read/execute scheduled-job business data until restore/recovery/migration/orphan
+        // sweep has finished (AppStartupGate). Otherwise a startup-window run could create a
+        // [Scheduled] headless conversation before the orphan sweep and get swept while active.
+        if (!awaitBackgroundStartupReady()) {
+            Log.w(TAG, "doWork: app startup not ready for $jobId; retrying")
+            return Result.retry()
+        }
         val isManual = inputData.getBoolean(KEY_MANUAL, false)
         val isBackup = inputData.getBoolean(KEY_IS_BACKUP, false)
         val requestedSlotMs = inputData.getLong(KEY_SCHEDULED_AT_MS, Long.MIN_VALUE)
@@ -378,6 +563,8 @@ class CronJobWorker(
         var recoverOutboxAfterCancellation = false
         var jobMode: String? = inputData.getString(KEY_JOB_MODE)
         var jobName: String? = inputData.getString(KEY_JOB_NAME)
+        var executedOutcome: String? = null
+        var executedErrorMessage: String? = null
         var slotMs: Long = requestedSlotMs ?: nowMs
         var foregroundResult = "skipped"
         var foregroundAtMs: Long? = null
@@ -469,7 +656,7 @@ class CronJobWorker(
             }
 
             // the optimistic row is NEVER stamped 'success' — an unfinished run must
-            // not count towards countSuccessful()/max_runs. Terminal state is written on
+            // not count towards runsSoFar/max_runs. Terminal state is written on
             // completion (or by the crash handler below / the boot stranded-row sweep).
             runRepo.insert(ScheduledJobRunEntity(
                 id = runRowId,
@@ -536,15 +723,23 @@ class CronJobWorker(
             }
 
             var directStepSummaries: List<String> = emptyList()
-            val (outcome, errorMessage, convIdMaybe) = when (job.mode) {
-                "llm"    -> runLlm(job, ledgerId)
-                "direct" -> {
-                    val (o, e, summaries) = runDirectWithSummaries(job, ledgerId)
-                    directStepSummaries = summaries
-                    Triple(o, e, null)
+            // Stopping one run must not stop the schedule: it ends here as a normal terminal
+            // outcome, so completeNaturalRun below still arms the next slot.
+            val (outcome, errorMessage, convIdMaybe) = runStoppableByUser(
+                onStopped = { Triple(OUTCOME_CANCELLED, "cancelled_by_user", null) },
+            ) {
+                when (job.mode) {
+                    "llm"    -> runLlm(job, ledgerId)
+                    "direct" -> {
+                        val (o, e, summaries) = runDirectWithSummaries(job, ledgerId)
+                        directStepSummaries = summaries
+                        Triple(o, e, null)
+                    }
+                    else     -> Triple("failed", "unknown_mode:${job.mode}", null)
                 }
-                else     -> Triple("failed", "unknown_mode:${job.mode}", null)
             }
+            executedOutcome = outcome
+            executedErrorMessage = errorMessage
             val finishedAtMs = System.currentTimeMillis()
             val executionDurationMs = (android.os.SystemClock.elapsedRealtime() - workerStartElapsedMs).coerceAtLeast(0L)
             val expectedConversationId = convIdMaybe?.toString()
@@ -565,7 +760,7 @@ class CronJobWorker(
                     val cfg = deliveryPrefs.current()
                     val isMemoryCurationJob = jobId == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
                     val isSuccess = outcome == "success"
-                    val isSkipped = outcome == "skipped"
+                    val isSkipped = isIntentionalNonRun(outcome)
                     // Never send private memory curation summaries to external webhooks, and never
                     // emit failure webhooks for an intentional skip (e.g. user disabled memory).
                     val wantsWebhook = !isMemoryCurationJob &&
@@ -613,7 +808,7 @@ class CronJobWorker(
             // Keep the Room commit, its in-memory acknowledgement, and outbox promotion
             // together so coroutine cancellation cannot interrupt the acknowledgement.
             val committedRun = withContext(NonCancellable) {
-                val updatedRows = runRepo.update(ScheduledJobRunEntity(
+                val updatedRows = runRepo.updateCountingSuccess(ScheduledJobRunEntity(
                     id = runRowId,
                     jobId = jobId,
                     mode = job.mode,
@@ -623,7 +818,7 @@ class CronJobWorker(
                     outcome = outcome,
                     conversationId = expectedConversationId,
                     errorMessage = expectedErrorMessage,
-                ))
+                ), isManual = isManual)
                 if (updatedRows != 1) {
                     // The row may have been removed by task deletion while this worker ran.
                     pendingWebhook?.let { entry ->
@@ -663,7 +858,7 @@ class CronJobWorker(
             ledgerId?.let { id ->
                 val ledgerStatus = when (outcome) {
                     "success" -> AgentRunStatus.succeeded
-                    "skipped" -> AgentRunStatus.cancelled
+                    "skipped", OUTCOME_CANCELLED -> AgentRunStatus.cancelled
                     else -> AgentRunStatus.failed
                 }
                 agentRunRepo.markTerminal(
@@ -680,8 +875,8 @@ class CronJobWorker(
             // coroutine. Furthermore, completion diagnostics are written BEFORE ScheduleWebhookWorker
             // is enqueued so a fast delivery can never race ahead and get overwritten to `queued`.
             val deliveryParts = mutableListOf<String>()
-            if (outcome != "success" && outcome != "skipped") {
-                postFailureNotification(job.name, "$outcome: ${errorMessage.orEmpty()}")
+            if (outcome != "success" && !isIntentionalNonRun(outcome)) {
+                postFailureNotification(job.name, "$outcome: ${errorMessage.orEmpty()}", job.id)
                 deliveryParts += "local_failure_notif"
             }
             if (pendingWebhook != null) {
@@ -751,9 +946,8 @@ class CronJobWorker(
                 // cancels this worker right here via ExistingWorkPolicy.REPLACE, every terminal
                 // artifact (outbox, Room row, ledger, failure notif, trace, Webhook work) is durable.
                 if (!isManual) {
-                    val successCount = runRepo.countSuccessful(job.id)
                     scheduler.completeNaturalRun(
-                        jobId, nowMs, successCount,
+                        jobId, nowMs,
                         skipBackupSlotMs = if (isBackup) scheduledAtMs else null,
                     )
                 }
@@ -765,9 +959,38 @@ class CronJobWorker(
             // A cancelled suspend call is not proof that Room did not commit. Leave STAGED
             // intact so reconciliation can inspect the actual row; COMMITTED can be enqueued.
             recoverOutboxAfterCancellation = stagedWebhookDeliveryId != null
-            if (!runRowTerminal) {
-                withContext(NonCancellable) {
-                    val cancelledAtMs = System.currentTimeMillis()
+            withContext(NonCancellable) {
+                val cancelledAtMs = System.currentTimeMillis()
+                val ledgerStatus = when (executedOutcome) {
+                    "success" -> AgentRunStatus.succeeded
+                    "skipped", OUTCOME_CANCELLED -> AgentRunStatus.cancelled
+                    null -> AgentRunStatus.cancelled
+                    else -> AgentRunStatus.failed
+                }
+                val ledgerError = when (executedOutcome) {
+                    null -> "worker_cancelled"
+                    "success", "skipped" -> null
+                    else -> "$executedOutcome: ${executedErrorMessage.orEmpty()}"
+                }
+                markCronLedgerTerminal(agentRunRepo, ledgerId, ledgerStatus, ledgerError)
+                if (!runRowTerminal) {
+                    if (runRowInserted) {
+                        runCatching {
+                            runRepo.update(
+                                ScheduledJobRunEntity(
+                                    id = runRowId,
+                                    jobId = jobId,
+                                    mode = jobMode ?: "?",
+                                    scheduledAtMs = slotMs,
+                                    startedAtMs = nowMs,
+                                    finishedAtMs = cancelledAtMs,
+                                    outcome = OUTCOME_CANCELLED,
+                                    conversationId = null,
+                                    errorMessage = "worker_cancelled",
+                                )
+                            )
+                        }.onFailure { Log.w(TAG, "doWork: failed to record cancelled row for $jobId", it) }
+                    }
                     runCatching {
                         diagnosticsStore.record(
                             ScheduleRunTrace(
@@ -783,7 +1006,7 @@ class CronJobWorker(
                                 foregroundAtMs = foregroundAtMs,
                                 finishedAtMs = cancelledAtMs,
                                 executionDurationMs = (android.os.SystemClock.elapsedRealtime() - workerStartElapsedMs).coerceAtLeast(0L),
-                                outcome = "cancelled",
+                                outcome = OUTCOME_CANCELLED,
                                 deliveryResult = "worker_cancelled",
                             )
                         )
@@ -867,15 +1090,15 @@ class CronJobWorker(
                 postFailureNotification(
                     jobName ?: jobId,
                     "worker crashed: ${t::class.simpleName}: ${t.message.orEmpty()}",
+                    jobId,
                 )
             }
-            val successCount = runCatching { runRepo.countSuccessful(jobId) }.getOrDefault(0)
             // A manual fire is bonus — its crash must not bump lastRunAtMs/runsSoFar or
             // touch the regular schedule (spec Decision 13). Only natural fires reschedule.
             if (!isManual) {
                 return try {
                     scheduler.completeNaturalRun(
-                        jobId, System.currentTimeMillis(), successCount,
+                        jobId, System.currentTimeMillis(),
                         skipBackupSlotMs = if (isBackup) slotMs else null,
                     )
                     Result.success()
@@ -899,31 +1122,21 @@ class CronJobWorker(
     /**
      * Checks whether a job has expired before executing.
      *
-     * For max_runs we count actual 'success' rows in the DB rather than trusting
-     * job.runsSoFar — this makes max_runs immune to the replay race where the process is
-     * killed after the run row is inserted (outcome='running') but before repo.update()
-     * persists runsSoFar+1. On replay, countSuccessful() sees the success row only if the
-     * run actually completed — an in-flight 'running' row is never counted.
+     * runsSoFar is committed together with the successful run row, so it is already up to date
+     * when the process was killed before the schedule advanced.
      */
-    private suspend fun boundsExpired(job: ScheduledJobEntity, nowMs: Long): Boolean {
-        if (job.endAtUnixMs != null && nowMs > job.endAtUnixMs) return true
-        if (job.maxRuns != null) {
-            val successCount = runRepo.countSuccessful(job.id)
-            if (successCount >= job.maxRuns) return true
-        }
-        return false
-    }
+    private fun boundsExpired(job: ScheduledJobEntity, nowMs: Long): Boolean =
+        (job.endAtUnixMs != null && nowMs > job.endAtUnixMs) || CronJobScheduler.isMaxRunsReached(job)
 
     private suspend fun runLlm(
         job: ScheduledJobEntity,
         ledgerId: String? = null,
     ): Triple<String, String?, Uuid?> {
         val prompt = job.prompt ?: return Triple("failed", "missing_prompt_for_llm_mode", null)
-        val assistantUuid = runCatching { Uuid.parse(job.assistantId) }.getOrNull()
-            ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", null)
-
         val loadedSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
-        val jobAssistant = loadedSettings?.findAssistantById(assistantUuid)
+        val assistantUuid = resolveScheduledJobAssistantId(job, loadedSettings)
+            ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", null)
+        val jobAssistant = loadedSettings?.let { resolveScheduledJobAssistant(job, it) }
         val isMemoryCuration = job.id == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
         if (isMemoryCuration && (loadedSettings == null || jobAssistant == null || !jobAssistant.enableMemory)) {
             // Fail closed BEFORE creating any Conversation or TaskSession when memory is disabled
@@ -943,14 +1156,15 @@ class CronJobWorker(
         ).copy(title = "[Scheduled] ${job.name}")
         conversationRepo.insertConversation(conv)
 
-        // P0-03: Derive conservative packs from the job's own assistant config intersected with global
-        // settings — NEVER silently widen legacy scheduled jobs to all enabledCapabilityPacks.
-        val conservativePacks = if (loadedSettings != null && jobAssistant != null) {
-            CapabilityPackCatalog.migrateLegacyLocalTools(jobAssistant.localTools) intersect
-                loadedSettings.enabledCapabilityPacks
-        } else {
-            setOf(CapabilityPack.WORKSPACE) intersect (loadedSettings?.enabledCapabilityPacks ?: emptySet())
+        // In Bot mode the global capability packs are the single authorization layer for all
+        // scheduled LLM runs (legacy per-assistant localTools are retired UI and must not
+        // silently strip user-enabled high-risk packs from migrated jobs).
+        val conservativePacks = when {
+            loadedSettings == null || jobAssistant == null || isMemoryCuration -> emptySet()
+            loadedSettings.botModeMigrated -> loadedSettings.enabledCapabilityPacks
+            else -> CapabilityPackCatalog.migrateLegacyLocalTools(jobAssistant.localTools) intersect loadedSettings.enabledCapabilityPacks
         }
+        val telegramChatId = resolveCronTelegramChatId()
         val now = System.currentTimeMillis()
         val runningSession = buildCronTaskSession(
             conversationId = conv.id,
@@ -966,24 +1180,18 @@ class CronJobWorker(
             .onFailure { Log.w(TAG, "runLlm: failed to insert running TaskSession for ${job.id}", it) }
 
         chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
-        // P1-09: Respect user permission mode for scheduled runs. In MANUAL mode, require real
-        // per-tool approval (markBrowserHeadless + pause-aware approval wait) instead of blindly
-        // auto-approving. In AUTO_REVIEW / FULL_ACCESS, unattended schedules stay pre-authorized
-        // within their conservative capability pack scope.
-        val isManualMode = runCatching {
-            toolApprovalPreferences.currentPermissionMode() ==
-                me.rerere.rikkahub.data.preferences.ChatPermissionMode.MANUAL
-        }.getOrDefault(true)
         if (isMemoryCuration) {
             me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.register(conv.id)
             HeadlessConversations.mark(conv.id)
-        } else if (isManualMode) {
-            HeadlessConversations.markBrowserHeadless(conv.id)
         } else {
-            HeadlessConversations.mark(conv.id)
+            // Browser routing must not implicitly grant all nested calls in AUTO_REVIEW.
+            HeadlessConversations.markBrowserHeadless(conv.id)
         }
         var activeTurnJob: Job? = null
-        taskSessionEngine.registerExternalSession(runningSession)
+        taskSessionEngine.registerExternalSession(
+            runningSession,
+            globalEnabledPacks = loadedSettings?.enabledCapabilityPacks ?: emptySet(),
+        )
         TaskExecutionRegistry.registerTaskLimits(conv.id, runningSession.maxTrips) { _, _, _ -> }
         ActiveCronRunRegistry.register(
             taskId = conv.id,
@@ -993,20 +1201,60 @@ class CronJobWorker(
                 activeTurnJob?.cancel(CancellationException("Cron task cancelled by user"))
             },
         )
+        // Pin the session for the entire run (approval wait + resumed generation) so the
+        // 5s idle reaper cannot evict it mid-turn.
+        chatService.addConversationReference(conv.id)
         try {
             val turn = chatService.startMessageTurn(
                 conversationId = conv.id,
                 content = listOf(UIMessagePart.Text(prompt)),
                 origin = ChatService.TurnOrigin.CRON,
+                telegramChatId = telegramChatId,
             )
             activeTurnJob = turn.job
-            val result = awaitLlmTurn(turn)
-            // AUTO_REVIEW / MANUAL can pause on approval. Wait until generation and all pending
-            // approvals finish naturally without an artificial total-duration timeout.
-            me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdle(
-                generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
+            val approvalTimeoutErrMsg =
+                "approval_timeout: pending approval was not resolved within ${CRON_APPROVAL_TOTAL_TIMEOUT_MS / 1000}s"
+            // Monitor the ENTIRE LLM turn: clarification/capability tools suspend inside the
+            // GenerationLoop execute block, keeping the generation job active and the result
+            // handle incomplete forever unless the paused-time budget is enforced here.
+            val turnOutcome = awaitCronTurnResultWithPausedTimeout(
+                turn = turn,
                 isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
+                approvalTimeoutMs = CRON_APPROVAL_TOTAL_TIMEOUT_MS,
             )
+            if (turnOutcome is CronTurnWaitOutcome.ApprovalTimedOut) {
+                return finishCronApprovalTimeout(
+                    job = job,
+                    convId = conv.id,
+                    turnJob = turn.job,
+                    errMsg = approvalTimeoutErrMsg,
+                    telegramChatId = telegramChatId,
+                )
+            }
+            val result = awaitLlmTurn(turn)
+            // AUTO_REVIEW / MANUAL can pause on approval (the generation job exits while the
+            // resumed generation job takes over). Wait until generation and all pending
+            // approvals settle, carrying over the paused budget already consumed during the
+            // turn so the 30-minute cap is never double-counted or reset by the phase boundary.
+            val remainingApprovalMs = (
+                CRON_APPROVAL_TOTAL_TIMEOUT_MS -
+                    (turnOutcome as CronTurnWaitOutcome.Completed).pausedUsedMs
+                ).coerceAtLeast(0L)
+            val idle = remainingApprovalMs > 0L &&
+                me.rerere.rikkahub.data.bot.awaitGenerationAndApprovalsIdleWithApprovalTimeout(
+                    generationJobFlow = chatService.getGenerationJobStateFlow(conv.id),
+                    isPausedFlow = escalationCoordinator.isPausedFlow(conv.id),
+                    approvalTimeoutMs = remainingApprovalMs,
+                )
+            if (!idle) {
+                return finishCronApprovalTimeout(
+                    job = job,
+                    convId = conv.id,
+                    turnJob = turn.job,
+                    errMsg = approvalTimeoutErrMsg,
+                    telegramChatId = telegramChatId,
+                )
+            }
             TaskExecutionRegistry.consumeExecutionError(conv.id)?.let { error(it) }
             // P1-09: Consume structured `task_report` from TaskSessionEngine (avoiding memory leaks
             // AND honoring explicit `task_report(status="failed")` even when LLM generation itself succeeded).
@@ -1051,6 +1299,8 @@ class CronJobWorker(
                         jobName = job.name,
                         outcome = "success",
                         summary = conciseSummary,
+                        sourceTaskId = conv.id,
+                        telegramChatId = telegramChatId,
                     )
                 }
                 Triple("success", null, conv.id)
@@ -1063,6 +1313,8 @@ class CronJobWorker(
                     jobName = job.name,
                     outcome = "failed",
                     summary = errMsg,
+                    sourceTaskId = conv.id,
+                    telegramChatId = telegramChatId,
                 )
                 Triple("failed", errMsg, conv.id)
             }
@@ -1084,18 +1336,58 @@ class CronJobWorker(
                 jobName = job.name,
                 outcome = "failed",
                 summary = errMsg,
+                sourceTaskId = conv.id,
+                telegramChatId = telegramChatId,
             )
             return Triple("failed", errMsg, conv.id)
         } finally {
-            if (isMemoryCuration) {
-                me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.unregister(conv.id)
-                me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.consumeStats(conv.id)
+            try {
+                if (isMemoryCuration) {
+                    me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.unregister(conv.id)
+                    me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry.consumeStats(conv.id)
+                }
+                ActiveCronRunRegistry.unregister(conv.id)
+                taskSessionEngine.finishExternalSession(conv.id)
+                taskSessionEngine.consumeTaskReport(conv.id)
+                HeadlessConversations.unmark(conv.id)
+            } finally {
+                chatService.removeConversationReference(conv.id)
             }
-            ActiveCronRunRegistry.unregister(conv.id)
-            taskSessionEngine.finishExternalSession(conv.id)
-            taskSessionEngine.consumeTaskReport(conv.id)
-            HeadlessConversations.unmark(conv.id)
         }
+    }
+
+    /**
+     * Single fail-closed timeout finalizer for both phases of the Cron LLM turn. Cancels the
+     * suspended escalation/generation/turn job, marks the TaskSession FAILED in
+     * [NonCancellable], posts the briefing, and returns the failed Cron outcome. Callers return
+     * this value immediately so no later catch/finally can write a second terminal status.
+     */
+    private suspend fun finishCronApprovalTimeout(
+        job: ScheduledJobEntity,
+        convId: Uuid,
+        turnJob: Job?,
+        errMsg: String,
+        telegramChatId: Long?,
+    ): Triple<String, String?, Uuid?> {
+        finalizeCronApprovalTimeout(
+            conversationId = convId,
+            turnJob = turnJob,
+            errorMessage = errMsg,
+            cancelAllForTask = { id, reason -> escalationCoordinator.cancelAllForTask(id, reason) },
+            stopGeneration = { id -> chatService.stopGeneration(id) },
+            markTaskFailed = { id, message ->
+                taskSessionRepo.markFinished(id, TaskSessionStatus.FAILED, message)
+            },
+            notifyTaskStateChanged = { id -> taskSessionEngine.notifyTaskStateChanged(id) },
+        )
+        maybePostCronBriefingToMainBot(
+            jobName = job.name,
+            outcome = "failed",
+            summary = errMsg,
+            sourceTaskId = convId,
+            telegramChatId = telegramChatId,
+        )
+        return Triple("failed", errMsg, convId)
     }
 
     private suspend fun extractLlmAssistantReply(convId: Uuid): String = runCatching {
@@ -1115,42 +1407,48 @@ class CronJobWorker(
             .orEmpty()
     }.getOrDefault("")
 
+    private suspend fun resolveCronTelegramChatId(): Long? {
+        val cfg = runCatching { telegramPreferences.current() }.getOrNull() ?: return null
+        if (!cfg.isUsable || cfg.whitelist.isEmpty()) return null
+        return cfg.defaultChatId?.takeIf { it in cfg.whitelist } ?: cfg.whitelist.singleOrNull()
+    }
+
     private suspend fun maybePostCronBriefingToMainBot(
         jobName: String,
         outcome: String,
         summary: String,
+        sourceTaskId: Uuid? = null,
+        telegramChatId: Long? = null,
     ) {
         val settings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
         val proactiveOnly = settings?.cronProactiveBriefingOnly ?: true
         if (!shouldPostCronBriefingToMainBot(proactiveOnly, outcome, summary)) return
 
         runCatching {
-            val existing = conversationRepo.getConversationById(MAIN_BOT_CONVERSATION_ID) ?: return@runCatching
-            withTimeoutOrNull(10_000L) {
-                chatService.getGenerationJobStateFlow(MAIN_BOT_CONVERSATION_ID).first { it == null }
-                Unit
-            }
-            chatService.initializeConversation(MAIN_BOT_CONVERSATION_ID, updateGlobalAssistant = false)
-            val briefingText = formatCronMainBotBriefing(jobName, outcome, summary)
-            val briefingNode = UIMessage(
-                role = MessageRole.ASSISTANT,
-                parts = listOf(UIMessagePart.Text(briefingText)),
-            ).toMessageNode()
-            var updatedConversation: Conversation? = null
-            chatService.updateConversationState(MAIN_BOT_CONVERSATION_ID) { current ->
-                val base = if (current.messageNodes.isEmpty() && existing.messageNodes.isNotEmpty()) {
-                    existing
-                } else {
-                    current
-                }
-                val updated = base.copy(
-                    messageNodes = base.messageNodes + briefingNode,
-                    updateAt = Instant.now(),
+            if (!conversationRepo.existsConversationById(MAIN_BOT_CONVERSATION_ID)) {
+                conversationRepo.insertConversation(
+                    Conversation.ofId(
+                        id = MAIN_BOT_CONVERSATION_ID,
+                        assistantId = me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID,
+                        newConversation = false,
+                    ).copy(
+                        title = settings?.botName?.trim()?.ifBlank { null } ?: "Rikka Bot",
+                        isPinned = true,
+                    ),
+                    updateSearchIndex = false,
                 )
-                updatedConversation = updated
-                updated
             }
-            updatedConversation?.let { conversationRepo.updateConversation(it) }
+            val briefingText = formatCronMainBotBriefing(jobName, outcome, summary)
+            // Route via the same queue/turn pipeline as task events (never mutate messageNodes
+            // directly after a blind timeout). Preserves origin/routing metadata and emits the
+            // standard completion event so Telegram forwards only to explicitly allowed chats.
+            chatService.enqueueTaskEvent(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                text = briefingText,
+                origin = ChatService.TurnOrigin.CRON,
+                telegramChatId = telegramChatId ?: resolveCronTelegramChatId(),
+                sourceTaskId = sourceTaskId,
+            )
         }.onFailure { err ->
             Log.w(TAG, "maybePostCronBriefingToMainBot failed for $jobName", err)
         }
@@ -1164,44 +1462,63 @@ class CronJobWorker(
         val parsed = DirectModeActionRunner.parse(actionsJson).getOrElse {
             return Triple("failed", "actions_parse:${(it as? DirectModeActionRunner.ParseError)?.code ?: it.message}", emptyList())
         }
-        val assistantUuid = runCatching { Uuid.parse(job.assistantId) }.getOrNull()
-            ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", emptyList())
         val settings = settingsStore.awaitLoadedSettings()
-        val assistant = settings.findAssistantById(assistantUuid)
+        val assistantUuid = resolveScheduledJobAssistantId(job, settings)
+            ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", emptyList())
+        val assistant = resolveScheduledJobAssistant(job, settings)
             ?: return Triple("failed", "assistant_not_found", emptyList())
         // P1-11: Track direct-mode scheduled job runs in `task_sessions` too so they appear in the feed.
         val directTaskId = Uuid.random()
         runCatching {
-            taskSessionRepo.upsert(
-                buildCronTaskSession(
-                    conversationId = directTaskId,
-                    jobName = job.name,
-                    ledgerId = ledgerId,
-                    resolvedModelId = null,
-                    grantedPacks = emptySet(),
-                    nowMs = System.currentTimeMillis(),
-                )
+            conversationRepo.insertConversation(
+                Conversation.ofId(
+                    id = directTaskId,
+                    assistantId = assistantUuid,
+                    newConversation = true,
+                ).copy(title = "[Scheduled] ${job.name}"),
+                updateSearchIndex = false,
             )
+        }.onFailure { err ->
+            Log.w(TAG, "runDirect: failed to insert Conversation for ${job.id}", err)
         }
-        val tools = localTools.getTools(
-            assistant.localTools,
-            me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
-                callerAssistantId = assistantUuid.toString(),
-                callerConversationId = null,
-                callerWorkspaceId = assistant.workspaceId?.toString(),
-                isHeadless = true,
-            ),
+        val directTaskSession = buildCronTaskSession(
+            conversationId = directTaskId,
+            jobName = job.name,
+            ledgerId = ledgerId,
+            resolvedModelId = null,
+            grantedPacks = settings.enabledCapabilityPacks,
+            nowMs = System.currentTimeMillis(),
         )
-        ActiveCronRunRegistry.register(
-            taskId = directTaskId,
-            job = kotlinx.coroutines.currentCoroutineContext()[Job],
-        )
+        runCatching { taskSessionRepo.upsert(directTaskSession) }
+        taskSessionEngine.registerExternalSession(directTaskSession, settings.enabledCapabilityPacks)
         return try {
+            val tools = localTools.automationTools(
+                context = me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
+                    callerAssistantId = assistantUuid.toString(),
+                    callerConversationId = directTaskId.toString(),
+                    callerWorkspaceId = assistant.workspaceId?.toString(),
+                    isHeadless = true,
+                    isUnattended = true,
+                ),
+                intent = job.name,
+            )
+            ActiveCronRunRegistry.register(
+                taskId = directTaskId,
+                job = kotlinx.coroutines.currentCoroutineContext()[Job],
+            )
             val seq = directRunner.run(parsed, tools)
             val finalStatus = if (seq.finalOutcome == "success") TaskSessionStatus.SUCCEEDED else TaskSessionStatus.FAILED
-            val directSummary = (seq.stepSummaries.joinToString("\n").ifBlank { seq.errorMessage ?: "直接模式执行完成" }).take(1000)
+            val directSummary = (listOfNotNull(seq.errorMessage) + seq.stepSummaries)
+                .joinToString("\n").ifBlank { "直接模式执行完成" }.take(1000)
             runCatching { taskSessionRepo.markFinished(directTaskId, finalStatus, directSummary) }
             taskSessionEngine.notifyTaskStateChanged(directTaskId)
+            maybePostCronBriefingToMainBot(
+                jobName = job.name,
+                outcome = seq.finalOutcome,
+                summary = directSummary,
+                sourceTaskId = directTaskId,
+                telegramChatId = resolveCronTelegramChatId(),
+            )
             Triple(seq.finalOutcome, seq.errorMessage, seq.stepSummaries)
         } catch (c: CancellationException) {
             withContext(NonCancellable) {
@@ -1211,6 +1528,7 @@ class CronJobWorker(
             throw c
         } finally {
             ActiveCronRunRegistry.unregister(directTaskId)
+            taskSessionEngine.finishExternalSession(directTaskId)
             taskSessionEngine.notifyTaskStateChanged(directTaskId)
         }
     }
@@ -1284,11 +1602,11 @@ class CronJobWorker(
         return "Completed ($outcome)"
     }
 
-    private fun postFailureNotification(jobName: String, errorMessage: String) {
+    private fun postFailureNotification(jobName: String, errorMessage: String, jobKey: String = jobName) {
         val ctx = applicationContext
         ensureScheduledJobsHighChannel(ctx)
         val builder = NotificationCompat.Builder(ctx, SCHEDULED_JOBS_HIGH_CHANNEL_ID)
-            .setContentTitle("Scheduled job failed")
+            .setContentTitle(ctx.getString(R.string.scheduled_job_failure_notification_title))
             .setContentText("$jobName: $errorMessage")
             .setStyle(NotificationCompat.BigTextStyle().bigText("$jobName: $errorMessage"))
             .setSmallIcon(android.R.drawable.ic_dialog_info)
@@ -1298,7 +1616,19 @@ class CronJobWorker(
             .setVibrate(SCHEDULED_JOB_VIBRATE_PATTERN)
             .setAutoCancel(true)
         try {
-            NotificationManagerCompat.from(ctx).notify(jobName.hashCode(), builder.build())
+            val notificationId = failureNotificationIdFor(jobKey)
+            applicationContext.packageManager.getLaunchIntentForPackage(applicationContext.packageName)?.let { launch ->
+                launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                builder.setContentIntent(
+                    PendingIntent.getActivity(
+                        ctx,
+                        notificationId,
+                        launch,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                )
+            }
+            NotificationManagerCompat.from(ctx).notify(notificationId, builder.build())
         } catch (_: SecurityException) { /* POST_NOTIFICATIONS not granted — fine */ }
     }
 
@@ -1332,7 +1662,7 @@ class CronJobWorker(
             .setFullScreenIntent(wakePi, true)
             .setAutoCancel(true)
         try {
-            NotificationManagerCompat.from(ctx).notify(WAKE_NOTIFICATION_ID, builder.build())
+            NotificationManagerCompat.from(ctx).notify(wakeNotificationIdFor(jobName), builder.build())
         } catch (_: SecurityException) { /* POST_NOTIFICATIONS not granted — fine */ }
     }
 
@@ -1381,6 +1711,16 @@ class CronJobWorker(
             nextExecutionNotificationId.incrementAndGet()
         }
 
+    private fun failureNotificationIdFor(jobKey: String): Int =
+        failureNotificationIds.computeIfAbsent(jobKey) {
+            nextFailureNotificationId.incrementAndGet()
+        }
+
+    private fun wakeNotificationIdFor(jobKey: String): Int =
+        wakeNotificationIds.computeIfAbsent(jobKey) {
+            nextWakeNotificationId.incrementAndGet()
+        }
+
     companion object {
         const val KEY_JOB_ID = "cron_job_id"
         const val KEY_JOB_NAME = "cron_job_name"
@@ -1391,10 +1731,16 @@ class CronJobWorker(
         const val KEY_TRIGGER_SOURCE = "cron_job_trigger_source"
         const val KEY_IS_BACKUP = "cron_job_is_backup"
         const val CHANNEL_ID = "rikkahub_cron_jobs"
+        /** Total wait budget for MANUAL/AUTO_REVIEW approvals during an unattended Cron run. */
+        const val CRON_APPROVAL_TOTAL_TIMEOUT_MS = 30L * 60_000L
         private const val WAKE_NOTIFICATION_ID = Int.MAX_VALUE - 102
         private const val EXECUTION_CHANNEL_ID = "rikkahub_cron_execution"
         private const val FOREGROUND_NOTIFICATION_ID_PREFIX = 0x50000000
         private val executionNotificationIds = ConcurrentHashMap<String, Int>()
         private val nextExecutionNotificationId = AtomicInteger(FOREGROUND_NOTIFICATION_ID_PREFIX)
+        private val failureNotificationIds = ConcurrentHashMap<String, Int>()
+        private val nextFailureNotificationId = AtomicInteger(0x51000000)
+        private val wakeNotificationIds = ConcurrentHashMap<String, Int>()
+        private val nextWakeNotificationId = AtomicInteger(0x52000000)
     }
 }

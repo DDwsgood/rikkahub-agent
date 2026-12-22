@@ -21,6 +21,7 @@ import kotlin.coroutines.resume
 
 private const val TAG = "RikkaAccService"
 private const val GESTURE_TIMEOUT_MS = 5_000L
+private const val SCREENSHOT_TIMEOUT_MS = 5_000L
 private const val LOG_RING_SIZE = 50
 
 data class ActionLogEntry(
@@ -216,42 +217,61 @@ class RikkaAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return ScreenshotOutcome.Failure("api_too_low")
         }
-        return suspendCancellableCoroutine { cont ->
-            takeScreenshot(
-                displayId,
-                gestureExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(result: ScreenshotResult) {
-                        try {
-                            val bmp = try {
-                                Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                                    ?.copy(Bitmap.Config.ARGB_8888, false)
-                            } finally {
-                                result.hardwareBuffer.close()
+        val outcome = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    takeScreenshot(
+                        displayId,
+                        gestureExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(result: ScreenshotResult) {
+                                var bmp: Bitmap? = null
+                                try {
+                                    bmp = try {
+                                        Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                                            ?.copy(Bitmap.Config.ARGB_8888, false)
+                                    } finally {
+                                        result.hardwareBuffer.close()
+                                    }
+                                    val bitmap = bmp
+                                    if (bitmap == null) {
+                                        if (cont.isActive) cont.resume(ScreenshotOutcome.Failure("bitmap_decode_failed"))
+                                        return
+                                    }
+                                    // resume(onCancellation) closes the race with a
+                                    // cancellation/timeout arriving on another thread: if the
+                                    // continuation is already inactive the bitmap is recycled here.
+                                    cont.resume(ScreenshotOutcome.Success(bitmap)) { _, _, _ ->
+                                        bitmap.recycle()
+                                    }
+                                    bmp = null
+                                } catch (t: Throwable) {
+                                    runCatching { bmp?.recycle() }
+                                    if (cont.isActive) {
+                                        cont.resume(ScreenshotOutcome.Failure("exception:${t.message}"))
+                                    }
+                                }
                             }
-                            if (cont.isActive) {
-                                cont.resume(
-                                    if (bmp != null) ScreenshotOutcome.Success(bmp)
-                                    else ScreenshotOutcome.Failure("bitmap_decode_failed")
-                                )
-                            }
-                        } catch (t: Throwable) {
-                            if (cont.isActive) cont.resume(ScreenshotOutcome.Failure("exception:${t.message}"))
-                        }
-                    }
 
-                    override fun onFailure(errorCode: Int) {
-                        val reason = when (errorCode) {
-                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "rate_limited"
-                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no_access"
-                            ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal_error"
-                            else -> "error_code_$errorCode"
+                            override fun onFailure(errorCode: Int) {
+                                val reason = when (errorCode) {
+                                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "rate_limited"
+                                    ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no_access"
+                                    ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal_error"
+                                    else -> "error_code_$errorCode"
+                                }
+                                if (cont.isActive) cont.resume(ScreenshotOutcome.Failure(reason))
+                            }
                         }
-                        if (cont.isActive) cont.resume(ScreenshotOutcome.Failure(reason))
+                    )
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resume(ScreenshotOutcome.Failure("exception:${t.message}"))
                     }
                 }
-            )
+            }
         }
+        return outcome ?: ScreenshotOutcome.Failure("timeout")
     }
 
     sealed class ScreenshotOutcome {

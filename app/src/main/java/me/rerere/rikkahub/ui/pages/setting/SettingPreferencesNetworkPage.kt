@@ -120,23 +120,23 @@ internal fun SettingPreferencesNetworkContent(
 
     fun updateUserAgent(value: String) {
         userAgent = value
-        vm.updateSettings(
-            settings.copy(
-                networkSetting = settings.networkSetting.copy(userAgent = value),
+        vm.updateSettings { latest ->
+            latest.copy(
+                networkSetting = latest.networkSetting.copy(userAgent = value),
             )
-        )
+        }
     }
 
     fun saveProxy() {
-        vm.updateSettings(
-            settings.copy(
-                networkSetting = settings.networkSetting.copy(
+        vm.updateSettings { latest ->
+            latest.copy(
+                networkSetting = latest.networkSetting.copy(
                     proxyUrl = proxyUrlDraft,
                     proxyUsername = proxyUsernameDraft,
                     proxyPassword = proxyPasswordDraft,
                 ),
             )
-        )
+        }
     }
 
     fun resetProxy() {
@@ -152,12 +152,28 @@ internal fun SettingPreferencesNetworkContent(
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val testClient = httpClient.newBuilder()
+                    val builder = httpClient.newBuilder()
                         .proxy(proxy)
                         .connectTimeout(10, TimeUnit.SECONDS)
                         .readTimeout(10, TimeUnit.SECONDS)
                         .callTimeout(15, TimeUnit.SECONDS)
-                        .build()
+                    if (proxyUsername.isNotBlank() && proxy.type() == java.net.Proxy.Type.HTTP) {
+                        val credential = okhttp3.Credentials.basic(
+                            proxyUsername,
+                            proxyPassword,
+                            Charsets.UTF_8,
+                        )
+                        builder.proxyAuthenticator { _, response ->
+                            if (response.request.header("Proxy-Authorization") != null) {
+                                null
+                            } else {
+                                response.request.newBuilder()
+                                    .header("Proxy-Authorization", credential)
+                                    .build()
+                            }
+                        }
+                    }
+                    val testClient = builder.build()
                     testClient.newCall(
                         Request.Builder()
                             .url(PROXY_TEST_URL)
@@ -279,6 +295,11 @@ internal fun SettingPreferencesNetworkContent(
                     Text(stringResource(R.string.common_confirm))
                 }
             },
+            dismissButton = {
+                TextButton(onClick = { proxyDialogVisible = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
         )
     }
 
@@ -304,13 +325,13 @@ internal fun SettingPreferencesNetworkContent(
                             Switch(
                                 checked = settings.networkSetting.enableAutoRetry,
                                 onCheckedChange = { enabled ->
-                                    vm.updateSettings(
-                                        settings.copy(
-                                            networkSetting = settings.networkSetting.copy(
+                                    vm.updateSettings { latest ->
+                                        latest.copy(
+                                            networkSetting = latest.networkSetting.copy(
                                                 enableAutoRetry = enabled,
                                             ),
                                         )
-                                    )
+                                    }
                                 },
                             )
                         },

@@ -11,7 +11,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.notifications.NotificationEntry
 import me.rerere.rikkahub.data.notifications.NotificationListenerPreferences
@@ -68,6 +71,10 @@ class RikkaNotificationListenerService : NotificationListenerService() {
     @Volatile private var lastForwardedGlobalSig: Int = 0
     @Volatile private var lastForwardedGlobalAtMs: Long = 0L
 
+    /** Serialises dedup-check + send + dedup-record so concurrent notifications cannot both
+     *  pass the same check and be forwarded twice. Network sends happen on the IO scope. */
+    private val forwardMutex = Mutex()
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
@@ -81,6 +88,9 @@ class RikkaNotificationListenerService : NotificationListenerService() {
         _instanceFlow.value = null
         _bound.value = false
         lastForwarded.clear()
+        lastForwardedGlobalSig = 0
+        lastForwardedGlobalAtMs = 0L
+        activeListCache = null
         Log.i(TAG, "listener disconnected")
         super.onListenerDisconnected()
     }
@@ -89,6 +99,10 @@ class RikkaNotificationListenerService : NotificationListenerService() {
         instance = null
         _instanceFlow.value = null
         _bound.value = false
+        lastForwarded.clear()
+        lastForwardedGlobalSig = 0
+        lastForwardedGlobalAtMs = 0L
+        activeListCache = null
         scope.cancel()
         super.onDestroy()
     }
@@ -126,65 +140,63 @@ class RikkaNotificationListenerService : NotificationListenerService() {
     }
 
     private fun appendToRing(entry: NotificationEntry) {
-        val cur = _recent.value
-        val withoutOld = cur.filterNot { it.key == entry.key }
-        val next = (withoutOld + entry).takeLast(RING_SIZE)
-        _recent.value = next
+        _recent.update { cur ->
+            val withoutOld = cur.filterNot { it.key == entry.key }
+            (withoutOld + entry).takeLast(RING_SIZE)
+        }
     }
 
     private suspend fun tryForwardToTelegram(entry: NotificationEntry) {
-        val cfg = try { whitelistPrefs.current() } catch (t: Throwable) {
-            Log.w(TAG, "whitelist prefs read failed; skipping forward", t); return
-        }
-        if (entry.packageName !in cfg.whitelist) return
-
-        val tg = try { telegramPrefs.current() } catch (t: Throwable) {
-            Log.w(TAG, "telegram prefs read failed; skipping forward", t); return
-        }
-        val chatId = tg.defaultChatId ?: return
-        if (!tg.enabled) return
-
-        // Drop forwards for *ongoing* (foreground-service) notifications from packages the
-        // agent itself just kicked off — Termux's "X sessions" pill flaps every time we run
-        // a command, and the user does not need a Telegram ping for each. Non-ongoing
-        // notifications (e.g. a termux-notification the user explicitly asked the agent
-        // to send) still go through.
-        if (entry.ongoing &&
-            me.rerere.rikkahub.data.ai.AgentTurnTracker.isFreshlyTouched(entry.packageName)) {
-            return
-        }
-
-        val signature = (entry.title + "|" + entry.text).hashCode()
-        if (lastForwarded[entry.key] == signature) return  // identical update; skip
-
-        // Global dedup: if the previous forward (any key) had the exact same package + title
-        // + text within the last 5 minutes, skip. Catches Termux's persistent notification
-        // re-posting identical content under shifting keys.
-        val globalSig = (entry.packageName + "|" + entry.title + "|" + entry.text).hashCode()
-        val now = System.currentTimeMillis()
-        if (globalSig == lastForwardedGlobalSig && (now - lastForwardedGlobalAtMs) < 5 * 60_000) {
-            return
-        }
-
-        val body = buildString {
-            append("🔔 [").append(entry.label).append("] ")
-            if (entry.title.isNotBlank()) append(entry.title)
-            if (entry.text.isNotBlank()) {
-                if (entry.title.isNotBlank()) append('\n')
-                append(entry.text)
+        forwardMutex.withLock {
+            val cfg = try { whitelistPrefs.current() } catch (t: Throwable) {
+                Log.w(TAG, "whitelist prefs read failed; skipping forward", t); return
             }
-        }.take(3500)
+            if (entry.packageName !in cfg.whitelist) return
 
-        try {
-            telegramClient.sendMessage(chatId, body)
-            // Record dedup state ONLY AFTER successful send. Previously these were set
-            // before sendMessage, so a transient network error meant the user never saw
-            // that notification re-forwarded — the dedup map said "already done" forever.
-            lastForwarded[entry.key] = signature
-            lastForwardedGlobalSig = globalSig
-            lastForwardedGlobalAtMs = now
-        } catch (e: Throwable) {
-            Log.w(TAG, "auto-route failed for ${entry.packageName}", e)
+            val tg = try { telegramPrefs.current() } catch (t: Throwable) {
+                Log.w(TAG, "telegram prefs read failed; skipping forward", t); return
+            }
+            val chatId = tg.defaultChatId ?: return
+            if (!tg.enabled) return
+
+            // Drop forwards for *ongoing* (foreground-service) notifications from packages the
+            // agent itself just kicked off — Termux's "X sessions" pill flaps every time we run
+            // a command, and the user does not need a Telegram ping for each.
+            if (entry.ongoing &&
+                me.rerere.rikkahub.data.ai.AgentTurnTracker.isFreshlyTouched(entry.packageName)) {
+                return
+            }
+
+            val signature = (entry.title + "|" + entry.text).hashCode()
+            if (lastForwarded[entry.key] == signature) return  // identical update; skip
+
+            // Global dedup: if the previous forward (any key) had the exact same package + title
+            // + text within the last 5 minutes, skip.
+            val globalSig = (entry.packageName + "|" + entry.title + "|" + entry.text).hashCode()
+            val now = System.currentTimeMillis()
+            if (globalSig == lastForwardedGlobalSig && (now - lastForwardedGlobalAtMs) < 5 * 60_000) {
+                return
+            }
+
+            val body = buildString {
+                append("🔔 [").append(entry.label).append("] ")
+                if (entry.title.isNotBlank()) append(entry.title)
+                if (entry.text.isNotBlank()) {
+                    if (entry.title.isNotBlank()) append('\n')
+                    append(entry.text)
+                }
+            }.take(3500)
+
+            try {
+                telegramClient.sendMessage(chatId, body)
+                // Record dedup state ONLY AFTER successful send. We are inside the mutex, so
+                // no concurrent notification can pass the same check before this update.
+                lastForwarded[entry.key] = signature
+                lastForwardedGlobalSig = globalSig
+                lastForwardedGlobalAtMs = now
+            } catch (e: Throwable) {
+                Log.w(TAG, "auto-route failed for ${entry.packageName}", e)
+            }
         }
     }
 

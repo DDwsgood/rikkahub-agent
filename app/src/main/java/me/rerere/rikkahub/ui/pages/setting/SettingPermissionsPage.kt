@@ -35,7 +35,10 @@ import me.rerere.rikkahub.data.permissions.PermissionInventory.Group
 import me.rerere.rikkahub.data.permissions.PermissionInventory.Status
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.launchSystemIntentSafely
 import me.rerere.rikkahub.ui.theme.CustomColors
+import com.dokar.sonner.ToastType
 
 /**
  * Auto-discovered permission overview. Reads every <uses-permission> the app declares plus
@@ -47,30 +50,11 @@ import me.rerere.rikkahub.ui.theme.CustomColors
  * ones fall back to a humanized constant name.
  */
 @Composable
-fun SettingPermissionsPage() {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_permissions)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { innerPadding ->
-        SettingPermissionsContent(contentPadding = innerPadding)
-    }
-}
-
-@Composable
 internal fun SettingPermissionsContent(
     contentPadding: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(0.dp),
 ) {
     val context = LocalContext.current
+    val toaster = LocalToaster.current
     val configuration = LocalConfiguration.current
 
     var rows by remember(configuration) { mutableStateOf(PermissionInventory.build(context)) }
@@ -121,7 +105,14 @@ internal fun SettingPermissionsContent(
                                 { runtimeRequester.launch(grantAction.permission) }
                             }
                             grantAction is GrantAction.SystemSettings -> {
-                                { context.startActivity(grantAction.intent) }
+                                {
+                                    if (!launchSystemIntentSafely(context, grantAction.intent)) {
+                                        toaster.show(
+                                            context.getString(R.string.setting_intent_unavailable),
+                                            type = ToastType.Error,
+                                        )
+                                    }
+                                }
                             }
                             else -> null
                         }

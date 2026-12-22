@@ -33,6 +33,24 @@ private fun typeStringToInt(type: String): Int? = when (type) {
     else -> null
 }
 
+internal sealed interface CallLogTypeFilter {
+    /** A valid filter: [typeInt] is null when no type filter was requested. */
+    data class Parsed(val typeInt: Int?) : CallLogTypeFilter
+
+    /** Invalid type input; [payload] is the structured JSON error envelope returned to the caller. */
+    data class Invalid(val payload: String) : CallLogTypeFilter
+}
+
+/** Pure input validation + error envelope construction, shared with JVM regression tests. */
+internal fun resolveCallLogTypeFilter(typeStr: String?): CallLogTypeFilter {
+    if (typeStr == null) return CallLogTypeFilter.Parsed(null)
+    val typeInt = typeStringToInt(typeStr)
+        ?: return CallLogTypeFilter.Invalid(
+            buildJsonObject { put("error", "unknown call type: $typeStr") }.toString(),
+        )
+    return CallLogTypeFilter.Parsed(typeInt)
+}
+
 fun callLogTool(context: Context): Tool = Tool(
     name = "list_call_log",
     description = """
@@ -70,13 +88,12 @@ fun callLogTool(context: Context): Tool = Tool(
         ) {
             buildJsonObject { put("error", "permission READ_CALL_LOG not granted") }
         } else {
-            val typeInt: Int? = if (typeStr != null) {
-                typeStringToInt(typeStr) ?: return@Tool listOf(
-                    UIMessagePart.Text(
-                        buildJsonObject { put("error", "unknown call type: $typeStr") }.toString()
-                    )
+            val typeInt: Int? = when (val typeFilter = resolveCallLogTypeFilter(typeStr)) {
+                is CallLogTypeFilter.Parsed -> typeFilter.typeInt
+                is CallLogTypeFilter.Invalid -> return@Tool listOf(
+                    UIMessagePart.Text(typeFilter.payload),
                 )
-            } else null
+            }
 
             try {
                 val selectionParts = mutableListOf<String>()

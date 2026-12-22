@@ -71,7 +71,8 @@ fun ChatMessageAssistantAvatar(
             if (useAssistantAvatar) {
                 if (showIcon) {
                     UIAvatar(
-                        name = assistant.name,
+                        name = (if (assistant.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID) settings.botName.trim() else "")
+                            .ifEmpty { assistant.name },
                         modifier = Modifier.size(28.dp),
                         value = assistant.avatar,
                         loading = loading,
@@ -84,7 +85,9 @@ fun ChatMessageAssistantAvatar(
                 ) {
                     if (settings.displaySetting.showModelName) {
                         Text(
-                            text = assistant.name.ifEmpty { stringResource(R.string.assistant_page_default_assistant) },
+                            text = (if (assistant.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID) settings.botName.trim() else "")
+                                .ifEmpty { assistant.name }
+                                .ifEmpty { stringResource(R.string.assistant_page_default_assistant) },
                             style = MaterialTheme.typography.labelLargeEmphasized,
                             maxLines = 1,
                         )

@@ -9,6 +9,9 @@ import androidx.core.net.toUri
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -23,6 +26,7 @@ import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.exportImageFile
 import me.rerere.rikkahub.utils.getActivity
+import me.rerere.workspace.WorkspaceSafeFiles
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -202,14 +206,11 @@ class FilesManager(
         }
 
     fun deleteChatFiles(uris: List<Uri>) {
-        val relativePaths = mutableSetOf<String>()
-        uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
-            val file = uri.toFile()
-            getRelativePathInFilesDir(file)?.let { relativePaths.add(it) }
-            if (file.exists()) {
-                file.delete()
-            }
+        val filePaths = uris.mapNotNull { uri ->
+            if (!uri.toString().startsWith("file:")) return@mapNotNull null
+            runCatching { uri.toFile().absolutePath }.getOrNull()
         }
+        val relativePaths = deleteChatFilePaths(context.filesDir, filePaths)
         if (relativePaths.isNotEmpty()) {
             appScope.launch(Dispatchers.IO) {
                 relativePaths.forEach { path ->
@@ -371,25 +372,21 @@ class FilesManager(
 
     suspend fun delete(id: Long, deleteFromDisk: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         val entity = repository.getById(id) ?: return@withContext false
-        if (deleteFromDisk) {
-            runCatching { getFile(entity).delete() }
+        // Keep the row when the file is still there: dropping it would report a deletion that
+        // did not happen, and the next syncFolder would list the file again.
+        if (deleteFromDisk && !deleteManagedFileNoFollow(File(context.filesDir, entity.folder), getFile(entity))) {
+            return@withContext false
         }
         repository.deleteById(id) > 0
     }
 
     suspend fun deleteAll(folder: String = FileFolders.UPLOAD): Boolean = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, folder)
-        val entries = dir.listFiles()
-        if (dir.exists() && entries == null) {
+        // /upload and /tool_outputs are writable proot bind mounts; never traverse a symlinked root.
+        if (Files.isSymbolicLink(dir.toPath())) {
             return@withContext false
         }
-
-        var allDeletedFromDisk = true
-        entries.orEmpty().forEach { entry ->
-            if (!runCatching { entry.deleteRecursively() }.getOrDefault(false)) {
-                allDeletedFromDisk = false
-            }
-        }
+        val allDeletedFromDisk = deleteManagedFolderContentsNoFollow(dir)
 
         if (allDeletedFromDisk) {
             repository.deleteByFolder(folder)
@@ -408,14 +405,16 @@ class FilesManager(
         folder: String = FileFolders.UPLOAD,
         cutoffMillis: Long,
     ): Boolean = withContext(Dispatchers.IO) {
+        val dir = File(context.filesDir, folder)
+        if (Files.isSymbolicLink(dir.toPath())) {
+            return@withContext false
+        }
         var allDeleted = true
         repository.listByFolder(folder).first()
             .filter { it.createdAt < cutoffMillis }
             .forEach { entity ->
                 val file = getFile(entity)
-                val deletedFromDisk = !file.exists() || runCatching {
-                    file.deleteRecursively()
-                }.getOrDefault(false)
+                val deletedFromDisk = deleteManagedFileNoFollow(dir, file)
 
                 if (deletedFromDisk) {
                     if (repository.deleteById(entity.id) == 0) {
@@ -518,6 +517,118 @@ object FileFolders {
     const val IMAGES = "images"
     const val CHAT_DRAFTS = "chat_drafts"
     const val TASK_ARTIFACTS = "task_artifacts"
+}
+
+/**
+ * Deletes a host-side file or directory tree without following symbolic links.
+ * Returns false if the entry could not be fully removed; a missing entry counts as success.
+ */
+internal fun deleteHostEntryNoFollow(file: File): Boolean =
+    runCatching { WorkspaceSafeFiles.deleteRecursivelyNoFollow(file) }.getOrDefault(false)
+
+/** Deletes every supplied entry no-follow; returns false if any entry could not be removed. */
+internal fun deleteHostEntriesNoFollow(entries: List<File>): Boolean {
+    var allDeleted = true
+    entries.forEach { entry ->
+        if (!deleteHostEntryNoFollow(entry)) {
+            allDeleted = false
+        }
+    }
+    return allDeleted
+}
+
+/** Disk-deletion half of FilesManager.deleteAll: refuses a symlinked folder root. */
+internal fun deleteManagedFolderContentsNoFollow(dir: File): Boolean {
+    if (Files.isSymbolicLink(dir.toPath())) return false
+    // Clear through a pinned SecureDirectoryStream instead of listFiles()+path deletes so a
+    // concurrent swap of the writable bind-mount root cannot redirect traversal outside it.
+    return runCatching { WorkspaceSafeFiles.clearDirectoryContentsNoFollow(dir) }.getOrDefault(false)
+}
+
+/** Disk-deletion half of FilesManager.deleteOlderThan: refuses a symlinked folder root. */
+internal fun deleteManagedFileNoFollow(folderDir: File, file: File): Boolean {
+    if (Files.isSymbolicLink(folderDir.toPath())) return false
+    if (!Files.exists(folderDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        return !Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+    }
+    val relativePath = relativePathInsideNoFollowLeaf(folderDir, file) ?: return false
+    val deleted = runCatching {
+        WorkspaceSafeFiles.deleteChildInRootNoFollow(
+            root = folderDir,
+            relPath = relativePath,
+            recursive = true,
+        )
+    }.getOrDefault(false)
+    if (deleted) return true
+    // deleteOlderThan treats an already-missing file as deleted so its stale DB row is removed.
+    return runCatching {
+        WorkspaceSafeFiles.statEntryNoFollow(folderDir, relativePath)
+        false
+    }.getOrElse { error -> error is NoSuchFileException }
+}
+
+/**
+ * Folders under `filesDir` that hold app-owned chat attachments and may therefore be removed
+ * when a conversation/message stops referencing them. Everything else (workspace, shared
+ * storage, other app data) is reference-only: never delete the underlying file.
+ */
+internal val MANAGED_CHAT_FILE_FOLDERS = setOf(FileFolders.UPLOAD, FileFolders.IMAGES)
+
+/**
+ * Returns [file]'s path relative to [rootDir] without following or resolving any symlinks
+ * inside the path. `..` traversal is normalized before containment, and a canonical-root
+ * fallback only handles platform root aliases (`/data/data` vs `/data/user/0`) when the
+ * lexical path does not share the same root form.
+ */
+internal fun relativePathInsideNoFollowLeaf(rootDir: File, file: File): String? {
+    val rawRoot = rootDir.toPath().toAbsolutePath().normalize()
+    val rawFile = file.toPath().toAbsolutePath().normalize()
+    if (rawFile.startsWith(rawRoot) && rawFile != rawRoot) {
+        return rawRoot.relativize(rawFile).joinToString("/") { it.toString() }
+    }
+    val root = runCatching { rootDir.canonicalFile }.getOrNull()?.toPath()?.normalize() ?: return null
+    val parent = file.parentFile ?: return null
+    val canonicalParent = runCatching { parent.canonicalFile }.getOrNull()?.toPath() ?: return null
+    val candidate = canonicalParent.resolve(file.name).normalize()
+    if (!candidate.startsWith(root) || candidate == root) return null
+    return root.relativize(candidate).joinToString("/") { it.toString() }
+}
+
+internal fun isManagedChatAttachmentPath(relativePath: String): Boolean {
+    val top = relativePath.substringBefore('/', missingDelimiterValue = "")
+    return top in MANAGED_CHAT_FILE_FOLDERS && relativePath.length > top.length + 1
+}
+
+internal fun deleteManagedChatAttachmentNoFollow(filesDir: File, relativePath: String): Boolean {
+    if (!isManagedChatAttachmentPath(relativePath)) return false
+    val folder = relativePath.substringBefore('/')
+    val inner = relativePath.substringAfter('/')
+    return runCatching {
+        WorkspaceSafeFiles.deleteChildInRootNoFollow(
+            root = File(filesDir, folder),
+            relPath = inner,
+            recursive = false,
+        )
+    }.getOrDefault(false)
+}
+
+/**
+ * Disk + DB-reference half of [FilesManager.deleteChatFiles], separated from Android `Uri`
+ * so JVM tests exercise the same ownership/whitelist rules. Only files inside
+ * [MANAGED_CHAT_FILE_FOLDERS] are unlinked (no-follow, pinned); other files under `filesDir`
+ * only contribute their relative path for ManagedFile row cleanup.
+ */
+internal fun deleteChatFilePaths(filesDir: File, filePaths: List<String>): Set<String> {
+    val relativePaths = mutableSetOf<String>()
+    filePaths.forEach { path ->
+        val file = File(path)
+        val relativePath = relativePathInsideNoFollowLeaf(filesDir, file) ?: return@forEach
+        relativePaths.add(relativePath)
+        if (isManagedChatAttachmentPath(relativePath)) {
+            deleteManagedChatAttachmentNoFollow(filesDir, relativePath)
+        }
+    }
+    return relativePaths
 }
 
 suspend fun FilesManager.saveUploadFromUri(

@@ -2,6 +2,8 @@ package me.rerere.rikkahub.data.preferences
 
 import android.content.Context
 import android.util.Log
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -11,15 +13,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import me.rerere.rikkahub.data.ai.approval.SystemOneConfiguration
+import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 
 private const val TAG = "ToolApprovalPreferences"
 
-/** Workspace tools (created by createWorkspaceTools) are per-workspace, never
- *  per-app, so this prefix must never be granted or read from the global
- *  always-allow set. */
-private const val WORKSPACE_TOOL_PREFIX = "workspace_"
-
 private val Context.toolApprovalDataStore by preferencesDataStore(name = "tool_approval")
+
+/** Raw preference key for the persistent "Always Allow" tool-name set. */
+internal val TOOL_APPROVAL_ALWAYS_ALLOW_KEY = stringSetPreferencesKey("always_allow_tool_names")
 
 enum class ChatPermissionMode {
     MANUAL,
@@ -34,24 +35,27 @@ enum class ChatPermissionMode {
     }
 }
 
-/** True iff [name] is a workspace tool (reserved "workspace_" prefix, see
- *  createWorkspaceTools). Pure so the prefix rule can be unit-tested without a
- *  DataStore instance. */
-internal fun isWorkspaceToolName(name: String): Boolean = name.startsWith(WORKSPACE_TOOL_PREFIX)
+/**
+ * True iff [toolName] may be persisted in the global "Always Allow" set. Runtime policy
+ * ([ToolApprovalDefaults.NO_ALWAYS_ALLOW]) requires per-call confirmation for privileged tools
+ * such as code_mode, mcp_add/update, skill install, and browser JS/cookie access; refusing them
+ * at the write/read boundary prevents stale or externally-polluted grants from surfacing in
+ * Settings or being picked up by any future caller.
+ */
+internal fun isAlwaysAllowEligible(toolName: String): Boolean =
+    toolName.isNotBlank() && ToolApprovalDefaults.allowsAlwaysAllow(toolName)
 
-/** Splits [stored] into (kept, removed) where removed is every workspace_-prefixed
- *  entry. Pure - backs both the read-time filter and the one-shot migration below. */
-internal fun migrateWorkspaceToolsFrom(stored: Set<String>): Pair<Set<String>, Set<String>> {
-    val removed = stored.filterTo(mutableSetOf(), ::isWorkspaceToolName)
-    return (stored - removed) to removed
-}
+/** Drops blank and NO_ALWAYS_ALLOW entries from a persisted Always Allow snapshot. */
+internal fun sanitizeAlwaysAllowTools(stored: Set<String>): Set<String> =
+    stored.filterTo(linkedSetOf<String>(), ::isAlwaysAllowEligible)
 
 /**
  * Persistent tool-approval prefs. Two pieces:
  *
  * 1. **"Always Allow" allow-list** — per-tool grants that survive app restart until the
  *    user revokes them from Settings → Tool approvals. The HARDLINE floor still applies
- *    even with Always Allow granted.
+ *    even with Always Allow granted. Tools in [ToolApprovalDefaults.NO_ALWAYS_ALLOW] are
+ *    rejected on write and filtered on read (runtime enforcement is the second line of defense).
  *
  * 2. **"I AM STUPID" global auto-approve** — single boolean that, when true, treats every
  *    tool as pre-approved across every conversation and every surface (in-app, Telegram,
@@ -63,9 +67,12 @@ internal fun migrateWorkspaceToolsFrom(stored: Set<String>): Pair<Set<String>, S
  * [me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList] and resets on /new or app
  * process restart.
  */
-class ToolApprovalPreferences(private val context: Context) {
-    private val store = context.toolApprovalDataStore
-    private val K_ALWAYS_ALLOW = stringSetPreferencesKey("always_allow_tool_names")
+class ToolApprovalPreferences private constructor(
+    private val store: DataStore<Preferences>,
+) {
+    constructor(context: Context) : this(context.toolApprovalDataStore)
+
+    private val K_ALWAYS_ALLOW = TOOL_APPROVAL_ALWAYS_ALLOW_KEY
     private val K_GLOBAL_YOLO = booleanPreferencesKey("global_auto_approve_yolo")
     private val K_PERMISSION_MODE = stringPreferencesKey("chat_permission_mode")
     private val K_SYSTEMONE_ENDPOINT = stringPreferencesKey("systemone_endpoint")
@@ -97,10 +104,10 @@ class ToolApprovalPreferences(private val context: Context) {
         }
     }
 
-    // Unified 3-tier permission system: workspace tools share the same global Always Allow
-    // store alongside all other tools rather than using separate per-workspace toggles.
+    // Unified 3-tier permission system: all tools (including workspace tools) share the global
+    // Always Allow store; ineligible NO_ALWAYS_ALLOW entries are filtered on every read.
     val alwaysAllowFlow: Flow<Set<String>> = store.data.map {
-        it[K_ALWAYS_ALLOW].orEmpty()
+        sanitizeAlwaysAllowTools(it[K_ALWAYS_ALLOW].orEmpty())
     }
 
     /** Global ordinary-chat permission mode. Existing YOLO users migrate to FULL_ACCESS. */
@@ -126,39 +133,37 @@ class ToolApprovalPreferences(private val context: Context) {
     suspend fun currentYolo(): Boolean = currentPermissionMode() == ChatPermissionMode.FULL_ACCESS
 
     suspend fun setYolo(enabled: Boolean) {
-        setPermissionMode(if (enabled) ChatPermissionMode.FULL_ACCESS else ChatPermissionMode.MANUAL)
+        // Turning the shortcut off must not silently demote an AUTO_REVIEW user to MANUAL.
+        setPermissionMode(if (enabled) ChatPermissionMode.FULL_ACCESS else ChatPermissionMode.AUTO_REVIEW)
     }
 
     suspend fun grantAlways(toolName: String) {
-        store.edit { it[K_ALWAYS_ALLOW] = (it[K_ALWAYS_ALLOW].orEmpty()) + toolName }
-    }
-
-    /** One-shot lazy migration: strips any stale workspace_-prefixed entry out of the
-     *  persisted always-allow set (left over from before this filtering existed) and
-     *  persists the cleanup. Cheap on the steady-state path: only opens a write
-     *  transaction when there is actually something to remove. */
-    private suspend fun migrateAwayWorkspaceTools(): Set<String> {
-        val stored = store.data.first()[K_ALWAYS_ALLOW].orEmpty()
-        val (_, removed) = migrateWorkspaceToolsFrom(stored)
-        if (removed.isEmpty()) return stored
-        // Return the post-edit snapshot, not the pre-edit `stored` read above: a concurrent
-        // grantAlways landing between that read and this edit is persisted by DataStore's
-        // read-modify-write but would otherwise be dropped from this call's return value.
-        val result = store.edit { prefs ->
-            val (cleaned, actuallyRemoved) = migrateWorkspaceToolsFrom(prefs[K_ALWAYS_ALLOW].orEmpty())
-            if (actuallyRemoved.isNotEmpty()) {
-                Log.i(TAG, "removing stale workspace tool grants from always-allow: $actuallyRemoved")
-                prefs[K_ALWAYS_ALLOW] = cleaned
+        if (!isAlwaysAllowEligible(toolName)) {
+            runCatching {
+                Log.w(TAG, "refusing to persist always-allow-ineligible tool '$toolName'")
             }
+            return
         }
-        return migrateWorkspaceToolsFrom(result[K_ALWAYS_ALLOW].orEmpty()).first
+        store.edit { prefs ->
+            // Also strip any legacy ineligible entries while performing a legitimate write.
+            val existing = sanitizeAlwaysAllowTools(prefs[K_ALWAYS_ALLOW].orEmpty())
+            prefs[K_ALWAYS_ALLOW] = existing + toolName
+        }
     }
 
     suspend fun revoke(toolName: String) {
-        store.edit { it[K_ALWAYS_ALLOW] = (it[K_ALWAYS_ALLOW].orEmpty()) - toolName }
+        store.edit { prefs ->
+            prefs[K_ALWAYS_ALLOW] =
+                sanitizeAlwaysAllowTools(prefs[K_ALWAYS_ALLOW].orEmpty()) - toolName
+        }
     }
 
     suspend fun revokeAll() {
         store.edit { it.remove(K_ALWAYS_ALLOW) }
+    }
+
+    internal companion object {
+        internal fun createForTest(dataStore: DataStore<Preferences>): ToolApprovalPreferences =
+            ToolApprovalPreferences(dataStore)
     }
 }

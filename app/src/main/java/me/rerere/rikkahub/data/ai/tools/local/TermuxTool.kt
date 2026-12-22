@@ -1,10 +1,11 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
 import android.content.Context
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -146,17 +147,57 @@ internal sealed class CaptureResult {
  * type that [TranscribeAudioTool] pattern-matches on.
  *
  * - exitCode -1 with a timeout marker in stderr → [CaptureResult.Timeout]
- * - exitCode 127 with an IO failure message → [CaptureResult.OtherError]
- * - otherwise → [CaptureResult.Success]
+ * - exitCode 127 ONLY when stderr proves the shell/process failed to start → [CaptureResult.OtherError]
+ * - otherwise → [CaptureResult.Success] (preserving a command's own exit 127, e.g. `command not found`)
  */
 internal fun TermuxResult.toCaptureResult(): CaptureResult {
-    return if (exitCode == 0 || (exitCode != -1 && exitCode != 127)) {
-        CaptureResult.Success(stdout, stderr, exitCode)
-    } else if (stderr.contains("[command timed out")) {
-        CaptureResult.Timeout
-    } else {
-        CaptureResult.OtherError(stderr.ifBlank { "exit code $exitCode" })
+    if (exitCode == -1 && stderr.contains("[command timed out")) {
+        return CaptureResult.Timeout
     }
+    if (isShellStartFailure(exitCode, stderr)) {
+        return CaptureResult.OtherError(stderr.ifBlank { "exit code $exitCode" })
+    }
+    if (exitCode == -1) {
+        return CaptureResult.OtherError(stderr.ifBlank { "exit code $exitCode" })
+    }
+    return CaptureResult.Success(stdout, stderr, exitCode)
+}
+
+private fun isShellStartFailure(exitCode: Int, stderr: String): Boolean {
+    if (exitCode != 127) return false
+    return stderr.contains("Failed to start", ignoreCase = true) ||
+        stderr.contains("Failed to prepare embedded Termux", ignoreCase = true)
+}
+
+internal fun shellQuoteArg(arg: String): String = "'" + arg.replace("'", "'\\''") + "'"
+
+/**
+ * Extract the command string passed to `bash -c`/`-lc` from a launcher argument array.
+ * Handles option clusters (`-lc`, `-xc`), flags that consume a value (`-o pipefail`,
+ * `--rcfile file`), and arguments where the script itself starts with `-`
+ * (`bash -c -x script` → command string is `-x`, matching bash semantics).
+ */
+internal fun extractBashCommandArgument(arguments: Array<String>): String? {
+    var index = 0
+    while (index < arguments.size) {
+        val arg = arguments[index]
+        if (arg == "--") return null
+        if (arg.startsWith("--")) {
+            index += if (arg == "--rcfile" || arg == "--init-file") 2 else 1
+            continue
+        }
+        if (arg.startsWith("-") && arg.length > 1) {
+            val flags = arg.substring(1)
+            if (flags.contains('c')) {
+                return arguments.getOrNull(index + 1)
+            }
+            index += if (flags.contains('o') || flags.contains('O')) 2 else 1
+            continue
+        }
+        // A non-option argument before -c is a script filename, not a -c command string.
+        return null
+    }
+    return null
 }
 
 /**
@@ -181,17 +222,13 @@ internal suspend fun runCommandCapture(
     // bash -c "<script>", so we reconstruct: <executable> <arg1> <arg2> ...
     // The executable itself is bash, and the first arg is typically "-c" followed by the
     // script. We pass the script directly to runCommand which already uses bash -lc.
-    val isBashLauncher = executable.endsWith("/bash") || executable.endsWith("/sh")
-    val command = if (isBashLauncher && arguments.isNotEmpty()) {
-        // arguments[0] is "-c" or "-lc", arguments[1] is the script
-        val scriptIndex = arguments.indexOfFirst { !it.startsWith("-") }
-        if (scriptIndex >= 0 && scriptIndex < arguments.size) {
-            arguments[scriptIndex]
-        } else {
-            arguments.joinToString(" ")
-        }
+    val isBashLauncher = executable.endsWith("/bash") || executable.endsWith("/sh") ||
+        executable == "bash" || executable == "sh"
+    val command = if (isBashLauncher) {
+        extractBashCommandArgument(arguments)
+            ?: (listOf(executable) + arguments).joinToString(" ") { shellQuoteArg(it) }
     } else {
-        listOf(executable, *arguments).joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
+        (listOf(executable) + arguments).joinToString(" ") { shellQuoteArg(it) }
     }
 
     val result = runner.runCommand(
@@ -254,15 +291,16 @@ fun termuxRunCommandTool(
         )
     },
     execute = { input ->
-        val rawCommand = input.jsonObject["command"]?.jsonPrimitive?.contentOrNull
-        val executable = input.jsonObject["executable"]?.jsonPrimitive?.contentOrNull
-        val argumentsArr = input.jsonObject["arguments"]?.jsonArray
-        val workingDir = input.jsonObject["working_dir"]?.jsonPrimitive?.contentOrNull
+        val inputObj = input.jsonObject
+        val rawCommand = inputObj["command"]?.jsonPrimitive?.contentOrNull
+        val executable = inputObj["executable"]?.jsonPrimitive?.contentOrNull
+        val argumentsElement = inputObj["arguments"]
+        val workingDir = inputObj["working_dir"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.isNotBlank() && java.io.File(it).isDirectory() }
             ?: TermuxRuntime.defaultWorkingDir
-        val interactive = input.jsonObject["interactive"]?.jsonPrimitive?.contentOrNull
+        val interactive = inputObj["interactive"]?.jsonPrimitive?.contentOrNull
             ?.toBooleanStrictOrNull() ?: false
-        val background = input.jsonObject["background"]?.jsonPrimitive?.contentOrNull
+        val background = inputObj["background"]?.jsonPrimitive?.contentOrNull
             ?.toBooleanStrictOrNull() ?: false
         // Read the user-configured default command timeout at call time. The LLM can override
         // per-call with timeout_seconds (0 = use runtime default, otherwise capped at
@@ -292,7 +330,7 @@ fun termuxRunCommandTool(
         // The runner serializes first-use installation/repair with app startup. This avoids
         // rejecting a command while the bundled bootstrap is still being extracted.
 
-        if (rawCommand != null) {
+        if (!rawCommand.isNullOrBlank()) {
             // APT non-interactive wrapping is handled inside EmbeddedTermuxRunner when
             // wrapApt=true (gated on TermuxRuntime.aptWrapEnabled). Background mode is also
             // handled by the runner's runCommandBackground. Here we just pick the right path.
@@ -313,22 +351,47 @@ fun termuxRunCommandTool(
         }
 
         // executable + arguments mode: no wrapping, direct execution.
-        val args = argumentsArr?.mapNotNull { it.jsonPrimitive.contentOrNull }
-            ?.toTypedArray()
-            ?: emptyArray()
+        val args: Array<String> = when (argumentsElement) {
+            null -> emptyArray()
+            is JsonArray -> {
+                val mapped = ArrayList<String>(argumentsElement.size)
+                for (elem in argumentsElement) {
+                    val prim = elem as? JsonPrimitive
+                    if (prim == null || !prim.isString) {
+                        return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                            put("error", "invalid_arguments")
+                            put("detail", "arguments must be an array of strings")
+                        }.toString()))
+                    }
+                    mapped.add(prim.content)
+                }
+                mapped.toTypedArray()
+            }
+            else -> return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "invalid_arguments")
+                put("detail", "arguments must be an array of strings")
+            }.toString()))
+        }
         // Reconstruct a command string for the runner.
-        val commandStr = listOf(executable!!, *args)
-            .joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
-        val result = embeddedTermuxRunner.runCommand(
-            command = commandStr,
-            workdir = workingDir,
-            timeoutMs = timeoutMs,
-            wrapApt = false,
-        )
+        val commandStr = (listOf(executable!!) + args.toList())
+            .joinToString(" ") { shellQuoteArg(it) }
+        val (result, effectiveTimeoutMs) = if (background) {
+            embeddedTermuxRunner.runCommandBackground(
+                command = commandStr,
+                workdir = workingDir,
+            ) to 10_000L
+        } else {
+            embeddedTermuxRunner.runCommand(
+                command = commandStr,
+                workdir = workingDir,
+                timeoutMs = timeoutMs,
+                wrapApt = false,
+            ) to timeoutMs
+        }
         // In interactive mode we still return the captured output (the embedded model can
         // always read it back, unlike the old external Termux foreground session).
         val mode = if (interactive) "interactive" else "capture"
-        listOf(UIMessagePart.Text(formatResult(result, mode, timeoutMs)))
+        listOf(UIMessagePart.Text(formatResult(result, mode, effectiveTimeoutMs)))
     }
 )
 
@@ -346,7 +409,7 @@ private fun formatResult(
             put("error", "timeout")
             put("recovery", "Command did not return within ${timeoutMs / 1000}s. Increase timeout_seconds or check if the command is waiting for input.")
         }
-    } else if (result.exitCode == 127 && result.stderr.contains("Failed to start")) {
+    } else if (isShellStartFailure(result.exitCode, result.stderr)) {
         buildJsonObject {
             put("error", "termux_run_failed")
             put("reason", result.stderr)

@@ -15,14 +15,66 @@ import okhttp3.Request
 import okhttp3.ResponseBody
 import okhttp3.internal.http.RealResponseBody
 
+private const val CUSTOM_HEADERS_TAG = "CustomHeaders"
+
+private fun headerNameForLog(name: String): String = buildString {
+    name.take(80).forEach { ch ->
+        if (ch.code in 0x20..0x7E) append(ch) else append('?')
+    }
+}
+
+private fun isValidHttpHeader(name: String, value: String): Boolean =
+    runCatching { Headers.Builder().add(name, value).build() }.isSuccess
+
+/**
+ * Normalizes custom header names (trim), drops blank/invalid entries rejected by OkHttp, and
+ * collapses duplicate names case-insensitively (the last configured value wins). Malformed
+ * legacy settings therefore cannot crash request construction; dropped entries are logged
+ * without their values so secrets never reach the log.
+ */
+fun List<CustomHeader>.sanitizeCustomHeaders(): List<CustomHeader> {
+    val deduped = LinkedHashMap<String, CustomHeader>()
+    forEachIndexed { index, header ->
+        val name = header.name.trim()
+        if (name.isEmpty()) {
+            Logging.log(CUSTOM_HEADERS_TAG, "Ignoring custom header #$index with blank name")
+            return@forEachIndexed
+        }
+        if (!isValidHttpHeader(name, header.value)) {
+            Logging.log(
+                CUSTOM_HEADERS_TAG,
+                "Ignoring invalid custom header #$index '${headerNameForLog(name)}' rejected by OkHttp",
+            )
+            return@forEachIndexed
+        }
+        val key = name.lowercase()
+        val existing = deduped[key]
+        if (existing != null) {
+            Logging.log(
+                CUSTOM_HEADERS_TAG,
+                "Ignoring duplicate custom header '${headerNameForLog(name)}' (keeping last value)",
+            )
+            // Preserve the first configured spelling for display, but the last value wins.
+            deduped[key] = existing.copy(value = header.value)
+        } else {
+            deduped[key] = CustomHeader(name = name, value = header.value)
+        }
+    }
+    return deduped.values.toList()
+}
+
 fun List<CustomHeader>.toHeaders(): Headers {
-    return Headers.Builder().apply {
-        this@toHeaders
-            .filter { it.name.isNotBlank() }
-            .forEach {
-                add(it.name, it.value)
+    val builder = Headers.Builder()
+    sanitizeCustomHeaders().forEach { header ->
+        runCatching { builder.add(header.name, header.value) }
+            .onFailure {
+                Logging.log(
+                    CUSTOM_HEADERS_TAG,
+                    "Ignoring custom header '${headerNameForLog(header.name)}' rejected by OkHttp",
+                )
             }
-    }.build()
+    }
+    return builder.build()
 }
 
 fun Request.Builder.configureReferHeaders(url: String): Request.Builder {

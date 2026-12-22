@@ -161,8 +161,8 @@ class BrowserViewerInstrumentedTest {
         var viewerOpen by mutableStateOf(false)
         composeRule.setContent {
             MaterialTheme {
-                val browserState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
-                val showFab = browserState.isVisibleForConversation(testConvId)
+                val browserStates by BrowserController.sessionUiStatesFlow().collectAsStateWithLifecycle()
+                val showFab = browserStates.liveSessionFor(testConvId) != null
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(
@@ -195,7 +195,7 @@ class BrowserViewerInstrumentedTest {
 
                         ChatBrowserCornerFab(
                             visible = showFab,
-                            tabCount = browserState.tabs.size,
+                            tabCount = browserStates.liveSessionFor(testConvId)?.tabs.orEmpty().size,
                             onClick = { viewerOpen = true },
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)

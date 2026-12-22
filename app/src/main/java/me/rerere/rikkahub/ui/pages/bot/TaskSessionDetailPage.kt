@@ -1,9 +1,7 @@
 package me.rerere.rikkahub.ui.pages.bot
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,16 +24,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -71,34 +65,25 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import me.rerere.ai.core.MessageRole
-import me.rerere.ai.ui.ServerToolStatus
-import me.rerere.ai.ui.ToolApprovalState
-import me.rerere.ai.ui.UIMessage
-import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Folder01
-import me.rerere.hugeicons.stroke.Idea01
-import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.StopCircle
-import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
+import me.rerere.rikkahub.browser.liveSessionFor
 import me.rerere.rikkahub.browser.ChatBrowserCornerFab
 import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
-import me.rerere.rikkahub.data.ai.MicroCompact
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.bot.TaskEscalationCoordinator
+import me.rerere.rikkahub.data.bot.TaskInteraction
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskSessionEngine
 import me.rerere.rikkahub.data.bot.TaskSessionStatus
-import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -108,7 +93,6 @@ import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.message.ChatMessage
-import me.rerere.rikkahub.ui.components.message.tools.toolDisplayName
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.RichMarkdownContent
@@ -117,15 +101,15 @@ import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.utils.openUrl
 import org.koin.compose.koinInject
-import java.util.Locale
 import kotlin.uuid.Uuid
 
 /**
  * Full-screen detail inspector and live controller for an isolated Task Session:
  * - Metadata & live telemetry header
  * - Inline pinned [ActionEscalationCard] when awaiting clarification or capability approval
- * - 3-way segmented tabs: Timeline | Full Transcript | Artifacts
+ * - Segmented tabs: Transcript | Artifacts
  * - Bottom steer / resume bar + floating browser takeover FAB when the task owns live WebView tabs
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -161,7 +145,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     val artifacts by taskArtifactRepo.observeForTask(conversationId)
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val pendingEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
-    val browserSessionState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
+    val browserSessionStates by BrowserController.sessionUiStatesFlow().collectAsStateWithLifecycle()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
 
     // Ensure metadata title fallback if Room conversation exists before TaskSession row.
@@ -180,8 +164,14 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
         ?: stringResource(R.string.bot_task_id_fallback, conversationId.toString().take(8))
 
     val isActive = taskSession?.status?.isActive == true
-    val activeEscalation = pendingEscalations[conversationId]
-        ?: taskSession?.pendingEscalation?.takeIf { taskSession?.status?.isAwaiting == true }
+    val activeEscalation = if (taskSession?.status?.isTerminal == true) null else {
+        pendingEscalations[conversationId]
+            ?: taskSession?.pendingEscalation?.takeIf { taskSession?.status?.isAwaiting == true }
+    }
+    // While a tool approval/clarification/capability escalation is pending, steer must go
+    // through the pinned escalation card above — never through a new steer turn.
+    val awaitInputDisabled = isActive &&
+        (activeEscalation != null || taskSession?.status?.isAwaiting == true)
 
     var selectedTab by rememberSaveable(conversationId.toString()) { mutableIntStateOf(0) }
     var inputText by rememberSaveable(conversationId.toString()) { mutableStateOf("") }
@@ -190,9 +180,16 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
-    val showBrowserFab = browserSessionState.isVisibleForConversation(conversationId.toString())
+    val showBrowserFab = browserSessionStates.liveSessionFor(conversationId.toString()) != null
     val messageNodes = conversation.messageNodes
     val messages = conversation.currentMessages
+    val onClickCitation: (String) -> Unit = remember(messages, context) {
+        { citationId ->
+            resolveCitationUrl(messages, citationId)?.let { url ->
+                runCatching { context.openUrl(url) }
+            }
+        }
+    }
     val lastMessageNodeId = messageNodes.lastOrNull()?.id
     val taskAssistant = remember(settings.assistants, conversation.assistantId) {
         settings.getAssistantById(conversation.assistantId)
@@ -200,13 +197,12 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     val modelById = remember(settings.providers) {
         settings.providers.flatMap { it.models }.associateBy { it.id }
     }
-    val isInteractiveSession = remember(taskSession?.triggerSource, messages.size) {
-        when (taskSession?.triggerSource) {
-            TaskTriggerSource.WORKFLOW -> false
-            TaskTriggerSource.CRON -> messages.isNotEmpty()
-            else -> true
-        }
+    val taskChanges by taskSessionEngine.taskChanges.collectAsStateWithLifecycle()
+    val interaction = remember(taskSession, messages.isEmpty(), pendingEscalations, taskChanges) {
+        taskSession?.let { taskSessionEngine.interactionFor(it, hasMessages = messages.isNotEmpty()) }
     }
+    // A pending approval only disables the input; it becomes available again once resolved.
+    val isInteractiveSession = interaction !is TaskInteraction.Unavailable || awaitInputDisabled
     val showJumpToBottom by remember {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
@@ -338,6 +334,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                             value = inputText,
                             onValueChange = { inputText = it },
                             modifier = Modifier.weight(1f),
+                            enabled = !awaitInputDisabled,
                             maxLines = 4,
                             shape = RoundedCornerShape(18.dp),
                             placeholder = {
@@ -358,7 +355,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                         FilledIconButton(
                             onClick = {
                                 val trimmed = inputText.trim()
-                                if (trimmed.isNotEmpty() && !submitting) {
+                                if (trimmed.isNotEmpty() && !submitting && !awaitInputDisabled) {
                                     submitting = true
                                     scope.launch {
                                         try {
@@ -396,7 +393,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                     }
                                 }
                             },
-                            enabled = inputText.isNotBlank() && !submitting,
+                            enabled = inputText.isNotBlank() && !submitting && !awaitInputDisabled,
                         ) {
                             Icon(
                                 imageVector = HugeIcons.ArrowUp02,
@@ -447,14 +444,8 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                             expectedEscalationId = activeEscalation.id,
                                         )
                                         if (!resolved) {
-                                            runCatching {
-                                                taskSessionRepo.setPendingEscalation(
-                                                    conversationId = conversationId,
-                                                    status = TaskSessionStatus.RUNNING,
-                                                    escalation = null,
-                                                )
-                                                taskSessionEngine.steerTask(conversationId, cleaned)
-                                            }
+                                            toaster.show(context.getString(R.string.bot_toast_escalation_expired), type = ToastType.Warning)
+                                            return@launch
                                         }
                                         toaster.show(
                                             context.getString(R.string.task_detail_toast_reply_sent),
@@ -494,7 +485,13 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                             },
                             onResolveToolApproval = { approved, approvalScope ->
                                 val toolCallId = activeEscalation.toolCallId
-                                if (!toolCallId.isNullOrBlank()) {
+                                val livePending = escalationCoordinator.getPending(conversationId)
+                                if (toolCallId.isNullOrBlank() || livePending?.id != activeEscalation.id) {
+                                    toaster.show(
+                                        context.getString(R.string.bot_toast_escalation_expired),
+                                        type = ToastType.Warning,
+                                    )
+                                } else {
                                     chatService.handleToolApproval(
                                         conversationId = conversationId,
                                         toolCallId = toolCallId,
@@ -627,7 +624,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                         }
                         if (finalSummary != null) {
                             item(key = "final_summary_card") {
-                                TaskFinalSummaryCard(summary = finalSummary)
+                                TaskFinalSummaryCard(summary = finalSummary, onClickCitation = onClickCitation)
                             }
                         }
                     }
@@ -642,7 +639,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                                 items = artifacts,
                                 key = { artifact -> "art_${artifact.id}" },
                             ) { artifact ->
-                                TaskArtifactPreviewItem(artifact = artifact)
+                                TaskArtifactPreviewItem(artifact = artifact, onClickCitation = onClickCitation)
                             }
                         }
                     }
@@ -680,7 +677,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                 }
                 ChatBrowserCornerFab(
                     visible = showBrowserFab,
-                    tabCount = browserSessionState.tabs.size,
+                    tabCount = browserSessionStates.liveSessionFor(conversationId.toString())?.tabs.orEmpty().size,
                     onClick = { showBrowserViewer = true },
                 )
             }
@@ -838,759 +835,7 @@ private fun TaskMetadataHeaderCard(
 }
 
 @Composable
-private fun TimelineStepCard(
-    stepNumber: Int,
-    message: UIMessage,
-) {
-    val isUser = message.role == MessageRole.USER
-    val textContent = remember(message.parts) {
-        message.parts.filterIsInstance<UIMessagePart.Text>()
-            .joinToString("\n") { it.text }
-            .trim()
-    }
-    val reasonings = remember(message.parts) {
-        message.parts.filterIsInstance<UIMessagePart.Reasoning>()
-            .filter { it.reasoning.isNotBlank() }
-    }
-    val tools = remember(message.parts) {
-        message.parts.filterIsInstance<UIMessagePart.Tool>()
-    }
-    val serverTools = remember(message.parts) {
-        message.parts.filterIsInstance<UIMessagePart.ServerTool>()
-    }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CustomColors.cardColorsOnSurfaceContainer,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isUser) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        },
-                    ) {
-                        Text(
-                            text = stepNumber.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isUser) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            },
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
-                    Text(
-                        text = stringResource(
-                            when {
-                                isUser && stepNumber == 1 -> R.string.task_detail_step_instruction
-                                isUser -> R.string.task_detail_step_followup
-                                tools.isNotEmpty() || serverTools.isNotEmpty() -> R.string.task_detail_step_tool_call
-                                else -> R.string.task_detail_step_assistant
-                            },
-                        ),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Text(
-                    text = formatMessageTime(message),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            reasonings.forEach { reasoning ->
-                ExpandableReasoningPill(reasoningText = reasoning.reasoning)
-            }
-
-            tools.forEach { tool ->
-                ExpandableToolCallPill(tool = tool)
-            }
-
-            serverTools.forEach { serverTool ->
-                ExpandableServerToolPill(tool = serverTool)
-            }
-
-            if (textContent.isNotBlank()) {
-                if (isUser) {
-                    Text(
-                        text = textContent,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                } else {
-                    RichMarkdownContent(
-                        content = textContent,
-                        loading = false,
-                        allowMediaQueryNetwork = true,
-                        onClickCitation = {},
-                        renderMarkdown = { md ->
-                            MarkdownBlock(
-                                content = md,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TranscriptMessageBubble(
-    message: UIMessage,
-    isInitialDispatchBrief: Boolean = false,
-    onToolApproval: ((toolCallId: String, approved: Boolean, scope: ChatService.ApprovalScope, toolName: String) -> Unit)? = null,
-    onPreviewImage: ((String) -> Unit)? = null,
-) {
-    val isUser = message.role == MessageRole.USER
-    var briefExpanded by remember(message.id) { mutableStateOf(false) }
-
-    val containerColor = if (isUser) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
-    } else {
-        MaterialTheme.colorScheme.surfaceBright
-    }
-    val contentColor = if (isUser) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(if (isUser) 0.92f else 1f),
-            shape = RoundedCornerShape(16.dp),
-            color = containerColor,
-            border = if (!isUser) {
-                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-            } else {
-                null
-            },
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(
-                            when {
-                                isInitialDispatchBrief -> R.string.task_detail_role_dispatch
-                                message.role == MessageRole.USER -> R.string.task_detail_role_user
-                                message.role == MessageRole.ASSISTANT -> R.string.task_detail_role_assistant
-                                message.role == MessageRole.SYSTEM -> R.string.task_detail_role_system
-                                else -> R.string.task_detail_role_tool
-                            },
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = contentColor.copy(alpha = 0.8f),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        message.usage?.takeIf { it.totalTokens > 0 }?.let { usage ->
-                            Text(
-                                text = "${formatTokenCount(usage.totalTokens.toLong())} tok",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = contentColor.copy(alpha = 0.65f),
-                            )
-                        }
-                        Text(
-                            text = formatMessageTime(message),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = contentColor.copy(alpha = 0.65f),
-                        )
-                    }
-                }
-
-                // Render all message parts strictly in their original sequence without dropping media.
-                message.parts.forEach { part ->
-                    when (part) {
-                        is UIMessagePart.Reasoning -> {
-                            if (part.reasoning.isNotBlank()) {
-                                ExpandableReasoningPill(reasoningText = part.reasoning)
-                            }
-                        }
-
-                        is UIMessagePart.Tool -> {
-                            ExpandableToolCallPill(
-                                tool = part,
-                                onToolApproval = onToolApproval,
-                            )
-                        }
-
-                        is UIMessagePart.ServerTool -> {
-                            ExpandableServerToolPill(tool = part)
-                        }
-
-                        is UIMessagePart.Text -> {
-                            val trimmed = part.text.trim()
-                            if (trimmed.isNotEmpty()) {
-                                if (isInitialDispatchBrief && trimmed.length > 260) {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.45f),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { briefExpanded = !briefExpanded },
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = if (briefExpanded) trimmed else trimmed.take(200) + "…",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = contentColor,
-                                            )
-                                            Text(
-                                                text = if (briefExpanded) {
-                                                    stringResource(R.string.task_detail_collapse_brief)
-                                                } else {
-                                                    stringResource(R.string.task_detail_expand_brief, trimmed.length)
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                fontWeight = FontWeight.Medium,
-                                            )
-                                        }
-                                    }
-                                } else if (isUser) {
-                                    Text(
-                                        text = trimmed,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = contentColor,
-                                    )
-                                } else {
-                                    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
-                                    RichMarkdownContent(
-                                        content = trimmed,
-                                        loading = false,
-                                        allowMediaQueryNetwork = true,
-                                        onClickCitation = { citation ->
-                                            val url = citation.trim()
-                                            if (url.startsWith("http://", ignoreCase = true) ||
-                                                url.startsWith("https://", ignoreCase = true)
-                                            ) {
-                                                runCatching { uriHandler.openUri(url) }
-                                            }
-                                        },
-                                        renderMarkdown = { md ->
-                                            MarkdownBlock(
-                                                content = md,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        is UIMessagePart.Image -> {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onPreviewImage?.invoke(part.url) },
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.task_detail_attachment_image,
-                                        part.url.substringAfterLast('/'),
-                                    ),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                )
-                            }
-                        }
-
-                        is UIMessagePart.Video -> {
-                            val attachContext = LocalContext.current
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { openTranscriptAttachment(attachContext, part.url, "video/*") },
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.task_detail_attachment_video,
-                                        part.url.substringAfterLast('/'),
-                                    ),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                )
-                            }
-                        }
-
-                        is UIMessagePart.Audio -> {
-                            val attachContext = LocalContext.current
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { openTranscriptAttachment(attachContext, part.url, "audio/*") },
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.task_detail_attachment_audio,
-                                        part.url.substringAfterLast('/'),
-                                    ),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                )
-                            }
-                        }
-
-                        is UIMessagePart.Document -> {
-                            val attachContext = LocalContext.current
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        openTranscriptAttachment(
-                                            attachContext,
-                                            part.url,
-                                            part.mime.ifBlank { "*/*" },
-                                        )
-                                    },
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.task_detail_attachment_document,
-                                        part.fileName.ifBlank { part.url.substringAfterLast('/') },
-                                    ),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                )
-                            }
-                        }
-
-                        else -> Unit
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExpandableReasoningPill(reasoningText: String) {
-    var expanded by remember { mutableStateOf(false) }
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded },
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Idea01,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = stringResource(R.string.task_detail_reasoning_pill, reasoningText.length),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-            AnimatedVisibility(visible = expanded) {
-                Text(
-                    text = reasoningText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ExpandableToolCallPill(
-    tool: UIMessagePart.Tool,
-    onToolApproval: ((toolCallId: String, approved: Boolean, scope: ChatService.ApprovalScope, toolName: String) -> Unit)? = null,
-) {
-    val context = LocalContext.current
-    var expanded by remember(tool.toolCallId) { mutableStateOf(tool.isPending) }
-    var showFullInput by remember(tool.toolCallId) { mutableStateOf(false) }
-    var showFullOutput by remember(tool.toolCallId) { mutableStateOf(false) }
-    val friendlyName = remember(tool.toolName) { toolDisplayName(context, tool.toolName) }
-    val argsPreview = remember(tool.input) { MicroCompact.extractCompactArgsPreview(tool.input, 80) }
-    val outputPreview = remember(tool.output, context) {
-        tool.output.joinToString("\n") { part ->
-            when (part) {
-                is UIMessagePart.Text -> part.text
-                is UIMessagePart.Image -> context.getString(R.string.task_detail_output_image_ref, part.url)
-                is UIMessagePart.Video -> context.getString(R.string.task_detail_output_video_ref, part.url)
-                is UIMessagePart.Audio -> context.getString(R.string.task_detail_output_audio_ref, part.url)
-                is UIMessagePart.Document -> context.getString(R.string.task_detail_output_doc_ref, part.fileName)
-                else -> ""
-            }
-        }.trim()
-    }
-    val statusText = stringResource(
-        when {
-            tool.approvalState is ToolApprovalState.Denied -> R.string.bot_task_status_denied
-            tool.isPending -> R.string.bot_task_status_pending
-            tool.isExecuted -> R.string.bot_task_status_succeeded
-            else -> R.string.bot_task_status_running
-        },
-    )
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded },
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Tools,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(14.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = friendlyName,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (argsPreview.isNotBlank()) {
-                        Text(
-                            text = argsPreview,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = when {
-                        tool.approvalState is ToolApprovalState.Denied -> MaterialTheme.colorScheme.error
-                        tool.isExecuted -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    if (tool.input.isNotBlank()) {
-                        Text(
-                            text = stringResource(R.string.task_detail_tool_args_label, tool.toolName),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val inputDisplay = if (showFullInput || tool.input.length <= 2_000) {
-                            tool.input
-                        } else {
-                            tool.input.take(2_000) + stringResource(R.string.task_detail_folded_suffix, tool.input.length)
-                        }
-                        Text(
-                            text = inputDisplay,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        if (tool.input.length > 2_000) {
-                            TextButton(
-                                onClick = { showFullInput = !showFullInput },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                            ) {
-                                Text(
-                                    stringResource(
-                                        if (showFullInput) {
-                                            R.string.task_detail_collapse_args
-                                        } else {
-                                            R.string.task_detail_expand_args
-                                        },
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                    if (outputPreview.isNotBlank()) {
-                        Text(
-                            text = stringResource(R.string.task_detail_tool_output_label),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val outputDisplay = if (showFullOutput || outputPreview.length <= 3_000) {
-                            outputPreview
-                        } else {
-                            outputPreview.take(3_000) + stringResource(
-                                R.string.task_detail_folded_suffix,
-                                outputPreview.length,
-                            )
-                        }
-                        Text(
-                            text = outputDisplay,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (outputPreview.length > 3_000) {
-                            TextButton(
-                                onClick = { showFullOutput = !showFullOutput },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                            ) {
-                                Text(
-                                    stringResource(
-                                        if (showFullOutput) {
-                                            R.string.task_detail_collapse_output
-                                        } else {
-                                            R.string.task_detail_expand_output
-                                        },
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                    if (tool.isPending && onToolApproval != null) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Button(
-                                onClick = {
-                                    onToolApproval(tool.toolCallId, true, ChatService.ApprovalScope.Once, tool.toolName)
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(stringResource(R.string.bot_approval_allow_once), style = MaterialTheme.typography.labelMedium)
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    onToolApproval(tool.toolCallId, true, ChatService.ApprovalScope.ChatScope, tool.toolName)
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(stringResource(R.string.bot_approval_allow_task), style = MaterialTheme.typography.labelMedium)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    onToolApproval(tool.toolCallId, false, ChatService.ApprovalScope.Once, tool.toolName)
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error,
-                                ),
-                            ) {
-                                Text(stringResource(R.string.bot_approval_deny), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExpandableServerToolPill(tool: UIMessagePart.ServerTool) {
-    var expanded by remember(tool.toolCallId) { mutableStateOf(false) }
-    val statusText = stringResource(
-        when (tool.status) {
-            ServerToolStatus.IN_PROGRESS -> R.string.bot_task_status_running
-            ServerToolStatus.COMPLETED -> R.string.bot_task_status_succeeded
-            ServerToolStatus.FAILED -> R.string.bot_task_status_failed_short
-        },
-    )
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded },
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Sparkles,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = tool.toolName,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            AnimatedVisibility(visible = expanded) {
-                var showFullInput by remember { mutableStateOf(false) }
-                var showFullOutput by remember { mutableStateOf(false) }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    tool.input?.toString()?.takeIf { it.isNotBlank() }?.let { rawIn ->
-                        val clippedIn = !showFullInput && rawIn.length > 1_500
-                        Text(
-                            text = if (clippedIn) rawIn.take(1_500) + "…" else rawIn,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (rawIn.length > 1_500) {
-                            TextButton(onClick = { showFullInput = !showFullInput }) {
-                                Text(
-                                    if (showFullInput) {
-                                        stringResource(R.string.task_detail_collapse_full_args)
-                                    } else {
-                                        stringResource(R.string.task_detail_expand_full_args, rawIn.length)
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    tool.output?.toString()?.takeIf { it.isNotBlank() }?.let { rawOut ->
-                        val clippedOut = !showFullOutput && rawOut.length > 2_000
-                        Text(
-                            text = if (clippedOut) rawOut.take(2_000) + "…" else rawOut,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (rawOut.length > 2_000) {
-                            TextButton(onClick = { showFullOutput = !showFullOutput }) {
-                                Text(
-                                    if (showFullOutput) {
-                                        stringResource(R.string.task_detail_collapse_full_result)
-                                    } else {
-                                        stringResource(R.string.task_detail_expand_full_result, rawOut.length)
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun openTranscriptAttachment(context: android.content.Context, rawUrl: String, mimeType: String) {
-    runCatching {
-        val uri = when {
-            rawUrl.startsWith("http://", ignoreCase = true) ||
-                rawUrl.startsWith("https://", ignoreCase = true) ||
-                rawUrl.startsWith("content://", ignoreCase = true) -> android.net.Uri.parse(rawUrl)
-            else -> {
-                val file = if (rawUrl.startsWith("file:", ignoreCase = true)) {
-                    java.io.File(java.net.URI(rawUrl))
-                } else {
-                    java.io.File(rawUrl)
-                }
-                androidx.core.content.FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file,
-                )
-            }
-        }
-        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mimeType)
-            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-    }
-}
-
-@Composable
-private fun TaskFinalSummaryCard(summary: String) {
+private fun TaskFinalSummaryCard(summary: String, onClickCitation: (String) -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
@@ -1623,7 +868,7 @@ private fun TaskFinalSummaryCard(summary: String) {
                 content = summary,
                 loading = false,
                 allowMediaQueryNetwork = true,
-                onClickCitation = {},
+                onClickCitation = onClickCitation,
                 renderMarkdown = { md ->
                     MarkdownBlock(content = md, style = MaterialTheme.typography.bodyMedium)
                 },
@@ -1633,7 +878,7 @@ private fun TaskFinalSummaryCard(summary: String) {
 }
 
 @Composable
-private fun TaskArtifactPreviewItem(artifact: TaskArtifact) {
+private fun TaskArtifactPreviewItem(artifact: TaskArtifact, onClickCitation: (String) -> Unit) {
     val safeId = remember(artifact.id) { artifact.id.replace("\"", "") }
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1677,7 +922,7 @@ private fun TaskArtifactPreviewItem(artifact: TaskArtifact) {
             content = "<artifact id=\"$safeId\" />",
             loading = false,
             allowMediaQueryNetwork = true,
-            onClickCitation = {},
+            onClickCitation = onClickCitation,
             renderMarkdown = { md ->
                 MarkdownBlock(content = md, style = MaterialTheme.typography.bodySmall)
             },
@@ -1700,11 +945,3 @@ private fun EmptyTaskTabHint(text: String) {
         )
     }
 }
-
-private fun formatMessageTime(message: UIMessage): String = String.format(
-    Locale.US,
-    "%02d:%02d:%02d",
-    message.createdAt.hour,
-    message.createdAt.minute,
-    message.createdAt.second,
-)

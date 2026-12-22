@@ -156,7 +156,7 @@ fun createAppConfigTools(
 
 fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Tool(
     name = "app_config_get",
-    description = "Read current RikkaHub app settings (with all secrets masked). Optional `section`: all, appearance, display, models, network, compaction, search, speech, web_server, reliability, backup, initial_tools.",
+    description = "Read current RikkaHub app settings (with all secrets masked). Optional `section`: all, bot, appearance, display, models, network, compaction, search, speech, web_server, reliability, backup, initial_tools.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -177,6 +177,28 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
         fun include(name: String) = section == "all" || section == name
 
         val payload = buildJsonObject {
+            if (include("bot")) {
+                val mainBot = s.assistants.firstOrNull {
+                    it.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+                }
+                val mainModelId = mainBot?.chatModelId ?: s.chatModelId
+                put("bot", buildJsonObject {
+                    put("bot_name", s.botName)
+                    put("bot_soul_prompt", s.botSoulPrompt)
+                    put("bot_mode_migrated", s.botModeMigrated)
+                    put("enabled_capability_packs", buildJsonArray {
+                        s.enabledCapabilityPacks.map { it.wire }.sorted().forEach { add(JsonPrimitive(it)) }
+                    })
+                    put("main_model_id", mainModelId.toString())
+                    modelLabels[mainModelId]?.let { put("main_model_label", it) }
+                    s.deepModelId?.let { id ->
+                        put("deep_model_id", id.toString())
+                        modelLabels[id]?.let { put("deep_model_label", it) }
+                    }
+                    put("fast_model_id", s.fastModelId.toString())
+                    modelLabels[s.fastModelId]?.let { put("fast_model_label", it) }
+                })
+            }
             if (include("appearance")) {
                 put("appearance", buildJsonObject {
                     put("color_mode", colorMode)
@@ -231,6 +253,10 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
                     modelLabels[s.chatModelId]?.let { put("chat_model_label", it) }
                     put("fast_model_id", s.fastModelId.toString())
                     modelLabels[s.fastModelId]?.let { put("fast_model_label", it) }
+                    s.deepModelId?.let { id ->
+                        put("deep_model_id", id.toString())
+                        modelLabels[id]?.let { put("deep_model_label", it) }
+                    }
                     put("fast_model_reasoning_level", s.fastModelReasoningLevel.name)
                     put("image_generation_model_id", s.imageGenerationModelId.toString())
                     put("translate_model_id", s.translateModeId.toString())
@@ -352,12 +378,16 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
 fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = Tool(
     name = "app_config_patch",
     description = """
-        Batch-update RikkaHub global app settings in a single call. Supports nested objects `appearance`, `display`, `network`, `compaction`, `models`, `search`, `speech`, `web_server`, `reliability`, `backup`, and `initial_tools` (or top-level flat keys).
+        Batch-update RikkaHub global app settings in a single call. Supports nested objects `bot`, `appearance`, `display`, `network`, `compaction`, `models`, `search`, `speech`, `web_server`, `reliability`, `backup`, and `initial_tools` (or top-level flat keys).
         Tool authorizations (YOLO, Always Allow, SystemOne, Hardline, permission_mode) are strictly forbidden and rejected.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
+                put("bot", buildJsonObject {
+                    put("type", "object")
+                    put("description", "bot_name, bot_soul_prompt, enabled_capability_packs (workspace/browser_interact/phone_daily/screen_auto/privacy_external), main_model/fast_model/deep_model (UUID/modelId/displayName or null to clear deep_model)")
+                })
                 put("appearance", buildJsonObject {
                     put("type", "object")
                     put("description", "color_mode (SYSTEM/LIGHT/DARK), amoled_dark (bool), dynamic_color (bool), theme_id (string)")
@@ -368,7 +398,7 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                 })
                 put("models", buildJsonObject {
                     put("type", "object")
-                    put("description", "chat_model, fast_model, fast_model_reasoning_level, image_generation_model, translate_model, ocr_model, compress_model (UUID/modelId/displayName), active_assistant (UUID/name), enable_suggestion, title_prompt, translate_prompt, translate_thinking_budget, suggestion_prompt, ocr_prompt, compress_prompt")
+                    put("description", "chat_model, fast_model, deep_model (UUID/modelId/displayName; deep_model may be null), fast_model_reasoning_level, image_generation_model, translate_model, ocr_model, compress_model, active_assistant (UUID/name), enable_suggestion, title_prompt, translate_prompt, translate_thinking_budget, suggestion_prompt, ocr_prompt, compress_prompt")
                 })
                 put("compaction", buildJsonObject {
                     put("type", "object")
@@ -443,6 +473,38 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
         settingsStore.update { current ->
             var s = current
 
+            // Bot profile / capability packs (supports nested `bot` or flat keys)
+            val botObj = root["bot"] as? JsonObject ?: root
+            run {
+                botObj["bot_name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    s = s.copy(botName = it.take(80)); changed.add("bot.bot_name=$it")
+                }
+                botObj["bot_soul_prompt"]?.jsonPrimitive?.contentOrNull?.let {
+                    s = s.copy(botSoulPrompt = it); changed.add("bot.bot_soul_prompt")
+                }
+                val packsRaw = botObj["enabled_capability_packs"]
+                if (packsRaw != null) {
+                    val arr = packsRaw as? JsonArray
+                    if (arr == null) {
+                        warnings.add("bot.enabled_capability_packs must be an array")
+                    } else {
+                        val packs = linkedSetOf<me.rerere.rikkahub.data.bot.CapabilityPack>()
+                        val unknown = mutableListOf<String>()
+                        arr.forEach { el ->
+                            val raw = el.jsonPrimitive.contentOrNull?.trim().orEmpty()
+                            if (raw.isEmpty()) return@forEach
+                            val parsedPack = me.rerere.rikkahub.data.bot.CapabilityPack.fromWire(raw)
+                            if (parsedPack != null) packs += parsedPack else unknown += raw
+                        }
+                        if (unknown.isNotEmpty()) {
+                            warnings.add("Unknown capability packs ignored: ${unknown.joinToString(", ")}")
+                        }
+                        s = s.copy(enabledCapabilityPacks = packs)
+                        changed.add("bot.enabled_capability_packs=${packs.map { it.wire }.sorted()}")
+                    }
+                }
+            }
+
             // Appearance in Settings
             appearance["dynamic_color"]?.jsonPrimitive?.booleanOrNull?.let {
                 s = s.copy(dynamicColor = it); changed.add("appearance.dynamic_color=$it")
@@ -508,8 +570,67 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                         }
                     }
                 }
-                resolveModel("chat_model")?.let { s = s.copy(chatModelId = it); changed.add("models.chat_model=$it") }
+                fun resolveModelFrom(obj: JsonObject, key: String): Uuid? {
+                    val raw = obj[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+                    return when (val res = SubAgentModelResolver.resolve(raw, s.providers)) {
+                        is SubAgentModelResolver.Result.Resolved -> res.modelId
+                        else -> {
+                            warnings.add("Could not resolve $key='$raw'")
+                            null
+                        }
+                    }
+                }
+                resolveModel("chat_model")?.let { resolved ->
+                    s = s.copy(
+                        chatModelId = resolved,
+                        assistants = if (s.botModeMigrated) s.assistants.map { a ->
+                            if (a.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID) {
+                                a.copy(chatModelId = resolved)
+                            } else a
+                        } else s.assistants,
+                    )
+                    changed.add("models.chat_model=$resolved")
+                }
                 resolveModel("fast_model")?.let { s = s.copy(fastModelId = it); changed.add("models.fast_model=$it") }
+                if (modelsObj.containsKey("deep_model")) {
+                    val deepVal = modelsObj["deep_model"]
+                    if (deepVal is JsonNull || deepVal?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+                        s = s.copy(deepModelId = null)
+                        changed.add("models.deep_model=null")
+                    } else {
+                        resolveModel("deep_model")?.let {
+                            s = s.copy(deepModelId = it); changed.add("models.deep_model=$it")
+                        }
+                    }
+                }
+                // Bot-profile nested aliases for main/fast/deep models.
+                val botObjModels = root["bot"] as? JsonObject
+                botObjModels?.let { bo ->
+                    resolveModelFrom(bo, "main_model")?.let { resolved ->
+                        s = s.copy(
+                            chatModelId = resolved,
+                            assistants = s.assistants.map { a ->
+                                if (a.id == me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID) {
+                                    a.copy(chatModelId = resolved)
+                                } else a
+                            },
+                        )
+                        changed.add("bot.main_model=$resolved")
+                    }
+                    resolveModelFrom(bo, "fast_model")?.let {
+                        s = s.copy(fastModelId = it); changed.add("bot.fast_model=$it")
+                    }
+                    if (bo.containsKey("deep_model")) {
+                        val deepVal = bo["deep_model"]
+                        if (deepVal is JsonNull || deepVal?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+                            s = s.copy(deepModelId = null); changed.add("bot.deep_model=null")
+                        } else {
+                            resolveModelFrom(bo, "deep_model")?.let {
+                                s = s.copy(deepModelId = it); changed.add("bot.deep_model=$it")
+                            }
+                        }
+                    }
+                }
                 resolveModel("image_generation_model")?.let { s = s.copy(imageGenerationModelId = it); changed.add("models.image_generation_model=$it") }
                 resolveModel("translate_model")?.let { s = s.copy(translateModeId = it); changed.add("models.translate_model=$it") }
                 resolveModel("ocr_model")?.let { s = s.copy(ocrModelId = it); changed.add("models.ocr_model=$it") }

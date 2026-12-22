@@ -15,6 +15,8 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 // ============================================================
 //  Batch file operations (Phase enhancement item 5.5)
@@ -55,6 +57,13 @@ private fun resolveBatchSources(obj: JsonObject): Result<List<String>> {
     PathSafetyGuard.check(root)?.let { v ->
         return Result.failure(IllegalArgumentException(v.detail))
     }
+    allFilesAccessGuard(root)?.let { envelope ->
+        val detail = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(envelope)
+                .jsonObject["detail"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull() ?: "permission_denied"
+        return Result.failure(IllegalArgumentException(detail))
+    }
     val rootDir = File(root)
     if (!rootDir.isDirectory) {
         return Result.failure(IllegalArgumentException("root is not a directory: $root"))
@@ -92,6 +101,190 @@ private fun batchSourcesSchema() = buildJsonObject {
 private fun batchErr(detail: String) =
     fmTextPart(fmErrEnvelope("bad_request", detail))
 
+internal fun deleteTreeNoFollow(file: File): Boolean {
+    val path = file.toPath()
+    if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
+    if (Files.isSymbolicLink(path)) {
+        runCatching { Files.deleteIfExists(path) }
+        return !Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+    }
+    if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+        return runCatching { Files.deleteIfExists(path); !Files.exists(path, LinkOption.NOFOLLOW_LINKS) }
+            .getOrDefault(false)
+    }
+    val children = file.listFiles() ?: return false
+    var ok = true
+    for (child in children) {
+        if (!deleteTreeNoFollow(child)) ok = false
+    }
+    val removed = runCatching { Files.deleteIfExists(path) }.isSuccess &&
+        !Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+    return ok && removed
+}
+
+/** Copy [src] to [dst] without following symbolic links; returns false on any failure. */
+internal fun copyTreeNoFollow(src: File, dst: File): Boolean {
+    val srcPath = src.toPath()
+    if (Files.isSymbolicLink(srcPath)) return false
+    if (Files.isDirectory(srcPath, LinkOption.NOFOLLOW_LINKS)) {
+        if (Files.exists(dst.toPath(), LinkOption.NOFOLLOW_LINKS) && !dst.mkdirs()) {
+            if (!Files.isDirectory(dst.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+        } else if (!dst.exists() && !dst.mkdirs()) {
+            return false
+        }
+        val children = src.listFiles() ?: return false
+        for (child in children) {
+            if (!copyTreeNoFollow(child, File(dst, child.name))) return false
+        }
+        return true
+    }
+    return try {
+        src.copyTo(dst, overwrite = false)
+        true
+    } catch (_: IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+}
+
+internal fun targetInsideSource(src: File, target: File): Boolean {
+    val srcCanon = runCatching { src.canonicalPath }.getOrNull() ?: return false
+    val targetCanon = runCatching { target.canonicalPath }.getOrNull() ?: return false
+    return targetCanon == srcCanon || targetCanon.startsWith(srcCanon + File.separator)
+}
+
+/** Copies [src] into [target] atomically-ish with backup/restore; returns an error reason or null. */
+internal fun placeCopiedEntry(src: File, target: File, overwrite: Boolean): String? {
+    val targetPath = target.toPath()
+    val targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+    if (targetExists && !overwrite) return "destination_exists"
+    if (targetExists && Files.isSymbolicLink(targetPath)) return "destination_symlink"
+    if (targetInsideSource(src, target)) return "target_inside_source"
+    val parent = target.parentFile ?: return "io_error"
+    if (!parent.mkdirs() && !parent.isDirectory) return "io_error"
+
+    val token = System.nanoTime()
+    val tmp = File(parent, ".${target.name}.rkcopy-${token}")
+    val backup = if (targetExists) File(parent, ".${target.name}.rkcopy-old-${token}") else null
+    try {
+        if (!copyTreeNoFollow(src, tmp)) {
+            deleteTreeNoFollow(tmp)
+            return "io_error"
+        }
+        if (backup != null && !target.renameTo(backup)) {
+            deleteTreeNoFollow(tmp)
+            return "io_error"
+        }
+        if (!tmp.renameTo(target)) {
+            deleteTreeNoFollow(tmp)
+            if (backup != null) backup.renameTo(target)
+            return "io_error"
+        }
+        if (backup != null) deleteTreeNoFollow(backup)
+        return null
+    } catch (e: SecurityException) {
+        deleteTreeNoFollow(tmp)
+        if (backup != null && !Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) backup.renameTo(target)
+        throw e
+    } catch (e: IOException) {
+        deleteTreeNoFollow(tmp)
+        if (backup != null && !Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) backup.renameTo(target)
+        return e.message ?: "io_error"
+    }
+}
+
+/** Moves [src] onto [target] with backup/restore; returns an error reason or null. */
+internal fun placeMovedEntry(
+    src: File,
+    target: File,
+    overwrite: Boolean,
+    renameSourceToTarget: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+    deleteSourceTree: (File) -> Boolean = ::deleteTreeNoFollow,
+): String? {
+    val targetPath = target.toPath()
+    val srcPath = src.toPath()
+    if (Files.isSymbolicLink(srcPath)) return "symlink_not_supported"
+    val targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+    val samePath = runCatching { src.canonicalFile == target.canonicalFile }.getOrDefault(false)
+    if (samePath) return if (overwrite) null else "destination_exists"
+    if (targetExists && !overwrite) return "destination_exists"
+    if (targetExists && Files.isSymbolicLink(targetPath)) return "destination_symlink"
+    if (targetInsideSource(src, target)) return "target_inside_source"
+    val parent = target.parentFile ?: return "io_error"
+    if (!parent.mkdirs() && !parent.isDirectory) return "io_error"
+
+    val token = System.nanoTime()
+    val backup = if (targetExists) File(parent, ".${target.name}.rkmv-old-${token}") else null
+    val tmp = File(parent, ".${target.name}.rkmv-new-${token}")
+    if (backup != null && !target.renameTo(backup)) return "io_error"
+    fun restoreBackup() {
+        if (backup != null && Files.exists(backup.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            !Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+        ) {
+            backup.renameTo(target)
+        }
+    }
+    var sourceDeletionStarted = false
+    try {
+        var placed = renameSourceToTarget(src, target)
+        var placedByCopy = false
+        if (!placed) {
+            if (!copyTreeNoFollow(src, tmp)) {
+                deleteTreeNoFollow(tmp)
+                restoreBackup()
+                return "io_error"
+            }
+            if (!tmp.renameTo(target)) {
+                deleteTreeNoFollow(tmp)
+                restoreBackup()
+                return "io_error"
+            }
+            placed = true
+            placedByCopy = true
+        }
+        if (placed && placedByCopy) {
+            sourceDeletionStarted = true
+            val deleted = try {
+                deleteSourceTree(src)
+            } catch (_: Exception) {
+                false
+            }
+            if (!deleted) {
+                // The complete copy already lives at target. If source deletion failed
+                // partially, deleting target to restore the old overwritten file would lose
+                // the only complete copy of the source data. Keep target, drop the backup.
+                if (backup != null) deleteTreeNoFollow(backup)
+                return "source_delete_failed"
+            }
+        }
+        if (backup != null) deleteTreeNoFollow(backup)
+        return null
+    } catch (e: SecurityException) {
+        deleteTreeNoFollow(tmp)
+        if (!sourceDeletionStarted && backup != null &&
+            Files.exists(backup.toPath(), LinkOption.NOFOLLOW_LINKS)
+        ) {
+            deleteTreeNoFollow(target)
+            restoreBackup()
+        } else if (sourceDeletionStarted && backup != null) {
+            deleteTreeNoFollow(backup)
+        }
+        throw e
+    } catch (e: IOException) {
+        deleteTreeNoFollow(tmp)
+        if (!sourceDeletionStarted && backup != null &&
+            Files.exists(backup.toPath(), LinkOption.NOFOLLOW_LINKS)
+        ) {
+            deleteTreeNoFollow(target)
+            restoreBackup()
+        } else if (sourceDeletionStarted && backup != null) {
+            deleteTreeNoFollow(backup)
+        }
+        return e.message ?: "io_error"
+    }
+}
+
 // ---------- batch_copy ----------
 
 fun batchCopyTool(): Tool = Tool(
@@ -120,6 +313,7 @@ fun batchCopyTool(): Tool = Tool(
             ?.let(AgentWorkspace::expand)
             ?: return@Tool batchErr("dst_dir is required")
         PathSafetyGuard.check(dstDir)?.let { v -> return@Tool batchErr(v.detail) }
+        allFilesAccessGuard(dstDir)?.let { return@Tool fmTextPart(it) }
         val overwrite = obj["overwrite"]?.jsonPrimitive?.booleanOrNull ?: false
         val sources = resolveBatchSources(obj).getOrElse { return@Tool batchErr(it.message ?: "bad input") }
 
@@ -129,18 +323,20 @@ fun batchCopyTool(): Tool = Tool(
         for (path in sources) {
             val v = PathSafetyGuard.check(path)
             if (v != null) { failed += path to v.detail; continue }
+            val accessError = allFilesAccessGuard(path)
+            if (accessError != null) { failed += path to "permission_denied"; continue }
             val src = File(path)
-            if (!src.exists()) { failed += path to "not_found"; continue }
+            if (!Files.exists(src.toPath(), LinkOption.NOFOLLOW_LINKS)) { failed += path to "not_found"; continue }
             val target = File(destination, src.name)
-            if (target.exists() && !overwrite) { failed += path to "destination_exists"; continue }
+            PathSafetyGuard.check(target.absolutePath)?.let { tv ->
+                failed += path to tv.detail
+                continue
+            }
             try {
-                destination.mkdirs()
-                if (src.isDirectory) {
-                    src.copyRecursively(target, overwrite = overwrite)
-                } else {
-                    src.copyTo(target, overwrite = overwrite)
-                }
-                success++
+                val parentAccessError = allFilesAccessGuard(target.parentFile?.absolutePath ?: dstDir)
+                if (parentAccessError != null) { failed += path to "permission_denied"; continue }
+                val err = placeCopiedEntry(src, target, overwrite)
+                if (err == null) success++ else failed += path to err
             } catch (e: SecurityException) {
                 failed += path to (e.message ?: "permission_denied")
             } catch (e: IOException) {
@@ -179,6 +375,7 @@ fun batchMoveTool(): Tool = Tool(
             ?.let(AgentWorkspace::expand)
             ?: return@Tool batchErr("dst_dir is required")
         PathSafetyGuard.check(dstDir)?.let { v -> return@Tool batchErr(v.detail) }
+        allFilesAccessGuard(dstDir)?.let { return@Tool fmTextPart(it) }
         val overwrite = obj["overwrite"]?.jsonPrimitive?.booleanOrNull ?: false
         val sources = resolveBatchSources(obj).getOrElse { return@Tool batchErr(it.message ?: "bad input") }
 
@@ -188,63 +385,20 @@ fun batchMoveTool(): Tool = Tool(
         for (path in sources) {
             val v = PathSafetyGuard.check(path)
             if (v != null) { failed += path to v.detail; continue }
+            val accessError = allFilesAccessGuard(path)
+            if (accessError != null) { failed += path to "permission_denied"; continue }
             val src = File(path)
-            if (!src.exists()) { failed += path to "not_found"; continue }
+            if (!Files.exists(src.toPath(), LinkOption.NOFOLLOW_LINKS)) { failed += path to "not_found"; continue }
             val target = File(destination, src.name)
-            if (target.exists() && !overwrite) { failed += path to "destination_exists"; continue }
+            PathSafetyGuard.check(target.absolutePath)?.let { tv ->
+                failed += path to tv.detail
+                continue
+            }
             try {
-                destination.mkdirs()
-                if (!target.exists()) {
-                    // No destination to protect: rename, copy+delete across filesystems.
-                    if (!src.renameTo(target)) {
-                        src.copyRecursively(target, overwrite = false)
-                        src.deleteRecursively()
-                    }
-                    success++
-                } else {
-                    // Overwriting: never delete the old target until the new content is in
-                    // place, so a failed move can't lose it. Move the old target aside, swap,
-                    // and only then drop the backup. Restore it if the swap fails.
-                    val backup = File(destination, "${target.name}.rkmv-old-${System.nanoTime()}")
-                    if (target.renameTo(backup)) {
-                        if (src.renameTo(target)) {
-                            backup.deleteRecursively()
-                            success++
-                        } else {
-                            val tmp = File(destination, "${target.name}.rkmv-new-${System.nanoTime()}")
-                            src.copyRecursively(tmp, overwrite = false)
-                            if (tmp.renameTo(target)) {
-                                src.deleteRecursively()
-                                backup.deleteRecursively()
-                                success++
-                            } else {
-                                tmp.deleteRecursively()
-                                backup.renameTo(target)
-                                failed += path to "io_error"
-                            }
-                        }
-                    } else {
-                        // Couldn't move the old target aside (e.g. cross-fs): copy src to a
-                        // temp beside target first. The old target is dropped only AFTER the
-                        // copy lands and is moved to a backup, so a failed swap restores the
-                        // original target instead of losing it.
-                        val tmp = File(destination, "${target.name}.rkmv-new-${System.nanoTime()}")
-                        val backup = File(destination, "${target.name}.rkmv-old-${System.nanoTime()}")
-                        src.copyRecursively(tmp, overwrite = false)
-                        if (!target.renameTo(backup)) {
-                            tmp.deleteRecursively()
-                            failed += path to "io_error"
-                        } else if (tmp.renameTo(target)) {
-                            backup.deleteRecursively()
-                            src.deleteRecursively()
-                            success++
-                        } else {
-                            tmp.deleteRecursively()
-                            backup.renameTo(target)
-                            failed += path to "io_error"
-                        }
-                    }
-                }
+                val parentAccessError = allFilesAccessGuard(target.parentFile?.absolutePath ?: dstDir)
+                if (parentAccessError != null) { failed += path to "permission_denied"; continue }
+                val err = placeMovedEntry(src, target, overwrite)
+                if (err == null) success++ else failed += path to err
             } catch (e: SecurityException) {
                 failed += path to (e.message ?: "permission_denied")
             } catch (e: IOException) {
@@ -280,15 +434,22 @@ fun batchDeleteTool(): Tool = Tool(
         var success = 0
         val failed = mutableListOf<Pair<String, String>>()
         for (path in sources) {
-            val v = PathSafetyGuard.check(path)
+            // Delete unlinks a final symlink without following it; canonical-prefix
+            // checks still reject links resolving into protected/sensitive storage.
+            val v = PathSafetyGuard.check(path, allowFinalSymlink = true)
             if (v != null) { failed += path to v.detail; continue }
+            val accessError = allFilesAccessGuard(path)
+            if (accessError != null) { failed += path to "permission_denied"; continue }
             val file = File(path)
-            if (!file.exists()) { failed += path to "not_found"; continue }
-            if (file.isDirectory && !file.listFiles().isNullOrEmpty() && !recursive) {
+            val filePath = file.toPath()
+            if (!Files.exists(filePath, LinkOption.NOFOLLOW_LINKS)) { failed += path to "not_found"; continue }
+            val isRealDir = !Files.isSymbolicLink(filePath) &&
+                Files.isDirectory(filePath, LinkOption.NOFOLLOW_LINKS)
+            if (isRealDir && !file.listFiles().isNullOrEmpty() && !recursive) {
                 failed += path to "not_empty"; continue
             }
             try {
-                val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
+                val ok = deleteTreeNoFollow(file)
                 if (ok) success++ else failed += path to "delete_failed"
             } catch (e: SecurityException) {
                 failed += path to (e.message ?: "permission_denied")

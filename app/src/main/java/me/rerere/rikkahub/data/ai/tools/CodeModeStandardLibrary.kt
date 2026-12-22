@@ -36,13 +36,17 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val CODE_MODE_FETCH_BODY_LIMIT = 8 * 1024 * 1024
 private const val CODE_MODE_FETCH_REQUEST_BODY_LIMIT = 1024 * 1024
 internal const val CODE_MODE_MAX_TIMER_DELAY_MS = 60_000L
 internal const val CODE_MODE_MAX_TIMERS = 64
+internal const val CODE_MODE_FETCH_POLL_INTERVAL_MS = 10L
+private val CODE_MODE_FETCH_REDIRECT_MODES = setOf("follow", "error", "manual")
 
 private val standardLibraryJson = Json { ignoreUnknownKeys = true }
 private val secureRandom = SecureRandom()
@@ -61,6 +65,7 @@ internal class CodeModeRuntimeControl(
     val fetchEnabled: Boolean,
     val checkFetchApproval: () -> String? = { null },
     val onFetchRecorded: (method: String, url: String, ok: Boolean, error: String?) -> Unit = { _, _, _, _ -> },
+    val onCancel: () -> Unit = {},
 ) {
     private val cancelled = AtomicBoolean(false)
     private val activeCalls = Collections.synchronizedSet(mutableSetOf<Call>())
@@ -81,9 +86,12 @@ internal class CodeModeRuntimeControl(
     }
 
     fun cancel() {
-        cancelled.set(true)
+        val first = cancelled.compareAndSet(false, true)
         val snapshot = synchronized(activeCalls) { activeCalls.toList() }
         snapshot.forEach { runCatching { it.cancel() } }
+        if (first) {
+            runCatching { onCancel() }
+        }
     }
 }
 
@@ -110,11 +118,143 @@ private fun readCodeModeBody(body: okio.BufferedSource, limit: Int): Pair<ByteAr
     }
 }
 
+private class CodeModeFetchTimeoutException : Exception("The operation timed out")
+
+private class PreparedCodeModeFetch(
+    val request: Request,
+    val client: OkHttpClient,
+    val method: String,
+    val recordedUrl: String,
+    val redirectMode: String,
+)
+
+private fun prepareCodeModeFetch(
+    rawRequest: String,
+    runtime: CodeModeRuntimeControl?,
+): PreparedCodeModeFetch {
+    if (runtime != null) {
+        if (runtime.isCancelled()) {
+            throw InterruptedException("code_mode execution was cancelled or timed out")
+        }
+        if (!runtime.fetchEnabled) {
+            throw SecurityException(
+                "fetch_disabled: Network fetch() is disabled in this session. Enable web fetch tools first."
+            )
+        }
+        runtime.checkFetchApproval()?.let { deniedReason ->
+            throw SecurityException(deniedReason)
+        }
+    }
+
+    val input = standardLibraryJson.parseToJsonElement(rawRequest).jsonObject
+    val url = input["url"]?.jsonPrimitive?.contentOrNull?.trim()
+        ?: throw IllegalArgumentException("fetch requires a URL")
+    val parsedUrl = url.toHttpUrlOrNull()
+        ?: throw IllegalArgumentException("fetch only supports absolute http:// and https:// URLs")
+    if (hostIsBlockedLiteral(parsedUrl.host)) {
+        throw SecurityException("blocked_private_address: ${parsedUrl.host}")
+    }
+
+    val method = (input["method"]?.jsonPrimitive?.contentOrNull ?: "GET").uppercase(Locale.US)
+    require(method.matches(Regex("[A-Z]+"))) { "Invalid HTTP method" }
+    val bodyText = input["body"]?.jsonPrimitive?.contentOrNull
+    val bodyBytes = when {
+        input["bodyBase64"] != null -> Base64.getDecoder().decode(
+            input["bodyBase64"]!!.jsonPrimitive.content,
+        )
+        bodyText != null -> bodyText.toByteArray(Charsets.UTF_8)
+        else -> null
+    }
+    require(bodyBytes == null || bodyBytes.size <= CODE_MODE_FETCH_REQUEST_BODY_LIMIT) {
+        "fetch request body exceeds the 1 MiB limit"
+    }
+    require(bodyBytes == null || (method != "GET" && method != "HEAD")) {
+        "$method requests cannot have a body"
+    }
+
+    val contentType = (input["headers"] as? JsonObject)?.entries
+        ?.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+        ?.value?.jsonPrimitive?.contentOrNull?.toMediaTypeOrNull()
+    val request = Request.Builder().url(parsedUrl).apply {
+        (input["headers"] as? JsonObject)?.forEach { (name, value) ->
+            value.jsonPrimitive.contentOrNull?.let { header(name, it) }
+        }
+        when {
+            bodyBytes != null -> method(method, bodyBytes.toRequestBody(contentType))
+            method in setOf("POST", "PUT", "PATCH") -> {
+                method(method, ByteArray(0).toRequestBody(contentType))
+            }
+            else -> method(method, null)
+        }
+    }.build()
+
+    val redirectMode = input["redirect"]?.jsonPrimitive?.contentOrNull ?: "follow"
+    if (redirectMode !in CODE_MODE_FETCH_REDIRECT_MODES) {
+        throw IllegalArgumentException("Invalid redirect mode: $redirectMode (expected follow, error, or manual)")
+    }
+    val requestedTimeoutMs = input["timeoutMs"]?.jsonPrimitive?.longOrNull
+    val budgetMs = runtime?.remainingBudgetMs() ?: CODE_MODE_MAX_TIMER_DELAY_MS
+    if (runtime != null && budgetMs <= 0L) {
+        throw InterruptedException("code_mode execution exceeded timeout")
+    }
+    if (requestedTimeoutMs != null && requestedTimeoutMs <= 0L) {
+        throw CodeModeFetchTimeoutException()
+    }
+    val effectiveTimeoutMs = (requestedTimeoutMs?.let { minOf(it, budgetMs) } ?: budgetMs)
+        .coerceAtLeast(1L)
+
+    val client = codeModeFetchClient.newBuilder()
+        .callTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
+        .apply {
+            if (redirectMode != "follow") {
+                followRedirects(false)
+                followSslRedirects(false)
+            }
+        }
+        .build()
+    return PreparedCodeModeFetch(
+        request = request,
+        client = client,
+        method = method,
+        recordedUrl = parsedUrl.toString(),
+        redirectMode = redirectMode,
+    )
+}
+
+private fun encodeCodeModeFetchResponse(response: okhttp3.Response, bytes: ByteArray): String =
+    buildJsonObject {
+        put("status", response.code)
+        put("statusText", response.message)
+        put("url", response.request.url.toString())
+        put("redirected", response.priorResponse != null)
+        put("bodyBase64", Base64.getEncoder().encodeToString(bytes))
+        put("headers", kotlinx.serialization.json.buildJsonArray {
+            response.headers.toMultimap().toSortedMap(String.CASE_INSENSITIVE_ORDER)
+                .forEach { (name, values) ->
+                    values.forEach { value ->
+                        add(kotlinx.serialization.json.buildJsonArray {
+                            add(kotlinx.serialization.json.JsonPrimitive(name))
+                            add(kotlinx.serialization.json.JsonPrimitive(value))
+                        })
+                    }
+                }
+        })
+    }.toString()
+
+private fun isCodeModeFetchTimeout(error: Throwable, runtime: CodeModeRuntimeControl?): Boolean {
+    if (error is CodeModeFetchTimeoutException) return true
+    val message = error.message ?: return false
+    return error is java.io.InterruptedIOException &&
+        (runtime?.isCancelled() != true) &&
+        (message.contains("timeout", ignoreCase = true) || message.contains("canceled", ignoreCase = true))
+}
+
 /**
- * Execute the native half of CodeMode fetch. Only absolute HTTP(S) URLs are accepted and the
- * guarded client rejects private, loopback and link-local addresses on every redirect hop.
- * When [runtime] is supplied, enforces capability gating, approval checks, cancellation,
- * and remaining execution budget / `AbortSignal.timeout` deadlines.
+ * Execute the native half of CodeMode fetch synchronously (used by unit tests and any
+ * non-JS caller). Only absolute HTTP(S) URLs are accepted and the guarded client rejects
+ * private, loopback and link-local addresses on every redirect hop. When [runtime] is
+ * supplied, enforces capability gating, approval checks, cancellation, and remaining
+ * execution budget / `AbortSignal.timeout` deadlines.
  */
 internal fun executeCodeModeFetch(
     rawRequest: String,
@@ -123,110 +263,22 @@ internal fun executeCodeModeFetch(
     var recordedMethod = "GET"
     var recordedUrl = ""
     return runCatching {
-        if (runtime != null) {
-            if (runtime.isCancelled()) {
-                throw InterruptedException("code_mode execution was cancelled or timed out")
-            }
-            if (!runtime.fetchEnabled) {
-                throw SecurityException(
-                    "fetch_disabled: Network fetch() is disabled in this session. Enable web fetch tools first."
-                )
-            }
-            runtime.checkFetchApproval()?.let { deniedReason ->
-                throw SecurityException(deniedReason)
-            }
-        }
-
-        val input = standardLibraryJson.parseToJsonElement(rawRequest).jsonObject
-        val url = input["url"]?.jsonPrimitive?.contentOrNull?.trim()
-            ?: throw IllegalArgumentException("fetch requires a URL")
-        recordedUrl = url
-        val parsedUrl = url.toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("fetch only supports absolute http:// and https:// URLs")
-        if (hostIsBlockedLiteral(parsedUrl.host)) {
-            throw SecurityException("blocked_private_address: ${parsedUrl.host}")
-        }
-
-        val method = (input["method"]?.jsonPrimitive?.contentOrNull ?: "GET").uppercase(Locale.US)
-        recordedMethod = method
-        require(method.matches(Regex("[A-Z]+"))) { "Invalid HTTP method" }
-        val bodyText = input["body"]?.jsonPrimitive?.contentOrNull
-        val bodyBytes = when {
-            input["bodyBase64"] != null -> Base64.getDecoder().decode(
-                input["bodyBase64"]!!.jsonPrimitive.content,
-            )
-            bodyText != null -> bodyText.toByteArray(Charsets.UTF_8)
-            else -> null
-        }
-        require(bodyBytes == null || bodyBytes.size <= CODE_MODE_FETCH_REQUEST_BODY_LIMIT) {
-            "fetch request body exceeds the 1 MiB limit"
-        }
-        require(bodyBytes == null || (method != "GET" && method != "HEAD")) {
-            "$method requests cannot have a body"
-        }
-
-        val contentType = (input["headers"] as? JsonObject)?.entries
-            ?.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
-            ?.value?.jsonPrimitive?.contentOrNull?.toMediaTypeOrNull()
-        val request = Request.Builder().url(parsedUrl).apply {
-            (input["headers"] as? JsonObject)?.forEach { (name, value) ->
-                value.jsonPrimitive.contentOrNull?.let { header(name, it) }
-            }
-            when {
-                bodyBytes != null -> method(method, bodyBytes.toRequestBody(contentType))
-                method in setOf("POST", "PUT", "PATCH") -> {
-                    method(method, ByteArray(0).toRequestBody(contentType))
-                }
-                else -> method(method, null)
-            }
-        }.build()
-
-        val redirectMode = input["redirect"]?.jsonPrimitive?.contentOrNull ?: "follow"
-        val requestedTimeoutMs = input["timeoutMs"]?.jsonPrimitive?.longOrNull
-        val budgetMs = runtime?.remainingBudgetMs() ?: CODE_MODE_MAX_TIMER_DELAY_MS
-        if (runtime != null && budgetMs <= 0L) {
-            throw InterruptedException("code_mode execution exceeded timeout")
-        }
-        val effectiveTimeoutMs = when {
-            requestedTimeoutMs != null && requestedTimeoutMs <= 0L ->
-                return codeModeError("The operation timed out", "TimeoutError")
-            requestedTimeoutMs != null -> minOf(requestedTimeoutMs, budgetMs)
-            else -> budgetMs
-        }.coerceAtLeast(1L)
-
-        val client = codeModeFetchClient.newBuilder()
-            .callTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
-            .apply {
-                if (redirectMode != "follow") {
-                    followRedirects(false)
-                    followSslRedirects(false)
-                }
-            }
-            .build()
-
-        val call = client.newCall(request)
+        val plan = prepareCodeModeFetch(rawRequest, runtime)
+        recordedMethod = plan.method
+        recordedUrl = plan.recordedUrl
+        val call = plan.client.newCall(plan.request)
         runtime?.registerCall(call)
         try {
             call.execute().use { response ->
-                if (redirectMode == "error" && response.code in 300..399) {
+                if (plan.redirectMode == "error" && response.code in 300..399) {
                     throw IllegalStateException("fetch redirected while redirect mode was 'error'")
                 }
                 val (bytes, truncated) = response.body.source().let { source ->
                     readCodeModeBody(source, CODE_MODE_FETCH_BODY_LIMIT)
                 }
                 check(!truncated) { "fetch response body exceeds the 8 MiB limit" }
-                runtime?.onFetchRecorded(method, parsedUrl.toString(), true, null)
-                buildJsonObject {
-                    put("status", response.code)
-                    put("statusText", response.message)
-                    put("url", response.request.url.toString())
-                    put("redirected", response.priorResponse != null)
-                    put("bodyBase64", Base64.getEncoder().encodeToString(bytes))
-                    put("headers", buildJsonObject {
-                        response.headers.toMultimap().toSortedMap(String.CASE_INSENSITIVE_ORDER)
-                            .forEach { (name, values) -> put(name, values.joinToString(", ")) }
-                    })
-                }.toString()
+                runtime?.onFetchRecorded(plan.method, plan.recordedUrl, true, null)
+                encodeCodeModeFetchResponse(response, bytes)
             }
         } finally {
             runtime?.unregisterCall(call)
@@ -234,13 +286,103 @@ internal fun executeCodeModeFetch(
     }.getOrElse { error ->
         val message = error.message ?: error.javaClass.simpleName
         runtime?.onFetchRecorded(recordedMethod, recordedUrl, false, message)
-        val isTimeout = error is java.io.InterruptedIOException &&
-            (runtime?.isCancelled() != true) &&
-            (message.contains("timeout", ignoreCase = true) || message.contains("canceled", ignoreCase = true))
+        val isTimeout = isCodeModeFetchTimeout(error, runtime)
         codeModeError(
             message = if (isTimeout) "The operation timed out" else message,
             errorName = if (isTimeout) "TimeoutError" else null,
         )
+    }
+}
+
+/**
+ * Non-blocking fetch dispatcher used by the JS `fetch()` implementation. OkHttp runs the
+ * request on its own dispatcher thread, so `Promise.all([fetch(...), fetch(...)])` is truly
+ * concurrent, JS can call `AbortController.abort()` while requests are in flight, and the
+ * QuickJS thread remains responsive to timers/interrupts. Completed envelopes are drained
+ * by the host event loop through `__cm_fetch_results`.
+ */
+internal class CodeModeFetchDispatcher(
+    private val runtime: CodeModeRuntimeControl,
+) {
+    private val nextId = AtomicInteger(1)
+    private val active = ConcurrentHashMap<Int, Call>()
+    private val completed = ConcurrentHashMap<Int, String>()
+
+    fun start(rawRequest: String): String {
+        return try {
+            val plan = prepareCodeModeFetch(rawRequest, runtime)
+            val id = nextId.getAndIncrement()
+            val call = plan.client.newCall(plan.request)
+            active[id] = call
+            runtime.registerCall(call)
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: Call, e: java.io.IOException) {
+                    active.remove(id)
+                    runtime.unregisterCall(call)
+                    val message = e.message ?: e.javaClass.simpleName
+                    if (completed.containsKey(id)) return
+                    runtime.onFetchRecorded(plan.method, plan.recordedUrl, false, message)
+                    val isTimeout = isCodeModeFetchTimeout(e, runtime)
+                    completed[id] = codeModeError(
+                        message = if (isTimeout) "The operation timed out" else message,
+                        errorName = if (isTimeout) "TimeoutError" else null,
+                    )
+                }
+
+                override fun onResponse(call: Call, response: okhttp3.Response) {
+                    active.remove(id)
+                    runtime.unregisterCall(call)
+                    if (completed.containsKey(id)) {
+                        response.close()
+                        return
+                    }
+                    val envelope = try {
+                        response.use { res ->
+                            if (plan.redirectMode == "error" && res.code in 300..399) {
+                                throw IllegalStateException("fetch redirected while redirect mode was 'error'")
+                            }
+                            val (bytes, truncated) = res.body.source().let { source ->
+                                readCodeModeBody(source, CODE_MODE_FETCH_BODY_LIMIT)
+                            }
+                            check(!truncated) { "fetch response body exceeds the 8 MiB limit" }
+                            runtime.onFetchRecorded(plan.method, plan.recordedUrl, true, null)
+                            encodeCodeModeFetchResponse(res, bytes)
+                        }
+                    } catch (error: Throwable) {
+                        val message = error.message ?: error.javaClass.simpleName
+                        runtime.onFetchRecorded(plan.method, plan.recordedUrl, false, message)
+                        codeModeError(message)
+                    }
+                    completed[id] = envelope
+                }
+            })
+            buildJsonObject { put("id", id) }.toString()
+        } catch (error: Throwable) {
+            val message = error.message ?: error.javaClass.simpleName
+            val isTimeout = error is CodeModeFetchTimeoutException
+            codeModeError(
+                message = if (isTimeout) "The operation timed out" else message,
+                errorName = if (isTimeout) "TimeoutError" else null,
+            )
+        }
+    }
+
+    fun cancel(id: Int) {
+        val call = active.remove(id) ?: return
+        runtime.unregisterCall(call)
+        runCatching { call.cancel() }
+    }
+
+    fun drainCompleted(): String {
+        val ids = completed.keys.toList()
+        if (ids.isEmpty()) return "[]"
+        return ids.joinToString(separator = ",", prefix = "[", postfix = "]") { id ->
+            val envelope = completed.remove(id) ?: "{\"__cm_error\":\"cancelled\"}"
+            buildJsonObject {
+                put("id", id)
+                put("envelope", envelope)
+            }.toString()
+        }
     }
 }
 
@@ -456,6 +598,7 @@ internal object CodeModeStandardLibrary {
     ) {
         val global = context.globalObject
         fun bind(name: String, function: JSCallFunction) = global.setProperty(name, function)
+        val fetchDispatcher = CodeModeFetchDispatcher(runtime)
         val startNanos = System.nanoTime()
         val timeOriginMs = System.currentTimeMillis().toDouble()
 
@@ -521,9 +664,13 @@ internal object CodeModeStandardLibrary {
                 value = args.getOrNull(2) as? String ?: "",
             )
         }
-        bind("__cm_fetch") { args ->
-            executeCodeModeFetch(args.getOrNull(0) as? String ?: "{}", runtime)
+        bind("__cm_fetch_start") { args ->
+            fetchDispatcher.start(args.getOrNull(0) as? String ?: "{}")
         }
+        bind("__cm_fetch_cancel") { args ->
+            (args.getOrNull(0) as? Number)?.toInt()?.let(fetchDispatcher::cancel)
+        }
+        bind("__cm_fetch_results") { fetchDispatcher.drainCompleted() }
         bind("__cm_number_format") { args ->
             formatCodeModeNumber(
                 locale = args.getOrNull(0) as? String ?: "en-US",
@@ -568,7 +715,9 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
     const digestNative = globalThis.__cm_digest;
     const urlParseNative = globalThis.__cm_url_parse;
     const urlMutateNative = globalThis.__cm_url_mutate;
-    const fetchNative = globalThis.__cm_fetch;
+    const fetchStartNative = globalThis.__cm_fetch_start;
+    const fetchCancelNative = globalThis.__cm_fetch_cancel;
+    const fetchResultsNative = globalThis.__cm_fetch_results;
     const numberFormatNative = globalThis.__cm_number_format;
     const dateFormatNative = globalThis.__cm_date_format;
     const collatorCompareNative = globalThis.__cm_collator_compare;
@@ -891,7 +1040,6 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
     // Prevents blocking microtasks, enforces chronological ordering, supports concurrent
     // Promise.all([sleep(...), sleep(...)]), bounds total timers, and drops unref timers once settled.
     let nextTimerId = 1;
-    let totalTimersScheduled = 0;
     const MAX_TIMERS = $CODE_MODE_MAX_TIMERS;
     const timers = new Map();
 
@@ -902,10 +1050,9 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
     }
     function scheduleTimer(callback, delay, args, interval, unref) {
         if (typeof callback !== "function") throw new TypeError("Timer callback must be a function");
-        if (totalTimersScheduled >= MAX_TIMERS) {
-            throw new RangeError("code_mode exceeded maximum of " + MAX_TIMERS + " scheduled timers");
+        if (timers.size >= MAX_TIMERS) {
+            throw new RangeError("code_mode exceeded maximum of " + MAX_TIMERS + " active timers");
         }
-        totalTimersScheduled++;
         const id = nextTimerId++;
         const ms = clampDelay(delay);
         timers.set(id, {
@@ -974,11 +1121,6 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
                 const entry = due[i];
                 if (!timers.has(entry.id)) continue;
                 if (entry.interval) {
-                    if (totalTimersScheduled >= MAX_TIMERS) {
-                        timers.delete(entry.id);
-                        throw new RangeError("code_mode exceeded maximum of " + MAX_TIMERS + " timer ticks");
-                    }
-                    totalTimersScheduled++;
                     entry.dueAt = nowNative() + entry.delay;
                 } else {
                     timers.delete(entry.id);
@@ -1066,24 +1208,43 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
     class Headers {
         constructor(init) {
             this._map = new Map();
-            if (init instanceof Headers) init.forEach((value, name) => this.set(name, value));
-            else if (Array.isArray(init)) init.forEach((pair) => this.append(pair[0], pair[1]));
-            else if (init) Object.keys(init).forEach((name) => this.set(name, init[name]));
+            if (init instanceof Headers) {
+                init._map.forEach((values, name) => this._map.set(name, values.slice()));
+            }
+            else if (Array.isArray(init)) init.forEach((pair) => {
+                if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("Headers init entries must be [name, value] pairs");
+                this.append(pair[0], pair[1]);
+            });
+            else if (init) Object.keys(init).forEach((name) => {
+                const value = init[name];
+                if (Array.isArray(value)) value.forEach((item) => this.append(name, item));
+                else this.set(name, value);
+            });
         }
         _name(name) { return String(name).toLowerCase(); }
         append(name, value) {
             name = this._name(name);
-            this._map.set(name, this._map.has(name) ? this._map.get(name) + ", " + String(value) : String(value));
+            const existing = this._map.get(name);
+            if (existing) existing.push(String(value));
+            else this._map.set(name, [String(value)]);
         }
         delete(name) { this._map.delete(this._name(name)); }
-        get(name) { const value = this._map.get(this._name(name)); return value === undefined ? null : value; }
-        getSetCookie() { const value = this.get("set-cookie"); return value == null ? [] : [value]; }
+        get(name) {
+            const values = this._map.get(this._name(name));
+            return values === undefined ? null : values.join(", ");
+        }
+        getSetCookie() {
+            const values = this._map.get("set-cookie");
+            return values === undefined ? [] : values.slice();
+        }
         has(name) { return this._map.has(this._name(name)); }
-        set(name, value) { this._map.set(this._name(name), String(value)); }
-        forEach(callback, thisArg) { this._map.forEach((value, name) => callback.call(thisArg, value, name, this)); }
+        set(name, value) { this._map.set(this._name(name), [String(value)]); }
+        forEach(callback, thisArg) {
+            this._map.forEach((values, name) => callback.call(thisArg, values.join(", "), name, this));
+        }
         *keys() { yield* this._map.keys(); }
-        *values() { yield* this._map.values(); }
-        *entries() { yield* this._map.entries(); }
+        *values() { for (const values of this._map.values()) yield values.join(", "); }
+        *entries() { for (const [name, values] of this._map) yield [name, values.join(", ")]; }
         [Symbol.iterator]() { return this.entries(); }
     }
     class Request {
@@ -1094,7 +1255,11 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
             this.method = String(init.method || (previous && previous.method) || "GET").toUpperCase();
             this.headers = new Headers(init.headers || (previous && previous.headers) || undefined);
             this.signal = init.signal || (previous && previous.signal) || AbortSignal._create();
-            this.redirect = init.redirect || (previous && previous.redirect) || "follow";
+            const redirect = init.redirect || (previous && previous.redirect) || "follow";
+            if (["follow", "error", "manual"].indexOf(redirect) < 0) {
+                throw new TypeError("Invalid redirect mode: " + redirect);
+            }
+            this.redirect = redirect;
             this._body = init.body !== undefined ? init.body : previous && previous._body;
             this.bodyUsed = false;
         }
@@ -1156,6 +1321,7 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
             return new Response(new TextEncoder().encode(JSON.stringify(data)), init);
         }
     }
+    const pendingFetches = new Map();
     function fetch(input, init) {
         return new Promise((resolve, reject) => {
             try {
@@ -1173,19 +1339,71 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
                 if (request.signal && typeof request.signal._deadlineAt === "number") {
                     payload.timeoutMs = Math.max(0, Math.ceil(request.signal._deadlineAt - nowNative()));
                 }
-                const envelope = JSON.parse(fetchNative(JSON.stringify(payload)));
-                request.signal.throwIfAborted();
-                if (envelope.__cm_error) {
-                    if (envelope.__cm_error_name === "TimeoutError") {
-                        throw new DOMException(envelope.__cm_error, "TimeoutError");
+                const started = JSON.parse(fetchStartNative(JSON.stringify(payload)));
+                if (started.__cm_error) {
+                    if (started.__cm_error_name === "TimeoutError") {
+                        throw new DOMException(started.__cm_error, "TimeoutError");
                     }
-                    throw new TypeError(envelope.__cm_error);
+                    throw new TypeError(started.__cm_error);
                 }
-                const response = new Response(base64DecodeNative(envelope.bodyBase64 || ""), envelope);
-                resolve(response);
+                const id = started.id;
+                const entry = { settled: false };
+                pendingFetches.set(id, entry);
+                const cleanup = function() {
+                    pendingFetches.delete(id);
+                    if (request.signal) request.signal.removeEventListener("abort", onAbort);
+                };
+                const onAbort = function() {
+                    if (entry.settled) return;
+                    entry.settled = true;
+                    cleanup();
+                    fetchCancelNative(id);
+                    const reason = request.signal && request.signal.reason !== undefined
+                        ? request.signal.reason
+                        : abortError();
+                    reject(reason);
+                };
+                entry.resolve = function(response) {
+                    if (entry.settled) return;
+                    entry.settled = true;
+                    cleanup();
+                    resolve(response);
+                };
+                entry.reject = function(error) {
+                    if (entry.settled) return;
+                    entry.settled = true;
+                    cleanup();
+                    reject(error);
+                };
+                if (request.signal) {
+                    if (request.signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    request.signal.addEventListener("abort", onAbort);
+                }
             } catch (error) { reject(error); }
         });
     }
+    globalThis.__cm_fetch_dispatch = function() {
+        const items = JSON.parse(fetchResultsNative());
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const entry = pendingFetches.get(item.id);
+            if (!entry) continue;
+            const envelope = JSON.parse(item.envelope);
+            if (envelope.__cm_error) {
+                if (envelope.__cm_error_name === "TimeoutError") {
+                    entry.reject(new DOMException(envelope.__cm_error, "TimeoutError"));
+                } else {
+                    entry.reject(new TypeError(envelope.__cm_error));
+                }
+            } else {
+                entry.resolve(new Response(base64DecodeNative(envelope.bodyBase64 || ""), envelope));
+            }
+        }
+    };
+    globalThis.__cm_pending_fetches = function() { return pendingFetches.size; };
     expose("Headers", Headers);
     expose("Request", Request);
     expose("Response", Response);
@@ -1244,7 +1462,8 @@ internal val CODE_MODE_STANDARD_LIBRARY_JS = """
     [
         "__cm_now", "__cm_time_origin", "__cm_fetch_enabled", "__cm_utf8_encode", "__cm_utf8_decode",
         "__cm_btoa", "__cm_atob", "__cm_base64_decode", "__cm_base64_encode", "__cm_random_bytes",
-        "__cm_random_uuid", "__cm_digest", "__cm_url_parse", "__cm_url_mutate", "__cm_fetch", "__cm_number_format",
+        "__cm_random_uuid", "__cm_digest", "__cm_url_parse", "__cm_url_mutate",
+        "__cm_fetch_start", "__cm_fetch_cancel", "__cm_fetch_results", "__cm_number_format",
         "__cm_date_format", "__cm_collator_compare"
     ].forEach(function(name) { delete globalThis[name]; });
 })();

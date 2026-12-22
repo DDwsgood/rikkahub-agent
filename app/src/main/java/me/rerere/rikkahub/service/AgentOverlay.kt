@@ -19,8 +19,51 @@ import android.widget.ImageView
 import me.rerere.rikkahub.R
 
 /**
+ * Pure reference-counting state for [AgentOverlay]. Legacy callers use acquire/release
+ * (one reference per generation flow); newer callers can key references by a token
+ * (conversation id) so repeated show calls for the same owner are idempotent.
+ * The overlay is hidden only when the last active reference is released.
+ */
+internal class OverlayRefCounter {
+    private var legacyActive = 0
+    private val tokens = mutableSetOf<String>()
+
+    @Synchronized
+    fun acquire(): Boolean {
+        legacyActive++
+        return true
+    }
+
+    @Synchronized
+    fun acquire(token: String): Boolean = tokens.add(token)
+
+    /** Returns true only when a legacy reference was actually released and nothing remains. */
+    @Synchronized
+    fun release(): Boolean {
+        if (legacyActive <= 0) return false
+        legacyActive--
+        return isEmptyLocked()
+    }
+
+    /** Returns true only when [token] was actually held and its release emptied the counter. */
+    @Synchronized
+    fun release(token: String): Boolean {
+        if (!tokens.remove(token)) return false
+        return isEmptyLocked()
+    }
+
+    @Synchronized
+    fun isEmpty(): Boolean = isEmptyLocked()
+
+    private fun isEmptyLocked(): Boolean = legacyActive == 0 && tokens.isEmpty()
+
+    @Synchronized
+    internal fun activeCountForTest(): Int = legacyActive + tokens.size
+}
+
+/**
  * Compact working-status icon anchored to the right edge at 25% of the screen height
- * while an agent generation turn is active. Uses TYPE_APPLICATION_OVERLAY with
+ * while one or more agent generation turns are active. Uses TYPE_APPLICATION_OVERLAY with
  * FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE so tapping it performs no action and never
  * intercepts user gestures. No-ops silently if SYSTEM_ALERT_WINDOW is not granted.
  */
@@ -34,6 +77,7 @@ object AgentOverlay {
     @Volatile private var view: View? = null
     @Volatile private var pulseAnimator: ObjectAnimator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val refCounter = OverlayRefCounter()
 
     fun canShow(context: Context): Boolean = Settings.canDrawOverlays(context)
 
@@ -43,12 +87,41 @@ object AgentOverlay {
             Log.d(TAG, "show: SYSTEM_ALERT_WINDOW not granted, no-op")
             return
         }
-        mainHandler.post { showInternal(app, text) }
+        mainHandler.post {
+            refCounter.acquire()
+            showInternal(app, text)
+        }
+    }
+
+    /** Token-keyed show; repeated calls for the same token do not add extra references. */
+    fun showWithToken(context: Context, token: String, text: String = "The agent is working") {
+        val app = context.applicationContext
+        if (!canShow(app)) {
+            Log.d(TAG, "showWithToken: SYSTEM_ALERT_WINDOW not granted, no-op")
+            return
+        }
+        mainHandler.post {
+            refCounter.acquire(token)
+            showInternal(app, text)
+        }
     }
 
     fun hide(context: Context) {
         val app = context.applicationContext
-        mainHandler.post { hideInternal(app) }
+        mainHandler.post {
+            if (refCounter.release()) {
+                hideInternal(app)
+            }
+        }
+    }
+
+    fun hideWithToken(context: Context, token: String) {
+        val app = context.applicationContext
+        mainHandler.post {
+            if (refCounter.release(token)) {
+                hideInternal(app)
+            }
+        }
     }
 
     @SuppressLint("RtlHardcoded")

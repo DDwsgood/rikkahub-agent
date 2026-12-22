@@ -64,14 +64,30 @@ data class MessageDayCount(val day: String, val count: Int)
 // 在 json_each() 的参数内校验 JSON，避免损坏行导致整个统计查询失败。
 // 使用 CASE 而非依赖 WHERE 条件的求值顺序，无效 JSON 按空数组处理。
 private const val VALID_MESSAGES_JSON = "CASE WHEN json_valid(mn.messages) THEN mn.messages ELSE '[]' END"
+private const val VISIBLE_SESSION_FILTER =
+    "(ts.session_kind IS NULL OR ts.session_kind NOT IN ('scratchpad', 'task'))"
+// A node's `messages` array holds every edited/regenerated variant; only the selected
+// variant is part of the conversation and should be counted.
+private const val SELECTED_MESSAGE_INDEX =
+    "CASE WHEN mn.select_index >= 0 AND mn.select_index < json_array_length($VALID_MESSAGES_JSON) " +
+        "THEN mn.select_index ELSE 0 END"
+
+private const val STATS_FROM = "FROM message_node mn " +
+    "JOIN conversationentity c ON c.id = mn.conversation_id " +
+    "LEFT JOIN task_sessions ts ON ts.conversation_id = mn.conversation_id " +
+    "JOIN json_each($VALID_MESSAGES_JSON) j " +
+    "WHERE $VISIBLE_SESSION_FILTER AND CAST(j.key AS INTEGER) = $SELECTED_MESSAGE_INDEX"
 
 // SQLite json_each() 展开 messages JSON 数组，json_extract() 提取 Token 字段并聚合
 private val TOKEN_STATS_SQL = SimpleSQLiteQuery(
     "SELECT COUNT(*) AS totalMessages, " +
-        "COALESCE(SUM(CAST(json_extract(j.value, '$.usage.promptTokens') AS INTEGER)), 0) AS promptTokens, " +
-        "COALESCE(SUM(CAST(json_extract(j.value, '$.usage.completionTokens') AS INTEGER)), 0) AS completionTokens, " +
-        "COALESCE(SUM(CAST(json_extract(j.value, '$.usage.cachedTokens') AS INTEGER)), 0) AS cachedTokens " +
-        "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j"
+        "COALESCE(SUM(COALESCE(CAST(json_extract(j.value, '$.usage.promptTokens') AS INTEGER), 0) + " +
+        "COALESCE(CAST(json_extract(j.value, '$.usage.priorPromptTokens') AS INTEGER), 0)), 0) AS promptTokens, " +
+        "COALESCE(SUM(COALESCE(CAST(json_extract(j.value, '$.usage.completionTokens') AS INTEGER), 0) + " +
+        "COALESCE(CAST(json_extract(j.value, '$.usage.priorCompletionTokens') AS INTEGER), 0)), 0) AS completionTokens, " +
+        "COALESCE(SUM(COALESCE(CAST(json_extract(j.value, '$.usage.cachedTokens') AS INTEGER), 0) + " +
+        "COALESCE(CAST(json_extract(j.value, '$.usage.priorCachedTokens') AS INTEGER), 0)), 0) AS cachedTokens " +
+        STATS_FROM
 )
 
 suspend fun MessageNodeDAO.getTokenStats(): MessageTokenStats = getTokenStatsRaw(TOKEN_STATS_SQL)
@@ -82,8 +98,8 @@ suspend fun MessageNodeDAO.getMessageCountPerDay(startDate: String): List<Messag
         SimpleSQLiteQuery(
             "SELECT substr(json_extract(j.value, '$.createdAt'), 1, 10) AS day, " +
                 "COUNT(*) AS count " +
-                "FROM message_node mn, json_each($VALID_MESSAGES_JSON) j " +
-                "WHERE json_extract(j.value, '$.role') = 'user' " +
+                STATS_FROM + " " +
+                "AND json_extract(j.value, '$.role') = 'user' " +
                 "AND json_extract(j.value, '$.createdAt') >= ? " +
                 "GROUP BY day",
             arrayOf(startDate)

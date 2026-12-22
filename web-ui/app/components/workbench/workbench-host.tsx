@@ -8,6 +8,13 @@ import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 
 import { getCodePreviewLanguage } from "./code-preview-language";
+import {
+  buildHtmlPreviewDocument,
+  buildStaticSvgDocument,
+  HTML_PREVIEW_SANDBOX,
+  MERMAID_PREVIEW_CONFIG,
+  STATIC_PREVIEW_SANDBOX,
+} from "./preview-documents";
 import type { WorkbenchPanel } from "./workbench-context";
 
 interface WorkbenchHostProps {
@@ -28,6 +35,8 @@ function readStringField(payload: Record<string, unknown>, key: string): string 
 function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
   const { t } = useTranslation();
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
+  const [mermaidSvg, setMermaidSvg] = React.useState<string | null>(null);
+  const [mermaidError, setMermaidError] = React.useState<string | null>(null);
 
   const language = readStringField(panel.payload, "language");
   const normalizedLanguage = getCodePreviewLanguage(language);
@@ -43,85 +52,47 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
     setMode(canRenderPreview ? "preview" : "source");
   }, [canRenderPreview, panel.payload]);
 
+  React.useEffect(() => {
+    if (mode !== "preview" || normalizedLanguage !== "mermaid") return;
+    const source = code.trim();
+    if (!source) {
+      setMermaidSvg(null);
+      setMermaidError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setMermaidSvg(null);
+    setMermaidError(null);
+
+    const renderDiagram = async () => {
+      try {
+        const { default: mermaid } = await import("mermaid");
+        if (cancelled) return;
+        mermaid.initialize(MERMAID_PREVIEW_CONFIG);
+        const id = `workbench-mermaid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const result = await mermaid.render(id, source);
+        if (cancelled) return;
+        setMermaidSvg(result.svg);
+      } catch (error) {
+        if (cancelled) return;
+        setMermaidError(error instanceof Error ? error.message : String(error));
+      }
+    };
+
+    void renderDiagram();
+    return () => {
+      cancelled = true;
+    };
+  }, [code, mode, normalizedLanguage]);
+
   const iframeDoc = React.useMemo(() => {
     if (normalizedLanguage === "html") {
-      return code;
+      return buildHtmlPreviewDocument(code);
     }
 
     if (normalizedLanguage === "svg") {
-      return `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;padding:16px;">${code}</body></html>`;
-    }
-
-    if (normalizedLanguage === "mermaid") {
-      const encodedCode = encodeURIComponent(code);
-      return `<!doctype html>
-<html>
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <style>
-      html, body {
-        margin: 0;
-        padding: 0;
-        background: #ffffff;
-        color: #1f2937;
-        font-family: ui-sans-serif, system-ui, sans-serif;
-      }
-      #container {
-        min-height: 100vh;
-        box-sizing: border-box;
-        padding: 16px;
-        display: flex;
-        justify-content: center;
-      }
-      #diagram {
-        width: 100%;
-      }
-      #error {
-        display: none;
-        width: 100%;
-        white-space: pre-wrap;
-        color: #b91c1c;
-        background: #fef2f2;
-        border: 1px solid #fecaca;
-        border-radius: 8px;
-        padding: 12px;
-        font-size: 12px;
-      }
-    </style>
-  </head>
-  <body>
-    <div id="container">
-      <div id="diagram"></div>
-      <pre id="error"></pre>
-    </div>
-    <script type="module">
-      import mermaid from "https://esm.sh/mermaid@11";
-
-      const source = decodeURIComponent("${encodedCode}");
-      const diagram = document.getElementById("diagram");
-      const errorEl = document.getElementById("error");
-
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "loose",
-      });
-
-      try {
-        const id = "mermaid-" + Math.random().toString(36).slice(2);
-        const result = await mermaid.render(id, source.trim());
-        if (diagram) {
-          diagram.innerHTML = result.svg;
-        }
-      } catch (error) {
-        if (errorEl) {
-          errorEl.style.display = "block";
-          errorEl.textContent = error instanceof Error ? error.message : String(error);
-        }
-      }
-    </script>
-  </body>
-</html>`;
+      return buildStaticSvgDocument(code);
     }
 
     return "";
@@ -159,10 +130,29 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
             <div className="h-full overflow-auto p-4">
               <Markdown content={code} allowCodePreview={false} />
             </div>
+          ) : normalizedLanguage === "mermaid" ? (
+            mermaidError ? (
+              <pre className="h-full overflow-auto whitespace-pre-wrap p-4 text-xs text-destructive">
+                {mermaidError}
+              </pre>
+            ) : mermaidSvg ? (
+              <iframe
+                title={panel.title}
+                sandbox={STATIC_PREVIEW_SANDBOX}
+                srcDoc={buildStaticSvgDocument(mermaidSvg)}
+                className="h-full w-full border-0"
+              />
+            ) : (
+              <div className="h-full overflow-auto p-4 text-xs text-muted-foreground">
+                {t("workbench.rendering")}
+              </div>
+            )
           ) : (
             <iframe
               title={panel.title}
-              sandbox="allow-scripts allow-same-origin"
+              sandbox={
+                normalizedLanguage === "html" ? HTML_PREVIEW_SANDBOX : STATIC_PREVIEW_SANDBOX
+              }
               srcDoc={iframeDoc}
               className="h-full w-full border-0"
             />

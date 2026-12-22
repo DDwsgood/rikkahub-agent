@@ -22,6 +22,11 @@ data class ScheduledJobEntity(
     val name: String,
     /** Required iff mode='llm'. Nullable since v21 (mode='direct' has no prompt). */
     val prompt: String? = null,
+    /**
+     * Legacy multi-assistant owner id. Still read by CronJobWorker / exposed in
+     * `list_jobs` output for backward compatibility; Bot mode pins new jobs to
+     * DEFAULT_ASSISTANT_ID. Kept in the schema until runtime call sites stop reading it.
+     */
     val assistantId: String,
     /** "once" | "cron". v20's "interval" rows migrate to "cron" + "@every Ns". */
     val scheduleType: String,
@@ -41,6 +46,11 @@ data class ScheduledJobEntity(
     val startAtUnixMs: Long? = null,                // optional, cron only
     val endAtUnixMs: Long? = null,                  // optional, cron only
     val maxRuns: Int? = null,                       // optional, cron only — successful fires
+    /**
+     * Successful scheduled runs, the authority for [maxRuns]. Written only by
+     * ScheduledJobRunDao.updateCountingSuccess. Values stored by versions that derived it from
+     * the trimmed history are kept as the starting point, since the exact count is not recoverable.
+     */
     @ColumnInfo(defaultValue = "0")
     val runsSoFar: Int = 0,
     @ColumnInfo(defaultValue = "'fire_once'")

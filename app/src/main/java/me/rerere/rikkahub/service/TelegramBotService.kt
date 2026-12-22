@@ -11,19 +11,31 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -95,6 +107,8 @@ class TelegramBotService : Service() {
     internal val settingsStore: SettingsStore by inject()
     internal val taskSessionRepo: TaskSessionRepository by inject()
     internal val taskArtifactRepo: TaskArtifactRepository by inject()
+    internal val taskSessionEngine: me.rerere.rikkahub.data.bot.TaskSessionEngine by inject()
+    internal val escalationCoordinator: me.rerere.rikkahub.data.bot.TaskEscalationCoordinator by inject()
     internal val doctorChecks: me.rerere.rikkahub.ui.pages.setting.doctor.DoctorChecks by inject()
     internal val agentRunRepo: me.rerere.rikkahub.data.agentrun.AgentRunRepository by inject()
     // Phase 24 — shared long-poll stall tracker. The poll loop stamps it on every
@@ -115,6 +129,14 @@ class TelegramBotService : Service() {
     // Phase 24 — the periodic poll-stall checker coroutine. Launched alongside the poll
     // loop in onStartCommand, cancelled with the service scope.
     private var pollStallCheckerJob: Job? = null
+    private var escalationBridgeJob: Job? = null
+
+    private data class ForwardedEscalation(
+        val chatId: Long,
+        val messageId: Long,
+        val token: String,
+    )
+    private val forwardedEscalations = java.util.concurrent.ConcurrentHashMap<String, ForwardedEscalation>()
 
     /**
      * Per-chat serialization for non-built-in messages. The poll loop launches each
@@ -219,6 +241,10 @@ class TelegramBotService : Service() {
     private val pendingActiveIncomingRemovals: java.util.concurrent.ConcurrentHashMap<Uuid, Job> =
         java.util.concurrent.ConcurrentHashMap<Uuid, Job>()
 
+    /** Monotonic id of the current pollLoop instance; stale loops must not clear a newer
+     *  loop's isPollWakeLockHeld flag or release its WakeLock state. */
+    private val pollLoopSerial = java.util.concurrent.atomic.AtomicLong(0)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -275,7 +301,10 @@ class TelegramBotService : Service() {
         if (configUnbindWatcherJob?.isActive != true) {
             configUnbindWatcherJob = scope.launch { watchConfigChangesForImmediateUnbind() }
         }
-        isRunning = true
+        if (escalationBridgeJob?.isActive != true) {
+            escalationBridgeJob = scope.launch { watchPendingEscalationsForTelegram() }
+        }
+        setRunning(true)
         // START_NOT_STICKY: don't auto-revive; revival without a fresh foreground ticket would
         // crash with the same exception. The boot receiver, RikkaHubApp.onCreate, and the user
         // re-enable cover the legitimate restart paths.
@@ -283,9 +312,230 @@ class TelegramBotService : Service() {
     }
 
     override fun onDestroy() {
-        isRunning = false
+        setRunning(false)
+        setPollWakeLockHeld(false)
+        escalationBridgeJob = null
+        forwardedEscalations.clear()
+        EscalationPickRegistry.clear()
         scope.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * Forwards background TaskSession escalations (Cron / Telegram / Main Bot tasks waiting in
+     * MANUAL or AUTO_REVIEW) to the user's Telegram chat with inline action buttons. Lives for
+     * the lifetime of the foreground service; entries are removed when the pending map clears.
+     */
+    private suspend fun watchPendingEscalationsForTelegram() {
+        escalationCoordinator.pendingEscalations.collect { pendingMap ->
+            val activeKeys = pendingMap.entries.map { (taskId, esc) -> "$taskId|${esc.id}" }.toSet()
+            val stale = forwardedEscalations.keys.filter { it !in activeKeys }
+            for (key in stale) {
+                val entry = forwardedEscalations.remove(key) ?: continue
+                EscalationPickRegistry.remove(entry.token)
+                runCatching {
+                    client.editMessageText(entry.chatId, entry.messageId, "✅ 审批已处理或已取消")
+                }
+            }
+            for ((taskId, esc) in pendingMap) {
+                val key = "$taskId|${esc.id}"
+                if (forwardedEscalations.containsKey(key)) continue
+                val cfg = runCatching { prefs.current() }.getOrNull() ?: continue
+                if (!cfg.isUsable || cfg.whitelist.isEmpty()) continue
+                val mappedChats = runCatching {
+                    chatRepo.listByConversationId(taskId.toString()).map { it.chatId }
+                }.getOrDefault(emptyList())
+                val targetChat = cfg.defaultChatId?.takeIf { it in cfg.whitelist }
+                    ?: mappedChats.firstOrNull { it in cfg.whitelist }
+                    ?: cfg.whitelist.singleOrNull()
+                    ?: continue
+                val token = EscalationPickRegistry.register(taskId, esc.id, esc.kind)
+                val body = buildEscalationPromptText(esc)
+                val keyboard = buildEscalationApprovalKeyboard(token, esc.kind, esc.options)
+                val sent = runCatching {
+                    client.sendMessage(
+                        chatId = targetChat,
+                        text = body,
+                        parseMode = PARSE_MODE_HTML,
+                        replyMarkup = keyboard,
+                    )
+                }.getOrNull()
+                if (sent == null) {
+                    EscalationPickRegistry.remove(token)
+                    continue
+                }
+                val msgId = sent["message_id"]?.jsonPrimitive?.longOrNull
+                if (msgId == null) {
+                    EscalationPickRegistry.remove(token)
+                    continue
+                }
+                forwardedEscalations[key] = ForwardedEscalation(targetChat, msgId, token)
+            }
+        }
+    }
+
+    private fun buildEscalationPromptText(
+        esc: me.rerere.rikkahub.data.bot.PendingTaskEscalation,
+    ): String = buildString {
+        appendLine("⚠️ <b>Background task needs your action</b>")
+        appendLine()
+        when (esc.kind) {
+            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL -> {
+                appendLine("Tool: <code>${TelegramHtmlRenderer.escape(esc.toolName.orEmpty())}</code>")
+                if (esc.question.isNotBlank()) appendLine(TelegramHtmlRenderer.escape(esc.question))
+                if (esc.blockingReason.isNotBlank()) {
+                    appendLine("<i>${TelegramHtmlRenderer.escape(esc.blockingReason.take(300))}</i>")
+                }
+                esc.toolArgsPreview?.takeIf { it.isNotBlank() }?.let { preview ->
+                    val redacted = me.rerere.rikkahub.data.bot.ConversationRedactor.redact(preview).take(600)
+                    appendLine("<pre>${TelegramHtmlRenderer.escape(redacted)}</pre>")
+                }
+            }
+            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST -> {
+                if (esc.question.isNotBlank()) appendLine(TelegramHtmlRenderer.escape(esc.question))
+                esc.requestedPack?.let { appendLine("Pack: <code>${TelegramHtmlRenderer.escape(it.wire)}</code>") }
+                if (esc.blockingReason.isNotBlank()) {
+                    appendLine(TelegramHtmlRenderer.escape(esc.blockingReason.take(300)))
+                }
+                esc.targetScope?.let { appendLine("Scope: ${TelegramHtmlRenderer.escape(it.take(200))}") }
+            }
+            else -> {
+                if (esc.question.isNotBlank()) appendLine(TelegramHtmlRenderer.escape(esc.question))
+                if (esc.blockingReason.isNotBlank()) {
+                    appendLine("<i>${TelegramHtmlRenderer.escape(esc.blockingReason.take(300))}</i>")
+                }
+                if (!esc.canParentAnswer) {
+                    appendLine("<i>This clarification requires your direct answer.</i>")
+                }
+                if (esc.options.isEmpty()) {
+                    appendLine("<i>Free-text clarifications must be answered in the app task card.</i>")
+                }
+            }
+        }
+    }.trimEnd()
+
+    private suspend fun handleEscalationCallback(cq: TelegramCallbackQuery) {
+        val rest = cq.data.removePrefix(ESCALATION_CB_PREFIX)
+        val parts = rest.split(":", limit = 2)
+        if (parts.size != 2) {
+            client.answerCallbackQuery(cq.callbackQueryId, "malformed approval callback")
+            return
+        }
+        val token = parts[0]
+        val action = parts[1]
+        val target = EscalationPickRegistry.resolve(token) ?: run {
+            client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
+            return
+        }
+        val pending = escalationCoordinator.getPending(target.taskConversationId)
+        if (pending == null || pending.id != target.escalationId) {
+            client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
+            return
+        }
+        val key = "${target.taskConversationId}|${target.escalationId}"
+        forwardedEscalations[key]?.let { forwarded ->
+            if (forwarded.chatId != cq.chatId) {
+                client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
+                return
+            }
+        }
+        val resultText: String
+        when (target.kind) {
+            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL -> {
+                val approved = when (action) {
+                    ESCALATION_ACTION_ALLOW_ONCE -> true
+                    ESCALATION_ACTION_DENY -> false
+                    else -> {
+                        client.answerCallbackQuery(cq.callbackQueryId, "unknown action")
+                        return
+                    }
+                }
+                val toolCallId = pending.toolCallId
+                if (toolCallId.isNullOrBlank()) {
+                    client.answerCallbackQuery(cq.callbackQueryId, "tool call is missing; use the app")
+                    return
+                }
+                client.answerCallbackQuery(
+                    cq.callbackQueryId,
+                    if (approved) "✅ Approved (once)" else "❌ Denied",
+                )
+                chatService.handleToolApproval(
+                    conversationId = target.taskConversationId,
+                    toolCallId = toolCallId,
+                    approved = approved,
+                    reason = if (!approved) "Denied by user via Telegram" else "",
+                    toolName = pending.toolName,
+                )
+                resultText = if (approved) "✅ Approved once" else "❌ Denied"
+            }
+            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST -> {
+                val approved: Boolean
+                val grantGlobal: Boolean
+                when (action) {
+                    ESCALATION_ACTION_ALLOW_ONCE -> { approved = true; grantGlobal = false }
+                    ESCALATION_ACTION_ALLOW_GLOBAL -> { approved = true; grantGlobal = true }
+                    ESCALATION_ACTION_DENY -> { approved = false; grantGlobal = false }
+                    else -> {
+                        client.answerCallbackQuery(cq.callbackQueryId, "unknown action")
+                        return
+                    }
+                }
+                val resolved = escalationCoordinator.resolveCapability(
+                    taskConversationId = target.taskConversationId,
+                    approved = approved,
+                    grantGlobally = grantGlobal,
+                    expectedEscalationId = target.escalationId,
+                    expectedPack = pending.requestedPack,
+                )
+                if (!resolved) {
+                    client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
+                    return
+                }
+                val label = when {
+                    !approved -> "❌ Denied"
+                    grantGlobal -> "🌐 Approved globally"
+                    else -> "✅ Approved once"
+                }
+                client.answerCallbackQuery(cq.callbackQueryId, label)
+                resultText = label
+            }
+            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CLARIFICATION -> {
+                if (!action.startsWith(ESCALATION_ACTION_OPTION_PREFIX)) {
+                    client.answerCallbackQuery(cq.callbackQueryId, "unknown action")
+                    return
+                }
+                val idx = action.removePrefix(ESCALATION_ACTION_OPTION_PREFIX).toIntOrNull()
+                val option = idx?.let { pending.options.getOrNull(it) }
+                if (option == null) {
+                    client.answerCallbackQuery(cq.callbackQueryId, "option expired")
+                    return
+                }
+                val resolved = escalationCoordinator.resolveAnswer(
+                    taskConversationId = target.taskConversationId,
+                    answer = option,
+                    answeredByParent = false,
+                    expectedEscalationId = target.escalationId,
+                )
+                if (!resolved) {
+                    client.answerCallbackQuery(cq.callbackQueryId, "clarification expired")
+                    return
+                }
+                client.answerCallbackQuery(cq.callbackQueryId, "✅ Answered")
+                resultText = "✅ Answered: ${TelegramHtmlRenderer.escape(option.take(80))}"
+            }
+            else -> {
+                client.answerCallbackQuery(cq.callbackQueryId, "unsupported escalation")
+                return
+            }
+        }
+        forwardedEscalations.remove(key)?.let { entry ->
+            EscalationPickRegistry.remove(entry.token)
+            scope.launch {
+                runCatching {
+                    client.editMessageText(entry.chatId, entry.messageId, resultText, parseMode = PARSE_MODE_HTML)
+                }
+            }
+        }
     }
 
     private fun startInForeground() {
@@ -352,130 +602,127 @@ class TelegramBotService : Service() {
      */
     private suspend fun pollLoop() {
         android.util.Log.i(TAG, "pollLoop: starting")
+        val loopSerial = pollLoopSerial.incrementAndGet()
         val pm = applicationContext.getSystemService(android.os.PowerManager::class.java)
         // Persisted offset survives process death: a cold start replays no more than
-        // the updates that arrived in the gap. Without this, an OEM kill -> next boot
-        // re-processes up to 24 h of cached updates (Telegram retains unconfirmed
-        // server-side) and the bot replies to ancient messages.
+        // the updates that arrived in the gap.
         var offset = runCatching { prefs.lastOffset() }.getOrDefault(0L)
         android.util.Log.i(TAG, "pollLoop: starting at offset=$offset")
         var cycle = 0L
-        // Exponential backoff state. Bumped on every transient error, reset on every
-        // successful cycle. Without this, a brief network blip used to spin every 5s
-        // forever; now we back off to a max of 2 minutes between retries.
         var consecutiveErrors = 0
-        // Bot-token tracking: if `telegram_set_token` writes a new value mid-loop the
-        // offset must reset (different bot, different update_id space). Without this,
-        // the new bot starts at offset = old-bot's-last + 1 which is always large
-        // enough that legitimate inbound updates get skipped.
         var lastTokenSeen: String? = null
-        while (true) {
-            val cfg = try { prefs.current() } catch (e: Throwable) {
-                android.util.Log.e(TAG, "pollLoop: prefs.current() failed", e); null
-            }
-            if (cfg == null || !cfg.isUsable) {
-                android.util.Log.w(TAG, "pollLoop: cfg unusable (token_set=${cfg?.token?.isNotBlank()} enabled=${cfg?.enabled}); stopping")
-                stopSelf(); return
-            }
-            if (lastTokenSeen != null && lastTokenSeen != cfg.token) {
-                android.util.Log.i(TAG, "pollLoop: token changed; resetting offset")
-                offset = 0L
-                runCatching { prefs.setLastOffset(0L) }
-                consecutiveErrors = 0
-            }
-            lastTokenSeen = cfg.token
-            // Held only for the duration of one long-poll cycle, and only when the screen
-            // is off - while the device is interactive the CPU stays awake on its own, so
-            // the lock is pure battery waste (see shouldHoldPollWakeLock). Released in
-            // finally so a crash during getUpdates does not leak the wakelock.
-            val wakeLock = if (shouldHoldPollWakeLock(pm?.isInteractive)) {
-                pm?.newWakeLock(
-                    android.os.PowerManager.PARTIAL_WAKE_LOCK,
-                    "rikkahub:telegram_long_poll",
-                )?.also { it.setReferenceCounted(false) }
-            } else null
-            try {
-                cycle++
-                wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
-                val updates = client.getUpdates(offset, 30)
-                // Phase 24 — stamp the stall tracker on every successful getUpdates round-
-                // trip (success OR empty result). A long-poll that returns at all — even
-                // with zero updates — proves the loop is alive; the stall checker only
-                // fires when this stamp goes stale for >90s.
-                pollStallTracker.markUpdate()
-                if (cycle <= 2 || updates.isNotEmpty()) {
-                    android.util.Log.i(TAG, "pollLoop: cycle=$cycle offset=$offset updates=${updates.size}")
-                }
-                val offsetBefore = offset
-                for (u in updates.map { it as kotlinx.serialization.json.JsonObject }) {
-                    // Bump the offset BEFORE deciding whether to dispatch this update.
-                    // Without this, any update parseIncoming returns null for (callback_query,
-                    // edited_message, content-less message, etc.) keeps its update_id, so
-                    // Telegram returns the same update on the next getUpdates and the loop
-                    // re-processes it forever. This caused an infinite re-poll the first
-                    // time a non-message update slipped past the allowed_updates filter.
-                    val updateId = u["update_id"]?.jsonPrimitive?.longOrNull
-                    if (updateId != null && updateId >= offset) offset = updateId + 1
-                    val incoming = parseIncoming(u)
-                    if (incoming != null) {
-                        android.util.Log.i(TAG, "pollLoop: dispatching message ${incoming.messageId} from chat=${incoming.chatId} sender=${incoming.senderId}")
-                        scope.launch {
-                            try { handleIncoming(cfg, incoming) }
-                            catch (e: Throwable) { android.util.Log.e(TAG, "handleIncoming threw for message ${incoming.messageId}", e) }
-                        }
-                        continue
+        // One bounded non-reference-counted WakeLock held across the whole poll loop,
+        // INCLUDING retry backoff delays, renewed every cycle. Bounded timeout ensures a
+        // wedged loop cannot leak the lock forever.
+        val wakeLock = pm?.newWakeLock(
+            android.os.PowerManager.PARTIAL_WAKE_LOCK,
+            "rikkahub:telegram_long_poll",
+        )?.also { it.setReferenceCounted(false) }
+
+        fun refreshWakeLock() {
+            val shouldHold = shouldHoldPollWakeLock(pm?.isInteractive)
+            if (shouldHold) {
+                if (wakeLock != null) {
+                    runCatching { wakeLock.acquire(WAKELOCK_HOLD_TIMEOUT_MS) }
+                        .onFailure { android.util.Log.w(TAG, "pollLoop: wakelock acquire failed", it) }
+                    if (loopSerial == pollLoopSerial.get()) {
+                        setPollWakeLockHeld(wakeLock.isHeld)
                     }
-                    val cq = parseCallbackQuery(u)
-                    if (cq != null) {
-                        android.util.Log.i(TAG, "pollLoop: dispatching callback_query ${cq.callbackQueryId} from chat=${cq.chatId} sender=${cq.senderId}")
-                        scope.launch {
-                            try { handleCallbackQuery(cfg, cq) }
-                            catch (e: Throwable) { android.util.Log.e(TAG, "handleCallbackQuery threw for ${cq.callbackQueryId}", e) }
-                        }
-                        continue
-                    }
-                    val mcm = parseMyChatMember(u)
-                    if (mcm != null) {
-                        android.util.Log.i(TAG, "pollLoop: my_chat_member chat=${mcm.chatId} newStatus=${mcm.newStatus}")
-                        scope.launch {
-                            try { handleMyChatMember(mcm) }
-                            catch (e: Throwable) { android.util.Log.e(TAG, "handleMyChatMember threw for chat=${mcm.chatId}", e) }
-                        }
-                        continue
-                    }
-                    // Unknown update type — offset already bumped, just drop it.
                 }
-                // Persist the high-water offset once per cycle (cheap async DataStore write).
-                // Only when it actually advanced — idle cycles don't need the disk hit.
-                if (offset != offsetBefore) {
-                    runCatching { prefs.setLastOffset(offset) }
+            } else {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                if (loopSerial == pollLoopSerial.get()) {
+                    setPollWakeLockHeld(false)
                 }
-                // Successful cycle: reset the backoff counter so a transient blip doesn't
-                // permanently elevate the retry delay.
-                consecutiveErrors = 0
-            } catch (e: TelegramApiException) {
-                android.util.Log.e(TAG, "pollLoop: telegram api error ${e.errorCode}: ${e.description}", e)
-                if (e.errorCode == 401 || e.errorCode == 404) {
-                    // Token revoked / wrong / bot deleted. Spinning every 5s forever burns
-                    // battery + Telegram quota for no recovery — only the user can fix this
-                    // by setting a new token. Disable the bot, surface a notification, and
-                    // stop the service cleanly.
-                    android.util.Log.w(TAG, "pollLoop: bailing out; bot token rejected (${e.errorCode})")
-                    runCatching { prefs.update { it.copy(enabled = false) } }
-                    postTokenInvalidNotification(e.errorCode, e.description)
+            }
+        }
+
+        try {
+            while (true) {
+                val cfg = try { prefs.current() } catch (e: Throwable) {
+                    android.util.Log.e(TAG, "pollLoop: prefs.current() failed", e); null
+                }
+                if (cfg == null || !cfg.isUsable) {
+                    android.util.Log.w(TAG, "pollLoop: cfg unusable (token_set=${cfg?.token?.isNotBlank()} enabled=${cfg?.enabled}); stopping")
                     stopSelf(); return
                 }
-                consecutiveErrors++
-                // Honour Telegram's flood-control retry_after (429) so we don't hammer the
-                // API during a flood-wait; otherwise fall back to exponential backoff.
-                val retryAfterMs = e.retryAfterSec?.let { it * 1000L + 1000L } ?: 0L
-                delay(maxOf(computeBackoffMs(consecutiveErrors), retryAfterMs))
-            } catch (e: Throwable) {
-                android.util.Log.e(TAG, "pollLoop: unexpected error in cycle=$cycle", e)
-                consecutiveErrors++
-                delay(computeBackoffMs(consecutiveErrors))
-            } finally {
-                try { if (wakeLock?.isHeld == true) wakeLock.release() } catch (_: Throwable) {}
+                if (lastTokenSeen != null && lastTokenSeen != cfg.token) {
+                    android.util.Log.i(TAG, "pollLoop: token changed; resetting offset")
+                    offset = 0L
+                    runCatching { prefs.setLastOffset(0L) }
+                    consecutiveErrors = 0
+                }
+                lastTokenSeen = cfg.token
+                refreshWakeLock()
+                try {
+                    cycle++
+                    val updates = client.getUpdates(offset, 30)
+                    pollStallTracker.markUpdate()
+                    if (cycle <= 2 || updates.isNotEmpty()) {
+                        android.util.Log.i(TAG, "pollLoop: cycle=$cycle offset=$offset updates=${updates.size}")
+                    }
+                    val offsetBefore = offset
+                    for (u in updates.map { it as kotlinx.serialization.json.JsonObject }) {
+                        val updateId = u["update_id"]?.jsonPrimitive?.longOrNull
+                        if (updateId != null && updateId >= offset) offset = updateId + 1
+                        val incoming = parseIncoming(u)
+                        if (incoming != null) {
+                            android.util.Log.i(TAG, "pollLoop: dispatching message ${incoming.messageId} from chat=${incoming.chatId} sender=${incoming.senderId}")
+                            scope.launch {
+                                try { handleIncoming(cfg, incoming) }
+                                catch (e: Throwable) { android.util.Log.e(TAG, "handleIncoming threw for message ${incoming.messageId}", e) }
+                            }
+                            continue
+                        }
+                        val cq = parseCallbackQuery(u)
+                        if (cq != null) {
+                            android.util.Log.i(TAG, "pollLoop: dispatching callback_query ${cq.callbackQueryId} from chat=${cq.chatId} sender=${cq.senderId}")
+                            scope.launch {
+                                try { handleCallbackQuery(cfg, cq) }
+                                catch (e: Throwable) { android.util.Log.e(TAG, "handleCallbackQuery threw for ${cq.callbackQueryId}", e) }
+                            }
+                            continue
+                        }
+                        val mcm = parseMyChatMember(u)
+                        if (mcm != null) {
+                            android.util.Log.i(TAG, "pollLoop: my_chat_member chat=${mcm.chatId} newStatus=${mcm.newStatus}")
+                            scope.launch {
+                                try { handleMyChatMember(mcm) }
+                                catch (e: Throwable) { android.util.Log.e(TAG, "handleMyChatMember threw for chat=${mcm.chatId}", e) }
+                            }
+                            continue
+                        }
+                    }
+                    if (offset != offsetBefore) {
+                        runCatching { prefs.setLastOffset(offset) }
+                    }
+                    consecutiveErrors = 0
+                } catch (e: TelegramApiException) {
+                    android.util.Log.e(TAG, "pollLoop: telegram api error ${e.errorCode}: ${e.description}", e)
+                    if (e.errorCode == 401 || e.errorCode == 404) {
+                        android.util.Log.w(TAG, "pollLoop: bailing out; bot token rejected (${e.errorCode})")
+                        runCatching { prefs.update { it.copy(enabled = false) } }
+                        postTokenInvalidNotification(e.errorCode, e.description)
+                        stopSelf(); return
+                    }
+                    consecutiveErrors++
+                    val retryAfterMs = e.retryAfterSec?.let { it * 1000L + 1000L } ?: 0L
+                    delay(maxOf(computeBackoffMs(consecutiveErrors), retryAfterMs))
+                } catch (e: Throwable) {
+                    android.util.Log.e(TAG, "pollLoop: unexpected error in cycle=$cycle", e)
+                    consecutiveErrors++
+                    delay(computeBackoffMs(consecutiveErrors))
+                }
+                // Renew (or release if screen turned on) before the next cycle/backoff.
+                refreshWakeLock()
+            }
+        } finally {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+            if (loopSerial == pollLoopSerial.get()) {
+                setPollWakeLockHeld(false)
+                // Let the opt-in keep-alive lock resume immediately now that Telegram's
+                // continuous coverage ended.
+                runCatching { AgentKeepaliveService.refreshWakeLockIfRunning(applicationContext) }
             }
         }
     }
@@ -568,6 +815,13 @@ class TelegramBotService : Service() {
                                     chatRepo.deleteByChatId(row.chatId)
                                     isolatedScratchpadChats.remove(row.chatId)
                                     ApprovalPromptRegistry.clearChat(row.chatId)
+                                    val staleEscalations = forwardedEscalations.entries
+                                        .filter { it.value.chatId == row.chatId }
+                                        .map { it.key to it.value.token }
+                                    staleEscalations.forEach { (key, token) ->
+                                        forwardedEscalations.remove(key)
+                                        EscalationPickRegistry.remove(token)
+                                    }
                                 }
                             }
                         }.onFailure { err ->
@@ -914,14 +1168,12 @@ class TelegramBotService : Service() {
         // UX: tell Telegram "the bot is typing" so the user sees activity while we generate.
         try { client.sendChatAction(m.chatId, "typing") } catch (_: Throwable) {}
         chatService.initializeConversation(convId)
-        // Mark this conv browser-headless so browser tools route through
-        // HeadlessBrowserSessionPool (no Activity launch on the user's phone). Use the
-        // browser-only variant — the bot HAS an approval channel (inline-keyboard
-        // prompts via promptForToolApproval), so tool calls must still flow through
-        // the per-tool approval gate. Using the full mark() here would silently
-        // bypass the approval flow because ChatService.isToolAutoApproved checks
-        // shouldAutoApprove(), which the full mark sets true.
-        HeadlessConversations.markBrowserHeadless(convId)
+        // Token-scoped browser-headless mark: shared MAIN_BOT_CONVERSATION_ID can be used by
+        // concurrent phone/Telegram turns, so each turn owns a unique token and only releases
+        // its own mark. Never use full mark() here: the bot has an approval channel and tool
+        // calls must go through the per-tool approval gate.
+        val browserHeadlessToken = "telegram:${m.chatId}:${Uuid.random()}"
+        HeadlessConversations.acquireBrowserHeadless(convId, browserHeadlessToken)
         // Register the agent-context preamble as a SYSTEM addendum (sent once per
         // generation by GenerationHandler) instead of prepending it to the user message.
         // The previous design persisted the preamble inside `UIMessagePart.Text` so it
@@ -1020,6 +1272,12 @@ class TelegramBotService : Service() {
         // branch so the user sees the actual cause instead of the generic
         // "(model called tools but didn't reply)" hint.
         var generationError: Throwable? = null
+        // ChatService.startMessageTurn catches provider/generation failures internally and
+        // completes the returned SendMessageResult with success=false (the job still finishes
+        // normally). Observe that handle so Telegram surfaces the real error and marks the
+        // agent_run ledger failed instead of silently reporting a generic empty reply.
+        var resultFailureMessage: String? = null
+        var seenResumes = 0
         // Phase 24 — set when the turn is cancelled (/stop, /new) so the ledger row is
         // closed as `cancelled` rather than `succeeded` in the finally block.
         var turnCancelled = false
@@ -1030,78 +1288,124 @@ class TelegramBotService : Service() {
             // Exits when generation completes with no Pending tools left.
             while (true) {
                 // First iteration: 10s cold-start window covers the race between
-                // chatService.sendMessage and the job actually starting.
+                // chatService.sendMessage and the job actually starting. Race it against
+                // turnHandle.result so an already-finished/failed turn returns immediately
+                // instead of waiting out the 10s window.
                 // Subsequent iterations: we've sent approval prompts and are waiting on
                 // the user — there's NO timeout. The user might be away from the phone
                 // for hours; the prompt stays valid until they tap (or until app restart
                 // since the session is process-local). /stop still cancels via the
                 // built-in fast-path that bypasses the per-chat mutex.
-                val firstActive = if (iteration == 0) {
-                    kotlinx.coroutines.withTimeoutOrNull(10_000) {
-                        chatService.getGenerationJobStateFlow(convId).first { it != null }
+                var generationCycleStarted = false
+                if (iteration == 0) {
+                    when (val start = awaitTelegramGenerationStartOrResult(
+                        jobFlow = chatService.getGenerationJobStateFlow(convId),
+                        result = turnHandle.result,
+                        timeoutMs = 10_000L,
+                    )) {
+                        TelegramGenerationWait.Started -> generationCycleStarted = true
+                        TelegramGenerationWait.TimedOut -> break  // cold-start safety net only
+                        is TelegramGenerationWait.AlreadyCompleted -> {
+                            telegramGenerationFailureMessage(start.result)?.let { failure ->
+                                if (resultFailureMessage == null) resultFailureMessage = failure
+                            }
+                            // Ensure the initial job is fully settled (session flow cleared)
+                            // before enumerating pending tools / waiting for a resume job.
+                            withTimeoutOrNull(5_000L) { turnHandle.job?.join() }
+                        }
                     }
                 } else {
-                    chatService.getGenerationJobStateFlow(convId).first { it != null }
-                }
-                if (firstActive == null) break  // cold-start safety net only
-
-                // Generation is now active — start the streaming jobs for THIS cycle and
-                // tear them down the moment it pauses. Without this, the typing indicator
-                // and edit attempts would keep firing every few seconds during the
-                // user's possibly-long approval wait, wasting battery and Telegram quota.
-                val typingJob = scope.launch {
-                    while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) {
-                        try { client.sendChatAction(m.chatId, "typing") } catch (_: Throwable) {}
-                        delay(4_000)
+                    when (awaitTelegramResume(
+                        jobFlow = chatService.getGenerationJobStateFlow(convId),
+                        currentJob = { chatService.currentGenerationJob(convId) },
+                        conversationFlow = chatService.getConversationFlow(convId),
+                        hasPendingApproval = {
+                            turnMessagesForAnchor(convId, baselineMessageCount, anchorUserNodeId)
+                                .any { message -> message.getTools().any { it.isPending } }
+                        },
+                        resumes = turnHandle.resumes.state,
+                        seenResumes = seenResumes,
+                    )) {
+                        TelegramResumeWait.Started -> generationCycleStarted = true
+                        TelegramResumeWait.Finished -> Unit
+                        TelegramResumeWait.Abandoned -> {
+                            // Stopped from the phone, or displaced by a newer message there.
+                            turnCancelled = true
+                            break
+                        }
                     }
                 }
-                val editJob = if (placeholderId != null) scope.launch {
-                    var lastSent = ""
-                    var lastEditAtMs = 0L
-                    while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) {
-                        // Sleep in short steps so a fast burst of new content (long token
-                        // chunk landing all at once) can wake the loop early via the
-                        // burst threshold, instead of being stuck behind the full cadence.
-                        val pollSliceMs = 80L
-                        var sliceWaitedMs = 0L
-                        while (sliceWaitedMs < STREAM_EDIT_INTERVAL_MS) {
-                            delay(pollSliceMs)
-                            sliceWaitedMs += pollSliceMs
-                            val peek = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
-                            val grew = peek.length - lastSent.length
-                            if (grew >= STREAM_EDIT_BURST_THRESHOLD_CHARS) {
-                                val sinceLast = System.currentTimeMillis() - lastEditAtMs
-                                if (sinceLast >= STREAM_EDIT_MIN_GAP_MS) break
+
+                if (generationCycleStarted) {
+                    // Generation is now active — start the streaming jobs for THIS cycle and
+                    // tear them down the moment it pauses. Without this, the typing indicator
+                    // and edit attempts would keep firing every few seconds during the
+                    // user's possibly-long approval wait, wasting battery and Telegram quota.
+                    val typingJob = scope.launch {
+                        while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) {
+                            try { client.sendChatAction(m.chatId, "typing") } catch (_: Throwable) {}
+                            delay(4_000)
+                        }
+                    }
+                    val editJob = if (placeholderId != null) scope.launch {
+                        var lastSent = ""
+                        var lastEditAtMs = 0L
+                        while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) {
+                            // Sleep in short steps so a fast burst of new content (long token
+                            // chunk landing all at once) can wake the loop early via the
+                            // burst threshold, instead of being stuck behind the full cadence.
+                            val pollSliceMs = 80L
+                            var sliceWaitedMs = 0L
+                            while (sliceWaitedMs < STREAM_EDIT_INTERVAL_MS) {
+                                delay(pollSliceMs)
+                                sliceWaitedMs += pollSliceMs
+                                val peek = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
+                                val grew = peek.length - lastSent.length
+                                if (grew >= STREAM_EDIT_BURST_THRESHOLD_CHARS) {
+                                    val sinceLast = System.currentTimeMillis() - lastEditAtMs
+                                    if (sinceLast >= STREAM_EDIT_MIN_GAP_MS) break
+                                }
+                            }
+                            if (!isChatStillAuthorizedForConversation(m.chatId, convId)) break
+                            val rendered = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
+                            if (rendered.isBlank() || rendered == lastSent) continue
+                            val cappedRaw = truncateForLiveEdit(rendered, MAX_CHARS)
+                            val capped = TelegramHtmlRenderer.render(cappedRaw)
+                            val ok = try {
+                                client.editMessageText(m.chatId, placeholderId, capped, parseMode = PARSE_MODE_HTML) != null
+                            } catch (_: Throwable) {
+                                try {
+                                    client.editMessageText(m.chatId, placeholderId, TelegramHtmlRenderer.stripHtml(capped), parseMode = null) != null
+                                } catch (_: Throwable) { false }
+                            }
+                            if (ok) {
+                                lastSent = rendered
+                                lastEditAtMs = System.currentTimeMillis()
                             }
                         }
-                        if (!isChatStillAuthorizedForConversation(m.chatId, convId)) break
-                        val rendered = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
-                        if (rendered.isBlank() || rendered == lastSent) continue
-                        val cappedRaw = truncateForLiveEdit(rendered, MAX_CHARS)
-                        val capped = TelegramHtmlRenderer.render(cappedRaw)
-                        val ok = try {
-                            client.editMessageText(m.chatId, placeholderId, capped, parseMode = PARSE_MODE_HTML) != null
-                        } catch (_: Throwable) {
-                            try {
-                                client.editMessageText(m.chatId, placeholderId, TelegramHtmlRenderer.stripHtml(capped), parseMode = null) != null
-                            } catch (_: Throwable) { false }
-                        }
-                        if (ok) {
-                            lastSent = rendered
-                            lastEditAtMs = System.currentTimeMillis()
-                        }
-                    }
-                } else null
+                    } else null
 
-                try {
-                    // Wait for THIS job to complete (model produced reply OR paused for approval).
-                    chatService.getGenerationJobStateFlow(convId).first { it == null }
-                } finally {
-                    // cancelAndJoin (vs plain cancel) waits for any in-flight HTTP edit
-                    // to actually finish, so a stale streaming edit can't land after the
-                    // final reply and clobber the placeholder back to "running…".
-                    try { typingJob.cancelAndJoin() } catch (_: Throwable) {}
-                    try { editJob?.cancelAndJoin() } catch (_: Throwable) {}
+                    try {
+                        // Wait for THIS job to complete (model produced reply OR paused for approval).
+                        chatService.getGenerationJobStateFlow(convId).first { it == null }
+                    } finally {
+                        // cancelAndJoin (vs plain cancel) waits for any in-flight HTTP edit
+                        // to actually finish, so a stale streaming edit can't land after the
+                        // final reply and clobber the placeholder back to "running…".
+                        try { typingJob.cancelAndJoin() } catch (_: Throwable) {}
+                        try { editJob?.cancelAndJoin() } catch (_: Throwable) {}
+                    }
+
+                    // The generation job has finished; ChatService's result handle is complete
+                    // (or guaranteed to complete via its invokeOnCompletion guard). Observe the
+                    // real outcome so an internally-caught provider error is not swallowed.
+                    val sendResult = turnHandle.result.await()
+                    if (iteration == 0) resultFailureMessage = telegramGenerationFailureMessage(sendResult)
+                }
+                val resumeState = turnHandle.resumes.state.value
+                if (resumeState.finished > seenResumes) {
+                    seenResumes = resumeState.finished
+                    resultFailureMessage = resumeState.failure
                 }
 
                 // Enumerate any tool calls now sitting in Pending for THIS turn only.
@@ -1181,21 +1485,25 @@ class TelegramBotService : Service() {
                 existing?.cancel()
                 removalJob
             }
-            HeadlessConversations.unmark(convId)
+            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
             // Phase 24 — mark the ledger row terminal. cancelled (/stop or /new) →
-            // cancelled; a generation error → failed; otherwise succeeded. Runs in the
-            // finally so the row is closed even on the CancellationException re-throw path.
-            val ledgerStatus = when {
-                turnCancelled -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled
-                generationError != null -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.failed
-                else -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.succeeded
-            }
+            // cancelled; a generation failure (thrown OR reported via SendMessageResult) →
+            // failed; otherwise succeeded. Runs in the finally so the row is closed even on
+            // the CancellationException re-throw path.
+            val ledgerStatus = resolveTelegramLedgerStatus(
+                turnCancelled = turnCancelled,
+                hasGenerationFailure = resultFailureMessage != null || generationError != null,
+            )
             agentRunRepo.markTerminal(
                 id = ledgerId,
                 status = ledgerStatus,
-                lastError = generationError?.let { "${it::class.simpleName}: ${it.message.orEmpty()}" },
+                lastError = resolveTelegramLedgerLastError(
+                    turnCancelled = turnCancelled,
+                    resultFailureMessage = resultFailureMessage,
+                    generationException = generationError,
+                ),
             )
         }
 
@@ -1219,7 +1527,10 @@ class TelegramBotService : Service() {
         } else {
             PreparedTelegramReply(text = rawFinalReply)
         }
-        val finalReply = preparedFinal.text
+        // Partial text alone would hide that the turn failed, which the run ledger does record.
+        val finalReply = resultFailureMessage?.takeIf { preparedFinal.text.isNotBlank() }
+            ?.let { "${preparedFinal.text}\n\n${formatTelegramGenerationFailureMessage(it)}" }
+            ?: preparedFinal.text
         android.util.Log.i(
             TAG,
             "handleIncoming: finalizing ${finalReply.length} chars (+${preparedFinal.mediaAttachments.size} media) to chat=${m.chatId}",
@@ -1241,18 +1552,17 @@ class TelegramBotService : Service() {
                 )
                 val rescued = tryRescueImageFromTurn(convId, baselineMessageCount, m.chatId)
                 if (!rescued) {
-                    // If generation actually threw (provider 4xx, network error, hardline
-                    // block, etc.), surface the cause to the user instead of the generic
-                    // "no reply" hint. Most provider errors include a clear message body
-                    // like "this model does not support image input" — which is exactly
-                    // what the user needs to act on (switch model, drop attachment, etc.).
-                    val fallback = generationError?.let { e ->
-                        val msg = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName ?: "unknown error"
-                        // Cap to leave room for the prefix and not blow Telegram's 4096
-                        // limit on an unbounded provider-error blob.
-                        val capped = if (msg.length <= 600) msg else msg.take(600) + "…"
-                        "⚠️ Generation failed: $capped"
-                    } ?: "(model called tools but didn't reply — try saying \"continue\", switch model with /model, or reset with /new)"
+                    // If generation failed (provider 4xx, network error, hardline block,
+                    // internally-caught exception reported via SendMessageResult, etc.),
+                    // surface the cause to the user instead of the generic "no reply" hint.
+                    // Most provider errors include a clear message body like "this model
+                    // does not support image input" — which is exactly what the user needs
+                    // to act on (switch model, drop attachment, etc.).
+                    val rawGenerationFailure = resultFailureMessage ?: generationError?.let { e ->
+                        e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName ?: "unknown error"
+                    }
+                    val fallback = rawGenerationFailure?.let(::formatTelegramGenerationFailureMessage)
+                        ?: "(model called tools but didn't reply — try saying \"continue\", switch model with /model, or reset with /new)"
                     if (placeholderId != null) {
                         try { client.editMessageText(m.chatId, placeholderId, fallback) } catch (_: Throwable) {}
                     } else {
@@ -1319,7 +1629,7 @@ class TelegramBotService : Service() {
         hasPhotoAttachment: Boolean = false,
     ): String {
         val s = settingsStore.settingsFlow.value
-        val assistant = s.getCurrentAssistant()
+        val assistant = s.telegramActiveAssistant()
         val effectiveModelId = assistant.chatModelId ?: s.chatModelId
         val provider = s.providers.firstOrNull { p -> p.models.any { it.id == effectiveModelId } }
         val model = provider?.models?.firstOrNull { it.id == effectiveModelId }
@@ -1354,20 +1664,17 @@ class TelegramBotService : Service() {
             append("\". When the user asks what model you are, name THIS one. Do NOT claim to be Claude/GPT/Gemini unless that matches.\n")
             append("Origin: Telegram. The user's Telegram chat_id is ")
             append(chatId)
-            append(" — use it ONLY as a tool-call argument when calling telegram_send_message / telegram_send_photo / telegram_send_document / when scheduling jobs that need to deliver output here. ")
-            append("DELIVERY DEFAULTS: when the user asks you to \"notify\", \"message\", \"ping\", \"remind\", \"alert\", \"text\", or otherwise reach them — including in scheduled jobs — DEFAULT TO telegram_send_message because they're talking to you here. Use post_notification (Android system tray) ONLY when they explicitly say \"phone notification\", \"Android notification\", \"system notification\", \"notification tray\", or words to that effect. If ambiguous, prefer telegram_send_message + briefly mention you're sending it to this chat. ")
+            append(" — use this ID only as a tool argument for delivery to this chat. Normal replies are delivered automatically. ")
+            append("The Main Bot does NOT mount telegram_send_message/telegram_send_photo/telegram_send_document directly; check task_tools, and if outbound Telegram delivery is needed dispatch a task via task_dispatch with capability_packs=[privacy_external] and pass the chat_id as needed. ")
+            append("post_notification is only mounted in Main Bot when phone_daily is enabled; never claim delivery if a tool or authorization is missing. ")
             append("PRIVACY RULES (MANDATORY): never quote, mention, paraphrase, summarise, or otherwise echo the chat_id in any user-visible text. Do not include it in confirmations, summaries, scheduled-job descriptions, or error messages. When you need to refer to the destination in your reply, say \"this chat\", \"your Telegram\", or \"here\" — never the numeric id. The chat_id is host-side metadata, not conversation content.\n")
             if (recentLine.isNotEmpty()) append(recentLine)
             if (firstTurnOfChat) {
                 append("This is the first turn in this Telegram chat. Be concise; no need for a long welcome.\n")
             }
             if (hasAudioAttachment) {
-                append("AUDIO ATTACHMENT — STRICT FLOW. This message has a voice note or audio file. ")
-                append("Your VERY FIRST tool call this turn must be `whisper_status()`. NOT termux_run_command, ")
-                append("NOT search_web, NOT transcribe_audio_file, NOT pkg/apt commands. Just whisper_status, once, ")
-                append("with no arguments. Read its response. ")
-                append("Then: if `ready_to_transcribe: true`, call `transcribe_audio_file(path)` with the saved path ")
-                append("from the inbox manifest above. ")
+                append("AUDIO ATTACHMENT. If task_dispatch is available, delegate the saved path to a phone_daily worker. ")
+                append("The worker should check whisper_status first, then use transcribe_audio_file only if ready. If these tools are unavailable, ask for text. ")
                 append("If `ready_to_transcribe: false`, tell the user EXACTLY what's missing (use the `missing_steps` ")
                 append("list verbatim) and quote the relevant entry from `install_commands` for them to confirm. ")
                 append("Do NOT begin installing on your own — the build takes ~5 minutes and downloads ~75 MB ")
@@ -1385,9 +1692,7 @@ class TelegramBotService : Service() {
                     append("IMAGE ATTACHMENT — YOU CANNOT SEE IT. This message includes one or more ")
                     append("photos, but the current model has no vision capability. Do NOT describe ")
                     append("or guess what the image shows. Their saved file path(s) are listed in ")
-                    append("the message text — to read the contents, OCR the file (e.g. ")
-                    append("`tesseract <path> stdout` via termux_run_command) or process it with ")
-                    append("another file tool.\n")
+                    append("the message text. Delegate OCR to a phone_daily worker only if available; otherwise ask for text.\n")
                 }
             }
             append("]\n\n")
@@ -1482,14 +1787,23 @@ class TelegramBotService : Service() {
 
         if (existing != null) {
             if (validExistingUuid != null && validExistingUuid != MAIN_BOT_CONVERSATION_ID) {
+                if (settings.botModeMigrated) {
+                    ensureTelegramPackSessionRow(validExistingUuid, settings)
+                }
                 return validExistingUuid to false
             }
             chatRepo.deleteByChatId(chatId) // dangling row or switching off main thread
         }
 
-        val assistantUuid = cfg.assistantId?.let {
-            try { Uuid.parse(it) } catch (_: Throwable) { null }
-        } ?: settings.getCurrentAssistant().id
+        // In Bot mode the legacy per-channel assistant override no longer has a settings UI, so
+        // scratchpads always run on the Main Bot assistant.
+        val assistantUuid = if (settings.botModeMigrated) {
+            me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+        } else {
+            cfg.assistantId?.let {
+                try { Uuid.parse(it) } catch (_: Throwable) { null }
+            } ?: settings.getCurrentAssistant().id
+        }
         val isScratchpad = chatId in isolatedScratchpadChats
         val convId = Uuid.random()
         val title = if (isScratchpad) "[Telegram Scratchpad]" else "[Telegram $chatId]"
@@ -1501,7 +1815,7 @@ class TelegramBotService : Service() {
         conversationRepo.insertConversation(conv)
         val now = System.currentTimeMillis()
         chatRepo.upsert(TelegramChatEntity(chatId, convId.toString(), now, now))
-        if (isScratchpad) {
+        if (isScratchpad || settings.botModeMigrated) {
             runCatching {
                 taskSessionRepo.upsert(
                     TaskSession(
@@ -1525,6 +1839,34 @@ class TelegramBotService : Service() {
             }
         }
         return convId to true
+    }
+
+    private suspend fun ensureTelegramPackSessionRow(convId: Uuid, settings: Settings) {
+        if (runCatching { taskSessionRepo.getById(convId) }.getOrNull() != null) return
+        val existingConv = runCatching { conversationRepo.getConversationById(convId) }.getOrNull()
+        val title = existingConv?.title?.takeIf { it.isNotBlank() } ?: "[Telegram chat]"
+        val now = System.currentTimeMillis()
+        runCatching {
+            taskSessionRepo.upsert(
+                TaskSession(
+                    conversationId = convId,
+                    parentConversationId = MAIN_BOT_CONVERSATION_ID,
+                    agentRunId = null,
+                    sessionKind = SessionKind.SCRATCHPAD,
+                    triggerSource = TaskTriggerSource.TELEGRAM,
+                    title = title,
+                    modelTier = ModelTier.BALANCED,
+                    resolvedModelId = CapabilityPackCatalog.resolveModelId(settings, ModelTier.BALANCED),
+                    grantedPacks = settings.enabledCapabilityPacks,
+                    presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
+                    status = TaskSessionStatus.RUNNING,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                ),
+            )
+        }.onFailure { err ->
+            android.util.Log.w(TAG, "ensureTelegramPackSessionRow: failed for $convId", err)
+        }
     }
 
     /**
@@ -1630,7 +1972,7 @@ class TelegramBotService : Service() {
             conversationRepo.insertConversation(
                 conversation = Conversation.ofId(
                     id = MAIN_BOT_CONVERSATION_ID,
-                    assistantId = settings.assistantId,
+                    assistantId = me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID,
                     newConversation = false,
                 ).copy(
                     title = botTitle,
@@ -2054,14 +2396,19 @@ class TelegramBotService : Service() {
             append("in: <pre>")
             append(TelegramHtmlRenderer.escape(argsPreview))
             append("</pre>")
-            // schedule_job is special: approving SCHEDULES a future autonomous run, not
-            // just one tool. Surface that here so the user knows what they're authorising
-            // — every tool the cron prompt invokes will run without further approval.
-            // (HARDLINE blocks still apply at fire time, regardless of approval scope.)
+            // schedule_job creates a future autonomous Task Session run, not a single tool
+            // call. Approving it does NOT pre-approve future tool calls: each run follows the
+            // current permission mode and capability packs, approval-gated tools pause the
+            // run (unanswered approvals fail after a timeout), and Always Allow never covers
+            // NO_ALWAYS_ALLOW tools outside full access mode. (HARDLINE blocks still apply.)
             if (tool.toolName == "schedule_job") {
-                append("\n\n<i>⏰ Scheduled jobs run autonomously without per-tool approval. ")
-                append("Approving this lets the job run with full tool access whenever it ")
-                append("fires. Hardline-blocked commands (rm -rf /, mkfs, shutdown, …) still ")
+                append("\n\n<i>⏰ Scheduled jobs run later on their own in a Task Session using ")
+                append("your current permission mode and capability packs. Approving this only ")
+                append("creates the schedule; it does not pre-approve future tool calls. Tools ")
+                append("that need approval pause the run until you approve or deny; unanswered ")
+                append("approvals fail the run after a timeout. Sensitive tools that cannot be ")
+                append("set to Always Allow require fresh approval (unless Full access mode is ")
+                append("active). Hardline-blocked commands (rm -rf /, mkfs, shutdown, …) still ")
                 append("cannot run.</i>")
                 // Surface mode-specific detail (mirrors the in-app approval card).
                 val jobInput = runCatching {
@@ -2129,7 +2476,7 @@ class TelegramBotService : Service() {
      */
     private suspend fun handleProviderPickCallback(cq: TelegramCallbackQuery) {
         val s = settingsStore.settingsFlow.value
-        val assistant = s.getCurrentAssistant()
+        val assistant = s.telegramActiveAssistant()
         val effectiveModelId = assistant.chatModelId ?: s.chatModelId
         val enabledProviders = s.providers
             .filter { it.enabled }
@@ -2222,7 +2569,7 @@ class TelegramBotService : Service() {
             return
         }
         val s = settingsStore.settingsFlow.value
-        val assistant = s.getCurrentAssistant()
+        val assistant = s.telegramActiveAssistant()
         val match = s.providers.flatMap { p -> p.models.map { p to it } }
             .firstOrNull { (_, m) -> m.id.toString() == modelId }
         if (match == null) {
@@ -2231,10 +2578,16 @@ class TelegramBotService : Service() {
         }
         val (provider, model) = match
         settingsStore.update { settings ->
+            val targetId = if (settings.botModeMigrated) {
+                me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+            } else {
+                assistant.id
+            }
             settings.copy(
+                chatModelId = if (settings.botModeMigrated) model.id else settings.chatModelId,
                 assistants = settings.assistants.map {
-                    if (it.id == assistant.id) it.copy(chatModelId = model.id) else it
-                }
+                    if (it.id == targetId) it.copy(chatModelId = model.id) else it
+                },
             )
         }
         val name = model.displayName.ifBlank { model.modelId }
@@ -2291,6 +2644,9 @@ class TelegramBotService : Service() {
             }
             cq.data.startsWith(CLARIFY_CB_PREFIX) -> {
                 handleClarifyCallback(cq); return
+            }
+            cq.data.startsWith(ESCALATION_CB_PREFIX) -> {
+                handleEscalationCallback(cq); return
             }
             cq.data.startsWith(APPROVAL_CB_PREFIX) -> {
                 // Falls through to the approval-handling block below.
@@ -2444,6 +2800,9 @@ class TelegramBotService : Service() {
          *  lock is auto-released in finally before each next cycle so a longer hang cannot
          *  leak it. */
         const val WAKELOCK_TIMEOUT_MS: Long = 75_000L
+
+        /** Continuous poll-loop WakeLock chunk (renewed every cycle, including backoff). */
+        const val WAKELOCK_HOLD_TIMEOUT_MS: Long = 10L * 60_000L
 
         /**
          * Whether the long-poll cycle needs to hold a partial wake lock. The lock only
@@ -2641,6 +3000,29 @@ class TelegramBotService : Service() {
         @Volatile var isRunning: Boolean = false
             private set
 
+        /**
+         * True while the long-poll loop currently holds its continuous bounded partial
+         * WakeLock (including during retry backoff delays). AgentKeepaliveService only
+         * yields its own lock when this is true.
+         */
+        @Volatile var isPollWakeLockHeld: Boolean = false
+            private set
+
+        internal fun setPollWakeLockHeld(held: Boolean) {
+            isPollWakeLockHeld = held
+        }
+
+        fun isHoldingPollWakeLock(): Boolean = isPollWakeLockHeld
+
+        private val _running = MutableStateFlow(false)
+        /** Observable variant of [isRunning] for settings UI status. */
+        val running: StateFlow<Boolean> = _running.asStateFlow()
+
+        private fun setRunning(value: Boolean) {
+            isRunning = value
+            _running.value = value
+        }
+
         fun start(context: Context) {
             val intent = Intent(context, TelegramBotService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2672,6 +3054,123 @@ internal data class PreparedTelegramReply(
     val text: String,
     val mediaAttachments: List<TelegramArtifactMedia> = emptyList(),
 )
+
+/** Result of waiting for a Telegram generation cycle to start (or finish first). */
+internal sealed interface TelegramGenerationWait {
+    data object Started : TelegramGenerationWait
+    data object TimedOut : TelegramGenerationWait
+    data class AlreadyCompleted(val result: SendMessageResult) : TelegramGenerationWait
+}
+
+/**
+ * First-iteration wait for the generation job to appear, raced against [result] completion.
+ * ChatService can finish/fail a turn before the job StateFlow is observed non-null; checking
+ * [Deferred.isCompleted] first and selecting on the result avoids burning the 10s cold-start
+ * window on an already-finished turn and preserves the real SendMessageResult for error/ledger.
+ */
+internal suspend fun awaitTelegramGenerationStartOrResult(
+    jobFlow: Flow<Job?>,
+    result: Deferred<SendMessageResult>,
+    timeoutMs: Long,
+): TelegramGenerationWait {
+    if (result.isCompleted) {
+        return TelegramGenerationWait.AlreadyCompleted(result.await())
+    }
+    val outcome = withTimeoutOrNull(timeoutMs) {
+        coroutineScope {
+            val jobStart = async(start = CoroutineStart.UNDISPATCHED) {
+                jobFlow.first { it != null }
+            }
+            try {
+                select<TelegramGenerationWait> {
+                    result.onAwait { TelegramGenerationWait.AlreadyCompleted(it) }
+                    jobStart.onAwait { TelegramGenerationWait.Started }
+                }
+            } finally {
+                jobStart.cancel()
+            }
+        }
+    }
+    return outcome ?: if (result.isCompleted) {
+        TelegramGenerationWait.AlreadyCompleted(result.await())
+    } else {
+        TelegramGenerationWait.TimedOut
+    }
+}
+
+internal enum class TelegramResumeWait {
+    /** A generation is running for the conversation. */
+    Started,
+
+    /** A resume already ran to its end; its outcome is in [TurnResumes]. */
+    Finished,
+
+    /** The pending approvals were cleared without resuming, so no generation will follow. */
+    Abandoned,
+}
+
+/**
+ * Waits for the user to resolve this turn's pending approvals. There is no timeout: the user may
+ * be away for hours. A resume can finish before the job flow is ever observed non-null, and
+ * stopping the conversation clears the approvals without starting a job, so the job flow alone
+ * cannot end this wait.
+ */
+internal suspend fun awaitTelegramResume(
+    jobFlow: Flow<Job?>,
+    currentJob: () -> Job?,
+    conversationFlow: Flow<*>,
+    hasPendingApproval: () -> Boolean,
+    resumes: StateFlow<TurnResumes.State>,
+    seenResumes: Int,
+): TelegramResumeWait = merge(jobFlow, conversationFlow, resumes).mapNotNull {
+    // Read order matters. An approval is applied inside its job, and the job reports its outcome
+    // before the job flow clears: seeing no pending call and then no job implies the outcome is in.
+    val pending = hasPendingApproval()
+    val job = currentJob()
+    when {
+        resumes.value.finished > seenResumes -> TelegramResumeWait.Finished
+        job != null -> TelegramResumeWait.Started
+        !pending -> TelegramResumeWait.Abandoned
+        else -> null
+    }
+}.first()
+
+/** Extracts the user-visible error message from a failed [SendMessageResult] (null on success). */
+internal fun telegramGenerationFailureMessage(result: SendMessageResult): String? =
+    if (result.success) {
+        null
+    } else {
+        result.errorMessage?.trim()?.takeIf { it.isNotEmpty() } ?: "generation failed"
+    }
+
+/** Formats the Telegram empty-reply fallback line for a generation failure (capped to 600 chars). */
+internal fun formatTelegramGenerationFailureMessage(rawMessage: String?): String {
+    val msg = rawMessage?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown error"
+    val capped = if (msg.length <= 600) msg else msg.take(600) + "…"
+    return "⚠️ Generation failed: $capped"
+}
+
+/** Ledger terminal status for a Telegram turn: cancellation wins, then generation failure. */
+internal fun resolveTelegramLedgerStatus(
+    turnCancelled: Boolean,
+    hasGenerationFailure: Boolean,
+): me.rerere.rikkahub.data.agentrun.AgentRunStatus = when {
+    turnCancelled -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.cancelled
+    hasGenerationFailure -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.failed
+    else -> me.rerere.rikkahub.data.agentrun.AgentRunStatus.succeeded
+}
+
+/** Ledger lastError for a Telegram turn, preserving the real failure cause when present. */
+internal fun resolveTelegramLedgerLastError(
+    turnCancelled: Boolean,
+    resultFailureMessage: String?,
+    generationException: Throwable?,
+): String? = when {
+    turnCancelled -> null
+    resultFailureMessage != null -> resultFailureMessage
+    generationException != null -> "${generationException::class.simpleName}: ${generationException.message.orEmpty()}"
+    else -> null
+}
 
 /**
  * Pure routing decision for Telegram unified main-thread mode.

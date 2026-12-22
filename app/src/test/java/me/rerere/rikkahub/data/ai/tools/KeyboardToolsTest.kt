@@ -25,7 +25,7 @@ import org.junit.Test
  */
 class KeyboardToolsTest {
 
-    // A client built on the ghost NULL_CONTEXT. Validation paths early-return before any
+    // A client built on the placeholder NULL_CONTEXT. Validation paths early-return before any
     // client method is reached, so the context is never actually touched.
     private val client = KeyboardApiClient(NULL_CONTEXT)
 

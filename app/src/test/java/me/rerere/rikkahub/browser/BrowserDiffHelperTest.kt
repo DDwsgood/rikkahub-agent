@@ -91,4 +91,13 @@ class BrowserDiffHelperTest {
         assertEquals("bar", added)
         assertEquals("foo", removed)
     }
+
+    @Test fun `custom max chars per side caps diff output`() {
+        val after = (1..100).joinToString("\n") { "line-$it" }
+        val out = BrowserDiffHelper.computeDiff("", after, maxCharsPerSide = 50)
+        val added = out["added"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        assertTrue(added.length <= 50)
+        assertEquals(true, out["truncated"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(added.length, out["added_chars"]?.jsonPrimitive?.intOrNull)
+    }
 }

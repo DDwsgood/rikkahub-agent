@@ -32,6 +32,58 @@ import kotlin.time.Instant as KotlinInstant
 import kotlin.uuid.Uuid
 
 /**
+ * Hard bounds applied while importing a Chatbox backup archive.
+ *
+ * Per-entry limits (session JSON / image) prevent one large file; the aggregate limits in
+ * [ChatboxImportLimits] stop an archive made of many medium entries from exhausting memory
+ * or disk during import.
+ */
+data class ChatboxImportLimits(
+    val maxJsonEntryBytes: Long = DEFAULT_MAX_JSON_ENTRY_BYTES,
+    val maxImageEntryBytes: Long = DEFAULT_MAX_IMAGE_ENTRY_BYTES,
+    val maxSessions: Int = DEFAULT_MAX_SESSIONS,
+    val maxImages: Int = DEFAULT_MAX_IMAGES,
+    val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+) {
+    companion object {
+        const val DEFAULT_MAX_JSON_ENTRY_BYTES = 64L * 1024 * 1024
+        const val DEFAULT_MAX_IMAGE_ENTRY_BYTES = 64L * 1024 * 1024
+        const val DEFAULT_MAX_SESSIONS = 10_000
+        const val DEFAULT_MAX_IMAGES = 2_000
+        const val DEFAULT_MAX_TOTAL_BYTES = 1024L * 1024 * 1024
+        val DEFAULT = ChatboxImportLimits()
+    }
+}
+
+private class ChatboxImportBudget(private val limits: ChatboxImportLimits) {
+    val maxJsonEntryBytes: Long get() = limits.maxJsonEntryBytes
+    private var totalBytes = 0L
+    private var sessions = 0
+    private var images = 0
+
+    fun onSession() {
+        sessions++
+        require(sessions <= limits.maxSessions) {
+            "Chatbox backup exceeds the ${limits.maxSessions}-session limit"
+        }
+    }
+
+    fun onImage() {
+        images++
+        require(images <= limits.maxImages) {
+            "Chatbox backup exceeds the ${limits.maxImages}-image limit"
+        }
+    }
+
+    fun onBytes(count: Long) {
+        totalBytes += count
+        require(totalBytes <= limits.maxTotalBytes) {
+            "Chatbox backup exceeds the ${limits.maxTotalBytes}-byte total limit"
+        }
+    }
+}
+
+/**
  * Imports Chatbox Backup v2 archives.
  *
  * The archive layout is described by `manifest.json`. Settings live in a standalone JSON file,
@@ -43,8 +95,6 @@ object ChatboxImporter {
     private const val BACKUP_FORMAT_VERSION = 2
     private const val MANIFEST_PATH = "manifest.json"
     private const val DEFAULT_SETTINGS_PATH = "settings.json"
-    private const val MAX_JSON_ENTRY_SIZE = 64L * 1024 * 1024
-    private const val MAX_IMAGE_ENTRY_SIZE = 64L * 1024 * 1024
 
     suspend fun importStreaming(
         file: File,
@@ -53,12 +103,14 @@ object ChatboxImporter {
         shouldImportConversation: suspend (Uuid) -> Boolean = { true },
         saveImage: suspend (ChatboxImageResource) -> String? = { null },
         onConversation: suspend (Conversation) -> Unit,
+        limits: ChatboxImportLimits = ChatboxImportLimits.DEFAULT,
     ): ChatboxStreamingImportResult {
         var parsedConversations = 0
         val counters = ImportCounters()
+        val budget = ChatboxImportBudget(limits)
 
         ZipFile(file).use { zip ->
-            val manifest = zip.readJsonObject(MANIFEST_PATH, required = true)
+            val manifest = zip.readJsonObject(MANIFEST_PATH, required = true, budget = budget)
                 ?: error("Invalid Chatbox backup: $MANIFEST_PATH not found")
             validateManifest(manifest)
 
@@ -66,7 +118,7 @@ object ChatboxImporter {
                 ?.get("settings")?.jsonObjectOrNull
                 ?.get("path")?.asString
                 ?: DEFAULT_SETTINGS_PATH
-            val importedProviders = zip.readJsonObject(settingsPath, required = false)
+            val importedProviders = zip.readJsonObject(settingsPath, required = false, budget = budget)
                 ?.let(::parseProviders)
                 .orEmpty()
                 .distinctBy { it.id }
@@ -94,11 +146,12 @@ object ChatboxImporter {
                 resource.storageKeys.firstNotNullOfOrNull(savedResourceUrls::get)?.let { return it }
                 if (resource.path in failedResourcePaths) return null
                 val entry = zip.getEntry(resource.path)
-                if (entry == null || entry.isDirectory || !entry.hasAllowedSize(MAX_IMAGE_ENTRY_SIZE)) {
+                if (entry == null || entry.isDirectory || !entry.hasAllowedSize(limits.maxImageEntryBytes)) {
                     failedResourcePaths += resource.path
                     return null
                 }
-                val bytes = zip.readEntryBytes(entry, MAX_IMAGE_ENTRY_SIZE)
+                budget.onImage()
+                val bytes = zip.readEntryBytes(entry, limits.maxImageEntryBytes, budget)
                 val url = saveImage(
                     ChatboxImageResource(
                         storageKey = storageKey,
@@ -115,8 +168,13 @@ object ChatboxImporter {
                 return url
             }
 
-            parseSessionEntries(manifest).forEach { sessionEntry ->
-                val session = zip.readJsonObject(sessionEntry.path, required = true)
+            val sessionEntries = parseSessionEntries(manifest)
+            require(sessionEntries.size <= limits.maxSessions) {
+                "Chatbox backup exceeds the ${limits.maxSessions}-session limit"
+            }
+            sessionEntries.forEach { sessionEntry ->
+                budget.onSession()
+                val session = zip.readJsonObject(sessionEntry.path, required = true, budget = budget)
                     ?: error("Invalid Chatbox backup: ${sessionEntry.path} not found")
                 val sessionId = session["id"]?.asString ?: sessionEntry.id
                 if (sessionId.isBlank()) {
@@ -591,23 +649,31 @@ object ChatboxImporter {
         }.toMap()
     }
 
-    private fun ZipFile.readJsonObject(path: String, required: Boolean): JsonObject? {
+    private fun ZipFile.readJsonObject(
+        path: String,
+        required: Boolean,
+        budget: ChatboxImportBudget,
+    ): JsonObject? {
         require(isSafeArchivePath(path)) { "Invalid Chatbox backup entry path: $path" }
         val entry = getEntry(path)
         if (entry == null) {
             if (required) error("Invalid Chatbox backup: $path not found")
             return null
         }
-        require(!entry.isDirectory && entry.hasAllowedSize(MAX_JSON_ENTRY_SIZE)) {
+        require(!entry.isDirectory && entry.hasAllowedSize(budget.maxJsonEntryBytes)) {
             "Invalid Chatbox backup JSON entry: $path"
         }
-        val json = readEntryBytes(entry, MAX_JSON_ENTRY_SIZE).toString(StandardCharsets.UTF_8)
+        val json = readEntryBytes(entry, budget.maxJsonEntryBytes, budget).toString(StandardCharsets.UTF_8)
         return JsonInstant.parseToJsonElement(json).jsonObject
     }
 
-    private fun ZipFile.readEntryBytes(entry: ZipEntry, maxSize: Long): ByteArray {
+    private fun ZipFile.readEntryBytes(
+        entry: ZipEntry,
+        maxSize: Long,
+        budget: ChatboxImportBudget,
+    ): ByteArray {
         require(entry.hasAllowedSize(maxSize)) { "Chatbox backup entry is too large: ${entry.name}" }
-        val initialSize = entry.size.coerceAtMost(8192).toInt()
+        val initialSize = initialEntryBufferSize(entry.size)
         return getInputStream(entry).use { input ->
             ByteArrayOutputStream(initialSize).use { output ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -617,6 +683,7 @@ object ChatboxImporter {
                     if (count < 0) break
                     totalBytes += count
                     require(totalBytes <= maxSize) { "Chatbox backup entry is too large: ${entry.name}" }
+                    budget.onBytes(count.toLong())
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray()
@@ -624,7 +691,12 @@ object ChatboxImporter {
         }
     }
 
-    private fun ZipEntry.hasAllowedSize(maxSize: Long): Boolean = size in 0..maxSize
+    // Zip entries created by streaming writers may have an unknown size (-1). Accept unknown
+    // size and let the bounded read loop enforce maxSize; only reject known oversized entries.
+    internal fun ZipEntry.hasAllowedSize(maxSize: Long): Boolean =
+        size == -1L || size in 0..maxSize
+
+    internal fun initialEntryBufferSize(size: Long): Int = size.coerceIn(0L, 8192L).toInt()
 
     private fun isSafeArchivePath(path: String): Boolean {
         if (path.isBlank() || path.startsWith('/') || '\\' in path) return false

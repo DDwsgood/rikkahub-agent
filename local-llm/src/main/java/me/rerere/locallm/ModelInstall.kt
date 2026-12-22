@@ -2,7 +2,10 @@ package me.rerere.locallm
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -10,22 +13,29 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.InputStream
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 private const val TAG = "ModelInstall"
+private const val MAX_FILE_NAME_LENGTH = 200
 
 /**
  * Downloads a local-LLM model file from a URL into app-private storage.
  *
  * Resume-aware: a leftover `.partial` from a prior interrupted attempt triggers a
- * `Range: bytes=<existing-size>-` request, the server's 206 Partial Content response is
- * appended in place, and progress emits start at the resumed offset. Server-side fall-
- * backs: 200 OK → silently overwrite from 0; 416 → delete + signal restart-needed.
+ * `Range: bytes=<existing-size>-` request (with `If-Range` when a strong validator was
+ * saved alongside the partial), the server's 206 Partial Content response is appended in
+ * place after its `Content-Range` start offset is verified, and progress emits start at
+ * the resumed offset. Server-side fallbacks: 200 OK → silently overwrite from 0; 416 →
+ * delete + signal restart-needed.
  *
- * Atomic rename to the final filename only on success, after a magic-byte integrity
- * check. Cancel-safe: a cancelled coroutine leaves no partial file (it is deleted on
- * failure paths and never renamed on cancellation before [Progress.Done]).
- *
- * Files land under `${context.filesDir}/local-models/litert/<basename>`.
+ * Cancel-safe: a cancelled coroutine leaves no partial file or metadata (they are deleted
+ * on cancellation). Atomic replacement preserves an existing installed model if moving
+ * the new file fails.
  */
 object ModelInstall {
 
@@ -41,24 +51,29 @@ object ModelInstall {
         data class Failed(val cause: Throwable) : Progress()
     }
 
+    private data class PartialMeta(
+        val url: String,
+        val etag: String?,
+        val lastModified: String?,
+    ) {
+        fun ifRangeValue(): String? {
+            val strongEtag = etag?.takeIf { it.isNotBlank() && !it.startsWith("W/", ignoreCase = true) }
+            return strongEtag ?: lastModified?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    internal data class ContentRange(
+        val start: Long,
+        val end: Long,
+        val total: Long?,
+    )
+
     /**
      * Normalise a HuggingFace URL so that both the viewer (blob) form and the direct
      * download (resolve) form work.
-     *
-     * HuggingFace "view file" URLs look like:
-     *   https://huggingface.co/<user>/<repo>/blob/main/<file>
-     * The actual download URL is:
-     *   https://huggingface.co/<user>/<repo>/resolve/main/<file>
-     *
-     * Pasting the viewer URL into the manual-install field would previously succeed
-     * HTTP-wise (200 OK) but return an HTML page, not the model binary. This transform
-     * converts blob → resolve for any huggingface.co path. Non-HF URLs are returned
-     * unchanged.
      */
     fun normalizeHuggingFaceUrl(url: String): String {
         if (!url.contains("huggingface.co")) return url
-        // Single regex handles all branches (main, dev, v1, etc.); the earlier literal
-        // replace for /blob/main/ was redundant since the regex already covers it.
         return url.replace(Regex("/blob/([^/]+)/")) { m -> "/resolve/${m.groupValues[1]}/" }
     }
 
@@ -76,17 +91,59 @@ object ModelInstall {
         else -> null
     }
 
+    private fun percentDecodePathSegment(raw: String): String? {
+        if (raw.isEmpty()) return raw
+        return runCatching {
+            // URLDecoder treats '+' as space (form encoding); in a URL path '+' is literal.
+            URLDecoder.decode(raw.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+        }.getOrNull()
+    }
+
+    fun isValidSafeFileName(name: String): Boolean {
+        if (name.isBlank() || name.length > MAX_FILE_NAME_LENGTH) return false
+        if (name == "." || name == "..") return false
+        for (ch in name) {
+            if (ch == '/' || ch == '\\' || ch == '\u0000') return false
+            if (ch.code < 0x20 || ch.code == 0x7f) return false
+        }
+        return true
+    }
+
+    /**
+     * True when [first] and [second] refer to the same model file. Registry paths are
+     * absolute, but symlinked app storage or benign `./` segments can produce equivalent
+     * spellings; comparing canonical paths keeps delete/unload checks from missing the
+     * currently loaded model.
+     */
+    fun isSameModelPath(first: String, second: String): Boolean {
+        if (first == second) return true
+        val a = runCatching { File(first).canonicalPath }.getOrElse { File(first).absolutePath }
+        val b = runCatching { File(second).canonicalPath }.getOrElse { File(second).absolutePath }
+        return a == b
+    }
+
     fun extractFileNameFromUrl(url: String): String {
-        val withoutQuery = url.substringBefore('?')
-        return withoutQuery.substringAfterLast('/')
+        val withoutFragment = url.substringBefore('#')
+        val withoutQuery = withoutFragment.substringBefore('?')
+        val raw = withoutQuery.substringAfterLast('/')
+        val decoded = percentDecodePathSegment(raw) ?: return ""
+        return if (isValidSafeFileName(decoded)) decoded else ""
     }
 
     fun targetFile(baseDir: File, runtime: LocalRuntime, fileName: String): File {
+        require(isValidSafeFileName(fileName)) { "Invalid model file name" }
         val sub = when (runtime) {
             LocalRuntime.LiteRT -> "litert"
             LocalRuntime.LlamaCpp -> "llamacpp"
         }
-        return File(File(baseDir, sub), fileName)
+        val runtimeDir = File(baseDir, sub)
+        val target = File(runtimeDir, fileName)
+        val baseCanonical = runCatching { runtimeDir.canonicalPath }.getOrElse { runtimeDir.absolutePath }
+        val targetCanonical = runCatching { target.canonicalPath }.getOrElse { target.absolutePath }
+        require(targetCanonical.startsWith(baseCanonical + File.separator)) {
+            "Invalid model file path"
+        }
+        return target
     }
 
     fun localModelsDir(context: Context): File =
@@ -101,28 +158,21 @@ object ModelInstall {
             .trimStart()
             .lowercase()
         return sample.startsWith("<!doctype") ||
-               sample.startsWith("<html") ||
-               sample.startsWith("<head") ||
-               sample.startsWith("<body") ||
-               sample.startsWith("<?xml")
+            sample.startsWith("<html") ||
+            sample.startsWith("<head") ||
+            sample.startsWith("<body") ||
+            sample.startsWith("<?xml")
     }
 
     /**
      * Returns true if [firstBytes] looks like a valid file of the type implied by
      * [extension]. Used as a post-download integrity check to refuse files that
-     * downloaded successfully but whose contents are wrong (sparse-fill, server
-     * misroute, partial corruption, etc.).
+     * downloaded successfully but whose contents are wrong.
      */
     fun isValidMagicForExtension(extension: String, firstBytes: ByteArray): Boolean {
         if (firstBytes.size < 4) return false
         return when (extension.lowercase()) {
             "litertlm", "tflite", "task" -> {
-                // LiteRT-LM files start with ASCII "LITERTLM"
-                // (0x4c 0x49 0x54 0x45 0x52 0x54 0x4c 0x4d).
-                // .tflite / .task files start with TFL3 (0x54 0x46 0x4c 0x33) at offset 4 in the
-                // FlatBuffer header (offset 0..3 is the size prefix). The simplest check: first
-                // 8 bytes are "LITERTLM" OR bytes 4..7 are "TFL3". Reject all-zero, all-FF,
-                // or HTML-like first bytes.
                 val isLitertlm = firstBytes.size >= 8 &&
                     firstBytes[0] == 0x4c.toByte() && firstBytes[1] == 0x49.toByte() &&
                     firstBytes[2] == 0x54.toByte() && firstBytes[3] == 0x45.toByte() &&
@@ -134,36 +184,72 @@ object ModelInstall {
                 isLitertlm || isTflite
             }
             "gguf" -> {
-                // GGUF files start with the ASCII magic "GGUF"
-                // (0x47 0x47 0x55 0x46). A truncated download or an HTML error page
-                // served in its place falls through to this arm without it and was
-                // previously accepted as a model.
                 firstBytes[0] == 0x47.toByte() && firstBytes[1] == 0x47.toByte() &&
                     firstBytes[2] == 0x55.toByte() && firstBytes[3] == 0x46.toByte()
             }
             else -> {
-                // Unknown extension — accept by default but reject obvious zeros / HTML.
                 !looksLikeHtml(firstBytes, firstBytes.size) && firstBytes.any { it != 0x00.toByte() }
             }
         }
     }
 
+    private fun metaFileFor(partial: File): File = File(partial.absolutePath + ".meta")
+
+    private fun readMeta(file: File): PartialMeta? {
+        if (!file.exists()) return null
+        val map = runCatching {
+            file.readLines().mapNotNull { line ->
+                val idx = line.indexOf('=')
+                if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1)
+            }.toMap()
+        }.getOrDefault(emptyMap())
+        val url = map["url"] ?: return null
+        return PartialMeta(
+            url = url,
+            etag = map["etag"]?.takeIf { it.isNotBlank() },
+            lastModified = map["lastModified"]?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun writeMeta(file: File, meta: PartialMeta) {
+        runCatching {
+            file.writeText(buildString {
+                append("url=").append(meta.url.replace("\n", "")).append('\n')
+                meta.etag?.let { append("etag=").append(it.replace("\n", "")).append('\n') }
+                meta.lastModified?.let { append("lastModified=").append(it.replace("\n", "")).append('\n') }
+            })
+        }.onFailure { Log.w(TAG, "Failed to persist partial metadata", it) }
+    }
+
+    private fun deletePartialFiles(partial: File) {
+        runCatching { partial.delete() }
+        runCatching { metaFileFor(partial).delete() }
+    }
+
+    /**
+     * Removes leftover `.partial` and `.partial.meta` download artifacts for [target]
+     * without touching the installed model itself (if any). Used by model deletion so a
+     * previously interrupted download cannot leave orphaned sidecar files behind.
+     */
+    fun deletePartialDownloadFiles(target: File) {
+        deletePartialFiles(File(target.absolutePath + ".partial"))
+    }
+
+    internal fun parseContentRange(header: String?): ContentRange? {
+        if (header.isNullOrBlank()) return null
+        val match = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""").find(header.trim()) ?: return null
+        val start = match.groupValues[1].toLongOrNull() ?: return null
+        val end = match.groupValues[2].toLongOrNull() ?: return null
+        val totalRaw = match.groupValues[3]
+        val total = if (totalRaw == "*") null else totalRaw.toLongOrNull() ?: return null
+        if (end < start) return null
+        if (total != null && end >= total) return null
+        return ContentRange(start, end, total)
+    }
+
     /**
      * Download [url] into [target], emitting progress as it goes. Atomic rename to
      * [target] only on success after a magic-byte integrity check.
-     *
-     * Resume logic is intentionally omitted in v1 (Phase 22A). Always starts fresh —
-     * any leftover .partial file is deleted before the request is issued. Resume with
-     * proper FileOutputStream(file, append=true) handling comes in 22B.
-     *
-     * Root cause of the previous sparse-file corruption: the old resume path called
-     * File.outputStream() (which is FileOutputStream(file, append=false) — truncates to
-     * zero on open) and then seeked the resulting FileChannel to `existing` bytes past
-     * EOF. This produced a file of the right total length where bytes 0..existing were
-     * all-zero (sparse fill) and the real data started at offset `existing`.
-     *
-     * HuggingFace blob URLs are automatically normalised to resolve URLs before the
-     * request is issued. Callers may also pre-normalise with [normalizeHuggingFaceUrl].
      */
     fun download(
         client: OkHttpClient,
@@ -172,207 +258,230 @@ object ModelInstall {
     ): Flow<Progress> = flow {
         target.parentFile?.mkdirs()
         val partial = File(target.absolutePath + ".partial")
-        // Resume support: if a `.partial` survives from a prior interrupted attempt, ask
-        // the server for `Range: bytes=<existing-size>-`. HuggingFace's `/resolve/` URLs
-        // serve immutable per-commit files so the partial bytes are guaranteed to match
-        // the rest of the response. If the server returns 206 we append; if it returns
-        // 200 (Range not honored) we silently overwrite the partial; if 416 (partial >=
-        // server's file size, e.g. server file shrank or partial corrupt-trailing) we
-        // delete + restart from zero. Without this, leaving the Settings page mid-
-        // download cancelled the coroutine and the next tap re-downloaded the entire
-        // multi-GB file from scratch.
-        val resumeFrom = if (partial.exists() && partial.length() > 0) partial.length() else 0L
-
+        val metaFile = metaFileFor(partial)
         val normalized = normalizeHuggingFaceUrl(url)
+
+        var resumeFrom = if (partial.exists() && partial.length() > 0) partial.length() else 0L
+        var partialMeta = if (resumeFrom > 0) readMeta(metaFile) else null
+        if (resumeFrom > 0 && partialMeta == null) {
+            // Legacy partial with no validator: resume is still guarded by the
+            // Content-Range start offset check below.
+            partialMeta = PartialMeta(normalized, null, null)
+        }
+        if (resumeFrom > 0 && partialMeta?.url != normalized) {
+            Log.w(TAG, "Stale partial belongs to a different URL; restarting download")
+            deletePartialFiles(partial)
+            resumeFrom = 0L
+            partialMeta = null
+        }
+
         val requestBuilder = Request.Builder().url(normalized)
         if (resumeFrom > 0) {
             requestBuilder.header("Range", "bytes=$resumeFrom-")
+            partialMeta?.ifRangeValue()?.let { requestBuilder.header("If-Range", it) }
         }
         val request = requestBuilder.build()
+        val targetExistedBefore = target.exists()
+        var publishedTarget = false
 
-        client.newCall(request).execute().use { response ->
-            // 416 Range Not Satisfiable — partial bigger than server file (corruption or
-            // server-side replacement). Restart fresh.
-            if (response.code == 416 && resumeFrom > 0) {
-                Log.w(TAG, "Server returned 416 (Range Not Satisfiable) — partial=$resumeFrom; restarting from 0")
-                runCatching { partial.delete() }
-                // Fall through to a clean retry by emitting Failed + letting the caller retry.
-                emit(Progress.Failed(IllegalStateException(
-                    "Existing partial file no longer matches server. Tap Install again to restart."
-                )))
-                return@flow
-            }
-            if (!response.isSuccessful) {
-                Log.w(TAG, "Download failed: HTTP ${response.code} for $normalized")
-                emit(Progress.Failed(IllegalStateException("HTTP ${response.code}")))
-                return@flow
-            }
+        try {
+            client.newCall(request).execute().use { response ->
+                if (response.code == 416 && resumeFrom > 0) {
+                    Log.w(TAG, "Server returned 416 (Range Not Satisfiable) — partial=$resumeFrom; restarting from 0")
+                    deletePartialFiles(partial)
+                    emit(Progress.Failed(IllegalStateException(
+                        "Existing partial file no longer matches server. Tap Install again to restart."
+                    )))
+                    return@flow
+                }
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "Download failed: HTTP ${response.code} for $normalized")
+                    emit(Progress.Failed(IllegalStateException("HTTP ${response.code}")))
+                    return@flow
+                }
 
-            // Reject HTML responses immediately — a 200 OK from HuggingFace viewer pages,
-            // Cloudflare error pages, etc. would otherwise land silently as an HTML file.
-            val contentType = response.header("Content-Type").orEmpty()
-            if (contentType.startsWith("text/html") || contentType.startsWith("application/xhtml")) {
-                Log.w(TAG, "Download rejected: HTML content-type '$contentType' for $normalized")
-                emit(Progress.Failed(IllegalStateException(
-                    "Server returned an HTML page, not a model file. " +
-                    "Use a /resolve/ URL — for HuggingFace, /blob/ paths auto-rewrite to /resolve/."
-                )))
-                return@flow
-            }
+                val contentType = response.header("Content-Type").orEmpty()
+                if (contentType.startsWith("text/html") || contentType.startsWith("application/xhtml")) {
+                    Log.w(TAG, "Download rejected: HTML content-type '$contentType' for $normalized")
+                    deletePartialFiles(partial)
+                    emit(Progress.Failed(IllegalStateException(
+                        "Server returned an HTML page, not a model file. " +
+                            "Use a /resolve/ URL — for HuggingFace, /blob/ paths auto-rewrite to /resolve/."
+                    )))
+                    return@flow
+                }
 
-            // 206 Partial Content means the server honoured our Range header → append to
-            // the existing partial. 200 OK means the server ignored the Range header (or
-            // we didn't send one) → overwrite the partial from byte 0. Total file size
-            // comes from Content-Range when resuming (`bytes 1024-4095/4096`); from
-            // Content-Length when fresh.
-            val isResume = response.code == 206 && resumeFrom > 0
-            val total: Long? = if (isResume) {
-                response.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
-            } else {
-                response.header("Content-Length")?.toLongOrNull()
-            }
-            emit(Progress.Started(total))
+                val responseEtag = response.header("ETag")
+                val responseLastModified = response.header("Last-Modified")
+                val isResume = response.code == 206 && resumeFrom > 0
+                val total: Long?
+                if (isResume) {
+                    val contentRange = parseContentRange(response.header("Content-Range"))
+                    if (contentRange == null || contentRange.start != resumeFrom) {
+                        Log.w(
+                            TAG,
+                            "206 Content-Range mismatch for $normalized: expected start=$resumeFrom " +
+                                "got=${response.header("Content-Range")}",
+                        )
+                        deletePartialFiles(partial)
+                        emit(Progress.Failed(IllegalStateException(
+                            "Server returned an unexpected partial range. Tap Install again to restart."
+                        )))
+                        return@flow
+                    }
+                    total = contentRange.total
+                } else {
+                    if (response.code == 206) {
+                        // 206 without a matching resume request cannot be appended safely.
+                        deletePartialFiles(partial)
+                        emit(Progress.Failed(IllegalStateException(
+                            "Server returned partial content for a fresh download. Tap Install again."
+                        )))
+                        return@flow
+                    }
+                    total = response.header("Content-Length")?.toLongOrNull()
+                }
+                emit(Progress.Started(total))
 
-            val effectiveResumeFrom = if (isResume) resumeFrom else 0L
-            if (effectiveResumeFrom > 0) {
-                // Surface the current bytes-on-disk so the UI's first tick shows the
-                // right starting percentage instead of jumping from 0% to the resumed
-                // figure on the next data chunk.
-                emit(Progress.Tick(effectiveResumeFrom, total))
-            } else if (resumeFrom > 0) {
-                // We sent Range but server returned 200 — clear the partial so we don't
-                // double-write its old contents.
-                Log.w(TAG, "Server returned 200 (Range not honoured); restarting partial from 0")
-                runCatching { partial.delete() }
-            }
+                val effectiveResumeFrom = if (isResume) resumeFrom else 0L
+                if (effectiveResumeFrom > 0) {
+                    emit(Progress.Tick(effectiveResumeFrom, total))
+                    // Keep/update the validator sidecar for the next resume attempt.
+                    val updatedMeta = PartialMeta(
+                        url = normalized,
+                        etag = responseEtag ?: partialMeta?.etag,
+                        lastModified = responseLastModified ?: partialMeta?.lastModified,
+                    )
+                    writeMeta(metaFile, updatedMeta)
+                } else {
+                    if (resumeFrom > 0) {
+                        Log.w(TAG, "Server returned 200 (Range not honoured); restarting partial from 0")
+                    }
+                    // Fresh/replaced representation: clear stale partial + metadata.
+                    deletePartialFiles(partial)
+                    writeMeta(metaFile, PartialMeta(normalized, responseEtag, responseLastModified))
+                }
 
-            val body = response.body
-
-            // Skip the HTML magic-byte sniff when resuming — those bytes are already on
-            // disk from the prior attempt, and the body now starts mid-file. A false
-            // positive would otherwise nuke valid partials.
-            var sniffed = isResume
-            var bailed = false
-            // FileOutputStream(file, append=true) when resuming so we extend rather than
-            // truncate. partial.outputStream() truncates implicitly.
-            val out = if (isResume) {
-                java.io.FileOutputStream(partial, /* append = */ true)
-            } else {
-                partial.outputStream()
-            }
-            // Wrap the read loop. SocketException ("Software caused connection abort"),
-            // SSL handshake errors, and IOException all happen mid-stream when the OS
-            // tears down the socket — user backgrounded the app, WiFi flipped, server
-            // closed the connection, etc. Without this catch the throw propagates up
-            // through .collect{}, lands on whatever dispatcher the collector runs on
-            // (Main, in our case), and crashes the process. The partial bytes already
-            // on disk are intact and resumable on the next Install tap because of the
-            // Range-resume logic above.
-            var totalRead = effectiveResumeFrom
-            val ioFailure: Throwable? = try {
-                out.use { sink ->
-                    body.byteStream().use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            if (!sniffed) {
-                                sniffed = true
-                                if (looksLikeHtml(buf, n)) {
-                                    bailed = true
-                                    break
+                val body = response.body
+                var sniffed = isResume
+                var bailed = false
+                val out = if (isResume) {
+                    java.io.FileOutputStream(partial, /* append = */ true)
+                } else {
+                    partial.outputStream()
+                }
+                var totalRead = effectiveResumeFrom
+                val ioFailure: Throwable? = try {
+                    out.use { sink ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                if (!sniffed) {
+                                    sniffed = true
+                                    if (looksLikeHtml(buf, n)) {
+                                        bailed = true
+                                        break
+                                    }
                                 }
+                                sink.write(buf, 0, n)
+                                totalRead += n
+                                emit(Progress.Tick(totalRead, total))
+                                currentCoroutineContext().ensureActive()
                             }
-                            sink.write(buf, 0, n)
-                            totalRead += n
-                            emit(Progress.Tick(totalRead, total))
                         }
                     }
+                    null
+                } catch (e: java.io.IOException) {
+                    e
                 }
-                null
-            } catch (e: java.io.IOException) {
-                e
-            }
-            if (ioFailure != null) {
-                Log.w(TAG, "Download read interrupted: ${ioFailure::class.simpleName}: ${ioFailure.message}")
-                emit(Progress.Failed(java.io.IOException(
-                    "Download interrupted (${ioFailure::class.simpleName}: ${ioFailure.message}). " +
-                    "Tap Install again to resume from where it stopped.",
-                    ioFailure,
-                )))
-                return@flow
-            }
+                if (ioFailure != null) {
+                    Log.w(TAG, "Download read interrupted: ${ioFailure::class.simpleName}: ${ioFailure.message}")
+                    emit(Progress.Failed(java.io.IOException(
+                        "Download interrupted (${ioFailure::class.simpleName}: ${ioFailure.message}). " +
+                            "Tap Install again to resume from where it stopped.",
+                        ioFailure,
+                    )))
+                    return@flow
+                }
 
-            if (bailed) {
-                runCatching { partial.delete() }
-                Log.w(TAG, "Download aborted: HTML magic bytes detected in response body for $normalized")
-                emit(Progress.Failed(IllegalStateException(
-                    "Server returned an HTML page (magic-byte check failed). Check the URL."
-                )))
-                return@flow
-            }
+                if (bailed) {
+                    deletePartialFiles(partial)
+                    Log.w(TAG, "Download aborted: HTML magic bytes detected in response body for $normalized")
+                    emit(Progress.Failed(IllegalStateException(
+                        "Server returned an HTML page (magic-byte check failed). Check the URL."
+                    )))
+                    return@flow
+                }
 
-            // The read loop above treats a clean EOF (n <= 0) as "done", but a server or
-            // proxy can close the connection early without ever throwing - the socket just
-            // ends. Content-Length (or, resuming, Content-Range's total) is the only way to
-            // tell that apart from a real completed download; without this check a short
-            // read silently passed the magic-byte check below whenever the truncation
-            // landed after the first few bytes, and got registered as a working model.
-            if (total != null && totalRead < total) {
-                Log.w(TAG, "Download short: got $totalRead of $total bytes for $normalized")
-                emit(Progress.Failed(java.io.IOException(
-                    "Download incomplete: received $totalRead of $total bytes. " +
-                    "Tap Install again to resume from where it stopped."
-                )))
-                return@flow
-            }
+                if (total != null && totalRead != total) {
+                    Log.w(TAG, "Download size mismatch: got $totalRead of $total bytes for $normalized")
+                    emit(Progress.Failed(java.io.IOException(
+                        "Download incomplete: received $totalRead of $total bytes. " +
+                            "Tap Install again to resume from where it stopped."
+                    )))
+                    return@flow
+                }
+                if (!partial.exists() || partial.length() <= 0L) {
+                    deletePartialFiles(partial)
+                    emit(Progress.Failed(IllegalStateException("Downloaded file is empty.")))
+                    return@flow
+                }
 
-            // Post-download magic-byte validation: ensure the file we just wrote is
-            // actually a valid model file. Catches sparse-file / partial-write
-            // corruption, server misroutes, and other ways the bytes can go wrong.
-            val ext = target.name.substringAfterLast('.', "").lowercase()
-            val firstBytes = ByteArray(16)
-            val bytesRead = partial.inputStream().use { it.read(firstBytes) }
-            if (bytesRead > 0 && !isValidMagicForExtension(ext, firstBytes.copyOf(bytesRead))) {
-                val hexDump = firstBytes.take(8).joinToString(" ") { "%02x".format(it.toInt() and 0xff) }
-                Log.w(TAG, "Magic-byte check failed for .$ext — first bytes: $hexDump ($normalized)")
-                runCatching { partial.delete() }
-                emit(Progress.Failed(IllegalStateException(
-                    "Downloaded file does not have the expected magic bytes for .$ext " +
-                    "(starts with: $hexDump). " +
-                    "The server may have served the wrong content, or the download was corrupted."
-                )))
-                return@flow
-            }
+                // Post-download magic-byte validation (0-byte files are rejected here too).
+                val ext = target.name.substringAfterLast('.', "").lowercase()
+                val firstBytes = ByteArray(16)
+                val bytesRead = partial.inputStream().use { it.read(firstBytes) }
+                if (bytesRead <= 0 || !isValidMagicForExtension(ext, firstBytes.copyOf(bytesRead))) {
+                    val hexDump = firstBytes.take(8).joinToString(" ") { "%02x".format(it.toInt() and 0xff) }
+                    Log.w(TAG, "Magic-byte check failed for .$ext — first bytes: $hexDump ($normalized)")
+                    deletePartialFiles(partial)
+                    emit(Progress.Failed(IllegalStateException(
+                        "Downloaded file does not have the expected magic bytes for .$ext " +
+                            "(starts with: $hexDump). " +
+                            "The server may have served the wrong content, or the download was corrupted."
+                    )))
+                    return@flow
+                }
 
-            if (target.exists()) target.delete()
-            val renamed = partial.renameTo(target)
-            if (!renamed) {
-                // renameTo() returns false silently on cross-partition moves or permission errors.
-                Log.e(TAG, "Rename failed: ${partial.absolutePath} -> ${target.absolutePath}")
-                runCatching { partial.delete() }
-                emit(Progress.Failed(IllegalStateException(
-                    "Failed to move downloaded file to its final location: ${target.absolutePath}. " +
-                    "Check available storage and permissions."
-                )))
-                return@flow
+                currentCoroutineContext().ensureActive()
+                if (!movePartialIntoPlace(partial, target)) {
+                    Log.e(TAG, "Rename failed: ${partial.absolutePath} -> ${target.absolutePath}")
+                    deletePartialFiles(partial)
+                    emit(Progress.Failed(IllegalStateException(
+                        "Failed to move downloaded file to its final location: ${target.absolutePath}. " +
+                            "Check available storage and permissions."
+                    )))
+                    return@flow
+                }
+                publishedTarget = true
+                runCatching { metaFile.delete() }
+                Log.i(TAG, "Download complete: ${target.absolutePath}")
+                emit(Progress.Done(target))
             }
-            Log.i(TAG, "Download complete: ${target.absolutePath}")
-            emit(Progress.Done(target))
+        } catch (c: CancellationException) {
+            deletePartialFiles(partial)
+            if (publishedTarget && !targetExistedBefore && target.exists()) {
+                runCatching { target.delete() }
+            }
+            throw c
+        } catch (e: java.io.IOException) {
+            Log.w(TAG, "Download request failed: ${e::class.simpleName}: ${e.message}")
+            emit(Progress.Failed(java.io.IOException(
+                "Download failed (${e::class.simpleName}: ${e.message}). Tap Install again to retry.",
+                e,
+            )))
+        } catch (e: Exception) {
+            // Keep the Flow contract: only cancellation escapes; every other request or
+            // local I/O failure becomes a terminal Failed event for the caller's UI.
+            Log.w(TAG, "Download request failed: ${e::class.simpleName}: ${e.message}")
+            emit(Progress.Failed(e))
         }
     }.flowOn(Dispatchers.IO)
 
     /**
-     * Copies [input] into [target], emitting the same [Progress] events as [download]. Used
-     * to import a model file the user already has on-device (SAF file picker): there is
-     * nothing to fetch or resume, just a local stream copy, but sharing [Progress] lets
-     * callers register a finished import exactly like a finished download.
-     *
-     * The magic-byte check runs against [expectedExtension] on the FIRST bytes read, before
-     * anything is written to disk — a mis-picked file fails immediately instead of after
-     * copying gigabytes for nothing. [expectedExtension] is passed explicitly rather than
-     * derived from [target]'s name, since the picker lets the user choose any file regardless
-     * of its own claimed name/extension.
+     * Copies [input] into [target], emitting the same [Progress] events as [download].
      */
     fun copyFromStream(
         input: InputStream,
@@ -389,14 +498,6 @@ object ModelInstall {
             input.use { source ->
                 partial.outputStream().use { sink ->
                     val buf = ByteArray(64 * 1024)
-                    // InputStream.read(ByteArray) is only guaranteed to return at least one
-                    // byte, not four — a network-backed SAF provider (Google Drive and
-                    // similar) can hand back 1-3 bytes on the very first read. Accumulate
-                    // across reads into a dedicated 4-byte buffer until either 4 bytes are
-                    // in hand or the stream hits EOF, then validate once. Every byte read
-                    // during accumulation is still written to sink below, so the copy stays
-                    // Sniff the first 8 bytes (LITERTLM / TFL3 need 8 bytes; GGUF needs 4)
-                    // byte-exact regardless of how the reads happen to chunk.
                     val sniffBuf = ByteArray(8)
                     var sniffLen = 0
                     var sniffed = false
@@ -404,8 +505,6 @@ object ModelInstall {
                     while (true) {
                         val n = source.read(buf)
                         if (n <= 0) {
-                            // EOF before 8 bytes accumulated (including a 0-byte file, where
-                            // sniffLen stays 0): validate whatever was collected.
                             if (!sniffed) {
                                 sniffed = true
                                 if (!isValidMagicForExtension(expectedExtension, sniffBuf.copyOf(sniffLen))) {
@@ -430,25 +529,31 @@ object ModelInstall {
                             }
                         }
                     }
+                    if (!invalidMagic && totalBytes != null && totalBytes >= 0 && totalRead != totalBytes) {
+                        throw java.io.IOException("Import incomplete: received $totalRead of $totalBytes bytes")
+                    }
                 }
             }
             null
         } catch (e: java.io.IOException) {
             e
+        } catch (c: CancellationException) {
+            deletePartialFiles(partial)
+            throw c
         }
 
         if (invalidMagic) {
             Log.w(TAG, "Import rejected: first bytes are not a valid .$expectedExtension file")
-            runCatching { partial.delete() }
+            deletePartialFiles(partial)
             emit(Progress.Failed(IllegalArgumentException(
                 "Selected file does not look like a valid .$expectedExtension model " +
-                "(unexpected magic bytes)."
+                    "(unexpected magic bytes)."
             )))
             return@flow
         }
         if (ioFailure != null) {
             Log.w(TAG, "Import read interrupted: ${ioFailure::class.simpleName}: ${ioFailure.message}")
-            runCatching { partial.delete() }
+            deletePartialFiles(partial)
             emit(Progress.Failed(java.io.IOException(
                 "Import interrupted (${ioFailure::class.simpleName}: ${ioFailure.message}).",
                 ioFailure,
@@ -456,11 +561,10 @@ object ModelInstall {
             return@flow
         }
 
-        if (target.exists()) target.delete()
-        val renamed = partial.renameTo(target)
-        if (!renamed) {
+        currentCoroutineContext().ensureActive()
+        if (!movePartialIntoPlace(partial, target)) {
             Log.e(TAG, "Rename failed: ${partial.absolutePath} -> ${target.absolutePath}")
-            runCatching { partial.delete() }
+            deletePartialFiles(partial)
             emit(Progress.Failed(IllegalStateException(
                 "Failed to move the imported file to its final location: ${target.absolutePath}."
             )))
@@ -469,4 +573,62 @@ object ModelInstall {
         Log.i(TAG, "Import complete: ${target.absolutePath}")
         emit(Progress.Done(target))
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * Moves [partial] to [target], keeping any previous installed model intact if the move
+     * fails. Prefers an atomic same-directory replace; falls back to a backup-and-rename
+     * dance on filesystems that reject ATOMIC_MOVE.
+     */
+    private fun movePartialIntoPlace(partial: File, target: File): Boolean {
+        val parent = target.parentFile ?: return false
+        if (!parent.exists() && !parent.mkdirs()) return false
+        return try {
+            Files.move(
+                partial.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+            true
+        } catch (_: AtomicMoveNotSupportedException) {
+            replaceWithBackup(partial, target)
+        } catch (_: Exception) {
+            replaceWithBackup(partial, target)
+        }
+    }
+
+    private fun replaceWithBackup(partial: File, target: File): Boolean {
+        val parent = target.parentFile ?: return false
+        val hadTarget = target.exists()
+        val backup = File(parent, ".${target.name}.old-${UUID.randomUUID()}")
+        if (hadTarget) {
+            val backedUp = runCatching {
+                Files.move(
+                    target.toPath(),
+                    backup.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            }.recoverCatching {
+                target.renameTo(backup)
+            }.getOrDefault(false)
+            if (!backedUp) return false
+        }
+        val moved = runCatching {
+            Files.move(partial.toPath(), target.toPath())
+            true
+        }.recoverCatching {
+            partial.renameTo(target)
+        }.getOrDefault(false)
+        if (!moved) {
+            if (hadTarget && !target.exists()) {
+                runCatching {
+                    Files.move(backup.toPath(), target.toPath())
+                }.recoverCatching { backup.renameTo(target) }
+            }
+            return false
+        }
+        if (hadTarget) runCatching { backup.delete() }
+        return true
+    }
 }

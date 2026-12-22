@@ -75,6 +75,14 @@ data class AgentRun(
     /** Per-kind freeform JSON: trigger source, model id, sub-agent label, etc. Capped at 4 KB. */
     @ColumnInfo(name = "metadata_json")
     val metadataJson: String? = null,
+
+    /**
+     * Last liveness ping (ms). Long-running task sessions update this alongside task
+     * progress; boot recovery uses COALESCE(heartbeat_at_ms, updated_at_ms) so a run that
+     * made progress recently is distinguishable from one abandoned at process death.
+     */
+    @ColumnInfo(name = "heartbeat_at_ms")
+    val heartbeatAtMs: Long? = null,
 )
 
 /**
@@ -111,9 +119,13 @@ enum class AgentRunStatus {
         /** Statuses considered "in flight" — eligible for the boot-recovery sweep. */
         val IN_FLIGHT: Set<AgentRunStatus> = setOf(queued, awaiting_approval, running)
 
-        /** Parse a stored status name, defaulting to [running] for an unknown value. */
+        /**
+         * Parse a stored status name. Unknown/corrupt values fall back to [failed] — a
+         * terminal state — so a bad row is never treated as actively running (which would
+         * let late writers overwrite it or hide it from retention).
+         */
         fun fromName(name: String?): AgentRunStatus =
-            entries.firstOrNull { it.name == name } ?: running
+            entries.firstOrNull { it.name == name } ?: failed
     }
 }
 
@@ -140,6 +152,10 @@ object AgentRunDefaults {
     /** `metadata_json` size bound — prevents unbounded growth from a runaway writer. */
     const val METADATA_MAX_BYTES = 4 * 1024
 
-    /** A run still `in flight` and untouched for longer than this on app start is stranded. */
-    const val STRANDED_THRESHOLD_MS = 30L * 60_000L
+    /**
+     * Unified liveness heartbeat interval hint for task progress writers. Boot recovery
+     * itself uses the process boot epoch (not a fixed age threshold) so both agent_runs
+     * and task_sessions recover rows last alive before this process started.
+     */
+    const val HEARTBEAT_INTERVAL_MS = 60_000L
 }

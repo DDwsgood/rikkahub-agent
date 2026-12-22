@@ -33,7 +33,7 @@ enum class Severity { OK, INFO, WARN, FAIL }
 enum class DoctorCategory(val displayNameRes: Int) {
     Permissions(R.string.doctor_cat_permissions),
     Services(R.string.doctor_cat_services),
-    AssistantInfo(R.string.doctor_cat_assistant),
+    AssistantInfo(R.string.doctor_cat_bot),
     ToolGroups(R.string.doctor_cat_toolgroups),
     Database(R.string.doctor_cat_database),
     Network(R.string.doctor_cat_network),
@@ -61,7 +61,7 @@ sealed interface FixAction {
     ) : FixAction
 
     /**
-     * Navigate to a screen inside the app — e.g. "Open assistants" if a config setting needs
+     * Navigate to a screen inside the app — e.g. "Open Bot profile" if a config setting needs
      * tweaking. Stored as a string route key the screen passes to the parent NavController.
      */
     data class OpenAppRoute(
@@ -77,7 +77,8 @@ enum class AppRouteKey {
     SettingWorkflows,
     SettingPermissions,
     SettingProvider,
-    Assistant,
+    SettingModels,
+    SettingBotProfile,
     SettingSubAgents,
     SettingMcp,
     Skills,

@@ -27,8 +27,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dokar.sonner.ToastType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.Connect
@@ -42,6 +44,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.setting.scheduledjobs.summariseSchedule
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
@@ -54,6 +57,7 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val context = LocalContext.current
+    val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
@@ -99,23 +103,6 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                                 onCheckedChange = { checked ->
                                     vm.updateSettings { latest ->
                                         latest.copy(cronProactiveBriefingOnly = checked)
-                                    }
-                                },
-                            )
-                        },
-                    )
-                    item(
-                        leadingContent = { Icon(HugeIcons.Telegram, null) },
-                        headlineContent = { Text(stringResource(R.string.setting_routines_telegram_unified_title)) },
-                        supportingContent = {
-                            Text(stringResource(R.string.setting_routines_telegram_unified_desc))
-                        },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.telegramUnifiedMainThread,
-                                onCheckedChange = { checked ->
-                                    vm.updateSettings { latest ->
-                                        latest.copy(telegramUnifiedMainThread = checked)
                                     }
                                 },
                             )
@@ -195,6 +182,16 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                                                 scope.launch(Dispatchers.IO) {
                                                     runCatching {
                                                         cronJobScheduler.setEnabled(job.id, enabled)
+                                                    }.onFailure { err ->
+                                                        withContext(Dispatchers.Main) {
+                                                            toaster.show(
+                                                                context.getString(
+                                                                    R.string.setting_routines_toggle_failed,
+                                                                    err.message.orEmpty(),
+                                                                ),
+                                                                type = ToastType.Error,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             },
@@ -268,6 +265,16 @@ fun SettingRoutinesPage(vm: SettingVM = koinViewModel()) {
                                                 scope.launch(Dispatchers.IO) {
                                                     runCatching {
                                                         workflowRepo.setEnabled(wf.id, enabled)
+                                                    }.onFailure { err ->
+                                                        withContext(Dispatchers.Main) {
+                                                            toaster.show(
+                                                                context.getString(
+                                                                    R.string.setting_routines_toggle_failed,
+                                                                    err.message.orEmpty(),
+                                                                ),
+                                                                type = ToastType.Error,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             },

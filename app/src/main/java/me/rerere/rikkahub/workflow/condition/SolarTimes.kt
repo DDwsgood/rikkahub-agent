@@ -8,6 +8,7 @@ import kotlin.math.PI
 import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.cos
+import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.tan
 
@@ -40,6 +41,9 @@ object SolarTimes {
     fun sunsetAt(date: LocalDate, lat: Double, lng: Double, zone: ZoneId): LocalTime? =
         compute(date, lat, lng, zone, sunrise = false)
 
+    /** Distinguishes ordinary days from high-latitude polar day (never sunset) / polar night. */
+    private enum class SolarState { NORMAL, POLAR_DAY, POLAR_NIGHT }
+
     /** True if [now] is after sunset (with [offsetMinutes] applied) for [date]. */
     fun isAfterSunset(now: ZonedDateTime, lat: Double, lng: Double, offsetMinutes: Int): Boolean {
         // A night spans midnight. Before today's sunrise, "after sunset" still refers to
@@ -47,22 +51,56 @@ object SolarTimes {
         // this same calendar date, so comparing against it wrongly reports "not after
         // sunset" for the entire post-midnight half of the night.
         val today = now.toLocalDate()
+        val stateToday = solarState(today, lat, lng)
+        if (stateToday == SolarState.POLAR_DAY) return false
+        if (stateToday == SolarState.POLAR_NIGHT) return true
         val sunriseToday = sunriseAt(today, lat, lng, now.zone)
         val referenceDate = if (sunriseToday != null && now.toLocalTime().isBefore(sunriseToday)) {
             today.minusDays(1)
         } else {
             today
         }
-        val sunset = sunsetAt(referenceDate, lat, lng, now.zone) ?: return true  // polar day → "always after sunset"
+        if (referenceDate != today) {
+            when (solarState(referenceDate, lat, lng)) {
+                SolarState.POLAR_DAY -> return false
+                SolarState.POLAR_NIGHT -> return true
+                SolarState.NORMAL -> Unit
+            }
+        }
+        val sunset = sunsetAt(referenceDate, lat, lng, now.zone) ?: return false
         val cutoff = referenceDate.atTime(sunset).plusMinutes(offsetMinutes.toLong()).atZone(now.zone)
         return !now.isBefore(cutoff)
     }
 
     /** True if [now] is before sunrise (with [offsetMinutes] applied) for [date]. */
     fun isBeforeSunrise(now: ZonedDateTime, lat: Double, lng: Double, offsetMinutes: Int): Boolean {
-        val sunrise = sunriseAt(now.toLocalDate(), lat, lng, now.zone) ?: return true  // polar night → "always before sunrise"
-        val cutoff = now.toLocalDate().atTime(sunrise).plusMinutes(offsetMinutes.toLong()).atZone(now.zone)
+        val today = now.toLocalDate()
+        when (solarState(today, lat, lng)) {
+            SolarState.POLAR_DAY -> return false
+            SolarState.POLAR_NIGHT -> return true
+            SolarState.NORMAL -> Unit
+        }
+        val sunrise = sunriseAt(today, lat, lng, now.zone) ?: return false
+        val cutoff = today.atTime(sunrise).plusMinutes(offsetMinutes.toLong()).atZone(now.zone)
         return now.isBefore(cutoff)
+    }
+
+    private fun solarState(date: LocalDate, lat: Double, lng: Double): SolarState {
+        val n = date.dayOfYear
+        val lngHour = lng / 15.0
+        val tApprox = n + ((6 - lngHour) / 24.0)
+        val m = (0.9856 * tApprox) - 3.289
+        var l = m + (1.916 * sin(m.deg())) + (0.020 * sin(2 * m.deg())) + 282.634
+        l = l.normalize(360.0)
+        val sinDec = 0.39782 * sin(l.deg())
+        val cosDec = cos(asin(sinDec))
+        val cosH = (cos(ZENITH_DEG.deg()) - (sinDec * sin(lat.deg()))) /
+                (cosDec * cos(lat.deg()))
+        return when {
+            cosH > 1.0 -> SolarState.POLAR_NIGHT // sun never rises
+            cosH < -1.0 -> SolarState.POLAR_DAY // sun never sets
+            else -> SolarState.NORMAL
+        }
     }
 
     private fun compute(date: LocalDate, lat: Double, lng: Double, zone: ZoneId, sunrise: Boolean): LocalTime? {
@@ -107,17 +145,11 @@ object SolarTimes {
         // 7. Local mean time.
         var t = h + ra - (0.06571 * tApprox) - 6.622
 
-        // 8. Adjust to UTC then to local zone.
-        var utHours = t - lngHour
-        utHours = utHours.normalize(24.0)
-
-        val secondsTotal = (utHours * 3600).toLong()
-        val utHoursInt = (secondsTotal / 3600).toInt()
-        val utMinutesInt = ((secondsTotal % 3600) / 60).toInt()
-
-        // ZonedDateTime in UTC, then convert to local zone.
-        val utc = date.atTime(utHoursInt.coerceIn(0, 23), utMinutesInt.coerceIn(0, 59))
-            .atZone(ZoneId.of("UTC"))
+        // 8. Adjust to UTC then to local zone. Keep the raw (possibly negative or >24)
+        // hour offset so a UTC day rollover isn't dropped before the zone conversion —
+        // discarding it shifts the local date (and breaks DST-transition days by an hour).
+        val utcSeconds = ((t - lngHour) * 3600.0).roundToLong()
+        val utc = date.atStartOfDay(ZoneId.of("UTC")).plusSeconds(utcSeconds)
         val local = utc.withZoneSameInstant(zone)
         return local.toLocalTime().withSecond(0).withNano(0)
     }

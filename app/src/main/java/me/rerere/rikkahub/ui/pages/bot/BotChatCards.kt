@@ -87,6 +87,7 @@ import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
+import me.rerere.rikkahub.browser.liveSessionFor
 import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.CapabilityPack
@@ -94,6 +95,7 @@ import me.rerere.rikkahub.data.bot.MemoryCategory
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.PendingTaskEscalation
 import me.rerere.rikkahub.data.bot.TaskEscalationCoordinator
+import me.rerere.rikkahub.data.bot.TaskInteraction
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskSessionEngine
 import me.rerere.rikkahub.data.bot.TaskSessionStatus
@@ -147,7 +149,7 @@ fun BotCompactTaskStrip(
     }
 
     if (activeTasks.isEmpty() && awaitingCount == 0) {
-        if (showSheet) showSheet = false
+        LaunchedEffect(Unit) { showSheet = false }
         return
     }
 
@@ -258,6 +260,7 @@ fun BotCompactTaskStrip(
                         showSheet = false
                         onOpenTaskDetail(taskId)
                     },
+                    onNavigate = { showSheet = false },
                 )
             }
         }
@@ -272,6 +275,7 @@ fun BotCompactTaskStrip(
 fun BotLiveTaskBanner(
     modifier: Modifier = Modifier,
     onOpenTaskDetail: (Uuid) -> Unit,
+    onNavigate: () -> Unit = {},
 ) {
     val taskSessionRepo = koinInject<TaskSessionRepository>()
     val escalationCoordinator = koinInject<TaskEscalationCoordinator>()
@@ -286,7 +290,14 @@ fun BotLiveTaskBanner(
     val activeTasks by taskSessionRepo.observeActiveTasks()
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val liveEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
-    val browserState by BrowserController.sessionUiStateFlow().collectAsStateWithLifecycle()
+    val browserStates by BrowserController.sessionUiStatesFlow().collectAsStateWithLifecycle()
+
+    val taskChanges by taskSessionEngine.taskChanges.collectAsStateWithLifecycle()
+    val steerableTaskIds = remember(activeTasks, liveEscalations, taskChanges) {
+        activeTasks
+            .filter { taskSessionEngine.interactionFor(it, hasMessages = true) == TaskInteraction.Steer }
+            .mapTo(mutableSetOf()) { it.conversationId }
+    }
 
     val tasksById = remember(activeTasks) { activeTasks.associateBy { it.conversationId } }
     val escalationEntries = remember(liveEscalations, activeTasks) {
@@ -331,14 +342,8 @@ fun BotLiveTaskBanner(
                                 expectedEscalationId = escalation.id,
                             )
                             if (!resolvedLive) {
-                                runCatching {
-                                    taskSessionRepo.setPendingEscalation(
-                                        conversationId = taskId,
-                                        status = TaskSessionStatus.RUNNING,
-                                        escalation = null,
-                                    )
-                                    taskSessionEngine.steerTask(taskId, cleaned)
-                                }
+                                toaster.show(context.getString(R.string.bot_toast_escalation_expired), type = ToastType.Warning)
+                                return@launch
                             }
                             toaster.show(
                                 context.getString(R.string.bot_toast_replied_task, taskTitle),
@@ -383,7 +388,13 @@ fun BotLiveTaskBanner(
                 },
                 onResolveToolApproval = { approved, approvalScope ->
                     val toolCallId = escalation.toolCallId
-                    if (!toolCallId.isNullOrBlank()) {
+                    val livePending = escalationCoordinator.getPending(taskId)
+                    if (toolCallId.isNullOrBlank() || livePending?.id != escalation.id) {
+                        toaster.show(
+                            context.getString(R.string.bot_toast_escalation_expired),
+                            type = ToastType.Warning,
+                        )
+                    } else {
                         chatService.handleToolApproval(
                             conversationId = taskId,
                             toolCallId = toolCallId,
@@ -402,12 +413,15 @@ fun BotLiveTaskBanner(
                         )
                     }
                 },
-                onOpenTaskDetail = { onOpenTaskDetail(taskId) },
+                onOpenTaskDetail = {
+                    onNavigate()
+                    onOpenTaskDetail(taskId)
+                },
                 onTakeoverBrowser = if (escalation.requestedPack == CapabilityPack.BROWSER_INTERACT) {
                     {
                         // P1-08: Strict conversation binding — never attach to another session's tab.
                         val targetId = taskId.toString()
-                        if (browserState.isVisibleForConversation(targetId)) {
+                        if (browserStates.liveSessionFor(targetId) != null) {
                             browserTakeoverConversationId = targetId
                         } else {
                             toaster.show(
@@ -420,6 +434,7 @@ fun BotLiveTaskBanner(
                     null
                 },
                 onOpenCapabilitiesSettings = {
+                    onNavigate()
                     navController.navigate(Screen.SettingCapabilities)
                 },
             )
@@ -430,8 +445,15 @@ fun BotLiveTaskBanner(
                 val task = activeTasks.first()
                 InlineTaskCard(
                     task = task,
-                    onClick = { onOpenTaskDetail(task.conversationId) },
-                    onSteerClick = { steerTarget = task },
+                    onClick = {
+                        onNavigate()
+                        onOpenTaskDetail(task.conversationId)
+                    },
+                    onSteerClick = if (task.conversationId in steerableTaskIds) {
+                        { steerTarget = task }
+                    } else {
+                        null
+                    },
                     onCancelClick = {
                         scope.launch {
                             val stopped = taskSessionEngine.cancelTask(task.conversationId)
@@ -459,8 +481,15 @@ fun BotLiveTaskBanner(
                     items(activeTasks, key = { it.conversationId.toString() }) { task ->
                         InlineTaskCard(
                             task = task,
-                            onClick = { onOpenTaskDetail(task.conversationId) },
-                            onSteerClick = { steerTarget = task },
+                            onClick = {
+                        onNavigate()
+                        onOpenTaskDetail(task.conversationId)
+                    },
+                            onSteerClick = if (task.conversationId in steerableTaskIds) {
+                                { steerTarget = task }
+                            } else {
+                                null
+                            },
                             onCancelClick = {
                                 scope.launch {
                                     val stopped = taskSessionEngine.cancelTask(task.conversationId)
@@ -1009,7 +1038,7 @@ fun InlineTaskCard(
                     modifier = Modifier.weight(1f),
                 )
 
-                if (task.status.isActive && onSteerClick != null) {
+                if (onSteerClick != null) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,

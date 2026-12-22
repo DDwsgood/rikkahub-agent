@@ -10,9 +10,12 @@ import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpOAuthState
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.WebDavConfig
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Tag
 import me.rerere.rikkahub.data.sync.s3.S3Config
 import me.rerere.search.SearchServiceOptions
 import me.rerere.tts.provider.TTSProviderSetting
@@ -20,6 +23,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class WebSettingsDtoTest {
 
@@ -136,6 +140,50 @@ class WebSettingsDtoTest {
         assertTrue(encoded.contains("My OpenAI"))
         assertTrue(encoded.contains("GPT Test"))
     }
+
+    @Test
+    fun projectionPinsMainBotAndDropsLegacyAssistantsAndTags() {
+        val legacyId = Uuid.random()
+        val legacy = Assistant(id = legacyId, name = "Legacy Assistant")
+        val main = Assistant(id = DEFAULT_ASSISTANT_ID, name = "Main Bot")
+        val drifted = Settings(
+            botModeMigrated = true,
+            assistantId = legacyId,
+            assistants = listOf(legacy, main),
+            assistantTags = listOf(Tag(id = Uuid.random(), name = "legacy-tag")),
+        )
+
+        val dto = drifted.toWebSettingsDto()
+
+        assertEquals(DEFAULT_ASSISTANT_ID.toString(), dto.assistantId)
+        assertEquals(listOf(DEFAULT_ASSISTANT_ID.toString()), dto.assistants.map { it.id })
+        assertEquals("Main Bot", dto.assistants.single().name)
+        assertTrue("legacy assistant tags must not be projected", dto.assistantTags.isEmpty())
+        assertFalse("legacy assistant must not be exposed", encoded(dto).contains(legacyId.toString()))
+    }
+
+    @Test
+    fun driftedAssistantPointerAndLegacyAssistantsProduceEqualProjectionForSseDedup() {
+        val legacyId = Uuid.random()
+        val main = Assistant(id = DEFAULT_ASSISTANT_ID, name = "Main Bot")
+        val s1 = Settings(
+            botModeMigrated = true,
+            assistantId = DEFAULT_ASSISTANT_ID,
+            assistants = listOf(main),
+        )
+        val s2 = s1.copy(
+            assistantId = legacyId,
+            assistants = listOf(Assistant(id = legacyId, name = "Legacy"), main),
+        )
+        assertEquals(
+            "Drifted legacy assistant state must project identically to the pinned Main Bot",
+            s1.toWebSettingsDto(),
+            s2.toWebSettingsDto(),
+        )
+    }
+
+    private fun encoded(dto: WebSettingsDto): String =
+        json.encodeToString(WebSettingsDto.serializer(), dto)
 
     @Test
     fun credentialOnlyChangesProduceEqualProjectionForSseDedup() {

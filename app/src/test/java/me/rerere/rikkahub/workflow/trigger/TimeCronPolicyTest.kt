@@ -259,6 +259,34 @@ class TimeCronPolicyTest {
             workId in finishedWorkIds
     }
 
+    @Test fun `a plan changed while its actions ran is not re-armed by the finished run`() = kotlinx.coroutines.runBlocking {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        val original = wf(trigger = TriggerSpec.TimeCron(cron = "0 9 * * *"))
+        val rescheduled = original.copy(trigger = TriggerSpec.TimeCron(cron = "0 21 * * *"))
+        val renamed = original.copy(name = "renamed")
+        try {
+            // null: disabled or deleted.
+            for ((afterRun, expectedEnqueues) in listOf(null to 0, rescheduled to 0, original to 1, renamed to 1)) {
+                for (executionId in listOf("work-1", null)) {
+                    var stored: me.rerere.rikkahub.workflow.model.WorkflowDefinition? = original
+                    val adapter = StubWorkAdapter()
+                    val family = TimeCronTriggerFamily(
+                        scope = scope,
+                        workAdapter = adapter,
+                        firedSlotStore = newDataStoreSlotStore(scope, "plan_changed"),
+                        syncRetryDelaysMs = longArrayOf(),
+                        repoFallbackLookup = { stored },
+                        engineCallbackFallback = { TriggerFireCallback { _, _ -> stored = afterRun } },
+                    )
+                    family.onWorkerFired(original.id, workerExecutionId = executionId)
+                    org.junit.Assert.assertEquals("$afterRun/$executionId", expectedEnqueues, adapter.oneShotEnqueueCount)
+                }
+            }
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
     @Test fun `cold periodic sync replaces legacy one-shot but keeps existing periodic work`() = kotlinx.coroutines.runBlocking {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
         val cronWf = wf()

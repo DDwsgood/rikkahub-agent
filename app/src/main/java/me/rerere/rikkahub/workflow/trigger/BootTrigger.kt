@@ -3,6 +3,7 @@ package me.rerere.rikkahub.workflow.trigger
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.workflow.execution.WorkflowEngine
 import me.rerere.rikkahub.workflow.model.TriggerSpec
@@ -37,31 +38,29 @@ internal class BootTriggerFamily(
     }
 
     /** Called by [WorkflowBootDispatcher.onBoot] when the manifest boot receiver fires. */
-    fun onBoot() {
+    fun onBoot(): Job = scope.launch(Dispatchers.IO) {
+        // Cold-boot race: BOOT_COMPLETED can wake the receiver before
+        // [TriggerRegistry.start]'s repo flow has emitted, so `matching` is empty and
+        // `callback` may not be wired yet. Without a fallback the boot-triggered
+        // workflows silently never fire. Mirror the time/cron path: read enabled
+        // BootCompleted workflows straight from the repository and fire each through
+        // the engine callback (which re-checks enabled / cooldown / conditions).
         val cb = callback
         val snap = matching
-        scope.launch(Dispatchers.IO) {
-            // Cold-boot race: BOOT_COMPLETED can wake the receiver before
-            // [TriggerRegistry.start]'s repo flow has emitted, so `matching` is empty and
-            // `callback` may not be wired yet. Without a fallback the boot-triggered
-            // workflows silently never fire. Mirror the time/cron path: read enabled
-            // BootCompleted workflows straight from the repository and fire each through
-            // the engine callback (which re-checks enabled / cooldown / conditions).
-            if (cb != null && snap.isNotEmpty()) {
-                for (wf in snap) {
-                    if (wf.trigger !is TriggerSpec.BootCompleted) continue
-                    runCatching { cb.onFire(wf.id, wf.trigger) }.onFailure {
-                        Log.w(TAG, "boot fire failed for wf=${wf.id}", it)
-                    }
-                }
-                return@launch
-            }
-            val (repoFire, defs) = BootTriggerHelper.repositoryLookup() ?: return@launch
-            for (wf in defs) {
+        if (cb != null && snap.isNotEmpty()) {
+            for (wf in snap) {
                 if (wf.trigger !is TriggerSpec.BootCompleted) continue
-                runCatching { repoFire.onFire(wf.id, wf.trigger) }.onFailure {
+                runCatching { cb.onFire(wf.id, wf.trigger) }.onFailure {
                     Log.w(TAG, "boot fire failed for wf=${wf.id}", it)
                 }
+            }
+            return@launch
+        }
+        val (repoFire, defs) = BootTriggerHelper.repositoryLookup() ?: return@launch
+        for (wf in defs) {
+            if (wf.trigger !is TriggerSpec.BootCompleted) continue
+            runCatching { repoFire.onFire(wf.id, wf.trigger) }.onFailure {
+                Log.w(TAG, "boot fire failed for wf=${wf.id}", it)
             }
         }
     }
@@ -85,7 +84,27 @@ object WorkflowBootDispatcher {
 
     internal fun bind(f: BootTriggerFamily) { family = f }
 
-    fun onBoot() { family?.onBoot() }
+    /**
+     * Returns the dispatch Job (when available) so a caller inside WorkManager can await a
+     * bounded head-start instead of returning success before boot workflows have begun.
+     */
+    fun onBoot(): Job? {
+        family?.let { return it.onBoot() }
+        // Cold process: registry not yet bound. Fire boot workflows via repository lookup on
+        // AppScope so the boot event isn't silently dropped.
+        val scope = runCatching {
+            org.koin.java.KoinJavaComponent.getKoin().get<me.rerere.rikkahub.AppScope>()
+        }.getOrNull() ?: return null
+        return scope.launch(Dispatchers.IO) {
+            val (repoFire, defs) = BootTriggerHelper.repositoryLookup() ?: return@launch
+            for (wf in defs) {
+                if (wf.trigger !is TriggerSpec.BootCompleted) continue
+                runCatching { repoFire.onFire(wf.id, wf.trigger) }.onFailure {
+                    Log.w("WorkflowTrigger", "boot fire failed for wf=${wf.id}", it)
+                }
+            }
+        }
+    }
 }
 
 /**

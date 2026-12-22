@@ -21,14 +21,17 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.browser.BrowserAiActionKind
 import me.rerere.rikkahub.browser.BrowserController
 import me.rerere.rikkahub.browser.BrowserControllerHandle
 import me.rerere.rikkahub.browser.BrowserDiffHelper
 import me.rerere.rikkahub.browser.BrowserToolDefaults
+import me.rerere.rikkahub.browser.HeadlessBrowserSession
 import me.rerere.rikkahub.browser.HeadlessBrowserSessionPool
 import me.rerere.rikkahub.browser.ReadabilityRunner.runReadability
 import me.rerere.rikkahub.browser.awaitReadyState
+import me.rerere.rikkahub.browser.handleHeadlessBindFailure
 import me.rerere.rikkahub.browser.evaluateJavascriptAsync
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 
@@ -63,11 +66,21 @@ private val toolTimeoutMs: Long get() = BrowserController.perToolTimeoutMs
 
 // ---- Common envelope helpers --------------------------------------------------------------
 
-private fun timeoutEnvelope(toolName: String): JsonObject = buildJsonObject {
+private fun timeoutEnvelope(toolName: String, timeoutMs: Long = toolTimeoutMs): JsonObject = buildJsonObject {
     put("error", "tool_timeout")
     put("tool", toolName)
-    put("recovery", "The browser tool exceeded its $toolTimeoutMs-ms budget. Retry, or simplify the selector.")
+    put("recovery", "The browser tool exceeded its $timeoutMs-ms budget. Retry, or simplify the selector.")
 }
+
+/**
+ * Runs a browser tool body with a hard timeout and maps timeout to the standard envelope.
+ * Extracted as an internal helper so the timeout contract is testable without a WebView.
+ */
+internal suspend fun runBoundedBrowserTool(
+    toolName: String,
+    timeoutMs: Long = toolTimeoutMs,
+    block: suspend () -> JsonObject,
+): JsonObject = withTimeoutOrNull(timeoutMs) { block() } ?: timeoutEnvelope(toolName, timeoutMs)
 
 private fun missingArgEnvelope(name: String, detail: String): JsonObject = buildJsonObject {
     put("error", "missing_$name")
@@ -85,6 +98,36 @@ private fun textPart(obj: JsonObject): List<UIMessagePart> =
  * (also valid JS string syntax).
  */
 private fun jsString(s: String): String = JsonPrimitive(s).toString()
+
+private fun resolveCallerConversationId(invocationContext: ToolInvocationContext?): String? =
+    if (invocationContext == null) BrowserController.activeConversationId() else invocationContext.callerConversationId
+
+private fun resolveAllowCookies(invocationContext: ToolInvocationContext?): Boolean {
+    invocationContext ?: return false
+    return invocationContext.isToolAuthorized?.invoke("browser_click")
+        ?: invocationContext.allowBrowserInteract
+}
+
+private suspend fun withToolController(
+    invocationContext: ToolInvocationContext?,
+    block: suspend BrowserControllerHandle.WithControllerScope.() -> JsonObject,
+): JsonObject {
+    if (invocationContext == null) return BrowserControllerHandle.withController(block = block)
+    val convId = invocationContext.callerConversationId ?: return BrowserController.notOpenEnvelope()
+    return BrowserControllerHandle.withController(callerConvId = convId, block = block)
+}
+
+private fun resolveSessionForContext(
+    invocationContext: ToolInvocationContext?,
+): Pair<String, HeadlessBrowserSession>? {
+    val convId = resolveCallerConversationId(invocationContext) ?: return null
+    return HeadlessBrowserSessionPool.findForConversation(convId)?.also {
+        BrowserController.markHeadlessActivity(it.first)
+    }
+}
+
+internal fun clampBrowserViewport(width: Int, height: Int): Pair<Int, Int> =
+    width.coerceIn(320, 3840) to height.coerceIn(480, 3840)
 
 /**
  * Wrap a tool's dispatch with a RUNNING -> OK/FAILED [me.rerere.rikkahub.browser.BrowserAiAction]
@@ -124,7 +167,7 @@ private suspend fun trackJsonAction(
 
 fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.OPEN,
-    description = "Navigate the in-app browser to a URL. Launches the browser if it isn't open. Returns {success, current_url, title}. Resets the per-task 5-minute timer",
+    description = "Navigate the in-app browser to a URL. Launches the browser if it isn't open. Returns {success, current_url, title}. Starts or refreshes this conversation's browser task and marks it active",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -150,9 +193,17 @@ fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? 
         // including via prompt injection from a browsed page. file://, content://,
         // javascript:, intent: etc. are therefore rejected at the tool boundary.
         // Scheme-less input is passed through unchanged (pre-existing behaviour).
-        val scheme = url?.let { android.net.Uri.parse(it.trim()).scheme?.lowercase() }
+        val callerConvId = resolveCallerConversationId(invocationContext)
+        val scheme = if (url != null && callerConvId != null) {
+            android.net.Uri.parse(url.trim()).scheme?.lowercase()
+        } else null
         val rawOut = if (url == null) {
             missingArgEnvelope("url", "url is required and must be a non-empty string")
+        } else if (callerConvId == null) {
+            buildJsonObject {
+                put("error", "missing_conversation_context")
+                put("detail", "browser_open requires a calling conversation id.")
+            }
         } else if (scheme != null && scheme !in setOf("http", "https", "about")) {
             buildJsonObject {
                 put("error", "scheme_not_allowed")
@@ -160,9 +211,6 @@ fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? 
             }
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                // Always headless: get-or-create the per-conv WebView session. Use a
-                // fallback id when no conversation context is available (direct app usage).
-                val callerConvId = invocationContext?.callerConversationId ?: "app-direct"
                 // Peek BEFORE allocating: getOrCreate + start() spin up a ~30 MB WebView,
                 // which bindHeadless would then immediately reject if a different live
                 // conversation owns the controller slot — wasting the allocation.
@@ -178,21 +226,32 @@ fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? 
                 // see Mode.Idle and return `browser_session_lost`.
                 // P0-05: Re-check live BROWSER_INTERACT authorization (via isToolAuthorized when
                 // available) so revoking BROWSER_INTERACT mid-run immediately forces anonymous mode.
-                val allowCookies = invocationContext?.isToolAuthorized?.invoke("browser_click")
-                    ?: (invocationContext?.allowBrowserInteract ?: true)
-                val session = HeadlessBrowserSessionPool.getOrCreate(context, callerConvId)
-                val webView = withContext(Dispatchers.Main) {
-                    session.start(callerConvId, allowCookies = allowCookies)
+                val allowCookies = resolveAllowCookies(invocationContext)
+                val lease = HeadlessBrowserSessionPool.getOrCreateWithLease(context, callerConvId)
+                if (!BrowserController.canBindHeadless(callerConvId)) {
+                    if (lease.created) HeadlessBrowserSessionPool.release(callerConvId)
+                    return@withTimeoutOrNull BrowserController.bindBusyEnvelope()
+                }
+                val webView = try {
+                    withContext(Dispatchers.Main) {
+                        lease.session.start(callerConvId, allowCookies = allowCookies)
+                    }
+                } catch (t: Throwable) {
+                    if (lease.created) HeadlessBrowserSessionPool.release(callerConvId)
+                    throw t
                 }
                 // Reject if another conversation already holds the (single, global)
                 // controller binding. Same-conv re-bind is always accepted, so the
-                // common per-task reuse path is unaffected.
+                // common per-task reuse path is unaffected. Only a session allocated by
+                // this call is discarded; an existing session's tabs/cookies stay intact.
                 if (!BrowserController.bindHeadless(callerConvId, webView)) {
-                    HeadlessBrowserSessionPool.release(callerConvId)
+                    handleHeadlessBindFailure(lease.created) {
+                        HeadlessBrowserSessionPool.release(callerConvId)
+                    }
                     return@withTimeoutOrNull BrowserController.bindBusyEnvelope()
                 }
                 BrowserController.startTaskWindow()
-                BrowserControllerHandle.withController {
+                BrowserControllerHandle.withController(callerConvId) {
                     withContext(Dispatchers.Main) { webView.loadUrl(url) }
                     webView.awaitReadyState(8_000L)
                     buildJsonObject {
@@ -220,13 +279,13 @@ fun browserOpenTool(context: Context, invocationContext: ToolInvocationContext? 
     },
 )
 
-fun browserCurrentUrlTool(): Tool = Tool(
+fun browserCurrentUrlTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.CURRENT_URL,
     description = "Return the browser's current URL and page title. {url, title}. browser_not_open if the browser isn't open",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     execute = {
         val out = withTimeoutOrNull(toolTimeoutMs) {
-            BrowserControllerHandle.withController {
+            withToolController(invocationContext) {
                 buildJsonObject {
                     put("url", webView.url.orEmpty())
                     put("title", webView.title.orEmpty())
@@ -237,18 +296,18 @@ fun browserCurrentUrlTool(): Tool = Tool(
     },
 )
 
-fun browserGetTextTool(): Tool = Tool(
+fun browserGetTextTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.GET_TEXT,
     description = "Returns the main article content via Readability.js by default, falling back to selector-based extraction if Readability fails. Pass extract_mode:'raw' for the unfiltered text. Pass selector (e.g. 'article', 'main', '.content') for explicit scoping — selectors override Readability. max_chars (default 8000) caps the result. Prefer this when you only need the page's readable text content. {text, truncated, extract_mode}",
     parameters = { getTextSchema(defaultMax = 8000) },
-    execute = { input -> textPart(runGetText(input)) },
+    execute = { input -> textPart(runGetText(input, invocationContext)) },
 )
 
-fun browserGetDomTool(): Tool = Tool(
+fun browserGetDomTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.GET_DOM,
     description = "Extract a simplified outerHTML of a CSS selector (default 'body'). Strips <script>/<style>. Truncates at max_chars (default 4000). Use scoped selectors like 'article' / 'main' rather than 'body' for relevance — body usually includes nav and footer chrome that costs tokens without value. {html, truncated}",
     parameters = { selectorAndMaxCharsSchema(defaultMax = 4000, required = false) },
-    execute = { input -> textPart(runReadHelper(input, BrowserToolDefaults.GET_DOM, defaultMax = 4000) { selector, maxChars ->
+    execute = { input -> textPart(runReadHelper(input, invocationContext, BrowserToolDefaults.GET_DOM, defaultMax = 4000) { selector, maxChars ->
         """(function(){
             try {
                 var el = document.querySelector(${jsString(selector)});
@@ -264,7 +323,7 @@ fun browserGetDomTool(): Tool = Tool(
     }) },
 )
 
-fun browserGetLinksTool(): Tool = Tool(
+fun browserGetLinksTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.GET_LINKS,
     description = "List up to 100 anchor links inside a CSS selector (default 'body') as {links:[{href, text}], count}. {error:'selector_not_found'} if the root selector doesn't match",
     parameters = {
@@ -279,7 +338,7 @@ fun browserGetLinksTool(): Tool = Tool(
         val selector = (input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)) ?: "body"
         val out = withTimeoutOrNull(toolTimeoutMs) {
-            BrowserControllerHandle.withController {
+            withToolController(invocationContext) {
                 val js = """(function(){
                     try {
                         var root = document.querySelector(${jsString(selector)});
@@ -303,18 +362,18 @@ fun browserGetLinksTool(): Tool = Tool(
     },
 )
 
-fun browserBackTool(): Tool = Tool(
+fun browserBackTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.BACK,
     description = "Navigate the browser one step back in history. {success, current_url}",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
-    execute = { textPart(runHistoryNav(BrowserToolDefaults.BACK, forward = false)) },
+    execute = { textPart(runHistoryNav(BrowserToolDefaults.BACK, forward = false, invocationContext)) },
 )
 
-fun browserForwardTool(): Tool = Tool(
+fun browserForwardTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.FORWARD,
     description = "Navigate the browser one step forward in history. {success, current_url}",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
-    execute = { textPart(runHistoryNav(BrowserToolDefaults.FORWARD, forward = true)) },
+    execute = { textPart(runHistoryNav(BrowserToolDefaults.FORWARD, forward = true, invocationContext)) },
 )
 
 /** Valid values for browser_wait_for's `state` arg. `attached` preserves the original behavior. */
@@ -371,7 +430,7 @@ internal fun buildWaitForPredicate(selector: String, state: String, containsText
     }
 }
 
-fun browserWaitForTool(): Tool = Tool(
+fun browserWaitForTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.WAIT_FOR,
     description = "Pause until a CSS selector reaches a target state. Polls every 200 ms up to timeout_ms (default 10_000). state is one of attached (default — element present in DOM), detached (element gone), visible (present AND rendered), hidden (none rendered). Optional contains_text waits until a matching element contains that text. {found, elapsed_ms}",
     parameters = {
@@ -416,7 +475,7 @@ fun browserWaitForTool(): Tool = Tool(
                     .toLong()
                     .coerceIn(200L, toolTimeoutMs)
                 withTimeoutOrNull(toolTimeoutMs) {
-                    BrowserControllerHandle.withController {
+                    withToolController(invocationContext) {
                         val started = System.currentTimeMillis()
                         val deadline = started + timeoutMs
                         val js = buildWaitForPredicate(selector, state, containsText)
@@ -442,7 +501,7 @@ fun browserWaitForTool(): Tool = Tool(
 
 // ---- Write tools --------------------------------------------------------------------------
 
-fun browserClickTool(): Tool = Tool(
+fun browserClickTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.CLICK,
     description = "Click an element matching a CSS selector. Returns the diff between the page before and after the action by default ({added, removed, added_chars, removed_chars, truncated} truncated to 4000 chars total). Pass full:true to skip the diff and get post_click_url only — use when the click navigates to an entirely new page. Waits up to 8 s for readyState=complete",
     parameters = { selectorWithFullSchema("CSS selector to click") },
@@ -454,7 +513,7 @@ fun browserClickTool(): Tool = Tool(
             missingArgEnvelope("selector", "selector is required and must be a non-empty CSS selector")
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.CLICK, selector) {
                         withDiff(full) {
                             val js = """(function(){
@@ -536,7 +595,7 @@ internal fun buildTypeScript(selector: String, text: String, clear: Boolean): St
     })()"""
 }
 
-fun browserTypeTool(): Tool = Tool(
+fun browserTypeTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.TYPE,
     description = "Type text into an input/textarea/contenteditable matching a CSS selector. Focuses, optionally clears, sets the value + dispatches an 'input' event so SPA frameworks observe the change. Returns the diff between the page before and after by default; pass full:true to skip the diff. {success, [diff]}",
     parameters = {
@@ -557,7 +616,7 @@ fun browserTypeTool(): Tool = Tool(
             selector == null -> missingArgEnvelope("selector", "selector is required")
             text == null -> missingArgEnvelope("text", "text is required (use empty string to clear)")
             else -> withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.TYPE, selector) {
                         withDiff(full) {
                             val js = buildTypeScript(selector, text, clear)
@@ -573,7 +632,7 @@ fun browserTypeTool(): Tool = Tool(
     },
 )
 
-fun browserScrollTool(): Tool = Tool(
+fun browserScrollTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.SCROLL,
     description = "Scroll the page in a direction (up/down/top/bottom). amount is in pixels (default 600, ignored for top/bottom). {success, scroll_y}",
     parameters = {
@@ -592,7 +651,7 @@ fun browserScrollTool(): Tool = Tool(
             missingArgEnvelope("direction", "direction must be one of [up, down, top, bottom]")
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.SCROLL, direction) {
                         val js = """(function(){
                             try {
@@ -619,7 +678,7 @@ fun browserScrollTool(): Tool = Tool(
     },
 )
 
-fun browserSubmitTool(): Tool = Tool(
+fun browserSubmitTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.SUBMIT,
     description = "Submit a form. If the selector is a <button type=submit> click it; otherwise locates the enclosing <form> and calls .submit(). Awaits the post-navigation readyState. Returns the diff between the page before and after by default; pass full:true to skip the diff (recommended when submission navigates to a brand-new page). {success, post_submit_url, [diff]}",
     parameters = { selectorWithFullSchema("CSS selector of a submit button or any element inside the target form") },
@@ -631,7 +690,7 @@ fun browserSubmitTool(): Tool = Tool(
             missingArgEnvelope("selector", "selector is required")
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.SUBMIT, selector) {
                         withDiff(full) {
                             val js = """(function(){
@@ -665,7 +724,7 @@ fun browserSubmitTool(): Tool = Tool(
     },
 )
 
-fun browserSelectTool(): Tool = Tool(
+fun browserSelectTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.SELECT,
     description = "Set a <select> element's value. Dispatches 'change' so framework listeners fire. Returns the diff between the page before and after by default; pass full:true to skip the diff. {success, [diff]}",
     parameters = {
@@ -684,7 +743,7 @@ fun browserSelectTool(): Tool = Tool(
             selector == null -> missingArgEnvelope("selector", "selector is required")
             value == null -> missingArgEnvelope("value", "value is required")
             else -> withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.SELECT, selector) {
                         withDiff(full) {
                             val js = """(function(){
@@ -709,7 +768,7 @@ fun browserSelectTool(): Tool = Tool(
     },
 )
 
-fun browserPressKeyTool(): Tool = Tool(
+fun browserPressKeyTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.PRESS_KEY,
     description = "Synthesize keydown + keyup events on the active element. Use KeyboardEvent.key values like 'Enter', 'Escape', 'ArrowDown', 'Tab'. Returns the diff between the page before and after by default; pass full:true to skip the diff (recommended when Enter triggers a navigation). {success, [diff]}",
     parameters = {
@@ -730,7 +789,7 @@ fun browserPressKeyTool(): Tool = Tool(
             missingArgEnvelope("key", "key is required (e.g. 'Enter', 'Escape')")
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.KEY, key) {
                         withDiff(full) {
                             val js = """(function(){
@@ -755,7 +814,7 @@ fun browserPressKeyTool(): Tool = Tool(
     },
 )
 
-fun browserEvalJsTool(): Tool = Tool(
+fun browserEvalJsTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.EVAL_JS,
     description = "Run arbitrary JavaScript in the page and return its last expression. HARDLINE-checked: shell-shaped strings, document.cookie writes, eval/Function constructors, and string-form setTimeout are all blocked at the tool dispatcher BEFORE the JS executes. Always asks for approval; never eligible for 'Always Allow'",
     parameters = {
@@ -775,7 +834,7 @@ fun browserEvalJsTool(): Tool = Tool(
             missingArgEnvelope("code", "code is required")
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackAction(BrowserAiActionKind.JS, detail = null, ok = { !it.containsKey("error") }) {
                         // Unlike every other tool's JS payload, the LLM's `code` here runs
                         // unwrapped — no `(function(){try{...}catch(e){...}})()` shell — since
@@ -786,7 +845,7 @@ fun browserEvalJsTool(): Tool = Tool(
                         // {error:"eval_dispatch_failed"} envelope instead of propagating
                         // uncaught and surfacing as an opaque tool_failed upstream.
                         runCatching {
-                            val raw = webView.evaluateJavascriptAsync(code, toolTimeoutMs - 1_000L)
+                            val raw = webView.evaluateJavascriptAsync(code, maxOf(1_000L, toolTimeoutMs - 1_000L))
                             // Clamp the raw result before it enters the envelope. evaluateJavascript
                             // returns whatever the page's last expression serialised to — a model that
                             // evals e.g. `document.body.outerHTML` can dump megabytes into the turn.
@@ -816,7 +875,7 @@ fun browserEvalJsTool(): Tool = Tool(
     },
 )
 
-fun browserGetCookiesTool(): Tool = Tool(
+fun browserGetCookiesTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.GET_COOKIES,
     description = "Get cookies for the current page URL. Returns a string in the 'name=value; name2=value2' format, or an empty string if no cookies are set. Cookies are login-state credentials and are sensitive: avoid exposing them in plain text, and prefer agent-browser/Playwright-style CLI automation via Termux/workspace for full browser automation. Not recommended to keep enabled unless needed.",
     parameters = {
@@ -824,19 +883,19 @@ fun browserGetCookiesTool(): Tool = Tool(
     },
     execute = { _ ->
         val out = withTimeoutOrNull(toolTimeoutMs) {
-            BrowserControllerHandle.withController {
-                val cookies = android.webkit.CookieManager.getInstance().getCookie(webView.url ?: "")
-                buildJsonObject {
-                    put("url", webView.url ?: "")
-                    put("cookies", cookies ?: "")
-                }
+            val (_, session) = resolveSessionForContext(invocationContext)
+                ?: return@withTimeoutOrNull BrowserController.notOpenEnvelope()
+            val url = session.listTabs().firstOrNull { it.isActive }?.url.orEmpty()
+            buildJsonObject {
+                put("url", url)
+                put("cookies", session.getCookies(url))
             }
         } ?: timeoutEnvelope(BrowserToolDefaults.GET_COOKIES)
         textPart(out)
     },
 )
 
-fun browserHandleDialogTool(): Tool = Tool(
+fun browserHandleDialogTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.HANDLE_DIALOG,
     description = "Override the page's JavaScript dialog functions (alert, confirm, prompt) to auto-accept or auto-dismiss future dialogs. Pass action='accept' to auto-accept, or action='dismiss' to auto-dismiss. The last intercepted dialog (if any) is stored in window.__lastDialog.",
     parameters = {
@@ -849,26 +908,36 @@ fun browserHandleDialogTool(): Tool = Tool(
         }, required = listOf("action"))
     },
     execute = { input ->
-        val action = input.jsonObject["action"]?.jsonPrimitive?.contentOrNull ?: "accept"
-        val jsCode = if (action == "accept") {
-            """window.__lastDialog=null;window.alert=function(m){window.__lastDialog={type:'alert',message:m}};window.confirm=function(m){window.__lastDialog={type:'confirm',message:m};return true};window.prompt=function(m,d){window.__lastDialog={type:'prompt',message:m,default:d};return d||''};"""
-        } else {
-            """window.__lastDialog=null;window.alert=function(m){window.__lastDialog={type:'alert',message:m}};window.confirm=function(m){window.__lastDialog={type:'confirm',message:m};return false};window.prompt=function(m,d){window.__lastDialog={type:'prompt',message:m,default:d};return null};"""
-        }
-        val out = withTimeoutOrNull(toolTimeoutMs) {
-            BrowserControllerHandle.withController {
-                webView.evaluateJavascriptAsync(jsCode, toolTimeoutMs - 1_000L)
-                buildJsonObject {
-                    put("action", action)
-                    put("success", true)
+        val action = input.jsonObject["action"]?.jsonPrimitive?.contentOrNull
+        val out = when (action) {
+            null -> missingArgEnvelope("action", "action is required ('accept' or 'dismiss')")
+            "accept", "dismiss" -> {
+                val jsCode = if (action == "accept") {
+                    """window.__lastDialog=null;window.alert=function(m){window.__lastDialog={type:'alert',message:m}};window.confirm=function(m){window.__lastDialog={type:'confirm',message:m};return true};window.prompt=function(m,d){window.__lastDialog={type:'prompt',message:m,default:d};return d||''};"""
+                } else {
+                    """window.__lastDialog=null;window.alert=function(m){window.__lastDialog={type:'alert',message:m}};window.confirm=function(m){window.__lastDialog={type:'confirm',message:m};return false};window.prompt=function(m,d){window.__lastDialog={type:'prompt',message:m,default:d};return null};"""
                 }
+                withTimeoutOrNull(toolTimeoutMs) {
+                    withToolController(invocationContext) {
+                        val evalTimeout = maxOf(1_000L, toolTimeoutMs - 1_000L)
+                        webView.evaluateJavascriptAsync(jsCode, evalTimeout)
+                        buildJsonObject {
+                            put("action", action)
+                            put("success", true)
+                        }
+                    }
+                } ?: timeoutEnvelope(BrowserToolDefaults.HANDLE_DIALOG)
             }
-        } ?: timeoutEnvelope(BrowserToolDefaults.HANDLE_DIALOG)
+            else -> buildJsonObject {
+                put("error", "invalid_action")
+                put("detail", "action must be 'accept' or 'dismiss'; got '$action'")
+            }
+        }
         textPart(out)
     },
 )
 
-fun browserSetViewportTool(): Tool = Tool(
+fun browserSetViewportTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.SET_VIEWPORT,
     description = "Set the browser viewport dimensions. Useful for testing responsive layouts or forcing a desktop/mobile layout. Resizes the headless WebView.",
     parameters = {
@@ -888,13 +957,14 @@ fun browserSetViewportTool(): Tool = Tool(
         }, required = listOf("width", "height"))
     },
     execute = { input ->
-        val width = input.jsonObject["width"]?.jsonPrimitive?.intOrNull
-        val height = input.jsonObject["height"]?.jsonPrimitive?.intOrNull
-        if (width == null || height == null) {
+        val rawWidth = input.jsonObject["width"]?.jsonPrimitive?.intOrNull
+        val rawHeight = input.jsonObject["height"]?.jsonPrimitive?.intOrNull
+        if (rawWidth == null || rawHeight == null) {
             return@Tool textPart(missingArgEnvelope("dimensions", "width and height are required"))
         }
+        val (width, height) = clampBrowserViewport(rawWidth, rawHeight)
         val out = withTimeoutOrNull(toolTimeoutMs) {
-            BrowserControllerHandle.withController {
+            withToolController(invocationContext) {
                 val params = webView.layoutParams
                 params.width = width
                 params.height = height
@@ -929,7 +999,7 @@ fun browserSetViewportTool(): Tool = Tool(
  * max_chars caps either the diff side OR the extracted text. The cap protects
  * against an LLM asking for a megabyte of text on a long-form page.
  */
-fun browserClickAndReadTool(): Tool = Tool(
+fun browserClickAndReadTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.CLICK_AND_READ,
     description = "One-shot click + read in a single round trip. Click an element, await readyState, then return either the diff (default extract_mode:'diff') or the extracted text (auto/readability/raw — same semantics as browser_get_text). Use this instead of browser_click + browser_get_text when you want to minimise tokens. {success, post_click_url, page_title, [diff], [text]}",
     parameters = {
@@ -956,11 +1026,12 @@ fun browserClickAndReadTool(): Tool = Tool(
             ?.takeIf { it in setOf("diff", "auto", "readability", "raw") } ?: "diff"
         val maxChars = (input.jsonObject["max_chars"]?.jsonPrimitive?.intOrNull ?: 4000)
             .coerceIn(100, 64 * 1024)
+        val maxCharsPerSide = (maxChars / 2).coerceAtLeast(1)
         val out = if (selector == null) {
             missingArgEnvelope("selector", "selector is required")
         } else {
             withTimeoutOrNull(toolTimeoutMs) {
-                BrowserControllerHandle.withController {
+                withToolController(invocationContext) {
                     trackJsonAction(BrowserAiActionKind.READ, selector) {
                         val before = if (mode == "diff") captureBodyText() else ""
                         val titleBefore = withContext(Dispatchers.Main) { webView.title.orEmpty() }
@@ -987,7 +1058,7 @@ fun browserClickAndReadTool(): Tool = Tool(
                                     put("success", true)
                                     put("post_click_url", postUrl)
                                     put("page_title", postTitle)
-                                    put("diff", BrowserDiffHelper.computeDiff(before, after))
+                                    put("diff", BrowserDiffHelper.computeDiff(before, after, maxCharsPerSide))
                                 }
                             }
                             else -> {
@@ -1041,7 +1112,7 @@ fun browserClickAndReadTool(): Tool = Tool(
 
 fun browserDoneTool(invocationContext: ToolInvocationContext? = null): Tool = Tool(
     name = BrowserToolDefaults.DONE,
-    description = "Signal that the AI has finished its current browser task. Clears the per-task 5-minute timer so the next browser_open starts fresh. The browser session ITSELF stays alive — subsequent turns can navigate, click, scroll without re-opening; only `/new` (Telegram) or the in-app reset closes it. result_url is optional; pass the page URL the user should look at if any. {success}",
+    description = "Signal that the AI has finished its current browser task. Clears the active task window so another conversation can take over immediately and the next browser_open starts a fresh action trail. The browser session ITSELF stays alive — subsequent turns can navigate, click, scroll without re-opening; idle sessions are released after the configured task timeout, on `/new` (Telegram), or on the in-app reset. result_url is optional; pass the page URL the user should look at if any. {success}",
     parameters = {
         InputSchema.Obj(properties = buildJsonObject {
             put("summary", buildJsonObject {
@@ -1056,16 +1127,27 @@ fun browserDoneTool(invocationContext: ToolInvocationContext? = null): Tool = To
     },
     execute = { input ->
         val summary = input.jsonObject["summary"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val resultUrl = input.jsonObject["result_url"]?.jsonPrimitive?.contentOrNull
+            ?.trim()?.takeIf { it.isNotBlank() }
         val out = if (summary == null) {
             missingArgEnvelope("summary", "summary is required")
         } else {
-            BrowserController.recordAction(BrowserAiActionKind.DONE, summary)
-            BrowserController.clearTaskWindow()
-            // The session persists across LLM turns so a follow-up "click the next link"
-            // doesn't have to re-open from scratch. browser_done ONLY clears the per-task
-            // 5-minute timer; the session stays alive until `/new` (TelegramBotService.handleResetCommand)
-            // or the calling FGS dies.
-            buildJsonObject { put("success", true) }
+            val callerConvId = resolveCallerConversationId(invocationContext)
+            if (!BrowserController.finishTaskForConversation(callerConvId, summary)) {
+                // Another conversation owns the active headless task: neither record DONE in
+                // its action trail nor clear its task window / slot binding.
+                BrowserController.sessionMismatchEnvelope()
+            } else {
+                // The session persists across LLM turns so a follow-up "click the next link"
+                // doesn't have to re-open from scratch. browser_done ONLY clears the active task
+                // window (allowing another conversation to take over); the session stays alive
+                // until the idle timeout, `/new` (TelegramBotService.handleResetCommand), or the
+                // calling FGS dies.
+                buildJsonObject {
+                    put("success", true)
+                    resultUrl?.let { put("result_url", it) }
+                }
+            }
         }
         textPart(out)
     },
@@ -1174,6 +1256,7 @@ private suspend fun BrowserControllerHandle.WithControllerScope.captureBodyText(
  */
 private suspend fun BrowserControllerHandle.WithControllerScope.withDiff(
     full: Boolean,
+    maxCharsPerSide: Int = BrowserDiffHelper.MAX_CHARS_PER_SIDE,
     action: suspend BrowserControllerHandle.WithControllerScope.() -> JsonObject,
 ): JsonObject {
     if (full) return action()
@@ -1183,7 +1266,7 @@ private suspend fun BrowserControllerHandle.WithControllerScope.withDiff(
     val after = captureBodyText()
     return buildJsonObject {
         result.forEach { (k, v) -> put(k, v) }
-        put("diff", BrowserDiffHelper.computeDiff(before, after))
+        put("diff", BrowserDiffHelper.computeDiff(before, after, maxCharsPerSide))
     }
 }
 
@@ -1222,6 +1305,7 @@ private fun parseJsResult(raw: String?): JsonObject {
  */
 private suspend fun runReadHelper(
     input: kotlinx.serialization.json.JsonElement,
+    invocationContext: ToolInvocationContext?,
     toolName: String,
     defaultMax: Int,
     jsBuilder: (selector: String, maxChars: Int) -> String,
@@ -1233,7 +1317,7 @@ private suspend fun runReadHelper(
     val maxChars = (input.jsonObject["max_chars"]?.jsonPrimitive?.intOrNull ?: defaultMax)
         .coerceIn(100, 64 * 1024)
     return withTimeoutOrNull(toolTimeoutMs) {
-        BrowserControllerHandle.withController {
+        withToolController(invocationContext) {
             parseJsResult(webView.evaluateJavascriptAsync(jsBuilder(selector, maxChars)))
         }
     } ?: timeoutEnvelope(toolName)
@@ -1254,7 +1338,7 @@ private suspend fun runReadHelper(
  */
 private const val READABILITY_MIN_CHARS = 200
 
-private suspend fun runGetText(input: kotlinx.serialization.json.JsonElement): JsonObject {
+private suspend fun runGetText(input: kotlinx.serialization.json.JsonElement, invocationContext: ToolInvocationContext?): JsonObject {
     val explicitSelector = input.jsonObject["selector"]?.jsonPrimitive?.contentOrNull
         ?.takeIf { it.isNotBlank() }?.let(::resolveBrowserSelector)
     val maxChars = (input.jsonObject["max_chars"]?.jsonPrimitive?.intOrNull ?: 8000)
@@ -1263,10 +1347,10 @@ private suspend fun runGetText(input: kotlinx.serialization.json.JsonElement): J
         ?.takeIf { it in setOf("auto", "readability", "raw") } ?: "auto"
 
     return withTimeoutOrNull(toolTimeoutMs) {
-        BrowserControllerHandle.withController {
+        withToolController(invocationContext) {
             // Selector arg trumps everything — the model is being explicit, honour it.
             if (explicitSelector != null) {
-                return@withController runRawText(explicitSelector, maxChars, mode = "raw_selector")
+                return@withToolController runRawText(explicitSelector, maxChars, mode = "raw_selector")
             }
             when (mode) {
                 "raw" -> runRawText("body", maxChars, mode = "raw")
@@ -1359,10 +1443,33 @@ internal fun resolveHistoryNav(
     else -> HistoryNavMethod.NONE
 }
 
-private suspend fun runHistoryNav(toolName: String, forward: Boolean): JsonObject {
+private const val HISTORY_NAV_FALLBACK_LOG =
+    "runHistoryNav: native nav refused, falling back to explicit history-item load"
+
+/**
+ * Log detail for the history fallback path. Never includes the full URL (query strings may
+ * carry OAuth codes/tokens); release builds omit all URL details, debug builds include only
+ * scheme/host and whether a query was present.
+ */
+internal fun historyNavFallbackLogMessage(targetUrl: String?): String {
+    if (!BuildConfig.DEBUG || targetUrl.isNullOrBlank()) return HISTORY_NAV_FALLBACK_LOG
+    val uri = runCatching { java.net.URI(targetUrl) }.getOrNull() ?: return HISTORY_NAV_FALLBACK_LOG
+    val scheme = uri.scheme?.lowercase()?.takeIf { it.isNotBlank() }
+    val host = uri.host?.takeIf { it.isNotBlank() }
+    val hasQuery = !uri.rawQuery.isNullOrEmpty()
+    val parts = buildList {
+        scheme?.let { add("scheme=$it") }
+        host?.let { add("host=$it") }
+        if (hasQuery) add("has_query=true")
+    }
+    return if (parts.isEmpty()) HISTORY_NAV_FALLBACK_LOG
+    else "$HISTORY_NAV_FALLBACK_LOG ${parts.joinToString(" ")}"
+}
+
+private suspend fun runHistoryNav(toolName: String, forward: Boolean, invocationContext: ToolInvocationContext?): JsonObject {
     val kind = if (forward) BrowserAiActionKind.FORWARD else BrowserAiActionKind.BACK
     val out = withTimeoutOrNull(toolTimeoutMs) {
-        BrowserControllerHandle.withController {
+        withToolController(invocationContext) {
             trackJsonAction(kind, detail = null) {
                 // Native canGoBack()/goBack() aren't wrapped in a try/catch JS shell the way
                 // every other tool's evaluateJavascript payload is (`(function(){try{...}
@@ -1396,8 +1503,7 @@ private suspend fun runHistoryNav(toolName: String, forward: Boolean): JsonObjec
                                 val target = list.getItemAtIndex(list.currentIndex + (if (forward) 1 else -1))
                                 android.util.Log.i(
                                     "BrowserNav",
-                                    "runHistoryNav: native nav refused, falling back to explicit history-item load: " +
-                                        target.url.take(120),
+                                    historyNavFallbackLogMessage(target.url),
                                 )
                                 webView.loadUrl(target.url)
                                 true to true
@@ -1445,6 +1551,16 @@ private suspend fun runHistoryNav(toolName: String, forward: Boolean): JsonObjec
  * [invocationContext] flows through to [browserOpenTool] and [browserDoneTool] which
  * consult it for the caller conversation id.
  */
+/**
+ * Wraps a browser tool so its execute coroutine is registered as [BrowserController.pendingTaskJob]
+ * for the duration of the dispatch. "Stop AI" cancels that job mid-action.
+ */
+internal fun withPendingBrowserTask(tool: Tool): Tool = tool.copy(
+    execute = { input ->
+        BrowserController.withPendingTaskJob { tool.execute(input) }
+    },
+)
+
 fun createBrowserTool(
     toolName: String,
     context: Context,
@@ -1457,27 +1573,27 @@ fun createBrowserTool(
     BrowserToolDefaults.CLOSE_TAB -> browserCloseTabTool(invocationContext)
     BrowserToolDefaults.SET_USER_AGENT -> browserSetUserAgentTool(invocationContext)
     BrowserToolDefaults.SCREENSHOT -> browserScreenshotTool(context, invocationContext)
-    BrowserToolDefaults.SNAPSHOT -> browserSnapshotTool()
+    BrowserToolDefaults.SNAPSHOT -> browserSnapshotTool(invocationContext)
     BrowserToolDefaults.CONSOLE_MESSAGES -> browserConsoleMessagesTool(invocationContext)
     BrowserToolDefaults.NETWORK_REQUESTS -> browserNetworkRequestsTool(invocationContext)
-    BrowserToolDefaults.CURRENT_URL -> browserCurrentUrlTool()
-    BrowserToolDefaults.GET_TEXT -> browserGetTextTool()
-    BrowserToolDefaults.GET_DOM -> browserGetDomTool()
-    BrowserToolDefaults.GET_LINKS -> browserGetLinksTool()
-    BrowserToolDefaults.GET_COOKIES -> browserGetCookiesTool()
-    BrowserToolDefaults.BACK -> browserBackTool()
-    BrowserToolDefaults.FORWARD -> browserForwardTool()
-    BrowserToolDefaults.WAIT_FOR -> browserWaitForTool()
-    BrowserToolDefaults.CLICK -> browserClickTool()
-    BrowserToolDefaults.TYPE -> browserTypeTool()
-    BrowserToolDefaults.SCROLL -> browserScrollTool()
-    BrowserToolDefaults.SUBMIT -> browserSubmitTool()
-    BrowserToolDefaults.SELECT -> browserSelectTool()
-    BrowserToolDefaults.PRESS_KEY -> browserPressKeyTool()
-    BrowserToolDefaults.EVAL_JS -> browserEvalJsTool()
-    BrowserToolDefaults.HANDLE_DIALOG -> browserHandleDialogTool()
-    BrowserToolDefaults.SET_VIEWPORT -> browserSetViewportTool()
-    BrowserToolDefaults.CLICK_AND_READ -> browserClickAndReadTool()
+    BrowserToolDefaults.CURRENT_URL -> browserCurrentUrlTool(invocationContext)
+    BrowserToolDefaults.GET_TEXT -> browserGetTextTool(invocationContext)
+    BrowserToolDefaults.GET_DOM -> browserGetDomTool(invocationContext)
+    BrowserToolDefaults.GET_LINKS -> browserGetLinksTool(invocationContext)
+    BrowserToolDefaults.GET_COOKIES -> browserGetCookiesTool(invocationContext)
+    BrowserToolDefaults.BACK -> browserBackTool(invocationContext)
+    BrowserToolDefaults.FORWARD -> browserForwardTool(invocationContext)
+    BrowserToolDefaults.WAIT_FOR -> browserWaitForTool(invocationContext)
+    BrowserToolDefaults.CLICK -> browserClickTool(invocationContext)
+    BrowserToolDefaults.TYPE -> browserTypeTool(invocationContext)
+    BrowserToolDefaults.SCROLL -> browserScrollTool(invocationContext)
+    BrowserToolDefaults.SUBMIT -> browserSubmitTool(invocationContext)
+    BrowserToolDefaults.SELECT -> browserSelectTool(invocationContext)
+    BrowserToolDefaults.PRESS_KEY -> browserPressKeyTool(invocationContext)
+    BrowserToolDefaults.EVAL_JS -> browserEvalJsTool(invocationContext)
+    BrowserToolDefaults.HANDLE_DIALOG -> browserHandleDialogTool(invocationContext)
+    BrowserToolDefaults.SET_VIEWPORT -> browserSetViewportTool(invocationContext)
+    BrowserToolDefaults.CLICK_AND_READ -> browserClickAndReadTool(invocationContext)
     BrowserToolDefaults.DONE -> browserDoneTool(invocationContext)
     else -> null
-}
+}?.let(::withPendingBrowserTask)

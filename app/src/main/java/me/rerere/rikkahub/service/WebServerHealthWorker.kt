@@ -20,6 +20,13 @@ private const val TAG = "WebServerHealth"
 private const val HEALTH_WORK_NAME = "web_server_health"
 private const val HEALTH_INTERVAL_MIN = 30L
 
+/** Restart only when the user has it enabled, permission allows it, and the service is down. */
+internal fun shouldRestartWebServer(
+    enabled: Boolean,
+    notificationPermissionGranted: Boolean,
+    serviceRunning: Boolean,
+): Boolean = enabled && notificationPermissionGranted && !serviceRunning
+
 /**
  * Periodic health probe for [WebServerService]. If the web server is configured + enabled
  * but the service isn't currently running (OEM aggressive task-killing, OOM kills, etc.),
@@ -40,22 +47,27 @@ class WebServerHealthWorker(
 
     override suspend fun doWork(): Result {
         val settings = runCatching { settingsStore.settingsFlowRaw.first() }.getOrNull()
-        if (settings == null || !settings.webServerEnabled) {
+        if (settings == null) {
             return Result.success()
         }
         // Don't restart if notification permission is missing — the service needs
         // foreground notification to survive, and starting without it would just
         // get killed again immediately.
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
-                applicationContext,
-                android.Manifest.permission.POST_NOTIFICATIONS
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        val notificationPermissionGranted =
+            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    applicationContext,
+                    android.Manifest.permission.POST_NOTIFICATIONS
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!shouldRestartWebServer(
+                enabled = settings.webServerEnabled,
+                notificationPermissionGranted = notificationPermissionGranted,
+                serviceRunning = settings.webServerEnabled && isServiceRunning(),
+            )
         ) {
-            Log.i(TAG, "doWork: notification permission not granted, skipping")
-            return Result.success()
-        }
-        if (isServiceRunning()) {
+            if (settings.webServerEnabled && !notificationPermissionGranted) {
+                Log.i(TAG, "doWork: notification permission not granted, skipping")
+            }
             return Result.success()
         }
         Log.w(TAG, "doWork: web server is enabled but service isn't running — restarting")

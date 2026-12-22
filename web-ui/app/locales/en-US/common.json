@@ -49,6 +49,7 @@
     "language_en_us": "English",
     "clear_web_session": "Clear web session",
     "web_session_cleared": "Web session cleared",
+    "web_session_clear_failed": "Could not reach the server to end the web session. Local login was cleared; refresh or clear browser cookies if access persists.",
     "theme_mode": "Color mode",
     "theme_mode_label": "Color mode: {{label}}",
     "theme_color": "Theme color",
@@ -98,6 +99,7 @@
     "preview": "Preview",
     "source_code": "Source",
     "empty_content": "(empty)",
+    "rendering": "Rendering...",
     "type_label": "Type: {{type}}",
     "close_panel": "Close panel"
   },

@@ -142,6 +142,69 @@ class FileBatchToolsTest {
         assertFalse(dst.listFiles()!!.any { it.name.contains(".rkmv-") })
     }
 
+    @Test fun `batch_move overwrite to the same path is a safe no-op`() {
+        val dst = tmp.newFolder("same")
+        val file = File(dst, "same.txt").apply { writeText("keep") }
+        val res = invoke(
+            batchMoveTool(),
+            """{"paths":["${file.absolutePath}"],"dst_dir":"${dst.absolutePath}","overwrite":true}""",
+        )
+        assertEquals(1, res.success())
+        assertTrue(res.failedPaths()!!.isEmpty())
+        assertEquals("keep", file.readText())
+        assertEquals(listOf("same.txt"), dst.list()!!.toList())
+    }
+
+    @Test fun `cross-volume move with partial source delete keeps the complete target`() {
+        val src = tmp.newFolder("partial-src")
+        File(src, "a.txt").writeText("A")
+        File(src, "b.txt").writeText("B")
+        val dst = tmp.newFolder("partial-dst")
+        val target = File(dst, "partial-src")
+        target.writeText("old-target")
+
+        val error = placeMovedEntry(
+            src = src,
+            target = target,
+            overwrite = true,
+            renameSourceToTarget = { _, _ -> false },
+            deleteSourceTree = { source ->
+                // Simulate unlink deleting one child and then failing.
+                File(source, "a.txt").delete()
+                false
+            },
+        )
+        assertEquals("source_delete_failed", error)
+        assertTrue("complete copy must remain at destination", target.isDirectory)
+        assertEquals("A", File(target, "a.txt").readText())
+        assertEquals("B", File(target, "b.txt").readText())
+        assertTrue("source deletion stopped part-way", File(src, "b.txt").exists())
+        assertFalse(
+            "overwritten backup must not be left behind",
+            dst.listFiles().orEmpty().any { it.name.contains(".rkmv-") },
+        )
+    }
+
+    @Test fun `cross-volume move success copies then deletes source without leftovers`() {
+        val src = tmp.newFolder("cross-src")
+        File(src, "nested").mkdirs()
+        File(src, "nested/file.txt").writeText("content")
+        val dst = tmp.newFolder("cross-dst")
+        val target = File(dst, "cross-src")
+        target.writeText("old")
+
+        val error = placeMovedEntry(
+            src = src,
+            target = target,
+            overwrite = true,
+            renameSourceToTarget = { _, _ -> false },
+        )
+        assertEquals(null, error)
+        assertFalse(src.exists())
+        assertEquals("content", File(target, "nested/file.txt").readText())
+        assertFalse(dst.listFiles().orEmpty().any { it.name.contains(".rkmv-") })
+    }
+
     // ---------- batch_delete ----------
 
     @Test fun `batch_delete removes an explicit list`() {
@@ -180,5 +243,31 @@ class FileBatchToolsTest {
         val res = invoke(batchDeleteTool(), """{"paths":["/system/x","/proc/1"]}""")
         assertEquals(0, res.success())
         assertEquals(2, res.failedPaths()!!.size)
+    }
+
+    @Test fun `batch_copy rejects directory into its own subdirectory`() {
+        val src = tmp.newFolder("self-src")
+        File(src, "a.txt").writeText("a")
+        val dst = File(src, "nested").apply { mkdirs() }
+        val res = invoke(
+            batchCopyTool(),
+            """{"paths":["${src.absolutePath}"],"dst_dir":"${dst.absolutePath}"}""",
+        )
+        assertEquals(0, res.success())
+        assertEquals(listOf(src.absolutePath), res.failedPaths())
+        val error = res["failed"]?.jsonArray?.first()?.jsonObject?.get("error")?.jsonPrimitive?.content
+        assertEquals("target_inside_source", error)
+        assertFalse(File(dst, "self-src").exists())
+    }
+
+    @Test fun `batch_delete unlinks directory symlink without deleting target`() {
+        val outside = tmp.newFolder("batch-target")
+        val keep = File(outside, "keep.txt").apply { writeText("keep") }
+        val link = File(tmp.root, "dir-link")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), outside.toPath())
+        val res = invoke(batchDeleteTool(), """{"paths":["${link.absolutePath}"]}""")
+        assertEquals(1, res.success())
+        assertFalse(java.nio.file.Files.exists(link.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertEquals("keep", keep.readText())
     }
 }

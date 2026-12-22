@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.costguards
 
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.accumulated
 import me.rerere.rikkahub.data.model.Conversation
 
 /**
@@ -50,7 +51,7 @@ object TokenBudgetTracker {
         var count = 0
         for (node in conversation.messageNodes) {
             val msg = node.messages.getOrNull(node.selectIndex) ?: continue
-            val usage = msg.usage ?: continue
+            val usage = msg.usage?.accumulated() ?: continue
             input += usage.promptTokens.toLong()
             output += usage.completionTokens.toLong()
             val totalThis = (usage.totalTokens.takeIf { it > 0 }

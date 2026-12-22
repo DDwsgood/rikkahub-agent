@@ -62,6 +62,13 @@ class MemoryGuardTest {
         assertEquals(availBytes, decision.availMemBytes)
     }
 
+    @Test fun `requiredFreeBytes rounds up rather than rounding to nearest`() {
+        // 1 / 0.7 = 1.428... must round UP to 2 (the old +0.5 truncation rounded down to 1).
+        val decision = MemoryGuard.decide(modelFileBytes = 1L, availMemBytes = 0L)
+        decision as MemoryGuard.Decision.TooLarge
+        assertEquals(2L, decision.requiredFreeBytes)
+    }
+
     @Test fun `requiredFreeBytes lines up with the 1800 MB on a 2105 MB device repro`() {
         // The exact case that surfaced the inverted UI message on 2026-05-09. The user
         // saw "needs 1800 MB but only 2105 MB available" — looked contradictory because

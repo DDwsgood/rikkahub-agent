@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
-import me.rerere.rikkahub.data.ai.limits.ToolRuntimeLimits
 
 private val Context.termuxDataStore by preferencesDataStore(name = "termux_prefs")
 
@@ -24,9 +23,10 @@ private val Context.termuxDataStore by preferencesDataStore(name = "termux_prefs
  * DataStore-backed settings store for Termux-specific knobs. Mirrors
  * [me.rerere.rikkahub.browser.BrowserPreferences] in shape.
  *
- * The [init] block pushes persisted values into the runtime holders ([TermuxRuntime] and
- * [ToolRuntimeLimits]) immediately on construction so all non-suspend callers (TermuxTool,
- * GenerationHandler) read live values without needing a coroutine context.
+ * The [init] block pushes persisted values into [TermuxRuntime] immediately on construction so
+ * all non-suspend callers (TermuxTool, GenerationHandler) read live values without needing a
+ * coroutine context. The former per-turn `maxToolSteps` preference is intentionally not stored
+ * or exposed: the runtime fixes the step cap at 0 (unlimited).
  *
  * All read paths clamp on read; all write paths clamp on write. A value stored from an
  * older build that exceeds a tightened ceiling is silently clamped on the next read.
@@ -36,7 +36,6 @@ class TermuxPreferences(private val context: Context) {
     private val store = context.termuxDataStore
 
     private val commandTimeoutKey       = longPreferencesKey("command_timeout_ms")
-    private val maxToolStepsKey         = intPreferencesKey("max_tool_steps")
     private val verifyTimeoutKey        = longPreferencesKey("verify_timeout_ms")
     private val workingDirKey           = stringPreferencesKey("working_dir")
     private val maxStdoutKey            = intPreferencesKey("max_stdout_bytes")
@@ -64,7 +63,6 @@ class TermuxPreferences(private val context: Context) {
         TermuxRuntime.aptWrapEnabled        = initial.aptWrapEnabled
         TermuxRuntime.embeddedTermuxInstalled = initial.embeddedTermuxInstalled
         TermuxRuntime.embeddedTermuxVersion   = initial.embeddedTermuxVersion
-        ToolRuntimeLimits.maxToolSteps      = 0
         // Issue #14: restore the "verified/connected" indicator across app restarts. Without
         // this, TermuxIntegration.lastVerifiedOkAtMs starts at 0 every launch and the user
         // has to re-run the verify smoke test even though nothing about the Termux
@@ -85,12 +83,6 @@ class TermuxPreferences(private val context: Context) {
             commandTimeoutFlow()
                 .distinctUntilChanged()
                 .onEach { TermuxRuntime.commandTimeoutMs = it }
-                .collect {}
-        }
-        scope.launch {
-            maxToolStepsFlow()
-                .distinctUntilChanged()
-                .onEach { ToolRuntimeLimits.maxToolSteps = it }
                 .collect {}
         }
         scope.launch {
@@ -145,8 +137,6 @@ class TermuxPreferences(private val context: Context) {
         )
     }
 
-    fun maxToolStepsFlow(): Flow<Int> = store.data.map { 0 }
-
     fun verifyTimeoutFlow(): Flow<Long> = store.data.map { prefs ->
         TermuxDefaults.clampVerifyTimeoutMs(
             prefs[verifyTimeoutKey] ?: TermuxDefaults.DEFAULT_VERIFY_TIMEOUT_MS
@@ -187,10 +177,6 @@ class TermuxPreferences(private val context: Context) {
 
     suspend fun setCommandTimeoutMs(ms: Long) {
         store.edit { it[commandTimeoutKey] = TermuxDefaults.clampCommandTimeoutMs(ms) }
-    }
-
-    suspend fun setMaxToolSteps(steps: Int) {
-        store.edit { it[maxToolStepsKey] = TermuxDefaults.clampMaxToolSteps(steps) }
     }
 
     suspend fun setVerifyTimeoutMs(ms: Long) {
@@ -239,7 +225,6 @@ class TermuxPreferences(private val context: Context) {
         val prefs = store.data.first()
         return TermuxRuntimeConfig(
             commandTimeoutMs        = TermuxDefaults.clampCommandTimeoutMs(prefs[commandTimeoutKey] ?: TermuxDefaults.DEFAULT_COMMAND_TIMEOUT_MS),
-            maxToolSteps            = 0,
             verifyTimeoutMs         = TermuxDefaults.clampVerifyTimeoutMs(prefs[verifyTimeoutKey]    ?: TermuxDefaults.DEFAULT_VERIFY_TIMEOUT_MS),
             defaultWorkingDir       = TermuxDefaults.clampWorkingDir(prefs[workingDirKey]            ?: TermuxDefaults.DEFAULT_WORKING_DIR),
             maxStdoutBytes          = TermuxDefaults.clampMaxStdout(prefs[maxStdoutKey]              ?: TermuxDefaults.DEFAULT_MAX_STDOUT),
@@ -261,7 +246,6 @@ class TermuxPreferences(private val context: Context) {
  */
 data class TermuxRuntimeConfig(
     val commandTimeoutMs: Long,
-    val maxToolSteps: Int,
     val verifyTimeoutMs: Long,
     val defaultWorkingDir: String,
     val maxStdoutBytes: Int,

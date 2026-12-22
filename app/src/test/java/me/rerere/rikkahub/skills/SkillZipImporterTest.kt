@@ -4,6 +4,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -159,6 +160,34 @@ class SkillZipImporterTest {
         assertTrue("expected TooLarge error, got $err", err is SkillZipError.TooLarge)
     }
 
+    @Test fun `archive spool copy is bounded and cleans up on oversized stream`() {
+        val parent = Files.createTempDirectory("skill-zip-parent").toFile()
+        val work = File(parent, "dest").apply { mkdirs() }
+        try {
+            val bytesBefore = parent.listFiles()?.size ?: 0
+            val endless = object : java.io.InputStream() {
+                override fun read(): Int = 0
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    b.fill(0, off, off + len)
+                    return len
+                }
+            }
+            val result = SkillZipImporter.extractZipToDir(
+                input = endless,
+                destDir = work,
+                maxArchiveBytes = 4096,
+            )
+            assertTrue("expected failure, got $result", result.isFailure)
+            assertTrue(result.exceptionOrNull() is SkillZipError.TooLarge)
+            assertFalse("destDir should be cleaned", work.exists())
+            val zipLeftovers = parent.listFiles().orEmpty().filter { it.name.startsWith("skill-import-") }
+            assertEquals("no spool temp file should remain", 0, zipLeftovers.size)
+            assertTrue("no unexpected files should remain", (parent.listFiles()?.size ?: 0) <= bytesBefore)
+        } finally {
+            parent.deleteRecursively()
+        }
+    }
+
     @Test fun `case-insensitive SKILL_md location works`() {
         val zip = buildZip(listOf(
             "skill.md" to sampleSkillMd.toByteArray(Charsets.UTF_8),
@@ -233,6 +262,145 @@ class SkillZipImporterTest {
         val skillDir = result.getOrNull()!!
         assertTrue(skillDir.resolve("SKILL.md").exists())
         assertTrue(skillDir.resolve("notes file.txt").exists())
+    }
+
+    @Test fun `extraction with spaces and nested files still succeeds through pinned writes`() {
+        val zip = buildZip(listOf(
+            "my skill/" to ByteArray(0),
+            "my skill/SKILL.md" to sampleSkillMd.toByteArray(Charsets.UTF_8),
+            "my skill/nested/data file.txt" to "hello".toByteArray(Charsets.UTF_8),
+        ))
+        val result = SkillZipImporter.extractZipToDir(ByteArrayInputStream(zip), destDir)
+        assertTrue("expected success, got $result", result.isSuccess)
+        val root = result.getOrNull()!!
+        assertEquals(File(destDir, "my skill").canonicalFile, root.canonicalFile)
+        assertEquals("hello", File(root, "nested/data file.txt").readText())
+    }
+
+    @Test fun `invalid SKILL_md metadata fails import and cleans destination`() {
+        val zip = zipBytes(
+            "SKILL.md",
+            "---\nname: missing-description\n---\nbody",
+        )
+        val result = SkillZipImporter.extractZipToDir(ByteArrayInputStream(zip), destDir)
+        assertTrue("expected failure, got $result", result.isFailure)
+        val err = result.exceptionOrNull()
+        assertTrue("expected InvalidMetadata, got $err", err is SkillZipError.InvalidMetadata)
+        assertEquals(
+            me.rerere.rikkahub.data.files.SkillMetadataError.MISSING_DESCRIPTION,
+            (err as SkillZipError.InvalidMetadata).error,
+        )
+        assertFalse("destDir should be cleaned on invalid metadata", destDir.exists())
+    }
+
+    @Test fun `pre-existing symlink directory is not traversed when locating SKILL_md`() {
+        val outside = Files.createTempDirectory("skill-zip-outside").toFile()
+        try {
+            val outsideSkillMd = File(outside, "SKILL.md").apply { writeText(sampleSkillMd) }
+            val keep = File(outside, "keep.txt").apply { writeText("keep") }
+            Files.createSymbolicLink(File(destDir, "link").toPath(), outside.toPath())
+            val zip = buildZip(listOf("README.md" to "no skill here".toByteArray(Charsets.UTF_8)))
+
+            val result = SkillZipImporter.extractZipToDir(ByteArrayInputStream(zip), destDir)
+
+            assertTrue("expected failure, got $result", result.isFailure)
+            assertTrue(result.exceptionOrNull() is SkillZipError.MissingSkillMd)
+            assertFalse(destDir.exists())
+            assertTrue("outside SKILL.md must remain untouched", outsideSkillMd.exists())
+            assertEquals("keep", keep.readText())
+        } finally {
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test fun `symlinked SKILL_md in destination is not accepted`() {
+        val outside = Files.createTempDirectory("skill-zip-md-outside").toFile()
+        try {
+            val outsideSkillMd = File(outside, "SKILL.md").apply { writeText(sampleSkillMd) }
+            Files.createSymbolicLink(File(destDir, "SKILL.md").toPath(), outsideSkillMd.toPath())
+            val zip = buildZip(listOf("README.md" to "no skill".toByteArray(Charsets.UTF_8)))
+
+            val result = SkillZipImporter.extractZipToDir(ByteArrayInputStream(zip), destDir)
+
+            assertTrue("expected failure, got $result", result.isFailure)
+            assertTrue(result.exceptionOrNull() is SkillZipError.MissingSkillMd)
+            assertTrue("symlink target must remain", outsideSkillMd.exists())
+            assertTrue(outside.isDirectory)
+            assertFalse(destDir.exists())
+        } finally {
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test fun `failure cleanup unlinks symlinks inside destination without deleting outside files`() {
+        val outside = Files.createTempDirectory("skill-zip-cleanup-outside").toFile()
+        try {
+            val keep = File(outside, "keep.txt").apply { writeText("keep") }
+            Files.createSymbolicLink(File(destDir, "link").toPath(), outside.toPath())
+            val zip = buildZip(listOf("../escape.txt" to "nope".toByteArray(Charsets.UTF_8)))
+
+            val result = SkillZipImporter.extractZipToDir(ByteArrayInputStream(zip), destDir)
+
+            assertTrue("expected failure, got $result", result.isFailure)
+            assertTrue(result.exceptionOrNull() is SkillZipError.PathTraversal)
+            assertFalse(destDir.exists())
+            assertTrue(outside.isDirectory)
+            assertEquals("keep", keep.readText())
+        } finally {
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test fun `extraction does not write through a pre-existing symlink directory`() {
+        val outside = Files.createTempDirectory("skill-zip-write-outside").toFile()
+        try {
+            Files.createSymbolicLink(File(destDir, "link").toPath(), outside.toPath())
+            val zip = buildZip(listOf("link/SKILL.md" to sampleSkillMd.toByteArray(Charsets.UTF_8)))
+
+            val result = SkillZipImporter.extractZipToDir(ByteArrayInputStream(zip), destDir)
+
+            assertTrue("expected failure, got $result", result.isFailure)
+            assertFalse(File(outside, "SKILL.md").exists())
+            assertFalse(destDir.exists())
+            assertTrue(outside.isDirectory)
+        } finally {
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test fun `collecting skill files rejects symlinks and does not read outside targets`() {
+        val root = Files.createTempDirectory("skill-zip-collect").toFile()
+        val outside = Files.createTempDirectory("skill-zip-collect-outside").toFile()
+        try {
+            File(root, "SKILL.md").writeText(sampleSkillMd)
+            val secret = File(outside, "secret.txt").apply { writeText("secret") }
+            Files.createSymbolicLink(File(root, "link").toPath(), outside.toPath())
+
+            val result = SkillZipImporter.collectSkillFilesNoFollow(root)
+
+            assertTrue("expected failure, got $result", result.isFailure)
+            assertTrue(result.exceptionOrNull() is SkillZipError.PathTraversal)
+            assertEquals("secret", secret.readText())
+        } finally {
+            Files.deleteIfExists(File(root, "link").toPath())
+            root.deleteRecursively()
+            outside.deleteRecursively()
+        }
+    }
+
+    @Test fun `secure extraction directory rejects symlinked import container`() {
+        val cacheDir = Files.createTempDirectory("skill-cache").toFile()
+        val outside = Files.createTempDirectory("skill-cache-outside").toFile()
+        try {
+            Files.createSymbolicLink(File(cacheDir, "skill-zip-import").toPath(), outside.toPath())
+            val workDir = SkillZipImporter.createSecureExtractDirectory(cacheDir)
+            assertNull(workDir)
+            assertEquals(0, outside.listFiles()?.size ?: 0)
+        } finally {
+            Files.deleteIfExists(File(cacheDir, "skill-zip-import").toPath())
+            cacheDir.deleteRecursively()
+            outside.deleteRecursively()
+        }
     }
 
     // #66: a skill zip produced on Chinese Windows has entry names written as raw GBK bytes,

@@ -14,7 +14,8 @@ import org.junit.Test
  * - bound + READY            -> full `<workspace>` block advertising the workspace_* tools
  * - bound + not READY        -> `<workspace-setup>` telling the model how to guide the user to
  *                               install/repair the rootfs (tailored per DISABLED/INSTALLING/BROKEN)
- * - unbound, workspaces exist -> `<workspace-setup>` telling the model how to guide binding via +
+ * - unbound/not enabled, workspaces exist -> `<workspace-setup>` telling the model how to guide
+ *                               enabling the Workspace capability pack in Bot settings
  * - no workspace at all       -> null (nothing injected)
  *
  * Note: the READY block is the only one containing the exact tag `<workspace>`; the guidance
@@ -39,6 +40,7 @@ class WorkspaceReminderTransformerTest {
         assertTrue(prompt.contains("<workspace>"))
         assertTrue(prompt.contains("proj"))
         assertTrue(prompt.contains("workspace_shell"))
+        assertTrue(prompt.contains("/tmp"))
     }
 
     @Test
@@ -74,7 +76,9 @@ class WorkspaceReminderTransformerTest {
         requireNotNull(prompt)
         assertTrue(prompt.contains("<workspace-setup>"))
         assertFalse(prompt.contains("<workspace>"))
-        assertTrue(prompt.contains("+ button"))
+        assertTrue(prompt.contains("Capability Packs & Permissions"))
+        assertTrue(prompt.contains("Workspace & Environment"))
+        assertFalse(prompt.contains("+ button"))
     }
 
     @Test

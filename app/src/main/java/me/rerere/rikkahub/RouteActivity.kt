@@ -81,15 +81,6 @@ import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
 import me.rerere.rikkahub.ui.hooks.rememberCustomAsrState
-import me.rerere.rikkahub.ui.pages.assistant.AssistantPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantBasicPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantDetailPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantExtensionsPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantLocalToolPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantMcpPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantMemoryPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantPromptPage
-import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantRequestPage
 import me.rerere.rikkahub.ui.pages.backup.BackupPage
 import me.rerere.rikkahub.ui.pages.bot.TaskSessionDetailPage
 import me.rerere.rikkahub.ui.pages.chat.ChatPage
@@ -111,15 +102,10 @@ import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalPage
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.rikkahub.ui.pages.favorite.FavoritePage
 import me.rerere.rikkahub.ui.pages.history.HistoryPage
-import me.rerere.rikkahub.ui.pages.imggen.ImageGenPage
 import me.rerere.rikkahub.ui.pages.log.LogPage
 import me.rerere.rikkahub.ui.pages.search.SearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingAboutPage
-import me.rerere.rikkahub.ui.pages.setting.SettingAccessibilityPage
-import me.rerere.rikkahub.ui.pages.setting.SettingNotificationsPage
-import me.rerere.rikkahub.ui.pages.setting.SettingPermissionsPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesPage
-import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesThemePage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNotificationPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesGeneralPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNetworkPage
@@ -135,7 +121,6 @@ import me.rerere.rikkahub.ui.pages.setting.SettingProviderPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSearchDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingsSearchPage
-import me.rerere.rikkahub.ui.pages.setting.SettingTTSPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSubAgentsPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSystemHubPage
@@ -267,7 +252,9 @@ class RouteActivity : ComponentActivity() {
             Intent.ACTION_PROCESS_TEXT -> Screen.ShareHandler(
                 text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(),
             )
-            else -> intent.getStringExtra("conversationId")?.let { Screen.Chat(it) }
+            else -> intent.getStringExtra("conversationId")?.let { raw ->
+                runCatching { Screen.Chat(Uuid.parse(raw).toString()) }.getOrNull()
+            }
         }
         if (destination != null && backStack.lastOrNull() != destination) {
             backStack.add(destination)
@@ -366,12 +353,22 @@ class RouteActivity : ComponentActivity() {
                                 metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
                                         + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
                             ) { key ->
-                                ChatPage(
-                                    id = Uuid.parse(key.id),
-                                    text = key.text,
-                                    files = key.files.map { it.toUri() },
-                                    nodeId = key.nodeId?.let { Uuid.parse(it) }
-                                )
+                                val id = Uuid.parse(key.id)
+                                val sessions = koinInject<me.rerere.rikkahub.data.repository.TaskSessionRepository>()
+                                val isTask by androidx.compose.runtime.produceState<Boolean?>(null, id) {
+                                    value = id != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID &&
+                                        sessions.getById(id)?.sessionKind == me.rerere.rikkahub.data.bot.SessionKind.TASK
+                                }
+                                when (isTask) {
+                                    true -> TaskSessionDetailPage(conversationId = id)
+                                    false -> ChatPage(
+                                        id = id,
+                                        text = key.text,
+                                        files = key.files.map { it.toUri() },
+                                        nodeId = key.nodeId?.let { Uuid.parse(it) }
+                                    )
+                                    null -> Unit
+                                }
                             }
 
                             entry<Screen.ShareHandler> { key ->
@@ -389,42 +386,6 @@ class RouteActivity : ComponentActivity() {
                                 FavoritePage()
                             }
 
-                            entry<Screen.Assistant> {
-                                AssistantPage()
-                            }
-
-                            entry<Screen.AssistantDetail> { key ->
-                                AssistantDetailPage(key.id, initialTab = 0)
-                            }
-
-                            entry<Screen.AssistantBasic> { key ->
-                                AssistantDetailPage(key.id, initialTab = 0)
-                            }
-
-                            entry<Screen.AssistantPrompt> { key ->
-                                AssistantDetailPage(key.id, initialTab = 1)
-                            }
-
-                            entry<Screen.AssistantLocalTool> { key ->
-                                AssistantDetailPage(key.id, initialTab = 2)
-                            }
-
-                            entry<Screen.AssistantMcp> { key ->
-                                AssistantDetailPage(key.id, initialTab = 3)
-                            }
-
-                            entry<Screen.AssistantInjections> { key ->
-                                AssistantDetailPage(key.id, initialTab = 4)
-                            }
-
-                            entry<Screen.AssistantMemory> { key ->
-                                AssistantDetailPage(key.id, initialTab = 5)
-                            }
-
-                            entry<Screen.AssistantRequest> { key ->
-                                AssistantDetailPage(key.id, initialTab = 6)
-                            }
-
                             entry<Screen.Translator> {
                                 TranslatorPage()
                             }
@@ -439,10 +400,6 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.Backup> {
                                 BackupPage()
-                            }
-
-                            entry<Screen.ImageGen> {
-                                ImageGenPage()
                             }
 
                             entry<Screen.WebView> { key ->
@@ -498,9 +455,6 @@ class RouteActivity : ComponentActivity() {
                                 SettingSearchPage()
                             }
 
-                            entry<Screen.SettingTTS> {
-                                SettingTTSPage()
-                            }
                             entry<Screen.SettingSearchDetail> { key ->
                                 val id = Uuid.parse(key.serviceId)
                                 SettingSearchDetailPage(id)
@@ -652,6 +606,14 @@ class RouteActivity : ComponentActivity() {
                                 SettingBotProfilePage()
                             }
 
+                            entry<Screen.SettingBotMemory> {
+                                me.rerere.rikkahub.ui.pages.setting.bot.SettingBotMemoryPage()
+                            }
+
+                            entry<Screen.SettingBotAdvanced> { key ->
+                                me.rerere.rikkahub.ui.pages.setting.bot.SettingBotAdvancedPage(initialTab = key.initialTab)
+                            }
+
                             entry<Screen.SettingCapabilities> {
                                 SettingCapabilitiesPage()
                             }
@@ -729,33 +691,6 @@ sealed interface Screen : NavKey {
     data object Favorite : Screen
 
     @Serializable
-    data object Assistant : Screen
-
-    @Serializable
-    data class AssistantDetail(val id: String) : Screen
-
-    @Serializable
-    data class AssistantBasic(val id: String) : Screen
-
-    @Serializable
-    data class AssistantPrompt(val id: String) : Screen
-
-    @Serializable
-    data class AssistantMemory(val id: String) : Screen
-
-    @Serializable
-    data class AssistantRequest(val id: String) : Screen
-
-    @Serializable
-    data class AssistantMcp(val id: String) : Screen
-
-    @Serializable
-    data class AssistantLocalTool(val id: String) : Screen
-
-    @Serializable
-    data class AssistantInjections(val id: String) : Screen
-
-    @Serializable
     data object Translator : Screen
 
     @Serializable
@@ -766,9 +701,6 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Backup : Screen
-
-    @Serializable
-    data object ImageGen : Screen
 
     @Serializable
     data class WebView(val url: String = "", val contentId: String = "") : Screen
@@ -808,9 +740,6 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingSearch : Screen
-
-    @Serializable
-    data object SettingTTS : Screen
 
     @Serializable
     data class SettingSearchDetail(val serviceId: String) : Screen
@@ -922,6 +851,12 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingBotProfile : Screen
+
+    @Serializable
+    data object SettingBotMemory : Screen
+
+    @Serializable
+    data class SettingBotAdvanced(val initialTab: Int = 0) : Screen
 
     @Serializable
     data object SettingCapabilities : Screen

@@ -60,6 +60,7 @@ class AgentRunRepository(private val dao: AgentRunDao) {
             finishedAtMs = null,
             lastError = null,
             metadataJson = boundMetadata(metadata),
+            heartbeatAtMs = now,
         )
         runCatching {
             writeMutex.withLock {
@@ -87,6 +88,7 @@ class AgentRunRepository(private val dao: AgentRunDao) {
                         updatedAtMs = now,
                         startedAtMs = existing.startedAtMs ?: if (status == AgentRunStatus.running) now else null,
                         lastError = lastError?.take(LAST_ERROR_MAX) ?: existing.lastError,
+                        heartbeatAtMs = now,
                     )
                 )
             }
@@ -114,10 +116,25 @@ class AgentRunRepository(private val dao: AgentRunDao) {
                         updatedAtMs = now,
                         finishedAtMs = now,
                         lastError = lastError?.take(LAST_ERROR_MAX) ?: existing.lastError,
+                        heartbeatAtMs = now,
                     )
                 )
             }
         }.onFailure { logSafe { Log.w(TAG, "markTerminal($id, $status) failed", it) } }
+    }
+
+    /**
+     * Liveness ping for a long-running autonomous run. Only in-flight rows are touched;
+     * terminal rows are immutable so a late heartbeat can't resurrect or rewrite them.
+     */
+    suspend fun heartbeat(id: String) {
+        runCatching {
+            writeMutex.withLock {
+                val existing = dao.getById(id) ?: return@withLock
+                if (AgentRunStatus.fromName(existing.status).isTerminal) return@withLock
+                dao.touchHeartbeat(id, System.currentTimeMillis())
+            }
+        }.onFailure { logSafe { Log.w(TAG, "heartbeat($id) failed", it) } }
     }
 
     fun observeRecent(limit: Int = 50): Flow<List<AgentRun>> = dao.observeRecent(limit)

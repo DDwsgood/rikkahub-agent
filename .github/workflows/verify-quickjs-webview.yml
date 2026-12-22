@@ -2,6 +2,9 @@ name: Verify QuickJS & WebView on Android Emulator
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feat/bot-architecture
 
 permissions:
   contents: read
@@ -66,7 +69,14 @@ jobs:
           print(f"Total device tests: {len(cases)}")
           shots = sorted(Path('emulator-screenshots').glob('*.png'))
           print("Captured screenshots:", [(s.name, s.stat().st_size) for s in shots])
-          assert len(cases) >= 7, f"Expected >=7 tests, got {len(cases)}"
+          expected_classes = {
+              'me.rerere.rikkahub.data.ai.tools.CodeModeQuickJsInstrumentedTest',
+              'me.rerere.rikkahub.browser.BrowserViewerInstrumentedTest',
+          }
+          observed_classes = {case.get('classname') for case in cases}
+          missing_classes = sorted(expected_classes - observed_classes)
+          assert not missing_classes, f"Missing instrumented test classes: {missing_classes}"
+          assert len(cases) >= 9, f"Expected >=9 tests, got {len(cases)}"
           assert all(c.find('skipped') is None and c.find('failure') is None and c.find('error') is None for c in cases)
           assert len(shots) >= 4, f"Expected >=4 screenshots, got {len(shots)}"
           PY

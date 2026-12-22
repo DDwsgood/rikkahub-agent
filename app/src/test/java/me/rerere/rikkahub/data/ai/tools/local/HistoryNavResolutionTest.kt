@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import me.rerere.rikkahub.BuildConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -43,5 +46,26 @@ class HistoryNavResolutionTest {
     @Test
     fun `forward not native and already at the newest entry is none`() {
         assertEquals(HistoryNavMethod.NONE, resolveHistoryNav(forward = true, canNative = false, currentIndex = 1, size = 2))
+    }
+
+    @Test
+    fun `history fallback log never includes full target URL or query token`() {
+        val message = historyNavFallbackLogMessage(
+            "https://example.com/callback/path?access_token=SECRET-TOKEN&code=abc#fragment",
+        )
+
+        assertFalse(message.contains("SECRET-TOKEN"))
+        assertFalse(message.contains("access_token"))
+        assertFalse(message.contains("example.com/callback"))
+        assertFalse(message.contains("fragment"))
+        assertTrue(message.contains("runHistoryNav: native nav refused"))
+        if (BuildConfig.DEBUG) {
+            assertTrue("debug may include scheme only: $message", message.contains("scheme=https"))
+            assertTrue("debug may include host only: $message", message.contains("host=example.com"))
+            assertTrue("debug may include query presence: $message", message.contains("has_query=true"))
+        } else {
+            assertFalse("release must omit host details: $message", message.contains("example.com"))
+            assertFalse("release must omit query presence: $message", message.contains("has_query"))
+        }
     }
 }

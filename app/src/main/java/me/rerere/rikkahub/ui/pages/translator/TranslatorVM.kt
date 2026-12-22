@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.findModelById
 import java.util.Locale
 
 private const val TAG = "TranslatorVM"
@@ -72,8 +73,18 @@ class TranslatorVM(
 
         currentJob = viewModelScope.launch {
             runCatching {
+                val currentSettings = settings.value
+                // Dedicated translation model is preferred; fall back to the Fast tier model when
+                // the translate slot was never configured so the external translate intent works.
+                val effectiveSettings = if (currentSettings.providers.findModelById(currentSettings.translateModeId) == null &&
+                    currentSettings.providers.findModelById(currentSettings.fastModelId) != null
+                ) {
+                    currentSettings.copy(translateModeId = currentSettings.fastModelId)
+                } else {
+                    currentSettings
+                }
                 translationHandler.translateText(
-                    settings = settings.value,
+                    settings = effectiveSettings,
                     sourceText = inputText,
                     targetLanguage = targetLanguage.value
                 ) { translatedText ->
@@ -81,6 +92,7 @@ class TranslatorVM(
                     _translatedText.value = translatedText
                 }.collect { /* Final translation already handled in onStreamUpdate */ }
             }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
                 it.printStackTrace()
                 errorFlow.emit(it)
             }

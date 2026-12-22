@@ -1,9 +1,15 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.workspace.WorkspaceTreeEntry
 import me.rerere.workspace.WorkspaceTreeResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -19,8 +25,7 @@ class WorkspaceToolsTest {
         assertFalse("/workspace/notes.txt".isOutsideWritableRoots())
         assertFalse("/tmp/scratch".isOutsideWritableRoots())
         assertFalse("/workspace".isOutsideWritableRoots())
-        // /skills is a writable safe zone as of upstream 019c46aee.
-        assertFalse("/skills/foo".isOutsideWritableRoots())
+        assertTrue("/skills/foo".isOutsideWritableRoots())
     }
 
     @Test
@@ -78,5 +83,51 @@ class WorkspaceToolsTest {
 
         assertTrue(text.contains("truncated"))
         assertTrue(text.endsWith("truncated: showing 1 entries; narrow the path for a complete listing)"))
+    }
+
+    @Test
+    fun `workspace tool approval honors per-workspace overrides`() {
+        assertTrue(resolveWorkspaceToolApproval("workspace_shell"))
+        assertFalse(resolveWorkspaceToolApproval("workspace_shell", mapOf("workspace_shell" to false)))
+        assertFalse(resolveWorkspaceToolApproval("workspace_read_file"))
+        assertTrue(resolveWorkspaceToolApproval("workspace_read_file", mapOf("workspace_read_file" to true)))
+        assertFalse(resolveWorkspaceToolApproval("unknown_tool"))
+        assertTrue(resolveWorkspaceToolApproval("unknown_tool", mapOf("unknown_tool" to true)))
+    }
+
+    @Test
+    fun `normalizeWorkspaceCwd rejects sibling prefix and traversal`() {
+        assertEquals("", normalizeWorkspaceCwd(""))
+        assertEquals("", normalizeWorkspaceCwd("/workspace"))
+        assertEquals("sub", normalizeWorkspaceCwd("sub"))
+        assertEquals("b", normalizeWorkspaceCwd("a/../b"))
+        assertEquals("sub/file.txt", normalizeWorkspaceCwd("/workspace/sub/file.txt"))
+        assertThrows(IllegalArgumentException::class.java) { normalizeWorkspaceCwd("/workspace2/foo") }
+        assertThrows(IllegalArgumentException::class.java) { normalizeWorkspaceCwd("../etc") }
+        assertThrows(IllegalArgumentException::class.java) { normalizeWorkspaceCwd("/etc/passwd") }
+    }
+
+    @Test
+    fun `resolveWorkspaceToolTargetPaths handles export single and batch and conflicts`() {
+        val single = buildJsonObject { put("path", "/workspace/a.txt") }
+        assertEquals(
+            listOf("/workspace/a.txt"),
+            resolveWorkspaceToolTargetPaths("workspace_export_to_downloads", single),
+        )
+        val batch = buildJsonObject {
+            put("paths", buildJsonArray {
+                add(JsonPrimitive("/workspace/a.txt"))
+                add(JsonPrimitive("/tmp/b.txt"))
+            })
+        }
+        assertEquals(
+            listOf("/workspace/a.txt", "/tmp/b.txt"),
+            resolveWorkspaceToolTargetPaths("workspace_export_to_downloads", batch),
+        )
+        val conflict = buildJsonObject {
+            put("path", "/workspace/a.txt")
+            put("paths", buildJsonArray { add(JsonPrimitive("/workspace/b.txt")) })
+        }
+        assertNull(resolveWorkspaceToolTargetPaths("workspace_export_to_downloads", conflict))
     }
 }

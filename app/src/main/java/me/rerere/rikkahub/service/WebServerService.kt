@@ -16,13 +16,73 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.WEB_SERVER_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.web.WebServerManager
+import me.rerere.rikkahub.web.WebServerState
 import org.koin.android.ext.android.inject
 
 private const val TAG = "WebServerService"
+
+internal enum class WebServerEnabledPersistenceAction {
+    None,
+    PersistEnabled,
+    PersistDisabled,
+}
+
+internal data class WebServerObservationEffects(
+    val persistenceAction: WebServerEnabledPersistenceAction = WebServerEnabledPersistenceAction.None,
+    val runningNotificationUrl: String? = null,
+    val stopService: Boolean = false,
+)
+
+/**
+ * Pure per-start observation state machine. A new instance is created for every
+ * ACTION_START/ACTION_STOP on the same service instance, so local `wasRunning` and
+ * `baselineStartId` always belong to the current lifecycle attempt. Stale emissions from an
+ * older generation are ignored entirely.
+ */
+internal class WebServerStateObserverSession(
+    val generation: Long,
+    private val baselineStartId: Long,
+) {
+    private var wasRunning = false
+
+    fun evaluate(
+        state: WebServerState,
+        stopRequested: Boolean,
+        activeGeneration: Long,
+    ): WebServerObservationEffects {
+        if (generation != activeGeneration) return WebServerObservationEffects()
+        val persistence = WebServerService.enabledPersistenceAction(
+            state = state,
+            baselineStartId = baselineStartId,
+            wasRunning = wasRunning,
+            stopRequested = stopRequested,
+        )
+        if (state.isRunning) {
+            wasRunning = true
+            val host = if (state.localhostOnly) "localhost" else (state.address ?: "localhost")
+            return WebServerObservationEffects(
+                persistenceAction = persistence,
+                runningNotificationUrl = "http://$host:${state.port}",
+                stopService = false,
+            )
+        }
+        val shouldStop = WebServerService.shouldStopOnError(
+            error = state.error,
+            isLoading = state.isLoading,
+            startId = state.startId,
+            baselineStartId = baselineStartId,
+        ) || (!state.isRunning && !state.isLoading && (wasRunning || stopRequested))
+        return WebServerObservationEffects(
+            persistenceAction = persistence,
+            stopService = shouldStop,
+        )
+    }
+}
 
 class WebServerService : Service() {
 
@@ -51,23 +111,59 @@ class WebServerService : Service() {
          */
         fun shouldStopOnError(error: String?, isLoading: Boolean, startId: Long, baselineStartId: Long): Boolean =
             error != null && !isLoading && startId != baselineStartId
+
+        /**
+         * Decides when a state emission should persist `webServerEnabled`.
+         *
+         * - Only a successful bind (transition into running) persists enabled=true.
+         * - A terminal start failure of the current attempt persists enabled=false so the health
+         *   worker stops restarting a broken configuration.
+         * - A user-requested stop persists enabled=false once the manager settles; a running
+         *   emission racing with that stop must not turn persistence back on.
+         */
+        internal fun enabledPersistenceAction(
+            state: WebServerState,
+            baselineStartId: Long,
+            wasRunning: Boolean,
+            stopRequested: Boolean,
+        ): WebServerEnabledPersistenceAction = when {
+            state.isRunning -> if (!wasRunning && !stopRequested) {
+                WebServerEnabledPersistenceAction.PersistEnabled
+            } else {
+                WebServerEnabledPersistenceAction.None
+            }
+
+            shouldStopOnError(state.error, state.isLoading, state.startId, baselineStartId) ->
+                WebServerEnabledPersistenceAction.PersistDisabled
+
+            stopRequested && !state.isRunning && !state.isLoading ->
+                WebServerEnabledPersistenceAction.PersistDisabled
+
+            else -> WebServerEnabledPersistenceAction.None
+        }
     }
 
     private val webServerManager: WebServerManager by inject()
     private val settingsStore: SettingsStore by inject()
+    private val appScope: AppScope by inject()
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var stateObserverJob: Job? = null
+    private var stateObserverGeneration = 0L
+
+    @Volatile
+    private var stopRequested = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                stopRequested = false
                 val port = intent.getIntExtra(EXTRA_PORT, 8080)
                 val localhostOnly = intent.getBooleanExtra(EXTRA_LOCALHOST_ONLY, false)
                 if (!startForegroundCompat()) {
-                    stopSelf()
+                    stopSelfAfterDisablingWebServer()
                     return START_NOT_STICKY
                 }
                 startObservingState()
@@ -75,17 +171,19 @@ class WebServerService : Service() {
             }
 
             ACTION_STOP -> {
+                stopRequested = true
                 webServerManager.stop()
-                serviceScope.launch {
-                    settingsStore.update { it.copy(webServerEnabled = false) }
-                }
-                // 不立即 stopSelf，等状态流检测到停止后再结束
+                // Persist immediately on the app scope (cannot be cancelled by stopSelf); the
+                // observer still waits for the settled state to end the service and re-assert false.
+                appScope.launch { persistWebServerEnabled(false) }
+                startObservingState()
             }
 
             null -> {
                 // 兜底：intent 为 null 时根据设置决定是否启动
+                stopRequested = false
                 if (!startForegroundCompat()) {
-                    stopSelf()
+                    stopSelfAfterDisablingWebServer()
                     return START_NOT_STICKY
                 }
                 serviceScope.launch {
@@ -107,7 +205,29 @@ class WebServerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stateObserverGeneration += 1
+        stateObserverJob?.cancel()
+        stateObserverJob = null
         serviceScope.cancel()
+    }
+
+    private suspend fun persistWebServerEnabled(enabled: Boolean) {
+        try {
+            settingsStore.update { current ->
+                if (current.webServerEnabled == enabled) current
+                else current.copy(webServerEnabled = enabled)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { Log.w(TAG, "Failed to persist webServerEnabled=$enabled", e) }
+        }
+    }
+
+    private fun stopSelfAfterDisablingWebServer() {
+        // Persist on the app scope so stopSelf()/onDestroy cannot cancel the rollback.
+        appScope.launch { persistWebServerEnabled(false) }
+        stopSelf()
     }
 
     private fun startForegroundCompat(): Boolean {
@@ -133,43 +253,41 @@ class WebServerService : Service() {
     }
 
     private fun startObservingState() {
-        // Check `isActive`, not just non-null: after a previous observer finishes (server
-        // stopped → stopSelf → collect returns), the Job reference is still set but
-        // completed. With the old != null check, a fresh ACTION_START on the same service
-        // instance never re-observed. Tied to onDestroy cancelling the scope, this was
-        // safe in practice but the check should match what we actually mean.
-        if (stateObserverJob?.isActive == true) return
+        // Every ACTION_START/ACTION_STOP is a new observation generation. Cancel the old
+        // collector and reset wasRunning/baseline so a same-instance stop→start cannot let a
+        // previous stop's settle emission stopSelf() the fresh run or skip PersistEnabled.
+        val generation = ++stateObserverGeneration
+        stateObserverJob?.cancel()
+        stateObserverJob = null
         // Read synchronously, before the collector subscribes or webServerManager.start() is
         // called: this is the id left over from whatever attempt (if any) last wrote to the
         // shared state, and every state this attempt's start() writes will carry a new id.
         val baselineStartId = webServerManager.state.value.startId
         stateObserverJob = serviceScope.launch {
-            var wasRunning = false
+            val observer = WebServerStateObserverSession(
+                generation = generation,
+                baselineStartId = baselineStartId,
+            )
             webServerManager.state.collect { state ->
-                when {
-                    state.isRunning -> {
-                        wasRunning = true
-                        val host = if (state.localhostOnly) "localhost" else (state.address ?: "localhost")
-                        val url = "http://$host:${state.port}"
-                        updateNotification(buildRunningNotification(url))
-                    }
-
-                    // A start() failure (port already in use, FGS type rejected by the OEM,
-                    // etc.) never sets isRunning=true, so the wasRunning-gated branch below
-                    // never fires and the "starting" notification would otherwise stay pinned
-                    // forever with no way for the user to dismiss it. Gated on the state's
-                    // startId (see shouldStopOnError) so a fresh collector doesn't treat a
-                    // stale error left over from a previous failed attempt as this attempt's
-                    // result.
-                    shouldStopOnError(state.error, state.isLoading, state.startId, baselineStartId) -> {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
-
-                    wasRunning && !state.isRunning && !state.isLoading -> {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                val effects = observer.evaluate(
+                    state = state,
+                    stopRequested = stopRequested,
+                    activeGeneration = stateObserverGeneration,
+                )
+                when (effects.persistenceAction) {
+                    WebServerEnabledPersistenceAction.PersistEnabled -> persistWebServerEnabled(true)
+                    WebServerEnabledPersistenceAction.PersistDisabled -> persistWebServerEnabled(false)
+                    WebServerEnabledPersistenceAction.None -> Unit
+                }
+                // persistence may suspend; a newer ACTION_START/STOP/onDestroy can supersede
+                // this generation while awaiting it, so re-check before side effects.
+                if (generation != stateObserverGeneration) return@collect
+                effects.runningNotificationUrl?.let { url ->
+                    updateNotification(buildRunningNotification(url))
+                }
+                if (effects.stopService) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 }
             }
         }

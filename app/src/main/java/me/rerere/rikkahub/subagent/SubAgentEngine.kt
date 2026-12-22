@@ -288,6 +288,13 @@ class SubAgentEngine(
                 )
             }
         }
+        val liveSettings = runCatching { settingsStore.settingsFlow.first() }.getOrNull()
+        if (liveSettings?.botModeMigrated == true) {
+            return@withContext DispatchResult.Reject(
+                "legacy_subagent_retired",
+                "Legacy subagent_dispatch is retired in Bot mode. Delegate via task_dispatch with explicit capability_packs instead.",
+            )
+        }
         val validation = SubAgentRequestValidator.validate(request)
         if (validation is SubAgentRequestValidator.Result.Reject) {
             return@withContext DispatchResult.Reject(validation.error, validation.detail)

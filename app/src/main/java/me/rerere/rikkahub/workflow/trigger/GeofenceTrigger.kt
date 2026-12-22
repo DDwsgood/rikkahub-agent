@@ -80,11 +80,14 @@ internal class GeofenceTriggerFamily(
 
         val toRemove = registered.keys - targetMap.keys
         val toAdd = targetMap.filter { (id, spec) -> registered[id] != spec }
+        var removeSucceeded = true
+        var addSucceeded = true
 
         if (toRemove.isNotEmpty()) {
-            withContext(Dispatchers.IO) {
+            removeSucceeded = withContext(Dispatchers.IO) {
                 runCatching { Tasks.await(client.removeGeofences(toRemove.toList())) }
                     .onFailure { Log.w(TAG, "geofence: removeGeofences failed", it) }
+                    .isSuccess
             }
         }
 
@@ -112,14 +115,30 @@ internal class GeofenceTriggerFamily(
                     .addGeofences(list)
                     .build()
                 @Suppress("MissingPermission")  // permission was checked above
-                withContext(Dispatchers.IO) {
+                addSucceeded = withContext(Dispatchers.IO) {
                     runCatching { Tasks.await(client.addGeofences(req, geofencingPendingIntent())) }
                         .onFailure { Log.w(TAG, "geofence: addGeofences failed", it) }
+                        .isSuccess
                 }
             }
         }
-        registered = targetMap
-        Log.d(TAG, "geofence: synced (${targetMap.size} active, +${toAdd.size}, -${toRemove.size})")
+        // Only mark newly-added geofences as registered if addGeofences actually succeeded;
+        // a failed registration must remain retryable on the next sync. Keep failed-remove
+        // entries so their old spec still routes until a later sync removes them.
+        val addedKeys = if (addSucceeded) toAdd.keys else emptySet()
+        val nextRegistered = LinkedHashMap<String, TriggerSpec>()
+        for ((id, spec) in targetMap) {
+            if (id !in toAdd || id in addedKeys) {
+                nextRegistered[id] = spec
+            }
+        }
+        if (!removeSucceeded) {
+            for (id in toRemove) {
+                registered[id]?.let { nextRegistered[id] = it }
+            }
+        }
+        registered = nextRegistered
+        Log.d(TAG, "geofence: synced (${registered.size} active, +${toAdd.size}, -${toRemove.size}, addOk=$addSucceeded, removeOk=$removeSucceeded)")
     }
 
     override suspend fun shutdown() {
@@ -127,18 +146,21 @@ internal class GeofenceTriggerFamily(
         fireCallback = null
     }
 
-    private fun removeAll() {
+    private suspend fun removeAll() {
         if (registered.isEmpty()) return
         val client = runCatching { LocationServices.getGeofencingClient(context) }.getOrNull() ?: return
-        runCatching { Tasks.await(client.removeGeofences(registered.keys.toList())) }
-            .onFailure { Log.w(TAG, "geofence: removeAll failed", it) }
+        val keys = registered.keys.toList()
+        withContext(Dispatchers.IO) {
+            runCatching { Tasks.await(client.removeGeofences(keys)) }
+                .onFailure { Log.w(TAG, "geofence: removeAll failed", it) }
+        }
         registered = emptyMap()
     }
 
     /** Called by [GeofenceTriggerReceiver]'s coroutine when an event arrives. */
-    fun onEvent(workflowIds: List<String>, transition: Int) {
+    fun onEvent(workflowIds: List<String>, transition: Int): kotlinx.coroutines.Job {
         val snap = registered
-        scope.launch(Dispatchers.IO) {
+        return scope.launch(Dispatchers.IO) {
             for (id in workflowIds) {
                 // Cold-process drop: the geofencing event can wake the process (and this
                 // receiver) before [TriggerRegistry.start] has resynced, so `registered` is
@@ -229,10 +251,20 @@ object GeofenceTriggerDispatcher {
     ) {
         val f = family
         if (f != null) {
-            f.onEvent(workflowIds, transition)
-            // Warm process: the family launched into the long-lived app scope, so the process
-            // stays alive on its own; release the broadcast lease now.
-            pendingResult?.finish()
+            val job = f.onEvent(workflowIds, transition)
+            if (pendingResult == null) return
+            val scope = runCatching { KoinJavaComponent.getKoin().get<AppScope>() }.getOrNull()
+            if (scope == null) {
+                pendingResult.finish()
+                return
+            }
+            scope.launch(Dispatchers.IO) {
+                try {
+                    withTimeoutOrNull(COLD_FIRE_LEASE_MS) { job.join() }
+                } finally {
+                    pendingResult.finish()
+                }
+            }
             return
         }
         val scope = runCatching { KoinJavaComponent.getKoin().get<AppScope>() }.getOrNull()

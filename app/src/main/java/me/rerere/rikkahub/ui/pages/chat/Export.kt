@@ -121,6 +121,7 @@ fun ChatExportSheet(
     val density = LocalDensity.current
     val settings = LocalSettings.current
     var imageExportOptions by remember { mutableStateOf(ImageExportOptions()) }
+    var exporting by remember { mutableStateOf(false) }
 
     if (visible) {
         ModalBottomSheet(
@@ -140,12 +141,26 @@ fun ChatExportSheet(
                     stringResource(id = R.string.chat_page_export_success, "Markdown")
                 OutlinedCard(
                     onClick = {
-                        exportToMarkdown(context, conversation, selectedMessages)
-                        toaster.show(
-                            markdownSuccessMessage,
-                            type = ToastType.Success
-                        )
-                        onDismissRequest()
+                        if (exporting) return@OutlinedCard
+                        exporting = true
+                        scope.launch {
+                            runCatching { exportToMarkdown(context, conversation, selectedMessages) }
+                                .onSuccess {
+                                    toaster.show(markdownSuccessMessage, type = ToastType.Success)
+                                    onDismissRequest()
+                                }
+                                .onFailure { err ->
+                                    if (err is kotlinx.coroutines.CancellationException) throw err
+                                    toaster.show(
+                                        message = context.getString(
+                                            R.string.chat_page_export_failed,
+                                            err.message ?: context.getString(R.string.common_unknown_error),
+                                        ),
+                                        type = ToastType.Error,
+                                    )
+                                }
+                            exporting = false
+                        }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -201,7 +216,10 @@ fun ChatExportSheet(
                             horizontalArrangement = Arrangement.End
                         ) {
                             Button(
+                                enabled = !exporting,
                                 onClick = {
+                                    if (exporting) return@Button
+                                    exporting = true
                                     scope.launch {
                                         runCatching {
                                             exportToImage(
@@ -213,22 +231,22 @@ fun ChatExportSheet(
                                                 settings = settings,
                                                 options = imageExportOptions
                                             )
-                                        }.onFailure {
-                                            it.printStackTrace()
+                                        }.onSuccess {
+                                            toaster.show(imageSuccessMessage, type = ToastType.Success)
+                                            onDismissRequest()
+                                        }.onFailure { err ->
+                                            if (err is kotlinx.coroutines.CancellationException) throw err
+                                            err.printStackTrace()
                                             toaster.show(
                                                 message = context.getString(
                                                     R.string.chat_page_export_image_failed,
-                                                    it.message ?: context.getString(R.string.common_unknown_error),
+                                                    err.message ?: context.getString(R.string.common_unknown_error),
                                                 ),
                                                 type = ToastType.Error
                                             )
                                         }
+                                        exporting = false
                                     }
-                                    toaster.show(
-                                        imageSuccessMessage,
-                                        type = ToastType.Success
-                                    )
-                                    onDismissRequest()
                                 }
                             ) {
                                 Text(stringResource(R.string.mermaid_export))
@@ -241,14 +259,15 @@ fun ChatExportSheet(
     }
 }
 
-private fun exportToMarkdown(
+private suspend fun exportToMarkdown(
     context: Context,
     conversation: Conversation,
     messages: List<UIMessage>
 ) {
     val filename = "chat-export-${LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))}.md"
 
-    val sb = buildAnnotatedString {
+    val sb = withContext(Dispatchers.IO) {
+        buildAnnotatedString {
         append("# ${conversation.title}\n\n")
         append("*Exported on ${LocalDateTime.now().toLocalString()}*\n\n")
 
@@ -270,11 +289,10 @@ private fun exportToMarkdown(
                     is UIMessagePart.Reasoning -> {
                         part.reasoning.lines()
                             .filter { it.isNotBlank() }
-                            .map { "> $it" }
                             .forEach {
-                                append(it)
+                                append("> ")
+                                appendLine(it)
                             }
-                        appendLine()
                         appendLine()
                     }
 
@@ -352,32 +370,26 @@ private fun exportToMarkdown(
             append("---")
             appendLine()
         }
+        }
     }
 
-    try {
+    val file = withContext(Dispatchers.IO) {
         val dir = context.appTempFolder
-        val file = dir.resolve(filename)
-        if (!file.exists()) {
-            file.createNewFile()
-        } else {
-            file.delete()
-            file.createNewFile()
-        }
-        FileOutputStream(file).use {
+        val target = dir.resolve(filename)
+        if (target.exists()) target.delete()
+        FileOutputStream(target).use {
             it.write(sb.toString().toByteArray())
         }
-
-        // Share the file
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            file
-        )
-        shareFile(context, uri, "text/markdown")
-
-    } catch (e: Exception) {
-        e.printStackTrace()
+        target
     }
+
+    // Share the file (must be on main thread).
+    val uri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        file
+    )
+    shareFile(context, uri, "text/markdown")
 }
 
 private suspend fun exportToImage(
@@ -392,12 +404,7 @@ private suspend fun exportToImage(
     val filename = "chat-export-${LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))}.png"
     val composer = BitmapComposer(scope)
     val activity = context.getActivity()
-    if (activity == null) {
-        withContext(Dispatchers.Main) {
-            Toast.makeText(context, R.string.chat_page_export_image_unavailable, Toast.LENGTH_SHORT).show()
-        }
-        return
-    }
+        ?: error(context.getString(R.string.chat_page_export_image_unavailable))
 
     val bitmap = composer.composableToBitmap(
         activity = activity,
@@ -415,17 +422,14 @@ private suspend fun exportToImage(
     )
 
     try {
-        val dir = context.appTempFolder
-        val file = dir.resolve(filename)
-        if (!file.exists()) {
-            file.createNewFile()
-        } else {
-            file.delete()
-            file.createNewFile()
-        }
-
-        FileOutputStream(file).use { fos ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 90, fos)
+        val file = withContext(Dispatchers.IO) {
+            val dir = context.appTempFolder
+            val target = dir.resolve(filename)
+            if (target.exists()) target.delete()
+            FileOutputStream(target).use { fos ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 90, fos)) { "png_compress_failed" }
+            }
+            target
         }
 
         // Save to gallery (best-effort; a gallery-save failure must not abort sharing)
@@ -439,15 +443,6 @@ private suspend fun exportToImage(
             file
         )
         shareFile(context, uri, "image/png")
-    } catch (e: Exception) {
-        e.printStackTrace()
-        withContext(Dispatchers.Main) {
-            val message = context.getString(
-                R.string.chat_page_export_image_failed,
-                e.message ?: context.getString(R.string.common_unknown_error),
-            )
-            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-        }
     } finally {
         bitmap.recycle()
     }
@@ -491,7 +486,7 @@ private fun ExportedChatImage(
                                 fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                             )
                             Text(
-                                text = "${LocalDateTime.now().toLocalString()}  rikka-ai.com",
+                                text = "${LocalDateTime.now().toLocalString()}  ${stringResource(R.string.export_image_brand)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

@@ -229,6 +229,9 @@ object ToolApprovalDefaults {
      * read this set when rendering the keyboard.
      */
     val NO_ALWAYS_ALLOW: Set<String> = setOf(
+        "code_mode",
+        "mcp_set_enabled",
+        "mcp_set_tool_approval",
         "mcp_add",
         "mcp_update",
         "skill_install_from_url",

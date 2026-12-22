@@ -40,9 +40,6 @@ interface TaskArtifactDao {
     @Query("SELECT * FROM task_artifacts WHERE task_conversation_id = :taskConversationId ORDER BY created_at_ms ASC")
     fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>>
 
-    @Query("SELECT * FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit")
-    fun observeRecent(limit: Int = 40): Flow<List<TaskArtifactEntity>>
-
     @Query(
         "SELECT id, task_conversation_id, type, title, description, uri_or_path, mime_type, created_at_ms " +
             "FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit"

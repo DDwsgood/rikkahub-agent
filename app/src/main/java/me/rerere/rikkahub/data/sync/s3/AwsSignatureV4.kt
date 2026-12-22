@@ -32,6 +32,7 @@ internal object AwsSignatureV4 {
         contentLength: Long? = null,
         contentType: String? = null,
     ): SignedRequest {
+        config.requireValidEndpoint()
         val now = ZonedDateTime.now(ZoneOffset.UTC)
         val dateStamp = now.format(dateFormatter)
         val amzDate = now.format(timestampFormatter)
@@ -39,11 +40,14 @@ internal object AwsSignatureV4 {
         val resolvedPayloadHash = payloadHash ?: payload?.sha256Hex() ?: UNSIGNED_PAYLOAD
 
         val host = config.host
-        val canonicalUri = if (config.pathStyle) {
-            "/${config.bucket}$path"
+        val rawPath = if (config.pathStyle) {
+            "${config.basePath}/${config.bucket}$path"
         } else {
-            path
-        }.let { if (it.isEmpty()) "/" else it }
+            "${config.basePath}$path"
+        }
+        val canonicalUri = rawPath.let {
+            if (it.isEmpty()) "/" else if (it.startsWith('/')) it else "/$it"
+        }
 
         val hostAlreadyContainsBucket = host.startsWith("${config.bucket}.")
 
@@ -115,7 +119,7 @@ internal object AwsSignatureV4 {
                     else -> "${config.bucket}.$host"
                 }
             )
-            append(canonicalUri)
+            append(canonicalUri.urlEncodePath())
             if (canonicalQueryString.isNotEmpty()) {
                 append("?$canonicalQueryString")
             }

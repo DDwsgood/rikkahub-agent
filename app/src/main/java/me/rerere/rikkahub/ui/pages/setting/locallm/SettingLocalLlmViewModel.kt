@@ -28,6 +28,8 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.LITERT_PROVIDER_ID
 import me.rerere.ai.provider.LLAMACPP_PROVIDER_ID
 import me.rerere.llamacpp.LlamaCppCatalog
+import me.rerere.llamacpp.LlamaCppRuntime
+import me.rerere.locallm.litert.LiteRtRuntime
 import me.rerere.locallm.AcceleratorProbe
 import me.rerere.locallm.LocalRuntime
 import me.rerere.locallm.LocalRuntimePreferences
@@ -62,6 +64,8 @@ class SettingLocalLlmViewModel(
     private val httpClient: OkHttpClient,
     private val settingsStore: SettingsStore,
     private val hfApi: HuggingFaceAPI,
+    private val liteRtRuntime: LiteRtRuntime,
+    private val llamaCppRuntime: LlamaCppRuntime,
 ) : ViewModel() {
 
     data class Progress(val percent: Int, val bytesRead: Long, val totalBytes: Long?)
@@ -392,35 +396,55 @@ class SettingLocalLlmViewModel(
         _errorMessage.value = null
         _downloadProgress.value = Progress(0, 0L, null)
         viewModelScope.launch {
-            val url = defaultModelUrl
-            val mem = MemoryGuard.canLoad(context, modelFileBytes = estimatedSize(runtime))
-            if (mem is MemoryGuard.Decision.TooLarge) {
+            try {
+                val url = defaultModelUrl
+                val mem = MemoryGuard.canLoad(context, modelFileBytes = estimatedSize(runtime))
+                if (mem is MemoryGuard.Decision.TooLarge) {
+                    _downloadProgress.value = null
+                    _errorMessage.value = context.getString(
+                        R.string.local_llm_insufficient_memory_format,
+                        mem.requiredFreeBytes / 1_000_000,
+                        mem.modelFileBytes / 1_000_000,
+                        mem.availMemBytes / 1_000_000,
+                    )
+                    return@launch
+                }
+                executeDownload(url)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
                 _downloadProgress.value = null
-                _errorMessage.value = context.getString(
-                    R.string.local_llm_insufficient_memory_format,
-                    mem.requiredFreeBytes / 1_000_000,
-                    mem.modelFileBytes / 1_000_000,
-                    mem.availMemBytes / 1_000_000,
-                )
-                return@launch
+                throw cancel
+            } catch (t: Throwable) {
+                failDownload(t)
             }
-            executeDownload(url)
         }
     }
 
     fun startManualDownload(url: String) {
+        if (_downloadProgress.value != null) return
+        _errorMessage.value = null
         // Normalise HuggingFace blob URLs → resolve URLs before validation and download.
         // A user pasting the HF viewer URL (/blob/main/<file>) gets a 200 OK that returns
         // HTML, not the model binary. Normalising first makes both URL forms work.
-        val normalizedUrl = ModelInstall.normalizeHuggingFaceUrl(url)
-        if (!ModelInstall.isValidDownloadUrl(normalizedUrl)) {
-            _errorMessage.value = context.getString(R.string.local_llm_invalid_url)
+        // Resolve the target BEFORE publishing progress state: a URL with no safe file name
+        // (e.g. a bare "https://example.com/" page) must report an error without leaving
+        // downloadProgress non-null forever.
+        val resolved = runCatching {
+            resolveLocalModelDownloadTarget(
+                baseDir = ModelInstall.localModelsDir(context),
+                runtime = runtime,
+                url = url,
+            )
+        }.getOrElse { t ->
+            failDownload(t)
             return
         }
-        if (_downloadProgress.value != null) return
-        _errorMessage.value = null
+        if (resolved is LocalModelDownloadTarget.Rejected) {
+            setDownloadRejectionError(resolved)
+            return
+        }
+        val ready = resolved as LocalModelDownloadTarget.Ready
         _downloadProgress.value = Progress(0, 0L, null)
-        viewModelScope.launch { executeDownload(normalizedUrl) }
+        viewModelScope.launch { executeResolvedDownload(ready) }
     }
 
     /**
@@ -476,30 +500,60 @@ class SettingLocalLlmViewModel(
      * [LocalRuntimePreferences] and the provider's models list, then calls [refreshFromDisk].
      */
     private suspend fun executeDownload(url: String) {
-        val fileName = ModelInstall.extractFileNameFromUrl(url)
-        val baseDir = ModelInstall.localModelsDir(context)
-        val target = ModelInstall.targetFile(baseDir, runtime, fileName)
+        try {
+            val resolved = resolveLocalModelDownloadTarget(
+                baseDir = ModelInstall.localModelsDir(context),
+                runtime = runtime,
+                url = url,
+            )
+            if (resolved is LocalModelDownloadTarget.Rejected) {
+                _downloadProgress.value = null
+                setDownloadRejectionError(resolved)
+            } else {
+                executeResolvedDownload(resolved as LocalModelDownloadTarget.Ready)
+            }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            _downloadProgress.value = null
+            throw cancel
+        } catch (t: Throwable) {
+            failDownload(t)
+        }
+    }
+
+    private suspend fun executeResolvedDownload(resolved: LocalModelDownloadTarget.Ready) {
         // Belt-and-braces against any future throw from inside the flow layers we
         // don't fully control (OkHttp interceptors, Coroutine cancellation racing the
-        // socket close, ...). The flow itself catches IOException and emits Progress.Failed,
+        // socket close, ...). The flow itself catches exceptions and emits Progress.Failed,
         // but a CancellationException or RuntimeException from a deeper layer would
         // propagate through .collect{} to this Main-context coroutine and crash the
         // process. Treat any non-cancellation throw as a download failure.
         try {
-            collectDownloadProgress(url, fileName, target)
+            collectDownloadProgress(resolved.normalizedUrl, resolved.fileName, resolved.target)
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             // Cancellation is normal — user navigated away or hit Cancel. Don't surface.
             _downloadProgress.value = null
             throw cancel
         } catch (t: Throwable) {
-            android.util.Log.w("LocalLlmVM", "Uncaught download failure", t)
-            _downloadProgress.value = null
-            _errorMessage.value = context.getString(
-                R.string.local_llm_error_download_failed,
-                t::class.simpleName ?: "?",
-                t.message ?: "",
-            )
+            failDownload(t)
         }
+    }
+
+    private fun failDownload(t: Throwable) {
+        android.util.Log.w("LocalLlmVM", "Uncaught download failure", t)
+        _downloadProgress.value = null
+        _errorMessage.value = context.getString(
+            R.string.local_llm_error_download_failed,
+            t::class.simpleName ?: "?",
+            t.message ?: "",
+        )
+    }
+
+    private fun setDownloadRejectionError(rejected: LocalModelDownloadTarget.Rejected) {
+        // All three rejections are URL problems (bad scheme, no safe filename, or a file
+        // extension that does not match this runtime's model type). Reuse the existing
+        // well-formed-URL message so no resource change is needed outside this file.
+        android.util.Log.i("LocalLlmVM", "Rejected model URL: $rejected")
+        _errorMessage.value = context.getString(R.string.local_llm_invalid_url)
     }
 
     private suspend fun collectDownloadProgress(url: String, fileName: String, target: java.io.File) {
@@ -567,25 +621,27 @@ class SettingLocalLlmViewModel(
      * validated, then registers it exactly like [collectDownloadProgress] does on success.
      */
     fun installPickedFile(uri: Uri, fileName: String) {
+        if (_downloadProgress.value != null) return
         _errorMessage.value = null
+        // The document provider's DISPLAY_NAME is untrusted input, so it gets reduced
+        // to a bare file name the same way extractFileNameFromUrl() does for downloads,
+        // before it ever reaches ModelInstall.targetFile()/prefs/Model.modelId. Without
+        // this, a crafted DISPLAY_NAME containing separators, control characters, or an
+        // overlong name could write outside local-models/llamacpp/ or abort before the
+        // try/catch.
+        val safeFileName = safePickedFileName(fileName)
+        if (safeFileName == null) {
+            _errorMessage.value = context.getString(
+                R.string.local_llm_error_import_invalid_name,
+                fileName,
+            )
+            return
+        }
+        _downloadProgress.value = Progress(0, 0L, null)
         viewModelScope.launch {
-            // The document provider's DISPLAY_NAME is untrusted input, so it gets reduced
-            // to a bare file name the same way extractFileNameFromUrl() does for downloads,
-            // before it ever reaches ModelInstall.targetFile()/prefs/Model.modelId. Without
-            // this, a crafted DISPLAY_NAME containing '/' or '..' segments could write
-            // outside local-models/llamacpp/ or store a path where a bare file name is
-            // required.
-            val safeFileName = fileName.substringAfterLast('/')
-            if (safeFileName.isBlank() || safeFileName == "." || safeFileName == "..") {
-                _errorMessage.value = context.getString(
-                    R.string.local_llm_error_import_invalid_name,
-                    fileName,
-                )
-                return@launch
-            }
-            val baseDir = ModelInstall.localModelsDir(context)
-            val target = ModelInstall.targetFile(baseDir, runtime, safeFileName)
             try {
+                val baseDir = ModelInstall.localModelsDir(context)
+                val target = ModelInstall.targetFile(baseDir, runtime, safeFileName)
                 collectInstallProgress(
                     safeFileName,
                     flow {
@@ -629,12 +685,33 @@ class SettingLocalLlmViewModel(
      * prefs/provider entry so storage leaks never get silently orphaned without UI visibility.
      */
     fun deleteModel(fileName: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             fileMutex(runtime, fileName).withLock {
                 runtimeMutex(runtime).withLock {
                     val installed = prefs.installedModels(runtime)
                     val path = installed[fileName]
                     if (path != null) {
+                        // Unload the loaded native model BEFORE deleting its file so mmap/handles
+                        // are released and the on-disk weights can actually be reclaimed. Only
+                        // unload when the target file IS the currently loaded model; deleting an
+                        // unrelated model must not evict a warm model (nor leave the provider's
+                        // cached loaded path stale). If the runtime fails to unload, keep both
+                        // file and registry entry intact.
+                        try {
+                            when (runtime) {
+                                LocalRuntime.LiteRT -> liteRtRuntime.closeIfModelLoaded(path)
+                                LocalRuntime.LlamaCpp -> llamaCppRuntime.unloadIfLoaded(path)
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            _errorMessage.value = context.getString(
+                                R.string.local_llm_error_unload_failed,
+                                fileName,
+                                e.message ?: e.javaClass.simpleName,
+                            )
+                            return@withLock
+                        }
                         val file = java.io.File(path)
                         val deleted = runCatching { !file.exists() || file.delete() }.getOrDefault(false)
                         if (!deleted && file.exists()) {
@@ -644,8 +721,9 @@ class SettingLocalLlmViewModel(
                             )
                             return@withLock
                         }
-                        // Also clean up any leftover partial file from a previous interrupted download.
-                        runCatching { java.io.File("$path.partial").delete() }
+                        // Clean up any leftover partial download artifacts from a previous
+                        // interrupted attempt (.partial and its .meta sidecar).
+                        ModelInstall.deletePartialDownloadFiles(file)
                     }
                     prefs.removeInstalledModel(runtime, fileName)
                     updateMyProvider { p ->
@@ -781,4 +859,55 @@ internal fun deriveLocalModelCapabilities(
             },
         )
     }
+}
+
+/**
+ * Result of validating a manual model URL before any progress state is published. Keeping
+ * this pure makes the crash/stuck-progress regression (e.g. `https://example.com/` has no
+ * file name) testable on the JVM.
+ */
+internal sealed interface LocalModelDownloadTarget {
+    data class Ready(
+        val normalizedUrl: String,
+        val fileName: String,
+        val target: java.io.File,
+    ) : LocalModelDownloadTarget
+
+    sealed interface Rejected : LocalModelDownloadTarget {
+        data object InvalidUrl : Rejected
+        data object InvalidFileName : Rejected
+        data object UnsupportedFileType : Rejected
+    }
+}
+
+internal fun resolveLocalModelDownloadTarget(
+    baseDir: java.io.File,
+    runtime: LocalRuntime,
+    url: String,
+): LocalModelDownloadTarget {
+    val normalized = ModelInstall.normalizeHuggingFaceUrl(url)
+    if (!ModelInstall.isValidDownloadUrl(normalized)) {
+        return LocalModelDownloadTarget.Rejected.InvalidUrl
+    }
+    val fileName = ModelInstall.extractFileNameFromUrl(normalized)
+    if (fileName.isBlank()) {
+        return LocalModelDownloadTarget.Rejected.InvalidFileName
+    }
+    val extension = fileName.substringAfterLast('.', "").lowercase()
+    if (extension != runtime.fileExtension) {
+        return LocalModelDownloadTarget.Rejected.UnsupportedFileType
+    }
+    val target = runCatching { ModelInstall.targetFile(baseDir, runtime, fileName) }.getOrNull()
+        ?: return LocalModelDownloadTarget.Rejected.InvalidFileName
+    return LocalModelDownloadTarget.Ready(normalized, fileName, target)
+}
+
+/**
+ * Reduces an untrusted SAF DISPLAY_NAME to a validated bare file name, or null to reject.
+ * Rejecting before launch keeps `targetFile`'s require() from throwing outside the view
+ * model's try/catch and stranding `_downloadProgress` non-null.
+ */
+internal fun safePickedFileName(rawFileName: String): String? {
+    val base = rawFileName.substringAfterLast('/')
+    return base.takeIf { ModelInstall.isValidSafeFileName(it) }
 }

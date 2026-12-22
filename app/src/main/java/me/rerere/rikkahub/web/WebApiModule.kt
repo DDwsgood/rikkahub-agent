@@ -1,10 +1,6 @@
 package me.rerere.rikkahub.web
 
 import android.content.Context
-import com.auth0.jwt.JWT
-import com.auth0.jwt.JWTVerifier
-import com.auth0.jwt.algorithms.Algorithm
-import com.auth0.jwt.exceptions.JWTVerificationException
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -13,8 +9,10 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.receive
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.RouteSelector
 import io.ktor.server.routing.RouteSelectorEvaluation
@@ -22,10 +20,13 @@ import io.ktor.server.routing.RoutingResolveContext
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import me.rerere.rikkahub.data.bot.CoreMemoryStore
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
+import me.rerere.rikkahub.data.repository.TaskArtifactRepository
+import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.web.dto.ErrorResponse
@@ -33,19 +34,12 @@ import me.rerere.rikkahub.web.dto.WebAuthTokenRequest
 import me.rerere.rikkahub.web.dto.WebAuthTokenResponse
 import me.rerere.rikkahub.web.routes.aiIconRoutes
 import me.rerere.rikkahub.web.routes.assetsRoutes
+import me.rerere.rikkahub.web.routes.botRoutes
 import me.rerere.rikkahub.web.routes.conversationRoutes
 import me.rerere.rikkahub.web.routes.eventsRoutes
 import me.rerere.rikkahub.web.routes.filesRoutes
 import me.rerere.rikkahub.web.routes.folderRoutes
 import me.rerere.rikkahub.web.routes.settingsRoutes
-import java.security.MessageDigest
-import java.util.Date
-
-private const val WEB_JWT_ISSUER = "rikkahub-web"
-private const val WEB_JWT_AUDIENCE = "rikkahub-web-client"
-private const val WEB_JWT_SUBJECT = "web-access"
-private const val WEB_JWT_TTL_MILLIS = 30L * 24 * 60 * 60 * 1000
-private const val WEB_ACCESS_TOKEN_QUERY_KEY = "access_token"
 
 /**
  * Configure Web API for the Ktor application.
@@ -54,7 +48,7 @@ private const val WEB_ACCESS_TOKEN_QUERY_KEY = "access_token"
  * Example usage:
  * ```
  * startWebServer(port = 8080) {
- *     configureWebApi(context, chatService, conversationRepo, folderRepo, settingsStore, filesManager)
+ *     configureWebApi(context, chatService, conversationRepo, folderRepo, settingsStore, filesManager, ...)
  * }
  * ```
  */
@@ -65,6 +59,9 @@ fun Application.configureWebApi(
     folderRepo: FolderRepository,
     settingsStore: SettingsStore,
     filesManager: FilesManager,
+    taskSessionRepository: TaskSessionRepository? = null,
+    taskArtifactRepository: TaskArtifactRepository? = null,
+    coreMemoryStore: CoreMemoryStore? = null,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -75,6 +72,9 @@ fun Application.configureWebApi(
             call.respond(status, ErrorResponse("Not Found", status.value))
         }
         exception<ApiException> { call, cause ->
+            if (cause is TooManyRequestsException) {
+                call.response.header("Retry-After", cause.retryAfterSeconds.toString())
+            }
             call.respond(cause.status, ErrorResponse(cause.message, cause.status.value))
         }
         exception<Throwable> { call, cause ->
@@ -85,31 +85,46 @@ fun Application.configureWebApi(
         }
     }
 
+    val webAuth = WebAuth(
+        settingsStore = settingsStore,
+        secretStore = SharedPrefsWebAuthSecretStore(context),
+    )
+    val authRateLimiter = WebAuthRateLimiter()
+
     val webAccess = createRouteScopedPlugin("WebAccess") {
         onCall { call ->
-            call.webAccessError(settingsStore)?.let { throw it }
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.webAccessError(webAuth)?.let { throw it }
         }
     }
 
     routing {
         route("/api") {
             post("/auth/token") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
                 val access = settingsStore.readWebAccess()
                 if (!access.enabled) {
                     throw BadRequestException("JWT auth is disabled")
                 }
-
                 val accessPassword = access.password
                 if (accessPassword.isBlank()) {
                     throw BadRequestException("Access password is not configured")
                 }
 
-                val request = call.receive<WebAuthTokenRequest>()
-                if (!secureEquals(request.password, accessPassword)) {
-                    throw UnauthorizedException("Invalid password")
+                val rateLimitKey = call.request.origin.remoteHost
+                authRateLimiter.retryAfterSeconds(rateLimitKey)?.let { retryAfter ->
+                    throw TooManyRequestsException("Too many authentication attempts", retryAfter)
                 }
 
-                val (token, expiresAt) = createWebJwt(accessPassword)
+                val request = call.receive<WebAuthTokenRequest>()
+                if (!secureEquals(request.password, accessPassword)) {
+                    authRateLimiter.recordFailure(rateLimitKey)
+                    throw UnauthorizedException("Invalid password")
+                }
+                authRateLimiter.recordSuccess(rateLimitKey)
+
+                val (token, expiresAt) = webAuth.createToken(accessPassword)
+                webAuth.setSessionCookie(call, token)
                 call.respond(
                     HttpStatusCode.OK,
                     WebAuthTokenResponse(
@@ -121,6 +136,19 @@ fun Application.configureWebApi(
 
             aiIconRoutes(context)
 
+            // Logout must also work with only the HttpOnly session cookie (no/expired local
+            // bearer token) and always clears that cookie. Secret rotation still requires a
+            // valid bearer or a same-origin cookie-authenticated request.
+            post("/auth/logout") {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                val access = settingsStore.readWebAccess()
+                if (webAuth.shouldRotateSecretOnLogout(access.enabled, access.password, call)) {
+                    webAuth.rotateSecret()
+                }
+                webAuth.clearSessionCookie(call)
+                call.respond(HttpStatusCode.OK, mapOf("status" to "logged_out"))
+            }
+
             createChild(object : RouteSelector() {
                 override suspend fun evaluate(context: RoutingResolveContext, segmentIndex: Int) =
                     RouteSelectorEvaluation.Transparent
@@ -128,66 +156,30 @@ fun Application.configureWebApi(
                 // Every protected request uses the current persisted policy, including while
                 // an already running server switches from open access to JWT.
                 install(webAccess)
-                conversationRoutes(chatService, conversationRepo, folderRepo, settingsStore)
+
+                conversationRoutes(
+                    chatService = chatService,
+                    conversationRepo = conversationRepo,
+                    folderRepo = folderRepo,
+                    settingsStore = settingsStore,
+                    webAuth = webAuth,
+                    taskSessionRepository = taskSessionRepository,
+                )
                 folderRoutes(chatService, folderRepo, settingsStore)
-                eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore)
+                eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, webAuth)
                 settingsRoutes(settingsStore)
                 filesRoutes(filesManager, context)
                 assetsRoutes(context)
+                botRoutes(
+                    settingsStore = settingsStore,
+                    taskSessionRepository = taskSessionRepository,
+                    taskArtifactRepository = taskArtifactRepository,
+                    coreMemoryStore = coreMemoryStore,
+                )
             }
         }
     }
 }
 
-internal suspend fun ApplicationCall.webAccessError(settingsStore: SettingsStore): ApiException? {
-    val access = settingsStore.readWebAccess()
-    if (!access.enabled) return null
-    if (access.password.isBlank()) return ForbiddenException("Access password is not configured")
-    val token = extractAccessToken(
-        authorizationHeader = request.headers[HttpHeaders.Authorization],
-        queryToken = request.queryParameters[WEB_ACCESS_TOKEN_QUERY_KEY],
-    ) ?: return UnauthorizedException("Unauthorized")
-    return try {
-        buildWebJwtVerifier(access.password).verify(token)
-        null
-    } catch (_: JWTVerificationException) {
-        UnauthorizedException("Unauthorized")
-    }
-}
-
-private fun createWebJwt(secret: String): Pair<String, Long> {
-    val now = System.currentTimeMillis()
-    val expiresAt = now + WEB_JWT_TTL_MILLIS
-    val token = JWT.create()
-        .withIssuer(WEB_JWT_ISSUER)
-        .withAudience(WEB_JWT_AUDIENCE)
-        .withSubject(WEB_JWT_SUBJECT)
-        .withIssuedAt(Date(now))
-        .withExpiresAt(Date(expiresAt))
-        .sign(Algorithm.HMAC256(secret))
-    return token to expiresAt
-}
-
-private fun buildWebJwtVerifier(secret: String): JWTVerifier {
-    return JWT.require(Algorithm.HMAC256(secret))
-        .withIssuer(WEB_JWT_ISSUER)
-        .withAudience(WEB_JWT_AUDIENCE)
-        .withSubject(WEB_JWT_SUBJECT)
-        .build()
-}
-
-private fun extractBearerToken(authorizationHeader: String?): String? {
-    if (authorizationHeader.isNullOrBlank()) return null
-    val prefix = "Bearer "
-    if (!authorizationHeader.startsWith(prefix, ignoreCase = true)) return null
-    return authorizationHeader.substring(prefix.length).trim().takeIf { it.isNotEmpty() }
-}
-
-private fun extractAccessToken(authorizationHeader: String?, queryToken: String?): String? {
-    return extractBearerToken(authorizationHeader)
-        ?: queryToken?.trim()?.takeIf { it.isNotEmpty() }
-}
-
-private fun secureEquals(left: String, right: String): Boolean {
-    return MessageDigest.isEqual(left.toByteArray(Charsets.UTF_8), right.toByteArray(Charsets.UTF_8))
-}
+internal suspend fun ApplicationCall.webAccessError(webAuth: WebAuth): ApiException? =
+    webAuth.accessError(this)

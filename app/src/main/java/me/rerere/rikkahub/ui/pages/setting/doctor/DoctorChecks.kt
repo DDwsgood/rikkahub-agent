@@ -19,9 +19,11 @@ import me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle
 import me.rerere.rikkahub.data.ai.tools.local.AgentWorkspace
 import me.rerere.rikkahub.data.ai.tools.local.NotificationListenerHandle
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
+import me.rerere.rikkahub.data.bot.CapabilityPack
+import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -133,6 +135,17 @@ private fun LocalToolOption.shortName(ctx: Context): String = when (this) {
     else -> this::class.simpleName ?: "?"
 }
 
+/** Friendly name for a capability pack, used by the Bot-mode tool group subtitles. */
+private fun CapabilityPack.shortLabel(ctx: Context): String = ctx.getString(
+    when (this) {
+        CapabilityPack.WORKSPACE -> R.string.capability_pack_short_workspace
+        CapabilityPack.BROWSER_INTERACT -> R.string.capability_pack_short_browser
+        CapabilityPack.PHONE_DAILY -> R.string.capability_pack_short_phone
+        CapabilityPack.SCREEN_AUTO -> R.string.capability_pack_short_screen
+        CapabilityPack.PRIVACY_EXTERNAL -> R.string.capability_pack_short_privacy
+    }
+)
+
 /**
  * Run every diagnostic check. Returns the flat list — the Doctor screen groups by
  * [DoctorCheck.category].
@@ -189,19 +202,23 @@ class DoctorChecks(
     )
 
     suspend fun runAll(): List<DoctorCheck> = withContext(Dispatchers.IO) {
-        // Aggregate enabled tools across every assistant. A tool is "in use" if at least
-        // one assistant has its LocalToolOption switched on. The Doctor uses this to
-        // decide whether a missing capability is actually a problem worth flagging.
+        // Aggregate enabled tools the same way the chat pipeline resolves them. In Bot mode
+        // availability comes from the global capability packs; legacy installs that have not
+        // migrated still read the per-assistant switches. The Doctor uses this to decide
+        // whether a missing capability is actually a problem worth flagging.
         val settings = runCatching { settingsStore.settingsFlow.first() }.getOrNull()
-        val assistants = settings?.assistants.orEmpty()
-        val enabled: Set<LocalToolOption> = assistants.flatMap { it.localTools }.toSet()
+        val botMode = settings?.botModeMigrated == true
+        val enabled: Set<LocalToolOption> = settings?.let { s ->
+            if (s.botModeMigrated) CapabilityPackCatalog.localToolOptionsFor(s.enabledCapabilityPacks).toSet()
+            else s.assistants.flatMap { it.localTools }.toSet()
+        } ?: emptySet()
 
         buildList {
             addAll(permissionChecks(enabled))
             addAll(serviceChecks(enabled))
             addAll(reliabilityChecks(enabled))
-            addAll(assistantChecks())
-            addAll(toolGroupChecks(enabled, assistants))
+            addAll(botChecks())
+            addAll(toolGroupChecks(enabled, settings))
             addAll(databaseChecks(enabled))
             addAll(networkChecks())
             addAll(termuxChecks(enabled))
@@ -211,7 +228,7 @@ class DoctorChecks(
             addAll(storageChecks())
             addAll(maintenanceChecks())
             addAll(compactionChecks())
-            addAll(diagnosticsChecks(enabled))
+            addAll(diagnosticsChecks(enabled, botMode))
         }
     }
 
@@ -770,87 +787,97 @@ class DoctorChecks(
         else -> "UNKNOWN($reason)"
     }
 
-    // ----- Active assistant ------------------------------------------------------------
+    // ----- Main Bot ----------------------------------------------------------------
 
     /**
-     * Informational section. All rows are [Severity.INFO] — these are status rows, not
-     * problem rows. The single "default assistant" row surfaces the assistant that:
-     *   - New Telegram conversations use (when no explicit assistantId is configured).
-     *   - Cron jobs run as (their assistantId is locked at job creation time, but new jobs
-     *     inherit from the Settings default).
-     *   - New in-app chats default to.
+     * Status rows for the single Bot product. The Main Bot profile is the assistant row
+     * pinned to [DEFAULT_ASSISTANT_ID]; it is what the Main Bot conversation, cron jobs and
+     * Telegram scratchpads run as, so a missing row is a real WARN (settings corruption or a
+     * migration that dropped it), not a cosmetic one.
      *
-     * A WARN row fires when the global assistant list is empty — that's a sign the settings
-     * store was corrupted or a migration wiped the assistants list.
-     *
-     * A separate row shows the Telegram-bot-configured override if one is set.
+     * The remaining rows are status: the model the Main Bot resolves to, the legacy
+     * Telegram override (only surfaced when Telegram is enabled and still stores one), and
+     * the task templates whose configured model no longer resolves.
      */
-    private suspend fun assistantChecks(): List<DoctorCheck> = buildList {
+    private suspend fun botChecks(): List<DoctorCheck> = buildList {
         runCatching {
             val settings = settingsStore.settingsFlow.first()
-            val assistants = settings.assistants
-            val defaultAssistant = settings.getCurrentAssistant()
+            val mainBot = settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
+            val botName = settings.botName.trim().ifBlank { context.getString(R.string.doctor_bot_default_name) }
 
-            // Row 1: default assistant name + id
+            // Row 1: Main Bot profile present
             add(
                 DoctorCheck(
-                    id = "assistant.default",
+                    id = "bot.profile",
                     category = DoctorCategory.AssistantInfo,
-                    label = context.getString(R.string.doctor_check_default_assistant),
-                    detail = if (assistants.isEmpty())
-                        context.getString(R.string.doctor_detail_no_assistants)
+                    label = context.getString(R.string.doctor_check_bot_profile),
+                    detail = if (mainBot == null)
+                        context.getString(R.string.doctor_detail_bot_profile_missing)
+                    else
+                        context.getString(R.string.doctor_detail_bot_profile_ok, botName),
+                    severity = if (mainBot == null) Severity.WARN else Severity.INFO,
+                    fix = if (mainBot == null)
+                        FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_bot_profile), AppRouteKey.SettingBotProfile)
+                    else null,
+                )
+            )
+
+            // Row 2: model the Main Bot answers with (assistant override, else the global one)
+            val botModelId = mainBot?.chatModelId ?: settings.chatModelId
+            val botModel = settings.providers
+                .asSequence()
+                .filter { it.enabled }
+                .flatMap { it.models.asSequence() }
+                .firstOrNull { it.id == botModelId }
+            add(
+                DoctorCheck(
+                    id = "bot.model",
+                    category = DoctorCategory.AssistantInfo,
+                    label = context.getString(R.string.doctor_check_bot_model),
+                    detail = if (botModel == null)
+                        context.getString(R.string.doctor_detail_bot_model_missing)
                     else
                         context.getString(
-                            R.string.doctor_detail_default_assistant_2,
-                            defaultAssistant.name.ifBlank { context.getString(R.string.doctor_unnamed_paren) },
-                            defaultAssistant.id.toString().take(8),
+                            R.string.doctor_detail_bot_model_ok,
+                            botModel.displayName.ifBlank { botModel.modelId },
                         ),
-                    severity = if (assistants.isEmpty()) Severity.WARN else Severity.INFO,
-                    fix = FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_assistants), AppRouteKey.Assistant),
+                    severity = if (botModel == null) Severity.WARN else Severity.OK,
+                    fix = if (botModel == null)
+                        FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_models), AppRouteKey.SettingModels)
+                    else null,
                 )
             )
 
-            // Row 2: total assistant count
-            add(
-                DoctorCheck(
-                    id = "assistant.count",
-                    category = DoctorCategory.AssistantInfo,
-                    label = context.getString(R.string.doctor_check_assistant_count),
-                    detail = context.getString(R.string.doctor_detail_assistant_count, assistants.size),
-                    severity = Severity.INFO,
-                    fix = FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_assistants), AppRouteKey.Assistant),
-                )
-            )
-
-            // Row 3: Telegram-bot assistant override (if set)
+            // Row 3: legacy Telegram assistant override. Bot mode ignores it (Telegram always
+            // runs on the Main Bot), so it is only surfaced before the Bot migration.
             val tg = telegramPrefs.current()
-            if (tg.enabled && tg.assistantId != null) {
-                val tgAssistant = tg.assistantId.let { id ->
-                    runCatching {
-                        val uuid = kotlin.uuid.Uuid.parse(id)
-                        assistants.find { it.id == uuid }
-                    }.getOrNull()
-                }
+            val tgOverrideId = tg.assistantId
+            if (!settings.botModeMigrated && tg.enabled && tgOverrideId != null) {
+                val overrideUuid = runCatching { kotlin.uuid.Uuid.parse(tgOverrideId) }.getOrNull()
+                val overrideAssistant = overrideUuid?.let { id -> settings.assistants.firstOrNull { it.id == id } }
+                val isMainBot = overrideUuid == DEFAULT_ASSISTANT_ID
                 add(
                     DoctorCheck(
-                        id = "assistant.telegram_override",
+                        id = "bot.telegram_override",
                         category = DoctorCategory.AssistantInfo,
                         label = context.getString(R.string.doctor_check_tg_assistant_override),
                         detail = when {
-                            tgAssistant != null ->
-                                context.getString(R.string.doctor_detail_tg_assistant_override_2, tgAssistant.name.ifBlank { context.getString(R.string.doctor_unnamed_paren) }, tgAssistant.id.toString().take(8))
-                            else ->
-                                context.getString(R.string.doctor_detail_tg_assistant_missing_2, tg.assistantId.take(8))
+                            isMainBot -> context.getString(R.string.doctor_detail_tg_override_main_bot)
+                            overrideAssistant != null -> context.getString(
+                                R.string.doctor_detail_tg_override_legacy,
+                                overrideAssistant.name.ifBlank { context.getString(R.string.doctor_unnamed_paren) },
+                                overrideAssistant.id.toString().take(8),
+                            )
+                            else -> context.getString(R.string.doctor_detail_tg_assistant_missing_2, tgOverrideId.take(8))
                         },
-                        severity = if (tgAssistant != null) Severity.INFO else Severity.WARN,
-                        fix = if (tgAssistant == null)
-                            FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_telegram), AppRouteKey.SettingTelegram)
-                        else null,
+                        severity = if (isMainBot) Severity.INFO else Severity.WARN,
+                        fix = if (isMainBot) null
+                        else FixAction.OpenAppRoute(context.getString(R.string.doctor_fix_open_telegram), AppRouteKey.SettingTelegram),
                     )
                 )
             }
 
-            // Row 4: sub-agent profiles whose configured model no longer resolves. This is
+            // Row 4: task templates whose configured model no longer resolves. This is
             // the #28 failure class made visible: a profile with a stale/deleted model id
             // used to fall back to inheriting the parent's model with no indication anything
             // was wrong. Reuses SubAgentModelResolver so the Doctor can't drift from the
@@ -858,7 +885,7 @@ class DoctorChecks(
             val subAgentStatus = subAgentProfileStatus(settings.subAgents, settings.providers)
             add(
                 DoctorCheck(
-                    id = "assistant.subagent_profiles",
+                    id = "bot.subagent_profiles",
                     category = DoctorCategory.AssistantInfo,
                     label = context.getString(R.string.doctor_check_subagent_profiles),
                     detail = when {
@@ -891,9 +918,22 @@ class DoctorChecks(
      */
     private fun toolGroupChecks(
         enabled: Set<LocalToolOption>,
-        assistants: List<me.rerere.rikkahub.data.model.Assistant>,
+        settings: me.rerere.rikkahub.data.datastore.Settings?,
     ): List<DoctorCheck> = buildList {
+        val botMode = settings?.botModeMigrated == true
+        val assistants = settings?.assistants.orEmpty()
+
         fun enabledBy(option: LocalToolOption): String {
+            if (botMode) {
+                if (option !in enabled) return context.getString(R.string.doctor_detail_tools_disabled_packs)
+                val packs = CapabilityPack.entries.filter {
+                    option in CapabilityPackCatalog.localToolOptionsFor(setOf(it))
+                }
+                return if (packs.isEmpty())
+                    context.getString(R.string.doctor_detail_tools_baseline)
+                else
+                    context.getString(R.string.doctor_detail_tools_enabled_by_packs, packs.joinToString(", ") { it.shortLabel(context) })
+            }
             val names = assistants.filter { option in it.localTools }.map { it.name.ifBlank { context.getString(R.string.doctor_unnamed) } }
             return when {
                 names.isEmpty() -> context.getString(R.string.doctor_detail_tools_disabled_all)
@@ -1792,7 +1832,7 @@ class DoctorChecks(
 
     // ----- Diagnostics summary ---------------------------------------------------------
 
-    private fun diagnosticsChecks(enabled: Set<LocalToolOption>): List<DoctorCheck> = listOf(
+    private fun diagnosticsChecks(enabled: Set<LocalToolOption>, botMode: Boolean): List<DoctorCheck> = listOf(
         DoctorCheck(
             id = "diag.app",
             category = DoctorCategory.Diagnostics,
@@ -1823,7 +1863,9 @@ class DoctorChecks(
         DoctorCheck(
             id = "diag.enabled_tools",
             category = DoctorCategory.Diagnostics,
-            label = context.getString(R.string.doctor_check_enabled_tools),
+            label = context.getString(
+                if (botMode) R.string.doctor_check_enabled_tools_bot else R.string.doctor_check_enabled_tools
+            ),
             detail = if (enabled.isEmpty()) context.getString(R.string.doctor_detail_tools_none)
             else context.getString(R.string.doctor_detail_tools_some, enabled.size),
             severity = if (enabled.isEmpty()) Severity.WARN else Severity.INFO,

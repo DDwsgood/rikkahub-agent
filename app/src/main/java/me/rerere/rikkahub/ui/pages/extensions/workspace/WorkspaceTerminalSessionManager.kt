@@ -3,11 +3,16 @@ package me.rerere.rikkahub.ui.pages.extensions.workspace
 import android.content.Context
 import android.util.Log
 import com.termux.terminal.TerminalSession
+import com.termux.terminal.TerminalSessionClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -18,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.workspace.WorkspaceBindMount
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -29,13 +35,51 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class WorkspaceTerminalSessionManager internal constructor(
     context: Context,
-    private val appScope: AppScope,
+    private val appScope: CoroutineScope,
     private val workspaceRepository: WorkspaceRepository,
+    private val mainDispatcher: CoroutineDispatcher,
+    private val prepareTerminalRootfs: (Context, String) -> Boolean,
+    private val createTerminalSession: (
+        Context,
+        String,
+        TerminalSessionClient,
+        List<WorkspaceBindMount>,
+        Boolean,
+    ) -> TerminalSession?,
 ) {
+    /** Production/Koin constructor; keeps [AppScope] as the resolvable DI type. */
+    internal constructor(
+        context: Context,
+        appScope: AppScope,
+        workspaceRepository: WorkspaceRepository,
+    ) : this(
+        context = context,
+        appScope = appScope,
+        workspaceRepository = workspaceRepository,
+        mainDispatcher = Dispatchers.Main.immediate,
+        prepareTerminalRootfs = { ctx, root ->
+            if (!workspaceRootfsReady(ctx, root)) {
+                false
+            } else {
+                prepareWorkspaceTerminalSession(ctx, root)
+                true
+            }
+        },
+        createTerminalSession = { ctx, root, client, bindMounts, shellCompatibilityMode ->
+            createWorkspaceTerminalSession(
+                context = ctx,
+                root = root,
+                client = client,
+                bindMounts = bindMounts,
+                shellCompatibilityMode = shellCompatibilityMode,
+            )
+        },
+    )
     private val appContext = context.applicationContext
     private val workspaceStates = MutableStateFlow<Map<String, WorkspaceTerminalTabsState>>(emptyMap())
     private val nextTabId = AtomicLong(1)
-    private val creationJobs = mutableMapOf<String, Job>()
+    private val creationJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val creationJobsLock = Any()
     /** root -> workspace id, for registry bookkeeping once a session has been created. */
     private val workspaceIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** root -> watcher that restarts tabs after the workspace's mount policy changed. */
@@ -47,6 +91,10 @@ class WorkspaceTerminalSessionManager internal constructor(
         workspaceStates
             .map { states -> states[root] ?: WorkspaceTerminalTabsState() }
             .distinctUntilChanged()
+
+    /** True while at least one terminal tab is open for [root] (used for delete warnings). */
+    internal fun hasActiveTabs(root: String): Boolean =
+        workspaceStates.value[root]?.tabs?.isNotEmpty() == true
 
     internal fun ensureSession(root: String, shellCompatibilityMode: Boolean) {
         launchCreateTab(root = root, onlyIfEmpty = true, shellCompatibilityMode = shellCompatibilityMode)
@@ -89,15 +137,22 @@ class WorkspaceTerminalSessionManager internal constructor(
             tab.session.finishIfRunning()
             workspaceIds[root]?.let { WorkspaceTerminalRegistry.unregister(it, tab.session) }
         }
+        if (currentState(root).tabs.isEmpty()) {
+            mountWatchers.remove(root)?.cancel()
+        }
     }
 
     /**
      * Stops all sessions owned by [root] before its rootfs is replaced or the workspace is deleted.
      */
-    internal suspend fun closeWorkspace(root: String) = withContext(Dispatchers.Main.immediate) {
+    internal suspend fun closeWorkspace(root: String) = withContext(mainDispatcher) {
+        // Always cancel the mount watcher, even if no tabs were created yet — otherwise a
+        // reopened/recreated workspace would leak a watcher coroutine per close.
+        mountWatchers.remove(root)?.cancel()
         // Wait for rootfs preparation to leave its IO section before callers delete or replace the
         // same files. CancellationException is deliberately rethrown by createTab().
         creationJobs[root]?.cancelAndJoin()
+        creationJobs.remove(root)
 
         val state = workspaceStates.getAndUpdate { states -> states - root }[root]
             ?: return@withContext
@@ -106,7 +161,7 @@ class WorkspaceTerminalSessionManager internal constructor(
             tab.session.finishIfRunning()
             workspaceIds[root]?.let { WorkspaceTerminalRegistry.unregister(it, tab.session) }
         }
-        mountWatchers.remove(root)?.cancel()
+        lastShellCompatibilityMode.remove(root)
     }
 
     /**
@@ -117,8 +172,12 @@ class WorkspaceTerminalSessionManager internal constructor(
      */
     private fun watchMountGeneration(root: String, workspaceId: String) {
         mountWatchers.computeIfAbsent(root) { key ->
+            // Capture the baseline synchronously: a policy change can bump the generation before
+            // the launched collector gets its first turn, and StateFlow would otherwise emit the
+            // new value as if it were the stale baseline.
+            val initialGeneration = WorkspaceTerminalRegistry.currentGeneration(workspaceId)
             appScope.launch {
-                var lastGeneration = WorkspaceTerminalRegistry.currentGeneration(workspaceId)
+                var lastGeneration = initialGeneration
                 WorkspaceTerminalRegistry.generationFlow(workspaceId).collect { generation ->
                     if (generation == lastGeneration) return@collect
                     lastGeneration = generation
@@ -129,7 +188,7 @@ class WorkspaceTerminalSessionManager internal constructor(
     }
 
     private suspend fun restartAfterMountChange(root: String, workspaceId: String) =
-        withContext(Dispatchers.Main.immediate) {
+        withContext(mainDispatcher) {
             // A tab being created right now was registered under the old generation and was
             // dropped by its own generation check; wait for that attempt to unwind first.
             creationJobs[root]?.cancelAndJoin()
@@ -150,43 +209,84 @@ class WorkspaceTerminalSessionManager internal constructor(
         }
 
     private fun launchCreateTab(root: String, onlyIfEmpty: Boolean, shellCompatibilityMode: Boolean) {
-        if (root in creationJobs) return
-
         lateinit var job: Job
         job = appScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                createTab(root = root, onlyIfEmpty = onlyIfEmpty, shellCompatibilityMode = shellCompatibilityMode)
-            } finally {
-                creationJobs.remove(root, job)
+            createTab(root = root, onlyIfEmpty = onlyIfEmpty, shellCompatibilityMode = shellCompatibilityMode)
+        }
+        synchronized(creationJobsLock) {
+            if (creationJobs.putIfAbsent(root, job) != null) {
+                job.cancel()
+                return
             }
         }
-        creationJobs[root] = job
+        job.invokeOnCompletion {
+            synchronized(creationJobsLock) { creationJobs.remove(root, job) }
+        }
         job.start()
     }
 
-    private suspend fun createTab(root: String, onlyIfEmpty: Boolean, shellCompatibilityMode: Boolean) = withContext(Dispatchers.Main.immediate) {
+    private suspend fun createTab(root: String, onlyIfEmpty: Boolean, shellCompatibilityMode: Boolean) = withContext(mainDispatcher) {
         val initialState = currentState(root)
         if (initialState.isCreating || (onlyIfEmpty && initialState.tabs.isNotEmpty())) {
             return@withContext
         }
         updateState(root) { it.copy(isCreating = true) }
+        try {
+            val workspaceId = workspaceRepository.getAll().firstOrNull { it.root == root }?.id
+            if (workspaceId != null) {
+                // Hold the workspace mount lock across preparation, snapshot, and PTY start so
+                // rootfs installs/mount-policy changes cannot race this tab onto a stale rootfs.
+                workspaceRepository.withTerminalCreationLock(workspaceId) {
+                    currentCoroutineContext().ensureActive()
+                    createTabLocked(
+                        root = root,
+                        workspaceId = workspaceId,
+                        mountSnapshot = workspaceRepository.terminalBindMountsSnapshotLocked(workspaceId),
+                        shellCompatibilityMode = shellCompatibilityMode,
+                    )
+                }
+            } else {
+                createTabLocked(
+                    root = root,
+                    workspaceId = null,
+                    mountSnapshot = null,
+                    shellCompatibilityMode = shellCompatibilityMode,
+                )
+            }
+        } finally {
+            // Cancellation can unwind at any suspension point (rootfs prep/IO, mount lock, or
+            // start). Always clear isCreating without resurrecting an already-closed workspace.
+            // Clearing the flag and releasing the per-root creation slot must be atomic with
+            // launchCreateTab(): otherwise an immediate retry that observes !isCreating can be
+            // dropped because the completed job's entry has not been removed yet.
+            synchronized(creationJobsLock) {
+                workspaceStates.update { states ->
+                    val state = states[root] ?: return@update states
+                    if (!state.isCreating) states else states + (root to state.copy(isCreating = false))
+                }
+                creationJobs.remove(root)
+            }
+        }
+    }
 
-        val prepared = if (initialState.readiness == WorkspaceTerminalReadiness.Ready) {
+    private suspend fun createTabLocked(
+        root: String,
+        workspaceId: String?,
+        mountSnapshot: WorkspaceRepository.TerminalMountSnapshot?,
+        shellCompatibilityMode: Boolean,
+    ) {
+        val state = currentState(root)
+        val prepared = if (state.readiness == WorkspaceTerminalReadiness.Ready) {
             true
         } else {
             try {
                 withContext(Dispatchers.IO) {
-                    if (!workspaceRootfsReady(appContext, root)) {
-                        false
-                    } else {
-                        prepareWorkspaceTerminalSession(appContext, root)
-                        true
-                    }
+                    prepareTerminalRootfs(appContext, root)
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                Log.e(TAG, "Failed to prepare terminal for workspace $root", error)
+                runCatching { Log.e(TAG, "Failed to prepare terminal for workspace $root", error) }
                 false
             }
         }
@@ -198,8 +298,9 @@ class WorkspaceTerminalSessionManager internal constructor(
                     isCreating = false,
                 )
             }
-            return@withContext
+            return
         }
+        currentCoroutineContext().ensureActive()
 
         val tabId = nextTabId.getAndIncrement()
         val tabNumber = currentState(root).nextTabNumber
@@ -211,34 +312,30 @@ class WorkspaceTerminalSessionManager internal constructor(
         // Fork: terminals must see the workspace's own bind mounts (/sdcard read-only or
         // read-write, the shared folder) and must be registered under the mount generation so a
         // later mount-policy change finishes them instead of leaving a shell with stale mounts.
-        val workspaceId = workspaceRepository.getAll().firstOrNull { it.root == root }?.id
-        val mountSnapshot = workspaceId?.let { workspaceRepository.terminalBindMountsSnapshot(it) }
         val session = runCatching {
-            createWorkspaceTerminalSession(
-                context = appContext,
-                root = root,
-                client = client,
-                bindMounts = mountSnapshot?.bindMounts.orEmpty(),
-                shellCompatibilityMode = shellCompatibilityMode,
+            createTerminalSession(
+                appContext,
+                root,
+                client,
+                mountSnapshot?.bindMounts.orEmpty(),
+                shellCompatibilityMode,
             )
         }.onFailure { error ->
-            Log.e(TAG, "Failed to create terminal for workspace $root", error)
+            runCatching { Log.e(TAG, "Failed to create terminal for workspace $root", error) }
         }.getOrNull()
 
         if (session == null) {
             updateState(root) { it.copy(isCreating = false) }
-            return@withContext
+            return
         }
 
-        // Start the PTY under the mount-policy lock. A snapshot taken just before a policy
+        // Register/start under the already-held mount lock. A snapshot taken before a policy
         // change fails the generation check and the session is dropped instead of escaping the
         // teardown that follows.
         val started = if (workspaceId != null && mountSnapshot != null) {
-            workspaceRepository.startTerminalWithMountPolicy(workspaceId) {
-                WorkspaceTerminalRegistry.registerAndStart(workspaceId, session, mountSnapshot.generation) {
-                    // The first updateSize launches Termux's child; later View calls only resize it.
-                    session.updateSize(80, 24)
-                }
+            WorkspaceTerminalRegistry.registerAndStart(workspaceId, session, mountSnapshot.generation) {
+                // The first updateSize launches Termux's child; later View calls only resize it.
+                session.updateSize(80, 24)
             }
         } else {
             session.updateSize(80, 24)
@@ -247,7 +344,7 @@ class WorkspaceTerminalSessionManager internal constructor(
         if (!started) {
             runCatching { session.finishIfRunning() }
             updateState(root) { it.copy(isCreating = false) }
-            return@withContext
+            return
         }
         if (workspaceId != null) {
             workspaceIds[root] = workspaceId

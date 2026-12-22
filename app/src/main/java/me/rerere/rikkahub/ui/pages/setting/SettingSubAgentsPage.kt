@@ -22,8 +22,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
@@ -34,7 +32,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -79,14 +76,15 @@ import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.TaskPresentationMode
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
 import me.rerere.rikkahub.subagent.SubAgentDefaults
 import me.rerere.rikkahub.subagent.SubAgentProfile
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.FormItem
+import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.hooks.useEditState
@@ -94,6 +92,34 @@ import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import kotlin.math.roundToInt
+import kotlin.uuid.Uuid
+
+/**
+ * Effective tier shown by both the list card and the edit sheet. Runtime resolution
+ * (`TaskSessionEngine` -> `CapabilityPackCatalog.resolveModelId`) gives a specific
+ * `modelId` precedence over `modelTier`, so a profile with a specific model is CUSTOM
+ * even for legacy rows whose `modelTier` is null (or stale).
+ */
+internal fun effectiveSubAgentModelTier(profile: SubAgentProfile): ModelTier =
+    if (profile.modelId != null) ModelTier.CUSTOM else profile.modelTier ?: ModelTier.BALANCED
+
+/**
+ * Selecting a semantic tier must clear a specific model; otherwise the model override
+ * continues to win at runtime while the UI falsely shows the newly selected tier.
+ */
+internal fun selectSubAgentModelTier(profile: SubAgentProfile, tier: ModelTier): SubAgentProfile =
+    if (tier == ModelTier.CUSTOM) {
+        profile.copy(modelTier = ModelTier.CUSTOM)
+    } else {
+        profile.copy(modelTier = tier, modelId = null)
+    }
+
+/**
+ * Choosing a specific model overrides the tier at runtime (effective tier becomes CUSTOM);
+ * clearing it exposes the stored tier again, so the tier value is left untouched here.
+ */
+internal fun selectSubAgentModel(profile: SubAgentProfile, modelId: Uuid?): SubAgentProfile =
+    profile.copy(modelId = modelId)
 
 @Composable
 private fun CapabilityPack.shortLabel(): String = when (this) {
@@ -115,23 +141,22 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val profiles = settings.subAgents
     var expanded by rememberSaveable { mutableStateOf(true) }
+    var deleteTarget by remember { mutableStateOf<SubAgentProfile?>(null) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val editState = useEditState<SubAgentProfile> { edited ->
+        val saved = edited.copy(name = edited.name.trim())
         vm.updateSettings { latest ->
-            val index = latest.subAgents.indexOfFirst { it.id == edited.id }
+            val index = latest.subAgents.indexOfFirst { it.id == saved.id }
             val updated = if (index >= 0) {
-                latest.subAgents.toMutableList().apply { set(index, edited) }
+                latest.subAgents.toMutableList().apply { set(index, saved) }
             } else {
-                latest.subAgents + edited
+                latest.subAgents + saved
             }
             latest.copy(subAgents = updated)
         }
     }
-    val currentAssistant = settings.getCurrentAssistant()
-    val defaultAssistantName = stringResource(R.string.setting_sub_agents_default_assistant)
-    val assistantNames = remember(settings.assistants, defaultAssistantName) {
-        settings.assistants.associate { it.id to it.name.ifBlank { defaultAssistantName } }
-    }
+    // The Bot runs as a single pinned profile, so its limits are the only ones the UI edits.
+    val currentAssistant = settings.mainBotAssistant()
 
     Scaffold(
         topBar = {
@@ -193,10 +218,11 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                                                 SubAgentDefaults.MAX_PER_ASSISTANT_CAP,
                                             )
                                             if (nextCap != currentAssistant.maxConcurrentSubAgents) {
+                                                val targetId = currentAssistant.id
                                                 vm.updateSettings { latest ->
                                                     latest.copy(
                                                         assistants = latest.assistants.map { a ->
-                                                            if (a.id == currentAssistant.id) {
+                                                            if (a.id == targetId) {
                                                                 a.copy(maxConcurrentSubAgents = nextCap)
                                                             } else a
                                                         }
@@ -238,13 +264,8 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
                     items(profiles, key = { it.id }) { profile ->
                         SubAgentProfileCard(
                             profile = profile,
-                            linkedAssistantName = profile.assistantId?.let { assistantNames[it] },
                             onEdit = { editState.open(profile) },
-                            onDelete = {
-                                vm.updateSettings { latest ->
-                                    latest.copy(subAgents = latest.subAgents.filterNot { it.id == profile.id })
-                                }
-                            },
+                            onDelete = { deleteTarget = profile },
                         )
                     }
                 }
@@ -278,7 +299,6 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
             SubAgentProfileEditSheet(
                 profile = state,
                 providers = settings.providers,
-                assistants = settings.assistants,
                 existingProfiles = profiles,
                 onDismiss = { editState.dismiss() },
                 onConfirm = { editState.confirm() },
@@ -286,12 +306,32 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
             )
         }
     }
+
+    val deleteTargetName = deleteTarget?.name?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.setting_sub_agents_page_unnamed)
+    RikkaConfirmDialog(
+        show = deleteTarget != null,
+        title = stringResource(R.string.setting_sub_agents_delete_title),
+        confirmText = stringResource(R.string.delete),
+        dismissText = stringResource(R.string.cancel),
+        onConfirm = {
+            val target = deleteTarget
+            deleteTarget = null
+            if (target != null) {
+                vm.updateSettings { latest ->
+                    latest.copy(subAgents = latest.subAgents.filterNot { it.id == target.id })
+                }
+            }
+        },
+        onDismiss = { deleteTarget = null },
+    ) {
+        Text(stringResource(R.string.setting_sub_agents_delete_message, deleteTargetName))
+    }
 }
 
 @Composable
 private fun SubAgentProfileCard(
     profile: SubAgentProfile,
-    linkedAssistantName: String? = null,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -339,8 +379,7 @@ private fun SubAgentProfileCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    val effectiveTier = profile.modelTier
-                        ?: if (profile.modelId != null) ModelTier.CUSTOM else ModelTier.BALANCED
+                    val effectiveTier = effectiveSubAgentModelTier(profile)
                     val (tierLabel, tierType) = when (effectiveTier) {
                         ModelTier.FAST -> stringResource(R.string.setting_sub_agents_tier_fast_short) to TagType.SUCCESS
                         ModelTier.BALANCED -> stringResource(R.string.setting_sub_agents_tier_balanced_short) to TagType.INFO
@@ -398,11 +437,6 @@ private fun SubAgentProfileCard(
                                 Text(profile.workspaceCwd)
                             }
                         }
-                        if (linkedAssistantName != null) {
-                            Tag(type = TagType.INFO) {
-                                Text(stringResource(R.string.setting_sub_agents_linked_assistant, linkedAssistantName))
-                            }
-                        }
                         if (!profile.enabled) {
                             Tag(type = TagType.WARNING) {
                                 Text(stringResource(R.string.setting_sub_agents_page_disabled))
@@ -422,7 +456,6 @@ private fun SubAgentProfileCard(
 private fun SubAgentProfileEditSheet(
     profile: SubAgentProfile,
     providers: List<ProviderSetting>,
-    assistants: List<Assistant>,
     existingProfiles: List<SubAgentProfile>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -436,8 +469,9 @@ private fun SubAgentProfileEditSheet(
     // Resolution matches profiles by name case-insensitively (SubAgentProfileResolver); saving
     // a second profile with a name that only differs by case would make dispatch ambiguous, so
     // reject it here rather than letting the ambiguity reach the resolver at dispatch time.
-    val nameDuplicate = existingProfiles.any {
-        it.id != profile.id && it.name.isNotBlank() && it.name.equals(profile.name, ignoreCase = true)
+    val trimmedName = profile.name.trim()
+    val nameDuplicate = trimmedName.isNotEmpty() && existingProfiles.any {
+        it.id != profile.id && it.name.trim().equals(trimmedName, ignoreCase = true)
     }
 
     ModalBottomSheet(
@@ -514,14 +548,15 @@ private fun SubAgentProfileEditSheet(
                             ModelTier.FAST to stringResource(R.string.setting_sub_agents_tier_fast_short),
                             ModelTier.BALANCED to stringResource(R.string.setting_sub_agents_tier_balanced_short),
                             ModelTier.DEEP to stringResource(R.string.setting_sub_agents_tier_deep_short),
+                            ModelTier.CUSTOM to stringResource(R.string.setting_sub_agents_tier_custom_short),
                         )
-                        val selectedTier = profile.modelTier ?: ModelTier.BALANCED
+                        val selectedTier = effectiveSubAgentModelTier(profile)
                         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                             tiers.forEachIndexed { index, (tier, label) ->
                                 SegmentedButton(
                                     shape = SegmentedButtonDefaults.itemShape(index, tiers.size),
                                     selected = selectedTier == tier,
-                                    onClick = { onEdit(profile.copy(modelTier = tier)) },
+                                    onClick = { onEdit(selectSubAgentModelTier(profile, tier)) },
                                 ) {
                                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
@@ -595,50 +630,6 @@ private fun SubAgentProfileEditSheet(
                 )
 
                 FormItem(
-                    label = { Text(stringResource(R.string.setting_sub_agents_bound_assistant_label)) },
-                    description = {
-                        Text(stringResource(R.string.setting_sub_agents_bound_assistant_desc))
-                    },
-                    content = {
-                        var asstMenuExpanded by remember { mutableStateOf(false) }
-                        val inheritCallerLabel = stringResource(R.string.setting_sub_agents_inherit_caller_assistant)
-                        val defaultAssistantLabel = stringResource(R.string.setting_sub_agents_default_assistant)
-                        val boundName = profile.assistantId
-                            ?.let { id -> assistants.firstOrNull { it.id == id }?.name?.ifBlank { defaultAssistantLabel } }
-                            ?: inheritCallerLabel
-                        Box {
-                            OutlinedButton(
-                                onClick = { asstMenuExpanded = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(boundName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            DropdownMenu(
-                                expanded = asstMenuExpanded,
-                                onDismissRequest = { asstMenuExpanded = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(inheritCallerLabel) },
-                                    onClick = {
-                                        asstMenuExpanded = false
-                                        onEdit(profile.copy(assistantId = null))
-                                    },
-                                )
-                                assistants.forEach { assistant ->
-                                    DropdownMenuItem(
-                                        text = { Text(assistant.name.ifBlank { defaultAssistantLabel }) },
-                                        onClick = {
-                                            asstMenuExpanded = false
-                                            onEdit(profile.copy(assistantId = assistant.id))
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    },
-                )
-
-                FormItem(
                     label = { Text(stringResource(R.string.setting_sub_agents_page_model)) },
                     description = { Text(stringResource(R.string.setting_sub_agents_page_model_desc)) },
                     content = {
@@ -651,7 +642,12 @@ private fun SubAgentProfileEditSheet(
                                 // ModelSelector's clear button calls onSelect(Model()), whose
                                 // default modelId is "" - no real model ever has a blank
                                 // provider model id, so that's the clear signal.
-                                onEdit(profile.copy(modelId = model.id.takeIf { model.modelId.isNotBlank() }))
+                                onEdit(
+                                    selectSubAgentModel(
+                                        profile,
+                                        model.id.takeIf { model.modelId.isNotBlank() },
+                                    )
+                                )
                             },
                         )
                     },
@@ -676,7 +672,7 @@ private fun SubAgentProfileEditSheet(
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.setting_sub_agents_page_cancel))
                 }
-                TextButton(onClick = onConfirm, enabled = profile.name.isNotBlank() && !nameDuplicate) {
+                TextButton(onClick = onConfirm, enabled = trimmedName.isNotBlank() && !nameDuplicate) {
                     Text(stringResource(R.string.setting_sub_agents_page_confirm))
                 }
             }

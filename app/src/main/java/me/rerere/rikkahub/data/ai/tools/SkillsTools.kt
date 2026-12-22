@@ -7,10 +7,15 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.files.SkillContent
 import me.rerere.rikkahub.data.files.SkillFrontmatterParser
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.files.SkillMetadata
 import me.rerere.rikkahub.data.files.SkillPaths
+import me.rerere.rikkahub.data.files.isRealDirectoryNoFollow
+import me.rerere.rikkahub.data.files.isRegularFileNoFollow
+import me.rerere.rikkahub.data.files.readSkillFileBoundedNoFollow
+import java.io.IOException
 
 fun createSkillTools(
     enabledSkills: Set<String>,
@@ -19,24 +24,34 @@ fun createSkillTools(
      * Optional disk helper: supplies the mtime-aware read cache the per-turn auto-load
      * path uses, and backs the read-only `skill_get_content` tool. Everything needed for
      * correctness already lives on [SkillMetadata], so when this is absent the files are
-     * read straight from the skill's own directory. Same result, just uncached, and the
-     * content tool is not offered.
+     * read straight from the skill's own directory. Same result, just uncached.
      */
     skillManager: SkillManager? = null,
+    /**
+     * Optional seam for tests/callers without a full [SkillManager]: when supplied, the
+     * read-only `skill_get_content` tool is offered using this reader even if [skillManager]
+     * is null. Production wiring leaves this null and uses [SkillManager.getContent].
+     */
+    contentReader: ((String) -> SkillContent?)? = null,
 ): List<Tool> {
     val available = allSkills.filter { it.name in enabledSkills }.sortedBy { it.name }
-    if (available.isEmpty()) return emptyList()
+    // Phase 16 audit fix — read-only accessor so the LLM can show a skill's content
+    // without re-installing it. Sits under the same skills surface as use_skill.
+    // Keep it available even when no skills are enabled: it still works on disabled
+    // skills and surfaces the enabled state for inspection.
+    val reader: ((String) -> SkillContent?)? =
+        contentReader ?: skillManager?.let { manager -> { name: String -> manager.getContent(name) } }
+    val skillContentTool = reader?.let { read ->
+        skillGetContentTool(
+            enabledSkills = enabledSkills,
+            allSkills = allSkills,
+            contentReader = read,
+        )
+    }
+    if (available.isEmpty()) return listOfNotNull(skillContentTool)
 
     return listOfNotNull(
-        // Phase 16 audit fix — read-only accessor so the LLM can show a skill's content
-        // without re-installing it. Sits under the same skills surface as use_skill.
-        skillManager?.let { manager ->
-            skillGetContentTool(
-                enabledSkills = enabledSkills,
-                allSkills = allSkills,
-                contentReader = manager::getContent,
-            )
-        },
+        skillContentTool,
         Tool(
             name = "use_skill",
             description = """
@@ -58,15 +73,19 @@ fun createSkillTools(
                         // than O(file I/O) — N auto-load skills × every turn used to
                         // re-read SOUL/HEARTBEAT/etc from disk every time.
                         val body = runCatching {
-                            if (path.isNullOrBlank()) {
-                                skillManager?.readSkillBody(skill.name)
-                                    ?: SkillFrontmatterParser
-                                        .extractBody(skill.skillFile.readText())
+                            if (!isRealDirectoryNoFollow(skill.skillDir)) return@runCatching null
+                            val file = if (path.isNullOrBlank()) {
+                                skill.skillFile
                             } else {
-                                skillManager?.readSkillFileCached(skill.name, path)
-                                    ?: SkillPaths.resolveSkillFile(skill.skillDir, path)
-                                        ?.takeIf { file -> file.exists() }
-                                        ?.readText()
+                                SkillPaths.resolveSkillFile(skill.skillDir, path)
+                            } ?: return@runCatching null
+                            if (!isRegularFileNoFollow(file)) return@runCatching null
+                            if (path.isNullOrBlank()) {
+                                skillManager?.readSkillBody(skill.skillDir.name)
+                                    ?: SkillFrontmatterParser.extractBody(readSkillFileBoundedNoFollow(file))
+                            } else {
+                                skillManager?.readSkillFileCached(skill.skillDir.name, path)
+                                    ?: readSkillFileBoundedNoFollow(file)
                             }
                         }.getOrNull()
                         if (!body.isNullOrBlank()) {
@@ -83,8 +102,8 @@ fun createSkillTools(
                         appendLine("<available_skills>")
                         lazy.forEach { skill ->
                             appendLine("  <skill>")
-                            appendLine("    <name>${skill.name}</name>")
-                            appendLine("    <description>${skill.description}</description>")
+                            appendLine("    <name>${escapeXml(skill.name)}</name>")
+                            appendLine("    <description>${escapeXml(skill.description)}</description>")
                             appendLine("  </skill>")
                         }
                         append("</available_skills>")
@@ -137,12 +156,12 @@ fun createSkillTools(
                 // enforces the same cap on its cached reads (readCached); this is the
                 // model-facing envelope so the LLM gets a clean error instead of a
                 // failed/empty read.
-                fun tooLargeErr(file: java.io.File): List<UIMessagePart> = listOf(
+                fun tooLargeErr(file: java.io.File, sizeBytes: Long = file.length()): List<UIMessagePart> = listOf(
                     UIMessagePart.Text(
                         buildJsonObject {
                             put("error", "skill_file_too_large")
                             put("max_bytes", SkillManager.MAX_SKILL_FILE_BYTES)
-                            put("size_bytes", file.length())
+                            put("size_bytes", sizeBytes)
                         }.toString()
                     )
                 )
@@ -166,19 +185,25 @@ fun createSkillTools(
                         "skill_not_found",
                         "Skill '$name' is enabled but has no metadata entry on disk.",
                     )
+                if (!isRealDirectoryNoFollow(skill.skillDir)) {
+                    return@Tool err(
+                        "skill_body_not_found",
+                        "Skill '$name' is enabled but its directory could not be read safely on disk.",
+                    )
+                }
                 val path = it.jsonObject["path"]?.jsonPrimitive?.content
                 if (path.isNullOrBlank()) {
                     val skillMd = skill.skillFile
-                    if (!skillMd.exists()) {
+                    val content = try {
+                        SkillFrontmatterParser.extractBody(readSkillFileBoundedNoFollow(skillMd))
+                    } catch (e: SkillManager.SkillFileTooLargeException) {
+                        return@Tool tooLargeErr(skillMd, e.lengthBytes)
+                    } catch (_: IOException) {
                         return@Tool err(
                             "skill_body_not_found",
                             "Skill '$name' is enabled but its SKILL.md body could not be read on disk.",
                         )
                     }
-                    if (skillMd.length() > SkillManager.MAX_SKILL_FILE_BYTES) {
-                        return@Tool tooLargeErr(skillMd)
-                    }
-                    val content = SkillFrontmatterParser.extractBody(skillMd.readText())
                     return@Tool listOf(UIMessagePart.Text(content))
                 }
                 val target = SkillPaths.resolveSkillFile(skill.skillDir, path)
@@ -186,17 +211,31 @@ fun createSkillTools(
                         "path_outside_skill",
                         "Path '$path' resolves outside the '$name' skill directory.",
                     )
-                if (!target.exists()) {
+                val content = try {
+                    readSkillFileBoundedNoFollow(target)
+                } catch (e: SkillManager.SkillFileTooLargeException) {
+                    return@Tool tooLargeErr(target, e.lengthBytes)
+                } catch (_: IOException) {
                     return@Tool err(
                         "skill_file_not_found",
                         "File '$path' does not exist in skill '$name'. Use only paths from Markdown links inside SKILL.md.",
                     )
                 }
-                if (target.length() > SkillManager.MAX_SKILL_FILE_BYTES) {
-                    return@Tool tooLargeErr(target)
-                }
-                listOf(UIMessagePart.Text(target.readText()))
+                listOf(UIMessagePart.Text(content))
             }
         )
     )
+}
+
+private fun escapeXml(value: String): String = buildString(value.length) {
+    for (ch in value) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&apos;")
+            else -> append(ch)
+        }
+    }
 }

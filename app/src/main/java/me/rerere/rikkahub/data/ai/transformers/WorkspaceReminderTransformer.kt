@@ -156,8 +156,8 @@ private fun buildWorkspacePrompt(
         val publicPath = me.rerere.rikkahub.data.preferences.WorkspaceSharedDirPreferences.displayPath(workspace.name, workspace.id)
         appendLine("- Shared folder `/shared` (backed by `/sdcard/$publicPath`) is visible in Android file managers; writes prompt for approval.")
     }
-    appendLine("  - `workspace_create_folder`: create a directory (and missing parents).")
-    appendLine("  - `workspace_read_folder`: recursively list a directory as an indented tree.")
+    appendLine("- Workspace tools: `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_create_folder`, `workspace_read_folder`, `workspace_export_to_downloads`, `workspace_shell`.")
+    appendLine("- Temporary/scratch files go in `/tmp` (cleared on app restart and by `clean_tmp`); deliverables go in `/workspace`.")
     appendLine("Skills: /skills/<name>/SKILL.md. /upload is READ-ONLY; edit copies in /workspace.")
     if (!cwd.isNullOrBlank()) {
         appendLine("- Current working directory: `$cwd`.")
@@ -170,14 +170,14 @@ private fun buildWorkspacePrompt(
  */
 private fun buildWorkspaceNotReadyPrompt(workspace: WorkspaceEntity): String = buildString {
     appendLine("<workspace-setup>")
-    appendLine("A workspace named \"${workspace.name}\" is bound to this assistant, but its Linux shell is not ready (status: ${workspace.shellStatus}), so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_export_to_downloads, workspace_shell) are NOT available right now.")
+    appendLine("A workspace named \"${workspace.name}\" is configured, but its Linux shell is not ready (status: ${workspace.shellStatus}), so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_create_folder, workspace_read_folder, workspace_export_to_downloads, workspace_shell) are NOT available right now.")
     val howto = when (workspace.shellStatus) {
         WorkspaceShellStatus.INSTALLING.name ->
             "the rootfs is currently installing; ask them to wait for the install to finish, then send a new message."
         WorkspaceShellStatus.BROKEN.name ->
-            "the rootfs is broken; ask them to open Extensions > Workspace, open this workspace, and reinstall/repair its rootfs until the shell status shows Ready."
+            "the rootfs is broken; ask them to open Settings -> Capabilities & Security -> Workspace & Environment, open this workspace, and reinstall/repair its rootfs until the shell status shows Ready."
         else ->
-            "ask them to open Extensions > Workspace, open this workspace, and install its rootfs until the shell status shows Ready."
+            "ask them to open Settings -> Capabilities & Security -> Workspace & Environment, open this workspace, and install its rootfs until the shell status shows Ready."
     }
     appendLine("If the user wants to use the workspace, explain in the user's language how to make it ready: $howto")
     appendLine("Do not claim to have workspace tools or attempt to call them until the shell status is Ready.")
@@ -189,11 +189,11 @@ private fun buildWorkspaceNotReadyPrompt(workspace: WorkspaceEntity): String = b
  */
 private fun buildWorkspaceUnboundPrompt(): String = buildString {
     appendLine("<workspace-setup>")
-    appendLine("The user has a workspace, but none is bound to this assistant, so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_export_to_downloads, workspace_shell) are NOT available.")
+    appendLine("The user has a workspace, but the Workspace capability is not enabled/ready for this session, so the workspace tools (workspace_read_file, workspace_write_file, workspace_edit_file, workspace_read_folder, workspace_create_folder, workspace_export_to_downloads, workspace_shell) are NOT available.")
     appendLine("If the user asks to save files or run shell / Linux commands in a workspace, explain in the user's language how to enable it:")
-    appendLine("1. Tap the + button in the chat input bar and select a workspace to bind it to this assistant.")
-    appendLine("2. If that workspace's shell is not Ready yet, open Extensions > Workspace, open the workspace, and install its rootfs until the shell status shows Ready.")
-    appendLine("Do not claim to have workspace tools or attempt to call them until a workspace is bound and its shell is Ready.")
+    appendLine("1. Open Settings -> Capabilities & Security -> Capability Packs & Permissions and enable the Workspace capability pack.")
+    appendLine("2. Open Settings -> Capabilities & Security -> Workspace & Environment, select or create the workspace, and install its rootfs until the shell status shows Ready.")
+    appendLine("Do not claim to have workspace tools or attempt to call them until Workspace is enabled and its shell is Ready.")
     append("</workspace-setup>")
 }
 

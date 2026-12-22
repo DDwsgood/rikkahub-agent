@@ -1,21 +1,64 @@
 package me.rerere.rikkahub.data.repository
 
+import androidx.room.RoomDatabase
+import androidx.room.withTransaction
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
+import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import java.util.concurrent.atomic.AtomicLong
 
 fun Settings.mainMemoryOwner(): String {
-    val bot = assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID } ?: getCurrentAssistant()
-    return if (bot.useGlobalMemory) MemoryRepository.GLOBAL_MEMORY_ID else bot.id.toString()
+    val bot = assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
+        ?: assistants.firstOrNull()
+    return if (bot == null || bot.useGlobalMemory) MemoryRepository.GLOBAL_MEMORY_ID else bot.id.toString()
 }
 
-class MemoryRepository(private val memoryDAO: MemoryDAO) {
+class MemoryRepository(
+    private val memoryDAO: MemoryDAO,
+    private val messageFtsManager: MessageFtsManager? = null,
+    private val database: RoomDatabase? = null,
+) {
+    private val batchMutex = Mutex()
+
+    /**
+     * Runs a multi-step memory mutation atomically. With a real Room database the block runs in
+     * a single DB transaction; without one (JVM unit tests / fakes) the caller-supplied
+     * compensation closure restores the pre-batch state on failure. Serialised so two concurrent
+     * batches cannot interleave their reads/edits/deletes.
+     */
+    internal suspend fun <T> runAtomicBatch(
+        compensate: suspend () -> Unit,
+        block: suspend () -> T,
+    ): T = batchMutex.withLock {
+        val db = database
+        if (db != null) {
+            db.withTransaction { block() }
+        } else {
+            try {
+                block()
+            } catch (t: Throwable) {
+                withContext(NonCancellable) {
+                    runCatching { compensate() }
+                }
+                throw t
+            }
+        }
+    }
+
+    /** Re-indexes the supplied memory ids after a batch commit (never inside a DB transaction). */
+    internal suspend fun reindexMemories(ids: Set<Int>) {
+        val fts = messageFtsManager ?: return
+        ids.forEach { id -> runCatching { fts.indexMemory(id) } }
+    }
     private val versionCounter = AtomicLong(0L)
 
     /** Monotonic counter bumped on every mutation so prefix caches invalidate immediately. */
@@ -51,6 +94,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
     suspend fun deleteMemoriesOfAssistant(assistantId: String) {
         memoryDAO.deleteMemoriesOfAssistant(assistantId)
         versionCounter.incrementAndGet()
+        messageFtsManager?.syncAllMemories()
     }
 
     suspend fun updateContent(
@@ -58,10 +102,12 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         content: String,
         category: String? = null,
         pinned: Boolean? = null,
-        expectedOwnerId: String? = null,
+        expectedOwnerId: String = GLOBAL_MEMORY_ID,
+        indexSearch: Boolean = true,
     ): AssistantMemory {
         val newMemory = memoryDAO.updateContent(id, expectedOwnerId, content, category, pinned)
         versionCounter.incrementAndGet()
+        if (indexSearch) messageFtsManager?.indexMemory(id)
         return newMemory.toModel()
     }
 
@@ -71,6 +117,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         category: String = "preferences",
         pinned: Boolean = false,
         sourceTaskId: String? = null,
+        indexSearch: Boolean = true,
     ): AssistantMemory {
         val now = System.currentTimeMillis()
         val entity = MemoryEntity(
@@ -83,13 +130,52 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
         )
         val newId = memoryDAO.insertMemory(entity).toInt()
         versionCounter.incrementAndGet()
+        if (indexSearch) messageFtsManager?.indexMemory(newId)
         return entity.copy(id = newId).toModel()
     }
 
-    suspend fun deleteMemory(id: Int, expectedOwnerId: String? = null) {
-        if (expectedOwnerId == null) memoryDAO.deleteMemory(id)
-        else memoryDAO.deleteOwnedMemory(id, expectedOwnerId)
+    suspend fun deleteMemory(
+        id: Int,
+        expectedOwnerId: String = GLOBAL_MEMORY_ID,
+        indexSearch: Boolean = true,
+    ) {
+        memoryDAO.deleteOwnedMemory(id, expectedOwnerId)
         versionCounter.incrementAndGet()
+        if (indexSearch) messageFtsManager?.indexMemory(id)
+    }
+
+    /**
+     * Re-inserts (or updates) a memory with its ORIGINAL id so rollback of a delete+edit batch
+     * preserves ids referenced elsewhere (favorites, task links, later operations).
+     */
+    internal suspend fun restoreMemory(
+        id: Int,
+        assistantId: String,
+        content: String,
+        category: String,
+        pinned: Boolean,
+        sourceTaskId: String?,
+        updatedAtMs: Long,
+        indexSearch: Boolean = true,
+    ): AssistantMemory {
+        val entity = MemoryEntity(
+            id = id,
+            assistantId = assistantId,
+            content = content,
+            category = category.ifBlank { "preferences" },
+            pinned = pinned,
+            updatedAtMs = updatedAtMs,
+            sourceTaskId = sourceTaskId,
+        )
+        val existing = memoryDAO.getMemoryById(id)
+        if (existing != null) {
+            memoryDAO.updateMemory(entity)
+        } else {
+            memoryDAO.insertMemory(entity)
+        }
+        versionCounter.incrementAndGet()
+        if (indexSearch) messageFtsManager?.indexMemory(id)
+        return entity.toModel()
     }
 
     /**
@@ -118,6 +204,7 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
             }
         }
         versionCounter.incrementAndGet()
+        messageFtsManager?.syncAllMemories()
         return migrated
     }
 }

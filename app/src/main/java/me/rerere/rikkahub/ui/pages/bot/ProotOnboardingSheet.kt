@@ -32,9 +32,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,8 +61,10 @@ import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceInstallCoordinator
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.WorkspaceShellStatus
@@ -92,10 +95,12 @@ fun ProotOnboardingSheet(
     onDismiss: () -> Unit,
 ) {
     val workspaceRepo = koinInject<WorkspaceRepository>()
+    val settingsStore = koinInject<SettingsStore>()
+    val installCoordinator = koinInject<WorkspaceInstallCoordinator>()
+    val taskSessionEngine = koinInject<me.rerere.rikkahub.data.bot.TaskSessionEngine>()
     val toolApprovalPrefs = koinInject<ToolApprovalPreferences>()
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val scope = rememberCoroutineScope()
 
     val workspaces by workspaceRepo.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     val permissionMode by toolApprovalPrefs.permissionModeFlow
@@ -114,9 +119,23 @@ fun ProotOnboardingSheet(
     }
     val isReady = shellStatus == WorkspaceShellStatus.READY
 
-    var isInstalling by remember { mutableStateOf(false) }
-    var installProgress by remember { mutableStateOf<RootfsInstallProgress?>(null) }
-    var installError by remember { mutableStateOf<String?>(null) }
+    val installKey = "onboarding-main-bot"
+    val installState by installCoordinator.stateFlow(installKey)
+        .collectAsStateWithLifecycle(WorkspaceInstallCoordinator.InstallState())
+    val isInstalling = installState.isBusy
+    val installProgress = installState.progress
+    val installError = installState.error
+
+    LaunchedEffect(installState.resultVersion) {
+        if (installState.resultVersion <= 0) return@LaunchedEffect
+        val message = installState.resultMessage ?: return@LaunchedEffect
+        val complete = installState.resultComplete
+        toaster.show(
+            if (complete) context.getString(R.string.proot_onboarding_toast_done) else message,
+            type = if (complete) ToastType.Success else ToastType.Warning,
+        )
+        installCoordinator.clearResult(installKey)
+    }
 
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val readyColor = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
@@ -125,9 +144,10 @@ fun ProotOnboardingSheet(
         onDismissRequest = {
             if (!isInstalling) onDismiss()
         },
+        sheetGesturesEnabled = !isInstalling,
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Expanded,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            enabledValues = if (isInstalling) setOf(SheetValue.Expanded) else setOf(SheetValue.Hidden, SheetValue.Expanded),
         ),
     ) {
         Column(
@@ -269,71 +289,15 @@ fun ProotOnboardingSheet(
                             )
                         }
 
-                        var showConfirmRebuild by remember { mutableStateOf(false) }
+                        var showConfirmRebuild by rememberSaveable { mutableStateOf(false) }
 
                         fun launchCoreRootfsInstall() {
                             if (isInstalling) return
-                            scope.launch {
-                                isInstalling = true
-                                installError = null
-                                installProgress = null
-                                try {
-                                    val ws = targetWorkspace ?: workspaceRepo.create("Bot Workspace")
-                                    val wsUuid = runCatching { Uuid.parse(ws.id) }.getOrNull()
-                                    if (wsUuid != null) {
-                                        onUpdateSettings { cur ->
-                                            cur.copy(
-                                                assistants = cur.assistants.map { assistant ->
-                                                    if (assistant.id == DEFAULT_ASSISTANT_ID &&
-                                                        assistant.workspaceId == null
-                                                    ) {
-                                                        assistant.copy(workspaceId = wsUuid)
-                                                    } else {
-                                                        assistant
-                                                    }
-                                                },
-                                            )
-                                        }
-                                    }
-                                    val ok = workspaceRepo.installCoreRootfs(
-                                        id = ws.id,
-                                        context = context,
-                                        onProgress = { installProgress = it },
-                                    )
-                                    if (ok) {
-                                        // Automatically run utility toolchain preinstall right after
-                                        // rootfs unpack so one-click init delivers a ready environment.
-                                        installProgress = null
-                                        val toolchainRes = workspaceRepo.installMissingToolchain(ws.id)
-                                        toolchainRes.onSuccess { summary ->
-                                            if (summary.startsWith("部分完成")) {
-                                                installError = summary
-                                                toaster.show(summary, type = ToastType.Warning)
-                                            } else {
-                                                toaster.show(
-                                                    context.getString(R.string.proot_onboarding_toast_done),
-                                                    type = ToastType.Success,
-                                                )
-                                            }
-                                        }.onFailure { err ->
-                                            val msg = "PRoot 基础环境已就绪，但实用包预装未完成：${err.message.orEmpty()}"
-                                            installError = msg
-                                            toaster.show(msg, type = ToastType.Warning)
-                                        }
-                                    } else {
-                                        installError = context.getString(R.string.proot_onboarding_error_no_ws)
-                                    }
-                                } catch (e: Throwable) {
-                                    installError = e.message
-                                        ?: context.getString(R.string.proot_onboarding_error_download)
-                                    toaster.show(
-                                        context.getString(R.string.proot_onboarding_toast_failed),
-                                        type = ToastType.Error,
-                                    )
-                                } finally {
-                                    isInstalling = false
-                                }
-                            }
+                            installCoordinator.startCoreInstall(
+                                key = installKey,
+                                workspaceId = targetWorkspace?.id,
+                                settingsStore = settingsStore,
+                            )
                         }
 
                         FilledTonalButton(
@@ -480,6 +444,7 @@ fun ProotOnboardingSheet(
                                             }
                                             current.copy(enabledCapabilityPacks = updated)
                                         }
+                                        if (!checked) taskSessionEngine.revokePackForAllActiveTasks(pack)
                                     },
                                 )
                             }

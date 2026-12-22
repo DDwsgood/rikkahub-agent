@@ -59,7 +59,18 @@ class OAuthLoopbackCallbackServer(
     }
 
     suspend fun openSession(expectedState: String): OAuthLoopbackCallbackSession {
-        return openSession(expectedState, foregroundServiceContext = null)
+        return openSession(expectedState, preferredPort = null)
+    }
+
+    /**
+     * 打开一个回调会话，并优先尝试绑定 [preferredPort]（用于复用已注册客户端的
+     * exact loopback redirect URI）。端口被占用时自动退回 OS 分配的临时端口。
+     */
+    suspend fun openSession(
+        expectedState: String,
+        preferredPort: Int?,
+    ): OAuthLoopbackCallbackSession {
+        return openSession(expectedState, foregroundServiceContext = null, preferredPort = preferredPort)
     }
 
     /**
@@ -71,12 +82,21 @@ class OAuthLoopbackCallbackServer(
         context: Context,
         expectedState: String,
     ): OAuthLoopbackCallbackSession {
-        return openSession(expectedState, context.applicationContext)
+        return openSession(expectedState, context.applicationContext, preferredPort = null)
+    }
+
+    suspend fun openSession(
+        context: Context,
+        expectedState: String,
+        preferredPort: Int?,
+    ): OAuthLoopbackCallbackSession {
+        return openSession(expectedState, context.applicationContext, preferredPort)
     }
 
     private suspend fun openSession(
         expectedState: String,
         foregroundServiceContext: Context?,
+        preferredPort: Int?,
     ): OAuthLoopbackCallbackSession {
         require(expectedState.isNotBlank()) { "OAuth state 不能为空" }
         val registration = CallbackRegistration()
@@ -86,7 +106,7 @@ class OAuthLoopbackCallbackServer(
                 "OAuth state 已存在待处理的授权会话"
             }
             try {
-                val uri = ensureStarted()
+                val uri = ensureStarted(preferredPort)
                 if (foregroundServiceContext != null) {
                     check(
                         OAuthCallbackForegroundService.acquire(
@@ -113,27 +133,39 @@ class OAuthLoopbackCallbackServer(
         }
     }
 
-    private suspend fun ensureStarted(): String {
+    private suspend fun ensureStarted(preferredPort: Int?): String {
         redirectUri?.let { return it }
 
-        val newServer = embeddedServer(CIO, host = LOOPBACK_HOST, port = port) {
-            routing {
-                get(callbackPath) {
-                    handleCallback(call)
+        // Prefer the previously persisted loopback port for exact redirect_uri reuse, then
+        // the constructor port, then OS-assigned ephemeral port as a guaranteed fallback.
+        val candidates = buildList {
+            preferredPort?.takeIf { it in 1..65535 }?.let { add(it) }
+            if (port in 1..65535 && port !in this) add(port)
+            if (0 !in this) add(0)
+        }
+        var lastError: Exception? = null
+        for (candidate in candidates) {
+            val newServer = embeddedServer(CIO, host = LOOPBACK_HOST, port = candidate) {
+                routing {
+                    get(callbackPath) {
+                        handleCallback(call)
+                    }
                 }
             }
-        }
-        try {
-            newServer.startSuspend(wait = false)
-            val resolvedPort = newServer.engine.resolvedConnectors().single().port
-            return "http://$LOOPBACK_HOST:$resolvedPort$callbackPath".also {
-                server = newServer
-                redirectUri = it
+            try {
+                newServer.startSuspend(wait = false)
+                val resolvedPort = newServer.engine.resolvedConnectors().single().port
+                return "http://$LOOPBACK_HOST:$resolvedPort$callbackPath".also {
+                    server = newServer
+                    redirectUri = it
+                }
+            } catch (e: Exception) {
+                runCatching { newServer.stop(gracePeriodMillis = 0, timeoutMillis = 1_000) }
+                lastError = e
+                if (candidate == 0) throw e
             }
-        } catch (e: Exception) {
-            runCatching { newServer.stop(gracePeriodMillis = 0, timeoutMillis = 1_000) }
-            throw e
         }
+        throw lastError ?: IllegalStateException("Unable to start OAuth loopback callback server")
     }
 
     private suspend fun handleCallback(call: ApplicationCall) {

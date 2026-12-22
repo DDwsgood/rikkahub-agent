@@ -1,8 +1,18 @@
 package me.rerere.rikkahub.data.ai.tools.local
 
+import android.content.ContextWrapper
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -11,12 +21,10 @@ import java.io.File
 /**
  * Unit tests for input validation in the `transcribe_audio_file` tool.
  *
- * These tests verify the validation logic directly without spinning up a real Context,
- * since all pre-flight checks (path safety, file existence) run before any Termux call.
- *
- * The PathSafetyGuard checks are tested via the shared guard object (same guard used by
- * the file-manager tools and write_text_file). The file-level checks are tested with
- * real temp files on the JVM host.
+ * The tests exercise both the shared PathSafetyGuard contract and the real tool body.
+ * Pre-flight checks (argument presence, path safety, file existence/type/size, Termux state)
+ * all run before any shell execution, so they can be executed on the JVM with a fake package
+ * context whose embedded Termux bootstrap does not exist.
  *
  * Manual integration test plan (run on-device after `adb install`):
  *   1. In Termux: `pkg install whisper.cpp`
@@ -37,9 +45,33 @@ class TranscribeAudioToolValidationTest {
     @get:Rule
     val tmp = TemporaryFolder()
 
+    private class FakePackageContext(
+        private val packageName: String = "me.rerere.rikkahub.unittest",
+    ) : ContextWrapper(null) {
+        override fun getPackageName(): String = packageName
+    }
+
+    private suspend fun executeTool(
+        tool: Tool,
+        args: kotlinx.serialization.json.JsonObject,
+    ): kotlinx.serialization.json.JsonObject {
+        val parts = tool.execute(args)
+        val text = (parts.single() as UIMessagePart.Text).text
+        return Json.parseToJsonElement(text).jsonObject
+    }
+
+    private suspend fun executeWithPath(
+        tool: Tool,
+        path: String?,
+    ) = executeTool(
+        tool,
+        buildJsonObject {
+            if (path != null) put("path", path)
+        },
+    )
+
     // ---------------------------------------------------------------------------
-    // PathSafetyGuard — path argument validation
-    // These run before any Context / Termux code is touched.
+    // PathSafetyGuard — path argument validation (shared guard contract)
     // ---------------------------------------------------------------------------
 
     @Test fun `null path is blocked`() {
@@ -98,30 +130,91 @@ class TranscribeAudioToolValidationTest {
     }
 
     // ---------------------------------------------------------------------------
-    // File-level checks (JVM temp files — no Context needed).
-    // These validate the File.exists / isDirectory / length checks in the tool body.
+    // Real tool body — individual file validation errors
     // ---------------------------------------------------------------------------
 
-    @Test fun `empty file is detected as empty`() {
-        val f = tmp.newFile("empty.ogg")
-        // File is created by TemporaryFolder — it exists but length() == 0
-        assertEquals(0L, f.length())
-        // The tool's guard: audioFile.length() == 0L → errEnv("empty_file", ...)
-        // We verify the JVM-level check holds so there's no off-by-one.
-        assert(f.exists()) { "temp file must exist" }
-        assert(!f.isDirectory) { "temp file must not be a directory" }
+    @Test fun `empty file is rejected with empty_file`() = runBlocking {
+        val tool = transcribeAudioFileTool(NULL_CONTEXT)
+        val empty = tmp.newFile("empty-validation.ogg")
+        val result = executeWithPath(tool, empty.absolutePath)
+        assertEquals("empty_file", result["error"]?.jsonPrimitive?.content)
+        assertNotNull(result["detail"]?.jsonPrimitive?.content)
     }
 
-    @Test fun `directory is detected as directory`() {
-        val dir = tmp.newFolder("audiodir")
-        assert(dir.exists()) { "temp dir must exist" }
-        assert(dir.isDirectory) { "temp dir must be a directory" }
-        // The tool returns errEnv("is_directory", ...) when isDirectory is true
+    @Test fun `directory is rejected with is_directory`() = runBlocking {
+        val tool = transcribeAudioFileTool(NULL_CONTEXT)
+        val dir = tmp.newFolder("audiodir-validation")
+        val result = executeWithPath(tool, dir.absolutePath)
+        assertEquals("is_directory", result["error"]?.jsonPrimitive?.content)
+        assertNotNull(result["detail"]?.jsonPrimitive?.content)
     }
 
-    @Test fun `non-existent file is detected as missing`() {
-        val missing = File(tmp.root, "no_such_file.ogg")
-        assert(!missing.exists()) { "file must not exist" }
-        // The tool returns errEnv("not_found", ...) when !file.exists()
+    @Test fun `non-existent file is rejected with not_found`() = runBlocking {
+        val tool = transcribeAudioFileTool(NULL_CONTEXT)
+        val missing = File(tmp.root, "no_such_validation_file.ogg")
+        val result = executeWithPath(tool, missing.absolutePath)
+        assertEquals("not_found", result["error"]?.jsonPrimitive?.content)
+        assertNotNull(result["detail"]?.jsonPrimitive?.content)
+    }
+
+    // ---------------------------------------------------------------------------
+    // Real tool body — argument / path / file validation executes before Termux
+    // ---------------------------------------------------------------------------
+
+    @Test
+    fun `tool body rejects missing and blank path arguments`() = runBlocking {
+        val tool = transcribeAudioFileTool(NULL_CONTEXT)
+
+        val missing = executeTool(tool, buildJsonObject { })
+        assertEquals("missing_path", missing["error"]?.jsonPrimitive?.content)
+        assertNotNull(missing["detail"]?.jsonPrimitive?.content)
+
+        val blank = executeWithPath(tool, "   ")
+        assertEquals("missing_path", blank["error"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `tool body rejects unsafe paths with structured path_blocked envelopes`() = runBlocking {
+        val tool = transcribeAudioFileTool(NULL_CONTEXT)
+        val blockedPaths = listOf(
+            "/system/lib/libc.so",
+            "/proc/1/cmdline",
+            "/dev/urandom",
+            "/data/data/com.evil.app/private.db",
+            "/sdcard/Download/../../../system/etc/passwd",
+            "/tmp/audio\u0000.ogg",
+        )
+        for (path in blockedPaths) {
+            val result = executeWithPath(tool, path)
+            assertEquals("path must be blocked: $path", "path_blocked", result["error"]?.jsonPrimitive?.content)
+            assertNotNull(result["detail"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun `tool body rejects missing empty and directory files before touching Termux`() = runBlocking {
+        val tool = transcribeAudioFileTool(NULL_CONTEXT)
+
+        val missing = executeWithPath(tool, File(tmp.root, "no_such_file.ogg").absolutePath)
+        assertEquals("not_found", missing["error"]?.jsonPrimitive?.content)
+
+        val empty = executeWithPath(tool, tmp.newFile("empty-real.ogg").absolutePath)
+        assertEquals("empty_file", empty["error"]?.jsonPrimitive?.content)
+
+        val directory = executeWithPath(tool, tmp.newFolder("audiodir-real").absolutePath)
+        assertEquals("is_directory", directory["error"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `tool body reaches Termux availability check for a valid non-empty audio file`() = runBlocking {
+        val audio = tmp.newFile("voice-real.ogg").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val tool = transcribeAudioFileTool(FakePackageContext())
+        val result = executeWithPath(tool, audio.absolutePath)
+        assertEquals("termux_not_installed", result["error"]?.jsonPrimitive?.content)
+        assertTrue(
+            result["detail"]?.jsonPrimitive?.content.orEmpty().contains("Embedded Termux"),
+        )
     }
 }

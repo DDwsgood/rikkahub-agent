@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
+import androidx.room.RoomDatabase
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
@@ -12,7 +14,11 @@ import kotlin.uuid.Uuid
 class FolderRepository(
     private val folderDAO: FolderDAO,
     private val conversationDAO: ConversationDAO,
+    private val database: RoomDatabase? = null,
 ) {
+    private suspend fun <T> inTransaction(block: suspend () -> T): T =
+        if (database != null) database.withTransaction { block() } else block()
+
     fun getAllFolders(): Flow<List<Folder>> {
         return folderDAO.getAllFolders()
             .map { list -> list.map { it.toFolder() } }
@@ -43,10 +49,13 @@ class FolderRepository(
 
     /**
      * 删除文件夹，先把归属该文件夹的会话 folder_id 清空，再删除文件夹本身（不影响会话）。
+     * 同一事务内执行，避免清空后删除失败留下空文件夹或会话归属丢失。
      */
     suspend fun deleteFolder(id: Uuid) {
-        conversationDAO.clearFolder(id.toString())
-        folderDAO.deleteById(id.toString())
+        inTransaction {
+            conversationDAO.clearFolder(id.toString())
+            folderDAO.deleteById(id.toString())
+        }
     }
 }
 

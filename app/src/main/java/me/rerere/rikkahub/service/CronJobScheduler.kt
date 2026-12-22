@@ -524,7 +524,7 @@ class CronJobScheduler(
 
     /**
      * Atomically finalize a natural (non-manual) run from the latest Room row: reflect
-     * lastRunAtMs / runsSoFar and the once-or-maxRuns enabled transition while preserving
+     * lastRunAtMs and the once-or-maxRuns enabled transition while preserving
      * the user's latest enabled/mode/config. If a pause landed during the run, the job
      * stays paused and nothing is re-armed. Re-schedules the next fire when still enabled.
      *
@@ -537,18 +537,10 @@ class CronJobScheduler(
     suspend fun completeNaturalRun(
         jobId: String,
         nowMs: Long,
-        successCount: Int,
         skipBackupSlotMs: Long? = null,
     ): ScheduledJobEntity? = withJobLock(jobId) {
         val latest = repo.getById(jobId) ?: return@withJobLock null
-        val maxReached = latest.maxRuns != null && successCount >= latest.maxRuns
-        val updated = latest.copy(
-            lastRunAtMs = nowMs,
-            runsSoFar = successCount,
-            // once/maxRuns are terminal regardless of user intent; otherwise the user's
-            // latest enabled flag wins (a mid-run pause must NOT be re-enabled here).
-            enabled = if (latest.scheduleType == "once" || maxReached) false else latest.enabled,
-        )
+        val updated = afterNaturalRun(latest, nowMs)
         repo.update(updated)
         if (updated.enabled) {
             scheduleLocked(updated, skipBackupSlotMs = skipBackupSlotMs)
@@ -620,6 +612,9 @@ class CronJobScheduler(
      * worker) can Result.retry instead of the failure being silently swallowed.
      */
     suspend fun scheduleAllEnabled(): List<String> {
+        // Same startup-window guard as reconcileAllEnabled(): never touch/re-arm business
+        // schedules before restore/recovery/migration/orphan sweep has completed.
+        me.rerere.rikkahub.AppStartupGate.awaitCriticalReady()
         val failures = mutableListOf<String>()
         for (job in repo.getEnabled()) {
             try {
@@ -647,6 +642,9 @@ class CronJobScheduler(
     suspend fun reconcileAllEnabled(
         fireBudget: Int = MAX_CATCHUP_FIRES_PER_RECONCILE,
     ): List<String> {
+        // Launched from RouteActivity/widget/boot receivers while Application startup may
+        // still be running BotLegacyMigrator / orphan cleanup / workflow registration.
+        me.rerere.rikkahub.AppStartupGate.awaitCriticalReady()
         val enabledJobs = repo.getEnabled()
         runCatching { syncGlobalBackgroundInfrastructure() }
             .onFailure { if (it is CancellationException) throw it }
@@ -1057,6 +1055,18 @@ class CronJobScheduler(
             duplicateSlotMs: Long,
         ): Boolean = enabled && nextRunAtMs != null && nextRunAtMs > duplicateSlotMs
 
+        internal fun isMaxRunsReached(job: ScheduledJobEntity): Boolean =
+            job.maxRuns != null && job.runsSoFar >= job.maxRuns
+
+        /** The job row after a scheduled run finished, whatever its outcome. */
+        internal fun afterNaturalRun(latest: ScheduledJobEntity, nowMs: Long): ScheduledJobEntity =
+            latest.copy(
+                lastRunAtMs = nowMs,
+                // once/maxRuns are terminal regardless of user intent; otherwise the user's
+                // latest enabled flag wins (a mid-run pause must NOT be re-enabled here).
+                enabled = if (latest.scheduleType == "once" || isMaxRunsReached(latest)) false else latest.enabled,
+            )
+
         /**
          * Compute the next fire time given [nowMs]. Returns null if the job will never
          * fire again (disabled, max_runs reached, end_at past, once already fired).
@@ -1066,7 +1076,7 @@ class CronJobScheduler(
          */
         fun nextRunMs(job: ScheduledJobEntity, nowMs: Long): Long? {
             if (!job.enabled) return null
-            if (job.maxRuns != null && job.runsSoFar >= job.maxRuns) return null
+            if (isMaxRunsReached(job)) return null
             if (job.endAtUnixMs != null && nowMs > job.endAtUnixMs) return null
 
             return when (job.scheduleType) {

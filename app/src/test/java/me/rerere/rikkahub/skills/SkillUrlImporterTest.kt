@@ -1,11 +1,22 @@
 package me.rerere.rikkahub.skills
 
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.rikkahub.data.ai.net.GuardedDns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Pure-logic tests for SkillUrlImporter — URL guard + format detection + tool-name
@@ -67,6 +78,107 @@ class SkillUrlImporterTest {
     @Test fun `isLoopback does not over-match`() {
         for (host in listOf("example.com", "127.example.com", "192.168.1.1", "10.0.0.1")) {
             assertFalse("expected non-loopback for $host", importer.isLoopback(host))
+        }
+    }
+
+    @Test fun `private metadata and ambiguous host literals are rejected by checkUrl`() {
+        val rejected = mapOf(
+            "http://192.168.1.1/skill.md" to "blocked_private_address",
+            "http://10.0.0.1/skill.md" to "blocked_private_address",
+            "http://172.16.0.1/skill.md" to "blocked_private_address",
+            "http://169.254.169.254/latest/meta-data" to "blocked_private_address",
+            "http://100.64.0.1/skill.md" to "blocked_private_address",
+            "http://[fc00::1]/skill.md" to "blocked_private_address",
+            "http://[fe80::1]/skill.md" to "blocked_private_address",
+            "http://127.1/skill.md" to "ambiguous_host",
+            "http://2130706433/skill.md" to "ambiguous_host",
+            "http://0x7f000001/skill.md" to "ambiguous_host",
+            "http://0177.0.0.1/skill.md" to "ambiguous_host",
+        )
+        for ((url, expectedCode) in rejected) {
+            val r = importer.checkUrl(url)
+            assertNotNull("expected reject for $url", r)
+            assertEquals("unexpected error code for $url", expectedCode, r!!.first)
+        }
+    }
+
+    @Test fun `default client is guarded and bounded by call timeout`() {
+        val client = SkillUrlImporter.defaultClient()
+        assertTrue(client.dns is GuardedDns)
+        assertEquals(30_000, client.callTimeoutMillis)
+        val failure = runCatching {
+            client.newCall(Request.Builder().url("http://127.0.0.1:1/skill.md").build()).execute()
+        }.exceptionOrNull()
+        assertNotNull("literal loopback must be blocked before dialing", failure)
+        assertTrue(
+            generateSequence(failure) { it.cause }.any { it.message?.contains("blocked_private_address") == true },
+        )
+    }
+
+    @Test fun `importFromUrl caps fetched response size`() = runBlocking {
+        val huge = "x".repeat(SkillUrlImporter.MAX_BODY_BYTES + 1)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(huge.toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            .build()
+        val importer = SkillUrlImporter(TempDirSkillSaver(), client)
+        val result = importer.importFromUrl("https://example.com/skill.md")
+        assertTrue("expected Err, got $result", result is SkillUrlImporter.Result.Err)
+        assertEquals("body_too_large", (result as SkillUrlImporter.Result.Err).code)
+    }
+
+    @Test fun `importFromUrl saves fetched skill body`() = runBlocking {
+        val body = "---\nname: fetched-skill\ndescription: fetched\n---\nhello"
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("text/markdown".toMediaType()))
+                    .build()
+            }
+            .build()
+        val saver = TempDirSkillSaver()
+        val importer = SkillUrlImporter(saver, client)
+        val result = importer.importFromUrl("https://example.com/skill.md")
+        assertTrue("expected Ok, got $result", result is SkillUrlImporter.Result.Ok)
+        assertEquals("fetched-skill", (result as SkillUrlImporter.Result.Ok).metadata.name)
+    }
+
+    @Test fun `importFromUrl cancellation does not block on in-flight fetch`() = runBlocking {
+        val release = CountDownLatch(1)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                release.await(5, TimeUnit.SECONDS)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("late".toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            .build()
+        val importer = SkillUrlImporter(TempDirSkillSaver(), client)
+        try {
+            val started = System.nanoTime()
+            val result = withTimeoutOrNull(200) {
+                importer.importFromUrl("https://example.com/skill.md")
+            }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertNull("cancelled import must not return a result", result)
+            assertTrue("cancellation should return promptly, took ${elapsedMs}ms", elapsedMs < 2_000)
+        } finally {
+            release.countDown()
         }
     }
 
@@ -238,6 +350,21 @@ class SkillUrlImporterTest {
         val r = importer.importFromText(md, sourceLabel = null)
         assertTrue(r is SkillUrlImporter.Result.Err)
         assertEquals("invalid_name", (r as SkillUrlImporter.Result.Err).code)
+    }
+
+    @Test fun `missing description rejected without writing skill directory`() {
+        val saver = TempDirSkillSaver()
+        val localImporter = SkillUrlImporter(skillManager = saver)
+        val md = """
+            ---
+            name: no-description
+            ---
+            body
+        """.trimIndent()
+        val r = localImporter.importFromText(md, sourceLabel = null)
+        assertTrue("expected Err, got $r", r is SkillUrlImporter.Result.Err)
+        assertEquals("missing_description", (r as SkillUrlImporter.Result.Err).code)
+        assertFalse("failed import must not create a skill directory", saver.tmpDir.resolve("no-description").exists())
     }
 }
 

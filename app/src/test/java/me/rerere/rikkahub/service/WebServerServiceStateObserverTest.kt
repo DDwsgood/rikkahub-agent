@@ -6,7 +6,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.rerere.rikkahub.web.WebServerState
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -78,6 +80,75 @@ class WebServerServiceStateObserverTest {
                 baselineStartId = 1,
             ),
         )
+    }
+
+    @Test
+    fun `same instance stop then start resets observer state and persists the new run`() {
+        // First generation observed the previous run become ready.
+        val firstRun = WebServerStateObserverSession(generation = 1, baselineStartId = 0)
+        val firstRunning = firstRun.evaluate(
+            state = WebServerState(isRunning = true, startId = 1, port = 8080),
+            stopRequested = false,
+            activeGeneration = 1,
+        )
+        assertEquals(WebServerEnabledPersistenceAction.PersistEnabled, firstRunning.persistenceAction)
+        assertEquals("http://localhost:8080", firstRunning.runningNotificationUrl)
+        assertFalse(firstRunning.stopService)
+
+        // ACTION_STOP creates generation 2; the old running collector is cancelled, so its
+        // effects are ignored even if it processes a later emission.
+        val staleAfterStop = firstRun.evaluate(
+            state = WebServerState(isRunning = false, isLoading = false, startId = 1),
+            stopRequested = true,
+            activeGeneration = 2,
+        )
+        assertEquals(WebServerEnabledPersistenceAction.None, staleAfterStop.persistenceAction)
+        assertFalse("stale generation must not stop the service", staleAfterStop.stopService)
+        assertNull(staleAfterStop.runningNotificationUrl)
+
+        // Same service instance receives ACTION_START before the old stop settles: generation
+        // 3 starts with wasRunning=false and stopRequested=false, baseline = current startId.
+        val restarted = WebServerStateObserverSession(generation = 3, baselineStartId = 1)
+        val staleStopSettle = restarted.evaluate(
+            state = WebServerState(isRunning = false, isLoading = false, startId = 1),
+            stopRequested = false,
+            activeGeneration = 3,
+        )
+        assertEquals(WebServerEnabledPersistenceAction.None, staleStopSettle.persistenceAction)
+        assertFalse("previous stop settle must not stop the restarted service", staleStopSettle.stopService)
+
+        val stalePreviousError = restarted.evaluate(
+            state = WebServerState(isRunning = false, isLoading = false, error = "old failure", startId = 1),
+            stopRequested = false,
+            activeGeneration = 3,
+        )
+        assertEquals(
+            "stale previous-attempt error must not clear the fresh start's enabled flag",
+            WebServerEnabledPersistenceAction.None,
+            stalePreviousError.persistenceAction,
+        )
+        assertFalse("stale previous-attempt error must not stop the service", stalePreviousError.stopService)
+
+        val freshLoading = restarted.evaluate(
+            state = WebServerState(isRunning = false, isLoading = true, startId = 2),
+            stopRequested = false,
+            activeGeneration = 3,
+        )
+        assertEquals(WebServerEnabledPersistenceAction.None, freshLoading.persistenceAction)
+        assertFalse(freshLoading.stopService)
+
+        val freshRunning = restarted.evaluate(
+            state = WebServerState(isRunning = true, startId = 2, port = 8081, address = "192.168.1.5"),
+            stopRequested = false,
+            activeGeneration = 3,
+        )
+        assertEquals(
+            "fresh run after same-instance stop→start must persist enabled=true",
+            WebServerEnabledPersistenceAction.PersistEnabled,
+            freshRunning.persistenceAction,
+        )
+        assertEquals("http://192.168.1.5:8081", freshRunning.runningNotificationUrl)
+        assertFalse(freshRunning.stopService)
     }
 
     @Test

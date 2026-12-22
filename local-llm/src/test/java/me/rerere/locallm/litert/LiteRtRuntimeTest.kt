@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.locallm.MemoryGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -235,11 +236,93 @@ class LiteRtRuntimeTest {
         assertEquals("{}", LiteRtRuntime.argumentsToJson(emptyMap()))
     }
 
+    // ---- validatePngDimensions -----------------------------------------------------
+
+    @Test
+    fun `png dimension guard rejects invalid, oversized, and pixel-bomb images`() {
+        assertEquals(null, LiteRtRuntime.validatePngDimensions(1080, 2400))
+        assertTrue(LiteRtRuntime.validatePngDimensions(0, 100) != null)
+        assertTrue(LiteRtRuntime.validatePngDimensions(4097, 100) != null)
+        assertTrue(LiteRtRuntime.validatePngDimensions(4000, 3000) != null)
+    }
+
     @Test
     fun `argumentsToJson keeps an unrecognised leaf as a string instead of dropping the key`() {
         val json = Json.parseToJsonElement(
             LiteRtRuntime.argumentsToJson(mapOf("weird" to StringBuilder("xyz")))
         ).jsonObject
         assertEquals("xyz", json["weird"]!!.jsonPrimitive.content)
+    }
+
+    // ---- MemoryGuard / warm reuse ordering (review C F1) ---------------------------
+
+    private val modelBytes = 1_500_000_000L
+    private val availAfterLoad = 500_000_000L
+
+    @Test
+    fun `warm engine reuse skips memory guard even after available RAM dropped below threshold`() {
+        // Sanity check: a cold load at the same post-load memory level would be refused.
+        assertTrue(
+            "test setup must put availMem below the guard threshold",
+            MemoryGuard.decide(modelBytes, availAfterLoad) is MemoryGuard.Decision.TooLarge,
+        )
+
+        val plan = planEngineReuse(
+            hasLoadedModel = true,
+            engineKeyMatches = true,
+            conversationKeyMatches = true,
+        )
+        assertEquals(EngineReusePlan.REUSE_WARM_CONVERSATION, plan)
+        assertEquals(
+            MemoryGuard.Decision.Ok,
+            memoryDecisionForLoad(plan, modelBytes, availAfterLoad),
+        )
+    }
+
+    @Test
+    fun `conversation-only rebuild on a warm engine also skips memory guard`() {
+        val plan = planEngineReuse(
+            hasLoadedModel = true,
+            engineKeyMatches = true,
+            conversationKeyMatches = false,
+        )
+        assertEquals(EngineReusePlan.RECREATE_CONVERSATION, plan)
+        assertEquals(
+            MemoryGuard.Decision.Ok,
+            memoryDecisionForLoad(plan, modelBytes, availAfterLoad),
+        )
+    }
+
+    @Test
+    fun `cold load is still protected by memory guard`() {
+        val noLoadedModel = planEngineReuse(
+            hasLoadedModel = false,
+            engineKeyMatches = false,
+            conversationKeyMatches = false,
+        )
+        assertEquals(EngineReusePlan.COLD_LOAD, noLoadedModel)
+        assertTrue(memoryDecisionForLoad(noLoadedModel, modelBytes, availAfterLoad) is MemoryGuard.Decision.TooLarge)
+        assertEquals(MemoryGuard.Decision.Ok, memoryDecisionForLoad(noLoadedModel, modelBytes, 5_000_000_000L))
+
+        // Switching to a different model/engine is also a cold load and must be gated.
+        val switchingModel = planEngineReuse(
+            hasLoadedModel = true,
+            engineKeyMatches = false,
+            conversationKeyMatches = false,
+        )
+        assertEquals(EngineReusePlan.COLD_LOAD, switchingModel)
+        assertTrue(memoryDecisionForLoad(switchingModel, modelBytes, availAfterLoad) is MemoryGuard.Decision.TooLarge)
+    }
+
+    @Test
+    fun `no loaded model is cold even if key flags look matching`() {
+        assertEquals(
+            EngineReusePlan.COLD_LOAD,
+            planEngineReuse(
+                hasLoadedModel = false,
+                engineKeyMatches = true,
+                conversationKeyMatches = true,
+            ),
+        )
     }
 }

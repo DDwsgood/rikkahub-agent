@@ -116,9 +116,32 @@ class ImportedDatabaseReconcilerTest {
     }
 
     @Test
+    fun `backfills v34 foreign-key and lookup indices`() {
+        val ddl = ImportedDatabaseReconciler.BACKFILL_INDEX_DDL
+        listOf(
+            "index_ConversationEntity_folder_id_is_pinned_update_at",
+            "index_GenMediaEntity_create_at",
+            "index_favorites_conversation_id",
+            "index_telegram_chats_conversationId",
+            "index_workflow_runs_workflowId",
+            "index_scheduled_job_runs_jobId",
+        ).forEach { name ->
+            assertTrue("missing v34 index backfill $name", ddl.any { it.contains(name) })
+        }
+    }
+
+    @Test
     fun `every backfill statement is idempotent`() {
         ImportedDatabaseReconciler.BACKFILL_INDEX_DDL.forEach {
             assertTrue("not idempotent: $it", it.startsWith("CREATE INDEX IF NOT EXISTS"))
         }
+    }
+
+    @Test
+    fun `v34 schema identity hash is a valid md5 and not the stale v33 hash`() {
+        val hash = latestSchemaDatabaseObject()["identityHash"]!!.jsonPrimitive.content
+        assertTrue(hash.length == 32)
+        assertTrue(hash.all { it in '0'..'9' || it in 'a'..'f' })
+        assertTrue("v34 schema changed; identity hash must not equal v33", hash != "cb02aade560fd2798b3aa912a4b3a4ee")
     }
 }

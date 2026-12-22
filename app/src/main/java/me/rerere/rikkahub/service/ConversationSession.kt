@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -30,6 +31,7 @@ class ConversationSession(
     private val scope: CoroutineScope,
     private val onIdle: (Uuid) -> Unit,
     private val onGenerationFinished: (Uuid, Throwable?) -> Unit = { _, _ -> },
+    private val idleTimeoutMs: Long = IDLE_TIMEOUT_MS,
 ) {
     // 会话状态
     val state = MutableStateFlow(initial)
@@ -56,6 +58,10 @@ class ConversationSession(
     @Volatile
     var activeTurnAddendum: String? = null
         internal set
+
+    /** Outcomes of approval resumes belonging to the active turn; null when no caller tracks it. */
+    @Volatile
+    internal var activeTurnResumes: TurnResumes? = null
 
     @Volatile
     var pendingDelivery: ChatService.GenerationCompletionEvent? = null
@@ -126,19 +132,29 @@ class ConversationSession(
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
     val isInUse: Boolean
-        get() = refCount.get() > 0 || _generationJob.value != null ||
-                messageQueue.state.value.messages.isNotEmpty()
+        get() = synchronized(this) {
+            refCount.get() > 0 || _generationJob.value != null ||
+                activeJobs.isNotEmpty() || submittingMessage != null ||
+                sendExecutionMutex.isLocked || messageQueue.state.value.messages.isNotEmpty() ||
+                hasPendingToolApproval()
+        }
+
+    /** A Pending tool call keeps its turn alive across the approval wait/resume boundary. */
+    private fun hasPendingToolApproval(): Boolean =
+        state.value.currentMessages.any { message ->
+            message.parts.any { it is UIMessagePart.Tool && it.isPending }
+        }
 
     // 空闲检查任务
     private var idleCheckJob: Job? = null
 
     fun acquire(): Int = refCount.incrementAndGet().also {
         cancelIdleCheck()
-        Log.d(TAG, "acquire $id (refs=$it)")
+        runCatching { Log.d(TAG, "acquire $id (refs=$it)") }
     }
 
     fun release(): Int = refCount.decrementAndGet().also {
-        Log.d(TAG, "release $id (refs=$it)")
+        runCatching { Log.d(TAG, "release $id (refs=$it)") }
         if (it <= 0) scheduleIdleCheck()
     }
 
@@ -194,8 +210,8 @@ class ConversationSession(
     private fun scheduleIdleCheck() {
         idleCheckJob?.cancel()
         idleCheckJob = scope.launch {
-            delay(IDLE_TIMEOUT_MS)
-            if (refCount.get() <= 0 && !isGenerating) {
+            delay(idleTimeoutMs)
+            if (!isInUse) {
                 onIdle(id)
             }
         }

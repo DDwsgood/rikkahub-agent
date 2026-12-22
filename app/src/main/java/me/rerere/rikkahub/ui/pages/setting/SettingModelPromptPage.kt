@@ -63,7 +63,7 @@ internal fun PromptSettingsPage(settings: Settings, vm: SettingVM, contentPaddin
         item {
             PromptSettingItem(
                 title = stringResource(R.string.setting_model_page_prompt_title),
-                promptDescription = stringResource(R.string.setting_model_page_suggestion_prompt_vars),
+                promptDescription = stringResource(R.string.setting_model_page_title_prompt_vars),
                 promptValue = settings.titlePrompt,
                 onPromptChange = { prompt -> vm.updateSettings { it.copy(titlePrompt = prompt) } },
                 onResetPrompt = { vm.updateSettings { it.copy(titlePrompt = DEFAULT_TITLE_PROMPT) } },

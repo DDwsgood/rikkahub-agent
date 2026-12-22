@@ -28,6 +28,7 @@ internal val NON_CODEMODE_EXACT_TOOLS: Set<String> = setOf(
     // Bot task orchestration & worker lifecycle tools
     "task_dispatch",
     "task_list",
+    "task_wait",
     "task_inspect",
     "task_steer",
     "task_answer",

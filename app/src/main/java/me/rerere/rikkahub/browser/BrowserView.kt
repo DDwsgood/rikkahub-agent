@@ -8,8 +8,10 @@ import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +29,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import me.rerere.rikkahub.BuildConfig
+import me.rerere.rikkahub.skills.js.SKILL_WEBVIEW_ASSET_PATH
+import me.rerere.rikkahub.skills.js.SkillWebviewAssetTarget
+import java.io.ByteArrayInputStream
 import java.io.File
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
@@ -63,6 +68,7 @@ fun BrowserView(
     onNavigate: (String) -> Unit,
     initialUrl: String,
     conversationId: Uuid?,
+    skillAsset: SkillWebviewAssetTarget? = null,
 ) {
     Scaffold(
         topBar = {
@@ -100,6 +106,7 @@ fun BrowserView(
                         .fillMaxWidth()
                         .weight(1f),
                     initialUrl = initialUrl,
+                    skillAsset = skillAsset,
                     onWebViewReady = onWebViewReady,
                     onUrlChange = onUrlChange,
                     onTitleChange = onTitleChange,
@@ -125,6 +132,7 @@ fun BrowserView(
 private fun WebViewHost(
     modifier: Modifier = Modifier,
     initialUrl: String,
+    skillAsset: SkillWebviewAssetTarget?,
     onWebViewReady: (WebView) -> Unit,
     onUrlChange: (String) -> Unit,
     onTitleChange: (String) -> Unit,
@@ -133,6 +141,20 @@ private fun WebViewHost(
     onCanGoForwardChange: (Boolean) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val assetLoader = remember(initialUrl, skillAsset) {
+        skillAsset?.let { target ->
+            WebViewAssetLoader.Builder()
+                .setDomain(target.originHost)
+                .addPathHandler(
+                    SKILL_WEBVIEW_ASSET_PATH,
+                    WebViewAssetLoader.InternalStoragePathHandler(
+                        ctx.applicationContext ?: ctx,
+                        target.skillRoot,
+                    ),
+                )
+                .build()
+        }
+    }
     // Construct the WebView ONCE — `remember` survives recomp + (with key=Unit) survives
     // configuration changes (the Activity declares `configChanges` so the system never
     // recreates us). Recreating per-recomp would reset history, scroll, and JS state.
@@ -168,6 +190,26 @@ private fun WebViewHost(
             File(ctx.filesDir, "browser-profile").apply { if (!exists()) mkdirs() }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? {
+                    val requestUrl = request?.url ?: return super.shouldInterceptRequest(view, request)
+                    if (requestUrl.scheme?.equals("file", ignoreCase = true) == true) {
+                        return blockedBrowserResourceResponse()
+                    }
+                    if (assetLoader != null) {
+                        assetLoader.shouldInterceptRequest(requestUrl)?.let { return it }
+                        val host = requestUrl.host?.lowercase().orEmpty()
+                        if (host == "appassets.androidplatform.net" ||
+                            host.endsWith(".appassets.androidplatform.net")
+                        ) {
+                            return blockedBrowserResourceResponse()
+                        }
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?,
@@ -188,20 +230,23 @@ private fun WebViewHost(
                     //   adb logcat -s RikkaWebView
                     // Dumps body innerText length + first 100 chars + meta viewport so
                     // you can tell at a glance whether the DOM is populated (render bug)
-                    // or empty (load bug) without needing chrome://inspect.
-                    view?.evaluateJavascript(
-                        """
-                        JSON.stringify({
-                          rs: document.readyState,
-                          docLen: (document.documentElement ? document.documentElement.outerHTML.length : 0),
-                          bodyLen: (document.body ? document.body.innerText.length : 0),
-                          children: (document.body ? document.body.children.length : 0),
-                          firstText: (document.body ? document.body.innerText.slice(0, 100) : ''),
-                          viewport: (function(){var m=document.querySelector('meta[name=viewport]');return m?m.content:'';})()
-                        })
-                        """.trimIndent(),
-                    ) { json ->
-                        Log.d("RikkaWebView", "onPageFinished $url -> $json")
+                    // or empty (load bug) without needing chrome://inspect. Debug builds only:
+                    // release logcat must never contain page text/titles from private sessions.
+                    if (BuildConfig.DEBUG) {
+                        view?.evaluateJavascript(
+                            """
+                            JSON.stringify({
+                              rs: document.readyState,
+                              docLen: (document.documentElement ? document.documentElement.outerHTML.length : 0),
+                              bodyLen: (document.body ? document.body.innerText.length : 0),
+                              children: (document.body ? document.body.children.length : 0),
+                              firstText: (document.body ? document.body.innerText.slice(0, 100) : ''),
+                              viewport: (function(){var m=document.querySelector('meta[name=viewport]');return m?m.content:'';})()
+                            })
+                            """.trimIndent(),
+                        ) { json ->
+                            Log.d("RikkaWebView", "onPageFinished $url -> $json")
+                        }
                     }
                 }
 
@@ -212,9 +257,14 @@ private fun WebViewHost(
                 ) {
                     super.onReceivedError(view, request, error)
                     val isMainFrame = request?.isForMainFrame == true
+                    val urlForLog = if (BuildConfig.DEBUG) {
+                        request?.url?.toString()
+                    } else {
+                        request?.url?.host
+                    }
                     Log.w(
                         "RikkaWebView",
-                        "onReceivedError mainFrame=$isMainFrame url=${request?.url} code=${error?.errorCode} desc=${error?.description}",
+                        "onReceivedError mainFrame=$isMainFrame url=$urlForLog code=${error?.errorCode} desc=${error?.description}",
                     )
                 }
             }
@@ -227,8 +277,9 @@ private fun WebViewHost(
                 }
                 override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
                     // Surface page-side console.log / console.error to logcat so the user
-                    // can debug white pages from a terminal without DevTools.
-                    if (message != null) {
+                    // can debug white pages from a terminal without DevTools. Gate page
+                    // content behind DEBUG so release logcat never records private page data.
+                    if (message != null && BuildConfig.DEBUG) {
                         val priority = when (message.messageLevel()) {
                             ConsoleMessage.MessageLevel.ERROR -> Log.ERROR
                             ConsoleMessage.MessageLevel.WARNING -> Log.WARN
@@ -255,3 +306,12 @@ private fun WebViewHost(
         factory = { webView },
     )
 }
+
+private fun blockedBrowserResourceResponse(): WebResourceResponse = WebResourceResponse(
+    "text/plain",
+    "utf-8",
+    403,
+    "Forbidden",
+    emptyMap(),
+    ByteArrayInputStream(ByteArray(0)),
+)

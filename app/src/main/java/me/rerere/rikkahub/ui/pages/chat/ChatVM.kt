@@ -1,13 +1,9 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
-import android.content.Context
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -36,12 +32,12 @@ import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.datastore.getCurrentChatModel
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
+import me.rerere.rikkahub.ui.pages.setting.bot.withMainBotModel
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.NodeFavoriteTarget
@@ -158,14 +154,14 @@ class ChatVM(
     val settings: StateFlow<Settings> =
         settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
 
-    // 网络搜索(每个助手独立)
+    // Main Bot web search toggle (pinned to DEFAULT_ASSISTANT_ID)
     val enableWebSearch = settings.map {
-        it.getCurrentAssistant().enableWebSearch
+        it.mainBotAssistant().enableWebSearch
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    // 当前模型
+    // 当前模型 (Main Bot pinned model)
     val currentChatModel = settings.map { settings ->
-        settings.getCurrentChatModel()
+        settings.mainBotChatModel()
     }.stateIn(viewModelScope, SharingStarted.Lazily, null)
 
     // 错误状态
@@ -195,31 +191,22 @@ class ChatVM(
     // 更新设置（事务式读改写，避免旧快照覆盖并发修改）
     fun updateSettings(transform: (Settings) -> Settings): Job {
         return viewModelScope.launch {
-            settingsStore.update { oldSettings ->
-                val newSettings = transform(oldSettings)
-                // 检查用户头像是否有变化，如果有则删除旧头像
-                checkUserAvatarDelete(oldSettings, newSettings)
-                newSettings
-            }
+            me.rerere.rikkahub.ui.pages.setting.bot.performUserAvatarUpdate(
+                settingsStore = settingsStore,
+                deleteAssetUrls = { urls -> filesManager.deleteChatFiles(urls.map { it.toUri() }) },
+                transform = transform,
+            )
         }
     }
 
-    // 检查用户头像删除
-    private fun checkUserAvatarDelete(oldSettings: Settings, newSettings: Settings) {
-        val oldAvatar = oldSettings.displaySetting.userAvatar
-        val newAvatar = newSettings.displaySetting.userAvatar
-
-        if (oldAvatar is Avatar.Image && oldAvatar != newAvatar) {
-            filesManager.deleteChatFiles(listOf(oldAvatar.url.toUri()))
-        }
-    }
-
-    // 设置聊天模型
-    fun setChatModel(assistant: Assistant, model: Model) {
+    // 设置聊天模型: writes both the Main Bot assistant row and the legacy chatModelId mirror
+    fun setChatModel(model: Model) {
         viewModelScope.launch {
-            settingsStore.updateAssistantModel(assistant.id, model.id)
+            settingsStore.update { latest -> latest.withMainBotModel(model.id) }
         }
     }
+
+    fun setChatModel(assistant: Assistant, model: Model) = setChatModel(model)
 
     // Update checker
     val updateState = settingsStore.settingsFlow
@@ -357,30 +344,6 @@ class ChatVM(
     fun updatePinnedStatus(conversation: Conversation) {
         viewModelScope.launch {
             conversationRepo.togglePinStatus(conversation.id)
-        }
-    }
-
-    fun moveConversationToAssistant(conversation: Conversation, targetAssistantId: Uuid) {
-        viewModelScope.launch {
-            val conversationFull = conversationRepo.getConversationById(conversation.id) ?: return@launch
-            // Folders are per-assistant groupings; after switching assistant the old folder is
-            // not visible under the new one, so clear the assignment to avoid losing the chat.
-            val updatedConversation = conversationFull.copy(
-                assistantId = targetAssistantId,
-                folderId = null,
-            )
-            // Drop any "Allow for this chat" grants the user gave the previous assistant.
-            // The grants apply to a tool surface the new assistant may use very differently
-            // (different prompt, different tool list), and the user authorised them under
-            // the old persona's behaviour, not this one's. Persistent "Always Allow" grants
-            // stay (they were granted globally) but ChatScope is reset.
-            me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(conversation.id)
-            if (conversation.id == _conversationId) {
-                chatService.saveConversation(_conversationId, updatedConversation)
-                settingsStore.updateAssistant(targetAssistantId)
-            } else {
-                conversationRepo.updateConversation(updatedConversation)
-            }
         }
     }
 

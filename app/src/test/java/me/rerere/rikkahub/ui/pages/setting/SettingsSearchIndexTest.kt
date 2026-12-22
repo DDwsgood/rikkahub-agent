@@ -35,6 +35,15 @@ class SettingsSearchIndexTest {
     }
 
     @Test
+    fun `index excludes retired settings routes`() {
+        val routes = settingsSearchIndex(developerMode = true).map { it.route }
+        assertFalse(routes.contains(Screen.SettingTermux))
+        assertFalse(routes.contains(Screen.SettingPreferencesTheme))
+        assertTrue(routes.contains(Screen.SettingBotMemory))
+        assertTrue(routes.contains(Screen.SettingBotAdvanced()))
+    }
+
+    @Test
     fun `developer row only present when the flag is set`() {
         val withoutDeveloper = settingsSearchIndex(developerMode = false)
         val withDeveloper = settingsSearchIndex(developerMode = true)

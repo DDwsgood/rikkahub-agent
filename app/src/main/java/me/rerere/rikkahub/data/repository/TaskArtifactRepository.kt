@@ -1,26 +1,37 @@
 package me.rerere.rikkahub.data.repository
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.File
 import kotlin.uuid.Uuid
 
 class TaskArtifactRepository(
     private val dao: TaskArtifactDao,
     private val managedArtifactsRoot: File? = null,
+    private val messageFtsManager: MessageFtsManager? = null,
 ) {
     suspend fun save(artifact: TaskArtifact) {
         dao.upsert(artifact.toEntity())
+        messageFtsManager?.indexTaskArtifacts(artifact.taskConversationId.toString())
     }
+
 
     suspend fun saveAll(artifacts: List<TaskArtifact>) {
         if (artifacts.isEmpty()) return
         dao.upsertAll(artifacts.map { it.toEntity() })
+        artifacts.map { it.taskConversationId.toString() }.distinct().forEach { taskId ->
+            messageFtsManager?.indexTaskArtifacts(taskId)
+        }
     }
 
     suspend fun getById(id: String): TaskArtifact? =
@@ -35,18 +46,38 @@ class TaskArtifactRepository(
     fun observeForTask(taskConversationId: Uuid): Flow<List<TaskArtifact>> =
         dao.observeForTask(taskConversationId.toString()).map { list -> list.map { it.toModel() } }
 
-    fun observeRecent(limit: Int = 40): Flow<List<TaskArtifact>> =
-        dao.observeRecent(limit).map { list -> list.map { it.toModel() } }
-
     /** Lightweight recent list omitting large HTML/text `content` blobs. */
     fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifact>> =
         dao.observeRecentMeta(limit).map { list -> list.map { it.toModel() } }
 
-    suspend fun deleteForTask(taskConversationId: Uuid) {
+    /** Deletes only the artifact rows (safe inside an enclosing Room transaction). */
+    suspend fun deleteRowsForTask(taskConversationId: Uuid) {
         dao.deleteForTask(taskConversationId.toString())
-        managedArtifactsRoot?.let { root ->
-            runCatching { File(root, taskConversationId.toString()).deleteRecursively() }
+    }
+
+    /**
+     * Deletes staged artifact files for a task without following symlinks. Kept separate from
+     * [deleteRowsForTask] so callers can commit the DB delete before touching the filesystem.
+     */
+    suspend fun deleteStagedFilesForTask(taskConversationId: Uuid) = withContext(Dispatchers.IO) {
+        val root = managedArtifactsRoot ?: return@withContext
+        val rootPath = root.toPath()
+        val target = File(root, taskConversationId.toString())
+        val targetPath = target.toPath()
+        // Guard against a malformed caller id escaping the managed artifacts directory.
+        if (targetPath.normalize().parent?.normalize() != rootPath.normalize()) {
+            Logging.log(TAG, "Refusing to delete artifact directory outside root: $target")
+            return@withContext
         }
+        if (!WorkspaceSafeFiles.deleteRecursivelyNoFollow(target)) {
+            Logging.log(TAG, "Failed to delete staged artifact directory: $target")
+        }
+    }
+
+    suspend fun deleteForTask(taskConversationId: Uuid) {
+        deleteRowsForTask(taskConversationId)
+        deleteStagedFilesForTask(taskConversationId)
+        messageFtsManager?.indexTaskArtifacts(taskConversationId.toString())
     }
 
     private fun TaskArtifact.toEntity(): TaskArtifactEntity = TaskArtifactEntity(
@@ -84,4 +115,8 @@ class TaskArtifactRepository(
         mimeType = mimeType,
         createdAtMs = createdAtMs,
     )
+
+    companion object {
+        private const val TAG = "TaskArtifactRepository"
+    }
 }

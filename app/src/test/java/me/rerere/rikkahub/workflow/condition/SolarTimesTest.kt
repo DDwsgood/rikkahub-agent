@@ -84,6 +84,16 @@ class SolarTimesTest {
         )
     }
 
+    @Test fun `sydney day before DST starts keeps pre-DST sunrise time instead of crossing into next day`() {
+        // DST begins in Sydney on 2026-10-04. The 2026-10-03 sunrise must still use
+        // AEST (UTC+10), not the next local date's AEDT offset.
+        val date = LocalDate.of(2026, 10, 3)
+        val zone = ZoneId.of("Australia/Sydney")
+        val sunrise = SolarTimes.sunriseAt(date, lat = -33.8688, lng = 151.2093, zone)
+        assertNotNull(sunrise)
+        assertWithinMinutes(LocalTime.of(5, 30), sunrise!!, 5)
+    }
+
     private fun assertWithinMinutes(expected: LocalTime, actual: LocalTime, toleranceMin: Int) {
         val diff = kotlin.math.abs(expected.toSecondOfDay() - actual.toSecondOfDay()) / 60
         assertTrue(

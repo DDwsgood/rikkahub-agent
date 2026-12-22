@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.bot
 
-import me.rerere.rikkahub.data.model.AssistantMemory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,50 +7,6 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class BotPromptsTest {
-
-    @Test
-    fun `buildCategorizedMemoryPrompt returns empty string for empty list`() {
-        assertEquals("", BotPrompts.buildCategorizedMemoryPrompt(emptyList()))
-    }
-
-    @Test
-    fun `buildCategorizedMemoryPrompt groups into 4 categories with pinned first and IDs exposed`() {
-        val memories = listOf(
-            AssistantMemory(id = 10, content = "Weekly review every Sunday", category = "routines", pinned = false, updatedAtMs = 100L),
-            AssistantMemory(id = 2, content = "Prefers concise replies", category = "preferences", pinned = false, updatedAtMs = 500L),
-            AssistantMemory(id = 3, content = "Always answer in Chinese", category = "preferences", pinned = true, updatedAtMs = 100L),
-            AssistantMemory(id = 7, content = "Chose Room v32 dual-path migration", category = "decisions", pinned = true, updatedAtMs = 200L),
-            AssistantMemory(id = 5, content = "Building RikkaHub Bot", category = "projects", pinned = false, updatedAtMs = 300L),
-            AssistantMemory(id = 9, content = "Unknown category falls back", category = "legacy_misc", pinned = false, updatedAtMs = 50L),
-        )
-
-        val prompt = BotPrompts.buildCategorizedMemoryPrompt(memories)
-
-        assertTrue(prompt.startsWith("<bot_notes>"))
-        assertTrue(prompt.endsWith("</bot_notes>"))
-
-        val prefIdx = prompt.indexOf("### preferences")
-        val projIdx = prompt.indexOf("### projects")
-        val routIdx = prompt.indexOf("### routines")
-        val decIdx = prompt.indexOf("### decisions")
-        assertTrue(prefIdx > 0)
-        assertTrue(prefIdx < projIdx)
-        assertTrue(projIdx < routIdx)
-        assertTrue(routIdx < decIdx)
-
-        // Pinned entry must precede unpinned entries even with older updatedAtMs
-        val pinnedPrefIdx = prompt.indexOf("- [id=3] [pinned] Always answer in Chinese")
-        val unpinnedPrefIdx = prompt.indexOf("- [id=2] Prefers concise replies")
-        val fallbackPrefIdx = prompt.indexOf("- [id=9] Unknown category falls back")
-        assertTrue(pinnedPrefIdx in prefIdx until projIdx)
-        assertTrue(pinnedPrefIdx < unpinnedPrefIdx)
-        assertTrue(unpinnedPrefIdx < fallbackPrefIdx)
-
-        // IDs exposed for all categories
-        assertTrue(prompt.contains("- [id=5] Building RikkaHub Bot"))
-        assertTrue(prompt.contains("- [id=10] Weekly review every Sunday"))
-        assertTrue(prompt.contains("- [id=7] [pinned] Chose Room v32 dual-path migration"))
-    }
 
     @Test
     fun `buildMainBotStablePrompt covers orchestrator rules and stays byte-identical`() {

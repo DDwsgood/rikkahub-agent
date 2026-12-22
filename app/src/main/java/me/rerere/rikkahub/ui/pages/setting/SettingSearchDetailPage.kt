@@ -79,17 +79,18 @@ fun SettingSearchDetailPage(
     val nav = LocalNavController.current
 
     val service = settings.searchServices.find { it.id == serviceId } ?: return
-    val serviceIndex = settings.searchServices.indexOf(service)
     var options by remember(service) { mutableStateOf(service) }
 
     fun save(updated: SearchServiceOptions) {
         options = updated
+        // Match by stable id rather than a captured list index: reordering services
+        // concurrently would otherwise overwrite the wrong entry.
         vm.updateSettings { latest ->
-            val newServices = latest.searchServices.toMutableList()
-            if (serviceIndex in newServices.indices) {
-                newServices[serviceIndex] = updated
-            }
-            latest.copy(searchServices = newServices)
+            latest.copy(
+                searchServices = latest.searchServices.map { current ->
+                    if (current.id == updated.id) updated else current
+                }
+            )
         }
     }
 
@@ -107,11 +108,9 @@ fun SettingSearchDetailPage(
                         IconButton(
                             onClick = {
                                 vm.updateSettings { latest ->
-                                    val newServices = latest.searchServices.toMutableList()
-                                    if (serviceIndex in newServices.indices) {
-                                        newServices.removeAt(serviceIndex)
-                                    }
-                                    latest.copy(searchServices = newServices)
+                                    latest.copy(
+                                        searchServices = latest.searchServices.filterNot { it.id == serviceId }
+                                    )
                                 }
                                 nav.popBackStack()
                             }

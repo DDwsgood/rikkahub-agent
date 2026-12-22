@@ -68,6 +68,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import me.rerere.workspace.WorkspaceShellStatus
@@ -186,8 +187,12 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
         ChatPermissionMode.FULL_ACCESS -> stringResource(R.string.bot_trust_mode_full_access)
     }
 
-    // Reflect actual PRoot sandbox readiness instead of onboarding-dismissed flag.
-    val hasReadyWorkspace = workspaces.any { it.shellStatus == WorkspaceShellStatus.READY.name }
+    // Reflect readiness of the workspace actually bound to the Main Bot, not any stale extras.
+    val mainBotWorkspaceId = settings.mainBotAssistant().workspaceId?.toString()
+    val hasReadyWorkspace = mainBotWorkspaceId != null &&
+        workspaces.any {
+            it.id == mainBotWorkspaceId && it.shellStatus == WorkspaceShellStatus.READY.name
+        }
 
     Scaffold(
         topBar = {
@@ -257,6 +262,7 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                             CapabilityPack.WORKSPACE -> {
                                                 val (statusText, statusType) = when {
                                                     hasReadyWorkspace -> stringResource(R.string.setting_cap_ws_ready) to TagType.SUCCESS
+                                                    mainBotWorkspaceId != null -> stringResource(R.string.setting_cap_ws_not_ready_bound) to TagType.WARNING
                                                     workspaces.isNotEmpty() -> stringResource(R.string.setting_cap_ws_count, workspaces.size) to TagType.INFO
                                                     else -> stringResource(R.string.setting_cap_ws_uninit) to TagType.WARNING
                                                 }
@@ -423,21 +429,6 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_trust_approvals_title)) },
                         supportingContent = {
                             Text(stringResource(R.string.setting_cap_trust_row_desc, trustModeLabel))
-                        },
-                        trailingContent = {
-                            Icon(
-                                imageVector = HugeIcons.ArrowRight01,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                    )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingTermux) },
-                        leadingContent = { Icon(HugeIcons.Console, null) },
-                        headlineContent = { Text(stringResource(R.string.setting_cap_termux_title)) },
-                        supportingContent = {
-                            Text(stringResource(R.string.setting_cap_termux_desc))
                         },
                         trailingContent = {
                             Icon(

@@ -24,9 +24,14 @@ import me.rerere.ai.core.Tool
  *    if any. `share_file` uses this to resolve `/workspace/...` paths via the correct
  *    proot rootfs. Null when the assistant has no bound workspace — workspace-source
  *    shares are refused with a structured error in that case.
- *  - [isHeadless]: true when the dispatch is happening from a system flow rather than the
- *    user typing in a chat. Sub-agents, cron jobs, workflows, and external-automation
- *    runs all set this to true so the recursion guard fires.
+ *  - [isHeadless]: true when the dispatch has no in-app chat UI (browser-headless routing:
+ *    Telegram turns, background Task sessions, cron jobs, workflows, sub-agents). It does
+ *    NOT imply the user is absent: Telegram and user-dispatched Task sessions still have an
+ *    approval channel.
+ *  - [isUnattended]: true only when no human approval channel exists (autonomous cron /
+ *    workflow / external-automation task runs and direct actions / sub-agents / skill tests /
+ *    memory curation). Stricter egress policies (MCP loopback/stdio restrictions) key off this
+ *    rather than [isHeadless]; Telegram and user-dispatched Task sessions remain interactive.
  *  - [modelCanSeeImages]: true iff the model handling this turn has image input in its
  *    modalities. `show_image` reads this so a text-only model is told plainly it cannot
  *    see the picture (and must OCR / file-process it) instead of being handed dimensions
@@ -47,6 +52,7 @@ data class ToolInvocationContext(
     val callerConversationId: String? = null,
     val callerWorkspaceId: String? = null,
     val isHeadless: Boolean = false,
+    val isUnattended: Boolean = false,
     val modelCanSeeImages: Boolean = true,
     val isTaskSession: Boolean = false,
     val allowBrowserInteract: Boolean = true,

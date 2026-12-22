@@ -17,8 +17,13 @@ import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.ImportedDatabaseReconciler
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.utils.JsonInstant
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import me.rerere.workspace.WorkspaceSafeFiles
 import java.nio.file.Files
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -26,95 +31,148 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
+/** Hard bounds applied while extracting a user-supplied backup archive. */
+data class BackupZipLimits(
+    val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    val maxEntryBytes: Long = DEFAULT_MAX_ENTRY_BYTES,
+    val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+    val maxSettingsBytes: Long = DEFAULT_MAX_SETTINGS_BYTES,
+) {
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 20_000
+        const val DEFAULT_MAX_ENTRY_BYTES = 128L * 1024 * 1024
+        const val DEFAULT_MAX_TOTAL_BYTES = 1024L * 1024 * 1024
+        const val DEFAULT_MAX_SETTINGS_BYTES = 2L * 1024 * 1024
+        val DEFAULT = BackupZipLimits()
+    }
+}
+
+/**
+ * Writes archive entries while enforcing the exact same bounds [BackupManager.stageBackupArchive]
+ * enforces on restore, so a created backup is always restorable by this app.
+ */
+internal class BackupArchiveWriter(
+    private val zip: ZipOutputStream,
+    private val limits: BackupZipLimits,
+) {
+    private val seenNames = mutableSetOf<String>()
+    private var entriesWritten = 0
+    private var totalBytes = 0L
+
+    val entryCount: Int get() = entriesWritten
+
+    fun writeBytes(name: String, bytes: ByteArray, maxEntryBytes: Long = limits.maxEntryBytes) {
+        ByteArrayInputStream(bytes).use { writeStream(name, it, maxEntryBytes) }
+    }
+
+    fun writeFile(name: String, file: File, maxEntryBytes: Long = limits.maxEntryBytes) {
+        file.inputStream().use { writeStream(name, it, maxEntryBytes) }
+    }
+
+    fun writeStream(name: String, input: InputStream, maxEntryBytes: Long = limits.maxEntryBytes) {
+        BackupManager.validateZipEntryName(name)
+        require(seenNames.add(name)) { "Duplicate backup entry: $name" }
+        entriesWritten++
+        require(entriesWritten <= limits.maxEntries) {
+            "Backup contains too many entries (limit ${limits.maxEntries})"
+        }
+        require(limits.maxTotalBytes - totalBytes > 0L) {
+            "Backup exceeds total size limit (${limits.maxTotalBytes} bytes)"
+        }
+        zip.putNextEntry(ZipEntry(name))
+        val buffer = ByteArray(16 * 1024)
+        var entryBytes = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            entryBytes += read
+            require(entryBytes <= maxEntryBytes) {
+                "Backup entry '$name' exceeds size limit ($maxEntryBytes bytes)"
+            }
+            require(totalBytes + entryBytes <= limits.maxTotalBytes) {
+                "Backup exceeds total size limit (${limits.maxTotalBytes} bytes)"
+            }
+            zip.write(buffer, 0, read)
+        }
+        totalBytes += entryBytes
+        zip.closeEntry()
+    }
+}
+
 /** Shared archive format and restore lifecycle for local, WebDAV and S3 backups. */
 class BackupManager(
     private val context: Context,
-    private val database: AppDatabase,
+    private val database: AppDatabase?,
     private val settingsStore: SettingsStore,
     private val json: Json,
 ) {
     private val restoreMutex = Mutex()
 
-    suspend fun createBackup(includeDatabase: Boolean, includeFiles: Boolean): File = withContext(Dispatchers.IO) {
+    suspend fun createBackup(
+        includeDatabase: Boolean,
+        includeFiles: Boolean,
+        includeSettings: Boolean,
+        limits: BackupZipLimits = BackupZipLimits.DEFAULT,
+    ): File = withContext(Dispatchers.IO) {
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
         val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
         val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
         try {
-            val settings = settingsStore.settingsFlowRaw.first()
+            require(includeDatabase || includeFiles || includeSettings) { "Select data to back up" }
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
-                zip.putNextEntry(ZipEntry("settings.json"))
-                zip.write(json.encodeToString(settings).toByteArray(Charsets.UTF_8))
-                zip.closeEntry()
+                val writer = BackupArchiveWriter(zip, limits)
+                if (includeSettings) {
+                    val settings = settingsStore.settingsFlowRaw.first()
+                    require(!settings.init) {
+                        "Settings are unavailable (DataStore read failed); cannot create a settings backup"
+                    }
+                    val encoded = json.encodeToString(settings).toByteArray(Charsets.UTF_8)
+                    writer.writeBytes("settings.json", encoded, limits.maxSettingsBytes)
+                }
                 if (includeDatabase) {
+                    val db = requireNotNull(database) { "Database is unavailable for backup" }
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
-                    DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
-                    addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                    DatabaseBackup.createSnapshot(db.openHelper.writableDatabase, snapshot)
+                    writer.writeFile(DatabaseBackup.ARCHIVE_DATABASE, snapshot)
                 }
                 if (includeFiles) {
-                    for (folder in BACKUP_FILE_FOLDERS) {
-                        val directory = File(context.filesDir, folder)
-                        val files = if (folder in RECURSIVE_BACKUP_FOLDERS) {
-                            directory.walkTopDown().asSequence()
-                        } else {
-                            directory.listFiles().orEmpty().asSequence()
-                        }
-                        for (file in files.filter { it.isFile }) {
-                            currentCoroutineContext().ensureActive()
-                            val relative = file.relativeTo(directory).invariantSeparatorsPath
-                            PendingRestore.resolveInside(directory, relative)
-                            addFile(zip, file, "$folder/$relative")
+                    for (name in backupAttachmentPaths(context.filesDir)) {
+                        currentCoroutineContext().ensureActive()
+                        WorkspaceSafeFiles.openInputStreamNoFollow(context.filesDir, name).use { input ->
+                            writer.writeStream(name, input)
                         }
                     }
                 }
+                require(writer.entryCount > 0) { "No selected data found to back up" }
             }
             archive
         } catch (e: Throwable) {
             archive.delete()
             throw e
         } finally {
-            staging.deleteRecursively()
+            WorkspaceSafeFiles.deleteRecursivelyNoFollow(staging)
         }
     }
 
-    suspend fun stageRestore(archive: File, includeDatabase: Boolean, includeFiles: Boolean) =
+    suspend fun stageRestore(
+        archive: File,
+        includeDatabase: Boolean,
+        includeFiles: Boolean,
+        includeSettings: Boolean,
+        limits: BackupZipLimits = BackupZipLimits.DEFAULT,
+    ) =
         withContext(Dispatchers.IO) {
             restoreMutex.withLock {
                 val restore = pendingRestore(context)
-                val staging = restore.createStagingDirectory()
-                try {
-                    val payload = File(staging, "payload")
-                    val stagedDatabase = File(payload, "database/${SQLiteConfiguration.DATABASE_NAME}")
-                    val stagedWal = File(stagedDatabase.path + "-wal")
-                    val seen = mutableSetOf<String>()
-                    var restoredEntries = 0
-                    ZipFile(archive).use { zip ->
-                        for (entry in zip.entries()) {
-                            currentCoroutineContext().ensureActive()
-                            if (entry.isDirectory) continue
-                            val target = when (entry.name) {
-                                "settings.json" -> File(staging, "settings.json")
-                                DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
-                                DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
-                                DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
-                                else -> if (includeFiles && isAttachment(entry.name)) {
-                                    PendingRestore.resolveInside(File(payload, "files"), entry.name)
-                                } else null
-                            } ?: continue
-                            require(seen.add(entry.name)) { "Duplicate backup entry: ${entry.name}" }
-                            check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
-                                "Cannot create backup staging directory"
-                            }
-                            zip.getInputStream(entry).use { input ->
-                                FileOutputStream(target).use { output ->
-                                    input.copyTo(output)
-                                    output.fd.sync()
-                                }
-                            }
-                            restoredEntries++
-                        }
-                    }
-                    require(restoredEntries > 0) { "No selected data found in the backup" }
-                    require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
+                stageBackupArchive(
+                    restore = restore,
+                    archive = archive,
+                    includeDatabase = includeDatabase,
+                    includeFiles = includeFiles,
+                    includeSettings = includeSettings,
+                    databaseName = SQLiteConfiguration.DATABASE_NAME,
+                    limits = limits,
+                ) { stagedDatabase, settingsFile ->
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // A backup exported from upstream RikkaHub lacks the fork-only tables and
@@ -122,14 +180,18 @@ class BackupManager(
                         // opens it so the import neither fails validation nor crashes on first launch.
                         ImportedDatabaseReconciler.reconcileDatabaseFile(stagedDatabase)
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
-                        val room = AppDatabaseFactory.create(context, stagedDatabase.absolutePath)
+                        // Staged validation runs inside the restore flow itself — it must not
+                        // wait on the live-database startup gate.
+                        val room = AppDatabaseFactory.create(
+                            context,
+                            stagedDatabase.absolutePath,
+                            awaitStartupGate = false,
+                        )
                         try {
-                            if (includeFiles) {
-                                DatabaseBackup.rebaseRestoredTaskArtifactPaths(
-                                    database = room.openHelper.writableDatabase,
-                                    filesDir = context.filesDir,
-                                )
-                            }
+                            DatabaseBackup.rebaseRestoredTaskArtifactPaths(
+                                database = room.openHelper.writableDatabase,
+                                filesDir = context.filesDir,
+                            )
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
                         } finally {
                             room.close()
@@ -137,52 +199,198 @@ class BackupManager(
                         DatabaseBackup.removeSidecars(stagedDatabase)
                     }
 
-                    val settingsFile = File(staging, "settings.json")
-                    if (settingsFile.exists()) {
-                        val settings = json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsFile.readText()))
-                        require(!settings.init) { "Backup contains uninitialized settings" }
-                        // Persist the migrated value once, including generated IDs, for restart/retry consistency.
-                        PendingRestore.writeDurably(settingsFile, json.encodeToString(settings))
-                    }
-                    currentCoroutineContext().ensureActive()
-                    restore.publish(staging)
-                } finally {
-                    staging.deleteRecursively()
+                    normalizeStagedSettings(settingsFile, json, limits)
                 }
             }
         }
 
-    private fun isAttachment(name: String): Boolean = isSupportedBackupAttachment(name)
-
-    private fun addFile(zip: ZipOutputStream, file: File, name: String) {
-        zip.putNextEntry(ZipEntry(name))
-        file.inputStream().use { it.copyTo(zip) }
-        zip.closeEntry()
-    }
-
     companion object {
-        internal val BACKUP_FILE_FOLDERS = listOf(
-            FileFolders.UPLOAD,
-            FileFolders.SKILLS,
-            FileFolders.FONTS,
-            FileFolders.IMAGES,
-            FileFolders.TASK_ARTIFACTS,
-        )
+        /**
+         * Validates and normalizes the staged settings.json using the caller's zip limits
+         * (never a hardcoded default). Persists the migrated value once, including generated
+         * IDs, so restart/retry is deterministic.
+         */
+        internal suspend fun normalizeStagedSettings(
+            settingsFile: File,
+            json: Json,
+            limits: BackupZipLimits,
+        ) {
+            if (!settingsFile.exists()) return
+            require(settingsFile.length() <= limits.maxSettingsBytes) {
+                "Backup settings.json exceeds size limit"
+            }
+            val settings = SettingsStore.parseValidatedRestoreSettings(
+                json = json,
+                settingsJson = SettingsJsonMigrator.migrate(settingsFile.readText()),
+            )
+            // Re-encode with the canonical encoder so the normalized file always carries the
+            // full field set and a serialized `init=false` marker.
+            PendingRestore.writeDurably(settingsFile, JsonInstant.encodeToString(settings))
+        }
 
-        internal val RECURSIVE_BACKUP_FOLDERS = setOf(
-            FileFolders.SKILLS,
-            FileFolders.TASK_ARTIFACTS,
+        /**
+         * Extracts selected archive entries into a fresh staging directory, enforces archive
+         * safety bounds, invokes [onStaged] for format-specific validation/normalization, and
+         * publishes only after success. Any failure removes the staging directory and leaves
+         * any existing live data/pending restore untouched.
+         */
+        internal suspend fun stageBackupArchive(
+            restore: PendingRestore,
+            archive: File,
+            includeDatabase: Boolean,
+            includeFiles: Boolean,
+            includeSettings: Boolean,
+            databaseName: String,
+            limits: BackupZipLimits = BackupZipLimits.DEFAULT,
+            onStaged: suspend (stagedDatabase: File, settingsFile: File) -> Unit = { _, _ -> },
+        ) {
+            val staging = restore.createStagingDirectory()
+            try {
+                val payload = File(staging, "payload")
+                val stagedDatabase = File(payload, "database/$databaseName")
+                val stagedWal = File(stagedDatabase.path + "-wal")
+                val settingsFile = File(staging, "settings.json")
+                val seen = mutableSetOf<String>()
+                var restoredEntries = 0
+                var totalBytes = 0L
+                var entryCount = 0
+                ZipFile(archive).use { zip ->
+                    for (entry in zip.entries()) {
+                        currentCoroutineContext().ensureActive()
+                        entryCount++
+                        require(entryCount <= limits.maxEntries) {
+                            "Backup archive contains too many entries (limit ${limits.maxEntries})"
+                        }
+                        validateZipEntryName(entry.name)
+                        if (entry.isDirectory) continue
+                        val target = when (entry.name) {
+                            "settings.json" -> if (includeSettings) settingsFile else null
+                            DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
+                            DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
+                            DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
+                            else -> if (includeFiles && isSupportedBackupAttachment(entry.name)) {
+                                PendingRestore.resolveInside(File(payload, "files"), entry.name)
+                            } else null
+                        } ?: continue
+                        require(seen.add(entry.name)) { "Duplicate backup entry: ${entry.name}" }
+                        val entryLimit = if (target == settingsFile) {
+                            limits.maxSettingsBytes
+                        } else {
+                            limits.maxEntryBytes
+                        }
+                        val remainingTotal = limits.maxTotalBytes - totalBytes
+                        require(remainingTotal > 0L) {
+                            "Backup archive exceeds total extracted size limit (${limits.maxTotalBytes} bytes)"
+                        }
+                        val maxForEntry = minOf(entryLimit, remainingTotal)
+                        require(entry.size < 0L || entry.size <= maxForEntry) {
+                            "Backup entry '${entry.name}' exceeds size limit ($maxForEntry bytes)"
+                        }
+                        check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
+                            "Cannot create backup staging directory"
+                        }
+                        val copied = zip.getInputStream(entry).use { input ->
+                            FileOutputStream(target).use { output ->
+                                val bytes = copyWithLimit(input, output, entry.name, maxForEntry)
+                                output.fd.sync()
+                                bytes
+                            }
+                        }
+                        totalBytes += copied
+                        require(totalBytes <= limits.maxTotalBytes) {
+                            "Backup archive exceeds total extracted size limit (${limits.maxTotalBytes} bytes)"
+                        }
+                        restoredEntries++
+                    }
+                }
+                require(restoredEntries > 0) { "No selected data found in the backup" }
+                require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
+                onStaged(stagedDatabase, settingsFile)
+                currentCoroutineContext().ensureActive()
+                restore.publish(staging)
+            } finally {
+                WorkspaceSafeFiles.deleteRecursivelyNoFollow(staging)
+            }
+        }
+
+        private fun copyWithLimit(
+            input: InputStream,
+            output: OutputStream,
+            entryName: String,
+            maxBytes: Long,
+        ): Long {
+            val buffer = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                require(total <= maxBytes) {
+                    "Backup entry '$entryName' exceeds size limit ($maxBytes bytes)"
+                }
+                output.write(buffer, 0, read)
+            }
+            return total
+        }
+
+        internal fun validateZipEntryName(name: String) {
+            require(
+                name.isNotEmpty() &&
+                    '\u0000' !in name &&
+                    '\\' !in name &&
+                    !name.startsWith('/')
+            ) { "Invalid backup entry path: $name" }
+            val withoutTrailingSlash = if (name.endsWith('/')) name.dropLast(1) else name
+            val segments = withoutTrailingSlash.split('/')
+            require(withoutTrailingSlash.isNotEmpty() && segments.none { it.isEmpty() || it == "." || it == ".." }) {
+                "Invalid backup entry path: $name"
+            }
+        }
+
+        private val flatFolders = setOf(FileFolders.UPLOAD, FileFolders.FONTS, FileFolders.IMAGES)
+        private val trees = setOf(FileFolders.SKILLS, FileFolders.TASK_ARTIFACTS, "workspace", "chat_drafts")
+        private val botStores = setOf(
+            "datastore/core_memory.preferences_pb",
+            "datastore/workflow_timecron_slot_checkpoints.preferences_pb",
         )
+        private val workspaceRoot = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
 
         internal fun isSupportedBackupAttachment(name: String): Boolean {
-            val folder = name.substringBefore('/')
-            if (folder !in BACKUP_FILE_FOLDERS || '/' !in name) return false
-            val relative = name.substringAfter('/')
-            require(relative.isNotBlank()) { "Invalid backup attachment: $name" }
-            require(folder in RECURSIVE_BACKUP_FOLDERS || '/' !in relative) {
-                "Invalid backup attachment: $name"
+            if (name in botStores) return true
+            val parts = name.split('/')
+            if (parts.size < 2 || '\\' in name || '\u0000' in name || name != name.trim() ||
+                parts.any { it.isBlank() || it == "." || it == ".." }) return false
+            return when (parts.first()) {
+                in flatFolders -> parts.size == 2
+                in trees -> true
+                "workspaces" -> parts.size >= 4 && workspaceRoot.matches(parts[1]) && parts[2] == "files"
+                else -> false
             }
-            return true
+        }
+
+        // Descend only into user-owned trees. In particular, never enumerate a Linux rootfs,
+        // caches or arbitrary DataStores, even when a workspace contains symbolic links.
+        internal fun backupAttachmentPaths(root: File): Sequence<String> = sequence {
+            val pending = ArrayDeque<String>()
+            pending.add("")
+            while (pending.isNotEmpty()) {
+                val dir = pending.removeFirst()
+                for (entry in WorkspaceSafeFiles.listDirNoFollow(root, dir)) {
+                    if (entry.isSymbolicLink) continue
+                    val path = if (dir.isEmpty()) entry.name else "$dir/${entry.name}"
+                    if (entry.isRegularFile && isSupportedBackupAttachment(path)) yield(path)
+                    if (!entry.isDirectory) continue
+                    val parts = path.split('/')
+                    val descend = when (parts.first()) {
+                        in flatFolders, "datastore" -> parts.size == 1
+                        in trees -> true
+                        "workspaces" -> parts.size == 1 || (workspaceRoot.matches(parts[1]) &&
+                            (parts.size == 2 || parts[2] == "files"))
+                        else -> false
+                    }
+                    if (descend) pending.addLast(path)
+                }
+            }
         }
 
         private fun pendingRestore(context: Context) = PendingRestore(
@@ -191,10 +399,25 @@ class BackupManager(
             filesDir = context.filesDir,
         )
 
-        /** Must finish before Koin, Room, SettingsStore or any background consumers are initialized. */
+        /** Cheap check used at Application startup to arm the non-blocking startup gate. */
+        fun hasPendingRestore(context: Context): Boolean = pendingRestore(context).hasPending()
+
+        /** Background startup maintenance: purge abandoned staging and stale failed-restore dirs. */
+        fun cleanupAbandonedRestoreArtifacts(context: Context) {
+            pendingRestore(context).cleanupAbandoned()
+        }
+
+        /**
+         * Applies a staged restore. Must finish before Room/SettingsStore consumers read live
+         * data; RikkaHubApp runs this on a background coroutine and holds AppStartupGate
+         * until it completes so the main thread never blocks.
+         */
         suspend fun applyPendingRestore(context: Context, json: Json): Boolean = withContext(Dispatchers.IO) {
             pendingRestore(context).apply { settingsJson ->
-                SettingsStore.restoreBeforeInitialization(context, json.decodeFromString<Settings>(settingsJson))
+                SettingsStore.restoreBeforeInitialization(
+                    context,
+                    SettingsStore.parseValidatedRestoreSettings(json, settingsJson),
+                )
             }
         }
     }

@@ -21,10 +21,14 @@ class McpAlwaysAllowExclusionTest {
         assertFalse(ToolApprovalDefaults.allowsAlwaysAllow("mcp_update"))
     }
 
-    @Test fun `other side-effecting MCP tools allow always-allow`() {
+    @Test fun `mcp_set_enabled and mcp_set_tool_approval reject always-allow scope`() {
+        assertFalse(ToolApprovalDefaults.allowsAlwaysAllow("mcp_set_enabled"))
+        assertFalse(ToolApprovalDefaults.allowsAlwaysAllow("mcp_set_tool_approval"))
+    }
+
+    @Test fun `mcp_delete still allows always-allow scope`() {
+        // Destructive, but not a standing privilege grant like add/update/set_enabled.
         assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("mcp_delete"))
-        assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("mcp_set_enabled"))
-        assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("mcp_set_tool_approval"))
     }
 
     @Test fun `read-only mcp tools not in NO_ALWAYS_ALLOW`() {
@@ -35,7 +39,10 @@ class McpAlwaysAllowExclusionTest {
     }
 
     @Test fun `unrelated tools allow always-allow`() {
-        assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("ssh_exec"))
+        // sdcard_read_file is a real approval-gated tool that still permits "Always Allow";
+        // ssh_exec was removed from the tool catalog and must not be used as a live example.
+        assertTrue(ToolApprovalDefaults.requiresApproval("sdcard_read_file"))
+        assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("sdcard_read_file"))
         assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("termux_run_command"))
         assertTrue(ToolApprovalDefaults.allowsAlwaysAllow("get_battery_status"))
     }

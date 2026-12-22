@@ -479,8 +479,8 @@ internal fun conversationGenerationJobFlow(
  * Resolves the Pending tool targeted by an approval request, rejecting stale/forged requests.
  * The pending tool is the source of truth for the approved tool name: when a caller supplies
  * [requestedToolName] (e.g. the Web route or UI card) it must match the actual pending tool.
- * Returns null when [toolCallId] is blank, no matching Pending tool exists on the selected
- * turn branch, or the supplied name does not match.
+ * Returns null unless a nonblank [toolCallId] identifies exactly one Pending tool on the
+ * selected branch and the supplied name, if present, matches it.
  */
 internal fun resolvePendingToolForApproval(
     conversation: Conversation,
@@ -492,7 +492,7 @@ internal fun resolvePendingToolForApproval(
         .asSequence()
         .flatMap { it.parts.asSequence() }
         .filterIsInstance<UIMessagePart.Tool>()
-        .firstOrNull { it.toolCallId == toolCallId && it.isPending }
+        .singleOrNull { it.toolCallId == toolCallId && it.isPending }
         ?: return null
     if (pendingTool.toolName.isBlank()) return null
     if (requestedToolName != null && requestedToolName != pendingTool.toolName) return null
@@ -528,18 +528,17 @@ internal fun applyPendingToolApproval(
         approved -> ToolApprovalState.Approved
         else -> ToolApprovalState.Denied(reason)
     }
+    // Providers can reuse call IDs across turns and alternative responses. Only mutate
+    // the exact pending part resolved above, and only in the selected message.
     val updatedNodes = conversation.messageNodes.map { node ->
-        node.copy(
-            messages = node.messages.map { msg ->
-                msg.copy(
-                    parts = msg.parts.map { part ->
-                        if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) {
-                            part.copy(approvalState = newApprovalState)
-                        } else part
-                    }
-                )
-            }
+        val message = node.currentMessage
+        if (message.parts.none { it === pendingTool }) return@map node
+        val updated = message.copy(
+            parts = message.parts.map { part ->
+                if (part === pendingTool) pendingTool.copy(approvalState = newApprovalState) else part
+            },
         )
+        node.copy(messages = node.messages.toMutableList().apply { this[node.selectIndex] = updated })
     }
     return PendingToolApprovalUpdate(
         updatedConversation = conversation.copy(messageNodes = updatedNodes),

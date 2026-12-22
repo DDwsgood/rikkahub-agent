@@ -56,10 +56,8 @@ object ModelInstall {
         val etag: String?,
         val lastModified: String?,
     ) {
-        fun ifRangeValue(): String? {
-            val strongEtag = etag?.takeIf { it.isNotBlank() && !it.startsWith("W/", ignoreCase = true) }
-            return strongEtag ?: lastModified?.takeIf { it.isNotBlank() }
-        }
+        val strongEtag: String? get() = etag?.takeIf { it.isNotBlank() && !it.startsWith("W/", ignoreCase = true) }
+        fun ifRangeValue(): String? = strongEtag ?: lastModified?.takeIf { it.isNotBlank() }
     }
 
     internal data class ContentRange(
@@ -237,12 +235,13 @@ object ModelInstall {
 
     internal fun parseContentRange(header: String?): ContentRange? {
         if (header.isNullOrBlank()) return null
-        val match = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""").find(header.trim()) ?: return null
+        val match = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+            .matchEntire(header.trim()) ?: return null
         val start = match.groupValues[1].toLongOrNull() ?: return null
         val end = match.groupValues[2].toLongOrNull() ?: return null
         val totalRaw = match.groupValues[3]
         val total = if (totalRaw == "*") null else totalRaw.toLongOrNull() ?: return null
-        if (end < start) return null
+        if (end < start || end == Long.MAX_VALUE) return null
         if (total != null && end >= total) return null
         return ContentRange(start, end, total)
     }
@@ -315,6 +314,7 @@ object ModelInstall {
                 val responseLastModified = response.header("Last-Modified")
                 val isResume = response.code == 206 && resumeFrom > 0
                 val total: Long?
+                val rangeEndExclusive: Long?
                 if (isResume) {
                     val contentRange = parseContentRange(response.header("Content-Range"))
                     if (contentRange == null || contentRange.start != resumeFrom) {
@@ -329,6 +329,17 @@ object ModelInstall {
                         )))
                         return@flow
                     }
+                    // A server may return 206 despite an If-Range mismatch. Do not splice
+                    // a new representation onto bytes from the previous model.
+                    val strongEtag = partialMeta?.strongEtag
+                    if (strongEtag != null && responseEtag != null && strongEtag != responseEtag) {
+                        deletePartialFiles(partial)
+                        emit(Progress.Failed(IllegalStateException(
+                            "The model changed during download. Tap Install again to restart."
+                        )))
+                        return@flow
+                    }
+                    rangeEndExclusive = contentRange.end + 1
                     total = contentRange.total
                 } else {
                     if (response.code == 206) {
@@ -339,6 +350,7 @@ object ModelInstall {
                         )))
                         return@flow
                     }
+                    rangeEndExclusive = null
                     total = response.header("Content-Length")?.toLongOrNull()
                 }
                 emit(Progress.Started(total))
@@ -365,6 +377,7 @@ object ModelInstall {
                 val body = response.body
                 var sniffed = isResume
                 var bailed = false
+                var rangeExceeded = false
                 val out = if (isResume) {
                     java.io.FileOutputStream(partial, /* append = */ true)
                 } else {
@@ -378,6 +391,10 @@ object ModelInstall {
                             while (true) {
                                 val n = input.read(buf)
                                 if (n <= 0) break
+                                if (rangeEndExclusive != null && n > rangeEndExclusive - totalRead) {
+                                    rangeExceeded = true
+                                    break
+                                }
                                 if (!sniffed) {
                                     sniffed = true
                                     if (looksLikeHtml(buf, n)) {
@@ -395,6 +412,13 @@ object ModelInstall {
                     null
                 } catch (e: java.io.IOException) {
                     e
+                }
+                if (rangeExceeded) {
+                    deletePartialFiles(partial)
+                    emit(Progress.Failed(java.io.IOException(
+                        "Server sent more bytes than its Content-Range permits. Tap Install again to restart."
+                    )))
+                    return@flow
                 }
                 if (ioFailure != null) {
                     Log.w(TAG, "Download read interrupted: ${ioFailure::class.simpleName}: ${ioFailure.message}")
@@ -415,10 +439,11 @@ object ModelInstall {
                     return@flow
                 }
 
-                if (total != null && totalRead != total) {
-                    Log.w(TAG, "Download size mismatch: got $totalRead of $total bytes for $normalized")
+                val expectedBytes = total ?: rangeEndExclusive
+                if (expectedBytes != null && totalRead != expectedBytes) {
+                    Log.w(TAG, "Download size mismatch: got $totalRead of $expectedBytes bytes for $normalized")
                     emit(Progress.Failed(java.io.IOException(
-                        "Download incomplete: received $totalRead of $total bytes. " +
+                        "Download incomplete: received $totalRead of $expectedBytes bytes. " +
                             "Tap Install again to resume from where it stopped."
                     )))
                     return@flow

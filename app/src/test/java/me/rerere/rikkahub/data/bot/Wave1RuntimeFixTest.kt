@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -312,19 +314,19 @@ class Wave1RuntimeFixTest {
     fun `dispatch parentRunId is ledger id not parent conversation uuid`() = runBlocking {
         val repo = TaskSessionRepository(TestTaskSessionDao())
         val agentRunDao = FakeAgentRunDao()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
+        withTimeout(5_000L) {
             val engine = newEngine(
                 repo,
                 TaskEscalationCoordinator(repo),
                 settings = MutableStateFlow(taskSettings()),
-                scope = scope,
+                scope = this,
                 agentRunDao = agentRunDao,
                 insertConversation = {},
             )
+            engine.useSuccessfulTaskTurn()
             val outcome = engine.dispatch(
                 MAIN_BOT_CONVERSATION_ID,
-                TaskDispatchRequest(title = "Parent Run", task = "do work"),
+                TaskDispatchRequest(title = "Parent Run", task = "do work", notifyParentOnFinish = false),
             )
             assertTrue(outcome is DispatchOutcome.Dispatched)
             val ledger = agentRunDao.snapshot().single()
@@ -336,21 +338,29 @@ class Wave1RuntimeFixTest {
             repo.upsert(sampleTask(parentId).copy(agentRunId = "run-parent-ledger"))
             val childOutcome = engine.dispatch(
                 parentId,
-                TaskDispatchRequest(title = "Child Run", task = "do nested work"),
+                TaskDispatchRequest(title = "Child Run", task = "do nested work", notifyParentOnFinish = false),
             )
             assertTrue(childOutcome is DispatchOutcome.Dispatched)
             val childLedger = agentRunDao.snapshot().first { it.id == (childOutcome as DispatchOutcome.Dispatched).session.agentRunId }
             assertEquals("run-parent-ledger", childLedger.parentRunId)
-        } finally {
-            scope.cancel()
+            coroutineContext.job.children.toList().joinAll()
+            assertEquals(0, engine.activeTaskCount())
+            assertEquals(listOf(AgentRunStatus.succeeded.name, AgentRunStatus.succeeded.name),
+                agentRunDao.snapshot().map { it.status })
+        }
+    }
+
+    private fun TaskSessionEngine.useSuccessfulTaskTurn() {
+        taskTurnExecutorForTest = { session ->
+            recordTaskReport(session.conversationId, TaskReportPayload(TaskSessionStatus.SUCCEEDED, "completed"))
+            SendMessageResult(success = true)
         }
     }
 
     @Test
     fun `dispatch pins task conversation to Main Bot despite legacy template assistant binding`() = runBlocking {
         val repo = TaskSessionRepository(TestTaskSessionDao())
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
+        withTimeout(5_000L) {
             val legacyId = Uuid.random()
             val legacyAssistant = Assistant(
                 id = legacyId,
@@ -379,14 +389,15 @@ class Wave1RuntimeFixTest {
             val engine = newEngine(
                 repo,
                 settings = MutableStateFlow(settings),
-                scope = scope,
+                scope = this,
                 insertConversation = { inserted += it },
                 getConversation = { id -> inserted.firstOrNull { it.id == id } },
             )
+            engine.useSuccessfulTaskTurn()
 
             val outcome = engine.dispatch(
                 MAIN_BOT_CONVERSATION_ID,
-                TaskDispatchRequest(title = "Pinned", task = "do work", templateName = "LegacyBound"),
+                TaskDispatchRequest(title = "Pinned", task = "do work", templateName = "LegacyBound", notifyParentOnFinish = false),
             )
             assertTrue(outcome is DispatchOutcome.Dispatched)
             val dispatched = outcome as DispatchOutcome.Dispatched
@@ -400,8 +411,9 @@ class Wave1RuntimeFixTest {
             assertEquals("template prompt", conversation.customSystemPrompt)
             assertEquals(TaskPresentationMode.DIRECT_DELIVERABLE, dispatched.session.presentationMode)
             assertTrue(dispatched.session.grantedPacks.contains(CapabilityPack.WORKSPACE))
-        } finally {
-            scope.cancel()
+            coroutineContext.job.children.toList().joinAll()
+            assertEquals(0, engine.activeTaskCount())
+            assertEquals(TaskSessionStatus.SUCCEEDED, repo.getById(conversation.id)?.status)
         }
     }
 

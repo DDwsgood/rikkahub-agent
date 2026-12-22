@@ -115,14 +115,14 @@ class CronJobSchedulerTest {
     }
 
     @Test
-    fun `legacy precision does not influence backend selection`() {
-        // The schedulePrecision column still exists (no Room migration) but mode drives
-        // the backend, not precision. A legacy 'exact' row with mode='llm' still gets
-        // EXACT_ALARM_LLM when permission is granted.
-        assertEquals(
-            CronJobScheduler.Backend.EXACT_ALARM_LLM,
-            CronJobScheduler.selectBackend("llm", exactAlarmGranted = true),
-        )
+    fun `legacy cron precision respects the inclusive end of the schedule`() {
+        val zone = ZoneId.of("America/New_York")
+        val fire = LocalDateTime.of(2026, 6, 1, 9, 0).atZone(zone).toInstant().toEpochMilli()
+        for (precision in listOf("flexible", CronJobScheduler.PRECISION_EXACT)) {
+            val row = job(precision = precision, endAt = fire)
+            assertEquals(fire, CronJobScheduler.nextRunMs(row, nowMs = fire - 60_000))
+            assertNull(CronJobScheduler.nextRunMs(row.copy(endAtUnixMs = fire - 1), nowMs = fire - 60_000))
+        }
     }
 
     @Test
@@ -281,11 +281,7 @@ class CronJobSchedulerTest {
     // ---------- transition ordering contract (durable before teardown) ----------
 
     @Test
-    fun `durable WorkManager path is always established before any alarm is cancelled`() {
-        // PINS the ordering for every backend: PERSIST_DURABLE_WM must precede
-        // CANCEL_STALE_ALARMS, so a failure or process death between the steps can never
-        // leave a zero-scheduling window. This is the anti-regression guard for a future
-        // "cancel before durable replacement" refactor.
+    fun `transition plan includes durable work before alarm cleanup for every backend`() {
         for (backend in listOf(
             CronJobScheduler.Backend.ALARM_CLOCK_DIRECT,
             CronJobScheduler.Backend.EXACT_ALARM_LLM,
@@ -293,10 +289,10 @@ class CronJobSchedulerTest {
             CronJobScheduler.Backend.WORK_MANAGER,
         )) {
             val steps = scheduleTransitionSteps(backend, exactArmSucceeded = true)
+            val persist = steps.indexOf(ScheduleStep.PERSIST_DURABLE_WM)
             assertTrue(
                 "durable path must come before alarm teardown for $backend (steps=$steps)",
-                steps.indexOf(ScheduleStep.PERSIST_DURABLE_WM)
-                    < steps.indexOf(ScheduleStep.CANCEL_STALE_ALARMS),
+                persist >= 0 && persist < steps.indexOf(ScheduleStep.CANCEL_STALE_ALARMS),
             )
         }
     }
@@ -378,11 +374,7 @@ class CronJobSchedulerTest {
         val next = CronJobScheduler.nextRunMs(
             job(cron = "0 2 * * *"), nowMs = basis
         )!!
-        // The very next 2am fire should be March 8 — but the wall-clock 2am doesn't exist
-        // that day. cron-utils' behavior: returns the first valid clock match, which is
-        // March 9 2am (the test passes if the next fire is on or after March 9). We assert
-        // the date >= March 9.
-        val expectedMin = LocalDateTime.of(2026, 3, 9, 0, 0).atZone(zone).toInstant().toEpochMilli()
-        assertTrue("DST forward should not fire on the skip-day", next >= expectedMin)
+        val expected = LocalDateTime.of(2026, 3, 9, 2, 0).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(expected, next)
     }
 }

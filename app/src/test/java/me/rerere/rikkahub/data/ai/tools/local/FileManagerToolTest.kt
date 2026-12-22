@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
@@ -91,8 +92,8 @@ class FileManagerToolTest {
         File(dir, "notes.txt").writeText("hello")
         val result = invokeTool(listFilesTool(), """{"path":"${dir.absolutePath}"}""")
         assertNull(result["error"])
-        val files = result["files"]?.let { Json.parseToJsonElement(it.toString()) }
-        assertNotNull(files)
+        val names = result.getValue("files").jsonArray.map { it.jsonObject.getValue("name").jsonPrimitive.content }
+        assertEquals(listOf("notes.txt", "song.mp3"), names.sorted())
         assertFalse(result["truncated"]!!.jsonPrimitive.boolean)
     }
 

@@ -181,7 +181,9 @@ class SettingsStore internal constructor(
      * constructor binds slf4j-android, which calls `android.util.Log`).
      */
     internal var onSettingsEmitted: () -> Unit = {
-        get<PebbleEngine>().templateCache.invalidateAll()
+        // Tests may construct SettingsStore directly and replace this hook after construction;
+        // the eagerly started flow can emit before that replacement while Koin is not started.
+        runCatching { get<PebbleEngine>().templateCache.invalidateAll() }
     }
 
     companion object {

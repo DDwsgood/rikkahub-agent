@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.utils
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,13 +15,15 @@ fun <T> Flow<T>.toMutableStateFlow(
 ): MutableStateFlow<T> {
     val stateFlow = MutableStateFlow(initial)
     scope.launch {
-        runCatching {
+        try {
             this@toMutableStateFlow.collect { value ->
                 stateFlow.value = value
             }
-        }.onFailure {
-            it.printStackTrace()
-            Log.e(TAG, "Error while collecting flow: ${it.message}", it)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            e.printStackTrace()
+            Log.e(TAG, "Error while collecting flow: ${e.message}", e)
         }
     }
     return stateFlow

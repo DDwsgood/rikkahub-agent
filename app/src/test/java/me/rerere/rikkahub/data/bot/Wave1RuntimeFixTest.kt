@@ -11,8 +11,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.job
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -329,6 +327,7 @@ class Wave1RuntimeFixTest {
                 TaskDispatchRequest(title = "Parent Run", task = "do work", notifyParentOnFinish = false),
             )
             assertTrue(outcome is DispatchOutcome.Dispatched)
+            val mainTask = (outcome as DispatchOutcome.Dispatched).session
             val ledger = agentRunDao.snapshot().single()
             assertNull(ledger.parentRunId)
             assertFalse(ledger.parentRunId == MAIN_BOT_CONVERSATION_ID.toString())
@@ -341,9 +340,11 @@ class Wave1RuntimeFixTest {
                 TaskDispatchRequest(title = "Child Run", task = "do nested work", notifyParentOnFinish = false),
             )
             assertTrue(childOutcome is DispatchOutcome.Dispatched)
-            val childLedger = agentRunDao.snapshot().first { it.id == (childOutcome as DispatchOutcome.Dispatched).session.agentRunId }
+            val childTask = (childOutcome as DispatchOutcome.Dispatched).session
+            val childLedger = agentRunDao.snapshot().first { it.id == childTask.agentRunId }
             assertEquals("run-parent-ledger", childLedger.parentRunId)
-            coroutineContext.job.children.toList().joinAll()
+            assertEquals("all_completed", engine.awaitTasks(MAIN_BOT_CONVERSATION_ID, listOf(mainTask.conversationId)).reason)
+            assertEquals("all_completed", engine.awaitTasks(parentId, listOf(childTask.conversationId)).reason)
             assertEquals(0, engine.activeTaskCount())
             assertEquals(listOf(AgentRunStatus.succeeded.name, AgentRunStatus.succeeded.name),
                 agentRunDao.snapshot().map { it.status })
@@ -351,6 +352,7 @@ class Wave1RuntimeFixTest {
     }
 
     private fun TaskSessionEngine.useSuccessfulTaskTurn() {
+        hasPendingSteerProvider = { false }
         taskTurnExecutorForTest = { session ->
             recordTaskReport(session.conversationId, TaskReportPayload(TaskSessionStatus.SUCCEEDED, "completed"))
             SendMessageResult(success = true)
@@ -411,7 +413,7 @@ class Wave1RuntimeFixTest {
             assertEquals("template prompt", conversation.customSystemPrompt)
             assertEquals(TaskPresentationMode.DIRECT_DELIVERABLE, dispatched.session.presentationMode)
             assertTrue(dispatched.session.grantedPacks.contains(CapabilityPack.WORKSPACE))
-            coroutineContext.job.children.toList().joinAll()
+            assertEquals("all_completed", engine.awaitTasks(MAIN_BOT_CONVERSATION_ID, listOf(conversation.id)).reason)
             assertEquals(0, engine.activeTaskCount())
             assertEquals(TaskSessionStatus.SUCCEEDED, repo.getById(conversation.id)?.status)
         }

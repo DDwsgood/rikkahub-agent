@@ -113,13 +113,24 @@ class Wave2DataLayerInstrumentedTest {
         database.scheduledJobDao().upsert(job("literal-underscore", "work,a_b"))
         database.scheduledJobDao().upsert(job("normal", "work,daily"))
 
+        // Tag filtering matches complete comma-separated tags. A bare wildcard character
+        // must be treated literally (no job has the exact tag "%" or "_"), not as "match all".
         assertEquals(
-            listOf("literal-percent"),
+            emptyList<String>(),
             database.scheduledJobDao().listFiltered("%", null, null).map { it.id },
         )
         assertEquals(
-            listOf("literal-underscore"),
+            emptyList<String>(),
             database.scheduledJobDao().listFiltered("_", null, null).map { it.id },
+        )
+        // Wildcard characters inside a real tag must still match that tag literally.
+        assertEquals(
+            listOf("literal-percent"),
+            database.scheduledJobDao().listFiltered("100%", null, null).map { it.id },
+        )
+        assertEquals(
+            listOf("literal-underscore"),
+            database.scheduledJobDao().listFiltered("a_b", null, null).map { it.id },
         )
         assertEquals(
             setOf("literal-percent", "literal-underscore", "normal"),

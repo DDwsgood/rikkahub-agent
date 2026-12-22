@@ -216,31 +216,6 @@ class BotUiScreenshotTest {
               </div>
             </div>
         """.trimIndent()
-        taskArtifactRepo.saveAll(
-            listOf(
-                TaskArtifact(
-                    id = "art_q4_kpi",
-                    taskConversationId = completedTaskId,
-                    type = ArtifactType.RIKKA_UI,
-                    title = "Q4 核心营收指标卡",
-                    description = "来自后台数据分析任务的结构化交互指标卡片",
-                    content = kpiHtml,
-                    mimeType = "text/html",
-                    createdAtMs = now - 180_000L,
-                ),
-                TaskArtifact(
-                    id = "art_audit_md",
-                    taskConversationId = completedTaskId,
-                    type = ArtifactType.TEXT,
-                    title = "季度巡检结论摘要",
-                    description = "已验证 14 项核心指标，无 P0 告警",
-                    content = "1. 营收同比增长 18.4%\n2. 留存稳定在 72.1%\n3. 建议优先推进自动化报表导出",
-                    mimeType = "text/markdown",
-                    createdAtMs = now - 160_000L,
-                ),
-            ),
-        )
-
         // Seed Main Bot Conversation + Compaction
         val mainNodes = listOf(
             MessageNode.of(UIMessage.user("帮我分析 Q4 营收与用户留存数据，顺便把后台报表导出一下。")),
@@ -343,6 +318,33 @@ class BotUiScreenshotTest {
                 messageNodes = listOf(MessageNode.of(UIMessage.user("帮我润色这段英文邮件"))),
                 createAt = Instant.ofEpochMilli(now - 400_000L),
                 updateAt = Instant.ofEpochMilli(now - 390_000L),
+            ),
+        )
+
+        // Seed rich TaskArtifact referenced by Main Bot & Task Detail. Insert after its task
+        // conversation exists: task_artifacts.task_conversation_id has an ON DELETE CASCADE FK.
+        taskArtifactRepo.saveAll(
+            listOf(
+                TaskArtifact(
+                    id = "art_q4_kpi",
+                    taskConversationId = completedTaskId,
+                    type = ArtifactType.RIKKA_UI,
+                    title = "Q4 核心营收指标卡",
+                    description = "来自后台数据分析任务的结构化交互指标卡片",
+                    content = kpiHtml,
+                    mimeType = "text/html",
+                    createdAtMs = now - 180_000L,
+                ),
+                TaskArtifact(
+                    id = "art_audit_md",
+                    taskConversationId = completedTaskId,
+                    type = ArtifactType.TEXT,
+                    title = "季度巡检结论摘要",
+                    description = "已验证 14 项核心指标，无 P0 告警",
+                    content = "1. 营收同比增长 18.4%\n2. 留存稳定在 72.1%\n3. 建议优先推进自动化报表导出",
+                    mimeType = "text/markdown",
+                    createdAtMs = now - 160_000L,
+                ),
             ),
         )
 

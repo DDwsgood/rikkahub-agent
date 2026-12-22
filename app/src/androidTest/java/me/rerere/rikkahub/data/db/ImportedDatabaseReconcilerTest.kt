@@ -9,6 +9,8 @@ import me.rerere.rikkahub.data.db.migrations.Migration_28_29
 import me.rerere.rikkahub.data.db.migrations.Migration_29_32
 import me.rerere.rikkahub.data.db.migrations.Migration_30_32
 import me.rerere.rikkahub.data.db.migrations.Migration_31_32
+import me.rerere.rikkahub.data.db.migrations.Migration_32_33
+import me.rerere.rikkahub.data.db.migrations.Migration_33_34
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -68,7 +70,14 @@ class ImportedDatabaseReconcilerTest {
 
         val room = Room.databaseBuilder(context, AppDatabase::class.java, TEST_DB)
             .allowMainThreadQueries()
-            .addMigrations(Migration_28_29, Migration_29_32, Migration_30_32, Migration_31_32)
+            .addMigrations(
+                Migration_28_29,
+                Migration_29_32,
+                Migration_30_32,
+                Migration_31_32,
+                Migration_32_33,
+                Migration_33_34,
+            )
             .build()
         try {
             // Forcing the db open replays the 24 -> 25 auto-migration; this is where the

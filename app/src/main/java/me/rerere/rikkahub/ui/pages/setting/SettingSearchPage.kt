@@ -431,6 +431,19 @@ private fun CommonOptions(
                     )
                 }
             )
+            FormItem(
+                label = { Text(stringResource(R.string.setting_search_provider_scrape)) },
+                description = { Text(stringResource(R.string.setting_search_provider_scrape_desc)) },
+                tail = {
+                    Switch(
+                        checked = commonOptions.enableProviderScrape,
+                        onCheckedChange = {
+                            commonOptions = commonOptions.copy(enableProviderScrape = it)
+                            onUpdate(commonOptions)
+                        },
+                    )
+                },
+            )
         }
     }
 }

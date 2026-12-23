@@ -11,6 +11,12 @@ import org.junit.Test
  * "echo reboot", "grep mkfs in logs"). These are the patterns Always-Allow CANNOT override.
  */
 class HardlineCommandGuardTest {
+    @Test fun `temporary task shell keeps workspace shell protections`() {
+        val args = """{"command":"rm -rf /"}"""
+        org.junit.Assert.assertNotNull(HardlineCommandGuard.checkTool(SCRATCH_SHELL, args))
+        org.junit.Assert.assertTrue(resolveWorkspaceToolApproval(SCRATCH_SHELL))
+    }
+
 
     // -----------------------------------------------------------------------
     // Positive: hardline patterns MUST block

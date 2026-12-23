@@ -37,7 +37,9 @@ class SearchToolsTest {
             searchServices = listOf(SearchServiceOptions.ExaOptions()),
             searchServiceSelected = 0,
         )
-        val scrapeTool = createSearchTools(settings).single { it.name == "scrape_web" }
+        assertTrue(createSearchTools(settings).none { it.name == "scrape_web" })
+        val enabled = settings.copy(searchCommonOptions = settings.searchCommonOptions.copy(enableProviderScrape = true))
+        val scrapeTool = createSearchTools(enabled).single { it.name == "scrape_web" }
         val schema = scrapeTool.parameters() as InputSchema.Obj
 
         assertEquals(listOf("url"), schema.required)

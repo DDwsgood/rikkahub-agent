@@ -1580,6 +1580,8 @@
   <string name="setting_page_search_test">اختبار البحث</string>
   <string name="setting_page_search_test_query_hint">أدخل نص الاستعلام للاختبار…</string>
   <string name="setting_page_search_test_run">تشغيل الاختبار</string>
+  <string name="setting_search_provider_scrape">استخراج صفحات الويب عبر مزوّد البحث</string>
+  <string name="setting_search_provider_scrape_desc">تفعيل scrape_web إذا كان مزوّد البحث يدعمه. لا يؤثر هذا الخيار في أداة الجلب المدمجة.</string>
   <string name="setting_page_search_web_fetch_tools_title">جلب الويب واستخلاص المحتوى</string>
   <string name="setting_page_search_web_fetch_tools_desc">السماح للمساعد بجلب وقراءة محتوى صفحات الويب مباشرةً. مفعّل افتراضياً؛ قم بإيقافه للاندماج فقط مع مزوّد البحث الخاص بك.</string>
   <string name="setting_page_theme_setting_desc">تخصيص نظام ألوان التطبيق</string>

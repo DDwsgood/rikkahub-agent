@@ -130,6 +130,12 @@ class ConversationSession(
     private val _generationJob = MutableStateFlow<Job?>(null)
     private val activeJobs = mutableSetOf<Job>()
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
+    // The UI can stop immediately while the tracked job still owns its final database write.
+    private val _visibleJob = MutableStateFlow<Job?>(null)
+    val visibleJob = _visibleJob.asStateFlow()
+    @Volatile
+    var generationNumber = 0L
+        private set
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
     val isInUse: Boolean
         get() = synchronized(this) {
@@ -181,12 +187,15 @@ class ConversationSession(
     @Synchronized
     fun setJob(job: Job?, cancelPrevious: Boolean = true) {
         val previous = _generationJob.value
+        generationNumber++
         _generationJob.value = job
+        _visibleJob.value = job
         if (cancelPrevious) previous?.cancel()
         if (job != null) activeJobs.add(job)
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
+                _visibleJob.compareAndSet(job, null)
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
@@ -203,6 +212,8 @@ class ConversationSession(
 
     @Synchronized
     fun cancelJobs(): List<Job> = activeJobs.toList().also { jobs ->
+        _visibleJob.value = null
+        processingStatus.value = null
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
         jobs.asReversed().forEach { it.cancel() }
     }
@@ -224,6 +235,7 @@ class ConversationSession(
 
     @Synchronized
     fun cleanup() {
+        _visibleJob.value = null
         _generationJob.value = null
         cancelJobs()
         idleCheckJob?.cancel()

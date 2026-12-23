@@ -92,7 +92,7 @@ fun createSearchTools(
                     inspect each result's title, URL, publication date, and content before making
                     a current claim. Use the optional publication-date and domain filters only
                     when they match the question. If a date or primary source is missing, or
-                    sources conflict, run another focused search or use scrape_web to verify the
+                    sources conflict, run another focused search or use an available page reader to verify the
                     most relevant source before answering.
                     Today is ${today.toLocalString(true)}.
 
@@ -327,7 +327,7 @@ fun createSearchTools(
             index = settings.searchServiceSelected,
             defaultValue = { SearchServiceOptions.DEFAULT })
         val service = SearchService.getService(options)
-        if (service.scrapingParameters(options) != null) {
+        if (settings.searchCommonOptions.enableProviderScrape && service.scrapingParameters(options) != null) {
             add(
                 Tool(
                     name = "scrape_web",

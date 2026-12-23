@@ -1461,6 +1461,8 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_mcp_page_stdio_workspace">ワークスペース</string>
   <string name="setting_mcp_page_stdio_workspace_desc">MCP サーバーを rootfs 内で実行するワークスペース。rootfs がインストール済み（READY）である必要があります</string>
   <string name="setting_mcp_page_stdio_workspace_placeholder">例: ワークスペースの UUID</string>
+  <string name="setting_search_provider_scrape">検索サービスによるページ取得</string>
+  <string name="setting_search_provider_scrape_desc">対応する検索サービスの scrape_web を有効にします。内蔵のページ取得には影響しません。</string>
   <string name="setting_page_search_web_fetch_tools_title">ウェブの取得と抽出</string>
   <string name="setting_page_search_web_fetch_tools_desc">アシスタントがウェブページの内容を直接取得して読み取れるようにします。既定でオン。オフにすると設定済みの検索プロバイダーのみを使用します。</string>
   <string name="setting_tts_page_default_playback_speed">既定の再生速度</string>

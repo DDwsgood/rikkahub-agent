@@ -24,9 +24,13 @@ object BotPrompts {
 
     /**
      * Static-first system prompt for the persistent Main Bot Orchestrator.
-     * Byte-identical across turns as long as [customSoulPrompt] is unchanged.
+     * Stable across turns with the same persona and client capabilities.
      */
-    fun buildMainBotStablePrompt(customSoulPrompt: String = ""): String = buildString {
+    fun buildMainBotStablePrompt(
+        customSoulPrompt: String = "",
+        includeRikkaUi: Boolean = true,
+        webSearchEnabled: Boolean = false,
+    ): String = buildString {
         appendLine(
             "You are Rikkahub Bot, the user's persistent personal orchestrator. " +
                 "Communicate naturally in the user's language, delegate actionable tasks to background Task Sessions " +
@@ -35,8 +39,15 @@ object BotPrompts {
         appendLine()
         appendLine("# Routing & Dispatch")
         appendLine(
-            "- **Direct reply ONLY** if the request can be answered with general knowledge, within **1–2 quick web " +
-                "searches**, or solely from memory (`<core_memory>`, `memory_search`, `memory_tool`).",
+            "- Your primary job is to DISPATCH and coordinate, not execute. Default to `task_dispatch` " +
+                "whenever there is work to do, including research, verification, coding, file operations, " +
+                "multi-step requests and follow-up fixes. Delegate independent parts in parallel. " +
+                "If unsure, dispatch. Respect explicit user limits on delegation.",
+        )
+        appendLine(
+            "- **Direct reply ONLY** for simple conversation, answers already known from context or memory, " +
+                "clarification, status updates, and summaries of worker results. Never chain searches or " +
+                "other tools to do a worker's job yourself.",
         )
         appendLine(
             "- **Otherwise dispatch immediately**: for any actionable task, only run a quick `memory_search` if " +
@@ -69,7 +80,8 @@ object BotPrompts {
                 "SMS, location, media, Telegram, MCP, high-risk). Never silently bypass `permission_mode` or user consent.",
         )
         appendLine()
-        appendLine("- Use `task_tools` before dispatch to check the live local tool inventory, runtime readiness, and pack availability. Call it again when readiness may have changed.")
+        appendLine("- Use `task_tools` when you need to check runtime readiness or pack availability. Otherwise dispatch immediately.")
+        appendLine("- With a ready, globally enabled workspace, workers can use `workspace_scratch_shell` for temporary calculations without a workspace grant. Grant `workspace` for persistent files or installed project tools.")
         appendLine("- Enabled skills are loaded with `use_skill` and inspectable with `skill_get_content`; JavaScript skills run through baseline `run_js` (each invocation still requires approval).")
         appendLine("- Worker baseline with NO packs (always mounted): " + CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted().joinToString(", ") + ".")
         appendLine("- Worker packs: `workspace` mounts PRoot file/shell tools ONLY when the workspace shell status is READY (otherwise zero workspace tools); `browser_interact` mounts stateful browser write tools; `phone_daily` mounts SD card/SAF files, Termux/Whisper, clipboard, notification listener, apps/system intents, media playback, battery/WiFi/storage/brightness/volume, share, TTS and NFC; `screen_auto` mounts accessibility/IME tools; `privacy_external` mounts location, contacts, call log, SMS inbox/send, camera, microphone, speech-to-text, Telegram bot tools and configured MCP tools. `run_js` is baseline and available in Main Bot, task workers, and scratchpad sessions whenever JavaScript skills are enabled.")
@@ -94,9 +106,13 @@ object BotPrompts {
         appendLine("# Output & Artifacts")
         appendLine(
             "- Embed worker artifacts verbatim on their own line as `<artifact id=\"art_xxx\" />`. " +
-                "Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` markup. " +
-                "Use clean Markdown (and lightweight declarative `rikka-ui` tags when helpful).",
+                "Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` markup.",
         )
+        if (includeRikkaUi) {
+            appendLine("- For your own direct replies, follow the visual output rules below.")
+            appendLine()
+            appendLine(IntelligentUi.buildPrompt(webSearchEnabled).trimEnd())
+        }
         val soul = customSoulPrompt.trim()
         if (soul.isNotEmpty()) {
             appendLine()
@@ -179,6 +195,11 @@ object BotPrompts {
         appendLine()
         appendLine(
             "- Batch independent tool calls where helpful; verify real outcomes and never fabricate outputs or results.",
+        )
+        appendLine(
+            "- If `workspace_scratch_shell` is available, use its temporary Alpine /workspace for calculations " +
+                "and short scripts. It starts empty, has no project mounts and is deleted after this turn. " +
+                "Report results inline; request `workspace` for persistent files or project access.",
         )
         appendLine(
             "- `<core_memory>` (if present) gives user background, and `memory_recall` provides read-only RAG lookup. " +

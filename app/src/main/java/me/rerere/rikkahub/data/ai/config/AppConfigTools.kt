@@ -365,6 +365,7 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
                     put("selected_index", s.searchServiceSelected)
                     put("result_size", s.searchCommonOptions.resultSize)
                     put("enable_web_fetch_tools", s.enableWebFetchTools)
+                    put("enable_provider_scrape", s.searchCommonOptions.enableProviderScrape)
                     put("services", buildJsonArray {
                         s.searchServices.forEachIndexed { idx, svc ->
                             add(buildJsonObject {
@@ -484,7 +485,7 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                 })
                 put("search", buildJsonObject {
                     put("type", "object")
-                    put("description", "selected_index (int or service name), result_size (1..30), enable_web_fetch_tools (bool)")
+                    put("description", "selected_index (int or service name), result_size (1..30), enable_web_fetch_tools (bool), enable_provider_scrape (bool)")
                 })
                 put("speech", buildJsonObject {
                     put("type", "object")
@@ -785,6 +786,10 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                 searchObj["result_size"]?.jsonPrimitive?.intOrNull?.let { sz ->
                     s = s.copy(searchCommonOptions = s.searchCommonOptions.copy(resultSize = sz.coerceIn(1, 30)))
                     changed.add("search.result_size=${s.searchCommonOptions.resultSize}")
+                }
+                searchObj["enable_provider_scrape"]?.jsonPrimitive?.booleanOrNull?.let {
+                    s = s.copy(searchCommonOptions = s.searchCommonOptions.copy(enableProviderScrape = it))
+                    changed.add("search.enable_provider_scrape=$it")
                 }
                 searchObj["enable_web_fetch_tools"]?.jsonPrimitive?.booleanOrNull?.let {
                     s = s.copy(enableWebFetchTools = it); changed.add("search.enable_web_fetch_tools=$it")

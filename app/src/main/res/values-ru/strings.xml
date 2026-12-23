@@ -1461,6 +1461,8 @@
   <string name="setting_mcp_page_stdio_workspace">Рабочая область</string>
   <string name="setting_mcp_page_stdio_workspace_desc">Рабочая область, в rootfs которой запускается MCP-сервер; её rootfs должен быть установлен (READY)</string>
   <string name="setting_mcp_page_stdio_workspace_placeholder">например, UUID рабочей области</string>
+  <string name="setting_search_provider_scrape">Загрузка страниц через поисковый сервис</string>
+  <string name="setting_search_provider_scrape_desc">Включить scrape_web, если сервис его поддерживает. Встроенная загрузка страниц работает независимо.</string>
   <string name="setting_page_search_web_fetch_tools_title">Загрузка и извлечение веб-страниц</string>
   <string name="setting_page_search_web_fetch_tools_desc">Разрешает ассистенту напрямую загружать и читать содержимое веб-страниц. Включено по умолчанию; отключите, чтобы использовать только настроенный поисковый провайдер.</string>
   <string name="setting_tts_page_default_playback_speed">Скорость воспроизведения по умолчанию</string>

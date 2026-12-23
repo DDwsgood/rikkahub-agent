@@ -1744,6 +1744,7 @@ class TaskSessionEngine internal constructor(
             runTaskTurnInternal(session, promptText, shouldNotifyParent, convId)
         } finally {
             chatService.removeConversationReference(convId)
+            chatService.closeTaskScratchShell(convId)
         }
     }
 

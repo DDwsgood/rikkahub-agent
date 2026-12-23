@@ -91,6 +91,7 @@ private val TOOL_DISPLAY_NAME_RES: Map<String, Int> = mapOf(
     "workspace_create_folder" to R.string.workspace_detail_tool_create_folder,
     "workspace_read_folder" to R.string.workspace_detail_tool_list_files,
     "workspace_shell" to R.string.tool_ui_shell_default,
+    "workspace_scratch_shell" to R.string.tool_ui_shell_default,
     "workspace_run_background" to R.string.tool_display_workspace_run_background,
     "workspace_background_status" to R.string.tool_display_workspace_background_status,
     "workspace_background_kill" to R.string.tool_display_workspace_background_kill,

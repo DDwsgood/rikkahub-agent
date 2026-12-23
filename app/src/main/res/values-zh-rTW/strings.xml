@@ -1465,6 +1465,8 @@
   <string name="setting_mcp_page_stdio_workspace">工作區</string>
   <string name="setting_mcp_page_stdio_workspace_desc">在其中 rootfs 執行 MCP 伺服器的工作區；其 rootfs 必須已安裝（READY）</string>
   <string name="setting_mcp_page_stdio_workspace_placeholder">例如工作區 UUID</string>
+  <string name="setting_search_provider_scrape">搜尋服務商網頁擷取</string>
+  <string name="setting_search_provider_scrape_desc">啟用搜尋服務商提供的 scrape_web（需服務商支援）。此開關不影響內建網頁擷取。</string>
   <string name="setting_page_search_web_fetch_tools_title">網頁抓取與內容擷取</string>
   <string name="setting_page_search_web_fetch_tools_desc">讓助理直接抓取並讀取網頁內容。預設開啟；關閉後只依賴你設定的搜尋服務商。</string>
   <string name="setting_tts_page_default_playback_speed">預設播放速度</string>

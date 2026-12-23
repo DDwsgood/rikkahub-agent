@@ -49,6 +49,7 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_create_folder" to false,
     "workspace_read_folder" to false,
     "workspace_shell" to true,
+    SCRATCH_SHELL to true,
 )
 
 fun resolveWorkspaceToolApproval(name: String, overrides: Map<String, Boolean> = emptyMap()): Boolean =

@@ -103,7 +103,7 @@ fun webExtractTool(client: OkHttpClient): Tool = Tool(
 
         val result = withTimeoutOrNull(WEB_EXTRACT_TIMEOUT_MS) {
             try {
-                guarded.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
+                guarded.newCall(Request.Builder().url(url).get().build()).readCancellable { resp ->
                     val (raw, bodyTruncated) = readBounded(resp.body.byteStream(), WEB_FETCH_EXTRACT_CAP * 8)
                     val contentType = resp.header("Content-Type")
                     buildExtractEnvelope(

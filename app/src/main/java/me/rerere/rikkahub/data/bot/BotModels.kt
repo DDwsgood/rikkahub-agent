@@ -296,7 +296,6 @@ object CapabilityPackCatalog {
      */
     val BASELINE_WEB_READ_TOOLS: Set<String> = setOf(
         "search_web",
-        "scrape_web",
         "search_media",
         "web_fetch",
         "web_extract",
@@ -587,6 +586,8 @@ object CapabilityPackCatalog {
      */
     fun isToolAllowedForPacks(toolName: String, effectivePacks: Set<CapabilityPack>): Boolean {
         if (toolName == "browser_get_cookies") return false
+        // Optional provider tool: mounted by createSearchTools only when opted in.
+        if (toolName == "scrape_web") return true
         if (toolName in BASELINE_WEB_READ_TOOLS) return true
         if (toolName.startsWith("workspace_")) return CapabilityPack.WORKSPACE in effectivePacks
         if (toolName in BROWSER_INTERACT_TOOLS) return CapabilityPack.BROWSER_INTERACT in effectivePacks

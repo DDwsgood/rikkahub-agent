@@ -80,7 +80,7 @@ class ChatVM(
     // 异步任务 (从ChatService获取，响应式)
     val conversationJob: StateFlow<Job?> =
         chatService
-            .getGenerationJobStateFlow(_conversationId)
+            .visibleGenerationJobFlow(_conversationId)
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val processingStatus: StateFlow<String?> =

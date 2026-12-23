@@ -752,6 +752,8 @@
   <string name="setting_page_search_test_query_hint">Enter test query…</string>
   <string name="setting_page_search_test_run">Run Test</string>
   <string name="setting_page_search_title">Search Service</string>
+  <string name="setting_search_provider_scrape">Search provider page scraping</string>
+  <string name="setting_search_provider_scrape_desc">Enable scrape_web when supported by the search provider. This is independent of built-in web fetch.</string>
   <string name="setting_page_search_web_fetch_tools_title">Web fetch and extract</string>
   <string name="setting_page_search_web_fetch_tools_desc">Let the assistant fetch and read web page content directly. On by default; turn off to rely only on your configured search provider.</string>
   <string name="setting_page_share">Share</string>

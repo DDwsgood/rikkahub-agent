@@ -124,6 +124,23 @@ jobs:
         with:
           version: 10
 
+      - name: Bundle verified Alpine images for offline temporary task shells
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest=app/src/release/assets/task-shell
+          mkdir -p "$dest"
+          for arch in aarch64 x86_64; do
+            case "$arch" in
+              aarch64) sha=ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea ;;
+              x86_64) sha=1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239 ;;
+            esac
+            file="$dest/$arch.tar.gz"
+            curl --fail --silent --show-error --retry 3 --max-time 90 \
+              "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/$arch/alpine-minirootfs-3.21.3-$arch.tar.gz" -o "$file"
+            echo "$sha  $file" | sha256sum --check
+          done
+
       - name: Build release APK
         shell: bash
         run: |

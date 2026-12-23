@@ -1544,6 +1544,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="agent_widget_desc">显示下一次定时任务时间</string>
   <string name="agent_widget_next_run">下次 %1$s</string>
   <string name="safe_mode_enter_app">进入应用</string>
+  <string name="setting_search_provider_scrape">搜索服务商网页抓取</string>
+  <string name="setting_search_provider_scrape_desc">启用搜索服务商提供的 scrape_web（需服务商支持）。此开关不影响内置网页抓取。</string>
   <string name="setting_page_search_web_fetch_tools_title">网页抓取与内容提取</string>
   <string name="setting_page_search_web_fetch_tools_desc">让助手直接抓取并读取网页内容。默认开启；关闭后仅依赖你配置的搜索服务商。</string>
   <string name="setting_tts_page_default_playback_speed">默认播放速度</string>

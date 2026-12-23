@@ -111,6 +111,8 @@ class ConversationSessionTest {
             }
             session.setJob(third, cancelPrevious = false)
             val stopped = session.cancelJobs()
+            assertNull(session.visibleJob.value)
+            assertTrue(session.getJob() === third)
             assertTrue(first.isCancelled)
             assertTrue(second.isCancelled)
             assertFalse(third.isCompleted)

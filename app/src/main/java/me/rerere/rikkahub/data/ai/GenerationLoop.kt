@@ -348,6 +348,34 @@ private fun canonicalJsonElement(element: JsonElement): String = when (element) 
 internal fun toolCallSignature(toolName: String, input: String): String =
     "$toolName::${canonicalToolInput(input)}"
 
+/** Request-only: never persist a synthetic user turn or count it towards the next streak. */
+internal fun dispatchReminder(messages: List<UIMessage>): UIMessage? {
+    var consecutive = 0
+    for (message in messages.asReversed()) {
+        if (message.role == MessageRole.USER && !message.isSynthetic) break
+        if (message.role != MessageRole.ASSISTANT) continue
+        for (tool in message.getTools().asReversed()) {
+            if (!tool.isExecuted) continue
+            if (tool.toolName.startsWith("task_") &&
+                tool.toolName in me.rerere.rikkahub.data.bot.CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS
+            ) return null
+            if (++consecutive > 4) {
+                return UIMessage(
+                    role = MessageRole.USER,
+                    isSynthetic = true,
+                    parts = listOf(UIMessagePart.Text(
+                        "<system_reminder>You are the dispatcher. Stop doing the work yourself. " +
+                            "Use task_dispatch now for remaining work, pass along what you already learned, " +
+                            "and coordinate existing workers instead of duplicating their work. " +
+                            "Respect any user restriction on delegation.</system_reminder>"
+                    )),
+                )
+            }
+        }
+    }
+    return null
+}
+
 /** Counts loop_detected envelopes already injected earlier in the current user turn. */
 internal fun countLoopGuardTripsInTurn(messages: List<UIMessage>): Int {
     val turnStart = messages.indexOfLast { it.role == MessageRole.USER }.coerceAtLeast(0)
@@ -1893,13 +1921,14 @@ class GenerationLoop(
                             val allowCodeModeInnerTools =
                                 effectiveMode == ChatPermissionMode.FULL_ACCESS
                             val result = withContext(
-                                ToolExecutionApprovalContext(
+                                Dispatchers.IO + ToolExecutionApprovalContext(
                                     approvedByUser = tool.approvalState is ToolApprovalState.Approved,
                                     allowCodeModeInnerTools = allowCodeModeInnerTools,
                                 )
                             ) {
                                 toolDef.execute(args)
                             }
+                            currentCoroutineContext().ensureActive()
                             // Upstream tool-output truncation: when the workspace shell is
                             // available, oversized text output is spilled to /tool_outputs/
                             // and replaced with a preview + read/grep instructions so the
@@ -2158,6 +2187,9 @@ class GenerationLoop(
             // TemplateTransformer) and its stepped truncation (which now preserves
             // prompt caching instead of trimming one message at a time).
             addAll(messages.limitContext(assistant.contextMessageLimit).ageOldToolImages())
+            if (tools.any { it.name == "task_dispatch" }) {
+                dispatchReminder(messages)?.let { add(it) }
+            }
         }.transforms(
             transformers = transformers,
             context = context,

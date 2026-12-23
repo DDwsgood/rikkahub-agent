@@ -300,7 +300,7 @@ object HardlineCommandGuard {
             // data — the same floor applies. Deliberately thin: inside-workspace file
             // ops are the agent's own sandbox and stay unfiltered here; a path-aware
             // layer (e.g. sdcard/boundary rules) belongs in a separate guard.
-            toolName == "workspace_shell" || toolName == "workspace_run_background" -> {
+            toolName == "workspace_shell" || toolName == SCRATCH_SHELL || toolName == "workspace_run_background" -> {
                 val cmd = input["command"]?.jsonPrimitive?.contentOrNull
                 checkShellCommand(cmd) ?: WorkspacePathGuard.checkShellCommand(cmd)
             }

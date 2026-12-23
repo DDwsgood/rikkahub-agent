@@ -107,6 +107,8 @@ import me.rerere.rikkahub.data.ai.tools.createCodeModeTool
 import me.rerere.rikkahub.data.ai.tools.createSearchTools
 import me.rerere.rikkahub.data.ai.tools.createSkillTools
 import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
+import me.rerere.rikkahub.data.ai.tools.TaskScratchShell
 import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.files.SkillManager
@@ -1019,6 +1021,14 @@ class ChatService(
 
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
+    private val scratchShells = ConcurrentHashMap<Uuid, TaskScratchShell>()
+
+    internal suspend fun closeTaskScratchShell(id: Uuid) {
+        val shell = scratchShells.remove(id) ?: return
+        withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { shell.close() }.onFailure { Log.w(TAG, "Task shell cleanup failed", it) }
+        }
+    }
     private val _sessionsVersion = MutableStateFlow(0L)
     private val prefixCache = me.rerere.rikkahub.data.ai.ConversationPrefixCache()
 
@@ -1365,6 +1375,10 @@ class ChatService(
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> =
         conversationGenerationJobFlow(sessions, _sessionsVersion, conversationId)
+
+    fun visibleGenerationJobFlow(conversationId: Uuid): Flow<Job?> = _sessionsVersion
+        .flatMapLatest { sessions[conversationId]?.visibleJob ?: flowOf(null) }
+        .distinctUntilChanged()
 
     private val emptyWaitingTasksFlow =
         MutableStateFlow<me.rerere.rikkahub.data.bot.WaitingTasksState?>(null).asStateFlow()
@@ -2863,6 +2877,19 @@ class ChatService(
         return tools.distinctBy { it.name }
     }
 
+    private suspend fun workerBaselineTools(owner: Assistant, packs: Set<CapabilityPack>): List<String> {
+        val live = settingsStore.settingsFlow.value
+        val baseline = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.toMutableSet()
+        if (live.searchCommonOptions.enableProviderScrape && createSearchTools(live).any { it.name == "scrape_web" }) {
+            baseline.add("scrape_web")
+        }
+        if (CapabilityPack.WORKSPACE !in packs && CapabilityPack.WORKSPACE in live.enabledCapabilityPacks &&
+            (owner.workspaceId?.let { workspaceRepository.isStdioWorkspaceReady(it.toString()) }
+                ?: workspaceRepository.getAll().any { it.shellStatus == WorkspaceShellStatus.READY.name })
+        ) baseline.add(SCRATCH_SHELL)
+        return baseline.sorted()
+    }
+
     private suspend fun buildRerunTaskReadiness(
         assistant: Assistant,
         baseCtx: ToolInvocationContext,
@@ -2926,13 +2953,14 @@ class ChatService(
             add("browser_get_cookies: always denied")
             add("legacy subagent_* tools: retired in Bot mode (use task_dispatch)")
         }
-        val available = (CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS +
+        val baseline = workerBaselineTools(owner, packs)
+        val available = (baseline +
             packs.flatMap { packTools[it.wire].orEmpty() })
             .distinct()
             .sorted()
         return me.rerere.rikkahub.data.bot.TaskToolReadiness(
             availableTools = available,
-            baselineTools = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted(),
+            baselineTools = baseline,
             packTools = packTools,
             unavailableNotes = unavailable,
             workspaceReady = workspaceNames.isNotEmpty(),
@@ -3116,6 +3144,14 @@ class ChatService(
             }
 
             fun isTaskToolCurrentlyAuthorized(toolName: String): Boolean {
+                if (toolName == SCRATCH_SHELL) {
+                    return activeTaskSession != null && taskSessionEngine?.isTaskActive(conversationId) == true &&
+                        CapabilityPack.WORKSPACE in settingsStore.settingsFlow.value.enabledCapabilityPacks &&
+                        CapabilityPack.WORKSPACE !in resolveEffectiveTaskPacks()
+                }
+                if (toolName == "scrape_web" && !settingsStore.settingsFlow.value.searchCommonOptions.enableProviderScrape) {
+                    return false
+                }
                 if (isMainBotSession) {
                     return toolName != "post_notification" ||
                         CapabilityPack.PHONE_DAILY in settingsStore.settingsFlow.value.enabledCapabilityPacks
@@ -3254,11 +3290,24 @@ class ChatService(
                 isMainBotSession -> false // Main Bot uses workspace_status / workspace_manage and delegates coding to Task Sessions
                 else -> true
             }
+            val workspaceEntity = assistant.workspaceId?.toString()?.let { workspaceRepository.getById(it) }
             val workspaceTools = if (allowWorkspaceDirect) {
                 createWorkspaceToolsIfReady(
                     assistant.workspaceId?.toString(),
                     conversation.workspaceCwd,
                 )
+            } else if (isTaskToolCurrentlyAuthorized(SCRATCH_SHELL)) {
+                val ready = workspaceEntity ?: workspaceRepository.getAll().firstOrNull {
+                    it.shellStatus == WorkspaceShellStatus.READY.name
+                }
+                if (ready == null || ready.shellStatus != WorkspaceShellStatus.READY.name) {
+                    emptyList()
+                } else {
+                    val shell = scratchShells.computeIfAbsent(conversationId) { TaskScratchShell(context) }
+                    listOf(shell.tool(ready.shellCompatibilityMode) {
+                        isTaskToolCurrentlyAuthorized(SCRATCH_SHELL) && workspaceRepository.isStdioWorkspaceReady(ready.id)
+                    })
+                }
             } else {
                 emptyList()
             }
@@ -3479,7 +3528,6 @@ class ChatService(
 
             // Snapshot & pin volatile-across-turns inputs (date, battery, memory, recent chats)
             // so consecutive turns in the same conversation preserve a byte-identical prefix.
-            val workspaceEntity = assistant.workspaceId?.toString()?.let { workspaceRepository.getById(it) }
             val workspaceSdcardMode = workspaceEntity?.let { workspaceRepository.effectiveSdcardMode(it).name }
             val sharedDirMounted = workspaceEntity != null && workspaceRepository.isSharedDirMounted(workspaceEntity.id)
             val effectiveSystemPrompt =
@@ -3667,13 +3715,14 @@ class ChatService(
                     add("browser_get_cookies: always denied")
                     add("legacy subagent_* tools: retired in Bot mode (use task_dispatch)")
                 }
-                val available = (CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS +
+                val baseline = workerBaselineTools(owner, packs)
+                val available = (baseline +
                     packs.flatMap { packTools[it.wire].orEmpty() })
                     .distinct()
                     .sorted()
                 return me.rerere.rikkahub.data.bot.TaskToolReadiness(
                     availableTools = available,
-                    baselineTools = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted(),
+                    baselineTools = baseline,
                     packTools = packTools,
                     unavailableNotes = unavailable,
                     workspaceReady = workspaceNames.isNotEmpty(),
@@ -3851,10 +3900,7 @@ class ChatService(
 
             val channelAddendum = session.activeTurnAddendum?.takeIf { it.isNotBlank() }
                 ?: me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.get(conversationId)
-            val baseSystemAddendum = channelAddendum
-                ?: me.rerere.rikkahub.data.ai.IntelligentUi
-                    .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
-                    .takeUnless { baseInvocationCtx.isHeadless || isMainBotSession || isMemoryCurationSession || activeTaskSession != null }
+            val supportsRikkaUi = !baseInvocationCtx.isHeadless && channelAddendum.isNullOrBlank() && !isSetupSession
 
             val overrideStableSystemPrompt: String? = when {
                 isMemoryCurationSession -> me.rerere.rikkahub.data.bot.MemoryCurationPrompts.SYSTEM_PROMPT
@@ -3865,11 +3911,14 @@ class ChatService(
                 isSetupSession -> listOf(
                     me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
                         customSoulPrompt = settings.botSoulPrompt,
+                        includeRikkaUi = false,
                     ),
                     me.rerere.rikkahub.data.ai.config.AppConfigSession.buildSetupSystemPrompt(),
                 ).joinToString("\n\n")
                 isMainBotSession -> me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
                     customSoulPrompt = settings.botSoulPrompt,
+                    includeRikkaUi = supportsRikkaUi,
+                    webSearchEnabled = assistant.enableWebSearch,
                 )
                 else -> null
             }
@@ -3907,7 +3956,9 @@ class ChatService(
                     }.takeIf { it.isNotBlank() }
                     listOfNotNull(mainDynamic, recentTasksPrompt, channelAddendum).joinToString("\n\n")
                 }
-                else -> baseSystemAddendum
+                supportsRikkaUi -> me.rerere.rikkahub.data.ai.IntelligentUi
+                    .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
+                else -> channelAddendum
             }
 
             // P0-01: ALWAYS merge via ContextCompactionView.mergeGeneratedMessages when view != null
@@ -6265,14 +6316,16 @@ class ChatService(
         // (which may try to acquire the same mutex via their save path). Also pause the
         // message queue so nothing auto-dispatches into the conversation we're stopping.
         val session = getOrCreateSession(conversationId)
-        val jobs = synchronized(session) {
+        val (stoppedGeneration, jobs) = synchronized(session) {
             session.messageQueue.pause()
-            session.cancelJobs()
+            session.generationNumber to session.cancelJobs()
         }
         jobs.forEach { it.join() }
 
         val convMutex = mutexFor(conversationId)
         convMutex.withLock {
+            // A new send can start as soon as Stop is tapped. It owns its own tool calls.
+            if (sessions[conversationId] !== session || session.generationNumber != stoppedGeneration) return
             // Hydrate from disk so we mark Pending tools cancelled even when the user
             // hits /stop after a process restart (sessions map is empty post-restart;
             // the old code returned early on the !sessions[id]?.getJob() check, leaving

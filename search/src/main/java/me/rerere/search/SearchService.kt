@@ -174,7 +174,8 @@ internal fun boundedBody(response: Response, capBytes: Int): String {
 
 @Serializable
 data class SearchCommonOptions(
-    val resultSize: Int = 10
+    val resultSize: Int = 10,
+    val enableProviderScrape: Boolean = false,
 )
 
 @Serializable
@@ -466,6 +467,7 @@ enum class DoubaoSearchMode {
 
 internal suspend fun Call.await(): Response {
     return suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
         enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (continuation.isActive) {

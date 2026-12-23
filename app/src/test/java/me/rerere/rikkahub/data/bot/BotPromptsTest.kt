@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.bot
 
+import me.rerere.rikkahub.data.ai.IntelligentUi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -38,6 +39,20 @@ class BotPromptsTest {
         assertTrue(withSoul.startsWith(base1))
         assertTrue(withSoul.contains("# Persona & Custom Instructions"))
         assertTrue(withSoul.contains("Speak like a calm senior systems architect."))
+    }
+
+    @Test
+    fun `main bot includes the full native UI guide once for interactive replies only`() {
+        for (web in listOf(false, true)) {
+            val prompt = BotPrompts.buildMainBotStablePrompt("Custom persona", webSearchEnabled = web)
+            val guide = IntelligentUi.buildPrompt(web).trimEnd()
+            assertTrue(prompt.contains(guide))
+            assertEquals(prompt.indexOf(guide), prompt.lastIndexOf(guide))
+            assertTrue(prompt.endsWith("Custom persona"))
+        }
+        val external = BotPrompts.buildMainBotStablePrompt(includeRikkaUi = false, webSearchEnabled = true)
+        assertFalse(external.contains("## Visual & Interactive Output"))
+        assertTrue(external.contains("<artifact id=\"art_xxx\" />"))
     }
 
     @Test

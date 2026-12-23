@@ -274,7 +274,7 @@ fun webFetchTool(client: OkHttpClient): Tool = Tool(
 
         val result = withTimeoutOrNull(WEB_FETCH_TIMEOUT_MS) {
             try {
-                guarded.newCall(request).execute().use { resp ->
+                guarded.newCall(request).readCancellable { resp ->
                     // Read the body through a bounded buffer instead of resp.body.bytes(),
                     // which would pull the whole (possibly multi-GB) response into memory.
                     // Read at most CAP+1 bytes: the extra byte tells us more remained.
@@ -352,6 +352,15 @@ fun webFetchTool(client: OkHttpClient): Tool = Tool(
         fmTextPart(result)
     },
 )
+
+/** Keep cancellation wired through the entire body read, including after headers arrive. */
+internal suspend fun <T> okhttp3.Call.readCancellable(read: (okhttp3.Response) -> T): T =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            continuation.resumeWith(runCatching { execute().use(read) })
+        }
+    }
 
 /**
  * Read at most [cap] bytes from [ins], plus one probe byte to detect overflow. Returns the

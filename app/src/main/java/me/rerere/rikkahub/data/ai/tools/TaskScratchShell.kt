@@ -36,7 +36,9 @@ internal class TaskScratchShell(private val context: Context) {
         RootfsInstaller(manager).installFromAssetOrUrl(
             root = root,
             assetName = "task-shell/$arch.tar.gz",
-            openBundledAsset = { context.assets.open(it) },
+            // The installer selects gzip from the logical name; APK assets use .bin
+            // to prevent Android packaging from transparently unpacking .gz files.
+            openBundledAsset = { context.assets.open("task-shell/$arch.bin") },
             url = if (x86) BuildConfig.CORE_ROOTFS_X86_64_URL else BuildConfig.CORE_ROOTFS_AARCH64_URL,
             expectedSha256 = if (x86) BuildConfig.CORE_ROOTFS_X86_64_SHA256 else BuildConfig.CORE_ROOTFS_AARCH64_SHA256,
         )

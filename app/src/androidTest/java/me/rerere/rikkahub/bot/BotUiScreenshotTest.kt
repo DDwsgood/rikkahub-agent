@@ -577,7 +577,7 @@ class BotUiScreenshotTest {
         injectBackKey()
         waitForNodeBounds("我的 Bot", timeoutMs = 10_000L)
         SystemClock.sleep(600L)
-        val capBounds = findOrScrollToNode("能力包与系统权限", maxScrolls = 4)
+        val capBounds = findOrScrollToNode(zhCtx.getString(R.string.setting_capabilities_title), maxScrolls = 8)
         tapBoundsCenter(capBounds)
         waitForNodeBounds(zhCtx.getString(R.string.setting_cap_pack_workspace_title), timeoutMs = 10_000L)
         SystemClock.sleep(900L)
@@ -618,7 +618,8 @@ class BotUiScreenshotTest {
         repeat(maxScrolls + 1) { attempt ->
             findVisibleNodeBounds(query)?.let { return it }
             if (attempt < maxScrolls) {
-                scrollDown()
+                // Overlap successive viewports so a fling cannot skip the target row.
+                scrollDown(precise = true)
                 SystemClock.sleep(500L)
             }
         }
@@ -732,11 +733,11 @@ class BotUiScreenshotTest {
         }
     }
 
-    private fun scrollDown() {
+    private fun scrollDown(precise: Boolean = false) {
         val metrics = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics
         val x = metrics.widthPixels * 0.5f
         val startY = metrics.heightPixels * 0.78f
-        val endY = metrics.heightPixels * 0.28f
+        val endY = metrics.heightPixels * (if (precise) 0.53f else 0.28f)
         val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
         val downTime = SystemClock.uptimeMillis()
         val steps = 10
@@ -758,7 +759,10 @@ class BotUiScreenshotTest {
                 }
                 SystemClock.sleep(20L)
             }
-            val up = MotionEvent.obtain(downTime, downTime + (steps + 1) * 25L, MotionEvent.ACTION_UP, x, endY, 0).apply {
+            // Hold at the end of the drag to stop inertial scrolling before checking bounds.
+            if (precise) SystemClock.sleep(150L)
+            val upTime = maxOf(SystemClock.uptimeMillis(), downTime + (steps + 1) * 25L)
+            val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, endY, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
             try {

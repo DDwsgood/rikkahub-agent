@@ -86,6 +86,8 @@ import me.rerere.rikkahub.ui.theme.AtomOneDarkPalette
 import me.rerere.rikkahub.ui.theme.AtomOneLightPalette
 import androidx.compose.ui.platform.LocalConfiguration
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.toDp
@@ -117,7 +119,7 @@ fun HighlightCodeBlock(
     val settings = LocalSettings.current
     val normalizedLanguage = remember(language) { language.lowercase() }
     val isInteractiveHtml = normalizedLanguage == "html"
-    val isRikkaUi = normalizedLanguage == "rikka-ui"
+    val isRikkaUi = normalizedLanguage == "rikka-ui" || normalizedLanguage == "rikka-iui" || normalizedLanguage == "iui"
     val canInlinePreview = completeCodeBlock && (normalizedLanguage in PREVIEWABLE_LANGUAGES || isRikkaUi)
     var previewMode by remember(canInlinePreview, code, normalizedLanguage) {
         mutableStateOf(canInlinePreview && normalizedLanguage != "html")
@@ -176,7 +178,26 @@ fun HighlightCodeBlock(
             modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
         ) {
             when {
-                isRikkaUi || (isInteractiveHtml && canInlinePreview && previewMode) -> {
+                isRikkaUi -> {
+                    if (RikkaUiFormatDetector.isLegacyHtmlWidget(code)) {
+                        RikkaWidgetCard(
+                            html = code,
+                            complete = completeCodeBlock,
+                            showFullscreenButton = false,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        RikkaUiView(
+                            source = code,
+                            streaming = !completeCodeBlock,
+                            allowMediaQueryNetwork = false,
+                            onClickCitation = {},
+                            renderMarkdown = { md -> MarkdownBlock(content = md) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                isInteractiveHtml && canInlinePreview && previewMode -> {
                     RikkaWidgetCard(
                         html = code,
                         complete = completeCodeBlock,

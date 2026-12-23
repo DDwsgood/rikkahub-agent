@@ -381,7 +381,7 @@ class BotRefactorVerificationTest {
 
     @Test
     fun `memory curation tools are exclusively authorized for curation sessions and denied to normal capability packs`() {
-        assertEquals(4, MEMORY_CURATION_TOOL_NAMES.size)
+        assertEquals(6, MEMORY_CURATION_TOOL_NAMES.size)
         MEMORY_CURATION_TOOL_NAMES.forEach { name ->
             assertTrue("Curation session must allow $name", isMemoryCurationToolAuthorized(name))
             assertFalse(
@@ -1086,6 +1086,8 @@ class BotRefactorVerificationTest {
             map[conversationId]
         }
         override fun observeTasksFlow(limit: Int): Flow<List<TaskSessionEntity>> = state.map { it.take(limit) }
+        override suspend fun listTasksSince(sinceMs: Long) =
+            listTasks(Int.MAX_VALUE).filter { it.sessionKind == "task" && (it.finishedAtMs ?: it.updatedAtMs) >= sinceMs }
         override suspend fun listTasks(limit: Int): List<TaskSessionEntity> = state.value.take(limit)
         override fun observeActiveTasksFlow(): Flow<List<TaskSessionEntity>> = state
         override fun observeAwaitingTasksFlow(): Flow<List<TaskSessionEntity>> = state

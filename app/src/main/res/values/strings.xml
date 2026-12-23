@@ -3200,6 +3200,8 @@
   <string name="tool_display_memory_curation_read_conversations">Read Redacted Chats</string>
   <string name="tool_display_memory_curation_write_core_memory">Write Core Memory</string>
   <string name="tool_display_memory_curation_manage_rag">Curate RAG Memories</string>
+  <string name="tool_display_memory_curation_read_tasks">Read Recent Tasks</string>
+  <string name="tool_display_memory_curation_write_task_digest">Write Recent Task Summary</string>
   <string name="tool_display_conversation_history">Conversation History</string>
   <string name="tool_display_workspace_status">Workspace Status</string>
   <string name="tool_display_workspace_manage">Manage Workspace</string>
@@ -3398,4 +3400,42 @@
   <string name="skills_import_error_github_untrusted_url">Untrusted download URL for file: %1$s</string>
   <string name="skills_import_error_github_html_file">SKILL.md looks like an HTML page instead of a skill file</string>
   <string name="workspace_hub_core_install_failed">Core environment installation failed</string>
+
+  <!-- Context archive -->
+  <string name="rikka_ui_too_complex">This interactive view is too complex to display. Ask for a simpler version.</string>
+  <string name="context_archive_title">Context archive</string>
+  <string name="context_archive_desc">Fold finished tasks into a short log so the Main Bot context stays lean</string>
+  <string name="context_archive_intro">These settings only affect the Main Bot conversation. They never interrupt a running long task, and the original messages stay in the database.</string>
+  <string name="context_archive_section_idle">Idle compression</string>
+  <string name="context_archive_idle_enabled">Compress when idle</string>
+  <string name="context_archive_idle_enabled_desc">When you send a message after a long enough pause, fold finished turns into a short log first</string>
+  <string name="context_archive_idle_minutes">Idle time before compressing</string>
+  <string name="context_archive_idle_min_tokens">Only when the context is over</string>
+  <string name="context_archive_idle_keep_turns">Recent turns kept as-is</string>
+  <string name="context_archive_section_overnight">Overnight compression</string>
+  <string name="context_archive_overnight_enabled">Compress at the day cutoff</string>
+  <string name="context_archive_overnight_enabled_desc">On the first message after the cutoff, fold the finished turns of the previous day</string>
+  <string name="context_archive_day_cutoff">Day cutoff time</string>
+  <string name="context_archive_day_cutoff_desc">A new day starts at this local time</string>
+  <string name="context_archive_log_days">Session log retention</string>
+  <string name="context_archive_section_summary">Recent task summary</string>
+  <string name="context_archive_summary_days">Summarize finished tasks from the last</string>
+  <string name="context_archive_open_curation_job">Memory curation job</string>
+  <string name="context_archive_summary_job_explain">The summary is written by the periodic memory curation job. It runs every 5 days by default; open it to change the frequency, for example to daily.</string>
+  <string name="context_archive_value_minutes">%1$d min</string>
+  <string name="context_archive_value_tokens_k">%1$dK tokens</string>
+  <string name="context_archive_value_turns">%1$d turns</string>
+  <string name="context_archive_value_days">%1$d days</string>
+  <string name="context_archive_dialog_value">Value</string>
+  <string name="context_archive_dialog_range">Allowed range: %1$d–%2$d</string>
+  <string name="context_archive_hour">Hour</string>
+  <string name="context_archive_minute">Minute</string>
+  <string name="context_archive_archive_now">Archive current task</string>
+  <string name="context_archive_restore">Restore full context</string>
+  <string name="context_archive_archive_success">Current task archived. The originals are kept, so you can undo this with Restore full context.</string>
+  <string name="context_archive_restore_success">Full context restored.</string>
+  <string name="context_archive_action_failed">Action failed</string>
+  <string name="context_archive_error_busy">The Bot is replying or waiting for your confirmation. Finish or stop it first, then archive.</string>
+  <string name="context_archive_error_nothing">There is no conversation content to archive</string>
+  <string name="context_archive_error_restore_unavailable">There is no archive to restore</string>
 </resources>

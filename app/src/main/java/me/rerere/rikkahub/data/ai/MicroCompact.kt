@@ -493,7 +493,7 @@ object MicroCompact {
             -> normalizeSingleLine(element.toString())
     }
 
-    private fun inferStatusHint(part: UIMessagePart.Tool): String {
+    internal fun inferStatusHint(part: UIMessagePart.Tool): String {
         if (part.approvalState is ToolApprovalState.Denied) return "denied"
 
         val firstText = part.output

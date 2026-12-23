@@ -53,12 +53,20 @@ const val DEFAULT_MEMORY_CURATION_CRON = "@every ${DEFAULT_MEMORY_CURATION_INTER
 /** Hard upper token cap for the fixed English Core Profile Memory appended to system prompt. */
 const val CORE_MEMORY_MAX_TOKENS = 2_000
 
+/** Max Task Sessions included in one recent-task digest read, newest first. */
+internal const val RECENT_TASK_DIGEST_MAX_TASKS = 100
+
+/** Max characters of a task summary passed to the recent-task digest. */
+internal const val RECENT_TASK_DIGEST_SUMMARY_MAX_CHARS = 600
+
 /** Exclusive tool names granted ONLY to the periodic Memory Curation session. */
 val MEMORY_CURATION_TOOL_NAMES: Set<String> = setOf(
     "memory_curation_read_all_memories",
     "memory_curation_read_conversations",
     "memory_curation_write_core_memory",
     "memory_curation_manage_rag",
+    "memory_curation_read_tasks",
+    "memory_curation_write_task_digest",
 )
 
 fun isMemoryCurationToolAuthorized(toolName: String): Boolean =
@@ -272,6 +280,8 @@ data class MemoryCurationSessionStats(
     val lastWriteOutcome: CoreMemoryWriteAttemptStatus = CoreMemoryWriteAttemptStatus.NONE,
     val lastWriteRejectReason: String? = null,
     val ragOperations: Int = 0,
+    /** True once the recent-task digest (kept apart from core memory) was replaced successfully. */
+    val taskDigestWritten: Boolean = false,
 ) {
     val anyReadSucceeded: Boolean
         get() = readMemoriesSucceeded || readConversationsSucceeded
@@ -311,7 +321,7 @@ internal fun evaluateMemoryCurationOutcome(
         return false to (fallbackError ?: "记忆整理执行失败")
     }
     val prefix = when {
-        stats.coreMemoryWritten || stats.ragOperations > 0 -> "[已更新记忆]"
+        stats.coreMemoryWritten || stats.ragOperations > 0 || stats.taskDigestWritten -> "[已更新记忆]"
         stats.readMemoriesSucceeded && stats.readConversationsSucceeded -> "[已完成检查，无需更新]"
         else -> "[仅完成部分检查（未同时读取记忆与近期会话）]"
     }
@@ -397,6 +407,13 @@ object MemoryCurationSessionRegistry {
         }
     }
 
+    fun recordTaskDigestWritten(conversationId: Uuid?) {
+        val id = conversationId ?: return
+        sessionStats.compute(id) { _, cur ->
+            (cur ?: MemoryCurationSessionStats()).copy(taskDigestWritten = true)
+        }
+    }
+
     fun consumeStats(conversationId: Uuid): MemoryCurationSessionStats =
         sessionStats.remove(conversationId) ?: MemoryCurationSessionStats()
 }
@@ -474,15 +491,17 @@ object MemoryCurationPrompts {
     const val DEFAULT_JOB_NAME = "定期记忆整理"
 
     val DEFAULT_JOB_PROMPT: String = """
-        Review recent redacted conversations and all existing memories (both Core Profile Memory and RAG memories).
-        Update the English Core Profile Memory so it accurately, concisely reflects the human user's identity, life, environment, preferences, habits, and current focus — strictly under $CORE_MEMORY_MAX_TOKENS tokens.
+        Review recent redacted conversations, recent tasks, and all existing memories (Core Profile Memory, recent-task digest, and RAG memories).
+        Update the English Core Profile Memory so it accurately, concisely reflects the human user's identity, life, environment, preferences, habits, recurring usage scenarios, and current focus — strictly under $CORE_MEMORY_MAX_TOKENS tokens.
+        Refresh the recent-task digest in the user's language with 1-2 lines per task (date, goal, outcome, key artifacts, open follow-ups, task_id); merge trivial or repeated tasks and drop entries outside the window. Keep task details out of the core profile.
         Also clean up any noisy, duplicate, or task-specific entries in the RAG memory library.
     """.trimIndent()
 
     val SYSTEM_PROMPT: String = """
         You are the Periodic Memory Curator maintaining the user's long-term memory system.
 
-        - **Core Profile Memory (`memory_curation_write_core_memory`)**: concise, telegraphic **English**, strictly under $CORE_MEMORY_MAX_TOKENS tokens (hard limit enforced; oversized writes are refused; never pad). Capture ONLY durable facts about the human user: identity (occupation, focus, age if stated), life & interaction (communication style, tech vs. daily focus, interests, recurring AI uses), environment (devices, usage habits), preferences/habits, and current ongoing focus (prune finished items). Exclude workspace tools/projects, per-task details/decisions, timestamps, meta commentary, and secrets/PII.
+        - **Core Profile Memory (`memory_curation_write_core_memory`)**: concise, telegraphic **English**, strictly under $CORE_MEMORY_MAX_TOKENS tokens (hard limit enforced; oversized writes are refused; never pad). Capture ONLY durable facts about the human user: identity (occupation, focus, age if stated), life & interaction (communication style, tech vs. daily focus, interests, recurring AI uses), environment (devices, usage habits), preferences/habits, and current ongoing focus (prune finished items). Also capture recurring usage scenarios — when and for what the user usually calls the bot — as habits. Exclude workspace tools/projects, per-task details/decisions, timestamps, meta commentary, and secrets/PII.
+        - **Recent Task Digest (`memory_curation_write_task_digest`)**: a short digest of recent tasks, stored separately from core memory because tasks expire while habits do not. Read tasks with `memory_curation_read_tasks` first. Write in the user's language, 1-2 lines per task: date, goal, outcome, key artifacts, open follow-ups, and `task_id`. Merge trivial or repeated tasks, drop entries outside the window, and stay under $RECENT_TASK_DIGEST_MAX_TOKENS tokens (hard limit enforced; blank content clears it). Never put task details into core memory.
         - **RAG Memory Library (`memory_curation_manage_rag`)**: keep only ultra-brief, durable facts that do not belong in the core profile; prune task logs, obsolete entries, and duplicates.
         - Inspect existing memories (`memory_curation_read_all_memories`) and redacted recent conversations (`memory_curation_read_conversations`), update only what genuinely changed, and conclude with a brief summary.
     """.trimIndent()
@@ -508,6 +527,171 @@ object MemoryCurationPrompts {
     )
 }
 
+/** Local calendar date (`yyyy-MM-dd`) used for task dates in the recent-task digest. */
+internal fun recentTaskLocalDate(epochMs: Long): String =
+    java.time.Instant.ofEpochMilli(epochMs)
+        .atZone(java.time.ZoneId.systemDefault())
+        .toLocalDate()
+        .toString()
+
+/**
+ * Validated candidate for a recent-task digest write. The digest is stored apart from core memory
+ * and may be written in any language, but obeys the same hard token cap and redaction rules.
+ */
+internal data class RecentTaskDigestCandidate(
+    val content: String,
+    val estimatedTokens: Int,
+    val error: String? = null,
+) {
+    val accepted: Boolean get() = error == null
+}
+
+internal fun validateRecentTaskDigestCandidate(rawContent: String): RecentTaskDigestCandidate {
+    val redacted = ConversationRedactor.redact(rawContent).trim()
+    val tokens = estimateCoreMemoryTokens(redacted)
+    return RecentTaskDigestCandidate(
+        content = redacted,
+        estimatedTokens = tokens,
+        error = if (tokens > RECENT_TASK_DIGEST_MAX_TOKENS) "token_limit_exceeded" else null,
+    )
+}
+
+/**
+ * Renders the recent-task digest read payload: the current digest (when readable) plus the redacted
+ * task rows inside the window, newest first, capped at [RECENT_TASK_DIGEST_MAX_TASKS].
+ */
+internal fun buildRecentTaskDigestPayload(
+    digest: RecentTaskDigest?,
+    tasks: List<TaskSession>,
+    windowDays: Int,
+    nowMs: Long = System.currentTimeMillis(),
+): JsonObject {
+    val sinceMs = nowMs - windowDays * 24L * 3600L * 1_000L
+    val rows = tasks.asSequence()
+        .filter { it.sessionKind == SessionKind.TASK }
+        .map { it to (it.finishedAtMs ?: it.updatedAtMs) }
+        .filter { (_, timestampMs) -> timestampMs >= sinceMs }
+        .sortedByDescending { (_, timestampMs) -> timestampMs }
+        .toList()
+    val page = rows.take(RECENT_TASK_DIGEST_MAX_TASKS)
+    return buildJsonObject {
+        put("ok", true)
+        put("window_days", windowDays)
+        put("max_tokens", RECENT_TASK_DIGEST_MAX_TOKENS)
+        if (digest != null) {
+            put("digest", buildJsonObject {
+                put("content", ConversationRedactor.redact(digest.content))
+                put("estimated_tokens", estimateCoreMemoryTokens(digest.content))
+                put("updated_at_ms", digest.updatedAtMs)
+            })
+        }
+        put("total_tasks", rows.size)
+        put("returned", page.size)
+        put("truncated", rows.size > page.size)
+        put("dropped_count", rows.size - page.size)
+        put("tasks", buildJsonArray {
+            page.forEach { (task, timestampMs) ->
+                addJsonObject {
+                    put("task_id", task.conversationId.toString())
+                    put("title", ConversationRedactor.redact(task.title))
+                    put("status", task.status.wire)
+                    put("trigger_source", task.triggerSource.wire)
+                    put("date", recentTaskLocalDate(timestampMs))
+                    put(
+                        "summary",
+                        ConversationRedactor.redact(task.summary.orEmpty())
+                            .take(RECENT_TASK_DIGEST_SUMMARY_MAX_CHARS),
+                    )
+                }
+            }
+        })
+    }
+}
+
+/**
+ * Task-side curation tools. Each is registered only when its data source is wired, so call sites
+ * that pass no task lambdas keep exactly the previous toolset.
+ */
+internal fun buildMemoryCurationTaskTools(
+    loadRecentTasks: (suspend (sinceMs: Long) -> List<TaskSession>)?,
+    readTaskDigest: (suspend () -> RecentTaskDigest)?,
+    writeTaskDigest: (suspend (String) -> Unit)?,
+    taskSummaryDays: Int,
+    sessionId: Uuid?,
+): List<Tool> = buildList {
+    val windowDays = taskSummaryDays.coerceIn(1, 90)
+    val loadTasks = loadRecentTasks
+    if (loadTasks != null) {
+        add(
+            Tool(
+                name = "memory_curation_read_tasks",
+                description = "Read the current recent-task digest (kept apart from core memory because tasks expire) and the redacted Task Sessions from the last $windowDays days, newest first.",
+                parameters = { InputSchema.Obj(properties = buildJsonObject {}, required = emptyList()) },
+                execute = {
+                    val sinceMs = System.currentTimeMillis() - windowDays * 24L * 3600L * 1_000L
+                    val tasks = loadTasks(sinceMs)
+                    val digest = readTaskDigest?.invoke()
+                    listOf(
+                        UIMessagePart.Text(
+                            buildRecentTaskDigestPayload(
+                                digest = digest,
+                                tasks = tasks,
+                                windowDays = windowDays,
+                            ).toString()
+                        )
+                    )
+                },
+            )
+        )
+    }
+    val writeDigest = writeTaskDigest
+    if (writeDigest != null) {
+        add(
+            Tool(
+                name = "memory_curation_write_task_digest",
+                description = "Replace the recent-task digest written in the user's language. Strictly enforces a hard cap of $RECENT_TASK_DIGEST_MAX_TOKENS tokens; blank content clears the digest. Core memory is never touched.",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("content", buildJsonObject {
+                                put("type", "string")
+                                put("description", "Full revised recent-task digest (strictly <= $RECENT_TASK_DIGEST_MAX_TOKENS tokens); empty clears it.")
+                            })
+                        },
+                        required = listOf("content"),
+                    )
+                },
+                execute = { input ->
+                    val content = input.jsonObject["content"]?.jsonPrimitive?.contentOrNull
+                        ?: error("content is required")
+                    val candidate = validateRecentTaskDigestCandidate(content)
+                    val payload = if (candidate.accepted) {
+                        writeDigest(candidate.content)
+                        MemoryCurationSessionRegistry.recordTaskDigestWritten(sessionId)
+                        buildJsonObject {
+                            put("ok", true)
+                            put("estimated_tokens", candidate.estimatedTokens)
+                            put("max_tokens", RECENT_TASK_DIGEST_MAX_TOKENS)
+                        }
+                    } else {
+                        buildJsonObject {
+                            put("ok", false)
+                            put("error", candidate.error ?: "token_limit_exceeded")
+                            put(
+                                "detail",
+                                "Refused to write recent-task digest: estimated ${candidate.estimatedTokens} tokens exceeds hard limit of $RECENT_TASK_DIGEST_MAX_TOKENS tokens. Compress and retry.",
+                            )
+                            put("estimated_tokens", candidate.estimatedTokens)
+                            put("max_tokens", RECENT_TASK_DIGEST_MAX_TOKENS)
+                        }
+                    }
+                    listOf(UIMessagePart.Text(payload.toString()))
+                },
+            )
+        )
+    }
+}
+
 /**
  * Specialized toolset exposed EXCLUSIVELY to the periodic Memory Curation session.
  */
@@ -518,6 +702,10 @@ fun buildMemoryCurationTools(
     memoryOwnerId: String,
     isConversationExcluded: suspend (Uuid) -> Boolean = { false },
     sessionId: Uuid? = null,
+    loadRecentTasks: (suspend (sinceMs: Long) -> List<TaskSession>)? = null,
+    readTaskDigest: (suspend () -> RecentTaskDigest)? = null,
+    writeTaskDigest: (suspend (String) -> Unit)? = null,
+    taskSummaryDays: Int = 14,
 ): List<Tool> = listOf(
     Tool(
         name = "memory_curation_read_all_memories",
@@ -749,6 +937,12 @@ fun buildMemoryCurationTools(
             listOf(UIMessagePart.Text(buildJsonObject { put("results", appliedResults) }.toString()))
         },
     ),
+) + buildMemoryCurationTaskTools(
+    loadRecentTasks = loadRecentTasks,
+    readTaskDigest = readTaskDigest,
+    writeTaskDigest = writeTaskDigest,
+    taskSummaryDays = taskSummaryDays,
+    sessionId = sessionId,
 )
 
 /**

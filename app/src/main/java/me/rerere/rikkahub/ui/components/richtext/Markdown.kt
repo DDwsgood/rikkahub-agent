@@ -905,12 +905,12 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
         }
     }
 
-    // 渲染表格卡片（工具栏 + 表格）
+    // 渲染表格卡片（工具栏 + 表格，通透毛玻璃高斯模糊风格与 rikka-ui 一致）
     val tableShape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
             .padding(vertical = 8.dp)
-            .acrylicSurface(shape = tableShape, highOpacity = true)
+            .acrylicSurface(shape = tableShape, highOpacity = false)
     ) {
         Row(
             modifier = Modifier

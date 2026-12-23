@@ -1,0 +1,451 @@
+package me.rerere.rikkahub.ui.components.rikkaui
+
+/**
+ * Static validator, repair prompt generator, and plain-text projector for declarative `rikka-ui`.
+ * Mirrors all safety & semantic checks validated in the 56-case robustness audit.
+ */
+internal data class RikkaCheckIssue(
+    val code: String,
+    val severity: DiagnosticSeverity,
+    val message: String,
+    val hint: String? = null,
+    val line: Int = 1,
+    val column: Int = 1,
+)
+
+internal data class RikkaCheckResult(
+    val ok: Boolean,
+    val errors: Int,
+    val warnings: Int,
+    val issues: List<RikkaCheckIssue>,
+)
+
+internal object RikkaUiChecker {
+    private val BLOCKED_URL_SCHEMES = Regex("""^\s*(?:javascript|vbscript|data:text/html)\s*:""", RegexOption.IGNORE_CASE)
+
+    private val REQUIRED_PROPS: Map<String, Set<String>> = mapOf(
+        "Slider" to setOf("value", "min", "max"),
+        "Segmented" to setOf("value", "options"),
+        "Stepper" to setOf("value"),
+        "Toggle" to setOf("checked", "label"),
+        "MetricRow" to setOf("label", "value"),
+        "Progress" to setOf("value"),
+        "SearchImage" to setOf("query"),
+        "SourceList" to setOf("items"),
+    )
+
+    private val ENUM_PROPS: Map<Pair<String, String>, Set<String>> = mapOf(
+        ("Button" to "variant") to setOf("solid", "outline", "soft", "ghost"),
+        ("Button" to "tone") to setOf("default", "accent", "success", "warning", "danger"),
+        ("Button" to "size") to setOf("sm", "md"),
+        ("Segmented" to "size") to setOf("sm", "md"),
+        ("MetricRow" to "tone") to setOf("default", "accent", "info", "success", "warning", "danger", "muted"),
+        ("Callout" to "tone") to setOf("info", "success", "warning", "danger", "neutral"),
+        ("Progress" to "tone") to setOf("accent", "success", "warning", "danger", "info"),
+        ("SearchImage" to "ratio") to setOf("16:9", "4:3", "3:2", "1:1", "2:3"),
+        ("Chart" to "type") to setOf("bar", "line", "area", "donut", "pie", "spark", "sparkline"),
+    )
+
+    fun check(source: String?): RikkaCheckResult {
+        val prepared = RikkaUiParser.prepare(source)
+        val text = prepared.text
+        val doc = RikkaUiParser.parse(text, streaming = false)
+        val issues = mutableListOf<RikkaCheckIssue>()
+
+        fun add(code: String, severity: DiagnosticSeverity, msg: String, pos: Int, hint: String? = null) {
+            val (l, c) = RikkaUiParser.locate(text, pos)
+            issues.add(RikkaCheckIssue(code, severity, msg, hint, l + prepared.lineOffset, c))
+        }
+
+        // 1. Collect declarations (<state>, <derive>, <define>)
+        val stateDecls = linkedMapOf<String, Int>()
+        val stateStaticVals = linkedMapOf<String, Any>()
+        val deriveDecls = linkedMapOf<String, Pair<RikkaExpr, Int>>()
+        val templates = linkedSetOf<String>()
+
+        fun collectDecls(nodes: List<RikkaNode>) {
+            for (node in nodes) {
+                when (node) {
+                    is RikkaNode.IfNode -> node.branches.forEach { collectDecls(it.children) }
+                    is RikkaNode.ElementNode -> {
+                        if (node.origin == NodeOrigin.TAG && !node.svg) {
+                            when (node.name) {
+                                "state" -> node.attrs.forEach { a ->
+                                    if (a.name == "persist" || a.name == "...") return@forEach
+                                    if (stateDecls.containsKey(a.name)) {
+                                        add("duplicate-name", DiagnosticSeverity.WARNING, "\"${a.name}\" is declared twice", node.pos)
+                                    } else {
+                                        stateDecls[a.name] = node.pos
+                                        when (val v = a.value) {
+                                            is RikkaAttrValue.Static -> stateStaticVals[a.name] = v.value
+                                            is RikkaAttrValue.ExprVal -> if (v.expr is RikkaExpr.Literal && v.expr.value != null) {
+                                                stateStaticVals[a.name] = v.expr.value
+                                            }
+                                            else -> {}
+                                        }
+                                    }
+                                }
+                                "derive" -> node.attrs.forEach { a ->
+                                    val v = a.value
+                                    if (v !is RikkaAttrValue.ExprVal) {
+                                        add("bad-expression", DiagnosticSeverity.ERROR, "<derive> \"${a.name}\" must be an expression in braces", node.pos)
+                                    } else {
+                                        deriveDecls[a.name] = v.expr to node.pos
+                                    }
+                                }
+                                "define" -> {
+                                    val n = (node.attrs.firstOrNull { it.name == "name" }?.value as? RikkaAttrValue.Static)?.value?.toString()
+                                    if (!n.isNullOrBlank() && RikkaUiTags.isComponentName(n)) templates.add(n)
+                                }
+                                else -> collectDecls(node.children)
+                            }
+                        }
+                    }
+                    else -> {}
+                }
+            }
+        }
+        collectDecls(doc.children)
+
+        // 2. Detect circular <derive> dependencies
+        val deriveDeps = deriveDecls.mapValues { (_, pair) ->
+            val refs = linkedSetOf<String>()
+            if (pair.first !is RikkaExpr.Arrow) collectIdentRefs(pair.first, refs, emptySet())
+            refs.filter { it in deriveDecls }.toSet()
+        }
+        val visiting = linkedSetOf<String>()
+        val visited = hashSetOf<String>()
+        val cycleReported = hashSetOf<String>()
+        fun dfsDerive(name: String, stack: MutableList<String>) {
+            if (name in visited) return
+            if (name in visiting) {
+                val startIdx = stack.indexOf(name).coerceAtLeast(0)
+                val chain = stack.subList(startIdx, stack.size) + name
+                for (m in chain) {
+                    if (cycleReported.add(m)) {
+                        add(
+                            "bad-expression",
+                            DiagnosticSeverity.ERROR,
+                            "Derived value \"$m\" has a circular dependency (${chain.joinToString(" -> ")})",
+                            deriveDecls[m]?.second ?: 0,
+                            "Break the cycle so each <derive> depends only on <state> or earlier <derive> values.",
+                        )
+                    }
+                }
+                return
+            }
+            visiting.add(name)
+            stack.add(name)
+            for (dep in deriveDeps[name].orEmpty()) dfsDerive(dep, stack)
+            stack.removeAt(stack.lastIndex)
+            visiting.remove(name)
+            visited.add(name)
+        }
+        for (name in deriveDecls.keys) dfsDerive(name, mutableListOf())
+
+        // 3. Walk AST
+        var drawn = false
+        fun walk(nodes: List<RikkaNode>) {
+            for (node in nodes) {
+                when (node) {
+                    is RikkaNode.Markdown -> if (node.text.isNotBlank()) drawn = true
+                    is RikkaNode.Text -> if (node.value.isNotBlank()) drawn = true
+                    is RikkaNode.ExprNode -> drawn = true
+                    is RikkaNode.ConstNode -> {}
+                    is RikkaNode.LegacyHtmlWidget -> drawn = true
+                    is RikkaNode.LegacyBlock -> drawn = true
+                    is RikkaNode.Scoped -> walk(node.children)
+                    is RikkaNode.ArtifactRef -> drawn = true
+                    is RikkaNode.IfNode -> node.branches.forEach { walk(it.children) }
+                    is RikkaNode.EachNode -> {
+                        walk(node.children)
+                        node.empty?.let { walk(it) }
+                    }
+                    is RikkaNode.ElementNode -> {
+                        val tag = node.name
+                        if (node.svg && tag == "style") {
+                            add("blocked-style", DiagnosticSeverity.ERROR, "<style> inside <svg> is forbidden in declarative rikka-ui", node.pos)
+                            continue
+                        }
+                        if (!node.svg && tag == "style") {
+                            add("blocked-style", DiagnosticSeverity.ERROR, "<style> raw CSS block is forbidden in declarative rikka-ui", node.pos)
+                            continue
+                        }
+                        if (!node.svg && tag in RikkaUiTags.DECLARATION_TAGS) continue
+                        drawn = true
+
+                        if (!node.svg && tag in RikkaUiTags.HTML_TAGS && tag !in RikkaUiTags.PRIMITIVE_TAGS) {
+                            add(
+                                "blocked-html",
+                                DiagnosticSeverity.ERROR,
+                                "Raw HTML tag <$tag> is forbidden in declarative rikka-ui",
+                                node.pos,
+                                "Use semantic declarative tags (<card>, <box>, <row>, <grid>, <text>, <badge>, <Button>) instead.",
+                            )
+                            walk(node.children)
+                            continue
+                        }
+                        if (RikkaUiTags.isComponentName(tag) &&
+                            tag !in RikkaUiTags.ALL_COMPONENTS &&
+                            tag !in templates
+                        ) {
+                            val lowerHint = if (tag.lowercase() in RikkaUiTags.PRIMITIVE_TAGS) {
+                                "Write <${tag.lowercase()}> in lowercase."
+                            } else null
+                            add("unknown-component", DiagnosticSeverity.ERROR, "<$tag> is not a known rikka-ui component", node.pos, lowerHint)
+                        }
+
+                        // Attribute checks
+                        for (a in node.attrs) {
+                            val an = a.name
+                            if (an == "class" || an == "className" || an == "style" ||
+                                an.startsWith("class:") || an.startsWith("style:")
+                            ) {
+                                add("blocked-style", DiagnosticSeverity.ERROR, "Raw CSS attribute \"$an\" on <$tag> is forbidden", node.pos)
+                            }
+                            val lowerAn = an.lowercase()
+                            if (lowerAn == "href" || lowerAn == "src" || lowerAn == "poster") {
+                                val sv = (a.value as? RikkaAttrValue.Static)?.value?.toString()
+                                if (sv != null && BLOCKED_URL_SCHEMES.containsMatchIn(sv)) {
+                                    add("blocked-url", DiagnosticSeverity.ERROR, "$an on <$tag> uses a blocked URL scheme", node.pos)
+                                }
+                            }
+                            if ((an.startsWith("on:") || Regex("""^on[A-Z]""").containsMatchIn(an)) && a.value !is RikkaAttrValue.ExprVal) {
+                                add("bad-handler", DiagnosticSeverity.ERROR, "Handler \"$an\" on <$tag> must be in braces {…}", node.pos)
+                            }
+                            val enumAllowed = ENUM_PROPS[tag to an]
+                            if (enumAllowed != null) {
+                                val sv = (a.value as? RikkaAttrValue.Static)?.value?.toString()
+                                if (sv != null && sv !in enumAllowed) {
+                                    add(
+                                        "wrong-type",
+                                        DiagnosticSeverity.ERROR,
+                                        "<$tag> takes ${enumAllowed.joinToString(" | ")} for \"$an\" (got \"$sv\")",
+                                        node.pos,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Required props
+                        REQUIRED_PROPS[tag]?.forEach { req ->
+                            val hasProp = node.attrs.any { it.name == req || it.name == "bind:$req" || it.name == "..." }
+                            if (!hasProp) {
+                                add("missing-prop", DiagnosticSeverity.ERROR, "<$tag> requires \"$req\"", node.pos)
+                            }
+                        }
+
+                        // Segmented initial state vs static options consistency
+                        if (tag == "Segmented") {
+                            val bindVal = node.attrs.firstOrNull { it.name == "bind:value" }?.value
+                            val optVal = node.attrs.firstOrNull { it.name == "options" }?.value
+                            if (bindVal is RikkaAttrValue.ExprVal &&
+                                bindVal.expr is RikkaExpr.Ident &&
+                                stateStaticVals.containsKey(bindVal.expr.name) &&
+                                optVal is RikkaAttrValue.ExprVal &&
+                                optVal.expr is RikkaExpr.ArrayLit
+                            ) {
+                                val initVal = stateStaticVals[bindVal.expr.name]
+                                val staticOpts = extractStaticOptionValues(optVal.expr)
+                                if (staticOpts != null && staticOpts.isNotEmpty() && staticOpts.none { it.toString() == initVal.toString() }) {
+                                    add(
+                                        "unknown-value",
+                                        DiagnosticSeverity.ERROR,
+                                        "<Segmented> binds \"${bindVal.expr.name}\" whose initial <state> ($initVal) matches none of options ${staticOpts}",
+                                        node.pos,
+                                        "Set <state ${bindVal.expr.name}=\"${staticOpts.first()}\" />.",
+                                    )
+                                }
+                            }
+                        }
+
+                        walk(node.children)
+                    }
+                }
+            }
+        }
+        walk(doc.children)
+
+        // 4. Parser diagnostics
+        for (d in doc.diagnostics) {
+            val sev = if (d.code in setOf("unclosed-element", "unknown-tag", "blocked-tag")) {
+                DiagnosticSeverity.ERROR
+            } else {
+                d.severity
+            }
+            add(d.code, sev, d.message, d.pos)
+        }
+
+        if (!drawn && issues.none { it.severity == DiagnosticSeverity.ERROR }) {
+            add("empty", DiagnosticSeverity.ERROR, "The UI draws nothing", 0)
+        }
+
+        val errCount = issues.count { it.severity == DiagnosticSeverity.ERROR }
+        return RikkaCheckResult(
+            ok = errCount == 0,
+            errors = errCount,
+            warnings = issues.size - errCount,
+            issues = issues.sortedWith(compareBy({ it.line }, { it.column })),
+        )
+    }
+
+    fun repairMessage(result: RikkaCheckResult, limit: Int = 12): String {
+        val errors = result.issues.filter { it.severity == DiagnosticSeverity.ERROR }
+        if (errors.isEmpty()) return ""
+        val listed = errors.take(limit)
+        return buildString {
+            appendLine("The rikka-ui markup could not be rendered as written. Issues found:")
+            listed.forEach { i ->
+                append("- Line ${i.line}: ${i.message}.")
+                if (!i.hint.isNullOrBlank()) append(" ${i.hint}")
+                appendLine()
+            }
+            append("Fix these issues and output clean declarative rikka-ui markup (no raw HTML/CSS/JS).")
+        }
+    }
+
+    /** Clean plain-text projection for non-Rich-UI channels (e.g. Telegram). */
+    fun projectToPlainText(source: String?): String {
+        val doc = RikkaUiParser.parse(source, streaming = false)
+        val sb = StringBuilder()
+        fun walk(nodes: List<RikkaNode>) {
+            for (n in nodes) {
+                when (n) {
+                    is RikkaNode.Markdown -> sb.append(n.text.trim()).append('\n')
+                    is RikkaNode.Text -> sb.append(n.value)
+                    is RikkaNode.IfNode -> n.branches.firstOrNull()?.let { walk(it.children) }
+                    is RikkaNode.ElementNode -> {
+                        if (n.svg || n.name in RikkaUiTags.DECLARATION_TAGS) continue
+                        when (n.name) {
+                            "MetricRow" -> {
+                                val l = (n.attrs.firstOrNull { it.name == "label" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()
+                                val v = (n.attrs.firstOrNull { it.name == "value" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()
+                                if (l.isNotEmpty() || v.isNotEmpty()) sb.append("- ").append(l).append(": ").append(v).append('\n')
+                            }
+                            "Stat" -> {
+                                val l = (n.attrs.firstOrNull { it.name == "label" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()
+                                val v = (n.attrs.firstOrNull { it.name == "value" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()
+                                if (l.isNotEmpty() || v.isNotEmpty()) sb.append("- ").append(l).append(": ").append(v).append('\n')
+                            }
+                            "Callout" -> {
+                                val t = (n.attrs.firstOrNull { it.name == "title" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()
+                                if (t.isNotEmpty()) sb.append("**").append(t).append("** ")
+                                walk(n.children)
+                                sb.append('\n')
+                            }
+                            "title" -> {
+                                sb.append("\n**"); walk(n.children); sb.append("**\n")
+                            }
+                            "list-item" -> {
+                                sb.append("- "); walk(n.children); sb.append('\n')
+                            }
+                            else -> {
+                                walk(n.children)
+                                if (n.name in setOf("card", "box", "row", "grid")) sb.append('\n')
+                            }
+                        }
+                    }
+                    else -> {}
+                }
+            }
+        }
+        walk(doc.children)
+        return sb.toString().replace(Regex("""\n{3,}"""), "\n\n").trim()
+    }
+
+    private fun extractStaticOptionValues(arr: RikkaExpr.ArrayLit): List<Any>? {
+        val out = mutableListOf<Any>()
+        for (item in arr.items) {
+            if (item !is RikkaArg.Value) return null
+            when (val e = item.expr) {
+                is RikkaExpr.Literal -> if (e.value != null) out.add(e.value) else return null
+                is RikkaExpr.ObjectLit -> {
+                    val vp = e.props.firstOrNull { it is RikkaObjProp.Prop && it.key == "value" } as? RikkaObjProp.Prop
+                    val lit = vp?.value as? RikkaExpr.Literal
+                    if (lit?.value != null) out.add(lit.value) else return null
+                }
+                else -> return null
+            }
+        }
+        return out
+    }
+
+    private fun collectIdentRefs(expr: RikkaExpr, out: MutableSet<String>, shadowed: Set<String>) {
+        when (expr) {
+            is RikkaExpr.Ident -> if (expr.name !in shadowed) out.add(expr.name)
+            is RikkaExpr.Member -> {
+                collectIdentRefs(expr.obj, out, shadowed)
+                if (expr.computed && expr.propExpr != null) collectIdentRefs(expr.propExpr, out, shadowed)
+            }
+            is RikkaExpr.Call -> {
+                collectIdentRefs(expr.callee, out, shadowed)
+                expr.args.forEach { a ->
+                    collectIdentRefs(if (a is RikkaArg.Spread) a.arg else (a as RikkaArg.Value).expr, out, shadowed)
+                }
+            }
+            is RikkaExpr.Unary -> collectIdentRefs(expr.arg, out, shadowed)
+            is RikkaExpr.Binary -> {
+                collectIdentRefs(expr.left, out, shadowed)
+                collectIdentRefs(expr.right, out, shadowed)
+            }
+            is RikkaExpr.Logical -> {
+                collectIdentRefs(expr.left, out, shadowed)
+                collectIdentRefs(expr.right, out, shadowed)
+            }
+            is RikkaExpr.Cond -> {
+                collectIdentRefs(expr.test, out, shadowed)
+                collectIdentRefs(expr.thenBranch, out, shadowed)
+                collectIdentRefs(expr.elseBranch, out, shadowed)
+            }
+            is RikkaExpr.ArrayLit -> expr.items.forEach { a ->
+                collectIdentRefs(if (a is RikkaArg.Spread) a.arg else (a as RikkaArg.Value).expr, out, shadowed)
+            }
+            is RikkaExpr.ObjectLit -> expr.props.forEach { p ->
+                when (p) {
+                    is RikkaObjProp.Spread -> collectIdentRefs(p.arg, out, shadowed)
+                    is RikkaObjProp.Prop -> {
+                        if (p.computed && p.keyExpr != null) collectIdentRefs(p.keyExpr, out, shadowed)
+                        collectIdentRefs(p.value, out, shadowed)
+                    }
+                }
+            }
+            is RikkaExpr.TemplateStr -> expr.exprs.forEach { collectIdentRefs(it, out, shadowed) }
+            is RikkaExpr.Arrow -> {
+                val next = shadowed.toMutableSet()
+                expr.params.forEach { p ->
+                    when (p) {
+                        is RikkaPattern.Ident -> next.add(p.name)
+                        is RikkaPattern.ObjectPattern -> next.addAll(p.names)
+                        is RikkaPattern.ArrayPattern -> next.addAll(p.names)
+                    }
+                }
+                collectIdentRefs(expr.body, out, next)
+            }
+            is RikkaExpr.Block -> {
+                val next = shadowed.toMutableSet()
+                expr.body.forEach { s ->
+                    if (s is RikkaExpr.LetStmt) {
+                        s.init?.let { collectIdentRefs(it, out, next) }
+                        when (val p = s.pattern) {
+                            is RikkaPattern.Ident -> next.add(p.name)
+                            is RikkaPattern.ObjectPattern -> next.addAll(p.names)
+                            is RikkaPattern.ArrayPattern -> next.addAll(p.names)
+                        }
+                    } else {
+                        collectIdentRefs(s, out, next)
+                    }
+                }
+            }
+            is RikkaExpr.IfStmt -> {
+                collectIdentRefs(expr.test, out, shadowed)
+                collectIdentRefs(expr.thenBranch, out, shadowed)
+                expr.elseBranch?.let { collectIdentRefs(it, out, shadowed) }
+            }
+            is RikkaExpr.ReturnStmt -> expr.arg?.let { collectIdentRefs(it, out, shadowed) }
+            is RikkaExpr.Assign -> collectIdentRefs(expr.value, out, shadowed)
+            is RikkaExpr.Update -> collectIdentRefs(expr.target, out, shadowed)
+            is RikkaExpr.LetStmt -> expr.init?.let { collectIdentRefs(it, out, shadowed) }
+            is RikkaExpr.Literal -> {}
+        }
+    }
+}

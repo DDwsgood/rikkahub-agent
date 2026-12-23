@@ -14,6 +14,8 @@ private val TOOL_DISPLAY_NAME_RES: Map<String, Int> = mapOf(
     "memory_curation_read_conversations" to R.string.tool_display_memory_curation_read_conversations,
     "memory_curation_write_core_memory" to R.string.tool_display_memory_curation_write_core_memory,
     "memory_curation_manage_rag" to R.string.tool_display_memory_curation_manage_rag,
+    "memory_curation_read_tasks" to R.string.tool_display_memory_curation_read_tasks,
+    "memory_curation_write_task_digest" to R.string.tool_display_memory_curation_write_task_digest,
     "search_web" to R.string.tool_display_search_web,
     "search_media" to R.string.tool_display_search_media,
     "scrape_web" to R.string.chat_message_tool_scrape_web,

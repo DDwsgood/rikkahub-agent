@@ -73,7 +73,7 @@ fun DataTable(
     BoxWithConstraints(
         modifier = modifier.then(
             if (outerBorder != null) {
-                Modifier.acrylicSurface(shape = shape, highOpacity = true)
+                Modifier.acrylicSurface(shape = shape, highOpacity = false)
             } else {
                 Modifier.clip(shape)
             }

@@ -1,5 +1,10 @@
 package me.rerere.rikkahub.service
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
@@ -32,6 +37,30 @@ import java.time.Instant
 import kotlin.uuid.Uuid
 
 class ChatServiceTest {
+    @Test
+    fun `queued shadow cannot reinstall an archive after restore releases the lock`() = runBlocking {
+        val archive = ConversationCompaction(
+            conversationId = Uuid.random(), summary = "<context_archive>old", tailStartNodeId = null,
+            sourceEndNodeId = Uuid.random(), summaryModelId = Uuid.random(), isAuto = false,
+            sourceTokenEstimate = 500, createdAt = Instant.EPOCH,
+        )
+        var current: ConversationCompaction? = archive
+        val mutex = Mutex()
+        val shadow = mutex.withLock {
+            val queued = async(start = CoroutineStart.UNDISPATCHED) {
+                commitShadowIfUnchanged(mutex, archive, { current }) {
+                    current = archive.copy(pendingSummary = "stale")
+                }
+            }
+            assertFalse(queued.isCompleted)
+            current = null
+            queued
+        }
+        assertFalse(shadow.await())
+        assertNull(current)
+        assertTrue(commitShadowIfUnchanged(mutex, null, { current }) { assertTrue(mutex.isLocked) })
+    }
+
     @Test
     fun `fork conversation inherits folder and workspace context`() {
         val source = Conversation(

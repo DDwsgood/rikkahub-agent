@@ -88,6 +88,9 @@ import me.rerere.rikkahub.data.ai.mcp.buildMcpToolName
 import me.rerere.rikkahub.data.ai.tools.CODE_MODE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.DEFAULT_INITIAL_EXPOSED_TOOLS
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
+import me.rerere.rikkahub.data.ai.ArchivePlan
+import me.rerere.rikkahub.data.ai.ArchiveTask
+import me.rerere.rikkahub.data.ai.ContextArchiver
 import me.rerere.rikkahub.data.ai.GenerationLoop
 import me.rerere.rikkahub.data.ai.ContextBudgetPlanner
 import me.rerere.rikkahub.data.ai.ContextCompactionPlanner
@@ -137,6 +140,9 @@ import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskTriggerSource
+import me.rerere.rikkahub.data.bot.ArchiveTransition
+import me.rerere.rikkahub.data.bot.ArchiveUndoRecord
+import me.rerere.rikkahub.data.bot.ContextArchiveStore
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.TaskPresentationMode
@@ -411,6 +417,19 @@ internal fun replaceToolCallPart(
 internal fun automaticCompactionNoOpResult(existingCompaction: ConversationCompaction?): ConversationCompaction =
     existingCompaction
         ?: throw IllegalStateException("No new messages available for automatic compaction")
+
+/** A restore can change the active summary without changing any of the source messages. */
+internal suspend fun commitShadowIfUnchanged(
+    mutex: Mutex,
+    expected: ConversationCompaction?,
+    readCurrent: suspend () -> ConversationCompaction?,
+    writePending: suspend (ConversationCompaction?) -> Unit,
+): Boolean = mutex.withLock {
+    val current = readCurrent()
+    if (current != expected) return@withLock false
+    writePending(current)
+    true
+}
 
 /**
  * Records [compaction] via [onCreated] only when it is non-null, then returns it unchanged.
@@ -965,6 +984,7 @@ class ChatService(
     private val taskSessionEngine: me.rerere.rikkahub.data.bot.TaskSessionEngine? = null,
     private val taskEscalationCoordinator: me.rerere.rikkahub.data.bot.TaskEscalationCoordinator? = null,
     private val coreMemoryStore: me.rerere.rikkahub.data.bot.CoreMemoryStore? = null,
+    private val contextArchiveStore: ContextArchiveStore? = null,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
@@ -1017,8 +1037,11 @@ class ChatService(
         sessionMutexes.getOrPut(conversationId) { Mutex() }
 
     private val compactionMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    // The archive journal and shadow jobs outlive the in-memory chat session.
+    private val mainCompactionMutex = Mutex()
     private fun compactionMutexFor(conversationId: Uuid): Mutex =
-        compactionMutexes.getOrPut(conversationId) { Mutex() }
+        if (ContextArchiver.ownsArchive(conversationId)) mainCompactionMutex
+        else compactionMutexes.getOrPut(conversationId) { Mutex() }
 
     /** Serialises full conversation rewrites, including periodic streaming snapshots. */
     private val persistenceMutexes = ConcurrentHashMap<Uuid, Mutex>()
@@ -2607,6 +2630,10 @@ class ChatService(
                 memoryOwnerId = ownerId,
                 isConversationExcluded = isExcluded,
                 sessionId = conversationId,
+                loadRecentTasks = ::loadTasksForCuration,
+                readTaskDigest = contextArchiveStore?.let { store -> store::recentTaskDigest },
+                writeTaskDigest = contextArchiveStore?.let { store -> { content: String -> store.writeRecentTaskDigest(content) } },
+                taskSummaryDays = settings.contextArchive.taskSummaryDays,
             )
         }
 
@@ -3029,6 +3056,11 @@ class ChatService(
                     assistant = assistant,
                     model = model,
                     processingStatus = session.processingStatus,
+                    // Task results and scheduled briefings continue existing work; only a person
+                    // starting a new turn may fold it.
+                    allowArchive = ContextArchiver.ownsArchive(conversationId) &&
+                        session.activeTurnOrigin != TurnOrigin.TASK &&
+                        session.activeTurnOrigin != TurnOrigin.CRON,
                 )
             } else {
                 ContextCompactionView.buildForRange(
@@ -3797,6 +3829,10 @@ class ChatService(
                     memoryOwnerId = ownerId,
                     isConversationExcluded = isCurationConvExcluded,
                     sessionId = conversationId,
+                    loadRecentTasks = ::loadTasksForCuration,
+                    readTaskDigest = contextArchiveStore?.let { store -> store::recentTaskDigest },
+                    writeTaskDigest = contextArchiveStore?.let { store -> { content: String -> store.writeRecentTaskDigest(content) } },
+                    taskSummaryDays = settings.contextArchive.taskSummaryDays,
                 )
             } else {
                 buildList {
@@ -4527,8 +4563,18 @@ class ChatService(
         processingStatus: MutableStateFlow<String?>,
         force: Boolean = false,
         compactEntireContext: Boolean = false,
+        allowArchive: Boolean = false,
     ): CompactedMessageView {
         var view = loadCompactedMessageView(conversation)
+        if (allowArchive && !force) {
+            archiveFinishedTurns(conversation, view, settings, model)?.let { archived ->
+                view = archived
+                // Usage stored on the kept messages still describes the request before archiving
+                // and would trigger MicroCompact on a context that is already small.
+                val contextLength = compactionContextLength(settings, model) ?: 128_000
+                if (ContextBudgetPlanner.estimateContextTokens(view.messages) < contextLength / 2) return view
+            }
+        }
         if (!settings.enableAutoCompaction) {
             return if (view.compaction?.isAuto == true) {
                 ContextCompactionView.build(conversation, null)
@@ -4686,6 +4732,183 @@ class ChatService(
         } finally {
             processingStatus.value = null
         }
+    }
+
+    private suspend fun archiveFinishedTurns(
+        conversation: Conversation,
+        view: CompactedMessageView,
+        settings: Settings,
+        model: Model,
+    ): CompactedMessageView? {
+        val store = contextArchiveStore ?: return null
+        val config = settings.contextArchive
+        if (!config.idleEnabled && !config.overnightEnabled) return null
+        return try {
+            val now = System.currentTimeMillis()
+            val cutoff = ContextArchiver.latestCutoffMs(now, config.dayCutoffMinutes, java.time.ZoneId.systemDefault())
+            // Only look up tasks that can pin a turn. Read the longer digest window once we have a plan.
+            val tasks = loadArchiveTasks(cutoff - 86_400_000L)
+            val plan = ContextArchiver.planAutomatic(
+                nodes = conversation.messageNodes,
+                rawTailStart = view.rawTailStartIndex,
+                existing = view.compaction,
+                estimatedTokens = ContextBudgetPlanner.estimateInputTokens(view.messages),
+                settings = config,
+                tasks = tasks,
+            ) ?: return null
+            compactionMutexFor(conversation.id).withLock {
+                val current = conversationRepo.getCompaction(conversation.id)
+                if (current != view.compaction || System.currentTimeMillis() < store.state(current).holdUntilMs) {
+                    return@withLock null
+                }
+                storeArchive(store, conversation, view, plan, settings, model.id)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Automatic context archive failed; sending the unarchived context", e)
+            null
+        }
+    }
+
+    /** Caller must hold [compactionMutexFor] for the conversation. */
+    private suspend fun storeArchive(
+        store: ContextArchiveStore,
+        conversation: Conversation,
+        view: CompactedMessageView,
+        plan: ArchivePlan,
+        settings: Settings,
+        modelId: Uuid,
+    ): CompactedMessageView {
+        shadowCompactionJobs.remove(conversation.id)?.cancelAndJoin()
+        val nodes = conversation.messageNodes
+        // The millisecond timestamp is the persisted undo identity, including on rapid re-archives.
+        val previousMs = view.compaction?.createdAt?.toEpochMilli() ?: 0L
+        val now = Instant.ofEpochMilli(maxOf(System.currentTimeMillis(), previousMs + 1))
+        val digest = store.recentTaskDigest()
+        val archive = ConversationCompaction(
+            conversationId = conversation.id,
+            summary = ContextArchiver.render(
+                nodes = nodes,
+                plan = plan,
+                existing = view.compaction,
+                nowMs = now.toEpochMilli(),
+                settings = settings.contextArchive,
+                tasks = loadArchiveTasks(now.toEpochMilli() - settings.contextArchive.taskSummaryDays * 86_400_000L),
+                taskDigest = digest.content,
+                taskDigestUpdatedAtMs = digest.updatedAtMs,
+            ),
+            tailStartNodeId = nodes.getOrNull(plan.boundary)?.id,
+            sourceEndNodeId = nodes[plan.boundary - 1].id,
+            summaryModelId = modelId,
+            // Not produced by size-based compaction, so turning that off must not hide it.
+            isAuto = false,
+            sourceTokenEstimate = ContextBudgetPlanner.estimateContextTokens(view.messages),
+            createdAt = now,
+        )
+        store.prepare(ArchiveTransition(ArchiveUndoRecord.of(archive, view.compaction)))
+        conversationRepo.upsertCompaction(archive)
+        clearMicroCompactState(conversation.id)
+        prefixCache.invalidate(conversation.id)
+        val archivedView = ContextCompactionView.build(conversation, archive)
+        Log.i(
+            TAG,
+            "Archived context (${plan.kind.wire}): nodes=${plan.boundary}/${nodes.size}, " +
+                "tokens ${archive.sourceTokenEstimate} -> " +
+                "${ContextBudgetPlanner.estimateContextTokens(archivedView.messages)}",
+        )
+        return archivedView
+    }
+
+    private suspend fun loadTasksForCuration(sinceMs: Long): List<TaskSession> =
+        taskSessionRepository?.listTasksSince(sinceMs).orEmpty()
+
+    private suspend fun loadArchiveTasks(sinceMs: Long): List<ArchiveTask> =
+        taskSessionRepository?.listTasksSince(sinceMs).orEmpty().map { task ->
+            ArchiveTask(
+                id = task.conversationId.toString(),
+                title = task.title,
+                status = task.status.wire,
+                summary = task.summary,
+                active = task.status.isActive,
+                scheduled = task.triggerSource == TaskTriggerSource.CRON ||
+                    task.triggerSource == TaskTriggerSource.WORKFLOW,
+                updatedAtMs = task.updatedAtMs,
+                finishedAtMs = task.finishedAtMs,
+            )
+        }
+
+    /** Folds everything said so far in the Main Bot conversation, on the user's request. */
+    suspend fun archiveMainContext(): Result<Unit> = withIdleMainSession { conversation, store ->
+        val view = loadCompactedMessageView(conversation)
+        val plan = ContextArchiver.planManual(
+            nodes = conversation.messageNodes,
+            rawTailStart = view.rawTailStartIndex,
+            existing = view.compaction,
+        ) ?: error(context.getString(R.string.context_archive_error_nothing))
+        val settings = settingsStore.awaitLoadedSettings()
+        store.state(view.compaction)
+        storeArchive(store, conversation, view, plan, settings, settings.chatModelId)
+    }
+
+    /** Undoes the latest archive and pauses automatic archiving until the next day boundary. */
+    suspend fun restoreArchivedContext(): Result<Unit> = withIdleMainSession { conversation, store ->
+        shadowCompactionJobs.remove(conversation.id)?.cancelAndJoin()
+        val current = conversationRepo.getCompaction(conversation.id)
+        val undo = store.state(current).undo?.takeIf { it.matches(current) }
+            ?: error(context.getString(R.string.context_archive_error_restore_unavailable))
+        val previous = undo.previousCompaction()
+        val cutoffMinutes = settingsStore.awaitLoadedSettings().contextArchive.dayCutoffMinutes
+        store.prepare(ArchiveTransition(
+            undo = undo,
+            restoreUntilMs = ContextArchiver.nextCutoffMs(
+                nowMs = System.currentTimeMillis(),
+                cutoffMinutes = cutoffMinutes,
+                zone = java.time.ZoneId.systemDefault(),
+            ),
+        ))
+        if (previous != null) {
+            conversationRepo.upsertCompaction(previous)
+        } else {
+            conversationRepo.clearCompaction(conversation.id)
+        }
+        clearMicroCompactState(conversation.id)
+        prefixCache.invalidate(conversation.id)
+    }
+
+    suspend fun canRestoreArchivedContext(): Boolean =
+        compactionMutexFor(MAIN_BOT_CONVERSATION_ID).withLock {
+            val current = conversationRepo.getCompaction(MAIN_BOT_CONVERSATION_ID)
+            contextArchiveStore?.state(current)?.undo?.matches(current) == true
+        }
+
+    /** Runs [block] only while no turn is running, and keeps one from starting meanwhile. */
+    private suspend fun withIdleMainSession(
+        block: suspend (Conversation, ContextArchiveStore) -> Unit,
+    ): Result<Unit> = try {
+        val store = checkNotNull(contextArchiveStore) { "Context archive store is unavailable" }
+        val session = getOrCreateSession(MAIN_BOT_CONVERSATION_ID)
+        session.withRefSuspend {
+            check(!session.isGenerating && session.sendExecutionMutex.tryLock()) {
+                context.getString(R.string.context_archive_error_busy)
+            }
+            try {
+                ensureHydrated(MAIN_BOT_CONVERSATION_ID)
+                val conversation = session.state.value
+                check(!ContextArchiver.hasPendingTool(conversation.messageNodes)) {
+                    context.getString(R.string.context_archive_error_busy)
+                }
+                compactionMutexFor(MAIN_BOT_CONVERSATION_ID).withLock { block(conversation, store) }
+            } finally {
+                session.sendExecutionMutex.unlock()
+            }
+        }
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Context archive action failed", e)
+        Result.failure(e)
     }
 
     private suspend fun loadCompactedMessageView(conversation: Conversation): CompactedMessageView {
@@ -5328,15 +5551,20 @@ class ChatService(
                     sourceTokenEstimate = ContextBudgetPlanner.estimateInputTokens(messagesToSummarize),
                     sourceFingerprint = initialSourceFingerprint,
                 )
-                val latestCompaction = conversationRepo.getCompaction(conversationId)
-                val updated = me.rerere.rikkahub.data.ai.ShadowCompactor.attachPending(
-                    existing = latestCompaction,
-                    conversationId = conversationId,
-                    candidate = candidate,
-                    summaryModelId = compressionModel.id,
-                )
-                conversationRepo.upsertCompaction(updated)
-                Log.i(TAG, "Tier 2 shadow compaction checkpoint stored for $conversationId")
+                val committed = commitShadowIfUnchanged(
+                    mutex = compactionMutexFor(conversationId),
+                    expected = view.compaction,
+                    readCurrent = { conversationRepo.getCompaction(conversationId) },
+                ) { latestCompaction ->
+                    val updated = me.rerere.rikkahub.data.ai.ShadowCompactor.attachPending(
+                        existing = latestCompaction,
+                        conversationId = conversationId,
+                        candidate = candidate,
+                        summaryModelId = compressionModel.id,
+                    )
+                    conversationRepo.upsertCompaction(updated)
+                }
+                if (committed) Log.i(TAG, "Tier 2 shadow compaction checkpoint stored for $conversationId")
             }.onFailure { err ->
                 Log.w(TAG, "Tier 2 shadow compaction failed for $conversationId", err)
             }

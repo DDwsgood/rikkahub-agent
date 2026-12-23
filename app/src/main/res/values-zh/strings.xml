@@ -3188,6 +3188,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_display_memory_curation_read_conversations">读取去敏会话</string>
   <string name="tool_display_memory_curation_write_core_memory">写入固定主记忆</string>
   <string name="tool_display_memory_curation_manage_rag">整理 RAG 记忆库</string>
+  <string name="tool_display_memory_curation_read_tasks">读取近期任务</string>
+  <string name="tool_display_memory_curation_write_task_digest">写入近期任务总结</string>
   <string name="tool_display_conversation_history">查看原始历史</string>
   <string name="tool_display_workspace_status">工作区状态</string>
   <string name="tool_display_workspace_manage">管理工作区</string>
@@ -3384,4 +3386,42 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="skills_import_error_github_untrusted_url">文件下载地址不受信任：%1$s</string>
   <string name="skills_import_error_github_html_file">SKILL.md 看起来是 HTML 页面而不是技能文件</string>
   <string name="workspace_hub_core_install_failed">核心环境安装失败</string>
+
+  <!-- Context archive -->
+  <string name="rikka_ui_too_complex">交互内容过于复杂，无法显示。请让助手生成更简洁的版本。</string>
+  <string name="context_archive_title">上下文归档</string>
+  <string name="context_archive_desc">把已完成的任务折叠成简短日志，让主 Bot 的上下文保持精简</string>
+  <string name="context_archive_intro">这些设置只影响主 Bot 的对话，不会打断正在执行的长任务，原始消息仍保留在数据库中。</string>
+  <string name="context_archive_section_idle">闲时压缩</string>
+  <string name="context_archive_idle_enabled">闲时自动压缩</string>
+  <string name="context_archive_idle_enabled_desc">空闲超过设定时长后，在你发来下一条消息时，先把已完成的对话折叠成简短日志</string>
+  <string name="context_archive_idle_minutes">闲时压缩等待时长</string>
+  <string name="context_archive_idle_min_tokens">上下文超过以下值才压缩</string>
+  <string name="context_archive_idle_keep_turns">保留最近原文轮数</string>
+  <string name="context_archive_section_overnight">隔夜压缩</string>
+  <string name="context_archive_overnight_enabled">切日时压缩</string>
+  <string name="context_archive_overnight_enabled_desc">切日时间后的第一条消息到达时，折叠前一天已完成的任务</string>
+  <string name="context_archive_day_cutoff">切日时间</string>
+  <string name="context_archive_day_cutoff_desc">一天的开始时间（本地时间）</string>
+  <string name="context_archive_log_days">会话日志保留天数</string>
+  <string name="context_archive_section_summary">近期任务总结</string>
+  <string name="context_archive_summary_days">近期任务总结范围</string>
+  <string name="context_archive_open_curation_job">记忆整理定时任务</string>
+  <string name="context_archive_summary_job_explain">总结由定期的记忆整理任务生成。该任务默认每 5 天运行一次，可打开它调整频率，例如改为每天。</string>
+  <string name="context_archive_value_minutes">%1$d 分钟</string>
+  <string name="context_archive_value_tokens_k">%1$dK tokens</string>
+  <string name="context_archive_value_turns">%1$d 轮</string>
+  <string name="context_archive_value_days">%1$d 天</string>
+  <string name="context_archive_dialog_value">数值</string>
+  <string name="context_archive_dialog_range">允许范围：%1$d–%2$d</string>
+  <string name="context_archive_hour">小时</string>
+  <string name="context_archive_minute">分钟</string>
+  <string name="context_archive_archive_now">归档当前任务</string>
+  <string name="context_archive_restore">恢复完整上下文</string>
+  <string name="context_archive_archive_success">已归档当前任务，原文仍保留；可用「恢复完整上下文」撤销。</string>
+  <string name="context_archive_restore_success">已恢复完整上下文。</string>
+  <string name="context_archive_action_failed">操作失败</string>
+  <string name="context_archive_error_busy">Bot 正在回复或等待你确认，请先完成或停止后再归档</string>
+  <string name="context_archive_error_nothing">没有可归档的对话内容</string>
+  <string name="context_archive_error_restore_unavailable">没有可恢复的归档</string>
 </resources>

@@ -1394,8 +1394,27 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                 }
             }
 
-            ArtifactType.RIKKA_UI, ArtifactType.TEXT -> {
+            ArtifactType.TEXT -> {
                 staged += artifact
+            }
+
+            ArtifactType.RIKKA_UI -> {
+                val body = artifact.content.orEmpty()
+                val isLegacyHtml = artifact.mimeType.equals("text/html", ignoreCase = true) ||
+                    me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector.isLegacyHtmlWidget(body)
+                if (isLegacyHtml) {
+                    staged += artifact.copy(mimeType = artifact.mimeType?.takeIf { it.isNotBlank() } ?: "text/html")
+                } else {
+                    val check = me.rerere.rikkahub.ui.components.rikkaui.RikkaUiChecker.check(body)
+                    if (check.ok) {
+                        staged += artifact.copy(mimeType = artifact.mimeType?.takeIf { it.isNotBlank() } ?: "text/x-rikka-ui")
+                    } else {
+                        val firstErr = check.issues.firstOrNull {
+                            it.severity == me.rerere.rikkahub.ui.components.rikkaui.DiagnosticSeverity.ERROR
+                        }?.message ?: "invalid_rikka_ui"
+                        rejected += "${artifact.title}: invalid_rikka_ui($firstErr)"
+                    }
+                }
             }
 
             ArtifactType.IMAGE, ArtifactType.VIDEO, ArtifactType.FILE -> {

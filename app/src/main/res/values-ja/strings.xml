@@ -2831,6 +2831,8 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="tool_display_memory_curation_read_conversations">マスク済み会話を読み取る</string>
   <string name="tool_display_memory_curation_write_core_memory">固定コアメモリを書き込む</string>
   <string name="tool_display_memory_curation_manage_rag">RAG メモリを整理</string>
+  <string name="tool_display_memory_curation_read_tasks">最近のタスクを読み取る</string>
+  <string name="tool_display_memory_curation_write_task_digest">最近のタスク要約を書き込む</string>
   <string name="tool_display_conversation_history">元の会話履歴</string>
   <string name="tool_display_workspace_status">ワークスペース状態</string>
   <string name="tool_display_workspace_manage">ワークスペース管理</string>
@@ -2864,4 +2866,42 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="tool_display_app_quick_message_manage">定型文を管理</string>
   <string name="tool_display_app_doctor_run">診断を実行</string>
   <string name="tool_display_app_open_system_setting">システム設定を開く</string>
+
+  <!-- Context archive -->
+  <string name="rikka_ui_too_complex">操作画面が複雑すぎるため表示できません。よりシンプルな内容をリクエストしてください。</string>
+  <string name="context_archive_title">コンテキストのアーカイブ</string>
+  <string name="context_archive_desc">完了したタスクを短いログにまとめ、メイン Bot のコンテキストを軽く保ちます</string>
+  <string name="context_archive_intro">この設定はメイン Bot の会話にだけ影響します。実行中の長いタスクを中断することはなく、元のメッセージはデータベースに残ります。</string>
+  <string name="context_archive_section_idle">アイドル時の圧縮</string>
+  <string name="context_archive_idle_enabled">アイドル時に圧縮する</string>
+  <string name="context_archive_idle_enabled_desc">一定時間あけてからメッセージを送ると、先に完了したやり取りを短いログにまとめます</string>
+  <string name="context_archive_idle_minutes">圧縮までの待ち時間</string>
+  <string name="context_archive_idle_min_tokens">コンテキストが次の値を超えた場合のみ</string>
+  <string name="context_archive_idle_keep_turns">原文のまま残す直近のやり取り数</string>
+  <string name="context_archive_section_overnight">夜間圧縮</string>
+  <string name="context_archive_overnight_enabled">日付の切り替わりに圧縮する</string>
+  <string name="context_archive_overnight_enabled_desc">切り替え時刻を過ぎた最初のメッセージで、前日までの完了したやり取りをまとめます</string>
+  <string name="context_archive_day_cutoff">日付の切り替え時刻</string>
+  <string name="context_archive_day_cutoff_desc">この時刻から新しい一日が始まります（端末の現地時刻）</string>
+  <string name="context_archive_log_days">会話ログの保存期間</string>
+  <string name="context_archive_section_summary">最近のタスクの要約</string>
+  <string name="context_archive_summary_days">要約に含める完了タスクの期間</string>
+  <string name="context_archive_open_curation_job">メモリ整理ジョブ</string>
+  <string name="context_archive_summary_job_explain">要約は定期的なメモリ整理ジョブが作成します。既定では 5 日ごとに実行され、頻度はそこで変更できます（毎日など）。</string>
+  <string name="context_archive_value_minutes">%1$d 分</string>
+  <string name="context_archive_value_tokens_k">%1$dK トークン</string>
+  <string name="context_archive_value_turns">%1$d ターン</string>
+  <string name="context_archive_value_days">%1$d 日</string>
+  <string name="context_archive_dialog_value">値</string>
+  <string name="context_archive_dialog_range">設定範囲: %1$d–%2$d</string>
+  <string name="context_archive_hour">時</string>
+  <string name="context_archive_minute">分</string>
+  <string name="context_archive_archive_now">現在のタスクをアーカイブ</string>
+  <string name="context_archive_restore">完全なコンテキストを復元</string>
+  <string name="context_archive_archive_success">現在のタスクをアーカイブしました。原文は保持されているので、「完全なコンテキストを復元」で元に戻せます。</string>
+  <string name="context_archive_restore_success">完全なコンテキストを復元しました。</string>
+  <string name="context_archive_action_failed">操作に失敗しました</string>
+  <string name="context_archive_error_busy">Bot が返信中か確認待ちです。完了または停止してからアーカイブしてください</string>
+  <string name="context_archive_error_nothing">アーカイブできる会話がありません</string>
+  <string name="context_archive_error_restore_unavailable">復元できるアーカイブがありません</string>
 </resources>

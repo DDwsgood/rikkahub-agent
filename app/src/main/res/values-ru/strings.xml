@@ -2831,6 +2831,8 @@
   <string name="tool_display_memory_curation_read_conversations">Чтение обезличенных чатов</string>
   <string name="tool_display_memory_curation_write_core_memory">Запись основной памяти</string>
   <string name="tool_display_memory_curation_manage_rag">Управление памятью RAG</string>
+  <string name="tool_display_memory_curation_read_tasks">Чтение недавних задач</string>
+  <string name="tool_display_memory_curation_write_task_digest">Запись сводки недавних задач</string>
   <string name="tool_display_conversation_history">История диалога</string>
   <string name="tool_display_workspace_status">Состояние рабочей области</string>
   <string name="tool_display_workspace_manage">Управление рабочей областью</string>
@@ -2864,4 +2866,42 @@
   <string name="tool_display_app_quick_message_manage">Быстрые сообщения</string>
   <string name="tool_display_app_doctor_run">Запуск диагностики</string>
   <string name="tool_display_app_open_system_setting">Открыть настройки системы</string>
+
+  <!-- Context archive -->
+  <string name="rikka_ui_too_complex">Интерактивное содержимое слишком сложное для отображения. Попросите упростить его.</string>
+  <string name="context_archive_title">Архив контекста</string>
+  <string name="context_archive_desc">Сворачивает завершённые задачи в короткий журнал, чтобы контекст главного Bot оставался компактным</string>
+  <string name="context_archive_intro">Эти настройки влияют только на беседу главного Bot. Они не прерывают выполняющуюся долгую задачу, а исходные сообщения остаются в базе данных.</string>
+  <string name="context_archive_section_idle">Сжатие в простое</string>
+  <string name="context_archive_idle_enabled">Сжимать в простое</string>
+  <string name="context_archive_idle_enabled_desc">Когда вы пишете после достаточно долгой паузы, завершённые обмены сначала сворачиваются в короткий журнал</string>
+  <string name="context_archive_idle_minutes">Время простоя до сжатия</string>
+  <string name="context_archive_idle_min_tokens">Только если контекст больше</string>
+  <string name="context_archive_idle_keep_turns">Последних обменов без изменений</string>
+  <string name="context_archive_section_overnight">Сжатие при смене дня</string>
+  <string name="context_archive_overnight_enabled">Сжимать при смене дня</string>
+  <string name="context_archive_overnight_enabled_desc">При первом сообщении после времени смены дня сворачиваются завершённые обмены за прошлый день</string>
+  <string name="context_archive_day_cutoff">Время смены дня</string>
+  <string name="context_archive_day_cutoff_desc">С этого местного времени начинается новый день</string>
+  <string name="context_archive_log_days">Срок хранения журнала сессии</string>
+  <string name="context_archive_section_summary">Сводка недавних задач</string>
+  <string name="context_archive_summary_days">Включать завершённые задачи за последние</string>
+  <string name="context_archive_open_curation_job">Задача сортировки памяти</string>
+  <string name="context_archive_summary_job_explain">Сводку формирует периодическая задача сортировки памяти. По умолчанию она запускается раз в 5 дней; частоту можно изменить там, например на ежедневную.</string>
+  <string name="context_archive_value_minutes">%1$d мин</string>
+  <string name="context_archive_value_tokens_k">%1$d тыс. токенов</string>
+  <string name="context_archive_value_turns">%1$d обменов</string>
+  <string name="context_archive_value_days">%1$d дн.</string>
+  <string name="context_archive_dialog_value">Значение</string>
+  <string name="context_archive_dialog_range">Допустимый диапазон: %1$d–%2$d</string>
+  <string name="context_archive_hour">Часы</string>
+  <string name="context_archive_minute">Минуты</string>
+  <string name="context_archive_archive_now">Архивировать текущую задачу</string>
+  <string name="context_archive_restore">Восстановить полный контекст</string>
+  <string name="context_archive_archive_success">Текущая задача архивирована. Исходные сообщения сохранены, поэтому действие можно отменить через «Восстановить полный контекст».</string>
+  <string name="context_archive_restore_success">Полный контекст восстановлен.</string>
+  <string name="context_archive_action_failed">Не удалось выполнить действие</string>
+  <string name="context_archive_error_busy">Bot отвечает или ждёт вашего подтверждения. Завершите или остановите его, затем архивируйте</string>
+  <string name="context_archive_error_nothing">Нет содержимого для архивации</string>
+  <string name="context_archive_error_restore_unavailable">Нет архива для восстановления</string>
 </resources>

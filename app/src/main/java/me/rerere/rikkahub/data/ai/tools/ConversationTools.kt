@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -12,7 +13,9 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.MicroCompact
+import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
+import me.rerere.rikkahub.data.db.fts.MessageSearchSource
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
@@ -20,6 +23,20 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalDate
 import kotlin.uuid.Uuid
+
+/**
+ * Renders one `conversation_search` hit. `node_id` is only meaningful for persisted messages;
+ * task/artifact/memory hits reuse the field for other identifiers, so it stays hidden there.
+ */
+internal fun buildConversationSearchResultJson(result: MessageSearchResult): JsonObject = buildJsonObject {
+    put("conversation_id", result.conversationId)
+    put("title", result.title.ifBlank { "Untitled" })
+    put("snippet", result.snippet)
+    put("date", result.updateAt.toLocalDate())
+    if (result.source == MessageSearchSource.MESSAGE) {
+        put("node_id", result.nodeId)
+    }
+}
 
 /**
  * Tools that let the assistant query past conversations and inspect authoritative pre-compaction
@@ -84,7 +101,9 @@ fun createConversationTools(
                 description = """
                     Full-text search across the user's past conversations. Use focused keywords;
                     run multiple searches if needed. Each result has the conversation title, a
-                    snippet with matches in [brackets], and the date.
+                    snippet with matches in [brackets], and the date. Message results also carry
+                    `node_id`; open one in full with
+                    conversation_history(conversation_id=..., record_id=<node_id>).
                 """.trimIndent(),
                 parameters = {
                     InputSchema.Obj(
@@ -117,12 +136,7 @@ fun createConversationTools(
                         .take(limit)
                     val payload = buildJsonArray {
                         results.forEach { result ->
-                            add(buildJsonObject {
-                                put("conversation_id", result.conversationId)
-                                put("title", result.title.ifBlank { "Untitled" })
-                                put("snippet", result.snippet)
-                                put("date", result.updateAt.toLocalDate())
-                            })
+                            add(buildConversationSearchResultJson(result))
                         }
                     }
                     listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
@@ -172,7 +186,7 @@ internal fun createConversationHistoryToolWithLoader(
     description = """
         Read original, unmodified conversation records directly from the database.
         Use this ONE unified tool for BOTH:
-        1) MicroCompact recall: pass `record_id` (e.g. `mc:<nodeId>:<toolCallId>` shown in a `[MicroCompacted ...]` stub, or a message node UUID) to retrieve the exact original tool output or message before pruning, with optional `offset_chars` and `max_chars`.
+        1) MicroCompact recall: pass `record_id` (e.g. `mc:<nodeId>:<toolCallId>` shown in a `[MicroCompacted ...]` stub, a message node UUID, or any node id shown in a `<context_archive>` log) to retrieve the exact original tool output or message before pruning, with optional `offset_chars` and `max_chars`.
         2) Pre-compaction history: pass `mode="compacted"` (with optional `before_node_id`, `query`, `offset`, `limit`) to inspect original messages stored before a full context compaction summary.
     """.trimIndent(),
     parameters = {
@@ -182,7 +196,7 @@ internal fun createConversationHistoryToolWithLoader(
                     put("type", "string")
                     put(
                         "description",
-                        "MicroCompact recall ID (`mc:<nodeId>:<toolCallId>`) or MessageNode UUID to retrieve the exact original record.",
+                        "MicroCompact recall ID (`mc:<nodeId>:<toolCallId>`), a MessageNode UUID, or any node id shown in a `<context_archive>` log, to retrieve the exact original record.",
                     )
                 })
                 put("mode", buildJsonObject {

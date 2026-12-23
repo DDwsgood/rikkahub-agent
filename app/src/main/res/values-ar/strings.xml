@@ -2503,6 +2503,8 @@
   <string name="tool_display_memory_curation_read_conversations">قراءة المحادثات المنقّحة</string>
   <string name="tool_display_memory_curation_write_core_memory">كتابة الذاكرة الأساسية</string>
   <string name="tool_display_memory_curation_manage_rag">تنظيم ذاكرة RAG</string>
+  <string name="tool_display_memory_curation_read_tasks">قراءة المهام الأخيرة</string>
+  <string name="tool_display_memory_curation_write_task_digest">كتابة ملخص المهام الأخيرة</string>
   <string name="tool_display_conversation_history">سجل المحادثة</string>
   <string name="tool_display_workspace_status">حالة مساحة العمل</string>
   <string name="tool_display_workspace_manage">إدارة مساحة العمل</string>
@@ -2536,4 +2538,42 @@
   <string name="tool_display_app_quick_message_manage">إدارة الرسائل السريعة</string>
   <string name="tool_display_app_doctor_run">تشغيل التشخيص</string>
   <string name="tool_display_app_open_system_setting">فتح إعدادات النظام</string>
+
+  <!-- Context archive -->
+  <string name="rikka_ui_too_complex">المحتوى التفاعلي معقّد جدًا ولا يمكن عرضه. اطلب نسخة أبسط.</string>
+  <string name="context_archive_title">أرشيف السياق</string>
+  <string name="context_archive_desc">يطوي المهام المكتملة في سجل قصير ليبقى سياق Bot الرئيسي خفيفًا</string>
+  <string name="context_archive_intro">تؤثر هذه الإعدادات على محادثة Bot الرئيسي فقط، ولا تقاطع مهمة طويلة قيد التنفيذ، وتبقى الرسائل الأصلية في قاعدة البيانات.</string>
+  <string name="context_archive_section_idle">ضغط وقت الخمول</string>
+  <string name="context_archive_idle_enabled">الضغط في وقت الخمول</string>
+  <string name="context_archive_idle_enabled_desc">عند إرسال رسالة بعد توقف كافٍ، تُطوى المحادثات المكتملة أولاً في سجل قصير</string>
+  <string name="context_archive_idle_minutes">مدة الخمول قبل الضغط</string>
+  <string name="context_archive_idle_min_tokens">فقط عندما يتجاوز السياق</string>
+  <string name="context_archive_idle_keep_turns">عدد الجولات الأخيرة المحفوظة كما هي</string>
+  <string name="context_archive_section_overnight">ضغط الليل</string>
+  <string name="context_archive_overnight_enabled">الضغط عند تغيّر اليوم</string>
+  <string name="context_archive_overnight_enabled_desc">عند أول رسالة بعد وقت تغيّر اليوم، تُطوى محادثات اليوم السابق المكتملة</string>
+  <string name="context_archive_day_cutoff">وقت تغيّر اليوم</string>
+  <string name="context_archive_day_cutoff_desc">يبدأ اليوم الجديد عند هذا الوقت المحلي</string>
+  <string name="context_archive_log_days">مدة الاحتفاظ بسجل الجلسة</string>
+  <string name="context_archive_section_summary">ملخص المهام الأخيرة</string>
+  <string name="context_archive_summary_days">تلخيص المهام المكتملة خلال آخر</string>
+  <string name="context_archive_open_curation_job">مهمة تنظيم الذاكرة</string>
+  <string name="context_archive_summary_job_explain">يُنشئ الملخص مهمة تنظيم الذاكرة الدورية. تعمل كل 5 أيام افتراضيًا، ويمكن تغيير التكرار من هناك، مثلًا إلى يومي.</string>
+  <string name="context_archive_value_minutes">%1$d دقيقة</string>
+  <string name="context_archive_value_tokens_k">%1$d ألف رمز</string>
+  <string name="context_archive_value_turns">%1$d جولة</string>
+  <string name="context_archive_value_days">%1$d يوم</string>
+  <string name="context_archive_dialog_value">القيمة</string>
+  <string name="context_archive_dialog_range">النطاق المسموح: %1$d–%2$d</string>
+  <string name="context_archive_hour">الساعة</string>
+  <string name="context_archive_minute">الدقيقة</string>
+  <string name="context_archive_archive_now">أرشفة المهمة الحالية</string>
+  <string name="context_archive_restore">استعادة السياق الكامل</string>
+  <string name="context_archive_archive_success">تمت أرشفة المهمة الحالية. تبقى الرسائل الأصلية، لذا يمكن التراجع عبر «استعادة السياق الكامل».</string>
+  <string name="context_archive_restore_success">تمت استعادة السياق الكامل.</string>
+  <string name="context_archive_action_failed">فشل الإجراء</string>
+  <string name="context_archive_error_busy">Bot يرد أو ينتظر تأكيدك. أكمل المهمة أو أوقفها ثم أرشف</string>
+  <string name="context_archive_error_nothing">لا يوجد محتوى محادثة قابل للأرشفة</string>
+  <string name="context_archive_error_restore_unavailable">لا يوجد أرشيف قابل للاستعادة</string>
 </resources>

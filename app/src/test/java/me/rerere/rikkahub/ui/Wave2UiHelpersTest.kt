@@ -4,9 +4,11 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.ContextArchiver
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
+import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
@@ -138,6 +140,8 @@ class Wave2UiHelpersTest {
         assertNull(resolveChatSessionKind(false, null))
         assertTrue(isMainBotChatSession(isMainBotById = true, sessionKind = null))
         assertTrue(isMainBotChatSession(isMainBotById = false, sessionKind = SessionKind.MAIN_BOT))
+        assertTrue(ContextArchiver.ownsArchive(MAIN_BOT_CONVERSATION_ID))
+        assertFalse(ContextArchiver.ownsArchive(Uuid.random()))
         assertFalse(isMainBotChatSession(isMainBotById = false, sessionKind = SessionKind.SCRATCHPAD))
         assertFalse(isMainBotChatSession(isMainBotById = false, sessionKind = SessionKind.TASK))
         assertFalse(isMainBotChatSession(isMainBotById = false, sessionKind = null))

@@ -69,6 +69,17 @@ fun settingsSearchIndex(developerMode: Boolean): List<SettingsSearchEntry> {
             ),
         ),
         SettingsSearchEntry(
+            titleRes = R.string.context_archive_title,
+            descriptionRes = R.string.context_archive_desc,
+            groupRes = R.string.setting_group_my_bot,
+            route = Screen.SettingContextArchive,
+            keywords = listOf(
+                "我的 Bot", "上下文", "归档", "闲时压缩", "隔夜压缩", "切日", "任务总结",
+                "上下文压缩", "会话日志", "context", "archive", "idle", "overnight",
+                "compaction", "task summary", "day cutoff",
+            ),
+        ),
+        SettingsSearchEntry(
             titleRes = R.string.setting_bot_advanced_title,
             descriptionRes = R.string.setting_bot_advanced_desc,
             groupRes = R.string.setting_group_my_bot,

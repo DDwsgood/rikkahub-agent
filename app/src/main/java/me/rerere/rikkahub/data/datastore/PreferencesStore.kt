@@ -69,6 +69,7 @@ import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
+import me.rerere.rikkahub.data.model.ContextArchiveSettings
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.PromptInjection
@@ -221,6 +222,7 @@ class SettingsStore internal constructor(
         val COMPRESS_MODEL = stringPreferencesKey("compress_model")
         val COMPRESS_PROMPT = stringPreferencesKey("compress_prompt")
         val ENABLE_AUTO_COMPACTION = booleanPreferencesKey("enable_auto_compaction")
+        val CONTEXT_ARCHIVE = stringPreferencesKey("context_archive")
         val AUTO_COMPACTION_THRESHOLD_MODE = stringPreferencesKey("auto_compaction_threshold_mode")
         val AUTO_COMPACTION_THRESHOLD_PERCENT = intPreferencesKey("auto_compaction_threshold_percent")
         val AUTO_COMPACTION_THRESHOLD_TOKENS_K = intPreferencesKey("auto_compaction_threshold_tokens_k")
@@ -443,6 +445,8 @@ class SettingsStore internal constructor(
             preferences[COMPRESS_MODEL] = settings.compressModelId.toString()
             preferences[COMPRESS_PROMPT] = settings.compressPrompt
             preferences[ENABLE_AUTO_COMPACTION] = settings.enableAutoCompaction
+            preferences[CONTEXT_ARCHIVE] =
+                JsonInstant.encodeToString(settings.contextArchive.normalized())
             preferences[AUTO_COMPACTION_THRESHOLD_MODE] = settings.autoCompactionThresholdMode.name
             preferences[AUTO_COMPACTION_THRESHOLD_PERCENT] =
                 settings.autoCompactionThresholdPercent.coerceIn(5, 95)
@@ -560,6 +564,12 @@ class SettingsStore internal constructor(
                 assistantId = preferences[SELECT_ASSISTANT]?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     ?: DEFAULT_ASSISTANT_ID,
                 enableAutoCompaction = preferences[ENABLE_AUTO_COMPACTION] != false,
+                contextArchive = preferences[CONTEXT_ARCHIVE]
+                    ?.let { raw ->
+                        runCatching { JsonInstant.decodeFromString<ContextArchiveSettings>(raw) }.getOrNull()
+                    }
+                    ?.normalized()
+                    ?: ContextArchiveSettings(),
                 autoCompactionThresholdMode = preferences[AUTO_COMPACTION_THRESHOLD_MODE]
                     ?.let { value -> runCatching { AutoCompactionThresholdMode.valueOf(value) }.getOrNull() }
                     ?: AutoCompactionThresholdMode.PERCENT,
@@ -1159,6 +1169,7 @@ data class Settings(
     val compressModelId: Uuid = Uuid.random(),
     val compressPrompt: String = DEFAULT_COMPRESS_PROMPT,
     val enableAutoCompaction: Boolean = true,
+    val contextArchive: ContextArchiveSettings = ContextArchiveSettings(),
     val autoCompactionThresholdMode: AutoCompactionThresholdMode = AutoCompactionThresholdMode.PERCENT,
     val autoCompactionThresholdPercent: Int = 80,
     val autoCompactionThresholdTokensK: Int = 8,

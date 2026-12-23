@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.bot
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -63,11 +64,13 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.AiBrain01
+import me.rerere.hugeicons.stroke.ArchiveRestore
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Book01
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.FolderArchive
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
@@ -75,6 +78,7 @@ import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.ai.ContextArchiver
 import me.rerere.rikkahub.data.ai.ContextBudgetPlanner
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.MemoryCategory
@@ -133,9 +137,13 @@ fun MainSessionInspectorSheet(
 
     var compaction by remember(conversation.id) { mutableStateOf<ConversationCompaction?>(null) }
     var summaryExpanded by remember(conversation.id) { mutableStateOf(false) }
+    var canRestoreArchive by remember(conversation.id) { mutableStateOf(false) }
+    var archiveActionRunning by remember(conversation.id) { mutableStateOf(false) }
+    val showArchiveActions = ContextArchiver.ownsArchive(conversation.id)
 
     LaunchedEffect(conversation.id, conversation.messageNodes.size, conversation.updateAt) {
         compaction = runCatching { conversationRepo.getCompaction(conversation.id) }.getOrNull()
+        canRestoreArchive = showArchiveActions && runCatching { chatService.canRestoreArchivedContext() }.getOrDefault(false)
     }
 
     val currentModel = remember(settings, conversation.chatModelId) {
@@ -173,6 +181,29 @@ fun MainSessionInspectorSheet(
         utilization >= 0.85f -> MaterialTheme.colorScheme.error
         utilization >= 0.65f -> if (isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
         else -> MaterialTheme.colorScheme.primary
+    }
+
+    fun runArchiveAction(action: suspend () -> Result<Unit>, @StringRes successRes: Int) {
+        scope.launch {
+            archiveActionRunning = true
+            try {
+                action()
+                    .onSuccess {
+                        toaster.show(context.getString(successRes), type = ToastType.Success)
+                    }
+                    .onFailure { err ->
+                        toaster.show(
+                            err.message ?: context.getString(R.string.context_archive_action_failed),
+                            type = ToastType.Error,
+                        )
+                    }
+            } finally {
+                // Refresh both so the token count and the restore button follow the new state at once.
+                compaction = runCatching { conversationRepo.getCompaction(conversation.id) }.getOrNull()
+                canRestoreArchive = runCatching { chatService.canRestoreArchivedContext() }.getOrDefault(false)
+                archiveActionRunning = false
+            }
+        }
     }
 
     ModalBottomSheet(
@@ -376,12 +407,14 @@ fun MainSessionInspectorSheet(
                             }
                         }
 
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             FilledTonalButton(
                                 onClick = onCompressNow,
+                                enabled = !archiveActionRunning,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             ) {
                                 Icon(
@@ -391,6 +424,46 @@ fun MainSessionInspectorSheet(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(stringResource(R.string.inspector_compact_now))
+                            }
+                            if (showArchiveActions) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        runArchiveAction(
+                                            action = { chatService.archiveMainContext() },
+                                            successRes = R.string.context_archive_archive_success,
+                                        )
+                                    },
+                                    enabled = !archiveActionRunning,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.FolderArchive,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.context_archive_archive_now))
+                                }
+                                if (canRestoreArchive) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            runArchiveAction(
+                                                action = { chatService.restoreArchivedContext() },
+                                                successRes = R.string.context_archive_restore_success,
+                                            )
+                                        },
+                                        enabled = !archiveActionRunning,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = HugeIcons.ArchiveRestore,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.context_archive_restore))
+                                    }
+                                }
                             }
                         }
                     }

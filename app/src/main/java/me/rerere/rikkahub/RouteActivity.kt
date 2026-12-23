@@ -610,6 +610,10 @@ class RouteActivity : ComponentActivity() {
                                 me.rerere.rikkahub.ui.pages.setting.bot.SettingBotMemoryPage()
                             }
 
+                            entry<Screen.SettingContextArchive> {
+                                me.rerere.rikkahub.ui.pages.setting.bot.SettingContextArchivePage()
+                            }
+
                             entry<Screen.SettingBotAdvanced> { key ->
                                 me.rerere.rikkahub.ui.pages.setting.bot.SettingBotAdvancedPage(initialTab = key.initialTab)
                             }
@@ -854,6 +858,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingBotMemory : Screen
+
+    @Serializable
+    data object SettingContextArchive : Screen
 
     @Serializable
     data class SettingBotAdvanced(val initialTab: Int = 0) : Screen

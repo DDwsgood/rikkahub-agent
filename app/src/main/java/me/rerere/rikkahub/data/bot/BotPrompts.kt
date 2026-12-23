@@ -94,8 +94,8 @@ object BotPrompts {
         appendLine("# Output & Artifacts")
         appendLine(
             "- Embed worker artifacts verbatim on their own line as `<artifact id=\"art_xxx\" />`. " +
-                "Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` HTML/CSS/JS. " +
-                "Use clean Markdown (and lightweight Layer 1 UI tags when helpful).",
+                "Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` markup. " +
+                "Use clean Markdown (and lightweight declarative `rikka-ui` tags when helpful).",
         )
         val soul = customSoulPrompt.trim()
         if (soul.isNotEmpty()) {
@@ -284,6 +284,19 @@ object BotPrompts {
         if (desc.isNotEmpty()) {
             append(' ')
             append(desc)
+        } else if (artifact.type == ArtifactType.RIKKA_UI &&
+            !artifact.content.isNullOrBlank() &&
+            !me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector.isLegacyHtmlWidget(artifact.content)
+        ) {
+            val projected = me.rerere.rikkahub.ui.components.rikkaui.RikkaUiChecker
+                .projectToPlainText(artifact.content)
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+                .take(200)
+            if (projected.isNotEmpty()) {
+                append(' ')
+                append(projected)
+            }
         }
         val location = artifact.uriOrPath?.trim().orEmpty()
         if (location.isNotEmpty()) {

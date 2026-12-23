@@ -32,7 +32,7 @@ class BotPromptsTest {
         assertTrue(base1.contains("<core_memory>"))
         assertTrue(base1.contains("<recent_tasks>"))
         assertTrue(base1.contains("<artifact id=\"art_xxx\" />"))
-        assertTrue(base1.contains("Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` HTML/CSS/JS"))
+        assertTrue(base1.contains("Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` markup"))
 
         val withSoul = BotPrompts.buildMainBotStablePrompt("Speak like a calm senior systems architect.")
         assertTrue(withSoul.startsWith(base1))
@@ -95,7 +95,7 @@ class BotPromptsTest {
         assertTrue(prompt.contains("offload bulk logs/data/code"))
         assertTrue(prompt.contains("`internal_report`"))
         assertFalse(prompt.contains("## Visual & Interactive Output"))
-        assertFalse(prompt.contains("### Layer 2 — Sandboxed `rikka-ui`"))
+        assertFalse(prompt.contains("STRICT ZERO-HTML / ZERO-CSS / ZERO-JS BOUNDARY"))
     }
 
     @Test
@@ -110,12 +110,14 @@ class BotPromptsTest {
         )
 
         assertTrue(withWeb.contains("`direct_deliverable`"))
-        assertTrue(withWeb.contains("## Visual & Interactive Output (Rich UI + `rikka-ui`)"))
-        assertTrue(withWeb.contains("### Layer 2 — Sandboxed `rikka-ui` Components"))
+        assertTrue(withWeb.contains("## Visual & Interactive Output (`rikka-ui`)"))
+        assertTrue(withWeb.contains("STRICT ZERO-HTML / ZERO-CSS / ZERO-JS BOUNDARY"))
         assertTrue(withWeb.contains("[citation,domain.com](id)"))
+        assertTrue(withWeb.contains("<SearchImage"))
 
-        assertTrue(withoutWeb.contains("## Visual & Interactive Output (Rich UI + `rikka-ui`)"))
+        assertTrue(withoutWeb.contains("## Visual & Interactive Output (`rikka-ui`)"))
         assertFalse(withoutWeb.contains("[citation,domain.com](id)"))
+        assertFalse(withoutWeb.contains("<SearchImage"))
         assertTrue(withoutWeb.contains("Never fabricate external URLs"))
     }
 

@@ -72,4 +72,10 @@ class ConversationPrefixCache(
         entries[conversationId] = fresh
         return fresh
     }
+
+    /** Lets the next request pin a current date once its cached prefix is gone anyway. */
+    @Synchronized
+    fun invalidate(conversationId: Uuid) {
+        entries.remove(conversationId)
+    }
 }

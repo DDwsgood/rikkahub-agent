@@ -68,6 +68,9 @@ class TaskSessionRepository(
     suspend fun listTasks(limit: Int = 200): List<TaskSession> =
         dao.listTasks(limit).map { it.toModel() }
 
+    suspend fun listTasksSince(sinceMs: Long): List<TaskSession> =
+        dao.listTasksSince(sinceMs).map { it.toModel() }
+
     fun observeActiveTasks(): Flow<List<TaskSession>> =
         dao.observeActiveTasksFlow().map { list -> list.map { it.toModel() } }
 

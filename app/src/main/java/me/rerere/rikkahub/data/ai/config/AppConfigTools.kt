@@ -39,6 +39,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.ContextArchiveSettings
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.subagent.SubAgentDefaults
 import me.rerere.rikkahub.subagent.SubAgentModelResolver
@@ -124,6 +125,78 @@ private fun textJson(obj: JsonObject): List<UIMessagePart> =
     listOf(UIMessagePart.Text(obj.toString()))
 
 private fun maskSecret(value: String): String = if (value.isBlank()) "" else "***set***"
+
+/** `HH:mm` rendering of a local day cutoff expressed in minutes after midnight. */
+internal fun formatDayCutoff(minutes: Int): String {
+    val safe = minutes.coerceIn(ContextArchiveSettings.DAY_CUTOFF_MINUTES_RANGE)
+    return String.format(java.util.Locale.US, "%02d:%02d", safe / 60, safe % 60)
+}
+
+/** Parses `HH:mm` (00:00..23:59); returns null for anything else so writes can ignore it. */
+internal fun parseDayCutoffMinutes(raw: String): Int? {
+    val parts = raw.trim().split(':')
+    if (parts.size != 2) return null
+    val hour = parts[0].toIntOrNull() ?: return null
+    val minute = parts[1].toIntOrNull() ?: return null
+    if (hour !in 0..23 || minute !in 0..59) return null
+    return hour * 60 + minute
+}
+
+internal fun buildContextArchiveJson(settings: ContextArchiveSettings): JsonObject = buildJsonObject {
+    put("idle_enabled", settings.idleEnabled)
+    put("idle_minutes", settings.idleMinutes)
+    put("idle_min_tokens_k", settings.idleMinTokensK)
+    put("idle_keep_turns", settings.idleKeepTurns)
+    put("overnight_enabled", settings.overnightEnabled)
+    put("day_cutoff", formatDayCutoff(settings.dayCutoffMinutes))
+    put("log_days", settings.logDays)
+    put("task_summary_days", settings.taskSummaryDays)
+}
+
+/**
+ * Applies a partial snake_case `context_archive` patch. Every numeric field is range-normalized,
+ * an unparsable `day_cutoff` is reported and skipped, and each accepted key is appended to
+ * [changed] the same way the neighbouring compaction keys are.
+ */
+internal fun applyContextArchivePatch(
+    current: ContextArchiveSettings,
+    obj: JsonObject,
+    changed: MutableList<String>,
+    warnings: MutableList<String>,
+): ContextArchiveSettings {
+    var a = current
+    obj["idle_enabled"]?.jsonPrimitive?.booleanOrNull?.let {
+        a = a.copy(idleEnabled = it); changed.add("compaction.context_archive.idle_enabled=$it")
+    }
+    obj["idle_minutes"]?.jsonPrimitive?.intOrNull?.let {
+        a = a.copy(idleMinutes = it).normalized(); changed.add("compaction.context_archive.idle_minutes=${a.idleMinutes}")
+    }
+    obj["idle_min_tokens_k"]?.jsonPrimitive?.intOrNull?.let {
+        a = a.copy(idleMinTokensK = it).normalized(); changed.add("compaction.context_archive.idle_min_tokens_k=${a.idleMinTokensK}")
+    }
+    obj["idle_keep_turns"]?.jsonPrimitive?.intOrNull?.let {
+        a = a.copy(idleKeepTurns = it).normalized(); changed.add("compaction.context_archive.idle_keep_turns=${a.idleKeepTurns}")
+    }
+    obj["overnight_enabled"]?.jsonPrimitive?.booleanOrNull?.let {
+        a = a.copy(overnightEnabled = it); changed.add("compaction.context_archive.overnight_enabled=$it")
+    }
+    obj["day_cutoff"]?.jsonPrimitive?.contentOrNull?.let { raw ->
+        val minutes = parseDayCutoffMinutes(raw)
+        if (minutes != null) {
+            a = a.copy(dayCutoffMinutes = minutes).normalized()
+            changed.add("compaction.context_archive.day_cutoff=${formatDayCutoff(a.dayCutoffMinutes)}")
+        } else {
+            warnings.add("Invalid day_cutoff '$raw' (expected HH:mm)")
+        }
+    }
+    obj["log_days"]?.jsonPrimitive?.intOrNull?.let {
+        a = a.copy(logDays = it).normalized(); changed.add("compaction.context_archive.log_days=${a.logDays}")
+    }
+    obj["task_summary_days"]?.jsonPrimitive?.intOrNull?.let {
+        a = a.copy(taskSummaryDays = it).normalized(); changed.add("compaction.context_archive.task_summary_days=${a.taskSummaryDays}")
+    }
+    return a
+}
 
 internal fun containsForbiddenAuthKey(obj: JsonObject): String? {
     for ((k, v) in obj) {
@@ -275,6 +348,7 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
                     put("keep_recent_tool_calls", s.autoCompactionKeepRecentToolCalls)
                     s.contextCompactionTargetTokensK?.let { put("target_tokens_k", it) }
                     put("response_stream_max_retries", s.responseStreamMaxRetries)
+                    put("context_archive", buildContextArchiveJson(s.contextArchive.normalized()))
                 })
             }
             if (include("network")) {
@@ -402,7 +476,7 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                 })
                 put("compaction", buildJsonObject {
                     put("type", "object")
-                    put("description", "enable_auto_compaction, threshold_mode (PERCENT/TOKENS), threshold_percent (10..95), threshold_tokens_k, keep_recent_tool_calls, target_tokens_k (int or null), response_stream_max_retries (0..10)")
+                    put("description", "enable_auto_compaction, threshold_mode (PERCENT/TOKENS), threshold_percent (10..95), threshold_tokens_k, keep_recent_tool_calls, target_tokens_k (int or null), response_stream_max_retries (0..10), context_archive ({idle_enabled, idle_minutes (10..1440), idle_min_tokens_k (0..1000), idle_keep_turns (0..20), overnight_enabled, day_cutoff \"HH:mm\", log_days (1..30), task_summary_days (1..90)})")
                 })
                 put("network", buildJsonObject {
                     put("type", "object")
@@ -674,6 +748,10 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                     changed.add("compaction.target_tokens_k=${s.contextCompactionTargetTokensK}")
                 }
                 compObj["response_stream_max_retries"]?.jsonPrimitive?.intOrNull?.let { s = s.copy(responseStreamMaxRetries = it.coerceIn(0, 10)); changed.add("compaction.response_stream_max_retries=${s.responseStreamMaxRetries}") }
+                // Context housekeeping lives in its own Settings block; nested or flat snake_case keys.
+                val archiveObj = compObj["context_archive"] as? JsonObject ?: compObj
+                val patchedArchive = applyContextArchivePatch(s.contextArchive, archiveObj, changed, warnings)
+                if (patchedArchive != s.contextArchive) s = s.copy(contextArchive = patchedArchive)
             }
 
             // Network (supports nested `network` or top-level flat keys)

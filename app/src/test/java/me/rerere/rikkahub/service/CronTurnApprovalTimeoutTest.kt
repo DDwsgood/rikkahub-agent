@@ -78,6 +78,7 @@ class CronTurnApprovalTimeoutTest {
 
         override fun observeTasksFlow(limit: Int): Flow<List<TaskSessionEntity>> = emptyFlow()
 
+        override suspend fun listTasksSince(sinceMs: Long): List<TaskSessionEntity> = emptyList()
         override suspend fun listTasks(limit: Int): List<TaskSessionEntity> = emptyList()
 
         override fun observeActiveTasksFlow(): Flow<List<TaskSessionEntity>> = emptyFlow()

@@ -26,6 +26,13 @@ interface TaskSessionDao {
 
     @Query(
         "SELECT * FROM task_sessions WHERE session_kind = 'task' " +
+            "AND COALESCE(finished_at_ms, updated_at_ms) >= :sinceMs " +
+            "ORDER BY COALESCE(finished_at_ms, updated_at_ms) DESC"
+    )
+    suspend fun listTasksSince(sinceMs: Long): List<TaskSessionEntity>
+
+    @Query(
+        "SELECT * FROM task_sessions WHERE session_kind = 'task' " +
             "AND status IN ('queued', 'running', 'awaiting_user', 'awaiting_approval') " +
             "ORDER BY CASE WHEN status IN ('awaiting_user', 'awaiting_approval') THEN 0 ELSE 1 END, updated_at_ms DESC"
     )

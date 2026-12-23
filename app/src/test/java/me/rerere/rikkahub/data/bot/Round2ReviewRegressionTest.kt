@@ -606,6 +606,8 @@ class Round2ReviewRegressionTest {
         override suspend fun getById(conversationId: String): TaskSessionEntity? = rows[conversationId]
         override fun observeById(conversationId: String): Flow<TaskSessionEntity?> = flow.map { rows[conversationId] }
         override fun observeTasksFlow(limit: Int): Flow<List<TaskSessionEntity>> = flow.map { it.take(limit) }
+        override suspend fun listTasksSince(sinceMs: Long) =
+            listTasks(Int.MAX_VALUE).filter { it.sessionKind == "task" && (it.finishedAtMs ?: it.updatedAtMs) >= sinceMs }
         override suspend fun listTasks(limit: Int): List<TaskSessionEntity> = rows.values.take(limit)
         override fun observeActiveTasksFlow(): Flow<List<TaskSessionEntity>> = flow
         override fun observeAwaitingTasksFlow(): Flow<List<TaskSessionEntity>> = flow

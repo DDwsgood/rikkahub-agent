@@ -68,6 +68,8 @@ import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.utils.openUrl
 import org.koin.compose.koinInject
@@ -81,6 +83,41 @@ import java.io.File
  */
 @Composable
 internal fun RichMarkdownContent(
+    content: String,
+    loading: Boolean,
+    allowMediaQueryNetwork: Boolean,
+    onClickCitation: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    renderMarkdown: @Composable (String) -> Unit,
+) {
+    val isDeclarative = remember(content) {
+        RikkaUiFormatDetector.isDeclarativeRikkaUi(content)
+    }
+    if (isDeclarative) {
+        RikkaUiView(
+            source = content,
+            streaming = loading,
+            allowMediaQueryNetwork = allowMediaQueryNetwork,
+            onClickCitation = onClickCitation,
+            renderMarkdown = renderMarkdown,
+            renderArtifact = { artifactId ->
+                GlassArtifactCard(
+                    artifactId = artifactId,
+                    allowMediaQueryNetwork = allowMediaQueryNetwork,
+                    onClickCitation = onClickCitation,
+                    renderMarkdown = renderMarkdown,
+                )
+            },
+            modifier = modifier,
+        )
+        return
+    }
+
+    LegacyRichContent(content, loading, allowMediaQueryNetwork, onClickCitation, modifier, renderMarkdown)
+}
+
+@Composable
+internal fun LegacyRichContent(
     content: String,
     loading: Boolean,
     allowMediaQueryNetwork: Boolean,
@@ -104,10 +141,22 @@ internal fun RichMarkdownContent(
         blocks.forEach { block ->
             when (block) {
                 is RichBlock.Markdown -> renderMarkdown(block.text)
-                is RichBlock.Widget -> RikkaWidgetCard(
-                    html = block.html,
-                    complete = block.complete,
-                )
+                is RichBlock.Widget -> {
+                    if (RikkaUiFormatDetector.isLegacyHtmlWidget(block.html)) {
+                        RikkaWidgetCard(
+                            html = block.html,
+                            complete = block.complete,
+                        )
+                    } else {
+                        RikkaUiView(
+                            source = block.html,
+                            streaming = !block.complete,
+                            allowMediaQueryNetwork = allowMediaQueryNetwork,
+                            onClickCitation = onClickCitation,
+                            renderMarkdown = renderMarkdown,
+                        )
+                    }
+                }
                 is RichBlock.KpiGrid -> GlassKpiGrid(items = block.items)
                 is RichBlock.MediaCard -> GlassMediaCard(
                     card = block,
@@ -123,6 +172,8 @@ internal fun RichMarkdownContent(
                 is RichBlock.VideoCard -> GlassVideoCard(card = block)
                 is RichBlock.ArtifactRef -> GlassArtifactCard(
                     artifactId = block.id,
+                    allowMediaQueryNetwork = allowMediaQueryNetwork,
+                    onClickCitation = onClickCitation,
                     renderMarkdown = renderMarkdown,
                 )
             }
@@ -671,6 +722,8 @@ private fun GlassSourcePill(
 @Composable
 private fun GlassArtifactCard(
     artifactId: String,
+    allowMediaQueryNetwork: Boolean = false,
+    onClickCitation: (String) -> Unit = {},
     renderMarkdown: @Composable (String) -> Unit,
 ) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -690,7 +743,13 @@ private fun GlassArtifactCard(
     }
 
     when (resolved.type) {
-        ArtifactType.RIKKA_UI -> GlassRikkaUiArtifactCard(artifact = resolved, dark = dark)
+        ArtifactType.RIKKA_UI -> GlassRikkaUiArtifactCard(
+            artifact = resolved,
+            dark = dark,
+            allowMediaQueryNetwork = allowMediaQueryNetwork,
+            onClickCitation = onClickCitation,
+            renderMarkdown = renderMarkdown,
+        )
         ArtifactType.IMAGE -> GlassImageArtifactCard(artifact = resolved, dark = dark)
         ArtifactType.VIDEO -> GlassVideoArtifactCard(artifact = resolved, dark = dark)
         ArtifactType.URL -> {
@@ -749,7 +808,15 @@ private fun GlassArtifactFallbackPill(
 private fun GlassRikkaUiArtifactCard(
     artifact: TaskArtifact,
     dark: Boolean,
+    allowMediaQueryNetwork: Boolean,
+    onClickCitation: (String) -> Unit,
+    renderMarkdown: @Composable (String) -> Unit,
 ) {
+    val body = artifact.content.orEmpty()
+    val useLegacyHtml = remember(body, artifact.mimeType) {
+        artifact.mimeType.equals("text/html", ignoreCase = true) ||
+            RikkaUiFormatDetector.isLegacyHtmlWidget(body)
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -801,10 +868,20 @@ private fun GlassRikkaUiArtifactCard(
                 }
             }
         }
-        RikkaWidgetCard(
-            html = artifact.content.orEmpty(),
-            complete = true,
-        )
+        if (useLegacyHtml) {
+            RikkaWidgetCard(
+                html = body,
+                complete = true,
+            )
+        } else {
+            RikkaUiView(
+                source = body,
+                streaming = false,
+                allowMediaQueryNetwork = allowMediaQueryNetwork,
+                onClickCitation = onClickCitation,
+                renderMarkdown = renderMarkdown,
+            )
+        }
     }
 }
 

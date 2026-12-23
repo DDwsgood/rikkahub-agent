@@ -562,6 +562,8 @@ class RuntimeConcurrencyFixTest {
             flow.map { rows[conversationId] }
 
         override fun observeTasksFlow(limit: Int): Flow<List<TaskSessionEntity>> = flow
+        override suspend fun listTasksSince(sinceMs: Long) =
+            listTasks(Int.MAX_VALUE).filter { (it.finishedAtMs ?: it.updatedAtMs) >= sinceMs }
         override suspend fun listTasks(limit: Int): List<TaskSessionEntity> =
             rows.values.filter { it.sessionKind == "task" }.sortedByDescending { it.updatedAtMs }.take(limit)
 

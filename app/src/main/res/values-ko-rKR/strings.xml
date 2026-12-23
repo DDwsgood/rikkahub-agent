@@ -2831,6 +2831,8 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="tool_display_memory_curation_read_conversations">비식별 대화 읽기</string>
   <string name="tool_display_memory_curation_write_core_memory">고정 핵심 메모리 쓰기</string>
   <string name="tool_display_memory_curation_manage_rag">RAG 메모리 정리</string>
+  <string name="tool_display_memory_curation_read_tasks">최근 작업 읽기</string>
+  <string name="tool_display_memory_curation_write_task_digest">최근 작업 요약 쓰기</string>
   <string name="tool_display_conversation_history">원본 대화 기록</string>
   <string name="tool_display_workspace_status">워크스페이스 상태</string>
   <string name="tool_display_workspace_manage">워크스페이스 관리</string>
@@ -2864,4 +2866,42 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="tool_display_app_quick_message_manage">빠른 메시지 관리</string>
   <string name="tool_display_app_doctor_run">시스템 진단 실행</string>
   <string name="tool_display_app_open_system_setting">시스템 설정 열기</string>
+
+  <!-- Context archive -->
+  <string name="rikka_ui_too_complex">대화형 콘텐츠가 너무 복잡하여 표시할 수 없습니다. 더 간단한 버전을 요청하세요.</string>
+  <string name="context_archive_title">컨텍스트 아카이브</string>
+  <string name="context_archive_desc">완료된 작업을 짧은 로그로 접어 메인 Bot 컨텍스트를 가볍게 유지합니다</string>
+  <string name="context_archive_intro">이 설정은 메인 Bot 대화에만 적용됩니다. 실행 중인 긴 작업을 중단하지 않으며 원본 메시지는 데이터베이스에 남습니다.</string>
+  <string name="context_archive_section_idle">유휴 시 압축</string>
+  <string name="context_archive_idle_enabled">유휴 시 압축하기</string>
+  <string name="context_archive_idle_enabled_desc">충분히 쉬었다가 메시지를 보내면 먼저 완료된 대화를 짧은 로그로 접습니다</string>
+  <string name="context_archive_idle_minutes">압축까지 대기 시간</string>
+  <string name="context_archive_idle_min_tokens">컨텍스트가 다음 값을 넘을 때만</string>
+  <string name="context_archive_idle_keep_turns">원문 그대로 남길 최근 턴 수</string>
+  <string name="context_archive_section_overnight">야간 압축</string>
+  <string name="context_archive_overnight_enabled">날짜 전환 시 압축하기</string>
+  <string name="context_archive_overnight_enabled_desc">날짜 전환 시각 이후 첫 메시지에서 이전 날의 완료된 대화를 접습니다</string>
+  <string name="context_archive_day_cutoff">날짜 전환 시각</string>
+  <string name="context_archive_day_cutoff_desc">이 시각부터 새로운 하루가 시작됩니다(기기 현지 시각)</string>
+  <string name="context_archive_log_days">세션 로그 보관 기간</string>
+  <string name="context_archive_section_summary">최근 작업 요약</string>
+  <string name="context_archive_summary_days">요약에 포함할 완료 작업 기간</string>
+  <string name="context_archive_open_curation_job">메모리 정리 작업</string>
+  <string name="context_archive_summary_job_explain">요약은 정기 메모리 정리 작업이 작성합니다. 기본값은 5일마다이며, 해당 작업에서 빈도를 매일 등으로 바꿀 수 있습니다.</string>
+  <string name="context_archive_value_minutes">%1$d분</string>
+  <string name="context_archive_value_tokens_k">%1$dK 토큰</string>
+  <string name="context_archive_value_turns">%1$d턴</string>
+  <string name="context_archive_value_days">%1$d일</string>
+  <string name="context_archive_dialog_value">값</string>
+  <string name="context_archive_dialog_range">허용 범위: %1$d–%2$d</string>
+  <string name="context_archive_hour">시</string>
+  <string name="context_archive_minute">분</string>
+  <string name="context_archive_archive_now">현재 작업 아카이브</string>
+  <string name="context_archive_restore">전체 컨텍스트 복원</string>
+  <string name="context_archive_archive_success">현재 작업을 아카이브했습니다. 원문은 보관되므로 「전체 컨텍스트 복원」으로 되돌릴 수 있습니다.</string>
+  <string name="context_archive_restore_success">전체 컨텍스트를 복원했습니다.</string>
+  <string name="context_archive_action_failed">작업 실패</string>
+  <string name="context_archive_error_busy">Bot이 응답 중이거나 확인을 기다리고 있습니다. 완료하거나 중지한 뒤 아카이브하세요</string>
+  <string name="context_archive_error_nothing">아카이브할 대화가 없습니다</string>
+  <string name="context_archive_error_restore_unavailable">복원할 아카이브가 없습니다</string>
 </resources>

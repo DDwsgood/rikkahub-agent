@@ -142,6 +142,9 @@ val appModule = module {
         me.rerere.rikkahub.data.bot.CoreMemoryStore(get())
     }
     single {
+        me.rerere.rikkahub.data.bot.ContextArchiveStore(get())
+    }
+    single {
         me.rerere.rikkahub.data.bot.BotLegacyMigrator(
             settingsStore = get(),
             memoryRepo = get(),
@@ -342,6 +345,7 @@ val appModule = module {
             taskSessionEngine = get(),
             taskEscalationCoordinator = get(),
             coreMemoryStore = get(),
+            contextArchiveStore = get(),
         )
     }
 

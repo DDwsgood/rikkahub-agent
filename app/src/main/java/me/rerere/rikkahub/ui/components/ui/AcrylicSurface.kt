@@ -42,46 +42,67 @@ fun Modifier.acrylicSurface(
     val settings = LocalSettings.current
     val bgHazeState = hazeStateOverride ?: LocalBackgroundHazeState.current
 
-    val darkAlpha = if (highOpacity) 0.55f else 0.45f
-    val lightAlpha = if (highOpacity) 0.75f else 0.62f
-    val surfaceColor = if (dark) {
-        MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = darkAlpha)
+    val highOpacityColor = if (dark) {
+        MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.55f)
     } else {
-        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = lightAlpha)
+        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.75f)
+    }
+    // Airy frosted glass matching RikkaHub's signature luminous smoked-glass cards & tables
+    val glassTintColor = if (highOpacity) {
+        highOpacityColor
+    } else if (dark) {
+        Color.White.copy(alpha = 0.068f)
+    } else {
+        Color.White.copy(alpha = 0.44f)
+    }
+    val blurBackdropColor = if (highOpacity) {
+        highOpacityColor
+    } else if (dark) {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.16f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.52f)
+    }
+    val fallbackSurfaceColor = if (highOpacity) {
+        highOpacityColor
+    } else if (dark) {
+        Color.White.copy(alpha = 0.068f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.68f)
     }
     val borderBrush = if (dark) {
         Brush.verticalGradient(
             listOf(
-                Color.White.copy(alpha = 0.16f),
-                Color.White.copy(alpha = 0.07f),
+                Color.White.copy(alpha = if (highOpacity) 0.16f else 0.18f),
+                Color.White.copy(alpha = if (highOpacity) 0.07f else 0.08f),
             )
         )
     } else {
         Brush.verticalGradient(
             listOf(
-                Color.White.copy(alpha = 0.75f),
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f),
+                Color.White.copy(alpha = if (highOpacity) 0.75f else 0.80f),
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (highOpacity) 0.50f else 0.45f),
             )
         )
     }
 
+    val blurRadiusDp = if (highOpacity) 20.dp else 24.dp
     val surfaceModifier = if (settings.displaySetting.enableBlurEffect && bgHazeState != null) {
         Modifier
             .clip(shape)
             .hazeBlur(
                 input = HazeInput.Sources(bgHazeState),
                 style = HazeBlurStyle {
-                    blurRadius(20.dp)
+                    blurRadius(blurRadiusDp)
                     noiseFactor(0.04f)
-                    backgroundColor(surfaceColor)
-                    colorEffects(listOf(HazeColorEffect.tint(surfaceColor)))
-                    fallbackColorEffect(HazeColorEffect.tint(surfaceColor))
+                    backgroundColor(blurBackdropColor)
+                    colorEffects(listOf(HazeColorEffect.tint(glassTintColor)))
+                    fallbackColorEffect(HazeColorEffect.tint(fallbackSurfaceColor))
                 },
             )
     } else {
         Modifier
             .clip(shape)
-            .background(surfaceColor)
+            .background(fallbackSurfaceColor)
     }
 
     this

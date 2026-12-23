@@ -57,6 +57,7 @@ import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.Console
 import me.rerere.hugeicons.stroke.Database02
 import me.rerere.hugeicons.stroke.Developer
+import me.rerere.hugeicons.stroke.FolderArchive
 import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.ImageUpload
 import me.rerere.hugeicons.stroke.InLove
@@ -226,6 +227,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { Icon(HugeIcons.Book01, null) },
                         headlineContent = { Text(stringResource(R.string.setting_bot_memory_title)) },
                         supportingContent = { Text(stringResource(R.string.setting_bot_memory_desc)) },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingContextArchive) },
+                        leadingContent = { Icon(HugeIcons.FolderArchive, null) },
+                        headlineContent = { Text(stringResource(R.string.context_archive_title)) },
+                        supportingContent = { Text(stringResource(R.string.context_archive_desc)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingBotAdvanced()) },

@@ -64,15 +64,18 @@ class IntelligentUiPartTest {
     }
 
     @Test
-    fun `IntelligentUi prompt includes editorial media rules only when web search enabled`() {
+    fun `IntelligentUi prompt includes web search media rules only when web search enabled`() {
         val online = IntelligentUi.buildPrompt(webSearchEnabled = true)
-        assertTrue(online.contains("Editorial image-text composition"))
-        assertTrue(online.contains("data-scroll-area"))
-        assertTrue(online.contains("Typography lock"))
+        assertTrue(online.contains("Visual & Interactive Output (`rikka-ui`)"))
+        assertTrue(online.contains("STRICT ZERO-HTML / ZERO-CSS / ZERO-JS BOUNDARY"))
+        assertTrue(online.contains("50 built-in multi-color vector icons"))
+        assertTrue(online.contains("<SearchImage"))
+        assertTrue(online.contains("[citation,domain.com](id)"))
 
         val offline = IntelligentUi.buildPrompt(webSearchEnabled = false)
-        assertFalse(offline.contains("Editorial image-text composition"))
+        assertFalse(offline.contains("<SearchImage"))
+        assertFalse(offline.contains("[citation,domain.com](id)"))
         assertTrue(offline.contains("Never fabricate external URLs"))
-        assertTrue(offline.contains("Typography lock"))
+        assertTrue(offline.contains("50 built-in multi-color vector icons"))
     }
 }

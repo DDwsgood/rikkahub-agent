@@ -747,6 +747,8 @@ class TaskCoreWave14RegressionTest {
         override fun observeTasksFlow(limit: Int): Flow<List<TaskSessionEntity>> =
             flow.map { list -> list.filter { it.sessionKind == "task" }.take(limit) }
 
+        override suspend fun listTasksSince(sinceMs: Long) =
+            listTasks(Int.MAX_VALUE).filter { (it.finishedAtMs ?: it.updatedAtMs) >= sinceMs }
         override suspend fun listTasks(limit: Int): List<TaskSessionEntity> =
             rows.values.filter { it.sessionKind == "task" }.sortedByDescending { it.updatedAtMs }.take(limit)
 

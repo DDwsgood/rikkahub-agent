@@ -2326,7 +2326,7 @@
   <string name="setting_sub_agents_concurrency_headline">Макс. параллельных фоновых задач: %1$d</string>
   <string name="setting_sub_agents_concurrency_desc">Ограничивает число изолированных фоновых сессий, которые основной Bot может запускать одновременно, балансируя скорость и расход токенов.</string>
   <string name="setting_sub_agents_bot_empty">Шаблонов задач пока нет</string>
-  <string name="setting_sub_agents_bot_empty_hint">Нажмите кнопку ниже, чтобы создать шаблон задачи с уровнем модели, минимальными правами и режимом доставки для автоматического запуска.</string>
+  <string name="setting_sub_agents_bot_empty_hint">Нажмите кнопку ниже, чтобы создать шаблон задачи с уровнем модели и минимальными правами для автоматического запуска.</string>
   <string name="setting_sub_agents_bot_add">Новый шаблон задачи</string>
   <string name="setting_sub_agents_tier_fast_short">Быстрая</string>
   <string name="setting_sub_agents_tier_balanced_short">Баланс</string>
@@ -2848,6 +2848,12 @@
   <string name="tool_display_task_report">Отправить отчёт задачи</string>
   <string name="tool_display_task_ask_clarification">Запросить уточнение</string>
   <string name="tool_display_task_request_capability">Запросить полномочия</string>
+  <string name="tool_display_task_register_artifact">Зарегистрировать артефакт</string>
+  <string name="tool_display_task_fail">Сообщить об ошибке задачи</string>
+  <string name="rich_block_file_open_failed">Нет приложения для открытия этого файла</string>
+  <string name="rich_block_file_open_external">Открыть во внешнем приложении</string>
+  <string name="rich_block_file_copy_path">Копировать путь</string>
+  <string name="rich_block_file_path_copied">Путь скопирован</string>
   <string name="tool_display_browser_screenshot">Скриншот браузера</string>
   <string name="tool_display_browser_snapshot">Снимок страницы</string>
   <string name="tool_display_browser_console_messages">Консоль браузера</string>

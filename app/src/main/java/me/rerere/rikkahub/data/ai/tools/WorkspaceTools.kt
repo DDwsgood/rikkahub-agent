@@ -207,8 +207,9 @@ private fun createWriteFileTool(
         Write one or more UTF-8 text files in the bound workspace Rootfs (absolute path;
         /workspace is the files area). Pass `path` + `text` for a single file, or `files`
         (array of {path, text, overwrite?}, up to $MAX_WORKSPACE_BATCH_ITEMS) to write multiple
-        files in one call. Temporary/scratch files belong in /tmp (cleared on app restart and by
-        clean_tmp); keep deliverables in /workspace.
+        files in one call. Keep only projects meant to persist in /workspace, in their own
+        subdirectory, never loose in its root; everything else goes in /tmp (cleared on app restart
+        and by clean_tmp).
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -525,7 +526,8 @@ private fun createShellTool(
     name = "workspace_shell",
     description = buildString {
         append("Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. ")
-        append("Temporary/scratch files belong in /tmp (cleared on app restart and by clean_tmp); keep deliverables in /workspace. ")
+        append("Keep only projects meant to persist in /workspace, in their own subdirectory, never loose in its root; ")
+        append("everything else goes in /tmp (cleared on app restart and by clean_tmp). ")
         append("Use cwd for a path relative to the workspace files root. ")
         append("Set background=true to run a long-lived process persistently in the background (for dev servers or watchers; do NOT append '&'). ")
         append("Shared device storage may be mounted at /sdcard depending on the workspace's sdcard mode: ")

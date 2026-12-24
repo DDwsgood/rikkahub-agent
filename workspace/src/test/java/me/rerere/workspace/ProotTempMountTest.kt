@@ -90,6 +90,25 @@ class ProotTempMountTest {
     }
 
     @Test
+    fun `workspace is mounted by default and absent when disabled`() {
+        val context = newContext()
+        val workspaceBind = "${context.filesDir.absolutePath}:/workspace"
+        val default = runner().buildCommand(context, proot())
+        assertEquals("-b", default[default.indexOf(workspaceBind) - 1])
+        assertEquals("/workspace", default[default.indexOf("-w") + 1])
+
+        val scratch = ProotShellRunner(
+            nativeLibraryDir = File(tempFolder.root, "native-lib"),
+            mountWorkspace = false,
+        ).buildCommand(context, proot())
+        val guestTmp = File(context.tempDir, WorkspaceTempDirs.GUEST_DIR).absolutePath
+        assertEquals("-b", scratch[scratch.indexOf("$guestTmp:/tmp") - 1])
+        assertEquals("/tmp", scratch[scratch.indexOf("-w") + 1])
+        assertEquals("/tmp", scratch[scratch.size - 2])
+        assertTrue(scratch.none { it.contains("/workspace") || it.contains(context.filesDir.absolutePath) })
+    }
+
+    @Test
     fun `structured command exports temp env and keeps user overrides last`() {
         val context = newContext()
         val command = runner().buildStructuredCommand(

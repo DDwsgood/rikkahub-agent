@@ -144,7 +144,7 @@ fun SettingSubAgentsPage(vm: SettingVM = koinViewModel()) {
     var deleteTarget by remember { mutableStateOf<SubAgentProfile?>(null) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val editState = useEditState<SubAgentProfile> { edited ->
-        val saved = edited.copy(name = edited.name.trim())
+        val saved = edited.copy(name = edited.name.trim(), presentationMode = TaskPresentationMode.INTERNAL_REPORT)
         vm.updateSettings { latest ->
             val index = latest.subAgents.indexOfFirst { it.id == saved.id }
             val updated = if (index >= 0) {
@@ -401,11 +401,6 @@ private fun SubAgentProfileCard(
                         Tag(type = tierType) {
                             Text(tierLabel)
                         }
-                        if (profile.presentationMode == TaskPresentationMode.DIRECT_DELIVERABLE) {
-                            Tag(type = TagType.SUCCESS) {
-                                Text(stringResource(R.string.setting_sub_agents_presentation_direct))
-                            }
-                        }
                     }
 
                     if (profile.description.isNotEmpty()) {
@@ -590,30 +585,6 @@ private fun SubAgentProfileEditSheet(
                                     },
                                     label = { Text(pack.shortLabel()) },
                                 )
-                            }
-                        }
-                    },
-                )
-
-                FormItem(
-                    label = { Text(stringResource(R.string.setting_sub_agents_presentation_label)) },
-                    description = {
-                        Text(stringResource(R.string.setting_sub_agents_presentation_desc))
-                    },
-                    content = {
-                        val modes = listOf(
-                            TaskPresentationMode.INTERNAL_REPORT to stringResource(R.string.setting_sub_agents_presentation_report),
-                            TaskPresentationMode.DIRECT_DELIVERABLE to stringResource(R.string.setting_sub_agents_presentation_direct),
-                        )
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            modes.forEachIndexed { index, (mode, label) ->
-                                SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(index, modes.size),
-                                    selected = profile.presentationMode == mode,
-                                    onClick = { onEdit(profile.copy(presentationMode = mode)) },
-                                ) {
-                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
                             }
                         }
                     },

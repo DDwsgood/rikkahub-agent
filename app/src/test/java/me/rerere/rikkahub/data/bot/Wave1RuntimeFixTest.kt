@@ -411,7 +411,7 @@ class Wave1RuntimeFixTest {
             )
             assertEquals("/workspace/legacy-template", conversation.workspaceCwd)
             assertEquals("template prompt", conversation.customSystemPrompt)
-            assertEquals(TaskPresentationMode.DIRECT_DELIVERABLE, dispatched.session.presentationMode)
+            assertEquals(TaskPresentationMode.INTERNAL_REPORT, dispatched.session.presentationMode)
             assertTrue(dispatched.session.grantedPacks.contains(CapabilityPack.WORKSPACE))
             assertEquals("all_completed", engine.awaitTasks(MAIN_BOT_CONVERSATION_ID, listOf(conversation.id)).reason)
             assertEquals(0, engine.activeTaskCount())
@@ -482,7 +482,8 @@ class Wave1RuntimeFixTest {
     fun `CapabilityPackCatalog exposes baseline packs readiness and local model compatibility`() {
         val baseline = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS
         assertTrue("search_web" in baseline)
-        assertTrue("task_report" in baseline)
+        assertTrue("task_register_artifact" in baseline)
+        assertTrue("task_fail" in baseline)
         assertTrue("browser_open" in baseline)
         assertFalse("ask_user" in baseline)
         assertFalse(CapabilityPackCatalog.isToolAllowedForPacks("ask_user", CapabilityPack.entries.toSet()))
@@ -544,32 +545,38 @@ class Wave1RuntimeFixTest {
     }
 
     @Test
-    fun `BotPrompts documents authoritative tool catalog and dynamic granted pack tools`() {
+    fun `BotPrompts stays concise without tool-list bloat and emits slim execution_env`() {
         val main = BotPrompts.buildMainBotStablePrompt()
-        assertTrue(main.contains("search_web"))
-        assertTrue(main.contains("task_report"))
-        assertTrue(main.contains("browser_get_cookies"))
+        assertTrue(main.contains("Main Bot vs. Worker"))
         assertTrue(main.contains("schedule_job"))
         assertTrue(main.contains("phone_daily"))
         assertTrue(main.contains("privacy_external"))
-        assertTrue(main.contains("PRoot"))
+        assertFalse(main.contains("minimum", ignoreCase = true))
+        assertTrue(CapabilityPack.BROWSER_INTERACT in CapabilityPack.HIGH_RISK)
+        assertTrue(CapabilityPack.SCREEN_AUTO in CapabilityPack.HIGH_RISK)
+        assertTrue(CapabilityPack.PRIVACY_EXTERNAL in CapabilityPack.HIGH_RISK)
 
         val worker = BotPrompts.buildTaskWorkerDynamicContext(
             taskBrief = "Build",
             contextSlice = null,
             grantedPacks = setOf(CapabilityPack.WORKSPACE),
             workspaceCwd = "/workspace",
+            sdcardAccessMode = "read_write",
         )
-        assertTrue(worker.contains("granted_pack_tools:"))
-        assertTrue(worker.contains("workspace_shell"))
+        assertTrue(worker.contains("granted_packs: workspace"))
+        assertTrue(worker.contains("workspace_cwd: /workspace"))
+        assertTrue(worker.contains("sdcard_access: read_write"))
+        assertFalse(worker.contains("granted_pack_tools:"))
+        assertFalse(worker.contains("baseline_tool_names:"))
         val emptyWorker = BotPrompts.buildTaskWorkerDynamicContext(
             taskBrief = "Simple",
             contextSlice = null,
             grantedPacks = emptySet(),
             workspaceCwd = null,
         )
-        assertTrue(emptyWorker.contains("none (baseline tools only)"))
-        assertTrue(emptyWorker.contains("baseline_tool_names:"))
+        assertTrue(emptyWorker.contains("granted_packs: none"))
+        assertFalse(emptyWorker.contains("workspace_cwd:"))
+        assertFalse(emptyWorker.contains("baseline_tool_names:"))
     }
 
     @Test
@@ -621,29 +628,15 @@ class Wave1RuntimeFixTest {
         val steerJson = Json.parseToJsonElement(steerOut).jsonObject
         assertEquals("task_not_terminal", steerJson["error"]?.jsonPrimitive?.content)
 
-        // Rejected artifacts fail closed: ok=false, status=failed, and no raw path accepted.
-        val reportRaw = (taskReportTool(engine, artifactRepo, taskId).execute(buildJsonObject {
-            put("status", "succeeded")
-            put("summary", "done")
-            put("artifacts", buildJsonArray {
-                add(buildJsonObject {
-                    put("type", "file")
-                    put("title", "Secret")
-                    put("uri_or_path", "/data/local/tmp/secret.txt")
-                })
-            })
+        // Rejected artifacts return toolError without marking the entire task failed.
+        val regRaw = (taskRegisterArtifactTool(engine, artifactRepo, taskId).execute(buildJsonObject {
+            put("type", "file")
+            put("title", "Secret")
+            put("uri_or_path", "/data/local/tmp/secret.txt")
         }).single() as UIMessagePart.Text).text
-        val reportJson = Json.parseToJsonElement(reportRaw).jsonObject
-        assertEquals("false", reportJson["ok"]?.jsonPrimitive?.content)
-        assertEquals("failed", reportJson["status"]?.jsonPrimitive?.content)
-        assertTrue(
-            reportJson["rejected_artifacts"]?.jsonArray?.single()?.jsonPrimitive?.content
-                ?.contains("app_files_dir_unavailable") == true
-        )
-        assertEquals(
-            TaskSessionStatus.FAILED,
-            engine.getRecordedReport(taskId)?.status,
-        )
+        val regJson = Json.parseToJsonElement(regRaw).jsonObject
+        assertEquals("artifact_rejected", regJson["error"]?.jsonPrimitive?.content)
+        assertTrue(regJson["detail"]?.jsonPrimitive?.content?.contains("app_files_dir_unavailable") == true)
     }
 
     @Test
@@ -925,65 +918,216 @@ class Wave1RuntimeFixTest {
     }
 
     @Test
-    fun `task_report strictly rejects malformed artifacts instead of reporting success`() = runBlocking {
+    fun `task_register_artifact strictly rejects malformed artifacts and supports tmp, sdcard, and binary exposure guards`() = runBlocking {
         val repo = TaskSessionRepository(TestTaskSessionDao())
         val artifactRepo = TaskArtifactRepository(TestTaskArtifactDao())
         val engine = newEngine(repo)
         val taskId = Uuid.random()
-        repo.upsert(sampleTask(taskId))
-        val tool = taskReportTool(engine, artifactRepo, taskId)
-
-        val malformedCases = listOf(
-            "\"not-an-array\"" to "artifacts: expected array",
-            "[\"bad-element\"]" to "expected object",
-            """[{"type":"text"}]""" to "missing_title",
-            """[{"type":"text","title":"   "}]""" to "missing_title",
-            """[{"type":"unknown","title":"X"}]""" to "invalid_type",
-            """[{"title":"No Type"}]""" to "missing_type",
-            "null" to "expected array",
-        )
-        for ((rawArtifacts, expectedReason) in malformedCases) {
-            val response = (tool.execute(
-                buildJsonObject {
-                    put("status", "succeeded")
-                    put("summary", "done")
-                    put("artifacts", Json.parseToJsonElement(rawArtifacts))
-                }
-            ).single() as UIMessagePart.Text).text
-            val json = Json.parseToJsonElement(response).jsonObject
-            assertEquals("ok must be false for $rawArtifacts", "false", json["ok"]?.jsonPrimitive?.content)
-            assertEquals("status must fail for $rawArtifacts", "failed", json["status"]?.jsonPrimitive?.content)
-            val rejected = json["rejected_artifacts"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
-            assertTrue(
-                "expected rejection containing '$expectedReason' for $rawArtifacts, got $rejected",
-                rejected.any { it.contains(expectedReason) },
+        val wsId = Uuid.random()
+        val taskSession = sampleTask(taskId, grantedPacks = setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY))
+        repo.upsert(taskSession)
+        val filesDir = java.nio.file.Files.createTempDirectory("art_files").toFile()
+        val cacheDir = java.nio.file.Files.createTempDirectory("art_cache").toFile()
+        val fakeSdcard = java.nio.file.Files.createTempDirectory("art_sdcard").toFile()
+        try {
+            val sdcardTxt = java.io.File(fakeSdcard, "notes.txt").apply { writeText("Hello from sdcard!") }
+            val sdcardXlsx = java.io.File(fakeSdcard, "sheet.xlsx").apply { writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00, 0x01)) }
+            val rootfsFiles = mapOf(
+                "/tmp/report.md" to "# Temp Report\nRows: 42",
+                "/workspace/data.csv" to "a,b\n1,2",
             )
-            assertEquals(TaskSessionStatus.FAILED, engine.getRecordedReport(taskId)?.status)
-        }
+            val tool = taskRegisterArtifactTool(
+                engine = engine,
+                taskArtifactRepo = artifactRepo,
+                taskConversationId = taskId,
+                taskWorkspaceId = wsId,
+                appFilesDirOverride = filesDir,
+                appCacheDirOverride = cacheDir,
+                primaryStorageRootOverride = fakeSdcard,
+                rootfsExporter = { _, rootfsPath, out ->
+                    val data = rootfsFiles[rootfsPath] ?: error("missing $rootfsPath")
+                    out.write(data.toByteArray(Charsets.UTF_8))
+                },
+                globalPacksProvider = { setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY) },
+            )
+            engine.registerExternalSession(
+                taskSession,
+                globalEnabledPacks = setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY),
+            )
 
-        // A mixed submission keeps the valid artifact but still fails closed on the malformed one.
-        val mixed = (tool.execute(
-            buildJsonObject {
-                put("status", "succeeded")
-                put("summary", "mixed")
-                put("artifacts", Json.parseToJsonElement(
-                    """[{"type":"text","title":"Valid","content":"ok"},{"type":"text"}]"""
-                ))
+            // Malformed requests fail cleanly with error JSON without failing the whole task.
+            val badType = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject { put("type", "unknown"); put("title", "X") }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("invalid_artifact", badType["error"]?.jsonPrimitive?.content)
+
+            val noTitle = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject { put("type", "text"); put("title", "   ") }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("invalid_artifact", noTitle["error"]?.jsonPrimitive?.content)
+
+            // /tmp report staged & exposed as readable text to Main Bot!
+            val tmpRes = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject {
+                    put("type", "file")
+                    put("title", "Temp Report")
+                    put("uri_or_path", "/tmp/report.md")
+                    put("expose_to_parent", true)
+                }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("true", tmpRes["ok"]?.jsonPrimitive?.content)
+            assertEquals("true", tmpRes["expose_to_parent"]?.jsonPrimitive?.content)
+            val tmpArt = artifactRepo.getById(tmpRes["artifact_id"]!!.jsonPrimitive.content)!!
+            assertTrue(tmpArt.content!!.contains("# Temp Report"))
+            assertTrue(java.io.File(tmpArt.uriOrPath!!).exists())
+
+            // TEXT artifact with /workspace path is also staged (fixes virtual /workspace click toast!).
+            val textWsRes = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject {
+                    put("type", "text")
+                    put("title", "Workspace CSV")
+                    put("uri_or_path", "/workspace/data.csv")
+                    put("expose_to_parent", true)
+                }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("true", textWsRes["ok"]?.jsonPrimitive?.content)
+            val textWsArt = artifactRepo.getById(textWsRes["artifact_id"]!!.jsonPrimitive.content)!!
+            assertFalse("Virtual /workspace path must be staged to host file", textWsArt.uriOrPath!!.startsWith("/workspace/"))
+            assertEquals("a,b\n1,2", textWsArt.content)
+
+            // /sdcard readable text artifact succeeds & exposes text without copying!
+            val sdTxtRes = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject {
+                    put("type", "file")
+                    put("title", "SD Notes")
+                    put("uri_or_path", "/sdcard/notes.txt")
+                    put("expose_to_parent", true)
+                }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("true", sdTxtRes["ok"]?.jsonPrimitive?.content)
+            assertEquals("true", sdTxtRes["expose_to_parent"]?.jsonPrimitive?.content)
+            val sdTxtArt = artifactRepo.getById(sdTxtRes["artifact_id"]!!.jsonPrimitive.content)!!
+            assertEquals(sdcardTxt.canonicalPath, java.io.File(sdTxtArt.uriOrPath!!).canonicalPath)
+            assertEquals("Hello from sdcard!", sdTxtArt.content)
+
+            // /sdcard binary (.xlsx) with expose_to_parent=true is saved as file artifact, downgraded to false + warning!
+            val sdBinRes = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject {
+                    put("type", "file")
+                    put("title", "Sales Sheet")
+                    put("uri_or_path", "/sdcard/sheet.xlsx")
+                    put("expose_to_parent", true)
+                }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("true", sdBinRes["ok"]?.jsonPrimitive?.content)
+            assertEquals("false", sdBinRes["expose_to_parent"]?.jsonPrimitive?.content)
+            assertTrue(sdBinRes["warnings"]!!.jsonArray.single().jsonPrimitive.content.contains("binary"))
+            val sdBinArt = artifactRepo.getById(sdBinRes["artifact_id"]!!.jsonPrimitive.content)!!
+            assertEquals(sdcardXlsx.canonicalPath, java.io.File(sdBinArt.uriOrPath!!).canonicalPath)
+            assertEquals(null, sdBinArt.content)
+            assertFalse(sdBinArt.exposeToParent)
+        } finally {
+            filesDir.deleteRecursively()
+            cacheDir.deleteRecursively()
+            fakeSdcard.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `extractParentVerbatimContext skips system events and preserves triggering user turn`() {
+        val messages = listOf(
+            me.rerere.ai.ui.UIMessage.user("[Task Completed]\ntask_id: 123\nsummary:\nold done"),
+            me.rerere.ai.ui.UIMessage.user("看看 /sdcard/a.xlsx 的第一张表"),
+            me.rerere.ai.ui.UIMessage.assistant("你是只要前 10 行还是全部？"),
+            me.rerere.ai.ui.UIMessage.user("全部转换成 markdown 给我汇总"),
+            me.rerere.ai.ui.UIMessage.assistant(""),
+        )
+        val verbatim = TaskSessionEngine.extractParentVerbatimContext(messages)?.text
+        assertTrue(verbatim != null)
+        assertFalse(verbatim!!.contains("[Task Completed]"))
+        assertTrue(verbatim.contains("看看 /sdcard/a.xlsx 的第一张表"))
+        assertTrue(verbatim.contains("你是只要前 10 行还是全部？"))
+        assertTrue(verbatim.contains("全部转换成 markdown 给我汇总"))
+    }
+
+    @Test
+    fun `dispatch preserves attachment-only turns and the tail of long requests`() {
+        val old = me.rerere.ai.ui.UIMessage.user("previous request")
+        val attachments = listOf(
+            UIMessagePart.Image("file:///input.png"),
+            UIMessagePart.Document("file:///input.csv", "input.csv"),
+            UIMessagePart.Audio("file:///input.wav"),
+            UIMessagePart.Video("file:///input.mp4"),
+        )
+        val latest = old.copy(parts = attachments)
+        val request = TaskSessionEngine.extractParentVerbatimContext(
+            listOf(old, latest, me.rerere.ai.ui.UIMessage.user("[定时任务] scheduled event")),
+        )!!
+        assertEquals(attachments, request.attachments)
+        assertFalse(request.text.contains("previous request"))
+        val text = "中".repeat(5_000) + "IMPORTANT END"
+        val long = TaskSessionEngine.extractParentVerbatimContext(
+            listOf(latest, old.copy(parts = listOf(UIMessagePart.Text(text)))),
+        )!!
+        assertTrue(long.attachments.isEmpty())
+        assertEquals(text, long.text)
+    }
+
+    @Test
+    fun `wait shares content limit across tasks and inspect keeps metadata after exhaustion`() = runBlocking {
+        val repo = TaskSessionRepository(TestTaskSessionDao())
+        val artifacts = TaskArtifactRepository(TestTaskArtifactDao())
+        val engine = newEngine(repo, artifactRepo = artifacts)
+        val ids = List(2) { Uuid.random() }
+        for (id in ids) {
+            repo.upsert(sampleTask(id, status = TaskSessionStatus.SUCCEEDED))
+            repeat(3) { index ->
+                artifacts.save(
+                    TaskArtifact(
+                        "$id-$index", id, ArtifactType.TEXT, "report $index", "",
+                        content = "a".repeat(20_000), exposeToParent = true,
+                    )
+                )
             }
-        ).single() as UIMessagePart.Text).text
-        val mixedJson = Json.parseToJsonElement(mixed).jsonObject
-        assertEquals("false", mixedJson["ok"]?.jsonPrimitive?.content)
-        assertEquals("failed", mixedJson["status"]?.jsonPrimitive?.content)
-        assertEquals(1, mixedJson["artifact_ids"]!!.jsonArray.size)
-        assertEquals("1", mixedJson["artifacts_saved"]?.jsonPrimitive?.content)
-        assertTrue(
-            mixedJson["rejected_artifacts"]!!.jsonArray.single().jsonPrimitive.content.contains("missing_title"),
+        }
+        val wait = taskWaitTool(engine).execute(buildJsonObject {
+            put("task_ids", buildJsonArray {
+                ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it.toString())) }
+            })
+        }).single() as UIMessagePart.Text
+        val returned = Json.parseToJsonElement(wait.text).jsonObject.getValue("tasks").jsonArray.flatMap {
+            it.jsonObject.getValue("artifacts").jsonArray
+        }
+        assertEquals(6, returned.size)
+        assertEquals(MAX_TOTAL_EXPOSED_ARTIFACT_CHARS, returned.sumOf {
+            it.jsonObject["content"]?.jsonPrimitive?.content.orEmpty().length
+        })
+        assertTrue(returned.last().jsonObject.containsKey("id"))
+        assertFalse(returned.last().jsonObject.containsKey("content"))
+        val inspect = taskInspectTool(repo, artifacts).execute(buildJsonObject {
+            put("task_id", ids.last().toString())
+        }).single() as UIMessagePart.Text
+        val entries = Json.parseToJsonElement(inspect.text).jsonObject.getValue("artifacts").jsonArray
+        assertEquals(3, entries.size)
+        assertEquals(MAX_TOTAL_EXPOSED_ARTIFACT_CHARS, entries.sumOf {
+            it.jsonObject.getValue("content").jsonPrimitive.content.length
+        })
+    }
+
+    @Test
+    fun `exposed artifact budget counts markers and is shared across tasks`() {
+        val budget = ArtifactContentBudget()
+        val artifact = TaskArtifact(
+            id = "a", taskConversationId = Uuid.random(), type = ArtifactType.TEXT,
+            title = "text", description = "", content = "a".repeat(25_000), exposeToParent = true,
         )
-        assertEquals(
-            TaskSessionStatus.FAILED,
-            engine.getRecordedReport(taskId)?.status,
-        )
-        assertEquals(1, artifactRepo.listForTask(taskId).size)
+        assertEquals(null, budget.take(artifact.copy(exposeToParent = false)))
+        val first = budget.take(artifact)!!
+        val second = budget.take(artifact.copy(taskConversationId = Uuid.random()))!!
+        assertTrue(first.endsWith("[truncated]"))
+        assertEquals(MAX_EXPOSED_ARTIFACT_CHARS, first.length)
+        assertEquals(MAX_TOTAL_EXPOSED_ARTIFACT_CHARS, first.length + second.length)
+        assertEquals(null, budget.take(artifact))
     }
 
     @Test
@@ -1024,9 +1168,10 @@ class Wave1RuntimeFixTest {
         insertConversation: suspend (me.rerere.rikkahub.data.model.Conversation) -> Unit = {},
         deleteConversation: suspend (Uuid) -> Unit = {},
         getConversation: suspend (Uuid) -> me.rerere.rikkahub.data.model.Conversation? = { null },
+        artifactRepo: TaskArtifactRepository = TaskArtifactRepository(TestTaskArtifactDao()),
     ): TaskSessionEngine = TaskSessionEngine(
         taskSessionRepo = repo,
-        taskArtifactRepo = TaskArtifactRepository(TestTaskArtifactDao()),
+        taskArtifactRepo = artifactRepo,
         insertConversation = insertConversation,
         getConversationById = getConversation,
         readSettings = { settings.value },

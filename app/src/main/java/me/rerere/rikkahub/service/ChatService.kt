@@ -3542,31 +3542,68 @@ class ChatService(
                 add(CODE_MODE_TOOL_NAME)
                 effectiveInitialTools.sorted().forEach { add("cm:$it") }
             }
-            val prefixConfigKey = me.rerere.rikkahub.data.ai.ConversationPrefixCache.PrefixConfigKey(
-                modelId = model.modelId,
-                reasoningLevel = assistant.reasoningLevel,
-                assistantId = assistant.id,
-                effectiveSystemPrompt = effectiveSystemPrompt,
-                enableWebSearch = assistant.enableWebSearch,
-                enableMemory = effectiveAssistant.enableMemory,
-                enableRecentChatsReference = effectiveAssistant.enableRecentChatsReference,
-                workspaceId = workspaceEntity?.id,
-                workspaceSdcardMode = workspaceSdcardMode,
-                workspaceShellStatus = workspaceEntity?.shellStatus,
-                sharedDirMounted = sharedDirMounted,
-                workspaceCwd = conversation.workspaceCwd,
-                initialToolNames = initialToolNamesSnapshot,
-                enabledSkillsSorted = effectiveAssistant.enabledSkills.sorted(),
-                localeTag = Locale.getDefault().toLanguageTag(),
-                // Only invalidate prefix cache when the fixed Core Profile Memory changes (every 3–7 days),
-                // NEVER when RAG memories are created/searched during active conversations.
-                memoryVersion = coreMemoryStore?.currentVersion() ?: 0L,
-            )
+            val isSetupSession = me.rerere.rikkahub.data.ai.config.AppConfigSession
+                .isSetupConversation(conversationId) ||
+                me.rerere.rikkahub.data.ai.config.AppConfigSession.isSetupTurnArmed(conversationId)
+
+            // Freeze runtime state, but rebuild when the user's prompt, memory or setup policy changes.
+            val freezeBotSystemPrefix = isMainBotSession || activeTaskSession != null
+            val prefixConfigKey = if (freezeBotSystemPrefix) {
+                me.rerere.rikkahub.data.ai.ConversationPrefixCache.PrefixConfigKey(
+                    modelId = model.modelId,
+                    reasoningLevel = assistant.reasoningLevel,
+                    assistantId = assistant.id,
+                    effectiveSystemPrompt = if (isMainBotSession) settings.botSoulPrompt else effectiveSystemPrompt,
+                    enableWebSearch = assistant.enableWebSearch,
+                    enableMemory = effectiveAssistant.enableMemory,
+                    enableRecentChatsReference = effectiveAssistant.enableRecentChatsReference,
+                    useGlobalMemory = effectiveAssistant.useGlobalMemory,
+                    isSetupSession = isSetupSession,
+                    workspaceId = null,
+                    workspaceSdcardMode = null,
+                    workspaceShellStatus = null,
+                    sharedDirMounted = false,
+                    workspaceCwd = null,
+                    initialToolNames = emptyList(),
+                    enabledSkillsSorted = emptyList(),
+                    localeTag = "",
+                    memoryVersion = coreMemoryStore?.currentVersion() ?: 0L,
+                )
+            } else {
+                me.rerere.rikkahub.data.ai.ConversationPrefixCache.PrefixConfigKey(
+                    modelId = model.modelId,
+                    reasoningLevel = assistant.reasoningLevel,
+                    assistantId = assistant.id,
+                    effectiveSystemPrompt = effectiveSystemPrompt,
+                    enableWebSearch = assistant.enableWebSearch,
+                    enableMemory = effectiveAssistant.enableMemory,
+                    enableRecentChatsReference = effectiveAssistant.enableRecentChatsReference,
+                    useGlobalMemory = effectiveAssistant.useGlobalMemory,
+                    isSetupSession = isSetupSession,
+                    workspaceId = workspaceEntity?.id,
+                    workspaceSdcardMode = workspaceSdcardMode,
+                    workspaceShellStatus = workspaceEntity?.shellStatus,
+                    sharedDirMounted = sharedDirMounted,
+                    workspaceCwd = conversation.workspaceCwd,
+                    initialToolNames = initialToolNamesSnapshot,
+                    enabledSkillsSorted = effectiveAssistant.enabledSkills.sorted(),
+                    localeTag = Locale.getDefault().toLanguageTag(),
+                    // Only invalidate prefix cache when the fixed Core Profile Memory changes (every 3–7 days),
+                    // NEVER when RAG memories are created/searched during active conversations.
+                    memoryVersion = coreMemoryStore?.currentVersion() ?: 0L,
+                )
+            }
             val isFreshTurn = generationMessages.none { it.role == MessageRole.ASSISTANT }
+            val idleRefreshMs = when {
+                activeTaskSession != null -> 0L // Continuous worker run: strictly invariant system prompt
+                isMainBotSession -> settings.contextArchive.idleMinutes.coerceAtLeast(1) * 60_000L
+                else -> 0L
+            }
             val prefixSnapshot = prefixCache.getOrCreate(
                 conversationId = conversationId,
                 configKey = prefixConfigKey,
                 isFreshTurn = isFreshTurn,
+                idleRefreshMs = idleRefreshMs,
                 batteryProvider = {
                     val bm = context.getSystemService(android.content.Context.BATTERY_SERVICE)
                         as? android.os.BatteryManager
@@ -3609,10 +3646,6 @@ class ChatService(
             } else {
                 emptyList()
             }
-
-            val isSetupSession = me.rerere.rikkahub.data.ai.config.AppConfigSession
-                .isSetupConversation(conversationId) ||
-                me.rerere.rikkahub.data.ai.config.AppConfigSession.isSetupTurnArmed(conversationId)
 
             val codeModeTool = createCodeModeTool(
                 codemodeTools = codemodeTools,
@@ -4003,6 +4036,7 @@ class ChatService(
                 // for in-app conversations that didn't register one.
                 systemAddendum = effectiveSystemAddendum,
                 overrideStableSystemPrompt = overrideStableSystemPrompt,
+                includeProcessReporting = (activeTaskSession == null && !isMemoryCurationSession),
                 allowMemoryWriteTool = allowMemoryWriteTool,
                 isToolAutoApproved = { toolName ->
                     // YOLO mode ("I AM STUPID" toggle in Settings → Tool approvals): every
@@ -6274,10 +6308,15 @@ class ChatService(
         return conversation.copy(messageNodes = updatedNodes)
     }
 
-    private fun UIMessagePart.copyWithForkedFileUrl(): UIMessagePart {
+    // A task owns its copies: deleting either conversation must not break the other.
+    internal fun copyTaskAttachments(parts: List<UIMessagePart>): List<UIMessagePart> =
+        parts.map { it.copyWithForkedFileUrl(forTask = true) }
+
+    private fun UIMessagePart.copyWithForkedFileUrl(forTask: Boolean = false): UIMessagePart {
         fun copyLocalFileIfNeeded(url: String): String {
-            if (!url.startsWith("file:")) return url
+            if (!url.startsWith("file:") && !(forTask && url.startsWith("content:"))) return url
             val copied = filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()
+            if (forTask && copied == null) error("Failed to copy task attachment")
             return copied?.toString() ?: url
         }
 

@@ -79,6 +79,8 @@ private val TOOL_DISPLAY_NAME_RES: Map<String, Int> = mapOf(
     "task_answer" to R.string.tool_display_task_answer,
     "task_cancel" to R.string.tool_display_task_cancel,
     "task_report" to R.string.tool_display_task_report,
+    "task_register_artifact" to R.string.tool_display_task_register_artifact,
+    "task_fail" to R.string.tool_display_task_fail,
     "task_ask_clarification" to R.string.tool_display_task_ask_clarification,
     "task_request_capability" to R.string.tool_display_task_request_capability,
 

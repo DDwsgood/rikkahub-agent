@@ -27,9 +27,7 @@ private val Context.browserDataStore by preferencesDataStore(name = "browser_pre
  * registering each tool — that's how the spec's "master toggle ON + per-tool toggle ON"
  * gate is enforced. Pass 1 doesn't touch tool registration.
  *
- * Defaults come from [BrowserToolDefaults.DEFAULT_ENABLED] so users get a sensible
- * read-only browser on first install: navigate, read text — but no clicks
- * or JS until they explicitly opt in.
+ * Explicit per-tool choices take precedence over [BrowserToolDefaults.DEFAULT_ENABLED].
  */
 class BrowserPreferences(private val context: Context) {
 

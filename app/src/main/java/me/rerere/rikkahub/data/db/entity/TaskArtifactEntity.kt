@@ -45,4 +45,6 @@ data class TaskArtifactEntity(
     val mimeType: String? = null,
     @ColumnInfo("created_at_ms")
     val createdAtMs: Long,
+    @ColumnInfo("expose_to_parent", defaultValue = "0")
+    val exposeToParent: Boolean = false,
 )

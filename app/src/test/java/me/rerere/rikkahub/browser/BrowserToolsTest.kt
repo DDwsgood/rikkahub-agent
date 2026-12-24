@@ -218,8 +218,6 @@ class BrowserToolsTest {
     }
 
     @Test fun `default enabled map covers all 29 tools`() {
-        // Multi-tab, UA switching, screenshot, snapshot, console & network inspection tools
-        // were added on top of the original 20 browser tools (18 read + 10 write + 1 loop control).
         // Every tool MUST have a default. A missing key would fall through to `false`,
         // which would silently disable a tool the user expected to be on. The reverse
         // (a default for a name not in ALL_TOOLS) wouldn't break anything but suggests
@@ -229,18 +227,17 @@ class BrowserToolsTest {
         assertEquals(9, BrowserToolDefaults.WRITE_TOOLS.size)
         assertEquals(1, BrowserToolDefaults.SENSITIVE_TOOLS.size)
         assertEquals(BrowserToolDefaults.ALL_TOOLS.toSet(), BrowserToolDefaults.DEFAULT_ENABLED.keys)
-        // Read tools default ON
-        for (n in BrowserToolDefaults.READ_TOOLS) {
+        val enabled = BrowserToolDefaults.READ_TOOLS + BrowserToolDefaults.WRITE_TOOLS +
+            BrowserToolDefaults.LOOP_CONTROL_TOOLS
+        for (n in enabled) {
             assertEquals("$n should default ON", true, BrowserToolDefaults.DEFAULT_ENABLED[n])
         }
-        // Write and sensitive tools default OFF
-        for (n in BrowserToolDefaults.WRITE_TOOLS + BrowserToolDefaults.SENSITIVE_TOOLS) {
+        for (n in BrowserToolDefaults.SENSITIVE_TOOLS) {
             assertEquals("$n should default OFF", false, BrowserToolDefaults.DEFAULT_ENABLED[n])
         }
         assertEquals(false, BrowserToolDefaults.DEFAULT_ENABLED[BrowserToolDefaults.GET_COOKIES])
-        // browser_click_and_read in particular MUST default OFF — it carries the same
-        // trust as plain browser_click and we never auto-enable a write tool.
-        assertEquals(false, BrowserToolDefaults.DEFAULT_ENABLED[BrowserToolDefaults.CLICK_AND_READ])
+        assertEquals(true, BrowserToolDefaults.DEFAULT_ENABLED[BrowserToolDefaults.EVAL_JS])
+        assertEquals(true, BrowserToolDefaults.DEFAULT_ENABLED[BrowserToolDefaults.CLICK_AND_READ])
     }
 
     @Test fun `browser_click_and_read rejects missing selector`() {

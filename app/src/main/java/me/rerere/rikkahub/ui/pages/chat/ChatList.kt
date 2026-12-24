@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledIconButton
@@ -788,6 +789,16 @@ private fun ChatListPreview(
         }
     }
 
+    val previewListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = filteredMessages.lastIndex.coerceAtLeast(0),
+    )
+    LaunchedEffect(searchQuery, filteredMessages.size) {
+        if (filteredMessages.isNotEmpty()) {
+            val target = if (searchQuery.isNotBlank()) 0 else filteredMessages.lastIndex
+            previewListState.scrollToItem(target)
+        }
+    }
+
     Column(
         modifier = Modifier
             .padding(top = innerPadding.calculateTopPadding())
@@ -827,6 +838,7 @@ private fun ChatListPreview(
 
         // 消息预览
         LazyColumn(
+            state = previewListState,
             contentPadding = PaddingValues(16.dp) + PaddingValues(bottom = 32.dp + innerPadding.calculateBottomPadding()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier

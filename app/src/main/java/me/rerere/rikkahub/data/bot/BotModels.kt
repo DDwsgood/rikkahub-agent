@@ -282,6 +282,7 @@ data class TaskArtifact(
     val content: String? = null,
     val mimeType: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val exposeToParent: Boolean = false,
 )
 
 /**
@@ -325,7 +326,8 @@ object CapabilityPackCatalog {
         "browser_scroll",
         "browser_done",
         // Worker lifecycle & memory / history read tools
-        "task_report",
+        "task_register_artifact",
+        "task_fail",
         "task_ask_clarification",
         "task_request_capability",
         "memory_recall",

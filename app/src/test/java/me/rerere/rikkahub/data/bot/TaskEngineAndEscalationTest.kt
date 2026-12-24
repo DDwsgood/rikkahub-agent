@@ -224,7 +224,8 @@ class TaskEngineAndEscalationTest {
             "browser_open",
             "browser_get_text",
             "code_mode",
-            "task_report",
+            "task_register_artifact",
+            "task_fail",
             "task_ask_clarification",
             "task_request_capability",
             "memory_recall",
@@ -458,11 +459,11 @@ class TaskEngineAndEscalationTest {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // 4. task_report Artifact Creation, Metadata-Only Parent Handoff, Hot-Reload & Runaway Guard
+    // 4. task_register_artifact / task_fail, Selective Parent Exposure & Runaway Guard
     // ---------------------------------------------------------------------------------------------
 
     @Test
-    fun `task_report persists artifacts and parent handoff + task_inspect never leak raw HTML`() = runBlocking {
+    fun `task_register_artifact selectively exposes readable text to Main Bot while blocking rikka_ui and non-exposed content`() = runBlocking {
         val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
         val artifactRepo = TaskArtifactRepository(FakeTaskArtifactDao())
         val agentRunRepo = AgentRunRepository(FakeAgentRunDao())
@@ -486,24 +487,96 @@ class TaskEngineAndEscalationTest {
             )
 
             val taskId = Uuid.random()
-            val session = sampleTaskSession(taskId, title = "Build Portfolio Chart")
+            val session = sampleTaskSession(taskId, title = "Build Portfolio Analysis")
             taskRepo.upsert(session)
 
-            val rawHtmlSecret = "<div class=\"secret-widget\"><script>window.__RAW_HTML_LEAK__ = true;</script></div>"
-            val reportTool = taskReportTool(engine, artifactRepo, taskId)
-            val resultParts = reportTool.execute(
+            val registerTool = taskRegisterArtifactTool(engine, artifactRepo, taskId)
+
+            // Workers are forbidden from registering rikka_ui artifacts without leaking rikka-ui jargon in schema.
+            assertFalse(registerTool.description.contains("rikka", ignoreCase = true))
+            val uiDenied = (registerTool.execute(
                 buildJsonObject {
-                    put("status", "succeeded")
-                    put("summary", "Generated interactive Q3 portfolio breakdown chart.")
-                    put("artifacts", buildJsonArray {
-                        addJsonObject {
-                            put("type", "rikka_ui")
-                            put("title", "Q3 Portfolio Chart")
-                            put("description", "Interactive stacked bar breakdown of Q3 holdings.")
-                            put("content", rawHtmlSecret)
-                            put("mime_type", "text/html")
-                        }
-                    })
+                    put("type", "rikka_ui")
+                    put("title", "Forbidden UI")
+                    put("content", "<card><text>hi</text></card>")
+                }
+            ).single() as UIMessagePart.Text).text
+            assertTrue(uiDenied.contains("invalid_artifact_type"))
+
+            // 1) Exposed readable text artifact -> content IS delivered to Main Bot.
+            val exposedRes = (registerTool.execute(
+                buildJsonObject {
+                    put("type", "text")
+                    put("title", "Extracted Q3 CSV")
+                    put("description", "Converted spreadsheet rows")
+                    put("content", "ticker,weight\nVOO,60%\nQQQ,40%")
+                    put("expose_to_parent", true)
+                }
+            ).single() as UIMessagePart.Text).text
+            val exposedJson = Json.parseToJsonElement(exposedRes).jsonObject
+            assertEquals("true", exposedJson["ok"]?.jsonPrimitive?.content)
+            assertEquals("true", exposedJson["expose_to_parent"]?.jsonPrimitive?.content)
+            val exposedId = exposedJson["artifact_id"]!!.jsonPrimitive.content
+            assertTrue(exposedId.startsWith("art_"))
+
+            // 2) Non-exposed text artifact -> metadata only, content NOT leaked to Main Bot.
+            val hiddenSecret = "INTERNAL_BULK_DUMP_NEVER_IN_PARENT_REPORT"
+            val hiddenRes = (registerTool.execute(
+                buildJsonObject {
+                    put("type", "text")
+                    put("title", "Full Raw Log")
+                    put("description", "Bulk log for user inspection")
+                    put("content", hiddenSecret)
+                    put("expose_to_parent", false)
+                }
+            ).single() as UIMessagePart.Text).text
+            val hiddenJson = Json.parseToJsonElement(hiddenRes).jsonObject
+            assertEquals("true", hiddenJson["ok"]?.jsonPrimitive?.content)
+            val hiddenId = hiddenJson["artifact_id"]!!.jsonPrimitive.content
+
+            // 3) Legacy RIKKA_UI row in DB -> NEVER leaks raw HTML even if stored historically.
+            val legacyHtml = "<div class=\"secret\"><script>window.__RAW_HTML_LEAK__ = true;</script></div>"
+            val legacyArt = TaskArtifact(
+                id = "art_legacy_ui",
+                taskConversationId = taskId,
+                type = ArtifactType.RIKKA_UI,
+                title = "Legacy Chart",
+                description = "Old HTML widget",
+                content = legacyHtml,
+                mimeType = "text/html",
+                exposeToParent = true,
+            )
+            artifactRepo.save(legacyArt)
+
+            val allArtifacts = artifactRepo.listForTask(taskId)
+            val handoffEvent = TaskSessionEngine.buildParentCompletionEvent(
+                session = session,
+                finalStatus = TaskSessionStatus.SUCCEEDED,
+                summary = "Completed Q3 analysis.",
+                artifacts = allArtifacts,
+                suggestedMemories = listOf(
+                    SuggestedMemory("User tracks tech ETF allocations quarterly", MemoryCategory.PROJECTS, true)
+                ),
+            )
+            assertTrue(handoffEvent.contains(exposedId))
+            assertTrue(handoffEvent.contains("VOO,60%"))
+            assertTrue(handoffEvent.contains("<artifact_content id=\"$exposedId\""))
+            assertTrue(handoffEvent.contains(hiddenId))
+            assertFalse("Non-exposed artifact content must NOT be embedded", handoffEvent.contains(hiddenSecret))
+            assertFalse("Legacy raw HTML must NEVER leak into parent event", handoffEvent.contains("__RAW_HTML_LEAK__"))
+            assertTrue(handoffEvent.contains("User tracks tech ETF allocations quarterly"))
+
+            val inspectTool = taskInspectTool(taskRepo, artifactRepo)
+            val inspectOut = (inspectTool.execute(buildJsonObject { put("task_id", taskId.toString()) }).single() as UIMessagePart.Text).text
+            assertTrue(inspectOut.contains("VOO,60%"))
+            assertFalse(inspectOut.contains(hiddenSecret))
+            assertFalse(inspectOut.contains("__RAW_HTML_LEAK__"))
+
+            // task_fail records explicit FAILED status + suggested memories.
+            val failTool = taskFailTool(engine, taskId)
+            val failRes = (failTool.execute(
+                buildJsonObject {
+                    put("reason", "Upstream API returned 503")
                     put("suggested_memories", buildJsonArray {
                         addJsonObject {
                             put("content", "User tracks tech ETF allocations quarterly")
@@ -512,48 +585,12 @@ class TaskEngineAndEscalationTest {
                         }
                     })
                 }
-            )
-
-            val toolResponseText = (resultParts.single() as UIMessagePart.Text).text
-            val responseJson = Json.parseToJsonElement(toolResponseText).jsonObject
-            assertEquals("true", responseJson["ok"]?.jsonPrimitive?.content)
-            val generatedId = responseJson["artifact_ids"]!!.jsonArray.single().jsonPrimitive.content
-            assertTrue("Auto-generated artifact ID should use art_ prefix", generatedId.startsWith("art_"))
-
-            // Persisted in TaskArtifactRepository with full raw HTML intact for WebView rendering.
-            val persisted = artifactRepo.getById(generatedId)
-            assertNotNull(persisted)
-            assertEquals(ArtifactType.RIKKA_UI, persisted?.type)
-            assertEquals(rawHtmlSecret, persisted?.content)
-
-            // Recorded in engine payload.
+            ).single() as UIMessagePart.Text).text
+            assertTrue(failRes.contains("\"status\":\"failed\""))
             val recorded = engine.getRecordedReport(taskId)
-            assertNotNull(recorded)
-            assertEquals(1, recorded?.artifacts?.size)
+            assertEquals(TaskSessionStatus.FAILED, recorded?.status)
+            assertEquals("Upstream API returned 503", recorded?.summary)
             assertEquals(1, recorded?.suggestedMemories?.size)
-            assertEquals(MemoryCategory.PROJECTS, recorded?.suggestedMemories?.single()?.category)
-
-            // Parent completion event contains metadata + summary + suggested_memories, NEVER raw HTML!
-            val handoffEvent = TaskSessionEngine.buildParentCompletionEvent(
-                session = session,
-                finalStatus = TaskSessionStatus.SUCCEEDED,
-                summary = recorded!!.summary,
-                artifacts = recorded.artifacts,
-                suggestedMemories = recorded.suggestedMemories,
-            )
-            assertTrue(handoffEvent.contains(generatedId))
-            assertTrue(handoffEvent.contains("Q3 Portfolio Chart"))
-            assertTrue(handoffEvent.contains("type=rikka_ui"))
-            assertTrue(handoffEvent.contains("User tracks tech ETF allocations quarterly"))
-            assertFalse("Raw HTML must NEVER leak into parent completion event", handoffEvent.contains("__RAW_HTML_LEAK__"))
-            assertFalse("Raw script tag must NEVER leak into parent completion event", handoffEvent.contains("<script>"))
-
-            // task_inspect also returns metadata ONLY (no raw HTML content).
-            val inspectTool = taskInspectTool(taskRepo, artifactRepo)
-            val inspectOut = (inspectTool.execute(buildJsonObject { put("task_id", taskId.toString()) }).single() as UIMessagePart.Text).text
-            assertTrue(inspectOut.contains(generatedId))
-            assertTrue(inspectOut.contains("Q3 Portfolio Chart"))
-            assertFalse("task_inspect must NEVER dump raw artifact HTML content", inspectOut.contains("__RAW_HTML_LEAK__"))
         } finally {
             scope.cancel()
         }

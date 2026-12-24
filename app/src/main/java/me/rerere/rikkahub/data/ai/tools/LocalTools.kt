@@ -867,8 +867,7 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.workflow.tools.workflowRunTool(workflowEngine, workflowRepository))
         }
         if (options.contains(LocalToolOption.Browser)) {
-            // Per-tool registration. The user can grant only the tools they trust — read
-            // tools default ON, write tools default OFF (see BrowserToolDefaults.DEFAULT_ENABLED).
+            // Register tools according to saved preferences and BrowserToolDefaults.DEFAULT_ENABLED.
             // snapshotBlocking() reads DataStore once; steady-state cost is microseconds because
             // DataStore caches the latest Preferences instance after the first decode.
             val browserPrefs = browserPreferences.snapshotBlocking()

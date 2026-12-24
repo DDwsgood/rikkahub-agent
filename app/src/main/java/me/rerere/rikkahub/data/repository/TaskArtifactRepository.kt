@@ -90,6 +90,7 @@ class TaskArtifactRepository(
         content = content,
         mimeType = mimeType,
         createdAtMs = createdAtMs,
+        exposeToParent = exposeToParent,
     )
 
     private fun TaskArtifactEntity.toModel(): TaskArtifact = TaskArtifact(
@@ -102,6 +103,7 @@ class TaskArtifactRepository(
         content = content,
         mimeType = mimeType,
         createdAtMs = createdAtMs,
+        exposeToParent = exposeToParent,
     )
 
     private fun TaskArtifactMetaRow.toModel(): TaskArtifact = TaskArtifact(
@@ -114,6 +116,7 @@ class TaskArtifactRepository(
         content = null,
         mimeType = mimeType,
         createdAtMs = createdAtMs,
+        exposeToParent = exposeToParent,
     )
 
     companion object {

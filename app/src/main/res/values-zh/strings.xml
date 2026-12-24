@@ -2683,7 +2683,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_sub_agents_concurrency_headline">最大并发后台任务数：%1$d</string>
   <string name="setting_sub_agents_concurrency_desc">控制主 Bot 同时可并行运行的隔离 Task Session 数量上限，平衡响应速度与令牌开销。</string>
   <string name="setting_sub_agents_bot_empty">暂无任务模板</string>
-  <string name="setting_sub_agents_bot_empty_hint">点击下方按钮新建任务模板，可预设模型档位、最小能力包权限与交付方式，供主 Bot 按需自动派发</string>
+  <string name="setting_sub_agents_bot_empty_hint">点击下方按钮新建任务模板，可预设模型档位与最小能力包权限，供主 Bot 按需自动派发</string>
   <string name="setting_sub_agents_bot_add">新建任务模板</string>
   <string name="setting_sub_agents_tier_fast_short">快速</string>
   <string name="setting_sub_agents_tier_balanced_short">主力</string>
@@ -3205,6 +3205,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="tool_display_task_report">提交任务报告</string>
   <string name="tool_display_task_ask_clarification">请求澄清</string>
   <string name="tool_display_task_request_capability">申请能力权限</string>
+  <string name="tool_display_task_register_artifact">注册任务产物</string>
+  <string name="tool_display_task_fail">报告任务失败</string>
+  <string name="rich_block_file_open_failed">没有找到可打开此文件的应用</string>
+  <string name="rich_block_file_open_external">外部应用打开</string>
+  <string name="rich_block_file_copy_path">复制路径</string>
+  <string name="rich_block_file_path_copied">已复制路径</string>
   <string name="tool_display_browser_screenshot">浏览器截图</string>
   <string name="tool_display_browser_snapshot">页面快照</string>
   <string name="tool_display_browser_console_messages">浏览器控制台</string>

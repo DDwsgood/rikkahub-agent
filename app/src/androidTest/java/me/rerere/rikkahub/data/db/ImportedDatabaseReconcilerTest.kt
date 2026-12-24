@@ -11,6 +11,7 @@ import me.rerere.rikkahub.data.db.migrations.Migration_30_32
 import me.rerere.rikkahub.data.db.migrations.Migration_31_32
 import me.rerere.rikkahub.data.db.migrations.Migration_32_33
 import me.rerere.rikkahub.data.db.migrations.Migration_33_34
+import me.rerere.rikkahub.data.db.migrations.Migration_34_35
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -77,6 +78,7 @@ class ImportedDatabaseReconcilerTest {
                 Migration_31_32,
                 Migration_32_33,
                 Migration_33_34,
+                Migration_34_35,
             )
             .build()
         try {

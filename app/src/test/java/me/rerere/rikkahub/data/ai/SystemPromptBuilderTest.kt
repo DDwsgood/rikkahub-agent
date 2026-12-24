@@ -83,4 +83,15 @@ class SystemPromptBuilderTest {
             builder.build(assistantPrompt = "A", memoryPrompt = "M"),
         )
     }
+
+    @Test
+    fun `includeProcessReporting false omits process reporting boilerplate for workers`() {
+        val (stable, _) = builder.buildSections(
+            assistantPrompt = "Worker prompt",
+            includeProcessReporting = false,
+        )
+        assertEquals("Worker prompt", stable)
+        assertFalse(stable.contains(SystemPromptBuilder.PROCESS_REPORTING_PROMPT))
+        assertFalse(stable.contains("ALL"))
+    }
 }

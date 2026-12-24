@@ -1998,7 +1998,7 @@
   <string name="setting_sub_agents_concurrency_headline">الحد الأقصى للمهام الخلفية المتزامنة: %1$d</string>
   <string name="setting_sub_agents_concurrency_desc">يحدد عدد جلسات المهام المعزولة التي يمكن للبوت الرئيسي تشغيلها بالتوازي لموازنة السرعة وتكلفة الرموز.</string>
   <string name="setting_sub_agents_bot_empty">لا توجد قوالب مهام بعد</string>
-  <string name="setting_sub_agents_bot_empty_hint">اضغط على الزر أدناه لإنشاء قالب مهمة بمستوى نموذج وحزم قدرات دنيا ووضع تسليم للإسناد التلقائي.</string>
+  <string name="setting_sub_agents_bot_empty_hint">اضغط على الزر أدناه لإنشاء قالب مهمة بمستوى نموذج وحزم قدرات دنيا للإسناد التلقائي.</string>
   <string name="setting_sub_agents_bot_add">قالب مهمة جديد</string>
   <string name="setting_sub_agents_tier_fast_short">سريع</string>
   <string name="setting_sub_agents_tier_balanced_short">متوازن</string>
@@ -2520,6 +2520,12 @@
   <string name="tool_display_task_report">إرسال تقرير المهمة</string>
   <string name="tool_display_task_ask_clarification">طلب توضيح</string>
   <string name="tool_display_task_request_capability">طلب صلاحية</string>
+  <string name="tool_display_task_register_artifact">تسجيل مخرج</string>
+  <string name="tool_display_task_fail">الإبلاغ عن فشل المهمة</string>
+  <string name="rich_block_file_open_failed">لا يوجد تطبيق متاح لفتح هذا الملف</string>
+  <string name="rich_block_file_open_external">فتح في تطبيق خارجي</string>
+  <string name="rich_block_file_copy_path">نسخ المسار</string>
+  <string name="rich_block_file_path_copied">تم نسخ المسار</string>
   <string name="tool_display_browser_screenshot">لقطة شاشة للمتصفح</string>
   <string name="tool_display_browser_snapshot">لقطة الصفحة</string>
   <string name="tool_display_browser_console_messages">وحدة تحكم المتصفح</string>

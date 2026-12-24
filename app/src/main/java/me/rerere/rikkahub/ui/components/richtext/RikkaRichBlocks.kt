@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.richtext
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
@@ -23,17 +25,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,19 +67,31 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.TaskArtifact
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getAssistantById
+import me.rerere.rikkahub.data.files.DeliverableSourceGuard
+import me.rerere.rikkahub.data.files.decodeBoundedUtf8
+import me.rerere.rikkahub.data.files.readBoundedBytes
+import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.utils.openUrl
+import me.rerere.workspace.WorkspaceShellStatus
 import org.koin.compose.koinInject
 import org.koin.core.context.GlobalContext
 import java.io.File
@@ -891,6 +911,7 @@ private fun GlassImageArtifactCard(
     dark: Boolean,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val model = remember(artifact.uriOrPath) { resolveArtifactImageModel(artifact.uriOrPath) }
     var imageFailed by remember(artifact.uriOrPath) { mutableStateOf(false) }
 
@@ -910,7 +931,9 @@ private fun GlassImageArtifactCard(
                     .heightIn(min = 120.dp, max = 320.dp)
                     .background(glassSubSurfaceColor(dark))
                     .clickable {
-                        openArtifactUriOrPath(context, artifact.uriOrPath, artifact.mimeType ?: "image/*")
+                        scope.launch {
+                            openArtifactExternally(context, artifact.uriOrPath, artifact.mimeType ?: "image/*")
+                        }
                     },
                 contentScale = ContentScale.Fit,
                 onState = { if (it is AsyncImagePainter.State.Error) imageFailed = true },
@@ -977,6 +1000,7 @@ private fun GlassVideoArtifactCard(
     }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -984,7 +1008,9 @@ private fun GlassVideoArtifactCard(
             .background(glassSurfaceColor(dark))
             .border(1.dp, glassBorderColor(dark), RoundedCornerShape(16.dp))
             .clickable(enabled = !artifact.uriOrPath.isNullOrBlank()) {
-                openArtifactUriOrPath(context, artifact.uriOrPath, artifact.mimeType ?: "video/*")
+                scope.launch {
+                    openArtifactExternally(context, artifact.uriOrPath, artifact.mimeType ?: "video/*")
+                }
             },
     ) {
         Box(
@@ -1079,9 +1105,23 @@ private fun GlassTextOrFileArtifactCard(
     renderMarkdown: @Composable (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var expanded by remember(artifact.id) { mutableStateOf(false) }
+    var previewText by remember(artifact.id) { mutableStateOf<String?>(null) }
     val hasContent = !artifact.content.isNullOrBlank()
     val path = artifact.uriOrPath?.trim().orEmpty()
+
+    fun openFileTarget() {
+        if (path.isEmpty()) return
+        scope.launch {
+            val loaded = tryReadArtifactTextForInAppPreview(context, path, artifact.mimeType)
+            if (loaded != null) {
+                previewText = loaded
+            } else {
+                openArtifactExternally(context, path, artifact.mimeType)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1099,7 +1139,7 @@ private fun GlassTextOrFileArtifactCard(
                     if (hasContent) {
                         expanded = !expanded
                     } else if (path.isNotEmpty()) {
-                        openArtifactUriOrPath(context, path, artifact.mimeType)
+                        openFileTarget()
                     }
                 },
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1149,7 +1189,7 @@ private fun GlassTextOrFileArtifactCard(
                     .clip(RoundedCornerShape(8.dp))
                     .background(glassSubSurfaceColor(dark))
                     .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(8.dp))
-                    .clickable { openArtifactUriOrPath(context, path, artifact.mimeType) }
+                    .clickable { openFileTarget() }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
                 Text(
@@ -1173,6 +1213,176 @@ private fun GlassTextOrFileArtifactCard(
             }
         }
     }
+
+    previewText?.let { body ->
+        val isMarkdown = path.endsWith(".md", ignoreCase = true) ||
+            path.endsWith(".markdown", ignoreCase = true) ||
+            artifact.mimeType.equals("text/markdown", ignoreCase = true)
+        AlertDialog(
+            onDismissRequest = { previewText = null },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = artifact.title.ifBlank { path.substringAfterLast('/') },
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (path.isNotEmpty()) {
+                        Text(
+                            text = path,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    SelectionContainer {
+                        if (isMarkdown) {
+                            renderMarkdown(body)
+                        } else {
+                            Text(
+                                text = body,
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { previewText = null }) {
+                    Text(stringResource(android.R.string.ok))
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (path.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                copyPathToClipboard(context, path)
+                            },
+                        ) {
+                            Text(stringResource(R.string.rich_block_file_copy_path))
+                        }
+                        TextButton(
+                            onClick = {
+                                previewText = null
+                                scope.launch {
+                                    openArtifactExternally(context, path, artifact.mimeType)
+                                }
+                            },
+                        ) {
+                            Text(stringResource(R.string.rich_block_file_open_external))
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
+private const val MAX_INAPP_TEXT_PREVIEW_BYTES = 512 * 1024L
+
+private val TEXT_PREVIEW_EXTENSIONS = setOf(
+    "txt", "md", "markdown", "json", "jsonl", "csv", "tsv", "xml", "yaml", "yml", "toml",
+    "ini", "conf", "cfg", "properties", "log", "diff", "patch", "sh", "bash", "zsh",
+    "py", "kt", "kts", "java", "js", "mjs", "cjs", "ts", "tsx", "jsx", "html", "htm",
+    "css", "scss", "sql", "c", "h", "cpp", "hpp", "cc", "rs", "go", "rb", "php", "lua",
+    "r", "swift", "dart", "gradle", "dockerfile", "makefile", "gitignore",
+)
+
+private fun isPreviewableTextTarget(path: String, mimeType: String?): Boolean {
+    val mime = mimeType?.trim()?.lowercase().orEmpty()
+    if (mime.startsWith("text/") || mime == "application/json" || mime == "application/xml") return true
+    val fileName = path.substringAfterLast('/').lowercase()
+    if (fileName == "dockerfile" || fileName == "makefile" || fileName == "readme") return true
+    val ext = fileName.substringAfterLast('.', "")
+    return ext in TEXT_PREVIEW_EXTENSIONS
+}
+
+private fun isRootfsVirtualPath(raw: String): Boolean {
+    val norm = runCatching { WorkspacePublicExport.normalizeRootfsPath(raw) }.getOrNull() ?: return false
+    return norm == "/workspace" || norm.startsWith("/workspace/") || norm == "/tmp" || norm.startsWith("/tmp/")
+}
+
+private suspend fun resolveDefaultWorkspaceId(): String? {
+    val koin = GlobalContext.getOrNull() ?: return null
+    val wsRepo = runCatching { koin.get<WorkspaceRepository>() }.getOrNull() ?: return null
+    val configuredId = runCatching {
+        koin.get<SettingsStore>().settingsFlow.value
+            .getAssistantById(DEFAULT_ASSISTANT_ID)
+            ?.workspaceId
+            ?.toString()
+    }.getOrNull()
+    if (!configuredId.isNullOrBlank() && wsRepo.getById(configuredId) != null) {
+        return configuredId
+    }
+    val all = runCatching { wsRepo.getAll() }.getOrDefault(emptyList())
+    return all.firstOrNull { it.shellStatus == WorkspaceShellStatus.READY.name }?.id
+        ?: all.firstOrNull()?.id
+}
+
+private suspend fun tryReadArtifactTextForInAppPreview(
+    context: Context,
+    rawPath: String,
+    mimeType: String?,
+): String? = withContext(Dispatchers.IO) {
+    val raw = rawPath.trim()
+    if (raw.isEmpty() || RichContentParser.normalizeExternalUrl(raw).isNotEmpty()) return@withContext null
+    if (!isPreviewableTextTarget(raw, mimeType)) return@withContext null
+
+    val (bytes, truncated) = runCatching {
+        when {
+            isRootfsVirtualPath(raw) -> {
+                val koin = GlobalContext.getOrNull() ?: return@runCatching null
+                val wsRepo = koin.get<WorkspaceRepository>()
+                val wsId = resolveDefaultWorkspaceId() ?: return@runCatching null
+                wsRepo.readRootfsBytes(wsId, raw, MAX_INAPP_TEXT_PREVIEW_BYTES) to false
+            }
+            raw.startsWith("content://", ignoreCase = true) -> {
+                context.contentResolver.openInputStream(raw.toUri())?.use { input ->
+                    readBoundedBytes(input, MAX_INAPP_TEXT_PREVIEW_BYTES.toInt())
+                }
+            }
+            else -> {
+                val file = if (raw.startsWith("file://", ignoreCase = true)) {
+                    raw.toUri().path?.let(::File)
+                } else {
+                    File(raw)
+                } ?: return@runCatching null
+                val publicSource = DeliverableSourceGuard.resolvePublicStorageSource(file.path)
+                val stream = if (publicSource != null) {
+                    DeliverableSourceGuard.openTrustedFileNoFollow(publicSource.first, publicSource.second, file.path)
+                } else {
+                    if (!file.isFile) return@runCatching null
+                    file.inputStream()
+                }
+                stream.use { readBoundedBytes(it, MAX_INAPP_TEXT_PREVIEW_BYTES.toInt()) }
+            }
+        }
+    }.getOrNull() ?: return@withContext null
+
+    if (bytes.isEmpty() || bytes.any { it == 0.toByte() }) return@withContext null
+    val text = decodeBoundedUtf8(bytes, truncated) ?: return@withContext null
+    if (truncated) "$text\n\n[… ${MAX_INAPP_TEXT_PREVIEW_BYTES / 1024} KiB …]" else text
+}
+
+private fun copyPathToClipboard(context: Context, path: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    cm?.setPrimaryClip(ClipData.newPlainText("path", path))
+    Toast.makeText(context, context.getString(R.string.rich_block_file_path_copied), Toast.LENGTH_SHORT).show()
 }
 
 private fun resolveArtifactImageModel(uriOrPath: String?): Any? {
@@ -1181,7 +1391,7 @@ private fun resolveArtifactImageModel(uriOrPath: String?): Any? {
     return if (raw.startsWith("/")) File(raw) else raw
 }
 
-private fun openArtifactUriOrPath(
+private suspend fun openArtifactExternally(
     context: Context,
     uriOrPath: String?,
     mimeType: String?,
@@ -1193,31 +1403,90 @@ private fun openArtifactUriOrPath(
         context.openUrl(normalizedWeb)
         return
     }
-    runCatching {
-        val uri = when {
-            raw.startsWith("content://") -> raw.toUri()
-            raw.startsWith("file://") -> {
-                val filePath = raw.toUri().path ?: return@runCatching
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
+
+    val opened = runCatching {
+        when {
+            raw.startsWith("content://", ignoreCase = true) -> {
+                val uri = raw.toUri()
+                val mime = mimeType?.takeIf { it.isNotBlank() }
+                    ?: context.contentResolver.getType(uri)
+                    ?: "*/*"
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(
+                    Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+                true
             }
-            raw.startsWith("/") -> {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(raw))
+
+            isRootfsVirtualPath(raw) -> {
+                val koin = GlobalContext.getOrNull() ?: return@runCatching false
+                val wsRepo = koin.get<WorkspaceRepository>()
+                val wsId = resolveDefaultWorkspaceId() ?: return@runCatching false
+                val normalized = WorkspacePublicExport.normalizeRootfsPath(raw)
+                val fileName = normalized.substringAfterLast('/').ifBlank { "file.bin" }
+                val staged = WorkspacePublicExport.stageToRestrictedShareCacheSuspend(
+                    context = context,
+                    fileName = fileName,
+                ) { out ->
+                    wsRepo.exportRootfsFile(wsId, normalized, out)
+                }
+                WorkspacePublicExport.openCachedFileExternally(
+                    context = context,
+                    file = staged,
+                    mimeOverride = mimeType?.takeIf { it.isNotBlank() },
+                )
             }
-            else -> raw.toUri()
+
+            else -> {
+                val hostPath = if (raw.startsWith("file://", ignoreCase = true)) {
+                    raw.toUri().path ?: return@runCatching false
+                } else {
+                    raw
+                }
+                val publicSrc = DeliverableSourceGuard.resolvePublicStorageSource(hostPath)
+                if (publicSrc == null) {
+                    val directFile = File(hostPath)
+                    if (!directFile.isFile) return@runCatching false
+                    WorkspacePublicExport.openCachedFileExternally(
+                        context = context,
+                        file = directFile,
+                        mimeOverride = mimeType?.takeIf { it.isNotBlank() },
+                    )
+                } else {
+                    // Grant access only to a bounded copy, never to the public storage tree.
+                    val staged = WorkspacePublicExport.stageToRestrictedShareCacheSuspend(
+                        context = context,
+                        fileName = publicSrc.second.substringAfterLast('/').ifBlank { "file.bin" },
+                    ) { out ->
+                        DeliverableSourceGuard.openTrustedFileNoFollow(publicSrc.first, publicSrc.second, hostPath).use { input ->
+                            WorkspacePublicExport.copyBoundedCancellable(
+                                input = input,
+                                output = out,
+                                maxBytes = WorkspacePublicExport.DEFAULT_STAGE_MAX_BYTES,
+                            )
+                        }
+                    }
+                    WorkspacePublicExport.openCachedFileExternally(
+                        context = context,
+                        file = staged,
+                        mimeOverride = mimeType?.takeIf { it.isNotBlank() },
+                    )
+                }
+            }
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            if (!mimeType.isNullOrBlank()) {
-                setDataAndType(uri, mimeType)
-            } else {
-                data = uri
-            }
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }.getOrDefault(false)
+
+    if (!opened) {
+        withContext(Dispatchers.Main) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.rich_block_file_open_failed),
+                Toast.LENGTH_SHORT,
+            ).show()
         }
-        context.startActivity(
-            Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-    }.onFailure {
-        Toast.makeText(context, raw, Toast.LENGTH_SHORT).show()
     }
 }

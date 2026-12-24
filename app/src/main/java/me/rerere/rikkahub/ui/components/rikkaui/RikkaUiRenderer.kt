@@ -1387,7 +1387,10 @@ private fun RenderMetricRow(props: Map<String, Any?>, ctx: RenderCtx) {
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1404,7 +1407,7 @@ private fun RenderMetricRow(props: Map<String, Any?>, ctx: RenderCtx) {
                     text = label,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1422,8 +1425,10 @@ private fun RenderMetricRow(props: Map<String, Any?>, ctx: RenderCtx) {
             fontWeight = FontWeight.SemiBold,
             color = valColor,
             textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.widthIn(max = 156.dp),
         )
     }
 }

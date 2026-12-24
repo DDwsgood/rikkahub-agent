@@ -27,7 +27,11 @@ data class WorkspaceBindMount(
 class ProotShellRunner(
     private val nativeLibraryDir: File,
     private val patcher: RootfsPatcher = RootfsPatcher(),
+    /** When false, the guest has no `/workspace` mount and [WorkspaceShellContext.cwd] resolves under `/tmp`. */
+    private val mountWorkspace: Boolean = true,
 ) : WorkspaceShellRunner {
+    private val guestBaseDir = if (mountWorkspace) WORKSPACE_DIR else WorkspaceTempDirs.GUEST_MOUNT_PATH
+
     override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult {
         if (!context.linuxDir.hasUsableRootfs()) {
             return WorkspaceCommandResult(
@@ -215,12 +219,14 @@ class ProotShellRunner(
             context.linuxDir.absolutePath,
             "-w",
             context.prootCwd(),
-            "-b",
-            "${context.filesDir.absolutePath}:$WORKSPACE_DIR",
             // 客机 /tmp -> <workspace>/tmp/guest: 与 proot 自身的 PROOT_TMP_DIR 隔离
             "-b",
             "${WorkspaceTempDirs.guestTempDir(context.workspaceDir()).absolutePath}:${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
         )
+        if (mountWorkspace) {
+            command += "-b"
+            command += "${context.filesDir.absolutePath}:$WORKSPACE_DIR"
+        }
 
         context.bindMounts.forEach { mount ->
             if (mount.source.exists()) {
@@ -248,9 +254,9 @@ class ProotShellRunner(
         // raw `..` segments to proot `-w` / `cd`.
         val segments = WorkspaceSafeFiles.parseRelativeSegments(cwd)
         return if (segments.isEmpty()) {
-            WORKSPACE_DIR
+            guestBaseDir
         } else {
-            "$WORKSPACE_DIR/${segments.joinToString("/")}"
+            "$guestBaseDir/${segments.joinToString("/")}"
         }
     }
 

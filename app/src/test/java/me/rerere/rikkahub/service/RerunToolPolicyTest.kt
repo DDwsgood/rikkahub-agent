@@ -227,13 +227,13 @@ class RerunToolPolicyTest {
         assertFalse(CapabilityPackCatalog.hasEnabledJsSkill(setOf("plain"), listOf(jsSkill, anySkill)))
 
         val mainPrompt = me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt()
-        assertTrue(mainPrompt.contains("use_skill"))
-        assertTrue(mainPrompt.contains("run_js"))
+        assertTrue(mainPrompt.contains("Main Bot vs. Worker"))
+        assertTrue(mainPrompt.contains("skills"))
         val workerPrompt = me.rerere.rikkahub.data.bot.BotPrompts.buildTaskWorkerStablePrompt(
             presentationMode = me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT,
             webSearchEnabled = true,
         )
-        assertTrue(workerPrompt.contains("use_skill"))
-        assertTrue(workerPrompt.contains("run_js"))
+        assertTrue(workerPrompt.contains("<user_request_verbatim>"))
+        assertFalse(workerPrompt.contains("rikka-ui", ignoreCase = true))
     }
 }

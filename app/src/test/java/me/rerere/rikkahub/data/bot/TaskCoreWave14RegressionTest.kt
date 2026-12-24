@@ -62,6 +62,49 @@ import kotlin.uuid.Uuid
  */
 class TaskCoreWave14RegressionTest {
 
+    @Test
+    fun `resumed turn cannot succeed or notify with artifacts from an earlier turn`() = runBlocking {
+        val harness = Harness()
+        try {
+            val parentId = Uuid.random()
+            val (id, _, _) = harness.seedTerminalTask(parentId)
+            val old = TaskArtifact("old", id, ArtifactType.TEXT, "past output", "", content = "old text", createdAtMs = 1L)
+            harness.artifacts.save(old)
+            val engine = harness.newEngine()
+            val events = Collections.synchronizedList(mutableListOf<TaskParentEventEnqueueRequest>())
+            engine.parentEventEnqueuerForTest = { events += it }
+            engine.taskTurnExecutorForTest = { SendMessageResult(success = true) }
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(id, "first"))
+            withTimeout(2_000L) { awaitInactive(engine, id) }
+            assertEquals(TaskSessionStatus.FAILED, harness.taskRepo.getById(id)?.status)
+            assertFalse(events.single().text.contains("past output"))
+            assertEquals(old, harness.artifacts.getById(old.id))
+            assertTrue(engine.awaitTasks(parentId, listOf(id)).tasks.single().artifacts.isEmpty())
+
+            engine.taskTurnExecutorForTest = {
+                harness.artifacts.save(old.copy(id = "new", title = "fresh output", createdAtMs = System.currentTimeMillis()))
+                SendMessageResult(success = true)
+            }
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(id, "second"))
+            withTimeout(2_000L) { awaitInactive(engine, id) }
+            assertEquals(TaskSessionStatus.SUCCEEDED, harness.taskRepo.getById(id)?.status)
+            assertTrue(events.last().text.contains("fresh output"))
+            assertFalse(events.last().text.contains("past output"))
+            assertEquals("new", engine.awaitTasks(parentId, listOf(id)).tasks.single().artifacts.single().id)
+
+            engine.taskTurnExecutorForTest = {
+                taskFailTool(engine, id).execute(kotlinx.serialization.json.Json.parseToJsonElement("""{"reason":"blocked"}"""))
+                SendMessageResult(success = true)
+            }
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(id, "third"))
+            withTimeout(2_000L) { awaitInactive(engine, id) }
+            assertEquals(TaskSessionStatus.FAILED, harness.taskRepo.getById(id)?.status)
+            assertTrue(events.last().deliveredArtifactIds.isEmpty())
+        } finally {
+            harness.close()
+        }
+    }
+
     // ---------------------------------------------------------------------
     // 1. Steer while waiting for approval/escalation
     // ---------------------------------------------------------------------
@@ -662,6 +705,7 @@ class TaskCoreWave14RegressionTest {
         val runRepo = AgentRunRepository(runDao)
         val dao = HooksTaskSessionDao()
         val taskRepo = TaskSessionRepository(dao, agentRunRepository = runRepo)
+        val artifacts = TaskArtifactRepository(TestArtifactDao())
         val coordinator = TaskEscalationCoordinator(taskRepo)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         var settings = MutableStateFlow(Settings(enabledCapabilityPacks = setOf(CapabilityPack.WORKSPACE)))
@@ -676,7 +720,7 @@ class TaskCoreWave14RegressionTest {
             },
         ): TaskSessionEngine = TaskSessionEngine(
             taskSessionRepo = taskRepo,
-            taskArtifactRepo = TaskArtifactRepository(TestArtifactDao()),
+            taskArtifactRepo = artifacts,
             insertConversation = { conv ->
                 insertConversation(conv)
             },

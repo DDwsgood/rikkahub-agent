@@ -23,7 +23,7 @@ android {
         minSdk = 26
         targetSdk = 37
         versionCode = providers.gradleProperty("botVersionCode").orNull?.toInt() ?: 193
-        versionName = "2.5.24"
+        versionName = "2.5.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

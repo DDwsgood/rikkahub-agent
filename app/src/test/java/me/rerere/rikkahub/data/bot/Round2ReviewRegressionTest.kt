@@ -325,6 +325,24 @@ class Round2ReviewRegressionTest {
         )
         assertTrue(crossTaskRes.staged.isEmpty())
         assertTrue(crossTaskRes.rejectedReasons.isNotEmpty())
+
+        val owned = File(filesDir, "upload/owned.txt").apply { parentFile!!.mkdirs(); writeText("owned") }
+        val other = File(filesDir, "upload/other.txt").apply { writeText("private") }
+        val shared = File(cacheDir, "workspace_share/other.txt").apply { parentFile!!.mkdirs(); writeText("other") }
+        val result = stageAndSanitizeArtifactsStrict(
+            artifacts = listOf(owned.toURI().toString(), other.toURI().toString(), shared.toURI().toString(), "content://provider/file").map {
+                artifact.copy(uriOrPath = it, exposeToParent = true)
+            },
+            taskConversationId = taskA,
+            appFilesDirOverride = filesDir,
+            appCacheDirOverride = cacheDir,
+            hasSdcardAccess = true,
+            ownsAttachment = { it == owned.canonicalPath },
+        )
+        assertEquals("owned", result.staged.single().content)
+        assertEquals(3, result.rejectedReasons.size)
+        assertEquals(2, result.rejectedReasons.count { it.contains("unauthorized_or_missing_local_file") })
+        assertTrue(result.rejectedReasons.any { it.contains("saf_access_not_authorized") })
     }
 
     @Test

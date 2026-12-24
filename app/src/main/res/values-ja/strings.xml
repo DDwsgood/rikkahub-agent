@@ -2326,7 +2326,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_sub_agents_concurrency_headline">バックグラウンド同時実行上限：%1$d</string>
   <string name="setting_sub_agents_concurrency_desc">メイン Bot が同時に実行できる隔離タスクセッション数の上限を設定し、応答速度とトークン消費のバランスを取ります。</string>
   <string name="setting_sub_agents_bot_empty">タスクテンプレートがありません</string>
-  <string name="setting_sub_agents_bot_empty_hint">下のボタンからタスクテンプレートを作成し、モデル帯域・最小権限パック・納品方式を事前設定できます。</string>
+  <string name="setting_sub_agents_bot_empty_hint">下のボタンからタスクテンプレートを作成し、モデル帯域・最小権限パックを事前設定できます。</string>
   <string name="setting_sub_agents_bot_add">新規タスクテンプレート</string>
   <string name="setting_sub_agents_tier_fast_short">高速</string>
   <string name="setting_sub_agents_tier_balanced_short">バランス</string>
@@ -2848,6 +2848,12 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="tool_display_task_report">タスク報告を提出</string>
   <string name="tool_display_task_ask_clarification">確認をリクエスト</string>
   <string name="tool_display_task_request_capability">権限をリクエスト</string>
+  <string name="tool_display_task_register_artifact">成果物を登録</string>
+  <string name="tool_display_task_fail">タスク失敗を報告</string>
+  <string name="rich_block_file_open_failed">このファイルを開けるアプリが見つかりません</string>
+  <string name="rich_block_file_open_external">外部アプリで開く</string>
+  <string name="rich_block_file_copy_path">パスをコピー</string>
+  <string name="rich_block_file_path_copied">パスをコピーしました</string>
   <string name="tool_display_browser_screenshot">ブラウザのスクリーンショット</string>
   <string name="tool_display_browser_snapshot">ページスナップショット</string>
   <string name="tool_display_browser_console_messages">ブラウザコンソール</string>

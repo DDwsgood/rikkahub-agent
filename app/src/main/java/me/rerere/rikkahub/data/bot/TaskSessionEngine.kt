@@ -30,6 +30,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.agentrun.AgentRunDefaults
@@ -46,15 +48,18 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.localFileUrls
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SendMessageResult
 import me.rerere.rikkahub.subagent.SubAgentModelResolver
 import me.rerere.rikkahub.subagent.SubAgentProfileResolver
+import me.rerere.workspace.WorkspaceSdcardMode
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -381,6 +386,17 @@ class TaskSessionEngine internal constructor(
         runCatching { chatService.hasPendingSteer(parentId) }.getOrDefault(false)
     }
 
+    /** Optional hook to resolve the active workspace's `/sdcard` mount mode for `<execution_env>`. */
+    internal var workspaceSdcardModeProvider: suspend (Uuid?) -> String? = { workspaceId ->
+        runCatching {
+            val wsId = workspaceId?.toString() ?: return@runCatching null
+            val repo = org.koin.java.KoinJavaComponent.getKoin().get<WorkspaceRepository>()
+            val ws = repo.getById(wsId) ?: return@runCatching null
+            val mode = repo.effectiveSdcardMode(ws)
+            if (mode == WorkspaceSdcardMode.NONE) null else mode.name.lowercase()
+        }.getOrNull()
+    }
+
     private val chatService: ChatService
         get() = chatServiceProvider()
 
@@ -665,12 +681,18 @@ class TaskSessionEngine internal constructor(
             // belong to a resumed turn, and the initial rows may still say RUNNING.
             val snapshots = uniqueIds.map { tid ->
                 val session = observedSessions.getValue(tid)
+                // A wait returns the observed run. The full history stays available via task_inspect.
+                val runStart = session.agentRunId?.let { agentRunRepo.getById(it)?.createdAtMs }
+                val runEnd = session.finishedAtMs
                 TaskWaitSnapshot(
                     taskId = tid,
                     title = session.title,
                     status = session.status,
                     summary = session.summary?.takeIf { it.isNotBlank() },
-                    artifacts = taskArtifactRepo.listForTask(tid),
+                    artifacts = taskArtifactRepo.listForTask(tid).filter {
+                        (runStart == null || it.createdAtMs >= runStart) &&
+                            (runEnd == null || it.createdAtMs <= runEnd)
+                    },
                     pendingEscalation = escalationCoordinator.getPending(tid) ?: session.pendingEscalation,
                 )
             }
@@ -967,8 +989,17 @@ class TaskSessionEngine internal constructor(
         request: TaskDispatchRequest,
     ): DispatchOutcome {
         val cleanedTask = request.task.trim()
-        if (cleanedTask.isEmpty()) {
-            return DispatchOutcome.Rejected("invalid_task", "task must not be blank")
+        val parentVerbatimContext = if (
+            request.triggerSource == TaskTriggerSource.USER_DISPATCH &&
+            parentConversationId != null &&
+            !isHeadlessDispatchParent(parentConversationId)
+        ) {
+            resolveParentVerbatimContext(parentConversationId)
+        } else {
+            null
+        }
+        if (cleanedTask.isEmpty() && parentVerbatimContext == null) {
+            return DispatchOutcome.Rejected("invalid_task", "task or user conversation context is required")
         }
 
         if (
@@ -1025,9 +1056,8 @@ class TaskSessionEngine internal constructor(
             "No enabled chat model satisfies task requirements (tool capability and context window). Configure a compatible model first.",
         )
 
-        val effectivePresentationMode = request.presentationMode
-            ?: template?.presentationMode
-            ?: TaskPresentationMode.INTERNAL_REPORT
+        // Scheme I: workers always return structured Markdown + registered artifacts; Main Bot owns rikka-ui.
+        val effectivePresentationMode = TaskPresentationMode.INTERNAL_REPORT
 
         val effectiveWorkspaceCwd = request.workspaceCwd?.trim()?.takeIf { it.isNotEmpty() }
             ?: template?.workspaceCwd?.trim()?.takeIf { it.isNotEmpty() }
@@ -1039,7 +1069,9 @@ class TaskSessionEngine internal constructor(
         // task back to a retired assistant's workspace/skills/memory/MCP configuration.
         val effectiveAssistantId = DEFAULT_ASSISTANT_ID
 
-        val normalizedTitle = request.title.trim().ifEmpty { cleanedTask.take(60) }
+        val normalizedTitle = request.title.trim().ifEmpty {
+            cleanedTask.ifEmpty { parentVerbatimContext?.text.orEmpty() }.take(60)
+        }
         val taskConvId = Uuid.random()
         val effectiveParentId = parentConversationId ?: MAIN_BOT_CONVERSATION_ID
         val now = System.currentTimeMillis()
@@ -1127,6 +1159,8 @@ class TaskSessionEngine internal constructor(
                         session = initialSession,
                         taskBrief = cleanedTask,
                         contextSlice = request.contextSlice,
+                        userContextVerbatim = parentVerbatimContext?.text,
+                        attachments = parentVerbatimContext?.attachments.orEmpty(),
                         runInBackground = true,
                         notifyParentOnFinish = request.notifyParentOnFinish,
                     )
@@ -1683,10 +1717,31 @@ class TaskSessionEngine internal constructor(
         return resolution
     }
 
+    internal suspend fun ownsTaskAttachment(taskId: Uuid, canonicalPath: String): Boolean {
+        val conversation = getConversationById(taskId) ?: return false
+        return conversation.currentMessages.any { message ->
+            message.role == MessageRole.USER && message.parts.filter { it.isTaskAttachment() }
+                .localFileUrls().any { url ->
+                    runCatching { java.io.File(java.net.URI(url)).canonicalPath }.getOrNull() == canonicalPath
+                }
+        }
+    }
+
+    private suspend fun resolveParentVerbatimContext(parentConversationId: Uuid): ParentRequest? {
+        val liveConv = runCatching { chatService.getConversationFlow(parentConversationId).value }
+            .getOrNull()
+            ?.takeIf { it.messageNodes.isNotEmpty() }
+        val conv = liveConv ?: runCatching { getConversationById(parentConversationId) }.getOrNull()
+            ?: return null
+        return extractParentVerbatimContext(conv.currentMessages)
+    }
+
     private suspend fun executeTask(
         session: TaskSession,
         taskBrief: String,
         contextSlice: String?,
+        userContextVerbatim: String? = null,
+        attachments: List<UIMessagePart> = emptyList(),
         runInBackground: Boolean,
         notifyParentOnFinish: Boolean,
     ) {
@@ -1694,16 +1749,27 @@ class TaskSessionEngine internal constructor(
         taskSessionRepo.updateStatus(convId, TaskSessionStatus.RUNNING)
         ledgerIds[convId]?.let { agentRunRepo.setStatus(it, AgentRunStatus.running) }
 
+        val effectivePacks = effectivePacksFor(convId)
+        val sdcardAccessMode = if (CapabilityPack.WORKSPACE in effectivePacks) {
+            val wsId = runCatching { mainBotAssistant(readSettings()).workspaceId }.getOrNull()
+            runCatching { workspaceSdcardModeProvider(wsId) }.getOrNull()
+        } else {
+            null
+        }
+
         val initialMessage = BotPrompts.buildTaskWorkerDynamicContext(
             taskBrief = taskBrief,
             contextSlice = contextSlice,
-            grantedPacks = effectivePacksFor(convId),
+            grantedPacks = effectivePacks,
             workspaceCwd = session.workspaceCwd,
+            userContextVerbatim = userContextVerbatim,
+            sdcardAccessMode = sdcardAccessMode,
         )
 
         runTaskTurn(
             session = session,
             promptText = initialMessage,
+            attachments = attachments,
             shouldNotifyParent = shouldNotifyParent(runInBackground, session.triggerSource, notifyParentOnFinish),
         )
     }
@@ -1731,17 +1797,18 @@ class TaskSessionEngine internal constructor(
         session: TaskSession,
         promptText: String,
         shouldNotifyParent: Boolean,
+        attachments: List<UIMessagePart> = emptyList(),
     ) {
         val convId = session.conversationId
         if (taskTurnExecutorForTest != null) {
-            runTaskTurnInternal(session, promptText, shouldNotifyParent, convId)
+            runTaskTurnInternal(session, promptText, shouldNotifyParent, convId, attachments)
             return
         }
         // Pin the session for the entire turn, including approval pauses and resumed
         // generation, so the 5s idle reaper cannot evict it mid-turn.
         chatService.addConversationReference(convId)
         try {
-            runTaskTurnInternal(session, promptText, shouldNotifyParent, convId)
+            runTaskTurnInternal(session, promptText, shouldNotifyParent, convId, attachments)
         } finally {
             chatService.removeConversationReference(convId)
             chatService.closeTaskScratchShell(convId)
@@ -1753,6 +1820,7 @@ class TaskSessionEngine internal constructor(
         promptText: String,
         shouldNotifyParent: Boolean,
         convId: Uuid,
+        attachments: List<UIMessagePart>,
     ) {
         val turnExecutor = taskTurnExecutorForTest
         if (turnExecutor == null) {
@@ -1799,11 +1867,18 @@ class TaskSessionEngine internal constructor(
                 pendingProgress.value = Triple(steps, tokensIn, tokensOut)
             },
         )
+        var priorArtifactIds: Set<String>? = null
+        suspend fun currentTurnArtifacts(): List<TaskArtifact> {
+            val prior = priorArtifactIds ?: return emptyList()
+            return taskArtifactRepo.listForTask(convId).filterNot { it.id in prior }
+        }
         try {
+            priorArtifactIds = taskArtifactRepo.listForTask(convId).mapTo(hashSetOf()) { it.id }
             val sendResult: SendMessageResult? = if (turnExecutor != null) {
                 turnExecutor(session)
             } else {
-                val sendDeferred = chatService.sendMessage(convId, listOf(UIMessagePart.Text(promptText)))
+                val content = listOf(UIMessagePart.Text(promptText)) + chatService.copyTaskAttachments(attachments)
+                val sendDeferred = chatService.sendMessage(convId, content)
                 val result = awaitTaskSendResult(sendDeferred)
                 awaitGenerationAndApprovalsIdle(
                     generationJobFlow = chatService.getGenerationJobStateFlow(convId),
@@ -1813,7 +1888,7 @@ class TaskSessionEngine internal constructor(
             }
 
             val submittedReport = taskReports[convId]
-            val persistedArtifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList())
+            val persistedArtifacts = currentTurnArtifacts()
 
             val finalStatus: TaskSessionStatus
             val rawSummary: String
@@ -1845,8 +1920,18 @@ class TaskSessionEngine internal constructor(
                 suggestedMemories = submittedReport.suggestedMemories
             } else {
                 val harvested = harvestFinalText(convId, minNodeExclusive = baselineMessageCount)
-                finalStatus = if (harvested.isBlank()) TaskSessionStatus.FAILED else TaskSessionStatus.SUCCEEDED
-                rawSummary = harvested.ifBlank { "任务结束但本轮未产生有效回复。" }
+                finalStatus = if (harvested.isBlank() && persistedArtifacts.isEmpty()) {
+                    TaskSessionStatus.FAILED
+                } else {
+                    TaskSessionStatus.SUCCEEDED
+                }
+                rawSummary = harvested.ifBlank {
+                    if (persistedArtifacts.isNotEmpty()) {
+                        "任务已完成，结果已注册为产物。"
+                    } else {
+                        "任务结束但本轮未产生有效回复。"
+                    }
+                }
                 finalArtifacts = persistedArtifacts
                 suggestedMemories = emptyList()
             }
@@ -1930,7 +2015,7 @@ class TaskSessionEngine internal constructor(
                                 session = session,
                                 finalStatus = TaskSessionStatus.FAILED,
                                 summary = errorText,
-                                artifacts = runCatching { taskArtifactRepo.listForTask(convId) }.getOrDefault(emptyList()),
+                                artifacts = runCatching { currentTurnArtifacts() }.getOrDefault(emptyList()),
                                 suggestedMemories = emptyList(),
                             )
                         }
@@ -2198,10 +2283,55 @@ class TaskSessionEngine internal constructor(
             return "$head\n\n$notice\n\n$tail"
         }
 
+        internal data class ParentRequest(val text: String, val attachments: List<UIMessagePart>)
+
+        private fun UIMessagePart.isTaskAttachment() =
+            this is UIMessagePart.Image || this is UIMessagePart.Document ||
+                this is UIMessagePart.Video || this is UIMessagePart.Audio
+
+        /**
+         * Extracts the verbatim triggering user conversation window from the parent session
+         * (latest user message + at most one preceding clean user/assistant exchange), skipping
+         * internal system task-completion/escalation events and tool payloads so workers receive
+         * the user's actual request without Main Bot paraphrasing or adding invented constraints.
+         */
+        internal fun extractParentVerbatimContext(
+            messages: List<UIMessage>,
+            maxChars: Int = 4_000,
+        ): ParentRequest? {
+            val history = ArrayDeque<String>()
+            var request: ParentRequest? = null
+            for (msg in messages.asReversed()) {
+                val isUser = msg.role == MessageRole.USER
+                if (msg.isSynthetic || (!isUser && (request == null || msg.role != MessageRole.ASSISTANT))) continue
+                val text = msg.parts
+                    .filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                    .trim()
+                if (isUser && (text.startsWith("[Task Completed]") || text.startsWith("[系统事件 ·") ||
+                        text.startsWith("[定时任务"))) continue
+                if (request == null) {
+                    val attachments = msg.parts.filter { it.isTaskAttachment() }
+                    if (text.isEmpty() && attachments.isEmpty()) continue
+                    request = ParentRequest(text.ifEmpty { "[User attachments]" }, attachments)
+                    // The limit applies to optional history only. Never clip the triggering request.
+                    if (text.isEmpty() || text.length >= maxChars) return request
+                    history.addFirst("[User]\n$text")
+                } else if (text.isNotEmpty()) {
+                    val label = if (isUser) "[User]" else "[Assistant]"
+                    val block = "$label\n$text"
+                    if (history.sumOf { it.length + 2 } + block.length > maxChars) break
+                    history.addFirst(block)
+                    if (history.size == 3) break
+                }
+            }
+            return if (history.size > 1) request?.copy(text = history.joinToString("\n\n")) else request
+        }
+
         /**
          * Formats the clean completion event sent to the parent conversation.
-         * Deliberately emits ONLY lightweight artifact metadata (`id`, `type`, `title`,
-         * `description`, `uri_or_path`) — NEVER raw `artifact.content` (such as HTML/SVG).
+         * Emits lightweight artifact metadata by default, and directly embeds readable text
+         * content ONLY for non-binary artifacts explicitly flagged `exposeToParent = true`.
          */
         internal fun buildParentCompletionEvent(
             session: TaskSession,
@@ -2215,18 +2345,24 @@ class TaskSessionEngine internal constructor(
             appendLine("title: ${session.title}")
             appendLine("status: ${finalStatus.wire}")
             appendLine("trigger_source: ${session.triggerSource.wire}")
-            appendLine("presentation_mode: ${session.presentationMode.wire}")
             appendLine()
             appendLine("summary:")
             appendLine(summary.trim())
 
             if (artifacts.isNotEmpty()) {
                 appendLine()
-                appendLine("artifacts (embed directly with <artifact id=\"...\" />; never copy raw HTML):")
+                appendLine("artifacts (embed user-facing deliverables with <artifact id=\"...\" />; exposed readable contents are included below):")
+                val budget = ArtifactContentBudget()
                 artifacts.forEach { artifact ->
                     val location = artifact.uriOrPath?.takeIf { it.isNotBlank() }?.let { " | location=$it" }.orEmpty()
                     val desc = artifact.description.trim().replace(Regex("""\s+"""), " ")
-                    appendLine("- id=${artifact.id} | type=${artifact.type.wire} | title=${artifact.title} | description=$desc$location")
+                    val exposedFlag = if (isExposedReadableArtifact(artifact)) " | exposed_to_parent=true" else ""
+                    appendLine("- id=${artifact.id} | type=${artifact.type.wire} | title=${artifact.title} | description=$desc$location$exposedFlag")
+                    budget.take(artifact)?.let { body ->
+                        appendLine("<artifact_content id=\"${artifact.id}\" title=\"${artifact.title}\">")
+                        appendLine(body)
+                        appendLine("</artifact_content>")
+                    }
                 }
             }
 

@@ -7,7 +7,8 @@ import me.rerere.rikkahub.data.db.migrations.AGENT_RUNS_V34_CREATE_SQL
 import me.rerere.rikkahub.data.db.migrations.BACKFILL_INDEX_DDL as SHARED_BACKFILL_INDEX_DDL
 import me.rerere.rikkahub.data.db.migrations.SCHEDULED_JOB_RUNS_V34_CREATE_SQL
 import me.rerere.rikkahub.data.db.migrations.Schema34Db
-import me.rerere.rikkahub.data.db.migrations.TASK_ARTIFACTS_V34_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.TASK_ARTIFACTS_V35_CREATE_SQL
+import me.rerere.rikkahub.data.db.migrations.TASK_ARTIFACTS_V35_EXPOSE_COLUMN_SQL
 import me.rerere.rikkahub.data.db.migrations.TASK_SESSIONS_V34_CREATE_SQL
 import me.rerere.rikkahub.data.db.migrations.TELEGRAM_CHATS_V34_CREATE_SQL
 import me.rerere.rikkahub.data.db.migrations.WORKFLOW_RUNS_V34_CREATE_SQL
@@ -75,8 +76,8 @@ object ImportedDatabaseReconciler {
      * newer *shared* conversation columns were added) or this reconciliation will silently stop
      * matching. `internal` so a JVM test can assert these stay in sync with the schema export.
      */
-    internal const val EXPECTED_VERSION = 34
-    internal const val EXPECTED_IDENTITY_HASH = "ea54526f5bf5650f4e39932bffee5a9c"
+    internal const val EXPECTED_VERSION = 35
+    internal const val EXPECTED_IDENTITY_HASH = "e7dfbe3087129c3c5442e28fd8a790e4"
 
     /**
      * Columns that a restored file must already have for its shared schema to be considered
@@ -122,7 +123,7 @@ object ImportedDatabaseReconciler {
         WORKFLOW_RUNS_V34_CREATE_SQL,
         AGENT_RUNS_V34_CREATE_SQL,
         TASK_SESSIONS_V34_CREATE_SQL,
-        TASK_ARTIFACTS_V34_CREATE_SQL,
+        TASK_ARTIFACTS_V35_CREATE_SQL,
     )
 
     /**
@@ -247,6 +248,12 @@ object ImportedDatabaseReconciler {
                         }
                         // v34: FKs/indices, one_time_packs_json and agent_runs.heartbeat_at_ms.
                         applyV34Schema(FrameworkSchema34Db(db))
+                        // v35: task_artifacts.expose_to_parent.
+                        if (tableExists(db, "task_artifacts") &&
+                            !hasColumn(db, "task_artifacts", "expose_to_parent")
+                        ) {
+                            db.execSQL(TASK_ARTIFACTS_V35_EXPOSE_COLUMN_SQL)
+                        }
                         // No migration should run: the file is either already stamped at the
                         // fork's version, or it is an upstream file whose shared schema already
                         // matches it. Point Room's identity row and user_version at the fork so

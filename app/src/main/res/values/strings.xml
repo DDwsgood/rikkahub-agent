@@ -2695,7 +2695,7 @@
   <string name="setting_sub_agents_concurrency_headline">Max concurrent background tasks: %1$d</string>
   <string name="setting_sub_agents_concurrency_desc">Limits how many isolated Task Sessions the main Bot can run in parallel to balance speed and token cost.</string>
   <string name="setting_sub_agents_bot_empty">No task templates yet</string>
-  <string name="setting_sub_agents_bot_empty_hint">Tap the button below to create a task template with model tier, minimal capability packs, and delivery mode for automatic Bot dispatch.</string>
+  <string name="setting_sub_agents_bot_empty_hint">Tap the button below to create a task template with a model tier and minimal capability packs for automatic Bot dispatch.</string>
   <string name="setting_sub_agents_bot_add">New Task Template</string>
   <string name="setting_sub_agents_tier_fast_short">Fast</string>
   <string name="setting_sub_agents_tier_balanced_short">Balanced</string>
@@ -3217,6 +3217,12 @@
   <string name="tool_display_task_report">Submit Task Report</string>
   <string name="tool_display_task_ask_clarification">Ask Clarification</string>
   <string name="tool_display_task_request_capability">Request Capability</string>
+  <string name="tool_display_task_register_artifact">Register Artifact</string>
+  <string name="tool_display_task_fail">Report Task Failure</string>
+  <string name="rich_block_file_open_failed">No app available to open this file</string>
+  <string name="rich_block_file_open_external">Open externally</string>
+  <string name="rich_block_file_copy_path">Copy path</string>
+  <string name="rich_block_file_path_copied">Path copied</string>
   <string name="tool_display_browser_screenshot">Browser Screenshot</string>
   <string name="tool_display_browser_snapshot">Page Snapshot</string>
   <string name="tool_display_browser_console_messages">Browser Console</string>

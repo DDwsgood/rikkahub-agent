@@ -1,10 +1,8 @@
 package me.rerere.rikkahub.browser
 
 /**
- * Authoritative list of the browser tools the LLM can drive, plus their default
- * enabled/disabled state. Read tools (cheap, don't touch the page) default ON;
- * write tools (mutate state, can be misused) default OFF; the loop-control tool
- * defaults ON because the AI can't escape the browser loop without it.
+ * Browser tools and their registration defaults. Read, write and loop-control tools
+ * default ON. Sensitive tools default OFF. Capability and approval checks still apply.
  *
  * [me.rerere.rikkahub.data.ai.tools.LocalTools] registration block gates per-tool
  * registration on these defaults via [BrowserPreferences.isToolEnabled].
@@ -21,6 +19,7 @@ object BrowserToolDefaults {
     const val BACK = "browser_back"
     const val FORWARD = "browser_forward"
     const val WAIT_FOR = "browser_wait_for"
+    const val SCROLL = "browser_scroll"
     const val LIST_TABS = "browser_list_tabs"
     const val NEW_TAB = "browser_new_tab"
     const val SELECT_TAB = "browser_select_tab"
@@ -31,10 +30,9 @@ object BrowserToolDefaults {
     const val CONSOLE_MESSAGES = "browser_console_messages"
     const val NETWORK_REQUESTS = "browser_network_requests"
 
-    // --- Write tools (default OFF) -----------------------------------------------------------
+    // --- Write tools (default ON) ------------------------------------------------------------
     const val CLICK = "browser_click"
     const val TYPE = "browser_type"
-    const val SCROLL = "browser_scroll"
     const val SUBMIT = "browser_submit"
     const val SELECT = "browser_select"
     const val PRESS_KEY = "browser_press_key"
@@ -43,8 +41,7 @@ object BrowserToolDefaults {
     const val SET_VIEWPORT = "browser_set_viewport"
     /**
      * Token-cost optimisation pass — composite "click + read" tool. One round trip
-     * instead of click → wait → get_text. Default OFF: it's still a write tool, the
-     * click side carries the same trust footprint as plain browser_click.
+     * instead of click → wait → get_text. Requires the same permissions as browser_click.
      */
     const val CLICK_AND_READ = "browser_click_and_read"
 
@@ -75,15 +72,10 @@ object BrowserToolDefaults {
         DONE,
     )
 
-    /**
-     * Defaults baked in. Read tools + the loop-control tool default ON; write tools
-     * default OFF — matches the spec's "highest-trust surface — user must explicitly
-     * grant write access" rule.
-     */
     val DEFAULT_ENABLED: Map<String, Boolean> = buildMap {
         READ_TOOLS.forEach { put(it, true) }
         LOOP_CONTROL_TOOLS.forEach { put(it, true) }
-        WRITE_TOOLS.forEach { put(it, false) }
+        WRITE_TOOLS.forEach { put(it, true) }
         SENSITIVE_TOOLS.forEach { put(it, false) }
     }
 

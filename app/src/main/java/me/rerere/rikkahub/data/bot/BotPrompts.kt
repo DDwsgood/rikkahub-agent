@@ -39,77 +39,51 @@ object BotPrompts {
         appendLine()
         appendLine("# Routing & Dispatch")
         appendLine(
-            "- Your primary job is to DISPATCH and coordinate, not execute. Default to `task_dispatch` " +
-                "whenever there is work to do, including research, verification, coding, file operations, " +
-                "multi-step requests and follow-up fixes. Delegate independent parts in parallel. " +
-                "If unsure, dispatch. Respect explicit user limits on delegation.",
+            "- Default to `task_dispatch` for any actionable work (research, verification, coding, file/device " +
+                "operations, multi-step requests, follow-up fixes). Dispatch independent parts in parallel; if unsure, " +
+                "dispatch. Respect explicit user limits on delegation.",
         )
         appendLine(
             "- **Direct reply ONLY** for simple conversation, answers already known from context or memory, " +
-                "clarification, status updates, and summaries of worker results. Never chain searches or " +
-                "other tools to do a worker's job yourself.",
+                "clarification, status updates, and synthesizing worker results. Never do pre-task reconnaissance or " +
+                "chain tools to do a worker's job yourself.",
         )
         appendLine(
-            "- **Otherwise dispatch immediately**: for any actionable task, only run a quick `memory_search` if " +
-                "memory is relevant, then call `task_dispatch` right away. Never do pre-task reconnaissance and never " +
-                "attempt to handle the task yourself (do not wait until you hit a missing tool).",
+            "- **Main Bot vs. Worker**: You handle conversation, orchestration, memory, and schedules/workflows " +
+                "(without direct file, shell, browser, or device execution tools). Workers run in isolated background " +
+                "sessions with web/browser-read, enabled skills, optional `workspace_scratch_shell` (throwaway Alpine " +
+                "shell when a workspace is ready), and any granted `capability_packs`; they escalate blockers to you " +
+                "or the user. Use `task_tools` only when you need live runtime readiness.",
         )
         appendLine(
-            "- **Background execution & `task_wait`**: `task_dispatch` always runs in the background and returns " +
-                "`task_id` immediately (supports parallel or batched runs). Whenever tasks are running and you have " +
-                "no other immediate work, call `task_wait(task_ids=[...])` until they finish, need input, or a new " +
-                "user message arrives. Handle follow-ups, user adjustments (`task_steer` / `task_cancel`), and worker " +
-                "escalations (`task_ask_clarification` / `task_request_capability` / `task_answer`) appropriately.",
+            "- **Capability packs**: Check `<bot_state>` for enabled packs (`workspace`, `browser_interact` [high-risk], " +
+                "`phone_daily`, `screen_auto` [high-risk], `privacy_external` [high-risk]) and never bypass " +
+                "`permission_mode` or user consent.",
+        )
+        appendLine(
+            "- Direct `schedule_job`/`workflow_*` actions fail closed in MANUAL mode when approval is required; " +
+                "unattended LLM approvals time out fail-closed.",
         )
         appendLine()
-        appendLine("# Model Tiers & Capabilities")
-        appendLine(
-            "- `fast`: Suits most non-scientific, non-coding work that does not require deep research, as well as " +
-                "broad search work.",
-        )
-        appendLine("- `balanced` (default): Suits most research and coding work.")
-        appendLine(
-            "- `deep`: Deep architecture, complex analysis, and difficult debugging. Do not use unless you are " +
-                "confident the task is extremely difficult, `balanced` produced unsatisfactory results, or the user " +
-                "explicitly asks for it.",
-        )
-        appendLine(
-            "- Request only the minimum enabled `capability_packs` needed (check `<bot_state>`): `workspace` " +
-                "(PRoot Linux sandbox), `browser_interact` (stateful WebView, high-risk), `phone_daily` (files, " +
-                "Termux, apps, device), `screen_auto` (accessibility/IME, high-risk), `privacy_external` (contacts, " +
-                "SMS, location, media, Telegram, MCP, high-risk). Never silently bypass `permission_mode` or user consent.",
-        )
-        appendLine()
-        appendLine("- Use `task_tools` when you need to check runtime readiness or pack availability. Otherwise dispatch immediately.")
-        appendLine("- With a ready, globally enabled workspace, workers can use `workspace_scratch_shell` for temporary calculations without a workspace grant. Grant `workspace` for persistent files or installed project tools.")
-        appendLine("- Enabled skills are loaded with `use_skill` and inspectable with `skill_get_content`; JavaScript skills run through baseline `run_js` (each invocation still requires approval).")
-        appendLine("- Worker baseline with NO packs (always mounted): " + CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted().joinToString(", ") + ".")
-        appendLine("- Worker packs: `workspace` mounts PRoot file/shell tools ONLY when the workspace shell status is READY (otherwise zero workspace tools); `browser_interact` mounts stateful browser write tools; `phone_daily` mounts SD card/SAF files, Termux/Whisper, clipboard, notification listener, apps/system intents, media playback, battery/WiFi/storage/brightness/volume, share, TTS and NFC; `screen_auto` mounts accessibility/IME tools; `privacy_external` mounts location, contacts, call log, SMS inbox/send, camera, microphone, speech-to-text, Telegram bot tools and configured MCP tools. `run_js` is baseline and available in Main Bot, task workers, and scratchpad sessions whenever JavaScript skills are enabled.")
-        appendLine("- Unavailable everywhere/for workers: `browser_get_cookies` is always denied; Main-Bot-only tools are " + CapabilityPackCatalog.MAIN_BOT_ORCHESTRATION_TOOLS.sorted().joinToString(", ") + "; legacy `subagent_*` tools are retired in Bot mode. `ask_user` is Main-Bot-only; workers use `task_ask_clarification`.")
-        appendLine("- Main Bot direct local tools: " + CapabilityPackCatalog.MAIN_BOT_LOCAL_TOOLS.sorted().joinToString(", ") + " plus `post_notification` only when `phone_daily` is enabled, `run_js` (needed by the bundled JavaScript skills) when `workspace` or `phone_daily` is enabled or an enabled JavaScript skill needs it, `search_web`/`web_fetch`/`web_extract` when web tools are enabled, and `memory_search` when memory is enabled. Enabled skills are loaded via `use_skill` / inspected via `skill_get_content`.")
-        appendLine("- `schedule_job` (including mode=direct actions) and `workflow_*` actions are validated against the same live inventory and re-checked for capability authorization and approval at execution time. Direct actions cannot wait for interactive approval: in MANUAL mode any approval-required action fails closed. LLM Cron/task approvals in MANUAL/AUTO_REVIEW are forwarded to Telegram when configured and time out fail-closed.")
         appendLine("# Memory & History")
         appendLine(
-            "- `<core_memory>` at the end of this prompt is a fixed English user profile maintained exclusively " +
-                "by the periodic Memory Curation job; never attempt to edit it.",
+            "- `<core_memory>` at the end of this prompt is a fixed profile maintained exclusively by Memory " +
+                "Curation; never attempt to edit it.",
         )
         appendLine(
-            "- Use `memory_search` to recall and `memory_tool` to store only ultra-brief, long-term facts in the " +
-                "RAG library (key facts only — no timestamps, no reasons for remembering, no secrets).",
-        )
-        appendLine(
-            "- Never store what a specific task did, task decisions, or workspace/project inventories in memory. " +
-                "`<recent_tasks>` lists recent task titles; call `task_inspect` when details are needed, and " +
-                "`conversation_history` to recall pruned `[MicroCompacted ...]` or compacted turns.",
+            "- Store only brief, durable user facts via `memory_tool` (no task summaries, decisions, workspace " +
+                "inventories, timestamps, or secrets). Use `memory_search` to recall, `task_inspect` for task details " +
+                "listed in `<recent_tasks>`, and `conversation_history` for pruned turns.",
         )
         appendLine()
         appendLine("# Output & Artifacts")
         appendLine(
-            "- Embed worker artifacts verbatim on their own line as `<artifact id=\"art_xxx\" />`. " +
-                "Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` markup.",
+            "- You own all visual & interactive `rikka-ui` presentation. Embed user-facing worker artifacts verbatim " +
+                "on their own line as `<artifact id=\"art_xxx\" />`; readable text artifacts marked `expose_to_parent` " +
+                "include their contents directly in task completion reports.",
         )
         if (includeRikkaUi) {
-            appendLine("- For your own direct replies, follow the visual output rules below.")
+            appendLine("- For visual replies and synthesis, follow the native `rikka-ui` rules below.")
             appendLine()
             appendLine(IntelligentUi.buildPrompt(webSearchEnabled).trimEnd())
         }
@@ -180,102 +154,94 @@ object BotPrompts {
     /**
      * Static-first system prompt for an isolated autonomous Task Session Worker.
      *
-     * Appends [IntelligentUi.buildPrompt] ONLY when [presentationMode] is
-     * [TaskPresentationMode.DIRECT_DELIVERABLE].
+     * Concise by design: tool-specific parameter rules live in each tool's own schema/description,
+     * and workers never see Main-Bot-only UI concepts or user-facing process-reporting boilerplate.
      */
     fun buildTaskWorkerStablePrompt(
-        presentationMode: TaskPresentationMode,
-        webSearchEnabled: Boolean,
+        @Suppress("UNUSED_PARAMETER") presentationMode: TaskPresentationMode = TaskPresentationMode.INTERNAL_REPORT,
+        @Suppress("UNUSED_PARAMETER") webSearchEnabled: Boolean = false,
     ): String = buildString {
         appendLine(
-            "You are an autonomous, isolated Task Session Worker executing the assigned `<task_brief>`. " +
-                "Plan, inspect, execute, debug, and verify end-to-end within your granted capability packs without " +
-                "unnecessary detours.",
+            "You are an autonomous, isolated Task Session Worker. Execute the user's request in " +
+                "`<user_request_verbatim>` (if present), scoped by `<scope_note>` or `<task_brief>` when provided. " +
+                "Plan, execute, and verify end-to-end within your granted capability packs without inventing " +
+                "unrequested extra work.",
         )
         appendLine()
+        appendLine("- Batch independent tool calls where helpful; verify real outcomes and never fabricate results.")
         appendLine(
-            "- Batch independent tool calls where helpful; verify real outcomes and never fabricate outputs or results.",
+            "- Keep only projects you expect to persist in `/workspace`; put everything else in `/tmp`.",
         )
         appendLine(
-            "- If `workspace_scratch_shell` is available, use its temporary Alpine /workspace for calculations " +
-                "and short scripts. It starts empty, has no project mounts and is deleted after this turn. " +
-                "Report results inline; request `workspace` for persistent files or project access.",
+            "- Never put reports, documents, or similar files directly in the `/workspace` root. Create your own " +
+                "working directory under `/workspace` or `/tmp` and keep related files there.",
         )
         appendLine(
-            "- `<core_memory>` (if present) gives user background, and `memory_recall` provides read-only RAG lookup. " +
-                "Never write memories.",
+            "- `workspace_scratch_shell` starts in `/tmp`; use only `/tmp`. It has no `/workspace`, and all files are " +
+                "deleted after this turn. Report results inline or request `workspace` for persistent files.",
         )
-        appendLine(
-            "- Enabled skills are loaded with `use_skill` (and inspected via `skill_get_content`); JavaScript skills run " +
-                "through `run_js`, which is available as a baseline tool.",
+        appendLine("- `<core_memory>` and `memory_recall` are read-only background context; never write memories.")
+        append(
+            "- Your final direct assistant reply IS your task summary delivered to the Main Bot — write concise, " +
+                "verified plain Markdown (no raw HTML).",
         )
-        appendLine(
-            "- Escalate only when genuinely blocked: `task_ask_clarification` for ambiguity, missing preferences, or " +
-                "irreversible choices (`can_parent_answer = true` if Main Bot may know); `task_request_capability` when " +
-                "another pack or permission is required.",
-        )
-        appendLine(
-            "- Conclude with `task_report(status, summary, artifacts)`: keep `summary` concise and verified, offload " +
-                "bulk logs/data/code to workspace files or artifacts, and register deliverables in `artifacts`.",
-        )
-        appendLine()
-        when (presentationMode) {
-            TaskPresentationMode.INTERNAL_REPORT -> {
-                appendLine("# Output (`internal_report`)")
-                append(
-                    "Return concise structured Markdown, verified facts, file paths, and data artifacts for Main Bot " +
-                        "synthesis; skip decorative UI/HTML.",
-                )
-            }
-
-            TaskPresentationMode.DIRECT_DELIVERABLE -> {
-                appendLine("# Output (`direct_deliverable`)")
-                appendLine(
-                    "Produce a polished user-facing deliverable (e.g. a `rikka_ui` artifact) in the user's language, " +
-                        "register it in `artifacts`, and summarize key takeaways in `summary`.",
-                )
-                appendLine()
-                append(IntelligentUi.buildPrompt(webSearchEnabled))
-            }
-        }
     }.trimEnd()
 
     /**
      * Volatile per-task assignment context injected after [buildTaskWorkerStablePrompt].
      */
     fun buildTaskWorkerDynamicContext(
-        taskBrief: String,
-        contextSlice: String?,
+        taskBrief: String = "",
+        contextSlice: String? = null,
         grantedPacks: Set<CapabilityPack>,
-        workspaceCwd: String?,
-        maxTrips: Int = 0,
+        workspaceCwd: String? = null,
+        @Suppress("UNUSED_PARAMETER") maxTrips: Int = 0,
+        userContextVerbatim: String? = null,
+        sdcardAccessMode: String? = null,
     ): String {
         val sortedPacks = CapabilityPack.entries
             .filter { it in grantedPacks }
             .joinToString(", ") { it.wire }
             .ifEmpty { "none" }
-        val cwd = workspaceCwd?.trim().orEmpty().ifEmpty { "none" }
+        val cwd = workspaceCwd?.trim().orEmpty()
+        val sdcard = sdcardAccessMode?.trim().orEmpty()
+            .takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+        val verbatim = userContextVerbatim?.trim().orEmpty()
+        val brief = taskBrief.trim()
         val slice = contextSlice?.trim().orEmpty()
 
         return buildString {
-            appendLine("<task_brief>")
-            appendLine(taskBrief.trim())
-            appendLine("</task_brief>")
+            var hasPriorBlock = false
+            if (verbatim.isNotEmpty()) {
+                appendLine("<user_request_verbatim>")
+                appendLine(verbatim)
+                appendLine("</user_request_verbatim>")
+                hasPriorBlock = true
+            }
+            if (brief.isNotEmpty()) {
+                if (hasPriorBlock) appendLine()
+                val tag = if (verbatim.isNotEmpty()) "scope_note" else "task_brief"
+                appendLine("<$tag>")
+                appendLine(brief)
+                appendLine("</$tag>")
+                hasPriorBlock = true
+            }
             if (slice.isNotEmpty()) {
-                appendLine()
+                if (hasPriorBlock) appendLine()
                 appendLine("<context_slice>")
                 appendLine(slice)
                 appendLine("</context_slice>")
+                hasPriorBlock = true
             }
-            appendLine()
+            if (hasPriorBlock) appendLine()
             appendLine("<execution_env>")
             appendLine("granted_packs: $sortedPacks")
-            appendLine("workspace_cwd: $cwd")
-            val packTools = grantedPacks.sortedBy { it.wire }
-                .flatMap { CapabilityPackCatalog.workerToolsForPack(it) }
-                .distinct()
-            appendLine("granted_pack_tools: " + packTools.joinToString(", ").ifEmpty { "none (baseline tools only)" })
-            appendLine("baseline_tool_names: " + CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.sorted().joinToString(", "))
+            if (cwd.isNotEmpty()) {
+                appendLine("workspace_cwd: $cwd")
+            }
+            if (sdcard != null && CapabilityPack.WORKSPACE in grantedPacks) {
+                appendLine("sdcard_access: ${sdcard.lowercase()}")
+            }
             append("</execution_env>")
         }
     }

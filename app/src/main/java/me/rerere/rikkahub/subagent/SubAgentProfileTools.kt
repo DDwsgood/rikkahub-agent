@@ -52,7 +52,7 @@ fun subagentProfileListTool(settingsStore: SettingsStore): Tool = Tool(
                         })
                         p.modelTier?.let { put("model_tier", it.wire) }
                         p.workspaceCwd?.let { put("workspace_cwd", it) }
-                        put("presentation_mode", p.presentationMode.wire)
+                        put("presentation_mode", me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT.wire)
                         put("system_prompt", p.systemPrompt)
                     })
                 }
@@ -91,10 +91,6 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
                     put("enum", buildJsonArray { add(JsonPrimitive("fast")); add(JsonPrimitive("balanced")); add(JsonPrimitive("deep")); add(JsonPrimitive("custom")) })
                 })
                 put("workspace_cwd", buildJsonObject { put("type", "string"); put("description", "Optional default /workspace cwd; empty string clears") })
-                put("presentation_mode", buildJsonObject {
-                    put("type", "string")
-                    put("enum", buildJsonArray { add(JsonPrimitive("internal_report")); add(JsonPrimitive("direct_deliverable")) })
-                })
             },
             required = listOf("name"),
         )
@@ -193,9 +189,13 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
             val parsedTier: me.rerere.rikkahub.data.bot.ModelTier? =
                 obj["model_tier"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                     ?.let { me.rerere.rikkahub.data.bot.ModelTier.fromWire(it) }
-            val parsedPresentation: me.rerere.rikkahub.data.bot.TaskPresentationMode? =
-                obj["presentation_mode"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                    ?.let { me.rerere.rikkahub.data.bot.TaskPresentationMode.fromWire(it) }
+            val mode = me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT
+            val requestedMode = obj["presentation_mode"]?.jsonPrimitive?.contentOrNull?.trim()
+            if (!requestedMode.isNullOrEmpty() && requestedMode != mode.wire) {
+                errorCode = "invalid_presentation_mode"
+                errorDetail = "Task templates only support ${mode.wire}."
+                return@update latest
+            }
             val target = SubAgentProfile(
                 id = existing?.id ?: parsedId ?: Uuid.random(),
                 name = name,
@@ -221,8 +221,7 @@ fun subagentProfileUpsertTool(settingsStore: SettingsStore): Tool = Tool(
                 } else {
                     existing?.workspaceCwd
                 },
-                presentationMode = parsedPresentation ?: existing?.presentationMode
-                    ?: me.rerere.rikkahub.data.bot.TaskPresentationMode.INTERNAL_REPORT,
+                presentationMode = mode,
             )
             savedProfile = target
             wasUpdated = existing != null

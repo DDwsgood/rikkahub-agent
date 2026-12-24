@@ -27,7 +27,10 @@ internal class TaskScratchShell(private val context: Context) {
     private val root = Uuid.random().toString()
     private val manager = WorkspaceManager(
         baseDir = File(context.cacheDir, "task-shells"),
-        shellRunner = ProotShellRunner(File(context.applicationInfo.nativeLibraryDir)),
+        shellRunner = ProotShellRunner(
+            nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir),
+            mountWorkspace = false,
+        ),
     )
 
     private fun install() {
@@ -46,9 +49,10 @@ internal class TaskScratchShell(private val context: Context) {
 
     fun tool(compatibilityMode: Boolean, authorized: suspend () -> Boolean) = Tool(
         name = SCRATCH_SHELL,
-        description = "Run a foreground Alpine shell command in a temporary /workspace. " +
-            "Files survive calls in this task turn only. No project files, shared folders or phone storage. " +
-            "Return results as text; request workspace access for persistent deliverables.",
+        description = "Run a foreground Alpine shell command in an isolated temporary environment, starting in /tmp. " +
+            "Use ONLY /tmp for files; there is no /workspace, shared folder or phone storage. " +
+            "Files survive calls in this task turn only and cannot be registered as artifacts. " +
+            "Return results as text; request workspace access if files must outlive this turn.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {

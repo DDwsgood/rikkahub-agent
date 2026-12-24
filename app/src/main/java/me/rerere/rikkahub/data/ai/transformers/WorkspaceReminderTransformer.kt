@@ -157,7 +157,7 @@ private fun buildWorkspacePrompt(
         appendLine("- Shared folder `/shared` (backed by `/sdcard/$publicPath`) is visible in Android file managers; writes prompt for approval.")
     }
     appendLine("- Workspace tools: `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_create_folder`, `workspace_read_folder`, `workspace_export_to_downloads`, `workspace_shell`.")
-    appendLine("- Temporary/scratch files go in `/tmp` (cleared on app restart and by `clean_tmp`); deliverables go in `/workspace`.")
+    appendLine("- Keep only projects meant to persist in `/workspace`, in their own subdirectory, never loose in its root; everything else goes in `/tmp` (cleared on app restart and by `clean_tmp`).")
     appendLine("Skills: /skills/<name>/SKILL.md. /upload is READ-ONLY; edit copies in /workspace.")
     if (!cwd.isNullOrBlank()) {
         appendLine("- Current working directory: `$cwd`.")

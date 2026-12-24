@@ -2681,7 +2681,7 @@
   <string name="setting_sub_agents_concurrency_headline">最大並行背景任務數：%1$d</string>
   <string name="setting_sub_agents_concurrency_desc">控制主 Bot 同時可並行執行的隔離 Task Session 數量上限，平衡回應速度與 Token 開銷。</string>
   <string name="setting_sub_agents_bot_empty">尚無任務範本</string>
-  <string name="setting_sub_agents_bot_empty_hint">點擊下方按鈕建立任務範本，可預設模型檔位、最小能力包權限與交付方式，供主 Bot 依需求自動派發</string>
+  <string name="setting_sub_agents_bot_empty_hint">點擊下方按鈕建立任務範本，可預設模型檔位與最小能力包權限，供主 Bot 依需求自動派發</string>
   <string name="setting_sub_agents_bot_add">新增任務範本</string>
   <string name="setting_sub_agents_tier_fast_short">快速</string>
   <string name="setting_sub_agents_tier_balanced_short">主力</string>
@@ -3203,6 +3203,12 @@
   <string name="tool_display_task_report">提交任務報告</string>
   <string name="tool_display_task_ask_clarification">請求澄清</string>
   <string name="tool_display_task_request_capability">申請能力權限</string>
+  <string name="tool_display_task_register_artifact">註冊任務產物</string>
+  <string name="tool_display_task_fail">回報任務失敗</string>
+  <string name="rich_block_file_open_failed">找不到可開啟此檔案的應用程式</string>
+  <string name="rich_block_file_open_external">外部應用開啟</string>
+  <string name="rich_block_file_copy_path">複製路徑</string>
+  <string name="rich_block_file_path_copied">已複製路徑</string>
   <string name="tool_display_browser_screenshot">瀏覽器截圖</string>
   <string name="tool_display_browser_snapshot">頁面快照</string>
   <string name="tool_display_browser_console_messages">瀏覽器主控台</string>

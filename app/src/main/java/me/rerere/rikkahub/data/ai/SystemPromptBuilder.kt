@@ -35,11 +35,14 @@ class SystemPromptBuilder {
         toolPrompts: List<String> = emptyList(),
         systemAddendum: String? = null,
         coreMemoryPrompt: String = "",
+        includeProcessReporting: Boolean = true,
     ): Pair<String, String> {
         val stable = buildString {
             if (assistantPrompt.isNotBlank()) append(assistantPrompt)
-            if (isNotEmpty()) appendLine()
-            append(PROCESS_REPORTING_PROMPT)
+            if (includeProcessReporting) {
+                if (isNotEmpty()) appendLine()
+                append(PROCESS_REPORTING_PROMPT)
+            }
             if (toolPrompts.isNotEmpty()) {
                 if (isNotEmpty()) appendLine()
                 appendLine("Tool guidance: prefer low-cost text tools before visual ones. Core file/search/memory tools (`workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_export_to_downloads`, `search_web`, `memory_tool`) natively accept batch arrays (`paths`/`files`/`edits`/`queries`/`operations`) to act on multiple targets in one call. Use `code_mode` (restricted JS runtime) to run MCP and Android device tools efficiently; call `tools.search_tools(...)` inside `code_mode` to inspect full schemas of unlisted tools.")
@@ -79,6 +82,7 @@ class SystemPromptBuilder {
         toolPrompts: List<String> = emptyList(),
         systemAddendum: String? = null,
         coreMemoryPrompt: String = "",
+        includeProcessReporting: Boolean = true,
     ): String {
         val (stable, volatile) = buildSections(
             assistantPrompt = assistantPrompt,
@@ -87,6 +91,7 @@ class SystemPromptBuilder {
             toolPrompts = toolPrompts,
             systemAddendum = systemAddendum,
             coreMemoryPrompt = coreMemoryPrompt,
+            includeProcessReporting = includeProcessReporting,
         )
         return listOf(stable, volatile).filter { it.isNotBlank() }.joinToString("\n")
     }

@@ -23,13 +23,28 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkahub.data.files.DeliverableSourceGuard
+import me.rerere.rikkahub.data.files.decodeBoundedUtf8
+import me.rerere.rikkahub.data.files.readBoundedBytes
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.subagent.SubAgentProfileResolver
+import me.rerere.workspace.WorkspaceSdcardMode
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.workspace.WorkspaceStorageArea
 import kotlin.uuid.Uuid
+
+internal const val MAX_EXPOSED_ARTIFACT_BYTES = 64 * 1024
+internal const val MAX_EXPOSED_ARTIFACT_CHARS = 24_000
+internal const val MAX_TOTAL_EXPOSED_ARTIFACT_CHARS = 48_000
+
+internal fun isExposedReadableArtifact(artifact: TaskArtifact): Boolean =
+    artifact.exposeToParent &&
+        !artifact.content.isNullOrBlank() &&
+        artifact.type != ArtifactType.IMAGE &&
+        artifact.type != ArtifactType.VIDEO &&
+        artifact.type != ArtifactType.RIKKA_UI
 
 private fun toolError(error: String, detail: String): List<UIMessagePart> = listOf(
     UIMessagePart.Text(
@@ -43,13 +58,36 @@ private fun toolError(error: String, detail: String): List<UIMessagePart> = list
 private fun toolJson(obj: JsonObject): List<UIMessagePart> =
     listOf(UIMessagePart.Text(obj.toString()))
 
-private fun encodeArtifactMetadata(artifact: TaskArtifact): JsonObject = buildJsonObject {
+private const val TRUNCATION_MARKER = "\n...[truncated]"
+
+private fun clipArtifactText(text: String, cap: Int, truncated: Boolean = false): String {
+    if (!truncated && text.length <= cap) return text
+    if (cap < TRUNCATION_MARKER.length) return ""
+    var end = minOf(text.length, cap - TRUNCATION_MARKER.length)
+    if (end > 0 && text[end - 1].isHighSurrogate()) end--
+    return text.substring(0, end) + TRUNCATION_MARKER
+}
+
+internal class ArtifactContentBudget {
+    private var remaining = MAX_TOTAL_EXPOSED_ARTIFACT_CHARS
+
+    fun take(artifact: TaskArtifact): String? {
+        if (!isExposedReadableArtifact(artifact) || remaining == 0) return null
+        val body = clipArtifactText(artifact.content.orEmpty(), minOf(remaining, MAX_EXPOSED_ARTIFACT_CHARS))
+        remaining -= body.length
+        return body.ifEmpty { null }
+    }
+}
+
+private fun encodeArtifactMetadata(artifact: TaskArtifact, budget: ArtifactContentBudget): JsonObject = buildJsonObject {
     put("id", artifact.id)
     put("type", artifact.type.wire)
     put("title", artifact.title)
     put("description", artifact.description)
     artifact.uriOrPath?.takeIf { it.isNotBlank() }?.let { put("uri_or_path", it) }
     artifact.mimeType?.takeIf { it.isNotBlank() }?.let { put("mime_type", it) }
+    put("expose_to_parent", artifact.exposeToParent)
+    budget.take(artifact)?.let { put("content", it) }
     put("created_at_ms", artifact.createdAtMs)
 }
 
@@ -134,7 +172,8 @@ fun taskWorkerLifecycleTools(
     taskConversationId: Uuid,
     taskWorkspaceId: Uuid? = null,
 ): List<Tool> = listOf(
-    taskReportTool(engine, taskArtifactRepo, taskConversationId, taskWorkspaceId),
+    taskRegisterArtifactTool(engine, taskArtifactRepo, taskConversationId, taskWorkspaceId),
+    taskFailTool(engine, taskConversationId),
     taskAskClarificationTool(engine, taskConversationId),
     taskRequestCapabilityTool(engine, taskConversationId),
 )
@@ -154,7 +193,11 @@ fun taskDispatchTool(
         append(
             "Dispatch an isolated Task Session worker in the background. ALWAYS returns immediately with `task_id` " +
                 "(non-blocking), allowing you to dispatch multiple tasks in parallel or in batches. " +
-                "Request only the minimum extra capability_packs required (effective packs = globalEnabledPacks ∩ capability_packs). " +
+                "The system AUTOMATICALLY forwards the user's recent conversation messages verbatim to the worker " +
+                "in `<user_request_verbatim>` — NEVER rewrite, expand, or invent extra constraints, paths, or " +
+                "acceptance criteria. Leave `scope_note` empty for normal single-task dispatches; provide a short " +
+                "`scope_note` ONLY when splitting into parallel subtasks or narrowing a follow-up. " +
+                "Grant the enabled `capability_packs` needed for the task (effective packs = globalEnabledPacks ∩ capability_packs). " +
                 "After dispatching tasks, if you have no other immediate work to perform, call `task_wait(task_ids=[...])` " +
                 "to wait until all tasks finish or a new user message arrives."
         )
@@ -179,9 +222,15 @@ fun taskDispatchTool(
                         put("type", "string")
                         put("description", "Short human-readable title for the task status card.")
                     })
-                    put("task", buildJsonObject {
+                    put("scope_note", buildJsonObject {
                         put("type", "string")
-                        put("description", "Clear, self-contained task brief with goals and acceptance criteria.")
+                        put(
+                            "description",
+                            "Optional narrow scope boundary ONLY when splitting a request into parallel subtasks " +
+                                "or refining a follow-up (e.g. 'Handle only Part A; ignore Part B'). Leave empty for " +
+                                "single-task dispatches — the worker already receives the user's verbatim request. " +
+                                "Never rewrite user requirements or invent extra checks/paths.",
+                        )
                     })
                     put("capability_packs", buildJsonObject {
                         put("type", "array")
@@ -193,7 +242,7 @@ fun taskDispatchTool(
                         })
                         put(
                             "description",
-                            "Minimum capability packs needed: workspace, browser_interact, phone_daily, " +
+                            "Enabled capability packs needed for this task: workspace, browser_interact, phone_daily, " +
                                 "screen_auto, privacy_external.",
                         )
                     })
@@ -220,35 +269,25 @@ fun taskDispatchTool(
                         put("type", "string")
                         put("description", "Optional configured TaskTemplate name supplying prompt/pack/tier defaults.")
                     })
-                    put("presentation_mode", buildJsonObject {
-                        put("type", "string")
-                        put("enum", buildJsonArray {
-                            add("internal_report")
-                            add("direct_deliverable")
-                        })
-                        put(
-                            "description",
-                            "internal_report (default) when Main Bot synthesizes the answer; " +
-                                "direct_deliverable when the worker produces a user-facing interactive rikka_ui or visual deliverable.",
-                        )
-                    })
                     put("workspace_cwd", buildJsonObject {
                         put("type", "string")
                         put("description", "Optional working directory inside workspace rootfs, e.g. /workspace.")
                     })
                     put("context_slice", buildJsonObject {
                         put("type", "string")
-                        put("description", "Focused user constraints/facts relevant to this task (never full chat history).")
+                        put("description", "Optional recalled memory or earlier pruned facts not present in recent user turns.")
                     })
                 },
-                required = listOf("title", "task"),
+                required = listOf("title"),
             )
         },
         execute = { args ->
             val obj = args.jsonObject
-            val rawTask = obj["task"]?.jsonPrimitive?.contentOrNull
-                ?: obj["task_brief"]?.jsonPrimitive?.contentOrNull
-                ?: return@Tool toolError("invalid_task", "task is required")
+            val rawTask = (
+                obj["scope_note"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["task"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["task_brief"]?.jsonPrimitive?.contentOrNull
+                ).orEmpty()
             val rawTitle = obj["title"]?.jsonPrimitive?.contentOrNull
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -275,9 +314,6 @@ fun taskDispatchTool(
             val modelTier = obj["model_tier"]?.jsonPrimitive?.contentOrNull
                 ?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let(ModelTier::fromWire)
-            val presentationMode = obj["presentation_mode"]?.jsonPrimitive?.contentOrNull
-                ?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let(TaskPresentationMode::fromWire)
             val (activeTgChatId, activeTgReplyToId) = turnRoutingProvider()
 
             val request = TaskDispatchRequest(
@@ -287,7 +323,7 @@ fun taskDispatchTool(
                 modelTier = modelTier,
                 modelOverride = obj["model_override"]?.jsonPrimitive?.contentOrNull,
                 templateName = obj["template"]?.jsonPrimitive?.contentOrNull,
-                presentationMode = presentationMode,
+                presentationMode = TaskPresentationMode.INTERNAL_REPORT,
                 workspaceCwd = obj["workspace_cwd"]?.jsonPrimitive?.contentOrNull,
                 contextSlice = obj["context_slice"]?.jsonPrimitive?.contentOrNull,
                 targetTelegramChatId = activeTgChatId,
@@ -309,7 +345,6 @@ fun taskDispatchTool(
                         put("granted_packs", buildJsonArray {
                             s.grantedPacks.sortedBy { it.wire }.forEach { add(it.wire) }
                         })
-                        put("presentation_mode", s.presentationMode.wire)
                         put("run_in_background", true)
                         put("workspace_ready", readiness.workspaceReady)
                         put("connected_mcp_tools", readiness.mcpToolCount)
@@ -378,6 +413,7 @@ fun taskWaitTool(
         if (waitResult.error != null) {
             return@Tool toolError(waitResult.error, waitResult.detail ?: waitResult.error)
         }
+        val budget = ArtifactContentBudget()
         toolJson(buildJsonObject {
             put("reason", waitResult.reason)
             put("tasks", buildJsonArray {
@@ -389,7 +425,7 @@ fun taskWaitTool(
                         snap.summary?.let { put("summary", it) }
                         if (snap.artifacts.isNotEmpty()) {
                             put("artifacts", buildJsonArray {
-                                snap.artifacts.forEach { add(encodeArtifactMetadata(it)) }
+                                snap.artifacts.forEach { add(encodeArtifactMetadata(it, budget)) }
                             })
                         }
                         snap.pendingEscalation?.let { put("pending_escalation", encodePendingEscalation(it)) }
@@ -525,7 +561,8 @@ fun taskInspectTool(
                 })
             }
             put("artifacts", buildJsonArray {
-                artifacts.forEach { add(encodeArtifactMetadata(it)) }
+                val budget = ArtifactContentBudget()
+                artifacts.forEach { add(encodeArtifactMetadata(it, budget)) }
             })
         })
     },
@@ -768,7 +805,7 @@ fun workspaceManageTool(
 ): Tool = Tool(
     name = "workspace_manage",
     description = "Safely manage workspace processes and directories. Supported actions: list_processes, kill_process, clean_tmp, create_dir, list_dir. " +
-        "Temporary/scratch files live in /tmp (cleared on app restart and by clean_tmp); deliverables belong in /workspace, which clean_tmp never touches. " +
+        "/tmp is cleared on app restart and by clean_tmp; /workspace is persistent and never touched by clean_tmp. " +
         "Deliberately refuses modifying sdcard_mode without explicit human approval in Settings.",
     parameters = {
         InputSchema.Obj(
@@ -944,57 +981,175 @@ fun workspaceManageTool(
 // Task Worker Lifecycle Tools (ONLY exposed inside isolated TASK sessions)
 // =================================================================================================
 
-fun taskReportTool(
+private val WORKER_ALLOWED_ARTIFACT_TYPES: List<ArtifactType> = listOf(
+    ArtifactType.FILE,
+    ArtifactType.IMAGE,
+    ArtifactType.VIDEO,
+    ArtifactType.URL,
+    ArtifactType.TEXT,
+)
+
+fun taskRegisterArtifactTool(
     engine: TaskSessionEngine,
     taskArtifactRepo: TaskArtifactRepository,
     taskConversationId: Uuid,
     taskWorkspaceId: Uuid? = null,
+    appFilesDirOverride: java.io.File? = null,
+    appCacheDirOverride: java.io.File? = null,
+    primaryStorageRootOverride: java.io.File? = null,
+    rootfsExporter: (suspend (workspaceId: String, rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
+    globalPacksProvider: (() -> Set<CapabilityPack>)? = null,
 ): Tool = Tool(
-    name = "task_report",
-    description = "Submit your final structured task report to the Main Bot, persisting any deliverables as artifacts (with stable short IDs). Always call this when finishing a task.",
+    name = "task_register_artifact",
+    description = "Register a deliverable artifact (file, image, video, url, or text) so the user can access it " +
+        "via <artifact id=\"...\" /> and optionally expose readable text contents directly to the Main Bot in your " +
+        "task report. Store temporary reports or converted text dumps in `/tmp`. Set " +
+        "`expose_to_parent = true` ONLY for directly readable text artifacts; NEVER set it on binary files " +
+        "(convert binary data such as Excel/PDF to readable text in `/tmp` using tools like openpyxl/python3 first).",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                put("status", buildJsonObject {
+                put("type", buildJsonObject {
                     put("type", "string")
                     put("enum", buildJsonArray {
-                        add("succeeded")
-                        add("failed")
+                        WORKER_ALLOWED_ARTIFACT_TYPES.forEach { add(it.wire) }
                     })
-                    put("description", "Final outcome of the task: succeeded or failed.")
+                    put("description", "Artifact type: file, image, video, url, or text.")
                 })
-                put("summary", buildJsonObject {
+                put("title", buildJsonObject {
                     put("type", "string")
-                    put("description", "High-density final summary for the Main Bot. Do NOT embed raw HTML or giant logs here; register them as artifacts instead.")
+                    put("description", "Concise human-readable title for the deliverable.")
                 })
-                put("artifacts", buildJsonObject {
-                    put("type", "array")
-                    put("description", "Optional structured deliverables referenced inline via <artifact id=\"...\" />.")
-                    put("items", buildJsonObject {
-                        put("type", "object")
-                        put("properties", buildJsonObject {
-                            put("id", buildJsonObject { put("type", "string") })
-                            put("type", buildJsonObject {
-                                put("type", "string")
-                                put("enum", buildJsonArray {
-                                    ArtifactType.entries.forEach { add(it.wire) }
-                                })
-                            })
-                            put("title", buildJsonObject { put("type", "string") })
-                            put("description", buildJsonObject { put("type", "string") })
-                            put("uri_or_path", buildJsonObject { put("type", "string") })
-                            put("content", buildJsonObject { put("type", "string") })
-                            put("mime_type", buildJsonObject { put("type", "string") })
-                        })
-                        put("required", buildJsonArray {
-                            add("type")
-                            add("title")
-                        })
-                    })
+                put("description", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Optional short summary of what this artifact contains.")
+                })
+                put("uri_or_path", buildJsonObject {
+                    put("type", "string")
+                    put(
+                        "description",
+                        "File path or URL: `/workspace/...`, `/tmp/...`, `/sdcard/...`, SAF `content://...`, " +
+                            "or `https://...`.",
+                    )
+                })
+                put("content", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Optional inline readable text content (primarily for `text` artifacts).")
+                })
+                put("mime_type", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Optional MIME type (e.g. text/markdown, text/csv, application/pdf).")
+                })
+                put("expose_to_parent", buildJsonObject {
+                    put("type", "boolean")
+                    put(
+                        "description",
+                        "When true, the artifact's readable text content is embedded directly into the task report " +
+                            "seen by the Main Bot (binary files are never exposed). Default false. Set true ONLY " +
+                            "when the Main Bot must read the artifact's text directly; for binary files (e.g. .xlsx, " +
+                            ".pdf), convert needed data to readable text in `/tmp` first.",
+                    )
+                })
+                put("id", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Optional short label slug appended to the generated artifact ID.")
+                })
+            },
+            required = listOf("type", "title"),
+        )
+    },
+    execute = { args ->
+        val obj = args.jsonObject
+        val typeWire = obj["type"].primitiveTextOrNull()?.trim().orEmpty()
+        if (typeWire.equals("rikka_ui", ignoreCase = true) || typeWire.equals("rikka-ui", ignoreCase = true)) {
+            return@Tool toolError(
+                error = "invalid_artifact_type",
+                detail = "Unsupported artifact type '$typeWire'. Valid types: file, image, video, url, text.",
+            )
+        }
+        val now = System.currentTimeMillis()
+        val parsed = parseArtifactsStrict(
+            raw = buildJsonArray { add(obj) },
+            taskConversationId = taskConversationId,
+            nowMs = now,
+        )
+        if (parsed.rejectedReasons.isNotEmpty() || parsed.artifacts.isEmpty()) {
+            return@Tool toolError(
+                error = "invalid_artifact",
+                detail = parsed.rejectedReasons.joinToString("; ").ifEmpty { "Malformed artifact payload." },
+            )
+        }
+        val koin = runCatching { org.koin.java.KoinJavaComponent.getKoin() }.getOrNull()
+        val liveGlobalPacks = globalPacksProvider?.invoke() ?: runCatching {
+            koin?.get<SettingsStore>()?.settingsFlow?.value?.enabledCapabilityPacks
+        }.getOrNull().orEmpty()
+        val livePacks = engine.resolveLiveAuthorizedPacks(taskConversationId, liveGlobalPacks)
+        val hasWorkspaceAccess = CapabilityPack.WORKSPACE in livePacks
+        val workspaceSdcardMounted = if (hasWorkspaceAccess && taskWorkspaceId != null) {
+            runCatching {
+                val repo = koin?.get<WorkspaceRepository>()
+                val ws = repo?.getById(taskWorkspaceId.toString())
+                ws != null && repo.effectiveSdcardMode(ws) != WorkspaceSdcardMode.NONE
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val hasSafAccess = CapabilityPack.PHONE_DAILY in livePacks
+
+        val staging = stageAndSanitizeArtifactsStrict(
+            artifacts = parsed.artifacts,
+            taskConversationId = taskConversationId,
+            taskWorkspaceId = taskWorkspaceId,
+            hasWorkspaceAccess = hasWorkspaceAccess,
+            hasSdcardAccess = hasSafAccess || workspaceSdcardMounted,
+            hasSafAccess = hasSafAccess,
+            ownsAttachment = { path -> engine.ownsTaskAttachment(taskConversationId, path) },
+            appFilesDirOverride = appFilesDirOverride,
+            appCacheDirOverride = appCacheDirOverride,
+            primaryStorageRootOverride = primaryStorageRootOverride,
+            rootfsExporter = rootfsExporter,
+        )
+        if (staging.rejectedReasons.isNotEmpty() || staging.staged.isEmpty()) {
+            return@Tool toolError(
+                error = "artifact_rejected",
+                detail = staging.rejectedReasons.joinToString("; ").ifEmpty { "Artifact failed validation." },
+            )
+        }
+        val saved = staging.staged.single()
+        taskArtifactRepo.save(saved)
+        toolJson(buildJsonObject {
+            put("ok", true)
+            put("artifact_id", saved.id)
+            put("type", saved.type.wire)
+            put("title", saved.title)
+            saved.uriOrPath?.let { put("uri_or_path", it) }
+            put("expose_to_parent", saved.exposeToParent)
+            if (staging.warnings.isNotEmpty()) {
+                put("warnings", buildJsonArray { staging.warnings.forEach { add(it) } })
+            }
+        })
+    },
+)
+
+fun taskFailTool(
+    engine: TaskSessionEngine,
+    taskConversationId: Uuid,
+): Tool = Tool(
+    name = "task_fail",
+    description = "Explicitly mark this task as FAILED when it cannot be completed due to an unrecoverable error, " +
+        "denied capability, or missing prerequisite. After calling `task_fail`, stop without redundant wrap-up prose. " +
+        "Do not call this for successful tasks — for normal completion, simply write your verified plain Markdown " +
+        "summary directly as your final reply.",
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("reason", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Clear, verified explanation of why the task failed and what was attempted.")
                 })
                 put("suggested_memories", buildJsonObject {
                     put("type", "array")
-                    put("description", "Rarely needed: ultra-brief long-term user facts ONLY (never task summaries, task decisions, or workspace inventories). Omit in almost all tasks.")
+                    put("description", "Rarely needed: ultra-brief long-term user facts ONLY. Omit in almost all tasks.")
                     put("items", buildJsonObject {
                         put("type", "object")
                         put("properties", buildJsonObject {
@@ -1011,70 +1166,29 @@ fun taskReportTool(
                     })
                 })
             },
-            required = listOf("status", "summary"),
+            required = listOf("reason"),
         )
     },
     execute = { args ->
         val obj = args.jsonObject
-        val statusRaw = obj["status"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
-            ?: return@Tool toolError("invalid_status", "status is required (succeeded or failed)")
-        val requestedStatus = when (statusRaw) {
-            "succeeded", "success", "ok", "done" -> TaskSessionStatus.SUCCEEDED
-            "failed", "failure", "error" -> TaskSessionStatus.FAILED
-            else -> return@Tool toolError("invalid_status", "status must be 'succeeded' or 'failed', got '$statusRaw'")
-        }
-        val summary = obj["summary"]?.jsonPrimitive?.contentOrNull?.trim()
+        val reason = obj["reason"]?.jsonPrimitive?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?: return@Tool toolError("invalid_summary", "summary is required and must not be blank")
-
+            ?: return@Tool toolError("invalid_reason", "reason is required and must not be blank")
         val now = System.currentTimeMillis()
-        val parsedArtifacts = parseArtifactsStrict(
-            raw = obj["artifacts"],
-            taskConversationId = taskConversationId,
-            nowMs = now,
-        )
-        val rawArtifacts = parsedArtifacts.artifacts
-        val liveGlobalPacks = runCatching {
-            org.koin.java.KoinJavaComponent.getKoin()
-                .get<SettingsStore>()
-                .settingsFlow.value.enabledCapabilityPacks
-        }.getOrDefault(emptySet())
-        val hasWorkspaceAccess = CapabilityPack.WORKSPACE in
-            engine.resolveLiveAuthorizedPacks(taskConversationId, liveGlobalPacks)
-        val staging = stageAndSanitizeArtifactsStrict(
-            artifacts = rawArtifacts,
-            taskConversationId = taskConversationId,
-            taskWorkspaceId = taskWorkspaceId,
-            hasWorkspaceAccess = hasWorkspaceAccess,
-        )
-        val allRejected = parsedArtifacts.rejectedReasons + staging.rejectedReasons
-        val status = if (allRejected.isEmpty()) requestedStatus else TaskSessionStatus.FAILED
-        val artifacts = staging.staged
+        // The engine attaches this turn's registered artifacts when finalizing the failure.
         val suggestedMemories = parseSuggestedMemories(obj["suggested_memories"])
-
-        if (artifacts.isNotEmpty()) {
-            taskArtifactRepo.saveAll(artifacts)
-        }
         engine.recordTaskReport(
             taskConversationId = taskConversationId,
             payload = TaskReportPayload(
-                status = status,
-                summary = summary,
-                artifacts = artifacts,
+                status = TaskSessionStatus.FAILED,
+                summary = reason,
                 suggestedMemories = suggestedMemories,
                 submittedAtMs = now,
             ),
         )
-
         toolJson(buildJsonObject {
-            put("ok", allRejected.isEmpty())
-            put("status", status.wire)
-            put("artifact_ids", buildJsonArray { artifacts.forEach { add(it.id) } })
-            put("artifacts_saved", artifacts.size)
-            if (allRejected.isNotEmpty()) {
-                put("rejected_artifacts", buildJsonArray { allRejected.forEach { add(it) } })
-            }
-            put("suggested_memories_count", suggestedMemories.size)
+            put("ok", true)
+            put("status", TaskSessionStatus.FAILED.wire)
         })
     },
 )
@@ -1218,7 +1332,7 @@ fun taskRequestCapabilityTool(
                     if (resolution.approved) {
                         "Capability pack '${pack.wire}' is now active and its tools are available on your next step."
                     } else {
-                        "Capability pack '${pack.wire}' was denied. Continue without it or report failure via task_report."
+                        "Capability pack '${pack.wire}' was denied. Continue without it or call task_fail if blocked."
                     },
                 )
             })
@@ -1307,6 +1421,14 @@ internal fun parseArtifactsStrict(
             rejected += "artifact[$index]: invalid_$malformedField"
             return@forEachIndexed
         }
+        val exposeToParent = obj["expose_to_parent"]?.let { elem ->
+            val prim = elem as? JsonPrimitive
+            if (prim == null || prim.booleanOrNull == null) {
+                rejected += "artifact[$index]: invalid_expose_to_parent"
+                return@forEachIndexed
+            }
+            prim.booleanOrNull == true
+        } ?: false
         // P1-13: Mint a globally unique, immutable artifact ID per submission so neither
         // prefix-sharing tasks nor repeated reports from the same task can overwrite prior cards.
         val labelSlug = obj["id"].primitiveTextOrNull()?.trim()
@@ -1329,6 +1451,7 @@ internal fun parseArtifactsStrict(
             content = obj["content"].primitiveTextOrNull(),
             mimeType = obj["mime_type"].primitiveTextOrNull()?.trim()?.takeIf { it.isNotEmpty() },
             createdAtMs = nowMs,
+            exposeToParent = exposeToParent,
         )
     }
     return ArtifactParseResult(artifacts = artifacts, rejectedReasons = rejected)
@@ -1349,22 +1472,150 @@ private val SENSITIVE_ARTIFACT_PATH_REGEX = Regex(
 internal data class ArtifactStagingResult(
     val staged: List<TaskArtifact>,
     val rejectedReasons: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
 )
+
+private val BINARY_FILE_EXTENSIONS = setOf(
+    "xlsx", "xls", "xlsm", "xlsb", "docx", "doc", "pptx", "ppt", "odt", "ods", "odp",
+    "pdf", "epub", "mobi", "azw3", "djvu",
+    "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst", "apk", "aab", "jar", "war",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "heic", "heif", "avif", "tif", "tiff",
+    "mp3", "wav", "ogg", "opus", "flac", "m4a", "aac", "mp4", "mkv", "webm", "mov", "avi", "m4v",
+    "sqlite", "sqlite3", "db", "so", "bin", "exe", "dll", "dylib", "o", "a", "class", "dex", "wasm",
+    "ttf", "otf", "woff", "woff2", "parquet", "feather", "npy", "npz", "pkl", "pt", "onnx", "gguf",
+)
+
+private val BINARY_MIME_PREFIXES = listOf(
+    "image/",
+    "video/",
+    "audio/",
+    "font/",
+    "application/pdf",
+    "application/zip",
+    "application/epub",
+    "application/gzip",
+    "application/x-tar",
+    "application/x-7z",
+    "application/x-rar",
+    "application/vnd.openxmlformats",
+    "application/vnd.ms-",
+    "application/msword",
+    "application/octet-stream",
+    "application/vnd.android.package-archive",
+)
+
+internal fun isLikelyBinaryFile(
+    nameOrPath: String?,
+    mimeType: String?,
+    sampleBytes: ByteArray? = null,
+): Boolean {
+    val ext = nameOrPath?.substringAfterLast('/')?.substringAfterLast('.', "")?.lowercase().orEmpty()
+    if (ext in BINARY_FILE_EXTENSIONS) return true
+    val mime = mimeType?.trim()?.lowercase().orEmpty()
+    if (mime.isNotEmpty() && BINARY_MIME_PREFIXES.any { mime.startsWith(it) }) return true
+    if (sampleBytes != null && sampleBytes.isNotEmpty()) {
+        val sampleLen = minOf(sampleBytes.size, 8192)
+        var nonPrintable = 0
+        for (i in 0 until sampleLen) {
+            val ub = sampleBytes[i].toInt() and 0xFF
+            if (ub == 0x00) return true
+            if (ub < 0x09 || (ub in 0x0E..0x1F && ub != 0x1B)) nonPrintable++
+        }
+        if (nonPrintable * 10 > sampleLen) return true
+    }
+    return false
+}
+
+private fun resolveExposedReadableText(
+    artifact: TaskArtifact,
+    resolvedHostPath: String?,
+    resolvedPublicSource: Pair<java.io.File, String>?,
+    appContext: android.content.Context?,
+    warnings: MutableList<String>,
+): TaskArtifact {
+    if (!artifact.exposeToParent) return artifact
+    if (artifact.type == ArtifactType.IMAGE || artifact.type == ArtifactType.VIDEO) {
+        warnings += "${artifact.title}: binary media cannot be exposed as text to Main Bot; convert needed data to readable text in /tmp first."
+        return artifact.copy(exposeToParent = false)
+    }
+    if (artifact.type == ArtifactType.URL) {
+        return artifact
+    }
+    val existingText = artifact.content?.takeIf { it.isNotBlank() }
+    if (existingText != null) {
+        val rawBytes = existingText.toByteArray(Charsets.UTF_8)
+        if (isLikelyBinaryFile(artifact.uriOrPath, artifact.mimeType, rawBytes)) {
+            warnings += "${artifact.title}: binary content cannot be exposed to Main Bot; extract readable text into /tmp first."
+            return artifact.copy(exposeToParent = false, content = null)
+        }
+        val capped = clipArtifactText(existingText, MAX_EXPOSED_ARTIFACT_CHARS)
+        return artifact.copy(content = capped, exposeToParent = true)
+    }
+    // Extract readable text from staged local file, /sdcard file, or SAF content:// URI.
+    if (isLikelyBinaryFile(resolvedHostPath ?: artifact.uriOrPath, artifact.mimeType, null)) {
+        warnings += "${artifact.title}: binary file cannot be exposed to Main Bot; convert needed data (e.g. with openpyxl/python3) to readable text under /tmp and register that text file with expose_to_parent=true."
+        return artifact.copy(exposeToParent = false, content = null)
+    }
+    val readPair: Pair<ByteArray, Boolean>? = runCatching {
+        when {
+            resolvedPublicSource != null -> {
+                DeliverableSourceGuard.openTrustedFileNoFollow(
+                    resolvedPublicSource.first,
+                    resolvedPublicSource.second,
+                    artifact.uriOrPath ?: resolvedPublicSource.second,
+                ).use { readBoundedBytes(it, MAX_EXPOSED_ARTIFACT_BYTES) }
+            }
+            resolvedHostPath != null && resolvedHostPath.startsWith("content://", ignoreCase = true) -> {
+                val uri = android.net.Uri.parse(resolvedHostPath)
+                appContext?.contentResolver?.openInputStream(uri)?.use {
+                    readBoundedBytes(it, MAX_EXPOSED_ARTIFACT_BYTES)
+                }
+            }
+            resolvedHostPath != null -> {
+                java.io.File(resolvedHostPath).inputStream().use {
+                    readBoundedBytes(it, MAX_EXPOSED_ARTIFACT_BYTES)
+                }
+            }
+            else -> null
+        }
+    }.getOrNull()
+
+    if (readPair == null || readPair.first.isEmpty()) {
+        warnings += "${artifact.title}: file content could not be read for expose_to_parent; keeping artifact metadata only."
+        return artifact.copy(exposeToParent = false)
+    }
+    if (isLikelyBinaryFile(resolvedHostPath ?: artifact.uriOrPath, artifact.mimeType, readPair.first)) {
+        warnings += "${artifact.title}: binary file detected and cannot be exposed to Main Bot; convert needed data to readable text under /tmp first."
+        return artifact.copy(exposeToParent = false, content = null)
+    }
+    val decoded = decodeBoundedUtf8(readPair.first, readPair.second)
+    if (decoded == null) {
+        warnings += "${artifact.title}: non-UTF-8/binary content cannot be exposed to Main Bot; convert needed data to readable UTF-8 text under /tmp first."
+        return artifact.copy(exposeToParent = false, content = null)
+    }
+    return artifact.copy(content = clipArtifactText(decoded, MAX_EXPOSED_ARTIFACT_CHARS, readPair.second), exposeToParent = true)
+}
 
 /**
  * P0-04: Validates artifact `uriOrPath` ownership strictly against THIS task's bound workspace
- * and capability authorization, restricts staged local artifact access to THIS task's own
- * `files/task_artifacts/<taskId>/` directory plus unified managed roots, and rejects missing or
- * unauthorized deliverables instead of silently saving an empty-path record as succeeded.
+ * and capability authorization, supports `/workspace/...`, `/tmp/...`, authorized `/sdcard/...`
+ * and SAF `content://` deliverables, restricts staged local artifact access to THIS task's own
+ * `files/task_artifacts/<taskId>/` directory plus its own user attachments, and enforces binary-safe
+ * `expose_to_parent` text extraction.
  */
 internal suspend fun stageAndSanitizeArtifactsStrict(
     artifacts: List<TaskArtifact>,
     taskConversationId: Uuid,
     taskWorkspaceId: Uuid? = null,
     hasWorkspaceAccess: Boolean = true,
+    hasSdcardAccess: Boolean = false,
+    hasSafAccess: Boolean = false,
+    ownsAttachment: suspend (String) -> Boolean = { false },
     appFilesDirOverride: java.io.File? = null,
     appCacheDirOverride: java.io.File? = null,
+    primaryStorageRootOverride: java.io.File? = null,
     workspaceExporter: (suspend (workspaceId: String, relPath: String, out: java.io.OutputStream) -> Unit)? = null,
+    rootfsExporter: (suspend (workspaceId: String, rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
 ): ArtifactStagingResult {
     if (artifacts.isEmpty()) return ArtifactStagingResult(emptyList())
     val koin = runCatching { org.koin.java.KoinJavaComponent.getKoin() }.getOrNull()
@@ -1373,12 +1624,13 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
     } else null
     val filesDir = appFilesDirOverride ?: appContext?.filesDir
     val cacheDir = appCacheDirOverride ?: appContext?.cacheDir
-    val workspaceRepo = if (workspaceExporter == null) {
+    val workspaceRepo = if (workspaceExporter == null && rootfsExporter == null) {
         runCatching { koin?.get<me.rerere.rikkahub.data.repository.WorkspaceRepository>() }.getOrNull()
     } else null
 
     val staged = mutableListOf<TaskArtifact>()
     val rejected = mutableListOf<String>()
+    val warnings = mutableListOf<String>()
 
     for (artifact in artifacts) {
         val rawPath = artifact.uriOrPath?.trim()?.takeIf { it.isNotEmpty() }
@@ -1394,20 +1646,22 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                 }
             }
 
-            ArtifactType.TEXT -> {
-                staged += artifact
-            }
-
             ArtifactType.RIKKA_UI -> {
                 val body = artifact.content.orEmpty()
                 val isLegacyHtml = artifact.mimeType.equals("text/html", ignoreCase = true) ||
                     me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector.isLegacyHtmlWidget(body)
                 if (isLegacyHtml) {
-                    staged += artifact.copy(mimeType = artifact.mimeType?.takeIf { it.isNotBlank() } ?: "text/html")
+                    staged += artifact.copy(
+                        mimeType = artifact.mimeType?.takeIf { it.isNotBlank() } ?: "text/html",
+                        exposeToParent = false,
+                    )
                 } else {
                     val check = me.rerere.rikkahub.ui.components.rikkaui.RikkaUiChecker.check(body)
                     if (check.ok) {
-                        staged += artifact.copy(mimeType = artifact.mimeType?.takeIf { it.isNotBlank() } ?: "text/x-rikka-ui")
+                        staged += artifact.copy(
+                            mimeType = artifact.mimeType?.takeIf { it.isNotBlank() } ?: "text/x-rikka-ui",
+                            exposeToParent = false,
+                        )
                     } else {
                         val firstErr = check.issues.firstOrNull {
                             it.severity == me.rerere.rikkahub.ui.components.rikkaui.DiagnosticSeverity.ERROR
@@ -1417,7 +1671,21 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                 }
             }
 
-            ArtifactType.IMAGE, ArtifactType.VIDEO, ArtifactType.FILE -> {
+            ArtifactType.TEXT, ArtifactType.IMAGE, ArtifactType.VIDEO, ArtifactType.FILE -> {
+                if (artifact.type == ArtifactType.TEXT && rawPath == null) {
+                    if (artifact.content.isNullOrBlank()) {
+                        rejected += "${artifact.title}: missing_content_or_path"
+                    } else {
+                        staged += resolveExposedReadableText(
+                            artifact = artifact,
+                            resolvedHostPath = null,
+                            resolvedPublicSource = null,
+                            appContext = appContext,
+                            warnings = warnings,
+                        )
+                    }
+                    continue
+                }
                 if (rawPath == null) {
                     rejected += "${artifact.title}: missing_uri_or_path"
                     continue
@@ -1425,44 +1693,63 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                 if (rawPath.startsWith("http://", ignoreCase = true) ||
                     rawPath.startsWith("https://", ignoreCase = true)
                 ) {
-                    staged += artifact
+                    staged += resolveExposedReadableText(
+                        artifact = artifact.copy(uriOrPath = rawPath),
+                        resolvedHostPath = null,
+                        resolvedPublicSource = null,
+                        appContext = appContext,
+                        warnings = warnings,
+                    )
                     continue
                 }
                 if (SENSITIVE_ARTIFACT_PATH_REGEX.containsMatchIn(rawPath)) {
                     rejected += "${artifact.title}: sensitive_path_blocked"
                     continue
                 }
-                if (filesDir == null) {
-                    // Fail closed: without a managed app files root we cannot prove the path is
-                    // inside an allowed task/managed directory.
-                    rejected += "${artifact.title}: app_files_dir_unavailable"
+
+                // Mounting shared storage in a workspace does not grant access to SAF providers.
+                if (rawPath.startsWith("content://", ignoreCase = true)) {
+                    if (!hasSafAccess) {
+                        rejected += "${artifact.title}: saf_access_not_authorized"
+                        continue
+                    }
+                    val okSaf = appContext != null && runCatching {
+                        DeliverableSourceGuard.isSafeExternalContentUri(appContext, android.net.Uri.parse(rawPath))
+                    }.getOrDefault(false)
+                    if (!okSaf) {
+                        rejected += "${artifact.title}: unauthorized_or_unreadable_content_uri"
+                        continue
+                    }
+                    staged += resolveExposedReadableText(
+                        artifact = artifact.copy(uriOrPath = rawPath),
+                        resolvedHostPath = rawPath,
+                        resolvedPublicSource = null,
+                        appContext = appContext,
+                        warnings = warnings,
+                    )
                     continue
                 }
 
-                val taskArtifactSubdir = java.io.File(filesDir, "task_artifacts/$taskConversationId")
-                val allowedManagedRoots = buildList {
-                    add(taskArtifactSubdir)
-                    add(java.io.File(filesDir, "chat_files"))
-                    add(java.io.File(filesDir, "upload"))
-                    if (cacheDir != null) {
-                        add(java.io.File(cacheDir, "workspace_share"))
-                        add(java.io.File(cacheDir, "telegram_outbox"))
-                    }
-                }.mapNotNull { runCatching { it.canonicalPath }.getOrNull() }
-
-                // Case 1: PRoot `/workspace/...` path -> MUST have WORKSPACE pack + bound taskWorkspaceId.
+                // Case 1: PRoot `/workspace/...` or `/tmp/...` path -> MUST have WORKSPACE pack + bound taskWorkspaceId.
                 val normalizedRootfs = runCatching {
                     me.rerere.rikkahub.data.files.WorkspacePublicExport.normalizeRootfsPath(rawPath)
                 }.getOrNull()
-                if (normalizedRootfs != null &&
+                val isWorkspaceRootfs = normalizedRootfs != null &&
                     (normalizedRootfs == "/workspace" || normalizedRootfs.startsWith("/workspace/"))
-                ) {
+                val isTmpRootfs = normalizedRootfs != null &&
+                    (normalizedRootfs == "/tmp" || normalizedRootfs.startsWith("/tmp/"))
+                if (isWorkspaceRootfs || isTmpRootfs) {
+                    if (filesDir == null) {
+                        rejected += "${artifact.title}: app_files_dir_unavailable"
+                        continue
+                    }
                     if (!hasWorkspaceAccess) {
                         rejected += "${artifact.title}: workspace_pack_not_authorized"
                         continue
                     }
                     val boundWsId = taskWorkspaceId?.toString()
-                    val relPath = normalizedRootfs.removePrefix("/workspace").removePrefix("/")
+                    val prefix = if (isWorkspaceRootfs) "/workspace" else "/tmp"
+                    val relPath = normalizedRootfs.removePrefix(prefix).removePrefix("/")
                     if (boundWsId.isNullOrBlank()) {
                         rejected += "${artifact.title}: task_has_no_bound_workspace"
                         continue
@@ -1471,6 +1758,7 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                         rejected += "${artifact.title}: invalid_workspace_path"
                         continue
                     }
+                    val taskArtifactSubdir = java.io.File(filesDir, "task_artifacts/$taskConversationId")
                     val safeName = relPath.substringAfterLast('/')
                         .replace(Regex("[^A-Za-z0-9._-]"), "_")
                         .take(64)
@@ -1479,52 +1767,115 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                     val stagedFile = java.io.File(taskArtifactSubdir, "${artifact.id}_$safeName")
                     val exported = runCatching {
                         stagedFile.outputStream().use { out ->
-                            if (workspaceExporter != null) {
-                                workspaceExporter(boundWsId, relPath, out)
-                            } else if (workspaceRepo != null) {
-                                workspaceRepo.exportFile(
+                            when {
+                                rootfsExporter != null -> rootfsExporter(boundWsId, normalizedRootfs, out)
+                                isWorkspaceRootfs && workspaceExporter != null -> workspaceExporter(boundWsId, relPath, out)
+                                workspaceRepo != null -> workspaceRepo.exportRootfsFile(
                                     id = boundWsId,
-                                    area = me.rerere.workspace.WorkspaceStorageArea.FILES,
-                                    path = relPath,
+                                    path = normalizedRootfs,
                                     outputStream = out,
                                 )
-                            } else {
-                                error("workspace_exporter_unavailable")
+                                else -> error("workspace_exporter_unavailable")
                             }
                         }
                         stagedFile.takeIf { it.exists() && it.isFile && it.length() > 0L }?.canonicalPath
                     }.getOrNull()
                     if (exported != null) {
-                        staged += artifact.copy(uriOrPath = exported)
+                        staged += resolveExposedReadableText(
+                            artifact = artifact.copy(uriOrPath = exported),
+                            resolvedHostPath = exported,
+                            resolvedPublicSource = null,
+                            appContext = appContext,
+                            warnings = warnings,
+                        )
                     } else {
                         runCatching { stagedFile.delete() }
-                        rejected += "${artifact.title}: workspace_export_failed($relPath)"
+                        rejected += "${artifact.title}: workspace_export_failed($normalizedRootfs)"
                     }
                     continue
                 }
 
-                // Case 2: Local host file -> ONLY allow files inside THIS task's artifact subdir or unified managed dirs.
-                val localFile = runCatching {
-                    if (rawPath.startsWith("file:", ignoreCase = true)) {
-                        java.io.File(java.net.URI(rawPath))
-                    } else {
-                        java.io.File(rawPath)
+                // Case 2: Public shared storage (`/sdcard/...`, `/storage/emulated/0/...`, `/storage/<vol>/...`).
+                val hostRawPath = if (rawPath.startsWith("file:", ignoreCase = true)) {
+                    runCatching { java.io.File(java.net.URI(rawPath)).path }.getOrNull() ?: rawPath
+                } else {
+                    rawPath
+                }
+                val publicSource = DeliverableSourceGuard.resolvePublicStorageSource(
+                    rawPath = hostRawPath,
+                    primaryRootOverride = primaryStorageRootOverride,
+                )
+                if (publicSource != null) {
+                    if (!hasSdcardAccess) {
+                        rejected += "${artifact.title}: sdcard_access_not_authorized"
+                        continue
                     }
-                }.getOrNull()
+                    if (SENSITIVE_ARTIFACT_PATH_REGEX.containsMatchIn(publicSource.second)) {
+                        rejected += "${artifact.title}: sensitive_path_blocked"
+                        continue
+                    }
+                    val readable = runCatching {
+                        DeliverableSourceGuard.openTrustedFileNoFollow(
+                            publicSource.first,
+                            publicSource.second,
+                            hostRawPath,
+                        ).use { true }
+                    }.getOrDefault(false)
+                    if (!readable) {
+                        rejected += "${artifact.title}: missing_or_unreadable_sdcard_file"
+                        continue
+                    }
+                    val resolvedFile = java.io.File(publicSource.first, publicSource.second)
+                    staged += resolveExposedReadableText(
+                        artifact = artifact.copy(uriOrPath = resolvedFile.path),
+                        resolvedHostPath = resolvedFile.path,
+                        resolvedPublicSource = publicSource,
+                        appContext = appContext,
+                        warnings = warnings,
+                    )
+                    continue
+                }
+
+                // A path in a shared app directory is not evidence of task ownership.
+                if (filesDir == null) {
+                    // Fail closed: without a managed app files root we cannot prove the path is
+                    // inside an allowed task/managed directory.
+                    rejected += "${artifact.title}: app_files_dir_unavailable"
+                    continue
+                }
+                val taskArtifactSubdir = java.io.File(filesDir, "task_artifacts/$taskConversationId")
+                val attachmentRoots = buildList {
+                    add(java.io.File(filesDir, "chat_files"))
+                    add(java.io.File(filesDir, "upload"))
+                    if (cacheDir != null) {
+                        add(java.io.File(cacheDir, "workspace_share"))
+                    }
+                }.mapNotNull { runCatching { it.canonicalPath }.getOrNull() }
+
+                val localFile = runCatching { java.io.File(hostRawPath) }.getOrNull()
                 val canonical = runCatching { localFile?.canonicalPath }.getOrNull()
-                val insideManaged = canonical != null &&
+                val safeCanonical = canonical?.takeIf { path ->
                     localFile?.exists() == true &&
-                    localFile.isFile &&
-                    allowedManagedRoots.any { root -> canonical.startsWith(root + java.io.File.separator) }
-                if (insideManaged && canonical != null) {
-                    staged += artifact.copy(uriOrPath = canonical)
+                        localFile.isFile &&
+                        (path.startsWith(taskArtifactSubdir.canonicalPath + java.io.File.separator) ||
+                            (attachmentRoots.any { root -> path.startsWith(root + java.io.File.separator) } &&
+                                ownsAttachment(path)))
+                }
+                if (safeCanonical != null) {
+                    staged += resolveExposedReadableText(
+                        artifact = artifact.copy(uriOrPath = safeCanonical),
+                        resolvedHostPath = safeCanonical,
+                        resolvedPublicSource = null,
+                        appContext = appContext,
+                        warnings = warnings,
+                    )
                 } else {
                     rejected += "${artifact.title}: unauthorized_or_missing_local_file"
                 }
             }
         }
     }
-    return ArtifactStagingResult(staged = staged, rejectedReasons = rejected)
+    return ArtifactStagingResult(staged = staged, rejectedReasons = rejected, warnings = warnings)
 }
 
 internal suspend fun stageAndSanitizeArtifacts(

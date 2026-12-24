@@ -18,22 +18,19 @@ class BotPromptsTest {
 
         assertTrue(base1.startsWith("You are Rikkahub Bot"))
         assertTrue(base1.contains("task_dispatch"))
-        assertTrue(base1.contains("task_wait"))
-        assertTrue(base1.contains("`fast`"))
-        assertTrue(base1.contains("`balanced`"))
-        assertTrue(base1.contains("`deep`"))
-        assertTrue(base1.contains("non-scientific, non-coding"))
-        assertTrue(base1.contains("extremely difficult"))
+        assertTrue(base1.contains("Main Bot vs. Worker"))
         assertTrue(base1.contains("Never do pre-task reconnaissance"))
-        assertTrue(base1.contains("never attempt to handle the task yourself"))
-        assertTrue(base1.contains("task_ask_clarification"))
-        assertTrue(base1.contains("task_request_capability"))
         assertTrue(base1.contains("memory_search"))
         assertTrue(base1.contains("memory_tool"))
         assertTrue(base1.contains("<core_memory>"))
         assertTrue(base1.contains("<recent_tasks>"))
         assertTrue(base1.contains("<artifact id=\"art_xxx\" />"))
-        assertTrue(base1.contains("Never rewrite, copy, inline, or regenerate a worker's `rikka-ui` markup"))
+        assertTrue(base1.contains("You own all visual & interactive `rikka-ui` presentation"))
+        assertTrue(base1.contains("expose_to_parent"))
+        assertFalse(base1.contains("minimum", ignoreCase = true))
+        assertFalse(base1.contains("browser_interact` (stateful WebView, high-risk)"))
+        assertFalse(base1.contains("Worker baseline with NO packs"))
+        assertFalse(base1.contains("Main Bot direct local tools"))
 
         val withSoul = BotPrompts.buildMainBotStablePrompt("Speak like a calm senior systems architect.")
         assertTrue(withSoul.startsWith(base1))
@@ -96,74 +93,62 @@ class BotPromptsTest {
     }
 
     @Test
-    fun `buildTaskWorkerStablePrompt omits IntelligentUi for INTERNAL_REPORT`() {
-        val prompt = BotPrompts.buildTaskWorkerStablePrompt(
-            presentationMode = TaskPresentationMode.INTERNAL_REPORT,
-            webSearchEnabled = true,
-        )
-
-        assertFalse(prompt.contains("Rikkahub Bot"))
-        assertTrue(prompt.contains("task_ask_clarification"))
-        assertTrue(prompt.contains("can_parent_answer"))
-        assertTrue(prompt.contains("task_request_capability"))
-        assertTrue(prompt.contains("task_report(status, summary, artifacts)"))
-        assertTrue(prompt.contains("offload bulk logs/data/code"))
-        assertTrue(prompt.contains("`internal_report`"))
-        assertFalse(prompt.contains("## Visual & Interactive Output"))
-        assertFalse(prompt.contains("STRICT ZERO-HTML / ZERO-CSS / ZERO-JS BOUNDARY"))
+    fun `buildTaskWorkerStablePrompt is concise, deduplicated, and never mentions rikka-ui`() {
+        for (mode in TaskPresentationMode.entries) {
+            for (web in listOf(false, true)) {
+                val prompt = BotPrompts.buildTaskWorkerStablePrompt(
+                    presentationMode = mode,
+                    webSearchEnabled = web,
+                )
+                assertFalse(prompt.contains("Rikkahub Bot"))
+                assertTrue(prompt.contains("<user_request_verbatim>"))
+                assertTrue(prompt.contains("/tmp"))
+                assertTrue(prompt.contains("workspace_scratch_shell"))
+                assertTrue(prompt.contains("final direct assistant reply IS your task summary"))
+                assertFalse(prompt.contains("rikka-ui", ignoreCase = true))
+                assertFalse(prompt.contains("rikka_ui", ignoreCase = true))
+                assertFalse(prompt.contains("## Visual & Interactive Output"))
+                assertFalse(prompt.contains("STRICT ZERO-HTML / ZERO-CSS / ZERO-JS BOUNDARY"))
+            }
+        }
     }
 
     @Test
-    fun `buildTaskWorkerStablePrompt appends IntelligentUi ONLY for DIRECT_DELIVERABLE`() {
-        val withWeb = BotPrompts.buildTaskWorkerStablePrompt(
-            presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
-            webSearchEnabled = true,
-        )
-        val withoutWeb = BotPrompts.buildTaskWorkerStablePrompt(
-            presentationMode = TaskPresentationMode.DIRECT_DELIVERABLE,
-            webSearchEnabled = false,
-        )
-
-        assertTrue(withWeb.contains("`direct_deliverable`"))
-        assertTrue(withWeb.contains("## Visual & Interactive Output (`rikka-ui`)"))
-        assertTrue(withWeb.contains("STRICT ZERO-HTML / ZERO-CSS / ZERO-JS BOUNDARY"))
-        assertTrue(withWeb.contains("[citation,domain.com](id)"))
-        assertTrue(withWeb.contains("<SearchImage"))
-
-        assertTrue(withoutWeb.contains("## Visual & Interactive Output (`rikka-ui`)"))
-        assertFalse(withoutWeb.contains("[citation,domain.com](id)"))
-        assertFalse(withoutWeb.contains("<SearchImage"))
-        assertTrue(withoutWeb.contains("Never fabricate external URLs"))
-    }
-
-    @Test
-    fun `buildTaskWorkerDynamicContext formats brief, optional context slice, and execution env`() {
-        val full = BotPrompts.buildTaskWorkerDynamicContext(
-            taskBrief = "Benchmark SQLite query plans",
+    fun `buildTaskWorkerDynamicContext formats verbatim request, scope note, context slice, and slim execution env`() {
+        val withVerbatim = BotPrompts.buildTaskWorkerDynamicContext(
+            taskBrief = "Handle only Part A",
             contextSlice = "User targets Android API 26+.",
             grantedPacks = setOf(CapabilityPack.WORKSPACE, CapabilityPack.PHONE_DAILY),
             workspaceCwd = "/workspace/bench",
-            maxTrips = 15,
+            userContextVerbatim = "Check /sdcard/book.epub and summarize chapter 1",
+            sdcardAccessMode = "read_only",
         )
-        assertTrue(full.contains("<task_brief>\nBenchmark SQLite query plans\n</task_brief>"))
-        assertTrue(full.contains("<context_slice>\nUser targets Android API 26+.\n</context_slice>"))
-        assertTrue(full.contains("granted_packs: workspace, phone_daily"))
-        assertFalse(full.contains("baseline web-read"))
-        assertTrue(full.contains("workspace_cwd: /workspace/bench"))
-        assertFalse(full.contains("max_trips:"))
+        assertTrue(withVerbatim.contains("<user_request_verbatim>\nCheck /sdcard/book.epub and summarize chapter 1\n</user_request_verbatim>"))
+        assertTrue(withVerbatim.contains("<scope_note>\nHandle only Part A\n</scope_note>"))
+        assertFalse(withVerbatim.contains("<task_brief>"))
+        assertTrue(withVerbatim.contains("<context_slice>\nUser targets Android API 26+.\n</context_slice>"))
+        assertTrue(withVerbatim.contains("granted_packs: workspace, phone_daily"))
+        assertTrue(withVerbatim.contains("workspace_cwd: /workspace/bench"))
+        assertTrue(withVerbatim.contains("sdcard_access: read_only"))
+        assertFalse(withVerbatim.contains("granted_pack_tools:"))
+        assertFalse(withVerbatim.contains("baseline_tool_names:"))
+        assertFalse(withVerbatim.contains("max_trips:"))
 
-        val minimal = BotPrompts.buildTaskWorkerDynamicContext(
+        val cronBriefOnly = BotPrompts.buildTaskWorkerDynamicContext(
             taskBrief = "Fetch weather summary",
             contextSlice = "   ",
             grantedPacks = emptySet(),
             workspaceCwd = null,
-            maxTrips = 8,
+            sdcardAccessMode = "read_only",
         )
-        assertFalse(minimal.contains("<context_slice>"))
-        assertTrue(minimal.contains("granted_packs: none"))
-        assertFalse(minimal.contains("baseline web-read"))
-        assertTrue(minimal.contains("workspace_cwd: none"))
-        assertFalse(minimal.contains("max_trips:"))
+        assertFalse(cronBriefOnly.contains("<user_request_verbatim>"))
+        assertTrue(cronBriefOnly.contains("<task_brief>\nFetch weather summary\n</task_brief>"))
+        assertFalse(cronBriefOnly.contains("<context_slice>"))
+        assertTrue(cronBriefOnly.contains("granted_packs: none"))
+        assertFalse(cronBriefOnly.contains("workspace_cwd:"))
+        assertFalse(cronBriefOnly.contains("sdcard_access:"))
+        assertFalse(cronBriefOnly.contains("granted_pack_tools:"))
+        assertFalse(cronBriefOnly.contains("baseline_tool_names:"))
     }
 
     @Test

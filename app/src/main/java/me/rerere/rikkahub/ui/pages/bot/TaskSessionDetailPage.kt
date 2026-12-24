@@ -52,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -203,11 +204,39 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     }
     // A pending approval only disables the input; it becomes available again once resolved.
     val isInteractiveSession = interaction !is TaskInteraction.Unavailable || awaitInputDisabled
-    val showJumpToBottom by remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 4 && lastVisible < total - 2
+    val showJumpToBottom by remember(listState, conversationId) {
+        derivedStateOf { selectedTab == 0 && listState.canScrollForward }
+    }
+
+    var hasInitialScrolled by remember(conversationId) { mutableStateOf(false) }
+    var following by remember(conversationId) { mutableStateOf(true) }
+    val headerItemsCount = (if (taskSession != null) 1 else 0) +
+        (if (activeEscalation != null) 1 else 0) + 1 // segmented_tabs
+    val summaryItemsCount = if (
+        taskSession?.summary?.isNotBlank() == true && taskSession?.status?.isTerminal == true
+    ) 1 else 0
+    val bottomScrollIndex = (headerItemsCount + messageNodes.size + summaryItemsCount).coerceAtLeast(0)
+
+    // Jump straight to the latest progress when opening a task detail screen.
+    LaunchedEffect(conversationId, selectedTab, messageNodes.size) {
+        if (selectedTab == 0 && !hasInitialScrolled && messageNodes.isNotEmpty()) {
+            listState.scrollToItem(bottomScrollIndex)
+            hasInitialScrolled = true
+        }
+    }
+
+    // Content growth can make the list scrollable without the reader leaving the bottom.
+    val autoScroll = settings.displaySetting.enableAutoScroll
+    LaunchedEffect(conversationId, selectedTab, hasInitialScrolled, isActive, autoScroll) {
+        if (selectedTab != 0 || !hasInitialScrolled) return@LaunchedEffect
+        snapshotFlow {
+            Triple(listState.isScrollInProgress, listState.canScrollForward, listState.layoutInfo.totalItemsCount)
+        }.collect { (scrolling, canScroll, count) ->
+            if (scrolling || !canScroll) {
+                following = !canScroll
+            } else if (following && isActive && autoScroll && count > 0) {
+                listState.scrollToItem(count - 1)
+            }
         }
     }
 
@@ -663,6 +692,7 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
                             scope.launch {
                                 val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
                                 listState.animateScrollToItem(target)
+                                following = true
                             }
                         },
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,

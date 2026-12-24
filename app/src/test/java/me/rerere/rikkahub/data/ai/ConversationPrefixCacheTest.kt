@@ -35,6 +35,43 @@ class ConversationPrefixCacheTest {
     )
 
     @Test
+    fun `setup and memory policy changes rebuild the cached prefix`() {
+        val cache = ConversationPrefixCache()
+        val id = Uuid.random()
+        val key = baseKey()
+        for (changed in listOf(
+            key.copy(isSetupSession = true),
+            key.copy(enableMemory = false),
+            key.copy(useGlobalMemory = true),
+            key.copy(enableRecentChatsReference = false),
+            key.copy(memoryVersion = 1),
+        )) {
+            val original = cache.getOrCreate(id, key, false)
+            val updated = cache.getOrCreate(id, changed, false)
+            assertNotSame(original, updated)
+            assertNotSame(updated, cache.getOrCreate(id, key, false))
+        }
+    }
+
+    @Test
+    fun `trimmed reminder anchors rebase current state once on a visible message`() {
+        val snapshot = ConversationPrefixCache().getOrCreate(Uuid.random(), baseKey(), true)
+        val first = Uuid.random()
+        val last = Uuid.random()
+        val original = "<bot_state>\nmode: A\npacks: none\n</bot_state>"
+        val changed = original.replace("mode: A", "mode: B")
+        val current = changed.replace("packs: none", "packs: workspace")
+        snapshot.freezeOrGetSystemPrompt({ "stable" }, { original })
+        snapshot.recordVolatileChangeIfFrozen(changed, first)
+        snapshot.recordVolatileChangeIfFrozen(current, last)
+        val expected = buildVolatileStateDeltaReminder(original, current)!!
+        assertEquals(expected, snapshot.recordVolatileChangeIfFrozen(current, last, setOf(last)))
+        assertEquals(emptyList<String>(), snapshot.remindersForAnchor(first))
+        assertEquals(null, snapshot.recordVolatileChangeIfFrozen(current, last, setOf(last)))
+        assertEquals(listOf(expected), snapshot.remindersForAnchor(last))
+    }
+
+    @Test
     fun `consecutive turns with unchanged config reuse exact pinned snapshot`() {
         val cache = ConversationPrefixCache()
         val convId = Uuid.parse("00000000-0000-0000-0000-000000000099")
@@ -124,5 +161,100 @@ class ConversationPrefixCacheTest {
             listOf("sdcard_read_file", "sdcard_list_files"),
             extractDiscoveredToolNamesFromSearchResult(part),
         )
+    }
+
+    @Test
+    fun `frozen system prompt stays byte-identical while volatile changes emit anchored system_reminder deltas until idle refresh`() {
+        val cache = ConversationPrefixCache()
+        val convId = Uuid.parse("00000000-0000-0000-0000-000000000077")
+        val twoHoursMs = 120 * 60_000L
+        val t0 = 1_700_000_000_000L
+
+        val initialVolatile = """
+            <bot_state>
+            permission_mode: AUTO_REVIEW
+            enabled_packs: workspace
+            workspace: Default (READY)
+            </bot_state>
+
+            <recent_tasks>
+            Recent tasks (titles only; call `task_inspect(task_id)` for details):
+            - [t1] Old task (succeeded)
+            </recent_tasks>
+        """.trimIndent()
+
+        val snap1 = cache.getOrCreate(
+            conversationId = convId,
+            configKey = baseKey(),
+            isFreshTurn = true,
+            idleRefreshMs = twoHoursMs,
+            nowMs = t0,
+        )
+        val frozen1 = snap1.freezeOrGetSystemPrompt(
+            stableBuilder = { "STABLE_V1" },
+            volatileBuilder = { initialVolatile },
+        )
+        assertEquals("STABLE_V1" to initialVolatile, frozen1)
+
+        // 10 minutes later: same epoch, system prompt MUST remain strictly frozen even if builders change!
+        val snap2 = cache.getOrCreate(
+            conversationId = convId,
+            configKey = baseKey(),
+            isFreshTurn = false,
+            idleRefreshMs = twoHoursMs,
+            nowMs = t0 + 10 * 60_000L,
+        )
+        assertSame(snap1, snap2)
+        val frozen2 = snap2.freezeOrGetSystemPrompt(
+            stableBuilder = { "STABLE_MUTATED_SHOULD_NOT_APPLY" },
+            volatileBuilder = { "VOLATILE_MUTATED_SHOULD_NOT_APPLY" },
+        )
+        assertEquals(frozen1, frozen2)
+
+        val anchorTurn2 = Uuid.random()
+        // Unchanged volatile state emits no reminder.
+        assertEquals(null, snap2.recordVolatileChangeIfFrozen(initialVolatile, anchorTurn2))
+
+        // Changed volatile state emits minimal <system_reminder> anchored to anchorTurn2.
+        val updatedVolatile = """
+            <bot_state>
+            permission_mode: MANUAL
+            enabled_packs: workspace, browser_interact
+            workspace: Default (READY)
+            </bot_state>
+
+            <recent_tasks>
+            Recent tasks (titles only; call `task_inspect(task_id)` for details):
+            - [t1] Old task (succeeded)
+            - [t2] Verify EPUB (succeeded)
+            </recent_tasks>
+        """.trimIndent()
+        val delta = snap2.recordVolatileChangeIfFrozen(updatedVolatile, anchorTurn2)
+        assertEquals(true, delta?.contains("<system_reminder>"))
+        assertEquals(true, delta?.contains("permission_mode: MANUAL"))
+        assertEquals(true, delta?.contains("enabled_packs: workspace, browser_interact"))
+        assertEquals(false, delta?.contains("workspace: Default (READY)"))
+        assertEquals(true, delta?.contains("- [t2] Verify EPUB (succeeded)"))
+        assertEquals(false, delta?.contains("- [t1] Old task (succeeded)"))
+        assertEquals(listOf(delta!!), snap2.remindersForAnchor(anchorTurn2))
+
+        // Repeating the same updated volatile state emits no duplicate reminder.
+        assertEquals(null, snap2.recordVolatileChangeIfFrozen(updatedVolatile, Uuid.random()))
+
+        // After 2 hours of idle time (KV cache expired), a fresh snapshot allows updating the system prompt!
+        val snapAfterIdle = cache.getOrCreate(
+            conversationId = convId,
+            configKey = baseKey(),
+            isFreshTurn = false,
+            idleRefreshMs = twoHoursMs,
+            nowMs = t0 + 10 * 60_000L + twoHoursMs,
+        )
+        assertNotSame(snap2, snapAfterIdle)
+        val refreshed = snapAfterIdle.freezeOrGetSystemPrompt(
+            stableBuilder = { "STABLE_V2_AFTER_IDLE" },
+            volatileBuilder = { updatedVolatile },
+        )
+        assertEquals("STABLE_V2_AFTER_IDLE" to updatedVolatile, refreshed)
+        assertEquals(emptyList<String>(), snapAfterIdle.remindersForAnchor(anchorTurn2))
     }
 }

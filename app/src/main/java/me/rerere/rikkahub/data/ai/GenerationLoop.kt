@@ -1180,6 +1180,7 @@ class GenerationLoop(
         // preamble is replayed in user history every turn, burning ~80 tokens × N turns.
         systemAddendum: String? = null,
         overrideStableSystemPrompt: String? = null,
+        includeProcessReporting: Boolean = true,
         allowMemoryWriteTool: Boolean = assistant.enableMemory,
         conversationSystemPrompt: String? = null,
         conversationId: Uuid? = null,
@@ -1421,6 +1422,7 @@ class GenerationLoop(
                                 settings = settings,
                                 systemAddendum = systemAddendum,
                                 overrideStableSystemPrompt = overrideStableSystemPrompt,
+                                includeProcessReporting = includeProcessReporting,
                                 messages = messages,
                                 onMerged = {
                                     mergedThisRound = true
@@ -2111,6 +2113,7 @@ class GenerationLoop(
         settings: Settings,
         systemAddendum: String? = null,
         overrideStableSystemPrompt: String? = null,
+        includeProcessReporting: Boolean = true,
         messages: List<UIMessage>,
         onMerged: (List<UIMessage>) -> Unit,
         onUpdateMessages: suspend (List<UIMessage>) -> Unit,
@@ -2165,16 +2168,66 @@ class GenerationLoop(
                 }
             } else ""
             val toolPrompts = tools.map { tool -> tool.systemPrompt(model, messages) }.filter { it.isNotBlank() }
-            // Split into stable (assistant + tools + fixed English core memory at the tail)
-            // and volatile (recent chats + dynamic runtime state/addendum).
-            val (stableSystem, volatileSystem) = systemPromptBuilder.buildSections(
-                assistantPrompt = effectiveSystemPrompt,
-                memoryPrompt = "",
-                recentChatsPrompt = recentChatsPrompt,
-                toolPrompts = toolPrompts,
-                systemAddendum = systemAddendum,
-                coreMemoryPrompt = coreMemoryPrompt,
-            )
+            val limitedMessages = messages.limitContext(assistant.contextMessageLimit).ageOldToolImages()
+
+            // Freeze the entire system message (stable + volatile) inside `prefixSnapshot` on the
+            // first model request of a cache epoch so continuous turns/steps NEVER mutate
+            // `MessageRole.SYSTEM`. Subsequent volatile changes are emitted as compact anchored
+            // `<system_reminder>` messages (OpenCode style) instead of busting provider KV-cache.
+            val (stableSystem, volatileSystem) = if (prefixSnapshot != null) {
+                val wasFrozen = prefixSnapshot.pinnedSystemPromptFrozen
+                val frozen = prefixSnapshot.freezeOrGetSystemPrompt(
+                    stableBuilder = {
+                        systemPromptBuilder.buildSections(
+                            assistantPrompt = effectiveSystemPrompt,
+                            memoryPrompt = "",
+                            recentChatsPrompt = recentChatsPrompt,
+                            toolPrompts = toolPrompts,
+                            systemAddendum = systemAddendum,
+                            coreMemoryPrompt = coreMemoryPrompt,
+                            includeProcessReporting = includeProcessReporting,
+                        ).first
+                    },
+                    volatileBuilder = {
+                        systemPromptBuilder.buildSections(
+                            assistantPrompt = effectiveSystemPrompt,
+                            memoryPrompt = "",
+                            recentChatsPrompt = recentChatsPrompt,
+                            toolPrompts = toolPrompts,
+                            systemAddendum = systemAddendum,
+                            coreMemoryPrompt = coreMemoryPrompt,
+                            includeProcessReporting = includeProcessReporting,
+                        ).second
+                    },
+                )
+                if (wasFrozen) {
+                    val liveVolatile = systemPromptBuilder.buildSections(
+                        assistantPrompt = "",
+                        memoryPrompt = "",
+                        recentChatsPrompt = recentChatsPrompt,
+                        toolPrompts = emptyList(),
+                        systemAddendum = systemAddendum,
+                        coreMemoryPrompt = "",
+                        includeProcessReporting = false,
+                    ).second
+                    prefixSnapshot.recordVolatileChangeIfFrozen(
+                        currentVolatile = liveVolatile,
+                        anchorMessageId = limitedMessages.lastOrNull()?.id,
+                        visibleMessageIds = limitedMessages.mapTo(hashSetOf()) { it.id },
+                    )
+                }
+                frozen
+            } else {
+                systemPromptBuilder.buildSections(
+                    assistantPrompt = effectiveSystemPrompt,
+                    memoryPrompt = "",
+                    recentChatsPrompt = recentChatsPrompt,
+                    toolPrompts = toolPrompts,
+                    systemAddendum = systemAddendum,
+                    coreMemoryPrompt = coreMemoryPrompt,
+                    includeProcessReporting = includeProcessReporting,
+                )
+            }
             val systemParts = buildList {
                 if (stableSystem.isNotBlank()) add(UIMessagePart.Text(stableSystem))
                 if (volatileSystem.isNotBlank()) add(UIMessagePart.Text(volatileSystem))
@@ -2186,7 +2239,26 @@ class GenerationLoop(
             // upstream's isSynthetic marker (keeps this built-up system prompt out of
             // TemplateTransformer) and its stepped truncation (which now preserves
             // prompt caching instead of trimming one message at a time).
-            addAll(messages.limitContext(assistant.contextMessageLimit).ageOldToolImages())
+            for (msg in limitedMessages) {
+                val reminders = prefixSnapshot?.remindersForAnchor(msg.id).orEmpty()
+                if (reminders.isEmpty()) {
+                    add(msg)
+                } else {
+                    val joinedReminders = reminders.joinToString("\n\n")
+                    if (msg.role == MessageRole.USER) {
+                        add(msg.copy(parts = msg.parts + UIMessagePart.Text("\n\n$joinedReminders")))
+                    } else {
+                        add(msg)
+                        add(
+                            UIMessage(
+                                role = MessageRole.USER,
+                                isSynthetic = true,
+                                parts = listOf(UIMessagePart.Text(joinedReminders)),
+                            )
+                        )
+                    }
+                }
+            }
             if (tools.any { it.name == "task_dispatch" }) {
                 dispatchReminder(messages)?.let { add(it) }
             }

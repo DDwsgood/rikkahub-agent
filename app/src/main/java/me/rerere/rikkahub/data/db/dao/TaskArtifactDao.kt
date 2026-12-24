@@ -18,6 +18,7 @@ data class TaskArtifactMetaRow(
     @ColumnInfo(name = "uri_or_path") val uriOrPath: String?,
     @ColumnInfo(name = "mime_type") val mimeType: String?,
     @ColumnInfo(name = "created_at_ms") val createdAtMs: Long,
+    @ColumnInfo(name = "expose_to_parent") val exposeToParent: Boolean = false,
 )
 
 @Dao
@@ -41,7 +42,7 @@ interface TaskArtifactDao {
     fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>>
 
     @Query(
-        "SELECT id, task_conversation_id, type, title, description, uri_or_path, mime_type, created_at_ms " +
+        "SELECT id, task_conversation_id, type, title, description, uri_or_path, mime_type, created_at_ms, expose_to_parent " +
             "FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit"
     )
     fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifactMetaRow>>

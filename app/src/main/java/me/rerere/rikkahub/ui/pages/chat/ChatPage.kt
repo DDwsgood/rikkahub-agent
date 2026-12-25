@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
@@ -74,15 +75,19 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.AiSecurity01
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
+import me.rerere.hugeicons.stroke.LockOpen
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Robot01
 import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.SecurityLock
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
@@ -100,6 +105,8 @@ import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.preferences.ChatPermissionMode
+import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.pages.bot.BotCompactTaskStrip
@@ -355,6 +362,9 @@ private fun ChatPageContent(
     val workspaceRepository: WorkspaceRepository = koinInject()
     val taskSessionRepo: TaskSessionRepository = koinInject()
     val escalationCoordinator: TaskEscalationCoordinator = koinInject()
+    val toolApprovalPrefs: ToolApprovalPreferences = koinInject()
+    val permissionMode by toolApprovalPrefs.permissionModeFlow
+        .collectAsStateWithLifecycle(initialValue = ChatPermissionMode.AUTO_REVIEW)
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     val backgroundHazeState = rememberHazeState()
@@ -441,8 +451,12 @@ private fun ChatPageContent(
                     previewMode = previewMode,
                     isMainBot = isMainBot,
                     sessionKind = sessionKind,
+                    isReplying = loadingJob != null,
+                    processingStatus = processingStatus,
+                    waitingTasksCount = waitingForTasks?.taskIds?.size ?: 0,
                     activeTaskCount = activeTasks.size,
                     awaitingCount = awaitingCount,
+                    permissionMode = permissionMode,
                     workspaceReady = workspaceReady,
                     navController = navController,
                     onClickBotStatus = { showMainInspector = true },
@@ -690,6 +704,12 @@ private fun ChatPageContent(
                                     vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
                                     vm.saveConversationAsync()
                                 },
+                                onOpenTaskDetail = { taskId ->
+                                    navController.navigate(Screen.TaskDetail(taskId.toString()))
+                                },
+                                onOpenActiveTasksSheet = {
+                                    expandTasksSheetRequest = true
+                                },
                             )
                         }
                     }
@@ -866,8 +886,12 @@ private fun TopBar(
     previewMode: Boolean,
     isMainBot: Boolean,
     sessionKind: SessionKind?,
+    isReplying: Boolean,
+    processingStatus: String?,
+    waitingTasksCount: Int,
     activeTaskCount: Int,
     awaitingCount: Int,
+    permissionMode: ChatPermissionMode,
     workspaceReady: Boolean,
     navController: Navigator,
     onClickBotStatus: () -> Unit,
@@ -978,6 +1002,31 @@ private fun TopBar(
                                 fontWeight = FontWeight.SemiBold,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (isMainBot) {
+                                val (permIcon, permDescRes, permTint) = when (permissionMode) {
+                                    ChatPermissionMode.MANUAL -> Triple(
+                                        HugeIcons.SecurityLock,
+                                        R.string.permission_mode_manual,
+                                        MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    ChatPermissionMode.AUTO_REVIEW -> Triple(
+                                        HugeIcons.AiSecurity01,
+                                        R.string.permission_mode_auto_review,
+                                        MaterialTheme.colorScheme.primary,
+                                    )
+                                    ChatPermissionMode.FULL_ACCESS -> Triple(
+                                        HugeIcons.LockOpen,
+                                        R.string.permission_mode_full_access,
+                                        MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = permIcon,
+                                    contentDescription = stringResource(permDescRes),
+                                    tint = permTint,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                             if (!isMainBot && (isScratchpad || isTaskSession)) {
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
@@ -994,19 +1043,74 @@ private fun TopBar(
                                 }
                             }
                         }
-                        // UI-P2: Avoid duplicating the pending-approval entry between TopBar and
-                        // BotCompactTaskStrip — TopBar cleanly displays model/session status while
-                        // BotCompactTaskStrip acts as the single pending-task action bar.
+                        // Main Bot TopBar shows live Bot/Task activity status instead of repeating
+                        // the model name already shown in the bottom composer pill.
+                        val isBusy = isReplying || waitingTasksCount > 0
                         val statusText = when {
-                            isScratchpad -> model?.displayName ?: stringResource(R.string.bot_scratchpad_subtitle)
-                            else -> model?.displayName ?: stringResource(R.string.chat_bot_no_model_selected)
+                            isMainBot && awaitingCount > 0 ->
+                                stringResource(R.string.chat_topbar_status_awaiting, awaitingCount)
+                            isMainBot && waitingTasksCount > 0 ->
+                                stringResource(R.string.chat_topbar_status_waiting_tasks, waitingTasksCount)
+                            isMainBot && isReplying ->
+                                processingStatus?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.chat_topbar_status_replying)
+                            isMainBot && activeTaskCount == 1 ->
+                                stringResource(R.string.chat_topbar_status_single_task)
+                            isMainBot && activeTaskCount > 1 ->
+                                stringResource(R.string.chat_topbar_status_tasks_running, activeTaskCount)
+                            isMainBot ->
+                                stringResource(R.string.chat_topbar_status_idle)
+                            isScratchpad && isReplying ->
+                                processingStatus?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.chat_topbar_status_replying)
+                            isScratchpad ->
+                                stringResource(R.string.bot_scratchpad_subtitle)
+                            else ->
+                                model?.displayName ?: stringResource(R.string.chat_bot_no_model_selected)
                         }
-                        Text(
-                            text = statusText,
-                            overflow = TextOverflow.Ellipsis,
-                            maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall,
+                        val statusDotColor = when {
+                            isMainBot && awaitingCount > 0 -> MaterialTheme.colorScheme.tertiary
+                            isMainBot && (isBusy || activeTaskCount > 0) -> MaterialTheme.colorScheme.primary
+                            isMainBot -> MaterialTheme.colorScheme.outline
+                            else -> null
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (isMainBot && isBusy && awaitingCount == 0) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(9.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else if (statusDotColor != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor),
+                                )
+                            }
+                            Text(
+                                text = statusText,
+                                overflow = TextOverflow.Ellipsis,
+                                maxLines = 1,
+                                color = if (isMainBot && awaitingCount > 0) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                    if (isMainBot) {
+                        Icon(
+                            imageVector = HugeIcons.ArrowDown01,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -1018,20 +1122,11 @@ private fun TopBar(
                     Icon(HugeIcons.Robot01, contentDescription = stringResource(R.string.chat_bot_back_to_main))
                 }
             }
-            Box {
-                IconButton(onClick = onClickWorkspaceFiles) {
-                    Icon(
-                        imageVector = HugeIcons.Folder01,
-                        contentDescription = stringResource(R.string.chat_workspace_files_title),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 10.dp, end = 10.dp)
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (workspaceReady) Color(0xFF22C55E) else Color(0xFFF59E0B)),
+            // Global search promoted to Level 1 in TopBar (replaces noisy always-on workspace dot)
+            IconButton(onClick = { navController.navigate(Screen.MessageSearch) }) {
+                Icon(
+                    imageVector = HugeIcons.Search01,
+                    contentDescription = stringResource(R.string.chat_bot_menu_global_search),
                 )
             }
             Box {
@@ -1045,21 +1140,16 @@ private fun TopBar(
                     expanded = showOverflowMenu,
                     onDismissRequest = { showOverflowMenu = false },
                 ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                stringResource(
-                                    if (isMainBot) R.string.chat_bot_menu_context_notes
-                                    else R.string.chat_bot_menu_context_only
-                                )
-                            )
-                        },
-                        leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
-                        onClick = {
-                            showOverflowMenu = false
-                            onClickContextInspector()
-                        },
-                    )
+                    if (!isMainBot) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_bot_menu_context_only)) },
+                            leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
+                            onClick = {
+                                showOverflowMenu = false
+                                onClickContextInspector()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -1076,11 +1166,22 @@ private fun TopBar(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_bot_menu_global_search)) },
-                        leadingIcon = { Icon(HugeIcons.Search01, null, Modifier.size(18.dp)) },
+                        text = { Text(stringResource(R.string.chat_bot_menu_workspace)) },
+                        leadingIcon = { Icon(HugeIcons.Folder01, null, Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (workspaceReady) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.tertiary
+                                    ),
+                            )
+                        },
                         onClick = {
                             showOverflowMenu = false
-                            navController.navigate(Screen.MessageSearch)
+                            onClickWorkspaceFiles()
                         },
                     )
                     DropdownMenuItem(

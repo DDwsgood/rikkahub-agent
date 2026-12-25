@@ -1123,6 +1123,7 @@ class BotRefactorVerificationTest {
         override suspend fun listForTask(taskConversationId: String): List<TaskArtifactEntity> = emptyList()
         override fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>> = MutableStateFlow(emptyList())
         override fun observeRecentMeta(limit: Int): Flow<List<TaskArtifactMetaRow>> = MutableStateFlow(emptyList())
+        override fun observeCountsByTask(): Flow<List<me.rerere.rikkahub.data.db.dao.TaskArtifactCountRow>> = MutableStateFlow(emptyList())
         override suspend fun deleteForTask(taskConversationId: String) {}
     }
 

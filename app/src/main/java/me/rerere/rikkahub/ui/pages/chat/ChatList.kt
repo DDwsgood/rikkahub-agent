@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.chat
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.ArrowDownDouble
 import me.rerere.hugeicons.stroke.ArrowUpDouble
@@ -45,6 +46,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
@@ -60,6 +62,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,7 +105,11 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.pages.bot.formatDurationMs
+import org.koin.compose.koinInject
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.LocalChatListIsScrolling
 import me.rerere.rikkahub.ui.components.message.LocalStickyProcessCapsuleHost
@@ -149,6 +156,8 @@ fun ChatList(
     onRerunTool: (suspend (toolCallId: String) -> me.rerere.rikkahub.service.ChatService.RerunToolResult)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
+    onOpenTaskDetail: (Uuid) -> Unit = {},
+    onOpenActiveTasksSheet: () -> Unit = {},
 ) {
     AnimatedContent(
         targetState = previewMode,
@@ -193,6 +202,8 @@ fun ChatList(
                 onRerunTool = onRerunTool,
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
+                onOpenTaskDetail = onOpenTaskDetail,
+                onOpenActiveTasksSheet = onOpenActiveTasksSheet,
             )
         }
     }
@@ -225,6 +236,8 @@ private fun ChatListNormal(
     onRerunTool: (suspend (toolCallId: String) -> me.rerere.rikkahub.service.ChatService.RerunToolResult)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
+    onOpenTaskDetail: (Uuid) -> Unit = {},
+    onOpenActiveTasksSheet: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     var isRecentScroll by remember { mutableStateOf(false) }
@@ -469,50 +482,16 @@ private fun ChatListNormal(
             if (loading) {
                 item(LoadingIndicatorKey) {
                     if (waitingForTasks != null) {
-                        val waitCount = waitingForTasks.taskIds.size
-                        val titleSummary = waitingForTasks.taskTitles
-                            .filter { it.isNotBlank() }
-                            .take(3)
-                            .joinToString(" · ")
-                        val headerText = if (waitCount > 1) {
-                            "${stringResource(R.string.chat_waiting_for_tasks)} ($waitCount)"
-                        } else {
-                            stringResource(R.string.chat_waiting_for_tasks)
-                        }
-                        Surface(
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = HugeIcons.Clock02,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = headerText,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                    if (titleSummary.isNotEmpty()) {
-                                        Text(
-                                            text = titleSummary,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                        WaitingForTasksPill(
+                            waitingForTasks = waitingForTasks,
+                            onClick = {
+                                if (waitingForTasks.taskIds.size == 1) {
+                                    onOpenTaskDetail(waitingForTasks.taskIds.first())
+                                } else {
+                                    onOpenActiveTasksSheet()
                                 }
-                            }
-                        }
+                            },
+                        )
                     } else {
                         Row(
                             modifier = Modifier.padding(8.dp),
@@ -895,6 +874,90 @@ private fun ChatListPreview(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WaitingForTasksPill(
+    waitingForTasks: me.rerere.rikkahub.data.bot.WaitingTasksState,
+    onClick: () -> Unit,
+) {
+    val chatService = koinInject<ChatService>()
+    val primaryTaskId = waitingForTasks.taskIds.firstOrNull()
+    val liveStatus by remember(primaryTaskId) {
+        if (primaryTaskId != null) {
+            chatService.getProcessingStatusFlow(primaryTaskId)
+        } else {
+            kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        }
+    }.collectAsStateWithLifecycle()
+
+    var nowMs by remember(waitingForTasks.startedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(waitingForTasks.startedAtMs) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val elapsedMs = (nowMs - waitingForTasks.startedAtMs).coerceAtLeast(0L)
+    val waitCount = waitingForTasks.taskIds.size
+    val titleSummary = waitingForTasks.taskTitles
+        .filter { it.isNotBlank() }
+        .take(2)
+        .joinToString(" · ")
+    val headerText = if (waitCount > 1) {
+        "${stringResource(R.string.chat_waiting_for_tasks)} ($waitCount) · ${formatDurationMs(elapsedMs)}"
+    } else {
+        "${titleSummary.ifBlank { stringResource(R.string.chat_waiting_for_tasks) }} · ${formatDurationMs(elapsedMs)}"
+    }
+    val subtitleText = liveStatus?.takeIf { it.isNotBlank() }
+        ?: if (waitCount > 1 && titleSummary.isNotBlank()) titleSummary
+        else stringResource(R.string.task_waiting_tap_hint)
+
+    Surface(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp, horizontal = 2.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.82f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = headerText,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = HugeIcons.ArrowRight01,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
         }
     }
 }

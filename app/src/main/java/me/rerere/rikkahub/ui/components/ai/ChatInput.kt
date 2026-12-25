@@ -93,15 +93,12 @@ import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Fullscreen
-import me.rerere.hugeicons.stroke.AiSecurity01
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.FileUpload
 import me.rerere.hugeicons.stroke.Globe
 import me.rerere.hugeicons.stroke.ImageUpload
-import me.rerere.hugeicons.stroke.LockOpen
-import me.rerere.hugeicons.stroke.SecurityLock
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
@@ -346,7 +343,6 @@ internal fun ChatInput(
                             }
                         }
 
-                        PermissionModeSelector()
                         ComposerFanButton(
                             label = model?.displayName?.ifBlank { model.modelId }
                                 ?: stringResource(R.string.model_list_select_model),
@@ -474,113 +470,6 @@ private fun SendButton(
             contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
             tint = contentColor,
             modifier = Modifier.size(26.dp)
-        )
-    }
-}
-
-@Composable
-private fun PermissionModeSelector() {
-    val prefs: ToolApprovalPreferences = koinInject()
-    val mode by prefs.permissionModeFlow.collectAsState(initial = ChatPermissionMode.MANUAL)
-    val decisionModel by prefs.decisionModelFlow.collectAsState(initial = null)
-    val scope = rememberCoroutineScope()
-    val toaster = LocalToaster.current
-    val modelMissingMessage = stringResource(R.string.permission_mode_model_missing)
-    var expanded by remember { mutableStateOf(false) }
-    var confirmFullAccess by remember { mutableStateOf(false) }
-
-    fun selectMode(selected: ChatPermissionMode) {
-        expanded = false
-        if (selected == mode) return
-        if (selected == ChatPermissionMode.FULL_ACCESS) {
-            confirmFullAccess = true
-        } else {
-            scope.launch { prefs.setPermissionMode(selected) }
-            if (selected == ChatPermissionMode.AUTO_REVIEW && decisionModel == null) {
-                toaster.show(
-                    message = modelMissingMessage,
-                    type = ToastType.Normal,
-                )
-            }
-        }
-    }
-
-    Box {
-        IconButton(onClick = { expanded = true }) {
-            val scheme = MaterialTheme.colorScheme
-            val (icon, description, tint) = when (mode) {
-                ChatPermissionMode.MANUAL -> Triple(HugeIcons.SecurityLock, R.string.permission_mode_manual, scheme.onSurfaceVariant)
-                ChatPermissionMode.AUTO_REVIEW -> Triple(HugeIcons.AiSecurity01, R.string.permission_mode_auto_review, scheme.primary)
-                ChatPermissionMode.FULL_ACCESS -> Triple(HugeIcons.LockOpen, R.string.permission_mode_full_access, scheme.error)
-            }
-            Icon(icon, stringResource(description), Modifier.size(22.dp), tint = tint)
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            ChatPermissionMode.entries.forEach { option ->
-                val isSelected = option == mode
-                DropdownMenuItem(
-                    text = {
-                        Column {
-                            Text(
-                                text = stringResource(
-                                    when (option) {
-                                        ChatPermissionMode.MANUAL -> R.string.permission_mode_manual
-                                        ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review
-                                        ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access
-                                    }
-                                ),
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Unspecified,
-                            )
-                            Text(
-                                text = stringResource(
-                                    when (option) {
-                                        ChatPermissionMode.MANUAL -> R.string.permission_mode_manual_desc
-                                        ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review_desc
-                                        ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access_desc
-                                    }
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    },
-                    trailingIcon = if (isSelected) {
-                        {
-                            Icon(
-                                imageVector = HugeIcons.CheckmarkCircle02,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    } else null,
-                    onClick = { selectMode(option) },
-                )
-            }
-        }
-    }
-
-    if (confirmFullAccess) {
-        AlertDialog(
-            onDismissRequest = { confirmFullAccess = false },
-            title = { Text(stringResource(R.string.setting_page_tool_approvals_yolo_dialog_title)) },
-            text = { Text(stringResource(R.string.setting_page_tool_approvals_yolo_dialog_body)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmFullAccess = false
-                    scope.launch { prefs.setPermissionMode(ChatPermissionMode.FULL_ACCESS) }
-                }) {
-                    Text(
-                        stringResource(R.string.setting_page_tool_approvals_yolo_dialog_confirm),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmFullAccess = false }) {
-                    Text(stringResource(R.string.setting_page_tool_approvals_yolo_dialog_cancel))
-                }
-            },
         )
     }
 }

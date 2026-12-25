@@ -1,7 +1,10 @@
 package me.rerere.rikkahub.ui.pages.setting.bot
 
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -70,7 +73,10 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 
 @Composable
-fun SettingBotMemoryPage(vm: SettingVM = koinViewModel()) {
+fun SettingBotMemoryPage(
+    vm: SettingVM = koinViewModel(),
+    highlightMemoryId: Int? = null,
+) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val editor = rememberBotAssistantEditor()
     val bot = settings.mainBotAssistant()
@@ -102,6 +108,22 @@ fun SettingBotMemoryPage(vm: SettingVM = koinViewModel()) {
             )
     }
 
+    val listState = rememberLazyListState()
+    var hasScrolledHighlight by remember(highlightMemoryId) { mutableStateOf(false) }
+    LaunchedEffect(highlightMemoryId, sortedMemories) {
+        if (highlightMemoryId != null && !hasScrolledHighlight && sortedMemories.isNotEmpty()) {
+            val matchIdx = sortedMemories.indexOfFirst { it.id == highlightMemoryId }
+            if (matchIdx >= 0) {
+                // Account for static header items above the memory notes list.
+                val firstNoteIdx = listState.layoutInfo.totalItemsCount - sortedMemories.size
+                val targetIndex = (if (firstNoteIdx > 0) firstNoteIdx + matchIdx else matchIdx + 3)
+                    .coerceAtLeast(0)
+                listState.animateScrollToItem(targetIndex)
+                hasScrolledHighlight = true
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
@@ -115,6 +137,7 @@ fun SettingBotMemoryPage(vm: SettingVM = koinViewModel()) {
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .imePadding(),
@@ -289,6 +312,7 @@ fun SettingBotMemoryPage(vm: SettingVM = koinViewModel()) {
             items(sortedMemories, key = { "mem_${it.id}" }) { note ->
                 BotMemoryNoteRow(
                     memory = note,
+                    highlighted = highlightMemoryId != null && note.id == highlightMemoryId,
                     onEdit = { editingMemory = note },
                     onTogglePin = {
                         scope.launch {

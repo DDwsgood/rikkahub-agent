@@ -17,7 +17,9 @@ import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.PendingTaskEscalation
 import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.bot.TaskEscalationCoordinator
+import me.rerere.rikkahub.data.bot.TaskInteraction
 import me.rerere.rikkahub.data.bot.TaskPresentationMode
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.bot.TaskSessionEngine
@@ -72,6 +74,14 @@ class ChatDrawerVM(
     val scratchpads: StateFlow<List<TaskSession>> = taskSessionRepo.observeScratchpads(limit = 40)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val recentArtifacts: StateFlow<List<TaskArtifact>> = taskArtifactRepo.observeRecentMeta(limit = 80)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val artifactCountByTask: StateFlow<Map<Uuid, Int>> = taskArtifactRepo.observeCountsByTask()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val taskChanges: StateFlow<Long> = taskSessionEngine.taskChanges
+
     val pendingEscalations: StateFlow<Map<Uuid, PendingTaskEscalation>> =
         escalationCoordinator.pendingEscalations
 
@@ -93,12 +103,26 @@ class ChatDrawerVM(
     val permissionMode: StateFlow<ChatPermissionMode> = toolApprovalPrefs.permissionModeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatPermissionMode.AUTO_REVIEW)
 
+    fun isTaskSteerable(task: TaskSession): Boolean =
+        taskSessionEngine.interactionFor(task, hasMessages = true) == TaskInteraction.Steer
+
+    fun steerTask(
+        conversationId: Uuid,
+        message: String,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val sent = taskSessionEngine.steerTask(conversationId, message)
+            onComplete(sent)
+        }
+    }
+
     fun createScratchpad(
-        defaultTitle: String = "Temporary Chat",
         onCreated: (Uuid) -> Unit,
     ) {
         viewModelScope.launch {
-            // Single Bot: scratchpads always run on the pinned Main Bot row.
+            // Single Bot: scratchpads start with an empty title and derive it directly
+            // from the user's first message with zero LLM cost (see ChatService).
             val assistantId = DEFAULT_ASSISTANT_ID
             val newId = Uuid.random()
             val now = System.currentTimeMillis()
@@ -106,7 +130,7 @@ class ChatDrawerVM(
                 id = newId,
                 assistantId = assistantId,
                 newConversation = true,
-            ).copy(title = defaultTitle)
+            ).copy(title = "")
             conversationRepo.insertConversation(conv)
             taskSessionRepo.upsert(
                 TaskSession(
@@ -115,7 +139,7 @@ class ChatDrawerVM(
                     agentRunId = null,
                     sessionKind = SessionKind.SCRATCHPAD,
                     triggerSource = TaskTriggerSource.USER_DISPATCH,
-                    title = defaultTitle,
+                    title = "",
                     modelTier = ModelTier.BALANCED,
                     resolvedModelId = null,
                     grantedPacks = emptySet(),
@@ -148,6 +172,20 @@ class ChatDrawerVM(
         }
     }
 
+    fun clearCancelledTasks(tasks: List<TaskSession>) {
+        val targets = tasks.filter { it.status == TaskSessionStatus.CANCELLED }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            targets.forEach { task ->
+                taskSessionRepo.delete(task.conversationId)
+                taskArtifactRepo.deleteForTask(task.conversationId)
+                conversationRepo.getConversationById(task.conversationId)?.let {
+                    conversationRepo.deleteConversation(it)
+                }
+            }
+        }
+    }
+
     fun toggleScheduledJob(
         job: ScheduledJobEntity,
         enabled: Boolean,
@@ -172,6 +210,15 @@ class ChatDrawerVM(
 
     fun requestRenameConversation(conversation: Conversation) {
         _conversationToRename.value = conversation
+    }
+
+    fun requestRenameTaskSession(task: TaskSession) {
+        viewModelScope.launch {
+            val conv = conversationRepo.getConversationById(task.conversationId)
+                ?: Conversation.ofId(id = task.conversationId, assistantId = DEFAULT_ASSISTANT_ID)
+                    .copy(title = task.title)
+            _conversationToRename.value = conv
+        }
     }
 
     fun dismissRenameConversation() {

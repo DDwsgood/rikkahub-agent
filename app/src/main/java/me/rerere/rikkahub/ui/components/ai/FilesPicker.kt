@@ -225,35 +225,37 @@ internal fun FilesPicker(
             )
         }
 
-        // Compress History Button
-        ListItem(
-            leadingContent = {
-                Icon(
-                    imageVector = HugeIcons.Package01,
-                    contentDescription = stringResource(R.string.chat_page_compress_context),
-                )
-            },
-            headlineContent = {
-                Text(stringResource(R.string.chat_page_compress_context))
-            },
-            trailingContent = {
-                if (conversation.messageNodes.isNotEmpty()) {
-                    Text(
-                        text = stringResource(R.string.chat_page_message_count, conversation.messageNodes.size),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        // Compress History Button (Main Bot exposes this inside MainSessionInspectorSheet via TopBar)
+        if (!isMainBot) {
+            ListItem(
+                leadingContent = {
+                    Icon(
+                        imageVector = HugeIcons.Package01,
+                        contentDescription = stringResource(R.string.chat_page_compress_context),
                     )
-                }
-            },
-            colors = ListItemDefaults.colors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainer
-            ),
-            modifier = Modifier
-                .clip(MaterialTheme.shapes.large)
-                .clickable {
-                    onShowCompressDialogChange(true)
                 },
-        )
+                headlineContent = {
+                    Text(stringResource(R.string.chat_page_compress_context))
+                },
+                trailingContent = {
+                    if (conversation.messageNodes.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.chat_page_message_count, conversation.messageNodes.size),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                colors = ListItemDefaults.colors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                modifier = Modifier
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable {
+                        onShowCompressDialogChange(true)
+                    },
+            )
+        }
 
         // Workspace CWD
         val boundWorkspace = remember(workspaces, assistant.workspaceId) {

@@ -599,7 +599,11 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.TaskDetail> { key ->
-                                TaskSessionDetailPage(conversationId = Uuid.parse(key.conversationId))
+                                TaskSessionDetailPage(
+                                    conversationId = Uuid.parse(key.conversationId),
+                                    initialTab = key.initialTab,
+                                    targetNodeId = key.targetNodeId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                                )
                             }
 
                             entry<Screen.SettingBotProfile> {
@@ -608,6 +612,12 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingBotMemory> {
                                 me.rerere.rikkahub.ui.pages.setting.bot.SettingBotMemoryPage()
+                            }
+
+                            entry<Screen.SettingBotMemoryHighlight> { key ->
+                                me.rerere.rikkahub.ui.pages.setting.bot.SettingBotMemoryPage(
+                                    highlightMemoryId = key.memoryId,
+                                )
                             }
 
                             entry<Screen.SettingContextArchive> {
@@ -851,13 +861,20 @@ sealed interface Screen : NavKey {
     data object Stats : Screen
 
     @Serializable
-    data class TaskDetail(val conversationId: String) : Screen
+    data class TaskDetail(
+        val conversationId: String,
+        val initialTab: Int = 0,
+        val targetNodeId: String? = null,
+    ) : Screen
 
     @Serializable
     data object SettingBotProfile : Screen
 
     @Serializable
     data object SettingBotMemory : Screen
+
+    @Serializable
+    data class SettingBotMemoryHighlight(val memoryId: Int) : Screen
 
     @Serializable
     data object SettingContextArchive : Screen

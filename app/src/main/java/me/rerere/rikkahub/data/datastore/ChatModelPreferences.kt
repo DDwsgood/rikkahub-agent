@@ -7,12 +7,22 @@ import me.rerere.ai.provider.reasoningOptions
 import me.rerere.ai.provider.safeReasoning
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.bot.ModelTier
 import kotlin.uuid.Uuid
 
 internal fun Model.reasoningChoices(provider: ProviderSetting?) = reasoningOptions(provider)
 
 internal fun Settings.chatReasoning(model: Model): ReasoningLevel {
     val requested = modelReasoningLevels[model.id] ?: defaultChatReasoning
+    return model.safeReasoning(model.findProvider(providers), requested)
+}
+
+internal fun Settings.taskReasoning(model: Model, modelTier: ModelTier?): ReasoningLevel {
+    val requested = when (modelTier) {
+        ModelTier.DEEP -> if (deepModelId != null && model.id == deepModelId) deepModelReasoningLevel else null
+        ModelTier.FAST -> if (fastModelId != Uuid.NIL && model.id == fastModelId) fastModelReasoningLevel else null
+        else -> null
+    } ?: modelReasoningLevels[model.id] ?: defaultChatReasoning
     return model.safeReasoning(model.findProvider(providers), requested)
 }
 

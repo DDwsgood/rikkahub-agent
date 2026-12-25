@@ -97,6 +97,12 @@ private object DefaultToolUIRenderer : ToolUIRenderer {
 object ToolUIRegistry {
     private val renderers: Map<String, ToolUIRenderer> = listOf(
         ContextCompactionToolUI,
+        TaskDispatchToolUI,
+        TaskWaitToolUI,
+        TaskSteerToolUI,
+        TaskCancelToolUI,
+        TaskListToolUI,
+        TaskInspectToolUI,
         MemoryToolUI,
         SearchWebToolUI,
         ScrapeWebToolUI,

@@ -331,6 +331,7 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
                         modelLabels[id]?.let { put("deep_model_label", it) }
                     }
                     put("fast_model_reasoning_level", s.fastModelReasoningLevel.name)
+                    put("deep_model_reasoning_level", s.deepModelReasoningLevel.name)
                     put("image_generation_model_id", s.imageGenerationModelId.toString())
                     put("translate_model_id", s.translateModeId.toString())
                     put("translate_thinking_budget", s.translateThinkingBudget)
@@ -713,6 +714,11 @@ fun appConfigPatchTool(context: Context, settingsStore: SettingsStore): Tool = T
                 modelsObj["fast_model_reasoning_level"]?.jsonPrimitive?.contentOrNull?.uppercase()?.let { lv ->
                     runCatching { ReasoningLevel.valueOf(lv) }.getOrNull()?.let {
                         s = s.copy(fastModelReasoningLevel = it); changed.add("models.fast_model_reasoning_level=${it.name}")
+                    }
+                }
+                modelsObj["deep_model_reasoning_level"]?.jsonPrimitive?.contentOrNull?.uppercase()?.let { lv ->
+                    runCatching { ReasoningLevel.valueOf(lv) }.getOrNull()?.let {
+                        s = s.copy(deepModelReasoningLevel = it); changed.add("models.deep_model_reasoning_level=${it.name}")
                     }
                 }
                 modelsObj["active_assistant"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->

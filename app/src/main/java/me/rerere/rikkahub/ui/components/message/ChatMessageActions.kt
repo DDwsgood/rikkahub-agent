@@ -73,24 +73,16 @@ fun ColumnScope.ChatMessageActionButtons(
     onUpdate: (MessageNode) -> Unit,
     onRegenerate: () -> Unit,
     onOpenActionSheet: () -> Unit,
-    onTranslate: ((UIMessage, Locale) -> Unit)? = null,
-    onClearTranslation: (UIMessage) -> Unit = {},
+    onSelectAndCopy: () -> Unit = {},
+    isFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val settings = LocalSettings.current
-    var isPendingDelete by remember { mutableStateOf(false) }
-    var showTranslateDialog by remember { mutableStateOf(false) }
     var showRegenerateConfirm by remember { mutableStateOf(false) }
 
-    LaunchedEffect(isPendingDelete) {
-        if (isPendingDelete) {
-            delay(3000) // 3秒后自动取消
-            isPendingDelete = false
-        }
-    }
-
     FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         val actionIconColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -101,10 +93,43 @@ fun ColumnScope.ChatMessageActionButtons(
             modifier = Modifier
                 .clip(CircleShape)
                 .clickable { context.copyMessageToClipboard(message) }
-                .padding(8.dp)
-                .size(16.dp),
+                .padding(10.dp)
+                .size(17.dp),
             tint = actionIconColor
         )
+
+        // Promoted from secondary sheet: Select & Copy
+        Icon(
+            imageVector = HugeIcons.TextSelection,
+            contentDescription = stringResource(R.string.select_and_copy),
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable { onSelectAndCopy() }
+                .padding(10.dp)
+                .size(17.dp),
+            tint = actionIconColor
+        )
+
+        // Promoted from secondary sheet: Toggle Favorite
+        if (onToggleFavorite != null) {
+            Icon(
+                imageVector = HugeIcons.FavouriteCircle,
+                contentDescription = stringResource(
+                    if (isFavorite) R.string.chat_message_remove_favorite
+                    else R.string.chat_message_add_favorite
+                ),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = LocalIndication.current,
+                        onClick = onToggleFavorite,
+                    )
+                    .padding(10.dp)
+                    .size(17.dp),
+                tint = if (isFavorite) MaterialTheme.colorScheme.primary else actionIconColor
+            )
+        }
 
         Icon(
             imageVector = HugeIcons.Refresh03,
@@ -118,66 +143,10 @@ fun ColumnScope.ChatMessageActionButtons(
                         onRegenerate()
                     }
                 }
-                .padding(8.dp)
-                .size(16.dp),
+                .padding(10.dp)
+                .size(17.dp),
             tint = actionIconColor
         )
-
-        if (message.role == MessageRole.ASSISTANT) {
-            val tts = LocalTTSState.current
-            val settings = LocalSettings.current
-            val isSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
-            val isAvailable by tts.isAvailable.collectAsStateWithLifecycle()
-            Icon(
-                imageVector = if (isSpeaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
-                contentDescription = stringResource(R.string.tts),
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable(
-                        enabled = isAvailable,
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = LocalIndication.current,
-                        onClick = {
-                            if (!isSpeaking) {
-                                val text = message.toText()
-                                var textToSpeak = text
-                                if (settings.displaySetting.ttsOnlyReadQuoted) {
-                                    textToSpeak = textToSpeak.extractQuotedContentAsText() ?: textToSpeak
-                                }
-                                if (settings.displaySetting.ttsOnlyReadOutsideBrackets) {
-                                    textToSpeak = textToSpeak.removeBracketedContent() ?: textToSpeak
-                                }
-                                tts.speak(textToSpeak)
-                            } else {
-                                tts.stop()
-                            }
-                        }
-                    )
-                    .padding(8.dp)
-                    .size(16.dp),
-                tint = if (isAvailable) actionIconColor else actionIconColor.copy(alpha = 0.38f)
-            )
-
-            // Translation button
-            if (onTranslate != null) {
-                Icon(
-                    imageVector = HugeIcons.Translate,
-                    contentDescription = stringResource(R.string.translate),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = LocalIndication.current,
-                            onClick = {
-                                showTranslateDialog = true
-                            }
-                        )
-                        .padding(8.dp)
-                        .size(16.dp),
-                    tint = actionIconColor
-                )
-            }
-        }
 
         Icon(
             imageVector = HugeIcons.MoreVertical,
@@ -191,8 +160,8 @@ fun ColumnScope.ChatMessageActionButtons(
                         onOpenActionSheet()
                     }
                 )
-                .padding(8.dp)
-                .size(16.dp),
+                .padding(10.dp)
+                .size(17.dp),
             tint = actionIconColor
         )
 
@@ -209,23 +178,6 @@ fun ColumnScope.ChatMessageActionButtons(
                 maxLines = 1,
             )
         }
-    }
-
-    // Translation dialog
-    if (showTranslateDialog && onTranslate != null) {
-        LanguageSelectionDialog(
-            onLanguageSelected = { language ->
-                showTranslateDialog = false
-                onTranslate(message, language)
-            },
-            onClearTranslation = {
-                showTranslateDialog = false
-                onClearTranslation(message)
-            },
-            onDismissRequest = {
-                showTranslateDialog = false
-            },
-        )
     }
 
     // Regenerate confirmation dialog
@@ -251,12 +203,14 @@ fun ChatMessageActionsSheet(
     onEdit: () -> Unit,
     onShare: () -> Unit,
     onFork: () -> Unit,
-    onSelectAndCopy: () -> Unit,
-    isFavorite: Boolean = false,
-    onToggleFavorite: (() -> Unit)? = null,
+    onTranslate: ((UIMessage, Locale) -> Unit)? = null,
+    onClearTranslation: (UIMessage) -> Unit = {},
     onWebViewPreview: () -> Unit,
     onDismissRequest: () -> Unit
 ) {
+    val settings = LocalSettings.current
+    var showTranslateDialog by remember { mutableStateOf(false) }
+
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
@@ -268,30 +222,74 @@ fun ChatMessageActionsSheet(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Select and Copy
-            Card(
-                onClick = {
-                    onDismissRequest()
-                    onSelectAndCopy()
-                },
-                shape = MaterialTheme.shapes.medium
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .fillMaxWidth()
+            // Moved from Level 1: TTS Read Aloud (Assistant replies)
+            if (message.role == MessageRole.ASSISTANT) {
+                val tts = LocalTTSState.current
+                val isSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
+                val isAvailable by tts.isAvailable.collectAsStateWithLifecycle()
+                Card(
+                    onClick = {
+                        if (!isSpeaking) {
+                            val text = message.toText()
+                            var textToSpeak = text
+                            if (settings.displaySetting.ttsOnlyReadQuoted) {
+                                textToSpeak = textToSpeak.extractQuotedContentAsText() ?: textToSpeak
+                            }
+                            if (settings.displaySetting.ttsOnlyReadOutsideBrackets) {
+                                textToSpeak = textToSpeak.removeBracketedContent() ?: textToSpeak
+                            }
+                            tts.speak(textToSpeak)
+                        } else {
+                            tts.stop()
+                        }
+                        onDismissRequest()
+                    },
+                    enabled = isAvailable,
+                    shape = MaterialTheme.shapes.medium,
                 ) {
-                    Icon(
-                        imageVector = HugeIcons.TextSelection,
-                        contentDescription = null,
-                        modifier = Modifier.padding(4.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.select_and_copy),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier
+                            .padding(16.dp)
+                            .fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = if (isSpeaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
+                            contentDescription = null,
+                            modifier = Modifier.padding(4.dp)
+                        )
+                        Text(
+                            text = stringResource(if (isSpeaking) R.string.stop else R.string.tts),
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                }
+
+                // Moved from Level 1: Translate (Assistant replies)
+                if (onTranslate != null) {
+                    Card(
+                        onClick = { showTranslateDialog = true },
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier
+                                .padding(16.dp)
+                                .fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Translate,
+                                contentDescription = null,
+                                modifier = Modifier.padding(4.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.translate),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -408,37 +406,6 @@ fun ChatMessageActionsSheet(
                 }
             }
 
-            if (onToggleFavorite != null) {
-                Card(
-                    onClick = {
-                        onDismissRequest()
-                        onToggleFavorite()
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier
-                            .padding(16.dp)
-                            .fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.FavouriteCircle,
-                            contentDescription = null,
-                            modifier = Modifier.padding(4.dp)
-                        )
-                        Text(
-                            text = stringResource(
-                                if (isFavorite) R.string.chat_message_remove_favorite
-                                else R.string.chat_message_add_favorite
-                            ),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    }
-                }
-            }
-
             // Delete
             Card(
                 onClick = {
@@ -477,5 +444,23 @@ fun ChatMessageActionsSheet(
                 }
             }
         }
+    }
+
+    if (showTranslateDialog && onTranslate != null) {
+        LanguageSelectionDialog(
+            onLanguageSelected = { language ->
+                showTranslateDialog = false
+                onDismissRequest()
+                onTranslate(message, language)
+            },
+            onClearTranslation = {
+                showTranslateDialog = false
+                onDismissRequest()
+                onClearTranslation(message)
+            },
+            onDismissRequest = {
+                showTranslateDialog = false
+            },
+        )
     }
 }

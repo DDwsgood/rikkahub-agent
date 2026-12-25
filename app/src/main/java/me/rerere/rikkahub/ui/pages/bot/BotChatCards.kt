@@ -70,6 +70,7 @@ import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.BubbleChatQuestion
+import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.File02
@@ -124,6 +125,7 @@ fun BotCompactTaskStrip(
 ) {
     val taskSessionRepo = koinInject<TaskSessionRepository>()
     val escalationCoordinator = koinInject<TaskEscalationCoordinator>()
+    val chatService = koinInject<ChatService>()
 
     val activeTasks by taskSessionRepo.observeActiveTasks()
         .collectAsStateWithLifecycle(initialValue = emptyList())
@@ -139,6 +141,25 @@ fun BotCompactTaskStrip(
     }
     var showSheet by remember { mutableStateOf(false) }
 
+    // Keep a brief settled banner for 3.5s when the last active task transitions to terminal
+    // so the strip doesn't abruptly vanish while the user is reading.
+    var lastActiveTaskId by remember { mutableStateOf<Uuid?>(null) }
+    var recentlySettled by remember { mutableStateOf<TaskSession?>(null) }
+    LaunchedEffect(activeTasks, awaitingCount) {
+        if (activeTasks.isNotEmpty()) {
+            lastActiveTaskId = activeTasks.first().conversationId
+            recentlySettled = null
+        } else if (awaitingCount == 0 && lastActiveTaskId != null) {
+            val finished = runCatching { taskSessionRepo.getById(lastActiveTaskId!!) }.getOrNull()
+            lastActiveTaskId = null
+            if (finished != null && finished.status.isTerminal) {
+                recentlySettled = finished
+                delay(3_500L)
+                recentlySettled = null
+            }
+        }
+    }
+
     LaunchedEffect(externalExpandRequest) {
         if (externalExpandRequest) {
             if (activeTasks.isNotEmpty() || awaitingCount > 0) {
@@ -150,8 +171,83 @@ fun BotCompactTaskStrip(
 
     if (activeTasks.isEmpty() && awaitingCount == 0) {
         LaunchedEffect(Unit) { showSheet = false }
+        val settled = recentlySettled ?: return
+        val isFailed = settled.status == TaskSessionStatus.FAILED
+        val settledBg = if (isFailed) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+        }
+        val settledFg = if (isFailed) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        }
+        val settledTitle = settled.title.ifBlank { stringResource(R.string.bot_background_task) }
+        val settledText = when (settled.status) {
+            TaskSessionStatus.FAILED -> stringResource(R.string.bot_strip_recently_failed, settledTitle)
+            TaskSessionStatus.CANCELLED -> stringResource(R.string.bot_strip_recently_cancelled, settledTitle)
+            else -> stringResource(R.string.bot_strip_recently_succeeded, settledTitle)
+        }
+        Surface(
+            onClick = {
+                recentlySettled = null
+                onOpenTaskDetail(settled.conversationId)
+            },
+            shape = RoundedCornerShape(14.dp),
+            color = settledBg,
+            contentColor = settledFg,
+            tonalElevation = 1.dp,
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (isFailed) HugeIcons.Alert01 else HugeIcons.CheckmarkCircle02,
+                    contentDescription = null,
+                    tint = settledFg,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = settledText,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = stringResource(R.string.bot_strip_action_view),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = settledFg,
+                )
+                Icon(
+                    imageVector = HugeIcons.ArrowRight01,
+                    contentDescription = null,
+                    tint = settledFg,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
         return
     }
+
+    val singleRunningId = if (activeTasks.size == 1 && awaitingCount == 0) activeTasks.first().conversationId else null
+    val singleLiveStatus by remember(singleRunningId) {
+        if (singleRunningId != null) {
+            chatService.getProcessingStatusFlow(singleRunningId)
+        } else {
+            kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        }
+    }.collectAsStateWithLifecycle()
 
     val hasAwaiting = awaitingCount > 0
     val containerColor = if (hasAwaiting) {
@@ -165,16 +261,27 @@ fun BotCompactTaskStrip(
         MaterialTheme.colorScheme.onSecondaryContainer
     }
 
+    val singleAwaitingPrompt = remember(awaitingCount, liveEscalations, activeTasks) {
+        if (awaitingCount != 1) return@remember null
+        val esc = liveEscalations.values.firstOrNull()
+            ?: activeTasks.firstOrNull { it.status.isAwaiting }?.pendingEscalation
+        esc?.question?.takeIf { it.isNotBlank() }
+            ?: esc?.blockingReason?.takeIf { it.isNotBlank() }
+    }
+
     val summaryText = when {
         hasAwaiting && activeTasks.size > awaitingCount ->
             stringResource(R.string.bot_strip_awaiting_and_running, awaitingCount, activeTasks.size)
+        hasAwaiting && !singleAwaitingPrompt.isNullOrBlank() ->
+            singleAwaitingPrompt
         hasAwaiting ->
             stringResource(R.string.bot_strip_awaiting_only, awaitingCount)
-        activeTasks.size == 1 ->
-            stringResource(
-                R.string.bot_strip_single_running,
-                activeTasks.first().title.ifBlank { stringResource(R.string.bot_background_task) },
-            )
+        activeTasks.size == 1 -> {
+            val baseTitle = activeTasks.first().title.ifBlank { stringResource(R.string.bot_background_task) }
+            val live = singleLiveStatus?.takeIf { it.isNotBlank() }
+            if (live != null) "$baseTitle · $live"
+            else stringResource(R.string.bot_strip_single_running, baseTitle)
+        }
         else ->
             stringResource(R.string.bot_strip_multi_running, activeTasks.size)
     }
@@ -440,75 +547,42 @@ fun BotLiveTaskBanner(
             )
         }
 
+        // Vertical stack inside the modal sheet so parallel tasks are never hidden off-screen.
         AnimatedVisibility(visible = activeTasks.isNotEmpty()) {
-            if (activeTasks.size == 1) {
-                val task = activeTasks.first()
-                InlineTaskCard(
-                    task = task,
-                    onClick = {
-                        onNavigate()
-                        onOpenTaskDetail(task.conversationId)
-                    },
-                    onSteerClick = if (task.conversationId in steerableTaskIds) {
-                        { steerTarget = task }
-                    } else {
-                        null
-                    },
-                    onCancelClick = {
-                        scope.launch {
-                            val stopped = taskSessionEngine.cancelTask(task.conversationId)
-                            if (stopped) {
-                                toaster.show(
-                                    context.getString(R.string.bot_toast_task_stopped_named, task.title),
-                                    type = ToastType.Warning,
-                                )
-                            } else {
-                                toaster.show(
-                                    context.getString(R.string.bot_toast_task_cannot_stop),
-                                    type = ToastType.Warning,
-                                )
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(end = 4.dp),
-                ) {
-                    items(activeTasks, key = { it.conversationId.toString() }) { task ->
-                        InlineTaskCard(
-                            task = task,
-                            onClick = {
-                        onNavigate()
-                        onOpenTaskDetail(task.conversationId)
-                    },
-                            onSteerClick = if (task.conversationId in steerableTaskIds) {
-                                { steerTarget = task }
-                            } else {
-                                null
-                            },
-                            onCancelClick = {
-                                scope.launch {
-                                    val stopped = taskSessionEngine.cancelTask(task.conversationId)
-                                    if (stopped) {
-                                        toaster.show(
-                                            context.getString(R.string.bot_toast_task_stopped_named, task.title),
-                                            type = ToastType.Warning,
-                                        )
-                                    } else {
-                                        toaster.show(
-                                            context.getString(R.string.bot_toast_task_cannot_stop),
-                                            type = ToastType.Warning,
-                                        )
-                                    }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                activeTasks.forEach { task ->
+                    InlineTaskCard(
+                        task = task,
+                        onClick = {
+                            onNavigate()
+                            onOpenTaskDetail(task.conversationId)
+                        },
+                        onSteerClick = if (task.conversationId in steerableTaskIds) {
+                            { steerTarget = task }
+                        } else {
+                            null
+                        },
+                        onCancelClick = {
+                            scope.launch {
+                                val stopped = taskSessionEngine.cancelTask(task.conversationId)
+                                if (stopped) {
+                                    toaster.show(
+                                        context.getString(R.string.bot_toast_task_stopped_named, task.title),
+                                        type = ToastType.Warning,
+                                    )
+                                } else {
+                                    toaster.show(
+                                        context.getString(R.string.bot_toast_task_cannot_stop),
+                                        type = ToastType.Warning,
+                                    )
                                 }
-                            },
-                            modifier = Modifier.width(304.dp),
-                        )
-                    }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
@@ -943,6 +1017,15 @@ fun InlineTaskCard(
     onCancelClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val chatService = koinInject<ChatService>()
+    val liveStatus by remember(task.conversationId, task.status) {
+        if (task.status.isActive) {
+            chatService.getProcessingStatusFlow(task.conversationId)
+        } else {
+            kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        }
+    }.collectAsStateWithLifecycle()
+
     var nowMs by remember(task.conversationId) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(task.conversationId, task.status) {
         if (task.status.isActive) {
@@ -974,7 +1057,7 @@ fun InlineTaskCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1005,13 +1088,22 @@ fun InlineTaskCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                ModelTierBadge(tier = task.modelTier)
+            }
+
+            if (!liveStatus.isNullOrBlank() && task.status.isActive) {
+                Text(
+                    text = liveStatus.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val statusLabel = task.status.displayLabel()
                 val stepsText = if (task.maxTrips > 0) {
@@ -1031,7 +1123,7 @@ fun InlineTaskCard(
                         append(" · ")
                         append(formatDurationMs(durationMs))
                     },
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1040,19 +1132,19 @@ fun InlineTaskCard(
 
                 if (onSteerClick != null) {
                     Surface(
+                        onClick = onSteerClick,
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.clickable(onClick = onSteerClick),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.PencilEdit01,
                                 contentDescription = null,
-                                modifier = Modifier.size(12.dp),
+                                modifier = Modifier.size(13.dp),
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                             Text(
@@ -1068,13 +1160,13 @@ fun InlineTaskCard(
                 if (task.status.isActive && onCancelClick != null) {
                     IconButton(
                         onClick = onCancelClick,
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(44.dp),
                     ) {
                         Icon(
                             imageVector = HugeIcons.StopCircle,
                             contentDescription = stringResource(R.string.drawer_stop_task),
                             tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }

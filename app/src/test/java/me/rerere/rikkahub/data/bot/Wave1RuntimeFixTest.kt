@@ -1308,6 +1308,7 @@ class Wave1RuntimeFixTest {
         override fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>> =
             flow.map { list -> list.filter { it.taskConversationId == taskConversationId }.sortedBy { it.createdAtMs } }
         override fun observeRecentMeta(limit: Int): Flow<List<TaskArtifactMetaRow>> = MutableStateFlow<List<TaskArtifactMetaRow>>(emptyList())
+        override fun observeCountsByTask(): Flow<List<me.rerere.rikkahub.data.db.dao.TaskArtifactCountRow>> = MutableStateFlow(emptyList())
         override suspend fun deleteForTask(taskConversationId: String) {
             rows.entries.removeIf { it.value.taskConversationId == taskConversationId }
             publish()

@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
+import me.rerere.rikkahub.data.db.fts.MessageSearchScope
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.hooks.readStringPreference
@@ -27,11 +28,15 @@ import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import kotlin.uuid.Uuid
 
 private const val SORT_ORDER_PREF_KEY = "search_page_sort_order"
+private const val RECENT_QUERIES_PREF_KEY = "search_page_recent_queries"
+private const val MAX_RECENT_QUERIES = 8
+internal const val GLOBAL_SEARCH_RESULT_LIMIT = 80
 private const val TAG = "SearchVM"
 
 private data class SearchRequest(
     val query: String,
     val sort: MessageSearchSort,
+    val scope: MessageSearchScope,
     val debounce: Boolean,
 )
 
@@ -61,6 +66,10 @@ class SearchVM(
         }.getOrDefault(MessageSearchSort.RELEVANCE)
     )
         private set
+    var selectedScope by mutableStateOf(MessageSearchScope.ALL)
+        private set
+    var recentQueries by mutableStateOf(loadRecentQueries())
+        private set
     var results by mutableStateOf<List<MessageSearchResult>>(emptyList())
         private set
     var isLoading by mutableStateOf(false)
@@ -69,6 +78,9 @@ class SearchVM(
         private set
     var rebuildProgress by mutableStateOf(0 to 0)
         private set
+
+    val reachedLimit: Boolean
+        get() = results.size >= GLOBAL_SEARCH_RESULT_LIMIT
 
     init {
         viewModelScope.launch {
@@ -81,6 +93,21 @@ class SearchVM(
         requestSearch(debounce = true)
     }
 
+    fun clearQuery() {
+        searchQuery = ""
+        results = emptyList()
+        isLoading = false
+        requestSearch(debounce = false)
+    }
+
+    fun onScopeChange(scope: MessageSearchScope) {
+        if (selectedScope == scope) return
+        selectedScope = scope
+        if (searchQuery.isNotBlank()) {
+            requestSearch(debounce = false)
+        }
+    }
+
     fun onSortChange(sort: MessageSearchSort) {
         if (sortOrder == sort) return
         sortOrder = sort
@@ -88,15 +115,51 @@ class SearchVM(
         search()
     }
 
+    fun selectRecentQuery(query: String) {
+        searchQuery = query
+        recordRecentQuery(query)
+        requestSearch(debounce = false)
+    }
+
+    fun clearRecentQueries() {
+        recentQueries = emptyList()
+        context.writeStringPreference(RECENT_QUERIES_PREF_KEY, "")
+    }
+
+    fun recordCurrentQuery() {
+        recordRecentQuery(searchQuery)
+    }
+
     fun search() {
+        recordRecentQuery(searchQuery)
         requestSearch()
     }
+
+    private fun recordRecentQuery(raw: String) {
+        val cleaned = raw.trim().replace("\n", " ")
+        if (cleaned.length < 2) return
+        val updated = (listOf(cleaned) + recentQueries.filterNot { it.equals(cleaned, ignoreCase = true) })
+            .take(MAX_RECENT_QUERIES)
+        recentQueries = updated
+        context.writeStringPreference(RECENT_QUERIES_PREF_KEY, updated.joinToString("\n"))
+    }
+
+    private fun loadRecentQueries(): List<String> =
+        context.readStringPreference(RECENT_QUERIES_PREF_KEY, "")
+            .orEmpty()
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_RECENT_QUERIES)
+            .toList()
 
     private fun requestSearch(debounce: Boolean = false) {
         searchRequests.trySend(
             SearchRequest(
                 query = searchQuery,
                 sort = sortOrder,
+                scope = selectedScope,
                 debounce = debounce,
             )
         )
@@ -112,21 +175,30 @@ class SearchVM(
                 }
             } finally {
                 isRebuilding = false
+                if (searchQuery.isNotBlank()) {
+                    requestSearch(debounce = false)
+                }
             }
         }
     }
 
     private suspend fun performSearch(request: SearchRequest) {
-        results = emptyList()
         if (request.query.isBlank()) {
+            results = emptyList()
+            isLoading = false
             return
         }
         isLoading = true
         try {
-            if (request.debounce) delay(300L)
-            // Global search covers every Bot-visible conversation; scratchpads stay private and
-            // are filtered out inside MessageFtsManager.
-            results = conversationRepo.searchMessages(request.query, request.sort)
+            if (request.debounce) delay(280L)
+            // Global search covers Main Bot messages, task sessions/messages, artifacts, and memories.
+            // Scratchpads remain private and excluded in MessageFtsManager.
+            results = conversationRepo.searchMessagesScoped(
+                keyword = request.query,
+                sort = request.sort,
+                scope = request.scope,
+                limit = GLOBAL_SEARCH_RESULT_LIMIT,
+            )
         } finally {
             isLoading = false
         }

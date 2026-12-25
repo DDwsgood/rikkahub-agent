@@ -126,7 +126,7 @@ import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.chatReasoning
+import me.rerere.rikkahub.data.datastore.taskReasoning
 import me.rerere.rikkahub.data.datastore.rememberChatModel
 import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
@@ -1629,17 +1629,32 @@ class ChatService(
                     val processedContent = preprocessUserInputParts(content, assistant)
 
                     // 添加消息到列表
+                    val isScratchpad = runCatching {
+                        taskSessionRepository?.getById(conversationId)?.sessionKind == SessionKind.SCRATCHPAD
+                    }.getOrDefault(false)
+                    var derivedScratchpadTitle: String? = null
                     val withUser = mutexFor(conversationId).withLock {
                         val base = session.state.value
                         val userNode = UIMessage(
                             role = MessageRole.USER,
                             parts = processedContent,
                         ).toMessageNode().copy(id = assignedUserNodeId)
+                        val nextTitle = if (isScratchpad && isUnsetScratchpadTitle(base.title)) {
+                            scratchpadTitleFromParts(processedContent)?.also {
+                                derivedScratchpadTitle = it
+                            } ?: base.title
+                        } else {
+                            base.title
+                        }
                         val updated = base.copy(
+                            title = nextTitle,
                             messageNodes = base.messageNodes + userNode,
                         )
                         saveConversation(conversationId, updated)
                         updated
+                    }
+                    derivedScratchpadTitle?.let { title ->
+                        runCatching { taskSessionRepository?.updateTitle(conversationId, title) }
                     }
                     val existingAssistantIds = withUser.currentMessages
                         .filter { it.role == MessageRole.ASSISTANT }
@@ -2994,7 +3009,13 @@ class ChatService(
             ?: throw IllegalStateException(
                 "No chat model selected. Pick one in Settings → Default models, or send /model in Telegram."
             )
-        val assistant = selectedAssistant.copy(reasoningLevel = settings.chatReasoning(model))
+        val sessionRow = taskSessionRepository?.getById(conversationId)
+        val effectiveTaskTier = sessionRow
+            ?.takeIf { it.sessionKind == SessionKind.TASK }
+            ?.modelTier
+        val assistant = selectedAssistant.copy(
+            reasoningLevel = settings.taskReasoning(model, effectiveTaskTier),
+        )
         // Defence against an upstream-Settings bug where disabling all providers can leave
         // the assistant's chatModelId pointing at a model whose provider has enabled=false:
         // the model lookup walks every provider regardless of state, so without this gate
@@ -3120,7 +3141,6 @@ class ChatService(
                 }
             }
 
-            val sessionRow = taskSessionRepository?.getById(conversationId)
             val sessionToolPolicy = resolveSessionToolPolicy(
                 conversationId = conversationId,
                 row = sessionRow,
@@ -4512,6 +4532,23 @@ class ChatService(
         conversation: Conversation,
         force: Boolean = false
     ) = withContext(Dispatchers.IO) {
+        val isScratchpad = runCatching {
+            taskSessionRepository?.getById(conversationId)?.sessionKind == SessionKind.SCRATCHPAD
+        }.getOrDefault(false)
+        if (isScratchpad && !force) {
+            // Scratchpads derive their title directly from the user's first message with zero LLM cost.
+            if (isUnsetScratchpadTitle(conversation.title)) {
+                val firstUserParts = conversation.currentMessages
+                    .firstOrNull { it.role == MessageRole.USER }
+                    ?.parts
+                    .orEmpty()
+                val derived = scratchpadTitleFromParts(firstUserParts)
+                if (!derived.isNullOrBlank()) {
+                    renameConversation(conversationId, derived)
+                }
+            }
+            return@withContext
+        }
         val shouldGenerate = when {
             force -> true
             conversation.title.isBlank() -> true

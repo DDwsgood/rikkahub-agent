@@ -50,6 +50,18 @@ class TaskArtifactRepository(
     fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifact>> =
         dao.observeRecentMeta(limit).map { list -> list.map { it.toModel() } }
 
+    /** Reactive map of artifact counts keyed by task conversation ID. */
+    fun observeCountsByTask(): Flow<Map<Uuid, Int>> =
+        dao.observeCountsByTask().map { rows ->
+            buildMap(rows.size) {
+                rows.forEach { row ->
+                    runCatching { Uuid.parse(row.taskConversationId) }.getOrNull()?.let { id ->
+                        put(id, row.count)
+                    }
+                }
+            }
+        }
+
     /** Deletes only the artifact rows (safe inside an enclosing Room transaction). */
     suspend fun deleteRowsForTask(taskConversationId: Uuid) {
         dao.deleteForTask(taskConversationId.toString())

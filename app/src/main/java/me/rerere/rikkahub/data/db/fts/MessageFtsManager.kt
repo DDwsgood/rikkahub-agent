@@ -38,6 +38,22 @@ enum class MessageSearchSource(val wire: String) {
     }
 }
 
+enum class MessageSearchScope(val wire: String) {
+    ALL("all"),
+    MAIN_CHAT("main_chat"),
+    TASKS("tasks"),
+    ARTIFACTS("artifacts"),
+    MEMORIES("memories");
+
+    companion object {
+        fun fromWire(value: String?): MessageSearchScope =
+            entries.firstOrNull { it.wire == value } ?: ALL
+    }
+}
+
+internal const val FTS_HIGHLIGHT_START = "\u0001"
+internal const val FTS_HIGHLIGHT_END = "\u0002"
+
 enum class MessageSearchSort(val orderBy: String) {
     RELEVANCE("message_fts.rank, message_fts.update_at DESC"),
     NEWEST_FIRST("message_fts.update_at DESC, message_fts.rank"),
@@ -231,6 +247,22 @@ class MessageFtsManager(private val database: AppDatabase) {
         db.execSQL("DELETE FROM memory_fts")
     }
 
+    /**
+     * Indexes task sessions & artifacts that do not own a ConversationEntity row
+     * (e.g. direct-mode scheduled tasks), so full index rebuilds never drop them.
+     */
+    suspend fun syncOrphanTaskSessions(indexedConversationIds: Set<String>) = withContext(Dispatchers.IO) {
+        val tasks = runCatching { database.taskSessionDao().listTasks(limit = 500) }.getOrDefault(emptyList())
+        tasks.forEach { task ->
+            if (task.conversationId in indexedConversationIds) return@forEach
+            if (task.sessionKind == SessionKind.SCRATCHPAD.wire) return@forEach
+            deleteTaskSessionRow(task.conversationId)
+            deleteArtifactRows(task.conversationId)
+            insertTaskSessionRow(task.conversationId, task)
+            insertArtifactRows(task.conversationId)
+        }
+    }
+
     suspend fun search(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
@@ -241,6 +273,53 @@ class MessageFtsManager(private val database: AppDatabase) {
         val memoryOwnerFilter = buildMemoryOwnerFilter(assistantId)
         val sql = buildSearchQuerySql(sort, assistantFilter, memoryOwnerFilter)
         val params = buildSearchQueryParams(keyword, assistantId)
+        val cursor = db.query(sql, params)
+        cursor.use {
+            while (it.moveToNext()) {
+                results.add(
+                    MessageSearchResult(
+                        nodeId = it.getString(0),
+                        messageId = it.getString(1),
+                        conversationId = it.getString(2),
+                        title = it.getString(3),
+                        updateAt = Instant.ofEpochMilli(it.getLong(4)),
+                        snippet = it.getString(5),
+                        source = MessageSearchSource.fromWire(it.getString(6)),
+                    )
+                )
+            }
+        }
+        results
+    }
+
+    /**
+     * Scoped global search covering Main Bot messages, task sessions/messages (including
+     * direct-mode scheduled tasks without a ConversationEntity row), task artifacts, and
+     * long-term memory notes. Uses control-char snippet markers ([FTS_HIGHLIGHT_START] /
+     * [FTS_HIGHLIGHT_END]) so literal `[...]` brackets in code/markdown are never mis-highlighted.
+     */
+    suspend fun searchScoped(
+        keyword: String,
+        sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
+        scope: MessageSearchScope = MessageSearchScope.ALL,
+        limit: Int = 80,
+        assistantId: String? = null,
+    ): List<MessageSearchResult> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<MessageSearchResult>()
+        val assistantFilter = buildAssistantFilter(assistantId)
+        val memoryOwnerFilter = buildMemoryOwnerFilter(assistantId)
+        val sql = buildScopedSearchQuerySql(
+            sort = sort,
+            scope = scope,
+            limit = limit,
+            assistantFilter = assistantFilter,
+            memoryOwnerFilter = memoryOwnerFilter,
+        )
+        val params = buildScopedSearchQueryParams(
+            keyword = keyword,
+            scope = scope,
+            assistantId = assistantId,
+        )
         val cursor = db.query(sql, params)
         cursor.use {
             while (it.moveToNext()) {
@@ -405,6 +484,103 @@ class MessageFtsManager(private val database: AppDatabase) {
             ORDER BY ${sort.orderBy}
             LIMIT 50
         """.trimIndent()
+
+        internal fun buildScopedSearchQueryParams(
+            keyword: String,
+            scope: MessageSearchScope,
+            assistantId: String? = null,
+        ): Array<String> = buildList {
+            if (scope != MessageSearchScope.MEMORIES) {
+                add(keyword)
+                if (scope == MessageSearchScope.MAIN_CHAT) {
+                    add(MAIN_BOT_CONVERSATION_ID.toString())
+                }
+                if (assistantId != null) add(assistantId)
+            }
+            if (scope == MessageSearchScope.ALL || scope == MessageSearchScope.MEMORIES) {
+                add(MAIN_BOT_CONVERSATION_ID.toString())
+                add(MAIN_BOT_CONVERSATION_ID.toString())
+                add(keyword)
+                if (assistantId != null) add(assistantId)
+            }
+        }.toTypedArray()
+
+        internal fun buildScopedSearchQuerySql(
+            sort: MessageSearchSort,
+            scope: MessageSearchScope,
+            limit: Int = 80,
+            assistantFilter: String = "",
+            memoryOwnerFilter: String = "",
+        ): String {
+            val safeLimit = limit.coerceIn(1, 200)
+            val branches = mutableListOf<String>()
+            if (scope != MessageSearchScope.MEMORIES) {
+                val scopeClause = when (scope) {
+                    MessageSearchScope.ALL -> ""
+                    MessageSearchScope.MAIN_CHAT ->
+                        "AND message_fts.conversation_id = ? " +
+                            "AND message_fts.message_id != 'task_session' " +
+                            "AND message_fts.message_id NOT LIKE 'artifact:%'"
+                    MessageSearchScope.TASKS ->
+                        "AND ts_meta.session_kind = 'task' " +
+                            "AND message_fts.message_id NOT LIKE 'artifact:%'"
+                    MessageSearchScope.ARTIFACTS ->
+                        "AND message_fts.message_id LIKE 'artifact:%'"
+                    MessageSearchScope.MEMORIES -> ""
+                }
+                branches += """
+                    SELECT message_fts.node_id AS node_id,
+                           message_fts.message_id AS message_id,
+                           message_fts.conversation_id AS conversation_id,
+                           CASE
+                               WHEN message_fts.message_id LIKE 'artifact:%' THEN message_fts.title
+                               ELSE COALESCE(NULLIF(c.title, ''), NULLIF(ts_meta.title, ''), message_fts.title)
+                           END AS title,
+                           message_fts.update_at AS update_at,
+                           simple_snippet(message_fts, 0, char(1), char(2), '...', 30) AS snippet,
+                           message_fts.rank AS rank,
+                           CASE
+                               WHEN message_fts.message_id = 'task_session'
+                                    AND ts_meta.session_kind = 'task' THEN 'task'
+                               WHEN message_fts.message_id LIKE 'artifact:%' THEN 'artifact'
+                               ELSE 'message'
+                           END AS source
+                    FROM message_fts
+                    LEFT JOIN ConversationEntity AS c ON c.id = message_fts.conversation_id
+                    LEFT JOIN task_sessions AS ts_meta ON ts_meta.conversation_id = message_fts.conversation_id
+                    WHERE message_fts.text MATCH jieba_query(?)
+                      AND (c.id IS NOT NULL OR ts_meta.session_kind = 'task')
+                      AND COALESCE(ts_meta.session_kind, '') != 'scratchpad'
+                      $scopeClause
+                    $assistantFilter
+                """.trimIndent()
+            }
+            if (scope == MessageSearchScope.ALL || scope == MessageSearchScope.MEMORIES) {
+                branches += """
+                    SELECT ? AS node_id,
+                           'memory:' || CAST(m.id AS TEXT) AS message_id,
+                           ? AS conversation_id,
+                           m.category AS title,
+                           memory_fts.update_at AS update_at,
+                           simple_snippet(memory_fts, 0, char(1), char(2), '...', 30) AS snippet,
+                           memory_fts.rank AS rank,
+                           'memory' AS source
+                    FROM memory_fts
+                    INNER JOIN memoryentity m ON m.id = CAST(memory_fts.memory_id AS INTEGER)
+                    WHERE memory_fts.text MATCH jieba_query(?)
+                    $memoryOwnerFilter
+                """.trimIndent()
+            }
+            return """
+                SELECT message_fts.node_id, message_fts.message_id, message_fts.conversation_id,
+                       message_fts.title, message_fts.update_at, message_fts.snippet, message_fts.source
+                FROM (
+                    ${branches.joinToString("\nUNION ALL\n")}
+                ) AS message_fts
+                ORDER BY ${sort.orderBy}
+                LIMIT $safeLimit
+            """.trimIndent()
+        }
 
         /** Only the active select_index variant belongs to the conversation; fall back to 0. */
         internal fun selectMessageForFts(node: MessageNode): UIMessage? {

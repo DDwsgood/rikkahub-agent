@@ -80,9 +80,11 @@ import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
+import me.rerere.hugeicons.stroke.Clock02
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
@@ -245,12 +247,19 @@ fun ChatMessage(
     val navController = LocalNavController.current
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
+    val isTaskEventMessage = remember(message.role, message.parts) {
+        isBackgroundTaskEventMessage(message)
+    }
     Column(
         modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
+        horizontalAlignment = if (message.role == MessageRole.USER && !isTaskEventMessage) {
+            Alignment.End
+        } else {
+            Alignment.Start
+        },
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (!message.parts.isEmptyUIMessage()) {
+        if (!message.parts.isEmptyUIMessage() && !isTaskEventMessage) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth(),
@@ -300,7 +309,7 @@ fun ChatMessage(
             }
         }
 
-        val showActions = showActionButtons && if (lastMessage) {
+        val showActions = showActionButtons && !isTaskEventMessage && if (lastMessage) {
             !loading
         } else {
             message.parts.isEmptyUIMessage().not()
@@ -315,8 +324,11 @@ fun ChatMessage(
                 onOpenActionSheet = {
                     showActionsSheet = true
                 },
-                onTranslate = onTranslate,
-                onClearTranslation = onClearTranslation
+                onSelectAndCopy = {
+                    showSelectCopySheet = true
+                },
+                isFavorite = isFavorite,
+                onToggleFavorite = onToggleFavorite,
             )
         }
 
@@ -338,11 +350,8 @@ fun ChatMessage(
             onShare = onShare,
             onFork = onFork,
             model = model,
-            onSelectAndCopy = {
-                showSelectCopySheet = true
-            },
-            isFavorite = isFavorite,
-            onToggleFavorite = onToggleFavorite,
+            onTranslate = onTranslate,
+            onClearTranslation = onClearTranslation,
             onWebViewPreview = {
                 val textContent = message.parts
                     .filterIsInstance<UIMessagePart.Text>()
@@ -715,10 +724,7 @@ private fun RenderMessagePartBlocks(
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
                                 val trimmedText = part.text.trimStart()
-                                val isBackgroundTaskEvent =
-                                    trimmedText.startsWith("[Task Completed]") ||
-                                        trimmedText.startsWith("[系统事件 · 子任务请求澄清]")
-                                if (isBackgroundTaskEvent) {
+                                if (isBackgroundTaskEventText(trimmedText)) {
                                     CollapsibleTaskEventCard(rawText = trimmedText)
                                 } else {
                                     Surface(
@@ -953,63 +959,146 @@ private fun RenderMessagePartBlocks(
     }
 }
 
+internal fun isBackgroundTaskEventText(text: String): Boolean {
+    val trimmed = text.trimStart()
+    return trimmed.startsWith("[Task Completed]") ||
+        trimmed.startsWith("[系统事件 ·") ||
+        trimmed.startsWith("[系统事件]") ||
+        trimmed.startsWith("[定时任务简报]") ||
+        trimmed.startsWith("[定时任务失败]")
+}
+
+private fun isBackgroundTaskEventMessage(message: UIMessage): Boolean {
+    if (message.role != MessageRole.USER) return false
+    val firstText = message.parts.filterIsInstance<UIMessagePart.Text>()
+        .firstOrNull { it.text.isNotBlank() }
+        ?.text
+        ?: return false
+    return isBackgroundTaskEventText(firstText)
+}
+
+internal fun extractTaskEventId(rawText: String): Uuid? {
+    val lines = rawText.lines()
+    lines.firstOrNull { it.startsWith("task_id:") }
+        ?.removePrefix("task_id:")
+        ?.trim()
+        ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        ?.let { return it }
+    val regex = Regex("""[（(]ID:\s*([0-9a-fA-F-]{36})[）)]""")
+    val match = regex.find(rawText)?.groupValues?.getOrNull(1)
+    return match?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+}
+
 @Composable
 private fun CollapsibleTaskEventCard(rawText: String) {
-    var expanded by remember { mutableStateOf(false) }
+    val navController = LocalNavController.current
+    var expanded by remember(rawText) { mutableStateOf(false) }
+    var showRaw by remember(rawText) { mutableStateOf(false) }
     val lines = remember(rawText) { rawText.lines() }
     val isClarification = rawText.startsWith("[系统事件 · 子任务请求澄清]")
+    val isCapability = rawText.startsWith("[系统事件 · 子任务申请能力授权]")
+    val isCronBrief = rawText.startsWith("[定时任务简报]")
+    val isCronFail = rawText.startsWith("[定时任务失败]")
+    val taskId = remember(rawText) { extractTaskEventId(rawText) }
+
     val clarificationFallback = stringResource(R.string.task_event_clarification_fallback)
     val reportFallback = stringResource(R.string.task_event_report_fallback)
-    val title = remember(lines, isClarification, clarificationFallback, reportFallback) {
-        if (isClarification) {
-            lines.firstOrNull { it.startsWith("任务：") }?.removePrefix("任务：")?.substringBefore("（ID:")?.trim()
-                ?: clarificationFallback
-        } else {
-            lines.firstOrNull { it.startsWith("title:") }?.removePrefix("title:")?.trim()
-                ?: reportFallback
+    val title = remember(lines, isClarification, isCapability, isCronBrief, isCronFail, clarificationFallback, reportFallback) {
+        when {
+            isClarification || isCapability ->
+                lines.firstOrNull { it.startsWith("任务：") }
+                    ?.removePrefix("任务：")
+                    ?.substringBefore("（ID:")
+                    ?.trim()
+                    .orEmpty()
+                    .ifBlank { clarificationFallback }
+            isCronBrief ->
+                lines.firstOrNull().orEmpty().removePrefix("[定时任务简报]").trim().ifBlank { reportFallback }
+            isCronFail ->
+                lines.firstOrNull().orEmpty().removePrefix("[定时任务失败]").trim().ifBlank { reportFallback }
+            else ->
+                lines.firstOrNull { it.startsWith("title:") }?.removePrefix("title:")?.trim()
+                    ?.ifBlank { null }
+                    ?: reportFallback
         }
     }
-    val statusWire = remember(lines) {
-        lines.firstOrNull { it.startsWith("status:") }?.removePrefix("status:")?.trim().orEmpty()
+    val statusWire = remember(lines, isCronFail) {
+        if (isCronFail) "failed"
+        else lines.firstOrNull { it.startsWith("status:") }?.removePrefix("status:")?.trim().orEmpty()
     }
-    val summaryPreview = remember(rawText, lines, isClarification) {
-        if (isClarification) {
-            lines.firstOrNull { it.startsWith("问题：") }?.removePrefix("问题：")?.trim().orEmpty()
-        } else {
-            val summaryIdx = lines.indexOfFirst { it.trim() == "summary:" }
-            if (summaryIdx >= 0) {
-                lines.drop(summaryIdx + 1)
-                    .takeWhile {
-                        !it.startsWith("artifacts (") && !it.startsWith("suggested_memories (")
-                    }
-                    .joinToString("\n")
-                    .trim()
-            } else {
-                ""
+    val summaryPreview = remember(rawText, lines, isClarification, isCapability, isCronBrief, isCronFail) {
+        when {
+            isClarification ->
+                lines.firstOrNull { it.startsWith("问题：") }?.removePrefix("问题：")?.trim().orEmpty()
+            isCapability -> {
+                val pack = lines.firstOrNull { it.startsWith("申请能力包：") }?.removePrefix("申请能力包：")?.trim().orEmpty()
+                val reason = lines.firstOrNull { it.startsWith("原因：") }?.removePrefix("原因：")?.trim().orEmpty()
+                listOf(pack, reason).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            isCronBrief || isCronFail ->
+                lines.drop(1).joinToString("\n").trim()
+            else -> {
+                val summaryIdx = lines.indexOfFirst { it.trim() == "summary:" }
+                if (summaryIdx >= 0) {
+                    lines.drop(summaryIdx + 1)
+                        .takeWhile {
+                            !it.startsWith("artifacts (") && !it.startsWith("suggested_memories (")
+                        }
+                        .joinToString("\n")
+                        .trim()
+                } else {
+                    ""
+                }
             }
         }
     }
+    val isFailed = statusWire.equals("failed", ignoreCase = true) || isCronFail
+    val isCancelled = statusWire.equals("cancelled", ignoreCase = true)
+    val isPending = isClarification || isCapability
     val statusBadge = when {
-        isClarification -> stringResource(R.string.bot_task_status_pending)
-        statusWire.equals("failed", ignoreCase = true) -> stringResource(R.string.bot_task_status_failed_short)
-        statusWire.equals("cancelled", ignoreCase = true) -> stringResource(R.string.bot_task_status_cancelled_alt)
+        isPending -> stringResource(R.string.bot_task_status_pending)
+        isFailed -> stringResource(R.string.bot_task_status_failed_short)
+        isCancelled -> stringResource(R.string.bot_task_status_cancelled_alt)
         else -> stringResource(R.string.bot_task_status_succeeded)
     }
+    val headerLabel = when {
+        isClarification -> stringResource(R.string.task_event_title_question, title)
+        isCapability -> stringResource(R.string.task_event_title_capability, title)
+        isCronBrief -> stringResource(R.string.task_event_title_cron_brief, title)
+        isCronFail -> stringResource(R.string.task_event_title_cron_fail, title)
+        else -> stringResource(R.string.task_event_title_report, title)
+    }
+    val leadingIcon = when {
+        isFailed || isPending -> HugeIcons.Alert01
+        isCronBrief -> HugeIcons.Clock02
+        else -> HugeIcons.CheckmarkCircle02
+    }
+    val leadingTint = when {
+        isFailed -> MaterialTheme.colorScheme.error
+        isPending -> MaterialTheme.colorScheme.tertiary
+        isCancelled -> MaterialTheme.colorScheme.outline
+        else -> MaterialTheme.colorScheme.primary
+    }
 
+    // Compact single-line system event strip by default to avoid duplicating Main Bot's reply.
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .animateContentSize(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = androidx.compose.foundation.BorderStroke(
             1.dp,
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+            if (isFailed) {
+                MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            },
         ),
         onClick = { expanded = !expanded },
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
@@ -1017,12 +1106,14 @@ private fun CollapsibleTaskEventCard(rawText: String) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = leadingTint,
+                    modifier = Modifier.size(16.dp),
+                )
                 Text(
-                    text = if (isClarification) {
-                        stringResource(R.string.task_event_title_question, title)
-                    } else {
-                        stringResource(R.string.task_event_title_report, title)
-                    },
+                    text = headerLabel,
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -1031,46 +1122,73 @@ private fun CollapsibleTaskEventCard(rawText: String) {
                 )
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (statusWire.equals("failed", ignoreCase = true)) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
+                    color = when {
+                        isFailed -> MaterialTheme.colorScheme.errorContainer
+                        isPending -> MaterialTheme.colorScheme.tertiaryContainer
+                        else -> MaterialTheme.colorScheme.secondaryContainer
                     },
                 ) {
                     Text(
                         text = statusBadge,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (statusWire.equals("failed", ignoreCase = true)) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
+                        color = when {
+                            isFailed -> MaterialTheme.colorScheme.onErrorContainer
+                            isPending -> MaterialTheme.colorScheme.onTertiaryContainer
+                            else -> MaterialTheme.colorScheme.onSecondaryContainer
                         },
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
+                if (taskId != null) {
+                    Surface(
+                        onClick = { navController.navigate(Screen.TaskDetail(taskId.toString())) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.task_event_view_detail),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Icon(
+                                imageVector = HugeIcons.ArrowRight01,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
             }
-            if (summaryPreview.isNotBlank()) {
-                Text(
-                    text = summaryPreview,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = if (expanded) Int.MAX_VALUE else 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = stringResource(
-                    if (expanded) R.string.task_event_collapse_details else R.string.task_event_expand_details
-                ),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
+
             if (expanded) {
+                if (summaryPreview.isNotBlank()) {
+                    Text(
+                        text = summaryPreview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Text(
-                    text = rawText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = stringResource(
+                        if (showRaw) R.string.task_event_collapse_raw else R.string.task_event_expand_raw
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable { showRaw = !showRaw },
                 )
+                if (showRaw) {
+                    Text(
+                        text = rawText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }

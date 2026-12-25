@@ -1284,6 +1284,13 @@ class TaskEngineAndEscalationTest {
                 }
             }
 
+        override fun observeCountsByTask(): Flow<List<me.rerere.rikkahub.data.db.dao.TaskArtifactCountRow>> =
+            flow.map { list ->
+                list.groupingBy { it.taskConversationId }.eachCount().map { (id, cnt) ->
+                    me.rerere.rikkahub.data.db.dao.TaskArtifactCountRow(id, cnt)
+                }
+            }
+
         override suspend fun deleteForTask(taskConversationId: String) {
             rows.entries.removeIf { it.value.taskConversationId == taskConversationId }
             publish()

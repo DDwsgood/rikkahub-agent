@@ -202,4 +202,47 @@ class MessageFtsExtractionTest {
         assertTrue(MEMORY_FTS_CREATE_SQL.contains("tokenize = 'simple'"))
         assertTrue(MESSAGE_FTS_CREATE_SQL.contains("message_fts"))
     }
+
+    @Test
+    fun `scoped search builds matching SQL and params across every scope and sort`() {
+        for (scope in MessageSearchScope.entries) {
+            for (sort in MessageSearchSort.entries) {
+                val sql = MessageFtsManager.buildScopedSearchQuerySql(sort, scope, limit = 80)
+                val params = MessageFtsManager.buildScopedSearchQueryParams("report", scope, assistantId = null)
+                assertEquals(
+                    "Unfiltered placeholder count must match for scope=$scope sort=$sort",
+                    sql.count { it == '?' },
+                    params.size,
+                )
+                assertTrue(sql.contains("char(1), char(2)"))
+                assertTrue(sql.contains("ORDER BY ${sort.orderBy}"))
+                assertTrue(sql.contains("LIMIT 80"))
+
+                val filteredSql = MessageFtsManager.buildScopedSearchQuerySql(
+                    sort = sort,
+                    scope = scope,
+                    limit = 80,
+                    assistantFilter = MessageFtsManager.buildAssistantFilter("a1"),
+                    memoryOwnerFilter = MessageFtsManager.buildMemoryOwnerFilter("a1"),
+                )
+                val filteredParams = MessageFtsManager.buildScopedSearchQueryParams("report", scope, assistantId = "a1")
+                assertEquals(
+                    "Filtered placeholder count must match for scope=$scope sort=$sort",
+                    filteredSql.count { it == '?' },
+                    filteredParams.size,
+                )
+            }
+        }
+        val artifactsSql = MessageFtsManager.buildScopedSearchQuerySql(MessageSearchSort.RELEVANCE, MessageSearchScope.ARTIFACTS)
+        assertTrue(artifactsSql.contains("message_fts.message_id LIKE 'artifact:%'"))
+        assertFalse(artifactsSql.contains("FROM memory_fts"))
+
+        val memoriesSql = MessageFtsManager.buildScopedSearchQuerySql(MessageSearchSort.RELEVANCE, MessageSearchScope.MEMORIES)
+        assertTrue(memoriesSql.contains("FROM memory_fts"))
+        assertFalse(memoriesSql.contains("LEFT JOIN ConversationEntity"))
+
+        val tasksSql = MessageFtsManager.buildScopedSearchQuerySql(MessageSearchSort.RELEVANCE, MessageSearchScope.TASKS)
+        assertTrue("Direct-mode cron tasks without ConversationEntity must be searchable", tasksSql.contains("LEFT JOIN ConversationEntity"))
+        assertTrue(tasksSql.contains("ts_meta.session_kind = 'task'"))
+    }
 }

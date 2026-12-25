@@ -89,6 +89,8 @@ import me.rerere.rikkahub.data.datastore.getCompactionContextLength
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
+import me.rerere.rikkahub.data.preferences.ChatPermissionMode
+import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.mainMemoryOwner
@@ -122,10 +124,15 @@ fun MainSessionInspectorSheet(
     val conversationRepo = koinInject<ConversationRepository>()
     val memoryRepository = koinInject<MemoryRepository>()
     val taskSessionRepo = koinInject<TaskSessionRepository>()
+    val toolApprovalPrefs = koinInject<ToolApprovalPreferences>()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    val permissionMode by toolApprovalPrefs.permissionModeFlow
+        .collectAsStateWithLifecycle(initialValue = ChatPermissionMode.AUTO_REVIEW)
+    var confirmFullAccess by remember { mutableStateOf(false) }
 
     val microMetricsMap by chatService.microCompactMetrics.collectAsStateWithLifecycle()
     val microMetric = microMetricsMap[conversation.id]
@@ -671,6 +678,52 @@ fun MainSessionInspectorSheet(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
+                        // Tool permission mode (moved out of composer Level 1 into Inspector)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = stringResource(R.string.inspector_permission_mode_title),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ChatPermissionMode.entries.forEach { option ->
+                                    val selected = option == permissionMode
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            if (option == permissionMode) return@FilterChip
+                                            if (option == ChatPermissionMode.FULL_ACCESS) {
+                                                confirmFullAccess = true
+                                            } else {
+                                                scope.launch { toolApprovalPrefs.setPermissionMode(option) }
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                text = stringResource(
+                                                    when (option) {
+                                                        ChatPermissionMode.MANUAL -> R.string.permission_mode_manual
+                                                        ChatPermissionMode.AUTO_REVIEW -> R.string.permission_mode_auto_review
+                                                        ChatPermissionMode.FULL_ACCESS -> R.string.permission_mode_full_access
+                                                    }
+                                                ),
+                                                color = if (selected && option == ChatPermissionMode.FULL_ACCESS) {
+                                                    MaterialTheme.colorScheme.error
+                                                } else {
+                                                    Color.Unspecified
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = stringResource(
@@ -728,6 +781,30 @@ fun MainSessionInspectorSheet(
                 }
             }
         }
+    }
+
+    if (confirmFullAccess) {
+        AlertDialog(
+            onDismissRequest = { confirmFullAccess = false },
+            title = { Text(stringResource(R.string.setting_page_tool_approvals_yolo_dialog_title)) },
+            text = { Text(stringResource(R.string.setting_page_tool_approvals_yolo_dialog_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmFullAccess = false
+                    scope.launch { toolApprovalPrefs.setPermissionMode(ChatPermissionMode.FULL_ACCESS) }
+                }) {
+                    Text(
+                        stringResource(R.string.setting_page_tool_approvals_yolo_dialog_confirm),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmFullAccess = false }) {
+                    Text(stringResource(R.string.setting_page_tool_approvals_yolo_dialog_cancel))
+                }
+            },
+        )
     }
 
     if (showAddMemoryDialog) {
@@ -827,6 +904,7 @@ private fun InspectorMetricPill(
 @Composable
 internal fun BotMemoryNoteRow(
     memory: AssistantMemory,
+    highlighted: Boolean = false,
     onEdit: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
@@ -835,11 +913,15 @@ internal fun BotMemoryNoteRow(
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = if (memory.pinned) {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        color = if (highlighted) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
         } else {
-            null
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        border = when {
+            highlighted -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+            memory.pinned -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+            else -> null
         },
     ) {
         Row(

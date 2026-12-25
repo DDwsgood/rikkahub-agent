@@ -115,7 +115,11 @@ import kotlin.uuid.Uuid
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TaskSessionDetailPage(conversationId: Uuid) {
+fun TaskSessionDetailPage(
+    conversationId: Uuid,
+    initialTab: Int = 0,
+    targetNodeId: Uuid? = null,
+) {
     val taskSessionRepo = koinInject<TaskSessionRepository>()
     val taskArtifactRepo = koinInject<TaskArtifactRepository>()
     val escalationCoordinator = koinInject<TaskEscalationCoordinator>()
@@ -174,7 +178,9 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     val awaitInputDisabled = isActive &&
         (activeEscalation != null || taskSession?.status?.isAwaiting == true)
 
-    var selectedTab by rememberSaveable(conversationId.toString()) { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable(conversationId.toString(), initialTab) {
+        mutableIntStateOf(initialTab.coerceIn(0, 1))
+    }
     var inputText by rememberSaveable(conversationId.toString()) { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
     var showBrowserViewer by remember { mutableStateOf(false) }
@@ -217,10 +223,18 @@ fun TaskSessionDetailPage(conversationId: Uuid) {
     ) 1 else 0
     val bottomScrollIndex = (headerItemsCount + messageNodes.size + summaryItemsCount).coerceAtLeast(0)
 
-    // Jump straight to the latest progress when opening a task detail screen.
-    LaunchedEffect(conversationId, selectedTab, messageNodes.size) {
+    // Jump to the matched search message when opened from SearchPage, otherwise jump to latest progress.
+    LaunchedEffect(conversationId, selectedTab, messageNodes.size, targetNodeId) {
         if (selectedTab == 0 && !hasInitialScrolled && messageNodes.isNotEmpty()) {
-            listState.scrollToItem(bottomScrollIndex)
+            val matchedIndex = targetNodeId?.let { id ->
+                messageNodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+            }
+            if (matchedIndex != null) {
+                listState.scrollToItem(headerItemsCount + matchedIndex)
+                following = false
+            } else {
+                listState.scrollToItem(bottomScrollIndex)
+            }
             hasInitialScrolled = true
         }
     }
@@ -856,7 +870,7 @@ private fun TaskMetadataHeaderCard(
                 )
                 Text(
                     text = stringResource(R.string.task_detail_duration_label, formatDurationMs(durationMs)),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

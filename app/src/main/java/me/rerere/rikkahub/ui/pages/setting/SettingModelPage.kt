@@ -232,6 +232,10 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 tierBadge = stringResource(R.string.setting_model_tier_deep_badge),
                 tierBadgeType = TagType.WARNING,
                 unsetLabel = stringResource(R.string.setting_model_follow_main),
+                reasoningLevel = settings.deepModelReasoningLevel,
+                onUpdateReasoningLevel = { level ->
+                    vm.updateSettings { it.copy(deepModelReasoningLevel = level) }
+                },
             )
         }
         item {

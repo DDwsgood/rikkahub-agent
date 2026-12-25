@@ -16,6 +16,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.db.fts.MessageSearchScope
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
 import me.rerere.rikkahub.data.db.dao.ConversationCompactionDAO
@@ -449,17 +450,34 @@ class ConversationRepository(
         assistantId: Uuid? = null,
     ) = messageFtsManager.search(keyword, sort, assistantId?.toString())
 
+    suspend fun searchMessagesScoped(
+        keyword: String,
+        sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
+        scope: MessageSearchScope = MessageSearchScope.ALL,
+        limit: Int = 80,
+        assistantId: Uuid? = null,
+    ) = messageFtsManager.searchScoped(
+        keyword = keyword,
+        sort = sort,
+        scope = scope,
+        limit = limit,
+        assistantId = assistantId?.toString(),
+    )
+
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
         messageFtsManager.deleteAll()
         val allIds = conversationDAO.getAllIds()
+        val indexedIds = HashSet<String>(allIds.size)
         val total = allIds.size + 1
         allIds.forEachIndexed { index, id ->
             val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
             val nodes = loadMessageNodes(entity.id)
             val conversation = conversationEntityToConversation(entity, nodes)
             messageFtsManager.indexConversation(conversation)
+            indexedIds += entity.id
             onProgress(index + 1, total)
         }
+        messageFtsManager.syncOrphanTaskSessions(indexedIds)
         messageFtsManager.syncAllMemories()
         onProgress(total, total)
     }

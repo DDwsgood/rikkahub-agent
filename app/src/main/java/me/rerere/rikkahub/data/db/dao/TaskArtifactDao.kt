@@ -21,6 +21,12 @@ data class TaskArtifactMetaRow(
     @ColumnInfo(name = "expose_to_parent") val exposeToParent: Boolean = false,
 )
 
+/** Lightweight count projection per task conversation for drawer badges & filters. */
+data class TaskArtifactCountRow(
+    @ColumnInfo(name = "task_conversation_id") val taskConversationId: String,
+    @ColumnInfo(name = "count") val count: Int,
+)
+
 @Dao
 interface TaskArtifactDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -46,6 +52,11 @@ interface TaskArtifactDao {
             "FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit"
     )
     fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifactMetaRow>>
+
+    @Query(
+        "SELECT task_conversation_id, COUNT(*) AS count FROM task_artifacts GROUP BY task_conversation_id"
+    )
+    fun observeCountsByTask(): Flow<List<TaskArtifactCountRow>>
 
     @Query("DELETE FROM task_artifacts WHERE task_conversation_id = :taskConversationId")
     suspend fun deleteForTask(taskConversationId: String)

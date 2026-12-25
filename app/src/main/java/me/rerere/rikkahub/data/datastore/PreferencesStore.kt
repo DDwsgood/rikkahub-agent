@@ -205,6 +205,7 @@ class SettingsStore internal constructor(
         val FAST_MODEL = stringPreferencesKey("fast_model")
         val DEEP_MODEL = stringPreferencesKey("deep_model")
         val FAST_MODEL_REASONING_LEVEL = stringPreferencesKey("fast_model_reasoning_level")
+        val DEEP_MODEL_REASONING_LEVEL = stringPreferencesKey("deep_model_reasoning_level")
         val DEFAULT_CHAT_REASONING = stringPreferencesKey("default_chat_reasoning")
         val MODEL_REASONING_LEVELS = stringPreferencesKey("model_reasoning_levels")
         val RECENT_CHAT_MODELS = stringPreferencesKey("recent_chat_models")
@@ -430,6 +431,7 @@ class SettingsStore internal constructor(
                 preferences[DEEP_MODEL] = it.toString()
             } ?: preferences.remove(DEEP_MODEL)
             preferences[FAST_MODEL_REASONING_LEVEL] = settings.fastModelReasoningLevel.name
+            preferences[DEEP_MODEL_REASONING_LEVEL] = settings.deepModelReasoningLevel.name
             preferences[DEFAULT_CHAT_REASONING] = settings.defaultChatReasoning.name
             preferences[MODEL_REASONING_LEVELS] = JsonInstant.encodeToString(settings.modelReasoningLevels)
             preferences[RECENT_CHAT_MODELS] = JsonInstant.encodeToString(settings.recentChatModelIds)
@@ -539,6 +541,9 @@ class SettingsStore internal constructor(
                     ?: DEFAULT_AUTO_MODEL_ID,
                 deepModelId = preferences[DEEP_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                 fastModelReasoningLevel = preferences[FAST_MODEL_REASONING_LEVEL]
+                    ?.let { value -> ReasoningLevel.entries.find { it.name == value } }
+                    ?: ReasoningLevel.AUTO,
+                deepModelReasoningLevel = preferences[DEEP_MODEL_REASONING_LEVEL]
                     ?.let { value -> ReasoningLevel.entries.find { it.name == value } }
                     ?: ReasoningLevel.AUTO,
                 defaultChatReasoning = ReasoningLevel.entries.find { it.name == preferences[DEFAULT_CHAT_REASONING] }
@@ -1154,6 +1159,7 @@ data class Settings(
     val fastModelId: Uuid = Uuid.random(),
     val deepModelId: Uuid? = null,
     val fastModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
+    val deepModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val defaultChatReasoning: ReasoningLevel = ReasoningLevel.AUTO,
     val modelReasoningLevels: Map<Uuid, ReasoningLevel> = emptyMap(),
     val recentChatModelIds: List<Uuid> = emptyList(),

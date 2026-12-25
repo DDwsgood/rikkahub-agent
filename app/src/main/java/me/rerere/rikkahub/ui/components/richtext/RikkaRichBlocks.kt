@@ -1104,23 +1104,13 @@ private fun GlassTextOrFileArtifactCard(
     dark: Boolean,
     renderMarkdown: @Composable (String) -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val navController = me.rerere.rikkahub.ui.context.LocalNavController.current
     var expanded by remember(artifact.id) { mutableStateOf(false) }
-    var previewText by remember(artifact.id) { mutableStateOf<String?>(null) }
     val hasContent = !artifact.content.isNullOrBlank()
     val path = artifact.uriOrPath?.trim().orEmpty()
 
-    fun openFileTarget() {
-        if (path.isEmpty()) return
-        scope.launch {
-            val loaded = tryReadArtifactTextForInAppPreview(context, path, artifact.mimeType)
-            if (loaded != null) {
-                previewText = loaded
-            } else {
-                openArtifactExternally(context, path, artifact.mimeType)
-            }
-        }
+    fun openFullScreenViewer() {
+        navController.navigate(me.rerere.rikkahub.Screen.ArtifactViewer(artifactId = artifact.id))
     }
 
     Column(
@@ -1136,10 +1126,10 @@ private fun GlassTextOrFileArtifactCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(enabled = hasContent || path.isNotEmpty()) {
-                    if (hasContent) {
+                    if (hasContent && artifact.type == ArtifactType.TEXT) {
                         expanded = !expanded
-                    } else if (path.isNotEmpty()) {
-                        openFileTarget()
+                    } else {
+                        openFullScreenViewer()
                     }
                 },
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1173,13 +1163,23 @@ private fun GlassTextOrFileArtifactCard(
                     )
                 }
             }
-            if (hasContent) {
+            if (hasContent && artifact.type == ArtifactType.TEXT) {
                 Icon(
                     imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            } else {
+                TextButton(
+                    onClick = { openFullScreenViewer() },
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.artifact_viewer_fullscreen_preview),
+                        fontSize = 12.sp,
+                    )
+                }
             }
         }
 
@@ -1189,7 +1189,7 @@ private fun GlassTextOrFileArtifactCard(
                     .clip(RoundedCornerShape(8.dp))
                     .background(glassSubSurfaceColor(dark))
                     .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(8.dp))
-                    .clickable { openFileTarget() }
+                    .clickable { openFullScreenViewer() }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
                 Text(
@@ -1210,86 +1210,19 @@ private fun GlassTextOrFileArtifactCard(
             ) {
                 HorizontalDivider(color = glassBorderColor(dark))
                 renderMarkdown(artifact.content.orEmpty())
-            }
-        }
-    }
-
-    previewText?.let { body ->
-        val isMarkdown = path.endsWith(".md", ignoreCase = true) ||
-            path.endsWith(".markdown", ignoreCase = true) ||
-            artifact.mimeType.equals("text/markdown", ignoreCase = true)
-        AlertDialog(
-            onDismissRequest = { previewText = null },
-            title = {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = artifact.title.ifBlank { path.substringAfterLast('/') },
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (path.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { openFullScreenViewer() }) {
                         Text(
-                            text = path,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = stringResource(R.string.artifact_viewer_fullscreen_preview),
+                            fontSize = 12.sp,
                         )
                     }
                 }
-            },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    SelectionContainer {
-                        if (isMarkdown) {
-                            renderMarkdown(body)
-                        } else {
-                            Text(
-                                text = body,
-                                fontSize = 12.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { previewText = null }) {
-                    Text(stringResource(android.R.string.ok))
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (path.isNotEmpty()) {
-                        TextButton(
-                            onClick = {
-                                copyPathToClipboard(context, path)
-                            },
-                        ) {
-                            Text(stringResource(R.string.rich_block_file_copy_path))
-                        }
-                        TextButton(
-                            onClick = {
-                                previewText = null
-                                scope.launch {
-                                    openArtifactExternally(context, path, artifact.mimeType)
-                                }
-                            },
-                        ) {
-                            Text(stringResource(R.string.rich_block_file_open_external))
-                        }
-                    }
-                }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -1303,7 +1236,7 @@ private val TEXT_PREVIEW_EXTENSIONS = setOf(
     "r", "swift", "dart", "gradle", "dockerfile", "makefile", "gitignore",
 )
 
-private fun isPreviewableTextTarget(path: String, mimeType: String?): Boolean {
+internal fun isPreviewableTextTarget(path: String, mimeType: String?): Boolean {
     val mime = mimeType?.trim()?.lowercase().orEmpty()
     if (mime.startsWith("text/") || mime == "application/json" || mime == "application/xml") return true
     val fileName = path.substringAfterLast('/').lowercase()
@@ -1312,12 +1245,12 @@ private fun isPreviewableTextTarget(path: String, mimeType: String?): Boolean {
     return ext in TEXT_PREVIEW_EXTENSIONS
 }
 
-private fun isRootfsVirtualPath(raw: String): Boolean {
+internal fun isRootfsVirtualPath(raw: String): Boolean {
     val norm = runCatching { WorkspacePublicExport.normalizeRootfsPath(raw) }.getOrNull() ?: return false
     return norm == "/workspace" || norm.startsWith("/workspace/") || norm == "/tmp" || norm.startsWith("/tmp/")
 }
 
-private suspend fun resolveDefaultWorkspaceId(): String? {
+internal suspend fun resolveDefaultWorkspaceId(): String? {
     val koin = GlobalContext.getOrNull() ?: return null
     val wsRepo = runCatching { koin.get<WorkspaceRepository>() }.getOrNull() ?: return null
     val configuredId = runCatching {
@@ -1334,7 +1267,7 @@ private suspend fun resolveDefaultWorkspaceId(): String? {
         ?: all.firstOrNull()?.id
 }
 
-private suspend fun tryReadArtifactTextForInAppPreview(
+internal suspend fun tryReadArtifactTextForInAppPreview(
     context: Context,
     rawPath: String,
     mimeType: String?,
@@ -1379,19 +1312,19 @@ private suspend fun tryReadArtifactTextForInAppPreview(
     if (truncated) "$text\n\n[… ${MAX_INAPP_TEXT_PREVIEW_BYTES / 1024} KiB …]" else text
 }
 
-private fun copyPathToClipboard(context: Context, path: String) {
+internal fun copyPathToClipboard(context: Context, path: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     cm?.setPrimaryClip(ClipData.newPlainText("path", path))
     Toast.makeText(context, context.getString(R.string.rich_block_file_path_copied), Toast.LENGTH_SHORT).show()
 }
 
-private fun resolveArtifactImageModel(uriOrPath: String?): Any? {
+internal fun resolveArtifactImageModel(uriOrPath: String?): Any? {
     val raw = uriOrPath?.trim().orEmpty()
     if (raw.isEmpty()) return null
     return if (raw.startsWith("/")) File(raw) else raw
 }
 
-private suspend fun openArtifactExternally(
+internal suspend fun openArtifactExternally(
     context: Context,
     uriOrPath: String?,
     mimeType: String?,

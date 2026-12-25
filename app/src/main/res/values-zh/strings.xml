@@ -3509,4 +3509,24 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="drawer_footer_history">历史</string>
   <string name="drawer_footer_settings">设置</string>
   <string name="drawer_cron_collapsed_runs">含此前 %1$d 次运行</string>
+
+  <!-- Artifact Viewer, HTML Browser Open, Subtask Context -->
+  <string name="artifact_viewer_jump_to_task">跳转到任务</string>
+  <string name="artifact_viewer_open_in_default_browser">在默认浏览器打开</string>
+  <string name="artifact_viewer_open_fullscreen_browser">全屏浏览</string>
+  <string name="artifact_viewer_mode_preview">预览</string>
+  <string name="artifact_viewer_mode_source">源码</string>
+  <string name="artifact_viewer_copy_content">复制内容</string>
+  <string name="artifact_viewer_content_copied">内容已复制</string>
+  <string name="artifact_viewer_toggle_wrap">自动换行</string>
+  <string name="artifact_viewer_fullscreen_preview">全屏预览</string>
+  <string name="artifact_viewer_delete">删除产物</string>
+  <string name="artifact_viewer_deleted">已删除产物</string>
+  <string name="artifact_viewer_not_found">该产物不存在或已被删除。</string>
+  <string name="artifact_viewer_file_unavailable">文件已丢失或暂不支持应用内预览。</string>
+  <string name="artifact_viewer_loading">正在加载预览…</string>
+  <string name="artifact_viewer_from_task">来自任务：%1$s</string>
+  <string name="task_context_usage_label">上下文 %1$s</string>
+  <string name="drawer_delete_artifact_title">删除产物？</string>
+  <string name="drawer_delete_artifact_message">确定从产物库中移除「%1$s」吗？</string>
 </resources>

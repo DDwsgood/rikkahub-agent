@@ -90,9 +90,21 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.browser.BrowserController
 import me.rerere.rikkahub.browser.liveSessionFor
 import me.rerere.rikkahub.browser.ChatBrowserViewerDialog
+import me.rerere.rikkahub.data.ai.ContextBudgetPlanner
+import me.rerere.rikkahub.data.ai.ContextCompactionView
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.MemoryCategory
+import me.rerere.rikkahub.data.bot.TaskExecutionRegistry
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.getCompactionContextLength
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.PendingTaskEscalation
 import me.rerere.rikkahub.data.bot.TaskEscalationCoordinator
@@ -1037,7 +1049,7 @@ fun InlineTaskCard(
     }
 
     val durationMs = ((task.finishedAtMs ?: nowMs) - task.createdAtMs).coerceAtLeast(0L)
-    val totalTokens = (task.tokensIn + task.tokensOut).coerceAtLeast(0L)
+    val (contextTokens, contextWindow) = rememberTaskContextUsage(task)
     val statusColor = taskStatusColor(task.status)
 
     Card(
@@ -1116,9 +1128,9 @@ fun InlineTaskCard(
                         append(statusLabel)
                         append(" · ")
                         append(stepsText)
-                        if (totalTokens > 0L) {
+                        if (contextTokens > 0L) {
                             append(" · ")
-                            append(formatTokenCount(totalTokens))
+                            append(formatContextUsage(contextTokens, contextWindow))
                         }
                         append(" · ")
                         append(formatDurationMs(durationMs))
@@ -1395,6 +1407,59 @@ internal fun formatTokenCount(tokens: Long): String = when {
     tokens >= 1_000_000L -> String.format(Locale.US, "%.1fM", tokens / 1_000_000.0)
     tokens >= 1_000L -> String.format(Locale.US, "%.1fk", tokens / 1_000.0)
     else -> tokens.toString()
+}
+
+internal fun formatContextUsage(contextTokens: Long, contextWindow: Int): String {
+    val safeTokens = contextTokens.coerceAtLeast(0L)
+    val safeWindow = contextWindow.coerceAtLeast(1)
+    val compact = when {
+        safeTokens >= 1_000_000L -> String.format(Locale.US, "%.1fM", safeTokens / 1_000_000.0)
+        safeTokens >= 1_000L -> String.format(Locale.US, "%.1fK", safeTokens / 1_000.0)
+        else -> safeTokens.toString()
+    }
+    val percent = ((safeTokens.toDouble() / safeWindow.toDouble()) * 100.0)
+        .roundToInt()
+        .coerceIn(0, 999)
+    return "$compact ($percent%)"
+}
+
+internal fun resolveTaskContextWindow(settings: Settings, resolvedModelId: Uuid?): Int {
+    val model = settings.findModelById(resolvedModelId) ?: settings.mainBotChatModel()
+    return (settings.getCompactionContextLength(model) ?: 128_000).coerceAtLeast(1_024)
+}
+
+@Composable
+internal fun rememberTaskContextUsage(task: TaskSession): Pair<Long, Int> {
+    val settings = LocalSettings.current
+    val conversationRepo = koinInject<ConversationRepository>()
+    val liveMap by TaskExecutionRegistry.liveContextTokens.collectAsStateWithLifecycle()
+    val liveTokens = liveMap[task.conversationId] ?: 0L
+    val contextWindow = remember(settings, task.resolvedModelId) {
+        resolveTaskContextWindow(settings, task.resolvedModelId)
+    }
+    var persistedTokens by remember(task.conversationId) { mutableLongStateOf(0L) }
+    LaunchedEffect(task.conversationId, task.updatedAtMs, task.tripCount, liveTokens) {
+        if (liveTokens > 0L) {
+            persistedTokens = liveTokens
+            return@LaunchedEffect
+        }
+        persistedTokens = withContext(Dispatchers.IO) {
+            runCatching {
+                val conv = conversationRepo.getConversationById(task.conversationId)
+                if (conv != null && conv.messageNodes.isNotEmpty()) {
+                    val compaction = conversationRepo.getCompaction(task.conversationId)
+                    val view = ContextCompactionView.build(conv, compaction)
+                    ContextBudgetPlanner.estimateContextTokens(view.messages).toLong()
+                } else if (task.tripCount <= 1 && task.tokensIn > 0L) {
+                    task.tokensIn
+                } else {
+                    0L
+                }
+            }.getOrDefault(0L)
+        }
+    }
+    val effectiveTokens = if (liveTokens > 0L) liveTokens else persistedTokens
+    return effectiveTokens to contextWindow
 }
 
 internal fun formatDurationMs(durationMs: Long): String {

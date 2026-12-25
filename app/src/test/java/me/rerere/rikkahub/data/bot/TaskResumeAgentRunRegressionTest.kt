@@ -518,6 +518,10 @@ class TaskResumeAgentRunRegressionTest {
             MutableStateFlow<List<TaskArtifactMetaRow>>(emptyList())
         override fun observeCountsByTask(): Flow<List<me.rerere.rikkahub.data.db.dao.TaskArtifactCountRow>> =
             MutableStateFlow(emptyList())
+        override suspend fun deleteById(id: String) {
+            rows.remove(id)
+            publish()
+        }
         override suspend fun deleteForTask(taskConversationId: String) {
             rows.entries.removeIf { it.value.taskConversationId == taskConversationId }
             publish()

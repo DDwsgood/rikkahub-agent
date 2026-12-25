@@ -26,6 +26,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -54,12 +56,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -108,8 +115,10 @@ import me.rerere.rikkahub.ui.context.Navigator
 import me.rerere.rikkahub.ui.hooks.rememberIsPlayStoreVersion
 import me.rerere.rikkahub.ui.pages.bot.SteerTaskDialog
 import me.rerere.rikkahub.ui.pages.bot.displayLabel
+import me.rerere.rikkahub.ui.pages.bot.formatContextUsage
 import me.rerere.rikkahub.ui.pages.bot.formatDurationMs
 import me.rerere.rikkahub.ui.pages.bot.icon
+import me.rerere.rikkahub.ui.pages.bot.rememberTaskContextUsage
 import me.rerere.rikkahub.ui.pages.bot.taskStatusColor
 import me.rerere.rikkahub.ui.pages.setting.bot.mainBotAssistant
 import me.rerere.rikkahub.utils.navigateToChatPage
@@ -152,11 +161,14 @@ fun ChatDrawerContent(
     vm: ChatVM,
     settings: Settings,
     current: Conversation,
+    isDrawerOpen: Boolean = true,
     onCloseDrawer: () -> Unit = {},
     onOpenWorkspaceHub: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val isPlayStore = rememberIsPlayStoreVersion()
     val activity = context as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
@@ -174,11 +186,25 @@ fun ChatDrawerContent(
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0=进行中, 1=已完成, 2=产物, 3=例行
     var drawerQuery by rememberSaveable { mutableStateOf("") }
+    var searchInputActive by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
     var doneFilter by rememberSaveable { mutableStateOf(DoneTaskFilter.ALL) }
     var artifactFilter by rememberSaveable { mutableStateOf(ArtifactHubFilter.ALL) }
     var scratchpadExpanded by rememberSaveable { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<TaskSession?>(null) }
+    var deleteArtifactConfirmTarget by remember { mutableStateOf<TaskArtifact?>(null) }
     var steerTarget by remember { mutableStateOf<TaskSession?>(null) }
+
+    // Prevent the drawer search field from auto-focusing & popping up the IME on swipe-open,
+    // and refresh artifact file availability whenever the drawer opens.
+    LaunchedEffect(isDrawerOpen) {
+        searchInputActive = false
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        if (isDrawerOpen) {
+            drawerVm.refreshArtifactAvailability()
+        }
+    }
 
     val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
     var updateChecksEnabled by remember(updateCheckDisabledUntil) {
@@ -351,6 +377,7 @@ fun ChatDrawerContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Surface(
+                    onClick = { if (!searchInputActive) searchInputActive = true },
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
@@ -374,29 +401,62 @@ fun ChatDrawerContent(
                                 .padding(vertical = 10.dp),
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            if (drawerQuery.isEmpty()) {
+                            if (searchInputActive) {
+                                LaunchedEffect(Unit) {
+                                    searchFocusRequester.requestFocus()
+                                    keyboardController?.show()
+                                }
+                                if (drawerQuery.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.drawer_search_placeholder),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = drawerQuery,
+                                    onValueChange = { drawerQuery = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            searchInputActive = false
+                                            focusManager.clearFocus(force = true)
+                                            keyboardController?.hide()
+                                        },
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(searchFocusRequester),
+                                )
+                            } else {
                                 Text(
-                                    text = stringResource(R.string.drawer_search_placeholder),
+                                    text = drawerQuery.ifEmpty { stringResource(R.string.drawer_search_placeholder) },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (drawerQuery.isEmpty()) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            BasicTextField(
-                                value = drawerQuery,
-                                onValueChange = { drawerQuery = it },
-                                singleLine = true,
-                                textStyle = MaterialTheme.typography.bodySmall.copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                         }
                         if (drawerQuery.isNotEmpty()) {
                             IconButton(
-                                onClick = { drawerQuery = "" },
+                                onClick = {
+                                    drawerQuery = ""
+                                    searchInputActive = false
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                },
                                 modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
@@ -665,19 +725,18 @@ fun ChatDrawerContent(
                                 items = filteredArtifacts,
                                 key = { "hub_art_${it.id}" },
                             ) { artifact ->
-                                DrawerArtifactCard(
-                                    artifact = artifact,
-                                    taskTitle = taskTitleById[artifact.taskConversationId],
-                                    onClick = {
-                                        onCloseDrawer()
-                                        navController.navigate(
-                                            Screen.TaskDetail(
-                                                conversationId = artifact.taskConversationId.toString(),
-                                                initialTab = 1,
-                                            )
-                                        )
-                                    },
-                                )
+                                SwipeToDeleteWrapper(
+                                    onRequestDelete = { deleteArtifactConfirmTarget = artifact },
+                                ) {
+                                    DrawerArtifactCard(
+                                        artifact = artifact,
+                                        taskTitle = taskTitleById[artifact.taskConversationId],
+                                        onClick = {
+                                            onCloseDrawer()
+                                            navController.navigate(Screen.ArtifactViewer(artifactId = artifact.id))
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -966,6 +1025,41 @@ fun ChatDrawerContent(
         )
     }
 
+    // Confirm single artifact deletion from Artifacts Hub
+    deleteArtifactConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteArtifactConfirmTarget = null },
+            title = { Text(stringResource(R.string.drawer_delete_artifact_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.drawer_delete_artifact_message,
+                        target.title.ifBlank { target.id },
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteArtifactConfirmTarget = null
+                        drawerVm.deleteArtifact(target)
+                        toaster.show(context.getString(R.string.artifact_viewer_deleted), type = ToastType.Success)
+                    },
+                ) {
+                    Text(
+                        text = stringResource(R.string.delete),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteArtifactConfirmTarget = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
     // Rename conversation / scratchpad dialog
     conversationToRename?.let { target ->
         var text by remember(target.id) { mutableStateOf(target.title) }
@@ -1104,6 +1198,7 @@ private fun DrawerActiveTaskCard(
         }
     }
     val durationMs = (nowMs - task.createdAtMs).coerceAtLeast(0L)
+    val (contextTokens, contextWindow) = rememberTaskContextUsage(task)
     val statusColor = taskStatusColor(task.status)
     val isAwaiting = task.status.isAwaiting
 
@@ -1182,7 +1277,15 @@ private fun DrawerActiveTaskCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "${task.status.displayLabel()} · ${formatDurationMs(durationMs)}",
+                    text = buildString {
+                        append(task.status.displayLabel())
+                        if (contextTokens > 0L) {
+                            append(" · ")
+                            append(formatContextUsage(contextTokens, contextWindow))
+                        }
+                        append(" · ")
+                        append(formatDurationMs(durationMs))
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = statusColor,
                     maxLines = 1,
@@ -1286,6 +1389,7 @@ private fun DrawerCompletedTaskCard(
         TaskTriggerSource.EXTERNAL -> stringResource(R.string.bot_trigger_external_short)
     }
     val timeStr = formatDrawerRelativeTime(task.finishedAtMs ?: task.updatedAtMs)
+    val (contextTokens, contextWindow) = rememberTaskContextUsage(task)
     val isFailed = task.status == TaskSessionStatus.FAILED
 
     Surface(
@@ -1351,13 +1455,17 @@ private fun DrawerCompletedTaskCard(
                     Text(
                         text = buildString {
                             append(triggerLabel)
+                            if (contextTokens > 0L) {
+                                append(" · ")
+                                append(formatContextUsage(contextTokens, contextWindow))
+                            }
                             append(" · ")
                             append(timeStr)
                             if (collapsedEarlierRuns > 0) {
                                 append(" · ")
                             }
                         },
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                         color = if (isFailed) statusColor else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

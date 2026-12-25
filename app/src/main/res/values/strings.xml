@@ -3523,4 +3523,24 @@
   <string name="drawer_footer_history">History</string>
   <string name="drawer_footer_settings">Settings</string>
   <string name="drawer_cron_collapsed_runs">+%1$d earlier runs</string>
+
+  <!-- Artifact Viewer, HTML Browser Open, Subtask Context -->
+  <string name="artifact_viewer_jump_to_task">Go to task</string>
+  <string name="artifact_viewer_open_in_default_browser">Open in default browser</string>
+  <string name="artifact_viewer_open_fullscreen_browser">Full-screen browser</string>
+  <string name="artifact_viewer_mode_preview">Preview</string>
+  <string name="artifact_viewer_mode_source">Source</string>
+  <string name="artifact_viewer_copy_content">Copy content</string>
+  <string name="artifact_viewer_content_copied">Content copied</string>
+  <string name="artifact_viewer_toggle_wrap">Wrap lines</string>
+  <string name="artifact_viewer_fullscreen_preview">Full-screen</string>
+  <string name="artifact_viewer_delete">Delete artifact</string>
+  <string name="artifact_viewer_deleted">Artifact deleted</string>
+  <string name="artifact_viewer_not_found">This artifact no longer exists or was deleted.</string>
+  <string name="artifact_viewer_file_unavailable">File is missing or cannot be previewed in-app.</string>
+  <string name="artifact_viewer_loading">Loading preview…</string>
+  <string name="artifact_viewer_from_task">From task: %1$s</string>
+  <string name="task_context_usage_label">Context %1$s</string>
+  <string name="drawer_delete_artifact_title">Delete artifact?</string>
+  <string name="drawer_delete_artifact_message">Remove \"%1$s\" from your artifacts list?</string>
 </resources>

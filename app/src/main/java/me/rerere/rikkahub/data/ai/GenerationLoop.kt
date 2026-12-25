@@ -1332,6 +1332,15 @@ class GenerationLoop(
 
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
+                if (convUuidForLimits != null) {
+                    val estimatedCtx = ContextBudgetPlanner.estimateContextTokens(messages).toLong()
+                    if (estimatedCtx > 0L) {
+                        me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportContextTokens(
+                            convUuidForLimits,
+                            estimatedCtx,
+                        )
+                    }
+                }
                 var mergedThisRound = false
                 val attemptHadMeaningfulOutput = java.util.concurrent.atomic.AtomicBoolean(false)
                 val maxRetriesForStep = if (isTaskSession) {
@@ -1594,6 +1603,19 @@ class GenerationLoop(
                 val requestUsage = usageAddedSince(messageBeforeRequest, messages.last())
                 cumulativePromptTokens += requestUsage.first
                 cumulativeCompletionTokens += requestUsage.second
+                if (convUuidForLimits != null) {
+                    val activeContextTokens = if (requestUsage.first > 0L) {
+                        requestUsage.first
+                    } else {
+                        ContextBudgetPlanner.estimateContextTokens(messages).toLong()
+                    }
+                    if (activeContextTokens > 0L) {
+                        me.rerere.rikkahub.data.bot.TaskExecutionRegistry.reportContextTokens(
+                            convUuidForLimits,
+                            activeContextTokens,
+                        )
+                    }
+                }
                 reportProgress()
 
                 val toolCalls = messages.last().getTools().filter { !it.isExecuted }

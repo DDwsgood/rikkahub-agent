@@ -48,7 +48,9 @@ import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.pages.bot.displayLabel
+import me.rerere.rikkahub.ui.pages.bot.formatContextUsage
 import me.rerere.rikkahub.ui.pages.bot.formatDurationMs
+import me.rerere.rikkahub.ui.pages.bot.rememberTaskContextUsage
 import me.rerere.rikkahub.ui.pages.bot.taskStatusColor
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -110,6 +112,7 @@ object TaskDispatchToolUI : ToolUIRenderer {
         val status = session?.status ?: TaskSessionStatus.RUNNING
         val statusColor = taskStatusColor(status)
         val durationMs = session?.let { ((it.finishedAtMs ?: nowMs) - it.createdAtMs).coerceAtLeast(0L) }
+        val contextUsage = session?.let { rememberTaskContextUsage(it) }
         val displayTitle = session?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle
 
         Surface(
@@ -164,6 +167,10 @@ object TaskDispatchToolUI : ToolUIRenderer {
                     )
                     val meta = buildString {
                         append(status.displayLabel())
+                        if (contextUsage != null && contextUsage.first > 0L) {
+                            append(" · ")
+                            append(formatContextUsage(contextUsage.first, contextUsage.second))
+                        }
                         if (!liveStatusText.isNullOrBlank() && isActive) {
                             append(" · ")
                             append(liveStatusText)

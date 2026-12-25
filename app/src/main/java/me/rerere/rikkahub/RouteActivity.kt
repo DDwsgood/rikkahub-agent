@@ -82,6 +82,7 @@ import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
 import me.rerere.rikkahub.ui.hooks.rememberCustomAsrState
 import me.rerere.rikkahub.ui.pages.backup.BackupPage
+import me.rerere.rikkahub.ui.pages.bot.ArtifactViewerPage
 import me.rerere.rikkahub.ui.pages.bot.TaskSessionDetailPage
 import me.rerere.rikkahub.ui.pages.chat.ChatPage
 import me.rerere.rikkahub.ui.pages.setting.SettingBotProfilePage
@@ -403,7 +404,17 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.WebView> { key ->
-                                WebViewPage(key.url, key.contentId)
+                                WebViewPage(
+                                    url = key.url,
+                                    contentId = key.contentId,
+                                    title = key.title,
+                                    externalFilePath = key.externalFilePath,
+                                    taskConversationId = key.taskConversationId,
+                                )
+                            }
+
+                            entry<Screen.ArtifactViewer> { key ->
+                                ArtifactViewerPage(artifactId = key.artifactId)
                             }
 
                             entry<Screen.SettingTheme> {
@@ -717,7 +728,16 @@ sealed interface Screen : NavKey {
     data object Backup : Screen
 
     @Serializable
-    data class WebView(val url: String = "", val contentId: String = "") : Screen
+    data class WebView(
+        val url: String = "",
+        val contentId: String = "",
+        val title: String = "",
+        val externalFilePath: String = "",
+        val taskConversationId: String = "",
+    ) : Screen
+
+    @Serializable
+    data class ArtifactViewer(val artifactId: String) : Screen
 
     @Serializable
     data object SettingTheme : Screen

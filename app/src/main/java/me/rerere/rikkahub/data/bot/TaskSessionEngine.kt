@@ -96,6 +96,9 @@ object TaskExecutionRegistry {
     private val usedStepsByConv = ConcurrentHashMap<Uuid, Int>()
     private val tokensInByConv = ConcurrentHashMap<Uuid, Long>()
     private val tokensOutByConv = ConcurrentHashMap<Uuid, Long>()
+    private val contextTokensByConv = ConcurrentHashMap<Uuid, Long>()
+    private val _liveContextTokens = MutableStateFlow<Map<Uuid, Long>>(emptyMap())
+    val liveContextTokens: StateFlow<Map<Uuid, Long>> = _liveContextTokens.asStateFlow()
     private val lastErrorByConv = ConcurrentHashMap<Uuid, String>()
     private val progressListeners = ConcurrentHashMap<Uuid, (Int, Long, Long) -> Unit>()
     @Volatile private var workflowCanceller: ((Uuid) -> Boolean)? = null
@@ -132,6 +135,19 @@ object TaskExecutionRegistry {
     fun tokensInFor(conversationId: Uuid): Long = tokensInByConv[conversationId] ?: 0L
 
     fun tokensOutFor(conversationId: Uuid): Long = tokensOutByConv[conversationId] ?: 0L
+
+    fun contextTokensFor(conversationId: Uuid): Long = contextTokensByConv[conversationId] ?: 0L
+
+    fun reportContextTokens(conversationId: Uuid, contextTokens: Long) {
+        val safe = contextTokens.coerceAtLeast(0L)
+        if (safe <= 0L) return
+        contextTokensByConv[conversationId] = safe
+        if (contextTokensByConv.size > 200) {
+            val staleKeys = contextTokensByConv.keys.filter { it !in trackedTasks && it != conversationId }
+            staleKeys.take(contextTokensByConv.size - 160).forEach { contextTokensByConv.remove(it) }
+        }
+        _liveContextTokens.value = contextTokensByConv.toMap()
+    }
 
     fun reportStepProgress(conversationId: Uuid, steps: Int, tokensIn: Long, tokensOut: Long) {
         if (conversationId !in trackedTasks) return

@@ -181,6 +181,12 @@ object BotPrompts {
                 "deleted after this turn. Report results inline or request `workspace` for persistent files.",
         )
         appendLine("- `<core_memory>` and `memory_recall` are read-only background context; never write memories.")
+        appendLine(
+            "- When registering deliverables with `task_register_artifact`, classify report-style Markdown " +
+                "(reports, analyses, summaries, plans, briefings, notes) as `type=\"text\"` (with " +
+                "`mime_type=\"text/markdown\"`), NOT `type=\"file\"`; reserve `type=\"file\"` for source code, " +
+                "HTML pages, data exports, binary files, or persistent workspace files.",
+        )
         append(
             "- Your final direct assistant reply IS your task summary delivered to the Main Bot — write concise, " +
                 "verified plain Markdown (no raw HTML).",

@@ -100,6 +100,7 @@ import me.rerere.rikkahub.ui.components.richtext.RichMarkdownContent
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.pages.chat.MessageJumper
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.openUrl
@@ -187,6 +188,17 @@ fun TaskSessionDetailPage(
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
+    var isRecentScroll by remember { mutableStateOf(false) }
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            isRecentScroll = true
+            delay(1500)
+            isRecentScroll = false
+        } else {
+            delay(1500)
+            isRecentScroll = false
+        }
+    }
     val showBrowserFab = browserSessionStates.liveSessionFor(conversationId.toString()) != null
     val messageNodes = conversation.messageNodes
     val messages = conversation.currentMessages
@@ -693,6 +705,41 @@ fun TaskSessionDetailPage(
                 }
             }
 
+            MessageJumper(
+                show = selectedTab == 0 &&
+                    messageNodes.isNotEmpty() &&
+                    isRecentScroll &&
+                    !listState.isScrollInProgress &&
+                    settings.displaySetting.showMessageJumper,
+                onLeft = settings.displaySetting.messageJumperOnLeft,
+                scope = scope,
+                state = listState,
+                onJumpTop = {
+                    following = false
+                    scope.launch { listState.scrollToItem(0) }
+                },
+                onJumpPrev = {
+                    following = false
+                    scope.launch {
+                        listState.animateScrollToItem((listState.firstVisibleItemIndex - 1).coerceAtLeast(0))
+                    }
+                },
+                onJumpNext = {
+                    following = false
+                    scope.launch {
+                        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                        listState.animateScrollToItem((listState.firstVisibleItemIndex + 1).coerceAtMost(lastIdx))
+                    }
+                },
+                onJumpBottom = {
+                    following = true
+                    scope.launch {
+                        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                        listState.scrollToItem(lastIdx)
+                    }
+                },
+            )
+
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -759,6 +806,7 @@ private fun TaskMetadataHeaderCard(
         }
     }
     val durationMs = ((session.finishedAtMs ?: nowMs) - session.createdAtMs).coerceAtLeast(0L)
+    val (contextTokens, contextWindow) = rememberTaskContextUsage(session)
     val resolvedModelName = remember(settings, session.resolvedModelId) {
         settings.findModelById(session.resolvedModelId)
             ?.let { it.displayName.ifBlank { it.modelId } }
@@ -849,10 +897,10 @@ private fun TaskMetadataHeaderCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = if (session.maxTrips > 0) {
@@ -863,9 +911,19 @@ private fun TaskMetadataHeaderCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (contextTokens > 0L) {
+                    Text(
+                        text = stringResource(
+                            R.string.task_context_usage_label,
+                            formatContextUsage(contextTokens, contextWindow),
+                        ),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 Text(
                     text = "Token ↑${formatTokenCount(session.tokensIn)} / ↓${formatTokenCount(session.tokensOut)}",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
@@ -923,6 +981,7 @@ private fun TaskFinalSummaryCard(summary: String, onClickCitation: (String) -> U
 
 @Composable
 private fun TaskArtifactPreviewItem(artifact: TaskArtifact, onClickCitation: (String) -> Unit) {
+    val navController = LocalNavController.current
     val safeId = remember(artifact.id) { artifact.id.replace("\"", "") }
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -960,7 +1019,17 @@ private fun TaskArtifactPreviewItem(artifact: TaskArtifact, onClickCitation: (St
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
             )
+            androidx.compose.material3.TextButton(
+                onClick = { navController.navigate(Screen.ArtifactViewer(artifactId = artifact.id)) },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.artifact_viewer_fullscreen_preview),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
         }
         RichMarkdownContent(
             content = "<artifact id=\"$safeId\" />",

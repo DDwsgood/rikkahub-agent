@@ -260,6 +260,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         current = conversation,
                         vm = vm,
                         settings = setting,
+                        isDrawerOpen = true,
                         onOpenWorkspaceHub = { showWorkspaceHubFromDrawer = true },
                     )
                 }
@@ -298,6 +299,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         current = conversation,
                         vm = vm,
                         settings = setting,
+                        isDrawerOpen = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open,
                         onCloseDrawer = { scope.launch { drawerState.close() } },
                         onOpenWorkspaceHub = { showWorkspaceHubFromDrawer = true },
                     )

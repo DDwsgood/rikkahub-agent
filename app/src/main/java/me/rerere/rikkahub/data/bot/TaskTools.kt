@@ -1003,9 +1003,13 @@ fun taskRegisterArtifactTool(
     name = "task_register_artifact",
     description = "Register a deliverable artifact (file, image, video, url, or text) so the user can access it " +
         "via <artifact id=\"...\" /> and optionally expose readable text contents directly to the Main Bot in your " +
-        "task report. Store temporary reports or converted text dumps in `/tmp`. Set " +
-        "`expose_to_parent = true` ONLY for directly readable text artifacts; NEVER set it on binary files " +
-        "(convert binary data such as Excel/PDF to readable text in `/tmp` using tools like openpyxl/python3 first).",
+        "task report. Classify report-style Markdown documents (research reports, analyses, summaries, proposals, " +
+        "briefings, notes) as `type = \"text\"` (with `mime_type = \"text/markdown\"`, passing inline `content` or " +
+        "a `/tmp/*.md` path) — NEVER as `type = \"file\"`. Reserve `type = \"file\"` for source code, HTML pages, " +
+        "data exports (CSV/JSON/XLSX), binary deliverables (PDF/DOCX/archives), or persistent workspace files. " +
+        "Store temporary reports or converted text dumps in `/tmp`. Set `expose_to_parent = true` ONLY for " +
+        "directly readable text artifacts; NEVER set it on binary files (convert binary data such as Excel/PDF to " +
+        "readable text in `/tmp` using tools like openpyxl/python3 first).",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -1014,7 +1018,12 @@ fun taskRegisterArtifactTool(
                     put("enum", buildJsonArray {
                         WORKER_ALLOWED_ARTIFACT_TYPES.forEach { add(it.wire) }
                     })
-                    put("description", "Artifact type: file, image, video, url, or text.")
+                    put(
+                        "description",
+                        "Artifact type: text (for report-style Markdown, analyses, summaries, briefings, notes), " +
+                            "file (for source code, HTML, data exports, binary documents, or workspace files), " +
+                            "image, video, or url.",
+                    )
                 })
                 put("title", buildJsonObject {
                     put("type", "string")

@@ -15,6 +15,11 @@ import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.File
 import kotlin.uuid.Uuid
 
+data class RecentArtifactMeta(
+    val artifact: TaskArtifact,
+    val hasInlineContent: Boolean,
+)
+
 class TaskArtifactRepository(
     private val dao: TaskArtifactDao,
     private val managedArtifactsRoot: File? = null,
@@ -50,6 +55,12 @@ class TaskArtifactRepository(
     fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifact>> =
         dao.observeRecentMeta(limit).map { list -> list.map { it.toModel() } }
 
+    /** Lightweight recent list paired with a boolean indicating whether inline `content` is present. */
+    fun observeRecentMetaWithContentFlag(limit: Int = 40): Flow<List<RecentArtifactMeta>> =
+        dao.observeRecentMeta(limit).map { list ->
+            list.map { row -> RecentArtifactMeta(artifact = row.toModel(), hasInlineContent = row.hasContent) }
+        }
+
     /** Reactive map of artifact counts keyed by task conversation ID. */
     fun observeCountsByTask(): Flow<Map<Uuid, Int>> =
         dao.observeCountsByTask().map { rows ->
@@ -84,6 +95,24 @@ class TaskArtifactRepository(
         if (!WorkspaceSafeFiles.deleteRecursivelyNoFollow(target)) {
             Logging.log(TAG, "Failed to delete staged artifact directory: $target")
         }
+    }
+
+    suspend fun deleteById(artifact: TaskArtifact) {
+        dao.deleteById(artifact.id)
+        val rawPath = artifact.uriOrPath?.trim().orEmpty()
+        val root = managedArtifactsRoot
+        if (root != null && rawPath.startsWith("/")) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val rootPath = root.toPath().normalize()
+                    val candidate = File(rawPath).toPath().normalize()
+                    if (candidate.startsWith(rootPath) && candidate != rootPath) {
+                        WorkspaceSafeFiles.deleteRecursivelyNoFollow(candidate.toFile())
+                    }
+                }
+            }
+        }
+        messageFtsManager?.indexTaskArtifacts(artifact.taskConversationId.toString())
     }
 
     suspend fun deleteForTask(taskConversationId: Uuid) {

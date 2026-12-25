@@ -7,12 +7,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.ModelTier
 import me.rerere.rikkahub.data.bot.PendingTaskEscalation
@@ -35,13 +38,17 @@ import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.mainMemoryOwner
+import me.rerere.rikkahub.data.repository.RecentArtifactMeta
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.CronJobScheduler
+import me.rerere.rikkahub.ui.components.richtext.isRootfsVirtualPath
 import me.rerere.rikkahub.workflow.repository.WorkflowRepository
+import java.io.File
 import kotlin.uuid.Uuid
 
 class ChatDrawerVM(
@@ -74,8 +81,79 @@ class ChatDrawerVM(
     val scratchpads: StateFlow<List<TaskSession>> = taskSessionRepo.observeScratchpads(limit = 40)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val recentArtifacts: StateFlow<List<TaskArtifact>> = taskArtifactRepo.observeRecentMeta(limit = 80)
+    private val artifactRefreshTick = MutableStateFlow(0L)
+
+    val recentArtifacts: StateFlow<List<TaskArtifact>> = combine(
+        taskArtifactRepo.observeRecentMetaWithContentFlag(limit = 80),
+        artifactRefreshTick,
+    ) { items, _ -> items }
+        .map { items ->
+            withContext(Dispatchers.IO) {
+                filterExistingArtifacts(items)
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun refreshArtifactAvailability() {
+        artifactRefreshTick.value += 1L
+    }
+
+    fun deleteArtifact(artifact: TaskArtifact) {
+        viewModelScope.launch {
+            taskArtifactRepo.deleteById(artifact)
+        }
+    }
+
+    private suspend fun filterExistingArtifacts(items: List<RecentArtifactMeta>): List<TaskArtifact> {
+        if (items.isEmpty()) return emptyList()
+        var cachedWorkspaceId: String? = null
+        var workspaceChecked = false
+        suspend fun resolveWorkspaceId(): String? {
+            if (workspaceChecked) return cachedWorkspaceId
+            workspaceChecked = true
+            val configured = runCatching {
+                settingsStore.settingsFlow.value.assistants
+                    .firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
+                    ?.workspaceId
+                    ?.toString()
+            }.getOrNull()
+            cachedWorkspaceId = when {
+                !configured.isNullOrBlank() && workspaceRepo.getById(configured) != null -> configured
+                else -> {
+                    val all = runCatching { workspaceRepo.getAll() }.getOrDefault(emptyList())
+                    all.firstOrNull { it.shellStatus == WorkspaceShellStatus.READY.name }?.id
+                        ?: all.firstOrNull()?.id
+                }
+            }
+            return cachedWorkspaceId
+        }
+        return items.mapNotNull { entry ->
+            val artifact = entry.artifact
+            if (artifact.type == ArtifactType.URL || entry.hasInlineContent) {
+                return@mapNotNull artifact
+            }
+            val rawPath = artifact.uriOrPath?.trim().orEmpty()
+            if (rawPath.isEmpty()) return@mapNotNull null
+            if (rawPath.startsWith("http://", ignoreCase = true) ||
+                rawPath.startsWith("https://", ignoreCase = true) ||
+                rawPath.startsWith("content://", ignoreCase = true)
+            ) {
+                return@mapNotNull artifact
+            }
+            val exists = if (isRootfsVirtualPath(rawPath)) {
+                val wsId = resolveWorkspaceId()
+                wsId != null && runCatching { workspaceRepo.rootfsFileSize(wsId, rawPath) >= 0L }.getOrDefault(false)
+            } else {
+                val hostPath = if (rawPath.startsWith("file://", ignoreCase = true)) {
+                    runCatching { android.net.Uri.parse(rawPath).path }.getOrNull().orEmpty()
+                } else {
+                    rawPath
+                }
+                hostPath.isNotEmpty() && File(hostPath).isFile
+            }
+            if (exists) artifact else null
+        }
+    }
 
     val artifactCountByTask: StateFlow<Map<Uuid, Int>> = taskArtifactRepo.observeCountsByTask()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())

@@ -31,6 +31,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
@@ -41,6 +42,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkahub.R
@@ -164,6 +166,9 @@ fun BrowserAddressBar(
                     contentDescription = stringResource(R.string.browser_address_bar_refresh),
                 )
             }
+            val uriHandler = LocalUriHandler.current
+            val canOpenExternal = url.startsWith("http://", ignoreCase = true) ||
+                url.startsWith("https://", ignoreCase = true)
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
                     Icon(
@@ -175,6 +180,16 @@ fun BrowserAddressBar(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false },
                 ) {
+                    if (canOpenExternal) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.artifact_viewer_open_in_default_browser)) },
+                            leadingIcon = { Icon(HugeIcons.Earth, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                runCatching { uriHandler.openUri(url) }
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.browser_address_bar_stop_ai)) },
                         onClick = {

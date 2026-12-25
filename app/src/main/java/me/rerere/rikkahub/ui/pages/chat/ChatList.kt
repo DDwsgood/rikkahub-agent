@@ -995,11 +995,15 @@ private fun ChatSuggestionsRow(
 }
 
 @Composable
-private fun BoxScope.MessageJumper(
+internal fun BoxScope.MessageJumper(
     show: Boolean,
     onLeft: Boolean,
     scope: CoroutineScope,
-    state: LazyListState
+    state: LazyListState,
+    onJumpTop: (() -> Unit)? = null,
+    onJumpPrev: (() -> Unit)? = null,
+    onJumpNext: (() -> Unit)? = null,
+    onJumpBottom: (() -> Unit)? = null,
 ) {
     AnimatedVisibility(
         visible = show,
@@ -1017,9 +1021,8 @@ private fun BoxScope.MessageJumper(
         ) {
             Surface(
                 onClick = {
-                    scope.launch {
-                        state.scrollToItem(0)
-                    }
+                    if (onJumpTop != null) onJumpTop()
+                    else scope.launch { state.scrollToItem(0) }
                 },
                 shape = CircleShape,
                 tonalElevation = 4.dp,
@@ -1036,7 +1039,8 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
-                    scope.launch {
+                    if (onJumpPrev != null) onJumpPrev()
+                    else scope.launch {
                         state.animateScrollToItem(
                             (state.firstVisibleItemIndex - 1).fastCoerceAtLeast(
                                 0
@@ -1059,8 +1063,10 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
-                    scope.launch {
-                        state.animateScrollToItem(state.firstVisibleItemIndex + 1)
+                    if (onJumpNext != null) onJumpNext()
+                    else scope.launch {
+                        val lastIdx = (state.layoutInfo.totalItemsCount - 1).fastCoerceAtLeast(0)
+                        state.animateScrollToItem((state.firstVisibleItemIndex + 1).coerceAtMost(lastIdx))
                     }
                 },
                 shape = CircleShape,
@@ -1077,8 +1083,9 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
-                    scope.launch {
-                        state.scrollToItem(state.layoutInfo.totalItemsCount - 1)
+                    if (onJumpBottom != null) onJumpBottom()
+                    else scope.launch {
+                        state.scrollToItem((state.layoutInfo.totalItemsCount - 1).fastCoerceAtLeast(0))
                     }
                 },
                 shape = CircleShape,

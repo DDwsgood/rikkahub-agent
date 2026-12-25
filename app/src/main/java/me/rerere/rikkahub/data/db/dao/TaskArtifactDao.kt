@@ -19,6 +19,7 @@ data class TaskArtifactMetaRow(
     @ColumnInfo(name = "mime_type") val mimeType: String?,
     @ColumnInfo(name = "created_at_ms") val createdAtMs: Long,
     @ColumnInfo(name = "expose_to_parent") val exposeToParent: Boolean = false,
+    @ColumnInfo(name = "has_content") val hasContent: Boolean = false,
 )
 
 /** Lightweight count projection per task conversation for drawer badges & filters. */
@@ -48,15 +49,24 @@ interface TaskArtifactDao {
     fun observeForTask(taskConversationId: String): Flow<List<TaskArtifactEntity>>
 
     @Query(
-        "SELECT id, task_conversation_id, type, title, description, uri_or_path, mime_type, created_at_ms, expose_to_parent " +
-            "FROM task_artifacts ORDER BY created_at_ms DESC LIMIT :limit"
+        "SELECT a.id, a.task_conversation_id, a.type, a.title, a.description, a.uri_or_path, a.mime_type, a.created_at_ms, a.expose_to_parent, " +
+            "(CASE WHEN a.content IS NOT NULL AND length(trim(a.content)) > 0 THEN 1 ELSE 0 END) AS has_content " +
+            "FROM task_artifacts a " +
+            "INNER JOIN task_sessions t ON t.conversation_id = a.task_conversation_id " +
+            "ORDER BY a.created_at_ms DESC LIMIT :limit"
     )
     fun observeRecentMeta(limit: Int = 40): Flow<List<TaskArtifactMetaRow>>
 
     @Query(
-        "SELECT task_conversation_id, COUNT(*) AS count FROM task_artifacts GROUP BY task_conversation_id"
+        "SELECT a.task_conversation_id, COUNT(*) AS count " +
+            "FROM task_artifacts a " +
+            "INNER JOIN task_sessions t ON t.conversation_id = a.task_conversation_id " +
+            "GROUP BY a.task_conversation_id"
     )
     fun observeCountsByTask(): Flow<List<TaskArtifactCountRow>>
+
+    @Query("DELETE FROM task_artifacts WHERE id = :id")
+    suspend fun deleteById(id: String)
 
     @Query("DELETE FROM task_artifacts WHERE task_conversation_id = :taskConversationId")
     suspend fun deleteForTask(taskConversationId: String)

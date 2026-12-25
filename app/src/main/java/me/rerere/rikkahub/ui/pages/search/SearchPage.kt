@@ -369,12 +369,19 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                                             }
 
                                             MessageSearchSource.ARTIFACT -> {
-                                                navController.navigate(
-                                                    Screen.TaskDetail(
-                                                        conversationId = result.conversationId,
-                                                        initialTab = 1,
+                                                val artifactId = result.messageId
+                                                    .removePrefix("artifact:")
+                                                    .takeIf { it.isNotBlank() && it != result.messageId }
+                                                if (artifactId != null) {
+                                                    navController.navigate(Screen.ArtifactViewer(artifactId))
+                                                } else {
+                                                    navController.navigate(
+                                                        Screen.TaskDetail(
+                                                            conversationId = result.conversationId,
+                                                            initialTab = 1,
+                                                        )
                                                     )
-                                                )
+                                                }
                                             }
 
                                             MessageSearchSource.TASK -> {

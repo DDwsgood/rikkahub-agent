@@ -6,7 +6,10 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.bot.ArtifactType
+import me.rerere.rikkahub.data.bot.BotPrompts
 import me.rerere.rikkahub.data.bot.ModelTier
+import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.taskReasoning
 import me.rerere.rikkahub.data.db.fts.FTS_HIGHLIGHT_END
@@ -153,5 +156,61 @@ class BotFrontendRedesignTest {
         // When deepModelId is unset (follow main), DEEP tier falls back to main model reasoning
         val followMain = settings.copy(deepModelId = null)
         assertEquals(ReasoningLevel.LOW, followMain.taskReasoning(mainModel, ModelTier.DEEP))
+    }
+
+    @Test
+    fun `formatContextUsage renders compact token count and percentage`() {
+        assertEquals("100.0K (10%)", formatContextUsage(100_000L, 1_000_000))
+        assertEquals("12.8K (10%)", formatContextUsage(12_800L, 128_000))
+        assertEquals("1.5M (75%)", formatContextUsage(1_500_000L, 2_000_000))
+        assertEquals("640 (1%)", formatContextUsage(640L, 100_000))
+        assertEquals("0 (0%)", formatContextUsage(0L, 128_000))
+    }
+
+    @Test
+    fun `detectHighlightLanguage and artifact classification identify code markdown and html`() {
+        assertEquals("python", detectHighlightLanguage("/workspace/analyze.py", null))
+        assertEquals("markdown", detectHighlightLanguage("/tmp/report.md", null))
+        assertEquals("xml", detectHighlightLanguage("/workspace/index.html", "text/html"))
+        assertEquals("kotlin", detectHighlightLanguage("MainActivity.kt", null))
+        assertEquals("dockerfile", detectHighlightLanguage("/workspace/Dockerfile", null))
+        assertEquals("json", detectHighlightLanguage("/tmp/out.bin", "application/json"))
+
+        val taskId = Uuid.parse("22222222-3333-4444-8555-666666666666")
+        val htmlArt = TaskArtifact(
+            id = "art_html",
+            taskConversationId = taskId,
+            type = ArtifactType.FILE,
+            title = "Dashboard",
+            description = "",
+            uriOrPath = "/workspace/dashboard.html",
+        )
+        val mdReportArt = TaskArtifact(
+            id = "art_md",
+            taskConversationId = taskId,
+            type = ArtifactType.TEXT,
+            title = "Q4 Analysis",
+            description = "",
+            content = "# Heading",
+            mimeType = "text/markdown",
+        )
+        val pyArt = TaskArtifact(
+            id = "art_py",
+            taskConversationId = taskId,
+            type = ArtifactType.FILE,
+            title = "script.py",
+            description = "",
+            uriOrPath = "/workspace/script.py",
+        )
+        assertTrue(isHtmlArtifact(htmlArt))
+        assertFalse(isMarkdownArtifact(htmlArt))
+        assertTrue(isMarkdownArtifact(mdReportArt))
+        assertFalse(isHtmlArtifact(mdReportArt))
+        assertFalse(isMarkdownArtifact(pyArt))
+        assertFalse(isHtmlArtifact(pyArt))
+
+        val workerPrompt = BotPrompts.buildTaskWorkerStablePrompt()
+        assertTrue(workerPrompt.contains("report-style Markdown"))
+        assertTrue(workerPrompt.contains("type=\"text\""))
     }
 }

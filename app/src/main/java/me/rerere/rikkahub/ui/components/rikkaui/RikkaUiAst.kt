@@ -151,6 +151,11 @@ internal object RikkaUiTags {
 
     val ALL_COMPONENTS = CATALOG_COMPONENTS + PRESET_COMPONENTS
 
+    private val canonicalNames = (PRIMITIVE_TAGS + DECLARATION_TAGS + ALL_COMPONENTS + "slot" + "svg")
+        .associateBy { it.lowercase() }
+
+    fun canonicalName(name: String): String = canonicalNames[name.lowercase()] ?: name
+
     val SVG_TAGS = setOf(
         "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
         "tspan", "textPath", "defs", "linearGradient", "radialGradient", "stop",

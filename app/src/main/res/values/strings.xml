@@ -3412,6 +3412,8 @@
   <!-- Context archive -->
   <string name="rikka_ui_too_complex">This interactive view is too complex to display. Ask for a simpler version.</string>
   <string name="rikka_ui_reply_drafted">Draft inserted into input</string>
+  <string name="rikka_ui_no_draft">Open this card in chat to review the form before sending.</string>
+  <string name="rikka_ui_invalid_data">Could not prepare the form. Check the fields and keep the JSON under 64 KB.</string>
   <string name="rikka_ui_export_png">Export card image</string>
   <string name="rikka_save_gallery">Save to gallery</string>
   <string name="rikka_slider_label">Adjust value</string>

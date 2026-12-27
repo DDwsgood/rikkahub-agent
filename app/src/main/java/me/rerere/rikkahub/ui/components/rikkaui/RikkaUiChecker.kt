@@ -96,7 +96,8 @@ internal object RikkaUiChecker {
                         if (node.origin == NodeOrigin.TAG && !node.svg) {
                             when (node.name) {
                                 "state" -> node.attrs.forEach { a ->
-                                    if (a.name == "persist" || a.name == "...") return@forEach
+                                    if (a.name == "persist" || a.name == "scope" || a.name == "...") return@forEach
+                                    if (node.stateScope() == RikkaStateScope.LOCAL) return@forEach
                                     if (stateDecls.containsKey(a.name)) {
                                         add("duplicate-name", DiagnosticSeverity.WARNING, "\"${a.name}\" is declared twice", node.pos)
                                     } else {

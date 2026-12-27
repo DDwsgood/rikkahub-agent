@@ -125,6 +125,17 @@ internal object RikkaUiDataBridge {
         java.security.MessageDigest.getInstance("SHA-256")
             .digest("${namespace.length}:$namespace$key".toByteArray(Charsets.UTF_8)).toHexString()
 
+    // Group opaque filenames by owner so deletion doesn't need to re-evaluate model output.
+    fun storagePrefix(conversation: String, message: String? = null): String =
+        "kv_${storageKey("conversation", conversation)}_" +
+            (message?.let { "${storageKey("message", it)}_" } ?: "")
+
+    fun storageFileName(namespace: String, key: String): String {
+        val conversation = namespace.substringBefore(':')
+        val owner = namespace.substringAfter(':').substringBefore('_')
+        return storagePrefix(conversation, owner) + storageKey(namespace, key) + ".json"
+    }
+
     /** Keep only a complete, independently addressable card and its document declarations. */
     fun pinSource(source: String, doc: RikkaDoc, card: RikkaNode.ElementNode): String? {
         val text = RikkaUiParser.prepare(source).text
@@ -142,6 +153,31 @@ internal object RikkaUiDataBridge {
         val encoded = json.encodeToString(JsonObject.serializer(), obj)
         if (encoded.toByteArray(Charsets.UTF_8).size > MAX_PERSIST_BYTES) return null
         return encoded
+    }
+
+    /** Reject unsupported or oversized fields instead of silently truncating a form. */
+    fun encodeReplyData(data: Any?): String? {
+        if (data !is Map<*, *>) return null
+        var budget = MAX_PERSIST_BYTES
+        fun valid(value: Any?, depth: Int): Boolean {
+            if (depth > 16 || --budget < 0) return false
+            return when (value) {
+                null, is Boolean -> true
+                is Number -> value.toDouble().isFinite()
+                is String -> {
+                    budget -= value.length
+                    budget >= 0
+                }
+                is List<*> -> value.size <= MAX_QUERY_ROWS && value.all { valid(it, depth + 1) }
+                is Map<*, *> -> value.size <= 500 && value.all { (key, item) ->
+                    key is String && valid(key, depth) && valid(item, depth + 1)
+                }
+                else -> false
+            }
+        }
+        if (!valid(data, 0)) return null
+        @Suppress("UNCHECKED_CAST")
+        return encodeStateMap(data as Map<String, Any?>)
     }
 
     fun decodeStateMap(raw: String?): Map<String, Any?>? {
@@ -352,5 +388,11 @@ internal object RikkaUiMemoryCache {
     @Synchronized
     fun clear() {
         map.clear()
+    }
+
+    @Synchronized
+    fun removeOwner(conversation: String, message: String?) {
+        val prefix = "$conversation:" + (message?.let { "${it}_" } ?: "")
+        map.keys.removeAll { it.startsWith(prefix) }
     }
 }

@@ -49,6 +49,7 @@ import org.koin.core.context.GlobalContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Host callbacks injected from ChatPage (or standalone viewers) so `rikka-ui` cards can
@@ -67,16 +68,19 @@ internal val LocalRikkaUiHost = compositionLocalOf { RikkaUiHostCallbacks() }
  * Lightweight namespace-isolated local KV store (<= 64 KB per key) and pinned micro-app registry
  * for `<state persist="scope_key" />` and the Drawer Pinned Widgets bar.
  */
-internal class RikkaUiStateStore private constructor(appContext: Context) {
-    private val kvDir = File(appContext.filesDir, "rikka_ui_kv")
-    private val pinnedFile = File(appContext.filesDir, "rikka_ui_pinned_widgets.json")
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cache = ConcurrentHashMap<String, Map<String, Any?>>()
+internal class RikkaUiStateStore(
+    filesDir: File,
+    ioScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    private val kvDir = File(filesDir, "rikka_ui_kv")
+    private val pinnedFile = File(filesDir, "rikka_ui_pinned_widgets.json")
+    private val cache = ConcurrentHashMap<String, MutableStateFlow<Map<String, Any?>>>()
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private val _pinnedWidgets = MutableStateFlow<List<PinnedRikkaWidget>>(emptyList())
     val pinnedWidgets: StateFlow<List<PinnedRikkaWidget>> = _pinnedWidgets.asStateFlow()
     private val pending = ConcurrentHashMap<File, String>()
+    private val deletions = ConcurrentLinkedQueue<Pair<String, String?>>()
     private val wakeWriter = Channel<Unit>(Channel.CONFLATED)
 
     init {
@@ -89,6 +93,23 @@ internal class RikkaUiStateStore private constructor(appContext: Context) {
             }
             // One writer per store. New updates replace queued values for the same file.
             for (signal in wakeWriter) {
+                while (true) {
+                    val (conversation, message) = deletions.poll() ?: break
+                    val prefix = RikkaUiDataBridge.storagePrefix(conversation, message)
+                    synchronized(this@RikkaUiStateStore) {
+                        cache.keys.removeAll { it.startsWith(prefix) }
+                        pending.keys.removeAll { it.name.startsWith(prefix) }
+                        val kept = _pinnedWidgets.value.filterNot {
+                            it.conversationId == conversation &&
+                                (message == null || it.surfaceKey?.startsWith("${message}_") == true)
+                        }
+                        if (kept.size != _pinnedWidgets.value.size) {
+                            _pinnedWidgets.value = kept
+                            persistPinnedAsync(kept)
+                        }
+                    }
+                    kvDir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
+                }
                 for (target in pending.keys) {
                     val text = pending.remove(target) ?: continue
                     runCatching {
@@ -102,26 +123,40 @@ internal class RikkaUiStateStore private constructor(appContext: Context) {
         }
     }
 
+    fun removeOwner(conversation: Uuid, message: Uuid? = null) {
+        RikkaUiMemoryCache.removeOwner(conversation.toString(), message?.toString())
+        deletions.add(conversation.toString() to message?.toString())
+        wakeWriter.trySend(Unit)
+    }
+
     private fun enqueue(file: File, text: String) {
         pending[file] = text
         wakeWriter.trySend(Unit)
     }
 
-    suspend fun loadPersisted(namespace: String, key: String): Map<String, Any?>? = withContext(Dispatchers.IO) {
-        val id = RikkaUiDataBridge.storageKey(namespace, key)
+    suspend fun observePersisted(namespace: String, key: String): StateFlow<Map<String, Any?>> = withContext(Dispatchers.IO) {
+        val id = RikkaUiDataBridge.storageFileName(namespace, key)
         cache[id]?.let { return@withContext it }
-        val file = File(kvDir, "kv_$id.json")
+        val file = File(kvDir, id)
         val decoded = runCatching {
-            if (file.isFile) RikkaUiDataBridge.decodeStateMap(file.readText(Charsets.UTF_8)) else null
-        }.getOrNull() ?: return@withContext null
-        cache.putIfAbsent(id, decoded) ?: decoded
+            // Older releases used a single opaque digest. Migrate on first use.
+            val legacy = File(kvDir, "kv_${RikkaUiDataBridge.storageKey(namespace, key)}.json")
+            if (!file.exists() && legacy.isFile) legacy.renameTo(file)
+            val source = if (file.isFile) file else legacy
+            if (source.isFile) RikkaUiDataBridge.decodeStateMap(source.readText(Charsets.UTF_8)) else null
+        }.getOrNull().orEmpty()
+        val flow = MutableStateFlow(decoded)
+        cache.putIfAbsent(id, flow) ?: flow
     }
 
+    @Synchronized
     fun savePersisted(namespace: String, key: String, values: Map<String, Any?>) {
-        val id = RikkaUiDataBridge.storageKey(namespace, key)
-        val encoded = RikkaUiDataBridge.encodeStateMap(values) ?: return
-        cache[id] = values.toMap()
-        enqueue(File(kvDir, "kv_$id.json"), encoded)
+        val id = RikkaUiDataBridge.storageFileName(namespace, key)
+        val flow = cache[id] ?: return // Only mounted, restored scopes can write.
+        val merged = flow.value + values
+        val encoded = RikkaUiDataBridge.encodeStateMap(merged) ?: return
+        flow.value = merged
+        enqueue(File(kvDir, id), encoded)
     }
 
     @Synchronized
@@ -161,7 +196,7 @@ internal class RikkaUiStateStore private constructor(appContext: Context) {
 
         fun getInstance(context: Context): RikkaUiStateStore =
             instance ?: synchronized(this) {
-                instance ?: RikkaUiStateStore(context.applicationContext).also { instance = it }
+                instance ?: RikkaUiStateStore(context.applicationContext.filesDir).also { instance = it }
             }
     }
 }

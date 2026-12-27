@@ -464,7 +464,10 @@ private fun MessagePartsBlock(
 
     if (shouldCollapseProcess && split.processParts.isNotEmpty()) {
         val processBlocks = remember(partsKey) { split.processParts.groupMessageParts() }
-        val finalBlocks = remember(partsKey) { split.finalParts.groupMessageParts() }
+        val finalBlocks = remember(partsKey) {
+            // Keep the same widget namespace before and after collapsing the tool transcript.
+            split.finalParts.groupMessageParts(indexOffset = split.processParts.size)
+        }
         val summaryLabel = if (processedDurationMs != null) {
             stringResource(R.string.chat_message_processed_duration, formatProcessedDuration(processedDurationMs))
         } else {

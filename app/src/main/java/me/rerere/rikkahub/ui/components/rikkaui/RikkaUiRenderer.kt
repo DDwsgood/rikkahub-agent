@@ -10,10 +10,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.material3.Slider
 import androidx.compose.material3.TextButton
 import kotlin.uuid.Uuid
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -82,6 +78,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -211,6 +208,11 @@ internal fun RikkaUiView(
                     toastMsg = context.getString(R.string.chat_message_copied)
                 }
             },
+            onDataDraft = { text ->
+                latestHost.onReplyDraft?.invoke(text)
+                    ?: run { toastMsg = context.getString(R.string.rikka_ui_no_draft) }
+            },
+            onInvalidData = { toastMsg = context.getString(R.string.rikka_ui_invalid_data) },
             onIntent = { spec ->
                 val ok = launchRikkaIntent(context, spec)
                 if (!ok) toastMsg = context.getString(R.string.rikka_ui_intent_failed)
@@ -225,7 +227,8 @@ internal fun RikkaUiView(
                 }
             },
             onSavePersisted = { key, values ->
-                if (surfaceKey != null) stateStore.savePersisted(effectiveSurfaceKey, key, values)
+                val namespace = key.namespace(effectiveSurfaceKey, viewerId?.toString())
+                if (surfaceKey != null && namespace != null) stateStore.savePersisted(namespace, key.name, values)
             },
             onSnapshotChanged = { snap -> RikkaUiMemoryCache.put(effectiveSurfaceKey, snap) },
             initialSnapshot = RikkaUiMemoryCache.get(effectiveSurfaceKey),
@@ -234,15 +237,18 @@ internal fun RikkaUiView(
 
     surface.update(doc)
     // Load on IO before allowing gestures/timers, so a late restore cannot replace an edit.
-    val persistKeys = if (surfaceKey == null) emptyList() else surface.persistKeys
-    var restored by remember(surface) { mutableStateOf(emptySet<String>()) }
-    if (!restored.containsAll(persistKeys)) {
-        LaunchedEffect(surface, persistKeys) {
-            for (key in persistKeys - restored) {
-                stateStore.loadPersisted(effectiveSurfaceKey, key)?.let { surface.restorePersisted(key, it) }
-                restored = restored + key
+    val persistKeys = if (surfaceKey == null) emptyList() else surface.persistKeys.filter { !it.shared || viewerId != null }
+    var restored by remember(surface) { mutableStateOf(emptySet<RikkaPersistKey>()) }
+    for (key in persistKeys) {
+        LaunchedEffect(surface, key) {
+            val namespace = key.namespace(effectiveSurfaceKey, viewerId?.toString()) ?: return@LaunchedEffect
+            stateStore.observePersisted(namespace, key.name).collect { values ->
+                surface.restorePersisted(key, values)
+                if (key !in restored) restored = restored + key
             }
         }
+    }
+    if (!restored.containsAll(persistKeys)) {
         StreamingAutoShimmerBar(modifier)
         return
     }
@@ -871,8 +877,11 @@ private fun isInlineCompatibleNode(node: RikkaNode): Boolean =
 
 private val BLOCK_MARKDOWN_LINE_REGEX = Regex("""^(?:\s*#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|\s*>\s|\s*```|\s*~~~|\s*\|)""")
 
-private fun hasBlockMarkdownStructure(text: String): Boolean {
-    if (text.contains("\n\n")) return true
+internal fun hasBlockMarkdownStructure(text: String): Boolean {
+    // A line of prose followed by an indented <text> is a separate paragraph, even
+    // without a blank line. Keep genuinely inline badges and numbers in the same run.
+    if (text.contains("\n\n") || text.trimEnd(' ', '\t').endsWith('\n') ||
+        text.trimStart(' ', '\t').startsWith('\n')) return true
     return text.lines().any { BLOCK_MARKDOWN_LINE_REGEX.containsMatchIn(it) }
 }
 
@@ -903,12 +912,7 @@ private fun RenderMixedInlineRun(nodes: List<RikkaNode>, ctx: RenderCtx) {
                 }
                 val chunk = sb.toString().trim()
                 if (chunk.isNotEmpty()) {
-                    InlineMathText(
-                        text = chunk,
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        lineHeight = 20.sp,
-                    )
+                    ctx.renderMarkdown(chunk)
                 }
             } else {
                 RenderSingleNode(nodes[idx], inlineCtx)
@@ -1266,10 +1270,9 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
         "Number" -> {
             val v = RikkaUiExpr.toDouble(props["value"])
             val shouldAnimate = RikkaUiExpr.isTruthy(props["animate"])
-            val animVal by animateFloatAsState(
-                targetValue = if (v.isFinite()) v.toFloat() else 0f,
-                animationSpec = if (!shouldAnimate || ctx.isDraggingControl.value) snap() else tween(200, easing = FastOutSlowInEasing),
-                label = "NumberRoll",
+            val animVal = rikkaAnimatedFloat(
+                if (v.isFinite()) v.toFloat() else 0f,
+                shouldAnimate && !ctx.isDraggingControl.value,
             )
             val displayNum = if (shouldAnimate && v.isFinite()) animVal.toDouble() else v
             val txt = if (v.isFinite()) RikkaUiExpr.formatNum(displayNum) + (props["unit"]?.toString().orEmpty()) else ""
@@ -1316,13 +1319,21 @@ private fun RenderCard(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
     val pinned = pinId != null && pinId in ctx.pinnedIds
     val scope = rememberCoroutineScope()
     val layer = if (topLevel && (exportable || ctx.hasExportHandler)) rememberGraphicsLayer() else null
+    val exportLayer = if (layer != null) rememberGraphicsLayer() else null
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
     val exportBackground = MaterialTheme.colorScheme.surface
     var preview by remember(node.pos) { mutableStateOf<Bitmap?>(null) }
-    val export: (() -> Unit)? = if (layer == null) ctx.onExportPng else ({
+    val export: (() -> Unit)? = if (layer == null || exportLayer == null) ctx.onExportPng else ({
         scope.launch {
             try {
                 check(layer.size.width.toLong() * layer.size.height in 1L..12_000_000L)
-                val image = layer.toImageBitmap()
+                // Only the exported bitmap needs an opaque backdrop. Keep the live layer transparent.
+                exportLayer.record(density, direction, layer.size) {
+                    drawRect(exportBackground)
+                    drawLayer(layer)
+                }
+                val image = exportLayer.toImageBitmap()
                 preview = image.asAndroidBitmap()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1352,10 +1363,7 @@ private fun RenderCard(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
         Column(
             modifier = Modifier.fillBlockWidth(ctx)
                 .then(if (layer == null) Modifier else Modifier.drawWithContent {
-                    layer.record {
-                        drawRect(exportBackground)
-                        this@drawWithContent.drawContent()
-                    }
+                    layer.record { this@drawWithContent.drawContent() }
                     drawLayer(layer)
                 })
                 .then(clickMod)
@@ -2393,11 +2401,7 @@ private fun RenderProgress(props: Map<String, Any?>, ctx: RenderCtx) {
     val curVal = RikkaUiExpr.toDouble(props["value"]).let { if (it.isFinite()) it else 0.0 }
     val pct = (curVal / maxVal).toFloat().coerceIn(0f, 1f)
     val shouldAnimate = props["animate"] == null || RikkaUiExpr.isTruthy(props["animate"])
-    val animatedPct by animateFloatAsState(
-        targetValue = pct,
-        animationSpec = if (!shouldAnimate || ctx.isDraggingControl.value) snap() else tween(200, easing = FastOutSlowInEasing),
-        label = "ProgressFill",
-    )
+    val animatedPct = rikkaAnimatedFloat(pct, shouldAnimate && !ctx.isDraggingControl.value)
     val label = props["label"]?.toString().orEmpty()
     val valueText = props["valueText"]?.toString() ?: "${(pct * 100f).roundToInt()}%"
     val tone = props["tone"]?.toString()?.lowercase() ?: "accent"

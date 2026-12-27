@@ -15,6 +15,7 @@ import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiStateStore
 import me.rerere.workspace.ProotShellRunner
 import me.rerere.workspace.RootfsInstaller
 import me.rerere.workspace.WorkspaceBindMount
@@ -24,6 +25,7 @@ import java.io.File
 
 val repositoryModule = module {
     single {
+        val context = get<Context>()
         ConversationRepository(
             conversationDAO = get(),
             conversationCompactionDAO = get(),
@@ -35,6 +37,9 @@ val repositoryModule = module {
             draftStore = get<me.rerere.rikkahub.data.files.ChatDraftStore>(),
             taskArtifactRepository = get(),
             taskSessionRepository = get(),
+            removeWidgetState = { conversation, message ->
+                RikkaUiStateStore.getInstance(context).removeOwner(conversation, message)
+            },
         )
     }
 

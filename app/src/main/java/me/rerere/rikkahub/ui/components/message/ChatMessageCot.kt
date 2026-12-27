@@ -48,6 +48,7 @@ sealed interface MessagePartBlock {
  * 连续的 Reasoning、客户端 Tool 和 ServerTool 会被分组到一个 ThinkingBlock 中
  */
 fun List<UIMessagePart>.groupMessageParts(
+    indexOffset: Int = 0,
     expandTool: (UIMessagePart.Tool) -> List<UIMessagePart.Tool> = { it.expandBatchToolForDisplay() },
 ): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
@@ -82,7 +83,7 @@ fun List<UIMessagePart>.groupMessageParts(
 
             else -> {
                 flushThinkingSteps()
-                result.add(MessagePartBlock.ContentBlock(part, index))
+                result.add(MessagePartBlock.ContentBlock(part, indexOffset + index))
             }
         }
     }

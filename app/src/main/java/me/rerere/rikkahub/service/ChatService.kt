@@ -6337,6 +6337,7 @@ class ChatService(
                     if (latest === currentConversation) updatedConversation
                     else buildConversationAfterMessageDelete(latest, messageId) ?: latest,
                 )
+                conversationRepo.removeMessageWidgetState(conversationId, messageId)
                 // Deleting a message can remove the approval that was holding the queue back.
                 dispatchNextQueuedMessage(conversationId)
             }

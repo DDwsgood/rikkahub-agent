@@ -1,9 +1,6 @@
 package me.rerere.rikkahub.ui.components.rikkaui
 
 import android.graphics.Paint
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -22,7 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,6 +66,15 @@ internal data class ParsedChartData(
     val series: List<ChartSeriesData>,
 )
 
+internal fun interpolateChart(from: ParsedChartData, to: ParsedChartData, t: Float) =
+    to.copy(series = to.series.mapIndexed { index, series ->
+        val previous = from.series[index].values
+        series.copy(values = series.values.mapIndexed { i, value ->
+            val start = previous.getOrElse(i) { value }
+            start + (value - start) * t
+        })
+    })
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RikkaChartView(
@@ -91,37 +97,8 @@ internal fun RikkaChartView(
     val targetParsed = remember(rawData, xKeyProp, yProp, namesProp, colorsProp, palette) {
         parseChartData(rawData, xKeyProp, yProp, namesProp, colorsProp, palette)
     }
-    // Smooth interpolation between series snapshots when `animate` is enabled and user isn't dragging a slider
-    var prevParsed by remember { mutableStateOf(targetParsed) }
-    val progress = remember { Animatable(1f) }
-    LaunchedEffect(targetParsed, animate, isDragging) {
-        if (!animate || isDragging || prevParsed === targetParsed ||
-            prevParsed.labels.size != targetParsed.labels.size ||
-            prevParsed.series.size != targetParsed.series.size
-        ) {
-            prevParsed = targetParsed
-            progress.snapTo(1f)
-        } else {
-            progress.snapTo(0f)
-            progress.animateTo(1f, animationSpec = tween(200, easing = FastOutSlowInEasing))
-            prevParsed = targetParsed
-        }
-    }
-    val t = progress.value
-    val parsed = if (t >= 0.999f || prevParsed.series.size != targetParsed.series.size) {
-        targetParsed
-    } else {
-        targetParsed.copy(
-            series = targetParsed.series.mapIndexed { sIdx, s ->
-                val pVals = prevParsed.series[sIdx].values
-                s.copy(
-                    values = s.values.mapIndexed { i, v ->
-                        val pv = pVals.getOrElse(i) { v }
-                        pv + (v - pv) * t
-                    }
-                )
-            }
-        )
+    val parsed = key(type, targetParsed.labels, targetParsed.series.map { it.key }) {
+        rikkaAnimatedValue(targetParsed, animate && !isDragging, ::interpolateChart).value
     }
     var activeIndex by remember(rawData) { mutableStateOf<Int?>(null) }
 
@@ -224,14 +201,33 @@ internal fun RikkaChartView(
                 )
             }
             else -> {
+                if (!isSpark && goal != null && goal.isFinite()) {
+                    // Keep the label outside the plot, including when the goal is its upper bound.
+                    Row(
+                        modifier = Modifier.align(Alignment.End),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Canvas(Modifier.size(22.dp, 2.dp)) {
+                            drawLine(
+                                palette.warning, Offset(0f, center.y), Offset(size.width, center.y),
+                                strokeWidth = 1.6.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f)),
+                            )
+                        }
+                        Text(
+                            goalLabel?.takeIf { it.isNotBlank() } ?: ("目标 " + formatCompactTick(goal) + unit.orEmpty()),
+                            color = palette.warning, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 RikkaCartesianChart(
                     type = if (isSpark) "spark" else normalizedType,
                     parsed = parsed,
                     activeIndex = active,
                     palette = palette,
                     goal = goal,
-                    goalLabel = goalLabel,
-                    unit = unit,
                     onSelect = { activeIndex = if (activeIndex == it) null else it },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -314,8 +310,6 @@ private fun RikkaCartesianChart(
     activeIndex: Int?,
     palette: SvgPalette,
     goal: Double? = null,
-    goalLabel: String? = null,
-    unit: String? = null,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -524,22 +518,6 @@ private fun RikkaCartesianChart(
                 strokeWidth = 1.6.dp.toPx(),
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
             )
-            val gText = goalLabel?.takeIf { it.isNotBlank() }
-                ?: ("目标 " + formatCompactTick(goal) + unit.orEmpty())
-            val gPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = goalColor.toArgb()
-                textSize = 10.sp.toPx()
-                textAlign = Paint.Align.RIGHT
-                isFakeBoldText = true
-            }
-            drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawText(
-                    gText,
-                    leftPad + plotW - 2.dp.toPx(),
-                    (gy - 4.dp.toPx()).coerceAtLeast(topPad + 10.dp.toPx()),
-                    gPaint,
-                )
-            }
         }
 
         // X-axis category labels (auto-thinned so labels never collide on mobile)

@@ -755,7 +755,10 @@ internal object RikkaUiExpr {
 
     data class Alias(val scope: RikkaScope, val expr: RikkaExpr)
 
-    class RikkaScope(val parent: RikkaScope? = null) {
+    class RikkaScope(
+        val parent: RikkaScope? = null,
+        val localFields: Map<String, String>? = parent?.localFields,
+    ) {
         private val vars = HashMap<String, Any?>()
         private var aliases: HashMap<String, Alias>? = null
 

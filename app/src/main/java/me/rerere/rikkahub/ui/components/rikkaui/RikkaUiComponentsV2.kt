@@ -6,7 +6,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -1071,11 +1070,7 @@ internal fun RenderGauge(
     val shouldAnimate = props["animate"] == null || RikkaUiExpr.isTruthy(props["animate"])
     val isDragging = ctx.isDraggingControl.value
 
-    val animFrac by animateFloatAsState(
-        targetValue = targetFrac,
-        animationSpec = if (!shouldAnimate || isDragging) snap() else tween(200, easing = FastOutSlowInEasing),
-        label = "GaugeValue",
-    )
+    val animFrac = rikkaAnimatedFloat(targetFrac, shouldAnimate && !isDragging)
 
     val zones: List<GaugeZone> = (props["zones"] as? List<*>)?.mapNotNull { item ->
         val m = item as? Map<*, *> ?: return@mapNotNull null

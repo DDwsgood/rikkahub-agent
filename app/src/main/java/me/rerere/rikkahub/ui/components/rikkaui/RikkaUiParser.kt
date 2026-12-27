@@ -15,8 +15,15 @@ internal object RikkaUiFormatDetector {
         RegexOption.IGNORE_CASE,
     )
 
-    private val DECLARATIVE_MARKER_REGEX = Regex(
-        """<(?:state|derive|define|query|timer|card|grid|grid-item|row|box|divider|spacer|list-item|Slider|Segmented|Button|Stepper|Toggle|MetricRow|Callout|Progress|Stat|Chart|DataTable|SearchImage|SourceList|Number|Skeleton|CodeBlock|Collapsible|Tabs|Tab|TextInput|Steps|Step|Flashcard|Quiz|QRCode|Gauge)\b|\{#(?:if|each)\b|\{@const\b|<badge(?:\s[^>]*)?>[\s\S]*?</badge>|<badge\b[^>]*\b(?:icon|color|variant|tone)\s*=|<list(?:\s[^>]*)?>[\s\S]*?</list>|<list\b[^>]*\bmarker\s*=|<title(?:\s[^>]*)?>[^<\n]{1,120}</title>|<icon\b[^>]*\bname\s*=|<svg\b[^>]*\bviewBox\s*=""",
+    // A plain HTML button/progress is ambiguous. Only promote it with native syntax or
+    // inside a surface already identified by another marker.
+    private val unambiguous = (RikkaUiTags.ALL_COMPONENTS - setOf("Button", "Progress")).joinToString("|")
+    private val STRONG_MARKER_REGEX = Regex(
+        """<(?i:state|derive|define|query|timer|card|grid|grid-item|row|box|$unambiguous)(?=[\s/>])|<(?:Button|Progress)(?=[\s/>])|<(?i:button|progress)\s[^<>]*?(?:on:click|onClick|(?:bind:)?value)\s*=\s*\{|\{#(?:if|each)\b""",
+    )
+    private val OTHER_MARKER_REGEX = Regex(
+        """<(?:divider|spacer|list-item)\b|\{@const\b|<badge(?:\s[^>]*)?>[\s\S]*?</badge>|<badge\b[^>]*\b(?:icon|color|variant|tone)\s*=|<list(?:\s[^>]*)?>[\s\S]*?</list>|<list\b[^>]*\bmarker\s*=|<title(?:\s[^>]*)?>[^<\n]{1,120}</title>|<icon\b[^>]*\bname\s*=|<svg\b[^>]*\bviewBox\s*=|<text(?:\s[^>]*)?>[^<]+</text>|<image\b[^>]*\bsrc\s*=""",
+        RegexOption.IGNORE_CASE,
     )
 
     private val HTML_DOCUMENT_GUARD_REGEX = Regex(
@@ -35,14 +42,7 @@ internal object RikkaUiFormatDetector {
         if (trimmed.isEmpty()) return false
         val hasHtml = LEGACY_HTML_REGEX.containsMatchIn(trimmed)
         if (!hasHtml) return false
-        val hasDecl = DECLARATIVE_MARKER_REGEX.containsMatchIn(trimmed)
-        // Legacy HTML widgets occasionally contain inline <svg>, so ignore bare <svg> alone when
-        // paired with HTML/CSS/JS markers like <div>, <style>, <script>, class="w-".
-        if (!hasDecl) return true
-        val hasStrongDecl = Regex(
-            """<(?:state|derive|define|query|timer|card|grid|row|box|MetricRow|Slider|Segmented|Button|Stepper|Toggle|Callout|Progress|Stat|Chart|DataTable|SearchImage|SourceList|Number|Skeleton|CodeBlock|Collapsible|Tabs|Tab|TextInput|Steps|Step|Flashcard|Quiz|QRCode|Gauge)\b|\{#(?:if|each)\b""",
-        ).containsMatchIn(trimmed)
-        return !hasStrongDecl
+        return HTML_DOCUMENT_GUARD_REGEX.containsMatchIn(trimmed) || !STRONG_MARKER_REGEX.containsMatchIn(trimmed)
     }
 
     /**
@@ -59,7 +59,7 @@ internal object RikkaUiFormatDetector {
         }
         // Strip all fenced code blocks & inline code spans before scanning for bare declarative tags.
         val stripped = stripCodeRegions(text)
-        if (!DECLARATIVE_MARKER_REGEX.containsMatchIn(stripped)) return false
+        if (!STRONG_MARKER_REGEX.containsMatchIn(stripped) && !OTHER_MARKER_REGEX.containsMatchIn(stripped)) return false
         if (HTML_DOCUMENT_GUARD_REGEX.containsMatchIn(stripped) && isLegacyHtmlWidget(stripped)) return false
         return true
     }
@@ -204,12 +204,14 @@ internal object RikkaUiParser {
         private val src: String,
         private val streaming: Boolean,
         private val sourceOffset: Int = 0,
+        private val templates: MutableSet<String> = mutableSetOf(),
     ) {
         private var pos = 0
         private var end = src.length
         private var complete = true
         private var svgDepth = 0
         private val frames = ArrayDeque<Frame>()
+        private val normalizedComponents = mutableSetOf<String>()
         val diagnostics = mutableListOf<RikkaDiagnostic>()
 
         fun parse(): RikkaDoc {
@@ -217,6 +219,10 @@ internal object RikkaUiParser {
             frames.addLast(root)
             val (items, _) = parseContent(root)
             frames.removeLast()
+            // A forward definition can disambiguate <Card> (or even a void <Icon>) after use.
+            if (normalizedComponents.any { it in templates }) {
+                return Scanner(src, streaming, sourceOffset, templates).parse()
+            }
             return RikkaDoc(
                 children = coalesceNodes(items, isRoot = true),
                 diagnostics = diagnostics.toList(),
@@ -241,6 +247,14 @@ internal object RikkaUiParser {
                 if (f.kind == kind && (name == null || f.name == name)) return true
             }
             return false
+        }
+
+        private fun tagName(raw: String): String {
+            if (svgDepth > 0) return if (raw.equals("svg", ignoreCase = true)) "svg" else raw
+            if (raw in templates) return raw
+            val name = RikkaUiTags.canonicalName(raw)
+            if (name != raw && RikkaUiTags.isComponentName(raw)) normalizedComponents.add(raw)
+            return name
         }
 
         private fun isTagName(name: String): Boolean {
@@ -341,7 +355,7 @@ internal object RikkaUiParser {
                     if (pos + 1 < end && src[pos + 1] == '/') {
                         val closing = CLOSE_TAG_RE.matchAt(src, pos)
                         if (closing != null && closing.range.last + 1 <= end) {
-                            val name = closing.groupValues[1]
+                            val name = tagName(closing.groupValues[1])
                             if (!isTagName(name) && !RikkaUiTags.isKnownTag(name)) {
                                 if (textBuf.isEmpty()) textStart = pos
                                 textBuf.append('<')
@@ -384,8 +398,8 @@ internal object RikkaUiParser {
                         }
                         continue
                     }
-                    val name = named.value
-                    val after = pos + 1 + name.length
+                    val name = tagName(named.value)
+                    val after = named.range.last + 1
                     if (after >= end) {
                         if (streaming) hold(pos)
                         else {
@@ -627,7 +641,7 @@ internal object RikkaUiParser {
                     if (RikkaUiFormatDetector.isLegacyHtmlWidget(body)) {
                         items.add(RikkaNode.LegacyHtmlWidget(body, complete = fenceClosed || !streaming))
                     } else if (body.isNotBlank()) {
-                        val sub = Scanner(body, streaming && !fenceClosed, sourceOffset + bodyStart).parse()
+                        val sub = Scanner(body, streaming && !fenceClosed, sourceOffset + bodyStart, templates).parse()
                         items.addAll(sub.children)
                         diagnostics.addAll(sub.diagnostics)
                     }
@@ -671,6 +685,10 @@ internal object RikkaUiParser {
                 return null
             }
             val (attrs, selfClosing) = parsed
+            if (name == "define" && svgDepth == 0) {
+                val template = (attrs.firstOrNull { it.name == "name" }?.value as? RikkaAttrValue.Static)?.value as? String
+                if (template != null && RikkaUiTags.isComponentName(template)) templates.add(template)
+            }
 
             if (name in RikkaUiTags.BLOCKED_TAGS) {
                 report(DiagnosticSeverity.WARNING, "blocked-tag", "<$name> is not allowed and was removed", start)

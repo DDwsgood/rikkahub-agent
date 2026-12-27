@@ -25,6 +25,15 @@ class GroupMessagePartsTest {
     private fun tool(id: String) = UIMessagePart.Tool(toolCallId = id, toolName = "t", input = "{}")
 
     @Test
+    fun `collapsing tool transcript preserves the original widget part index`() {
+        val parts = listOf(text("before"), tool("t"), text("after"))
+        val split = parts.splitAssistantProcess()
+        val final = split.finalParts.groupMessageParts(indexOffset = split.processParts.size)
+        assertEquals(parts.groupMessageParts().last(), final.single())
+        assertEquals(2, (final.single() as MessagePartBlock.ContentBlock).index)
+    }
+
+    @Test
     fun `empty list produces no blocks`() {
         assertTrue(emptyList<UIMessagePart>().groupMessageParts().isEmpty())
     }

@@ -2,9 +2,6 @@ package me.rerere.rikkahub.ui.components.rikkaui
 
 import android.graphics.Paint
 import android.graphics.Typeface
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -12,11 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.CornerRadius
@@ -159,10 +152,19 @@ private fun interpolateTransform(from: String?, to: String?, t: Float): String? 
     return sb.toString()
 }
 
-private data class SvgAnimState(
-    val prevNums: Map<String, Float>,
-    val prevTransforms: Map<String, String>,
-    val t: Float,
+internal data class SvgAnimState(
+    val numbers: Map<String, Float>,
+    val transforms: Map<String, String>,
+)
+
+internal fun interpolateSvg(from: SvgAnimState, to: SvgAnimState, t: Float) = SvgAnimState(
+    to.numbers.mapValues { (key, end) ->
+        val start = from.numbers[key] ?: end
+        start + (end - start) * t
+    },
+    to.transforms.mapValues { (key, end) ->
+        interpolateTransform(from.transforms[key], end, t) ?: end
+    },
 )
 
 @Composable
@@ -186,39 +188,14 @@ internal fun RikkaSvgCanvas(
     val (vbX, vbY, vbW, vbH) = parseViewBox(viewBoxRaw, widthAttr, heightAttr)
     val aspect = (vbW / vbH).coerceIn(0.25f, 6f)
 
-    // Smooth 200ms interpolation for `<svg animate>` (automatically 0ms instant follow during slider drag)
-    val targetNums = remember(node, tick, animate) {
-        if (!animate) emptyMap()
-        else LinkedHashMap<String, Float>().also { n ->
+    val animation = if (animate && !isDragging) {
+        val target = remember(node, scope, tick) {
+            val n = LinkedHashMap<String, Float>()
             val tr = LinkedHashMap<String, String>()
             collectNumericAttrSnapshot(node.children, surface, scope, "", n, tr)
+            SvgAnimState(n, tr)
         }
-    }
-    val targetTransforms = remember(node, tick, animate) {
-        if (!animate) emptyMap()
-        else LinkedHashMap<String, String>().also { tr ->
-            val n = LinkedHashMap<String, Float>()
-            collectNumericAttrSnapshot(node.children, surface, scope, "", n, tr)
-        }
-    }
-    var prevNums by remember { mutableStateOf(targetNums) }
-    var prevTransforms by remember { mutableStateOf(targetTransforms) }
-    val animProgress = remember { Animatable(1f) }
-
-    LaunchedEffect(targetNums, targetTransforms, animate, isDragging) {
-        if (!animate || isDragging || (prevNums == targetNums && prevTransforms == targetTransforms)) {
-            prevNums = targetNums
-            prevTransforms = targetTransforms
-            animProgress.snapTo(1f)
-        } else {
-            animProgress.snapTo(0f)
-            animProgress.animateTo(1f, animationSpec = tween(200, easing = FastOutSlowInEasing))
-            prevNums = targetNums
-            prevTransforms = targetTransforms
-        }
-    }
-    val animState = if (animate && !isDragging && animProgress.value < 0.999f) {
-        SvgAnimState(prevNums, prevTransforms, animProgress.value)
+        rikkaAnimatedValue(target, true, ::interpolateSvg)
     } else null
 
     // Collect <defs> gradients + interactive click targets on every recomposition.
@@ -258,7 +235,7 @@ internal fun RikkaSvgCanvas(
                 scale(sx, sy, pivot = Offset.Zero)
                 translate(-vbX, -vbY)
             }) {
-                drawSvgChildren(node.children, surface, scope, palette, defs, SvgStyleState(), "", animState)
+                drawSvgChildren(node.children, surface, scope, palette, defs, SvgStyleState(), "", animation?.value)
             }
         }
         if (unclosedStreaming) {
@@ -520,25 +497,17 @@ private fun DrawScope.drawSvgElement(
     val attrs = HashMap<String, Any?>()
     for (a in node.attrs) {
         if (a.name.startsWith("on:") || a.name == "onClick" || a.name == "class" || a.name == "style") continue
-        val evaluated = surface.evalAttr(a.value, scope)
-        if (animState != null && a.name in ANIMATABLE_SVG_NUM_ATTRS) {
-            val prev = animState.prevNums["$elemKey@${a.name}"]
-            val cur = parseFloat(evaluated, Float.NaN)
-            if (prev != null && cur.isFinite()) {
-                attrs[a.name] = prev + (cur - prev) * animState.t
-            } else {
-                attrs[a.name] = evaluated
-            }
-        } else {
-            attrs[a.name] = evaluated
+        val animated = when {
+            animState == null -> null
+            a.name == "transform" -> animState.transforms[elemKey]
+            a.name in ANIMATABLE_SVG_NUM_ATTRS -> animState.numbers["$elemKey@${a.name}"]
+            else -> null
         }
+        attrs[a.name] = animated ?: surface.evalAttr(a.value, scope)
     }
 
     val style = mergeStyle(parentStyle, attrs)
-    val rawTransform = attrs["transform"]?.toString()
-    val transformRaw = if (animState != null) {
-        interpolateTransform(animState.prevTransforms[elemKey], rawTransform, animState.t)
-    } else rawTransform
+    val transformRaw = attrs["transform"]?.toString()
 
     val drawBody: DrawScope.() -> Unit = {
         when (node.name) {

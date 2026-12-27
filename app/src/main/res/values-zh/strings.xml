@@ -3398,6 +3398,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <!-- Context archive -->
   <string name="rikka_ui_too_complex">交互内容过于复杂，无法显示。请让助手生成更简洁的版本。</string>
   <string name="rikka_ui_reply_drafted">已填入输入框，可补充后发送</string>
+  <string name="rikka_ui_no_draft">请在聊天中打开卡片，核对表单后发送。</string>
+  <string name="rikka_ui_invalid_data">无法生成表单草稿，请检查字段并确保 JSON 不超过 64 KB。</string>
   <string name="rikka_ui_export_png">导出卡片图片</string>
   <string name="rikka_save_gallery">保存到相册</string>
   <string name="rikka_slider_label">调整数值</string>

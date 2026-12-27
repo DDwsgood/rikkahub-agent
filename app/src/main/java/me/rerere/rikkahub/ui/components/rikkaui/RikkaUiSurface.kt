@@ -31,15 +31,33 @@ internal data class RikkaTimerDecl(
     val onTickExpr: RikkaExpr,
 )
 
+internal enum class RikkaStateScope { SEGMENT, LOCAL, CONVERSATION }
+
+internal fun RikkaNode.ElementNode.stateScope(): RikkaStateScope {
+    val value = (attrs.firstOrNull { it.name == "scope" }?.value as? RikkaAttrValue.Static)?.value
+    return when (value) {
+        "local", "card" -> RikkaStateScope.LOCAL
+        "conversation" -> RikkaStateScope.CONVERSATION
+        else -> RikkaStateScope.SEGMENT
+    }
+}
+
+internal data class RikkaPersistKey(val name: String, val shared: Boolean = false) {
+    fun namespace(surface: String, conversation: String?): String? =
+        if (shared) conversation?.let { "$it:shared" } else surface
+}
+
 internal class RikkaUiSurface(
     private val onToast: (String) -> Unit = {},
     private val onCopy: (String) -> Unit = {},
     private val onOpenUrl: (String) -> Unit = {},
     private val onReply: (text: String, immediate: Boolean) -> Unit = { _, _ -> },
+    private val onDataDraft: (String) -> Unit = { onReply(it, false) },
+    private val onInvalidData: () -> Unit = {},
     private val onIntent: (RikkaUiIntentSpec) -> Unit = {},
     private val onExportCard: (mode: String, payload: Any?) -> Unit = { _, _ -> },
-    private val onLoadPersisted: (persistKey: String) -> Map<String, Any?>? = { null },
-    private val onSavePersisted: (persistKey: String, values: Map<String, Any?>) -> Unit = { _, _ -> },
+    private val onLoadPersisted: (RikkaPersistKey) -> Map<String, Any?>? = { null },
+    private val onSavePersisted: (RikkaPersistKey, Map<String, Any?>) -> Unit = { _, _ -> },
     private val onSnapshotChanged: (Map<String, Any?>) -> Unit = {},
     initialSnapshot: Map<String, Any?>? = null,
 ) {
@@ -51,8 +69,9 @@ internal class RikkaUiSurface(
     private var streaming = false
     private var currentOrigin: RikkaHandlerOrigin = RikkaHandlerOrigin.USER_GESTURE
     private var currentCardExport: (() -> Unit)? = null
-    private val persistedScopes = LinkedHashMap<String, MutableSet<String>>()
-    private val loadedPersistKeys = HashSet<String>()
+    private val persistedScopes = LinkedHashMap<RikkaPersistKey, MutableSet<String>>()
+    private val loadedPersistKeys = HashMap<RikkaPersistKey, Map<String, Any?>>()
+    private var handlerScope: RikkaUiExpr.RikkaScope? = null
     private val initialMemorySnapshot: Map<String, Any?> = initialSnapshot.orEmpty()
     private var appliedMemorySnapshot = false
 
@@ -69,7 +88,9 @@ internal class RikkaUiSurface(
 
     private val actionBuiltins: Map<String, RikkaUiExpr.SafeCallable> = mapOf(
         "reset" to RikkaUiExpr.SafeCallable { args ->
-            if (args.isEmpty()) reset() else reset(*args.mapNotNull { it?.toString() }.toTypedArray())
+            val locals = handlerScope?.localFields
+            if (args.isEmpty() && locals != null) reset(*locals.values.toTypedArray())
+            else reset(*args.mapNotNull { it?.toString() }.map { locals?.get(it) ?: it }.toTypedArray())
             null
         },
         "toast" to RikkaUiExpr.SafeCallable { args ->
@@ -92,6 +113,12 @@ internal class RikkaUiSurface(
             val text = args.getOrNull(0)?.toString()?.trim().orEmpty()
             if (text.isEmpty()) return@SafeCallable null
             val opts = args.getOrNull(1) as? Map<*, *>
+            if (opts?.containsKey("data") == true) {
+                // Never attach the entire surface implicitly, auto-send, or fall back to the clipboard.
+                val data = RikkaUiDataBridge.encodeReplyData(opts["data"])
+                if (data == null) onInvalidData() else onDataDraft("$text\n\n$data")
+                return@SafeCallable null
+            }
             val wantsImmediate = RikkaUiExpr.isTruthy(opts?.get("immediate"))
             // `immediate: true` is strictly gated to an explicit user `<Button>` click gesture.
             val allowImmediate = wantsImmediate && currentOrigin == RikkaHandlerOrigin.USER_BUTTON
@@ -169,7 +196,7 @@ internal class RikkaUiSurface(
             if (changedNames.any { it in varNames }) {
                 val subset = LinkedHashMap<String, Any?>()
                 for (v in varNames) {
-                    if (state.containsKey(v)) subset[v] = state[v]
+                    if ((!pKey.shared || v in changedNames) && state.containsKey(v)) subset[v] = state[v]
                 }
                 onSavePersisted(pKey, subset)
             }
@@ -180,15 +207,46 @@ internal class RikkaUiSurface(
 
     fun snapshot(): Map<String, Any?> = state.toMap()
 
-    val persistKeys: List<String> get() = persistedScopes.keys.toList()
+    val persistKeys: List<RikkaPersistKey> get() = persistedScopes.keys.toList()
 
-    fun restorePersisted(key: String, values: Map<String, Any?>) {
+    fun restorePersisted(key: RikkaPersistKey, values: Map<String, Any?>) {
+        loadedPersistKeys[key] = values
         for (name in persistedScopes[key].orEmpty()) {
             if (name in values && state[name] != values[name]) {
                 state[name] = values[name]
                 version.intValue++
             }
         }
+    }
+
+    /** Bind only direct local declarations. Aliases reuse the normal assignment and bind paths. */
+    fun localScope(
+        owner: RikkaNode.ElementNode,
+        parent: RikkaUiExpr.RikkaScope,
+        instance: String,
+    ): RikkaUiExpr.RikkaScope {
+        val fields = linkedMapOf<String, String>()
+        for (child in owner.children) {
+            if (child !is RikkaNode.ElementNode || child.name != "state" ||
+                child.stateScope() != RikkaStateScope.LOCAL) continue
+            for (attr in child.attrs) {
+                if (attr.name in setOf("scope", "persist", "...") || attr.name in fields) continue
+                // ':' is not an identifier character in the expression language.
+                val key = ":local:$instance:${attr.name}"
+                fields[attr.name] = key
+                if (key !in defaults) {
+                    val initial = evalAttr(attr.value, parent)
+                    defaults[key] = initial
+                    state[key] = initialMemorySnapshot.getOrElse(key) { initial }
+                }
+            }
+        }
+        if (fields.isEmpty()) return parent
+        val scope = RikkaUiExpr.RikkaScope(parent, fields)
+        fields.forEach { (name, key) ->
+            scope.declare(name, state[key], RikkaUiExpr.Alias(rootScope, RikkaExpr.Ident(key)))
+        }
+        return scope
     }
 
     private fun computeDerived(name: String, expr: RikkaExpr): Any? {
@@ -225,24 +283,26 @@ internal class RikkaUiSurface(
                         }
                         when (node.name) {
                             "state" -> {
+                                val scope = node.stateScope()
+                                if (scope == RikkaStateScope.LOCAL) continue
                                 val rawPersist = evalAttr(
                                     node.attrs.firstOrNull { it.name == "persist" }?.value,
                                     rootScope,
                                 )?.toString()
-                                val persistKey = RikkaUiDataBridge.sanitizePersistKey(rawPersist)
-                                if (persistKey != null && primaryPersistKey == null) {
-                                    primaryPersistKey = persistKey
+                                val persistKey = RikkaUiDataBridge.sanitizePersistKey(rawPersist)?.let {
+                                    RikkaPersistKey(it, shared = scope == RikkaStateScope.CONVERSATION)
                                 }
-                                val persistedMap = if (persistKey != null && loadedPersistKeys.add(persistKey)) {
-                                    onLoadPersisted(persistKey).orEmpty()
-                                } else null
+                                if (persistKey != null && primaryPersistKey == null) {
+                                    primaryPersistKey = persistKey.name
+                                }
+                                val persistedMap = persistKey?.let { loadedPersistKeys.getOrPut(it) { onLoadPersisted(it).orEmpty() } }
                                 val scopeVars = persistKey?.let {
                                     persistedScopes.getOrPut(it) { linkedSetOf() }
                                 }
                                 node.attrs.forEach { attr ->
-                                    if (attr.name == "persist" || attr.name == "...") return@forEach
-                                    scopeVars?.add(attr.name)
+                                    if (attr.name == "persist" || attr.name == "scope" || attr.name == "...") return@forEach
                                     if (!defaults.containsKey(attr.name)) {
+                                        scopeVars?.add(attr.name)
                                         val initVal = evalAttr(attr.value, rootScope)
                                         defaults[attr.name] = initVal
                                         if (!state.containsKey(attr.name)) {
@@ -253,8 +313,6 @@ internal class RikkaUiSurface(
                                             }
                                             state[attr.name] = restored
                                         }
-                                    } else if (persistedMap != null && persistedMap.containsKey(attr.name)) {
-                                        state[attr.name] = persistedMap[attr.name]
                                     }
                                 }
                             }
@@ -341,6 +399,8 @@ internal class RikkaUiSurface(
         exportPng: (() -> Unit)? = null,
     ) {
         val prevOrigin = currentOrigin
+        val previousScope = handlerScope
+        handlerScope = scope
         val previousExport = currentCardExport
         currentCardExport = exportPng
         currentOrigin = origin
@@ -358,6 +418,7 @@ internal class RikkaUiSurface(
             // Isolate action errors gracefully so UI never crashes
         } finally {
             currentOrigin = prevOrigin
+            handlerScope = previousScope
             currentCardExport = previousExport
         }
     }

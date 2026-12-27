@@ -63,6 +63,7 @@ class ConversationRepository(
     private val draftStore: ChatDraftStore? = null,
     private val taskArtifactRepository: TaskArtifactRepository? = null,
     private val taskSessionRepository: TaskSessionRepository? = null,
+    private val removeWidgetState: (Uuid, Uuid?) -> Unit = { _, _ -> },
 ) {
     companion object {
         private const val TAG = "ConversationRepository"
@@ -406,6 +407,10 @@ class ConversationRepository(
         }
     }
 
+    fun removeMessageWidgetState(conversationId: Uuid, messageId: Uuid) {
+        removeWidgetState(conversationId, messageId)
+    }
+
     suspend fun deleteConversation(conversation: Conversation) {
         // 获取完整的 Conversation（包含 messageNodes）以正确清理文件
         val fullConversation = if (conversation.messageNodes.isEmpty()) {
@@ -437,6 +442,7 @@ class ConversationRepository(
             { messageFtsManager.deleteConversation(conversationId) },
             { filesManager.deleteChatFiles(fullConversation.files) },
             { draftStore?.discard(conversation.id) },
+            { removeWidgetState(conversation.id, null) },
             // Staged task artifact files are removed after the DB transaction committed so a
             // rollback can never leave rows pointing at deleted files.
             { taskArtifactRepository?.deleteStagedFilesForTask(conversation.id) },

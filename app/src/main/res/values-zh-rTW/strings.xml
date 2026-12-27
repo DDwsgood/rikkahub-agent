@@ -3431,6 +3431,8 @@
   <string name="context_archive_error_nothing">沒有可歸檔的對話內容</string>
   <string name="context_archive_error_restore_unavailable">沒有可恢復的歸檔</string>
   <string name="rikka_ui_reply_drafted">已填入輸入框，可補充後發送</string>
+  <string name="rikka_ui_no_draft">請在聊天中開啟卡片，核對表單後傳送。</string>
+  <string name="rikka_ui_invalid_data">無法產生表單草稿，請檢查欄位並確保 JSON 不超過 64 KB。</string>
   <string name="rikka_ui_export_png">匯出卡片圖片</string>
   <string name="rikka_save_gallery">儲存至相簿</string>
   <string name="rikka_slider_label">調整數值</string>

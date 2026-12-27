@@ -11,6 +11,139 @@ import org.junit.Test
 
 class RikkaUiEngineTest {
     @Test
+    fun `native tags tolerate case errors without claiming legacy html or rewriting svg and templates`() {
+        val source = """<State n={1}/><Card><stepper bind:value={n}/><button on:click={n++}>+</BUTTON><progress value={n}/><Badge>ok</badge><metricrow label="n" value={n}/></card>"""
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("<stepper value={1}/>"))
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("<button on:click={n++}>+</button>"))
+        assertFalse(RikkaUiFormatDetector.isLegacyHtmlWidget(source))
+        assertTrue(RikkaUiChecker.check(source).ok)
+        val nodes = RikkaUiParser.parse(source).children.filterIsInstance<RikkaNode.ElementNode>()
+        assertEquals(listOf("state", "card"), nodes.map { it.name })
+        assertTrue(nodes.last().closed)
+        assertEquals(listOf("Stepper", "Button", "Progress", "badge", "MetricRow"),
+            nodes.last().children.filterIsInstance<RikkaNode.ElementNode>().map { it.name })
+        val legacy = """<div><button onclick="play()">Play</button><progress value="5"></progress></div>"""
+        assertTrue(RikkaUiFormatDetector.isLegacyHtmlWidget(legacy))
+        assertFalse(RikkaUiFormatDetector.isDeclarativeRikkaUi(legacy))
+        assertFalse(RikkaUiFormatDetector.isDeclarativeRikkaUi("`<Card/>`"))
+        val custom = RikkaUiParser.parse("""<Card/><define name="Card"><text>template</text></define><card/>""")
+        assertEquals(listOf("Card", "define", "card"), custom.children.map { (it as RikkaNode.ElementNode).name })
+        val svg = RikkaUiParser.parse("""<svg viewBox="0 0 10 10"><linearGradient id="g"/><Text/></svg>""")
+        assertEquals(listOf("linearGradient", "Text"), (svg.children.single() as RikkaNode.ElementNode)
+            .children.map { (it as RikkaNode.ElementNode).name })
+    }
+
+    @Test
+    fun `bold markdown on its own line before a text component keeps block rendering`() {
+        val box = RikkaUiParser.parse("""
+            <box gap={1}>
+                **后台任务模型**
+                <text size="sm" color="muted">执行 Python、计算、清洗数据</text>
+            </box>
+        """.trimIndent()).children.single() as RikkaNode.ElementNode
+        val heading = (box.children.first() as RikkaNode.Markdown).text
+        assertTrue(hasBlockMarkdownStructure(heading))
+        assertEquals("**后台任务模型**", heading.trim())
+        assertFalse(hasBlockMarkdownStructure("Status: **OK** "))
+    }
+
+    @Test
+    fun `local card and template bindings survive re-expansion and reset independently`() {
+        val doc = RikkaUiParser.parse("""
+            Introduction
+            <state n={99}/>
+            <define name="Counter"><state scope="local" n={2}/><Stepper bind:value={n}/></define>
+            <card><state scope="local" n={1}/><Stepper bind:value={n}/></card>
+            <card><state scope="local" n={3}/><Stepper bind:value={n}/></card>
+            <Counter/><Counter/>
+        """.trimIndent())
+        val surface = RikkaUiSurface()
+        surface.update(doc)
+        fun scopes() = RikkaUiExpansion(surface).expand(doc.children)!!.filterIsInstance<RikkaNode.Scoped>().map { it.scope }
+        val n = RikkaExpr.Ident("n")
+        fun values() = scopes().map { surface.evalExpr(n, it) }
+        assertEquals(listOf(1.0, 3.0, 2.0, 2.0), values())
+        surface.writeBinding(n, 7.0, scopes()[0])
+        surface.runHandler(RikkaUiExpr.parseProgram("n++"), scopes()[3])
+        assertEquals(listOf(7.0, 3.0, 2.0, 3.0), values())
+        surface.runHandler(RikkaUiExpr.parseProgram("reset()"), scopes()[0])
+        assertEquals(listOf(1.0, 3.0, 2.0, 3.0), values())
+        assertEquals(99.0, surface.get("n"))
+    }
+
+    @Test
+    fun `conversation persistence is explicit and writes only changed fields`() {
+        val writes = mutableMapOf<RikkaPersistKey, Map<String, Any?>>()
+        val surface = RikkaUiSurface(onSavePersisted = { k, v -> writes[k] = v })
+        surface.update(RikkaUiParser.parse("""
+            <state scope="segment" persist="study" own={1}/>
+            <state scope="conversation" persist="study" score={0} unit="C"/>
+        """.trimIndent()))
+        val (own, shared) = surface.persistKeys
+        assertEquals("c:m1_0", own.namespace("c:m1_0", "c"))
+        assertEquals("c:shared", shared.namespace("c:m2_0", "c"))
+        assertNull(shared.namespace("anon", null))
+        assertFalse(shared.namespace("c:m1_0", "c") == shared.namespace("d:m1_0", "d"))
+        surface.restorePersisted(shared, mapOf("score" to 5.0, "own" to 9.0))
+        assertEquals(1.0, surface.get("own"))
+        assertEquals(5.0, surface.get("score"))
+        surface.set("score", 6.0)
+        assertEquals(mapOf("score" to 6.0), writes[shared])
+        assertNull(surface.get("scope"))
+    }
+
+    @Test
+    fun `deletion prefixes cover all text parts but preserve shared and other owners`() {
+        val message = RikkaUiDataBridge.storagePrefix("chat", "msg")
+        val conversation = RikkaUiDataBridge.storagePrefix("chat")
+        val first = RikkaUiDataBridge.storageFileName("chat:msg_0", "a")
+        val last = RikkaUiDataBridge.storageFileName("chat:msg_3", "../../中文")
+        val shared = RikkaUiDataBridge.storageFileName("chat:shared", "a")
+        assertTrue(first.startsWith(message) && last.startsWith(message))
+        assertTrue(first.startsWith(conversation) && shared.startsWith(conversation))
+        assertFalse(shared.startsWith(message))
+        assertFalse(last.contains('/'))
+        assertFalse(RikkaUiDataBridge.storageFileName("chat:msg2_0", "a").startsWith(message))
+        assertFalse(RikkaUiDataBridge.storageFileName("fork:msg_0", "a").startsWith(conversation))
+    }
+
+    @Test
+    fun `structured reply drafts only explicit fields and never sends immediately`() {
+        val replies = mutableListOf<Pair<String, Boolean>>()
+        var invalid = 0
+        val surface = RikkaUiSurface(onReply = { text, immediate -> replies.add(text to immediate) }, onInvalidData = { invalid++ })
+        surface.update(RikkaUiParser.parse("""<state n={3} secret="private"/>"""))
+        val action = RikkaUiExpr.parseProgram("""reply("Review", {data: {count: n, options: ["a", true]}, immediate: true})""")
+        surface.runHandler(action, origin = RikkaHandlerOrigin.TIMER_SYSTEM)
+        assertTrue(replies.isEmpty())
+        surface.runHandler(action, origin = RikkaHandlerOrigin.USER_BUTTON)
+        assertEquals("Review\n\n" + """{"count":3.0,"options":["a",true]}""" to false, replies.single())
+        surface.runHandler(RikkaUiExpr.parseProgram("""reply("bad", {data: 1, immediate: true})"""), origin = RikkaHandlerOrigin.USER_BUTTON)
+        assertEquals(1, invalid)
+        assertEquals(1, replies.size)
+        assertNull(RikkaUiDataBridge.encodeReplyData(mapOf("a" to "字".repeat(25000))))
+    }
+
+    @Test
+    fun `interrupted svg and chart resume at the displayed frame and rapid samples snap`() {
+        val cadence = RikkaUpdateCadence()
+        assertFalse(cadence.isRapid(0L))
+        assertTrue(cadence.isRapid(40_000_000L))
+        assertTrue(cadence.isRapid(80_000_000L))
+        assertTrue(cadence.isRapid(230_000_000L))
+        assertFalse(cadence.isRapid(430_000_000L))
+        fun svg(x: Int) = SvgAnimState(mapOf("x" to x.toFloat()), mapOf("g" to "translate($x 0)"))
+        val frame = interpolateSvg(svg(0), svg(100), 0.5f)
+        val reverse = interpolateSvg(frame, svg(0), 0.5f)
+        assertEquals(25f, reverse.numbers["x"])
+        assertEquals("translate(25.0 0.0)", reverse.transforms["g"])
+        fun chart(x: Double) = ParsedChartData(listOf("a"), listOf(
+            ChartSeriesData("x", "X", androidx.compose.ui.graphics.Color.Red, listOf(x))))
+        val mid = interpolateChart(chart(0.0), chart(100.0), 0.5f)
+        assertEquals(chart(25.0), interpolateChart(mid, chart(0.0), 0.5f))
+    }
+
+    @Test
     fun `persistent widgets distinguish unicode keys and message namespaces`() {
         val key = RikkaUiDataBridge.sanitizePersistKey("日记")!!
         val first = RikkaUiDataBridge.storageKey("thread:message", key)
@@ -20,7 +153,7 @@ class RikkaUiEngineTest {
         assertTrue(first.matches(Regex("[a-f0-9]{64}")))
         val surface = RikkaUiSurface()
         surface.update(RikkaUiParser.parse("""<state persist="日记" note="" /><state persist="账本" total={0} />"""))
-        surface.restorePersisted("日记", mapOf("note" to "A", "total" to 10.0))
+        surface.restorePersisted(RikkaPersistKey("日记"), mapOf("note" to "A", "total" to 10.0))
         assertEquals("A", surface.get("note"))
         assertEquals(0.0, surface.get("total"))
     }
@@ -822,8 +955,8 @@ class RikkaUiEngineTest {
         val surface = RikkaUiSurface(
             onReply = { text, imm -> replies.add(text to imm) },
             onIntent = { intents.add(it) },
-            onLoadPersisted = { persisted[it] },
-            onSavePersisted = { k, v -> persisted[k] = v },
+            onLoadPersisted = { persisted[it.name] },
+            onSavePersisted = { k, v -> persisted[k.name] = v },
         )
         val doc = RikkaUiParser.parse(
             """
@@ -903,7 +1036,9 @@ class RikkaUiEngineTest {
         assertTrue("Expected zero checker errors for valid v2 markup, got: ${res.issues}", res.ok)
 
         val prompt = me.rerere.rikkahub.data.ai.IntelligentUi.buildPrompt(webSearchEnabled = true)
+        assertFalse(prompt.contains("very top"))
         listOf(
+            "before first use", "scope=\"local\"", "scope=\"conversation\"", "LaTeX", "editable chat draft",
             "reset(", "copy(", "toast(", "open(", "reply(", "intent(", "exportCard(",
             "<query ", "persist=", "<timer ", "<define ", "show={",
             "<Collapsible ", "<Tabs ", "<TextInput ", "<Steps>", "<Flashcard ", "<Quiz ", "<QRCode ", "<Gauge ",

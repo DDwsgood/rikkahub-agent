@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -140,6 +141,13 @@ fun ProotOnboardingSheet(
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val readyColor = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
 
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val adaptiveSheetFraction = when {
+        screenHeightDp < 640 -> 0.92f
+        screenHeightDp > 900 -> 0.78f
+        else -> 0.86f
+    }
+
     ModalBottomSheet(
         onDismissRequest = {
             if (!isInstalling) onDismiss()
@@ -153,7 +161,7 @@ fun ProotOnboardingSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.88f)
+                .fillMaxHeight(adaptiveSheetFraction)
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

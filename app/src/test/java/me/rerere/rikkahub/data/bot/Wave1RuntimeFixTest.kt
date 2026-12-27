@@ -73,6 +73,49 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
 
 class Wave1RuntimeFixTest {
+    @Test
+    fun `widget file reads stay inside staged files of the current task`() = runBlocking {
+        val root = java.nio.file.Files.createTempDirectory("widget-data").toFile()
+        try {
+            val sessions = TaskSessionRepository(TestTaskSessionDao())
+            val artifacts = TaskArtifactRepository(TestTaskArtifactDao(), managedArtifactsRoot = root)
+            val owner = Uuid.random()
+            val dir = root.resolve(owner.toString()).apply { mkdirs() }
+            val own = dir.resolve("data.csv").apply { writeText("x\n1") }
+            val outside = root.resolve("other.csv").apply { writeText("x\n2") }
+            val artifact = TaskArtifact("rows", owner, ArtifactType.FILE, "Rows", "", uriOrPath = own.path)
+            artifacts.save(artifact)
+            assertEquals("x\n1", artifacts.readWidgetText(artifact.id, owner, sessions).first)
+            artifacts.save(artifact.copy(uriOrPath = outside.path))
+            assertNull(artifacts.readWidgetText(artifact.id, owner, sessions).first)
+            artifacts.save(artifact.copy(uriOrPath = "/workspace/data.csv"))
+            assertNull(artifacts.readWidgetText(artifact.id, owner, sessions).first)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `widget reads only its own or explicitly exposed direct child text`() = runBlocking {
+        val sessions = TaskSessionRepository(TestTaskSessionDao())
+        val artifacts = TaskArtifactRepository(TestTaskArtifactDao())
+        val child = Uuid.random()
+        val other = Uuid.random()
+        sessions.upsert(sampleTask(child))
+        val artifact = TaskArtifact("widget", child, ArtifactType.FILE, "Data", "",
+            uriOrPath = "private.csv", content = "approved text")
+        artifacts.save(artifact)
+        assertEquals(artifact, artifacts.getForWidget(artifact.id, child, sessions))
+        assertNull(artifacts.getForWidget(artifact.id, MAIN_BOT_CONVERSATION_ID, sessions))
+        artifacts.save(artifact.copy(exposeToParent = true))
+        assertNull(artifacts.getForWidget(artifact.id, other, sessions))
+        val exposed = artifacts.getForWidget(artifact.id, MAIN_BOT_CONVERSATION_ID, sessions)
+        assertEquals("approved text", exposed?.content)
+        assertNull(exposed?.uriOrPath)
+        artifacts.save(artifact.copy(exposeToParent = true, content = null))
+        assertNull(artifacts.getForWidget(artifact.id, MAIN_BOT_CONVERSATION_ID, sessions))
+    }
+
 
     // ---------------------------------------------------------------------
     // Setup turn marker + AppConfigSession
@@ -1034,20 +1077,32 @@ class Wave1RuntimeFixTest {
     }
 
     @Test
-    fun `extractParentVerbatimContext skips system events and preserves triggering user turn`() {
+    fun `extractParentVerbatimContext defaults to current turn and expands when turns is specified`() {
+        val t0 = kotlinx.datetime.LocalDateTime(2026, 12, 27, 10, 0, 0)
+        val t1 = kotlinx.datetime.LocalDateTime(2026, 12, 27, 10, 2, 0)
+        val t2 = kotlinx.datetime.LocalDateTime(2026, 12, 27, 10, 4, 0)
         val messages = listOf(
-            me.rerere.ai.ui.UIMessage.user("[Task Completed]\ntask_id: 123\nsummary:\nold done"),
-            me.rerere.ai.ui.UIMessage.user("看看 /sdcard/a.xlsx 的第一张表"),
-            me.rerere.ai.ui.UIMessage.assistant("你是只要前 10 行还是全部？"),
-            me.rerere.ai.ui.UIMessage.user("全部转换成 markdown 给我汇总"),
-            me.rerere.ai.ui.UIMessage.assistant(""),
+            me.rerere.ai.ui.UIMessage.user("[Task Completed]\ntask_id: 123\nsummary:\nold done").copy(createdAt = t0),
+            me.rerere.ai.ui.UIMessage.user("看看 /sdcard/a.xlsx 的第一张表").copy(createdAt = t0),
+            me.rerere.ai.ui.UIMessage.assistant("你是只要前 10 行还是全部？").copy(createdAt = t1, finishedAt = t1),
+            me.rerere.ai.ui.UIMessage.user("全部转换成 markdown 给我汇总").copy(createdAt = t2),
+            me.rerere.ai.ui.UIMessage.assistant("").copy(createdAt = t2),
         )
-        val verbatim = TaskSessionEngine.extractParentVerbatimContext(messages)?.text
-        assertTrue(verbatim != null)
-        assertFalse(verbatim!!.contains("[Task Completed]"))
-        assertTrue(verbatim.contains("看看 /sdcard/a.xlsx 的第一张表"))
-        assertTrue(verbatim.contains("你是只要前 10 行还是全部？"))
-        assertTrue(verbatim.contains("全部转换成 markdown 给我汇总"))
+        val defaultReq = TaskSessionEngine.extractParentVerbatimContext(messages)!!
+        assertEquals("全部转换成 markdown 给我汇总", defaultReq.text)
+        assertEquals(1, defaultReq.includedTurns)
+        assertEquals(2, defaultReq.continuousSessionTurns)
+        assertTrue(defaultReq.hasOmittedContinuousHistory)
+        val notice = TaskSessionEngine.buildContinuousSessionNotice(defaultReq)
+        assertTrue(notice != null && notice.contains("conversation_history(conversation_id=\"parent\""))
+
+        val twoTurnsReq = TaskSessionEngine.extractParentVerbatimContext(messages, turns = 2)!!
+        assertFalse(twoTurnsReq.text.contains("[Task Completed]"))
+        assertTrue(twoTurnsReq.text.contains("看看 /sdcard/a.xlsx 的第一张表"))
+        assertTrue(twoTurnsReq.text.contains("你是只要前 10 行还是全部？"))
+        assertTrue(twoTurnsReq.text.contains("全部转换成 markdown 给我汇总"))
+        assertEquals(2, twoTurnsReq.includedTurns)
+        assertFalse(twoTurnsReq.hasOmittedContinuousHistory)
     }
 
     @Test

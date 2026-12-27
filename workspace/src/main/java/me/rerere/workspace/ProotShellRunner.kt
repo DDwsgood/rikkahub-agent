@@ -30,7 +30,23 @@ class ProotShellRunner(
     /** When false, the guest has no `/workspace` mount and [WorkspaceShellContext.cwd] resolves under `/tmp`. */
     private val mountWorkspace: Boolean = true,
 ) : WorkspaceShellRunner {
-    private val guestBaseDir = if (mountWorkspace) WORKSPACE_DIR else WorkspaceTempDirs.GUEST_MOUNT_PATH
+    private fun effectiveMountWorkspace(context: WorkspaceShellContext): Boolean =
+        mountWorkspace && context.mountWorkspace
+
+    private fun guestBaseDir(context: WorkspaceShellContext): String =
+        if (effectiveMountWorkspace(context)) WORKSPACE_DIR else WorkspaceTempDirs.GUEST_MOUNT_PATH
+
+    private fun resolvedGuestTempDir(context: WorkspaceShellContext): File =
+        context.guestTempDirOverride ?: WorkspaceTempDirs.guestTempDir(context.workspaceDir())
+
+    private fun ensureGuestTempDir(context: WorkspaceShellContext) {
+        val override = context.guestTempDirOverride
+        if (override != null) {
+            WorkspaceTempDirs.ensureGuestTempSubdirs(override)
+        } else {
+            WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
+        }
+    }
 
     override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult {
         if (!context.linuxDir.hasUsableRootfs()) {
@@ -58,7 +74,7 @@ class ProotShellRunner(
             )
         }
 
-        WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
+        ensureGuestTempDir(context)
         patcher.patch(context.linuxDir)
         val process = newProcessBuilder(context, proot, loader).start()
 
@@ -79,7 +95,7 @@ class ProotShellRunner(
             throw IllegalStateException("proot loader not found: ${loader.absolutePath}")
         }
 
-        WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
+        ensureGuestTempDir(context)
         patcher.patch(context.linuxDir)
         return newProcessBuilder(context, proot, loader).start()
     }
@@ -102,7 +118,7 @@ class ProotShellRunner(
             throw IllegalStateException("proot loader not found: ${loader.absolutePath}")
         }
 
-        WorkspaceTempDirs.ensureGuestTempDir(context.workspaceDir())
+        ensureGuestTempDir(context)
         patcher.patch(context.linuxDir)
         return newStructuredProcessBuilder(context, proot, loader, args, extraEnv).start()
     }
@@ -113,7 +129,7 @@ class ProotShellRunner(
         loader: File,
     ): ProcessBuilder =
         ProcessBuilder(buildCommand(context, proot))
-            .directory(context.filesDir)
+            .directory(if (effectiveMountWorkspace(context)) context.filesDir else resolvedGuestTempDir(context))
             .redirectErrorStream(false)
             .applyProotEnv(context, loader)
 
@@ -126,7 +142,7 @@ class ProotShellRunner(
         extraEnv: Map<String, String>,
     ): ProcessBuilder =
         ProcessBuilder(buildStructuredCommand(context, proot, args, extraEnv))
-            .directory(context.filesDir)
+            .directory(if (effectiveMountWorkspace(context)) context.filesDir else resolvedGuestTempDir(context))
             .redirectErrorStream(false)
             .applyProotEnv(context, loader)
 
@@ -219,19 +235,25 @@ class ProotShellRunner(
             context.linuxDir.absolutePath,
             "-w",
             context.prootCwd(),
-            // 客机 /tmp -> <workspace>/tmp/guest: 与 proot 自身的 PROOT_TMP_DIR 隔离
+            // 客机 /tmp -> <workspace>/tmp/guest 或独立隔离临时目录 (与 proot 自身的 PROOT_TMP_DIR 隔离)
             "-b",
-            "${WorkspaceTempDirs.guestTempDir(context.workspaceDir()).absolutePath}:${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+            "${resolvedGuestTempDir(context).absolutePath}:${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
         )
-        if (mountWorkspace) {
+        if (effectiveMountWorkspace(context)) {
             command += "-b"
             command += "${context.filesDir.absolutePath}:$WORKSPACE_DIR"
         }
 
+        val explicitTargets = hashSetOf(WorkspaceTempDirs.GUEST_MOUNT_PATH)
+        if (effectiveMountWorkspace(context)) explicitTargets += WORKSPACE_DIR
+
         context.bindMounts.forEach { mount ->
+            val target = mount.target.trimEnd('/')
+            if (target in explicitTargets) return@forEach
             if (mount.source.exists()) {
                 command += "-b"
-                command += "${mount.source.absolutePath}:${mount.target.trimEnd('/')}"
+                command += "${mount.source.absolutePath}:$target"
+                explicitTargets += target
             } else {
                 // source 缺失时静默跳过会让进程内挂载点变成 rootfs 里的空目录,
                 // 难以排查, 至少留一条日志说明跳过了哪个挂载
@@ -240,7 +262,7 @@ class ProotShellRunner(
         }
 
         WorkspaceManager.KERNEL_FS_MOUNTS.forEach { path ->
-            if (File(path).exists()) {
+            if (path !in explicitTargets && File(path).exists()) {
                 command += "-b"
                 command += path
             }
@@ -252,11 +274,12 @@ class ProotShellRunner(
         // Reuse the same lexical normalization as WorkspacePathGuard / WorkspaceFileSystem:
         // resolve `.`/`..` and reject paths escaping the workspace root instead of passing
         // raw `..` segments to proot `-w` / `cd`.
+        val base = guestBaseDir(this)
         val segments = WorkspaceSafeFiles.parseRelativeSegments(cwd)
         return if (segments.isEmpty()) {
-            guestBaseDir
+            base
         } else {
-            "$guestBaseDir/${segments.joinToString("/")}"
+            "$base/${segments.joinToString("/")}"
         }
     }
 

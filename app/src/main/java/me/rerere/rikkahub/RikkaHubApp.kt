@@ -21,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.ai.provider.refreshAdvertisedModels
 import me.rerere.common.android.Logging
 import me.rerere.common.android.appTempFolder
 import com.whl.quickjs.android.QuickJSLoader
@@ -396,14 +397,73 @@ class RikkaHubApp : Application() {
         // Model catalog refresh is independent; launch only after the restore gate opens.
         startupScope.launch {
             runCatching {
+                val settingsStore = get<SettingsStore>()
+                val loadedSettings = settingsStore.awaitLoadedSettings()
                 val catalog = me.rerere.ai.provider.ModelsDevCatalog
                 catalog.load(cacheDir, refresh = false)
-                val configured = get<SettingsStore>().awaitLoadedSettings().providers.any {
-                    it.enabled && it.models.isNotEmpty() && (it is me.rerere.ai.provider.ProviderSetting.OpenAI ||
-                        it is me.rerere.ai.provider.ProviderSetting.Google || it is me.rerere.ai.provider.ProviderSetting.Claude)
+                val configured = loadedSettings.providers.any {
+                    it.enabled && it.models.isNotEmpty() && (
+                        it is me.rerere.ai.provider.ProviderSetting.OpenAI ||
+                            it is me.rerere.ai.provider.ProviderSetting.Google ||
+                            it is me.rerere.ai.provider.ProviderSetting.Claude ||
+                            it is me.rerere.ai.provider.ProviderSetting.Grok ||
+                            it is me.rerere.ai.provider.ProviderSetting.GeminiOAuth
+                        )
                 }
                 if (configured) catalog.load(cacheDir, refresh = true)
-            }.onFailure { Log.w(TAG, "ModelsDevCatalog startup refresh failed", it) }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "ModelsDevCatalog startup refresh failed", error)
+            }
+        }
+
+        // Independently backfill persisted Codex models that are missing context/capability metadata.
+        startupScope.launch {
+            runCatching {
+                val settingsStore = get<SettingsStore>()
+                val rawSettings = settingsStore.settingsFlowRaw.first { !it.init }
+                val codexRepo = get<me.rerere.rikkahub.data.codex.CodexAccountRepository>()
+                val hasAvailableCodexAccount = codexRepo.accounts.value.any {
+                    it.enabled && it.tokenStatus != me.rerere.rikkahub.data.codex.CodexTokenStatus.INVALID
+                }
+                if (!hasAvailableCodexAccount) return@runCatching
+                val providerManager = get<me.rerere.ai.provider.ProviderManager>()
+                val staleCodexProviders = rawSettings.providers
+                    .filterIsInstance<me.rerere.ai.provider.ProviderSetting.Codex>()
+                    .filter { provider ->
+                        provider.enabled && provider.models.any {
+                            it.providerOverwrite == null && (
+                                it.contextLength == null ||
+                                    it.advertised == null ||
+                                    it.capabilityScope == null
+                                )
+                        }
+                    }
+                for (codex in staleCodexProviders) {
+                    val remote = runCatching {
+                        providerManager.getProviderByType(codex).listModels(codex)
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        Log.w(TAG, "Codex startup model capability refresh failed", error)
+                    }.getOrNull() ?: continue
+                    if (codex.refreshAdvertisedModels(remote) != codex) {
+                        settingsStore.update { latest ->
+                            latest.copy(
+                                providers = latest.providers.map { existing ->
+                                    if (existing.id == codex.id && existing is me.rerere.ai.provider.ProviderSetting.Codex) {
+                                        existing.refreshAdvertisedModels(remote)
+                                    } else {
+                                        existing
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "Codex startup model capability backfill failed", error)
+            }
         }
 
         try {

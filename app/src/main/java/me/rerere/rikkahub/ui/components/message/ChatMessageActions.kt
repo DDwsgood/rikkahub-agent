@@ -1,26 +1,38 @@
 package me.rerere.rikkahub.ui.components.message
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,11 +63,13 @@ import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.TextSelection
+import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.hugeicons.stroke.Translate
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.hugeicons.stroke.WebDesign01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalTTSState
@@ -80,90 +94,133 @@ fun ColumnScope.ChatMessageActionButtons(
     val context = LocalContext.current
     val settings = LocalSettings.current
     var showRegenerateConfirm by remember { mutableStateOf(false) }
+    var copiedFeedback by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1_200L)
+            copiedFeedback = false
+        }
+    }
 
     FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         val actionIconColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-        Icon(
-            imageVector = HugeIcons.Copy01,
-            contentDescription = stringResource(R.string.copy),
+        // Copy button with 48dp hit target and 180ms in-place checkmark morph for 1.2s
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
+                .size(48.dp)
                 .clip(CircleShape)
-                .clickable { context.copyMessageToClipboard(message) }
-                .padding(10.dp)
-                .size(17.dp),
-            tint = actionIconColor
-        )
+                .semantics { role = Role.Button }
+                .clickable {
+                    context.copyMessageToClipboard(message)
+                    copiedFeedback = true
+                },
+        ) {
+            AnimatedContent(
+                targetState = copiedFeedback,
+                transitionSpec = {
+                    (fadeIn(tween(180, easing = FastOutSlowInEasing)) + scaleIn(tween(180), initialScale = 0.8f))
+                        .togetherWith(fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.8f))
+                },
+                label = "CopyMorphIcon",
+            ) { isCopied ->
+                Icon(
+                    imageVector = if (isCopied) HugeIcons.Tick02 else HugeIcons.Copy01,
+                    contentDescription = stringResource(if (isCopied) R.string.chat_message_copied else R.string.copy),
+                    modifier = Modifier.size(18.dp),
+                    tint = if (isCopied) MaterialTheme.colorScheme.primary else actionIconColor,
+                )
+            }
+        }
 
-        // Promoted from secondary sheet: Select & Copy
-        Icon(
-            imageVector = HugeIcons.TextSelection,
-            contentDescription = stringResource(R.string.select_and_copy),
+        // Promoted from secondary sheet: Select & Copy (>=48dp hit target)
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
+                .size(48.dp)
                 .clip(CircleShape)
-                .clickable { onSelectAndCopy() }
-                .padding(10.dp)
-                .size(17.dp),
-            tint = actionIconColor
-        )
-
-        // Promoted from secondary sheet: Toggle Favorite
-        if (onToggleFavorite != null) {
+                .semantics { role = Role.Button }
+                .clickable { onSelectAndCopy() },
+        ) {
             Icon(
-                imageVector = HugeIcons.FavouriteCircle,
-                contentDescription = stringResource(
-                    if (isFavorite) R.string.chat_message_remove_favorite
-                    else R.string.chat_message_add_favorite
-                ),
+                imageVector = HugeIcons.TextSelection,
+                contentDescription = stringResource(R.string.select_and_copy),
+                modifier = Modifier.size(18.dp),
+                tint = actionIconColor,
+            )
+        }
+
+        // Promoted from secondary sheet: Toggle Favorite (>=48dp hit target)
+        if (onToggleFavorite != null) {
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
+                    .size(48.dp)
                     .clip(CircleShape)
+                    .semantics { role = Role.Button }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = LocalIndication.current,
                         onClick = onToggleFavorite,
-                    )
-                    .padding(10.dp)
-                    .size(17.dp),
-                tint = if (isFavorite) MaterialTheme.colorScheme.primary else actionIconColor
-            )
+                    ),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.FavouriteCircle,
+                    contentDescription = stringResource(
+                        if (isFavorite) R.string.chat_message_remove_favorite
+                        else R.string.chat_message_add_favorite
+                    ),
+                    modifier = Modifier.size(18.dp),
+                    tint = if (isFavorite) MaterialTheme.colorScheme.primary else actionIconColor,
+                )
+            }
         }
 
-        Icon(
-            imageVector = HugeIcons.Refresh03,
-            contentDescription = stringResource(R.string.regenerate),
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
+                .size(48.dp)
                 .clip(CircleShape)
+                .semantics { role = Role.Button }
                 .clickable {
                     if (message.role == MessageRole.USER) {
                         showRegenerateConfirm = true
                     } else {
                         onRegenerate()
                     }
-                }
-                .padding(10.dp)
-                .size(17.dp),
-            tint = actionIconColor
-        )
+                },
+        ) {
+            Icon(
+                imageVector = HugeIcons.Refresh03,
+                contentDescription = stringResource(R.string.regenerate),
+                modifier = Modifier.size(18.dp),
+                tint = actionIconColor,
+            )
+        }
 
-        Icon(
-            imageVector = HugeIcons.MoreVertical,
-            contentDescription = stringResource(R.string.more_options),
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
+                .size(48.dp)
                 .clip(CircleShape)
+                .semantics { role = Role.Button }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = LocalIndication.current,
-                    onClick = {
-                        onOpenActionSheet()
-                    }
-                )
-                .padding(10.dp)
-                .size(17.dp),
-            tint = actionIconColor
-        )
+                    onClick = { onOpenActionSheet() },
+                ),
+        ) {
+            Icon(
+                imageVector = HugeIcons.MoreVertical,
+                contentDescription = stringResource(R.string.more_options),
+                modifier = Modifier.size(18.dp),
+                tint = actionIconColor,
+            )
+        }
 
         ChatMessageBranchSelector(
             node = node,
@@ -215,233 +272,184 @@ fun ChatMessageActionsSheet(
         onDismissRequest = onDismissRequest,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
     ) {
+        val tts = LocalTTSState.current
+        val isSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
+        val isAvailable by tts.isAvailable.collectAsStateWithLifecycle()
+        val hasTextContent = message.parts.filterIsInstance<UIMessagePart.Text>()
+            .any { it.text.isNotBlank() }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Moved from Level 1: TTS Read Aloud (Assistant replies)
-            if (message.role == MessageRole.ASSISTANT) {
-                val tts = LocalTTSState.current
-                val isSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
-                val isAvailable by tts.isAvailable.collectAsStateWithLifecycle()
-                Card(
-                    onClick = {
-                        if (!isSpeaking) {
-                            val text = message.toText()
-                            var textToSpeak = text
-                            if (settings.displaySetting.ttsOnlyReadQuoted) {
-                                textToSpeak = textToSpeak.extractQuotedContentAsText() ?: textToSpeak
+            // Grouped primary message actions via CardGroup (replaces stacked standalone Cards)
+            CardGroup(modifier = Modifier.fillMaxWidth()) {
+                if (message.role == MessageRole.ASSISTANT && isAvailable) {
+                    item(
+                        onClick = {
+                            if (!isSpeaking) {
+                                val text = message.toText()
+                                var textToSpeak = text
+                                if (settings.displaySetting.ttsOnlyReadQuoted) {
+                                    textToSpeak = textToSpeak.extractQuotedContentAsText() ?: textToSpeak
+                                }
+                                if (settings.displaySetting.ttsOnlyReadOutsideBrackets) {
+                                    textToSpeak = textToSpeak.removeBracketedContent() ?: textToSpeak
+                                }
+                                tts.speak(textToSpeak)
+                            } else {
+                                tts.stop()
                             }
-                            if (settings.displaySetting.ttsOnlyReadOutsideBrackets) {
-                                textToSpeak = textToSpeak.removeBracketedContent() ?: textToSpeak
-                            }
-                            tts.speak(textToSpeak)
-                        } else {
-                            tts.stop()
-                        }
-                        onDismissRequest()
-                    },
-                    enabled = isAvailable,
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier
-                            .padding(16.dp)
-                            .fillMaxWidth()
+                            onDismissRequest()
+                        },
+                        leadingContent = {
+                            Icon(
+                                imageVector = if (isSpeaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
                     ) {
-                        Icon(
-                            imageVector = if (isSpeaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
-                            contentDescription = null,
-                            modifier = Modifier.padding(4.dp)
-                        )
                         Text(
                             text = stringResource(if (isSpeaking) R.string.stop else R.string.tts),
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.bodyLarge,
                         )
                     }
                 }
-
-                // Moved from Level 1: Translate (Assistant replies)
-                if (onTranslate != null) {
-                    Card(
+                if (message.role == MessageRole.ASSISTANT && onTranslate != null) {
+                    item(
                         onClick = { showTranslateDialog = true },
-                        shape = MaterialTheme.shapes.medium,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier
-                                .padding(16.dp)
-                                .fillMaxWidth()
-                        ) {
+                        leadingContent = {
                             Icon(
                                 imageVector = HugeIcons.Translate,
                                 contentDescription = null,
-                                modifier = Modifier.padding(4.dp)
+                                modifier = Modifier.size(20.dp),
                             )
-                            Text(
-                                text = stringResource(R.string.translate),
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                        }
+                        },
+                    ) {
+                        Text(
+                            text = stringResource(R.string.translate),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
                     }
                 }
-            }
-
-            // WebView Preview (only show if message has text content)
-            val hasTextContent = message.parts.filterIsInstance<UIMessagePart.Text>()
-                .any { it.text.isNotBlank() }
-
-            if (hasTextContent) {
-                Card(
-                    onClick = {
-                        onDismissRequest()
-                        onWebViewPreview()
-                    },
-                    shape = MaterialTheme.shapes.medium
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier
-                            .padding(16.dp)
-                            .fillMaxWidth()
+                if (hasTextContent) {
+                    item(
+                        onClick = {
+                            onDismissRequest()
+                            onWebViewPreview()
+                        },
+                        leadingContent = {
+                            Icon(
+                                imageVector = HugeIcons.WebDesign01,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        },
                     ) {
-                        Icon(
-                            imageVector = HugeIcons.WebDesign01,
-                            contentDescription = null,
-                            modifier = Modifier.padding(4.dp)
-                        )
                         Text(
                             text = stringResource(R.string.render_with_webview),
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.bodyLarge,
                         )
                     }
                 }
-            }
-
-            // Edit
-            Card(
-                onClick = {
-                    onDismissRequest()
-                    onEdit()
-                },
-                shape = MaterialTheme.shapes.medium
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .fillMaxWidth()
+                item(
+                    onClick = {
+                        onDismissRequest()
+                        onEdit()
+                    },
+                    leadingContent = {
+                        Icon(
+                            imageVector = HugeIcons.Edit01,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
                 ) {
-                    Icon(
-                        imageVector = HugeIcons.Edit01,
-                        contentDescription = null,
-                        modifier = Modifier.padding(4.dp)
-                    )
                     Text(
                         text = stringResource(R.string.edit),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyLarge,
                     )
                 }
-            }
-
-            // Share
-            Card(
-                onClick = {
-                    onDismissRequest()
-                    onShare()
-                },
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .fillMaxWidth()
+                item(
+                    onClick = {
+                        onDismissRequest()
+                        onShare()
+                    },
+                    leadingContent = {
+                        Icon(
+                            imageVector = HugeIcons.Share04,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
                 ) {
-                    Icon(
-                        imageVector = HugeIcons.Share04,
-                        contentDescription = null,
-                        modifier = Modifier.padding(4.dp)
-                    )
                     Text(
                         text = stringResource(R.string.share),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyLarge,
                     )
                 }
-            }
-
-            // Create a Fork
-            Card(
-                onClick = {
-                    onDismissRequest()
-                    onFork()
-                },
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .fillMaxWidth()
+                item(
+                    onClick = {
+                        onDismissRequest()
+                        onFork()
+                    },
+                    leadingContent = {
+                        Icon(
+                            imageVector = HugeIcons.GitFork,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
                 ) {
-                    Icon(
-                        imageVector = HugeIcons.GitFork,
-                        contentDescription = null,
-                        modifier = Modifier.padding(4.dp)
-                    )
                     Text(
                         text = stringResource(R.string.create_fork),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyLarge,
                     )
                 }
             }
 
-            // Delete
-            Card(
-                onClick = {
-                    onDismissRequest()
-                    onDelete()
-                },
-                shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer
-                )
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .fillMaxWidth()
+            // Isolated destructive Delete section
+            val errorColors = ListItemDefaults.colors(
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                headlineColor = MaterialTheme.colorScheme.onErrorContainer,
+                leadingIconColor = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            CardGroup(modifier = Modifier.fillMaxWidth()) {
+                item(
+                    onClick = {
+                        onDismissRequest()
+                        onDelete()
+                    },
+                    colors = errorColors,
+                    leadingContent = {
+                        Icon(
+                            imageVector = HugeIcons.Delete01,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
                 ) {
-                    Icon(
-                        imageVector = HugeIcons.Delete01,
-                        contentDescription = null,
-                        modifier = Modifier.padding(4.dp)
-                    )
                     Text(
                         text = stringResource(R.string.delete),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyLarge,
                     )
                 }
             }
 
             // Message Info
             ProvideTextStyle(MaterialTheme.typography.labelSmall) {
-                Text(message.createdAt.toJavaLocalDateTime().toLocalString())
-                if (model != null) {
-                    Text(model.displayName)
-                }
+                Text(
+                    text = listOfNotNull(
+                        message.createdAt.toJavaLocalDateTime().toLocalString(),
+                        model?.displayName?.takeIf { it.isNotBlank() },
+                    ).joinToString(" · "),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

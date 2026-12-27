@@ -10,6 +10,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RikkaUiEngineTest {
+    @Test
+    fun `persistent widgets distinguish unicode keys and message namespaces`() {
+        val key = RikkaUiDataBridge.sanitizePersistKey("日记")!!
+        val first = RikkaUiDataBridge.storageKey("thread:message", key)
+        assertFalse(first == RikkaUiDataBridge.storageKey("thread:message", "账本"))
+        assertFalse(first == RikkaUiDataBridge.storageKey("other:message", key))
+        assertFalse(first == RikkaUiDataBridge.storageKey("thread:branch", key))
+        assertTrue(first.matches(Regex("[a-f0-9]{64}")))
+        val surface = RikkaUiSurface()
+        surface.update(RikkaUiParser.parse("""<state persist="日记" note="" /><state persist="账本" total={0} />"""))
+        surface.restorePersisted("日记", mapOf("note" to "A", "total" to 10.0))
+        assertEquals("A", surface.get("note"))
+        assertEquals(0.0, surface.get("total"))
+    }
+
+    @Test
+    fun `pin keeps only the selected card and declarations after fence normalization`() {
+        val source = "```rikka-ui\r\n<state n={1} />\r\nPrivate text\r\n" +
+            "<card><title>First</title></card>\r\n<card><title>Second</title><text>{n}</text></card>\r\n```"
+        val doc = RikkaUiParser.parse(source)
+        val cards = doc.children.filterIsInstance<RikkaNode.ElementNode>().filter { it.name == "card" }
+        assertEquals(2, cards.size)
+        val pinned = RikkaUiDataBridge.pinSource(source, doc, cards.last())!!
+        assertEquals("<state n={1} />\n<card><title>Second</title><text>{n}</text></card>", pinned)
+        assertFalse(pinned.contains("Private"))
+        assertFalse(pinned.contains("First"))
+        val mixed = "intro\n```rikka-ui\n<card>One</card>\n```\nprivate\n```rikka-ui\n<card>Two</card>\n```"
+        val mixedDoc = RikkaUiParser.parse(mixed)
+        val last = mixedDoc.children.filterIsInstance<RikkaNode.ElementNode>().last()
+        assertEquals("<card>Two</card>", RikkaUiDataBridge.pinSource(mixed, mixedDoc, last))
+    }
+
+    @Test
+    fun `timer cannot copy or export while user button exports only its own card`() {
+        val effects = mutableListOf<String>()
+        val surface = RikkaUiSurface(
+            onCopy = { effects.add(it) },
+            onExportCard = { _, _ -> effects.add("document") },
+            onToast = { effects.add(it) },
+        )
+        val action = RikkaUiExpr.parseProgram("""copy("text"); toast("notice"); exportCard("png"); n += 1""")
+        surface.set("n", 0.0)
+        surface.runHandler(action, origin = RikkaHandlerOrigin.TIMER_SYSTEM, exportPng = { effects.add("card") })
+        assertTrue(effects.isEmpty())
+        assertEquals(1.0, surface.get("n"))
+        surface.runHandler(action, origin = RikkaHandlerOrigin.USER_BUTTON, exportPng = { effects.add("card") })
+        assertEquals(listOf("text", "notice", "card"), effects)
+    }
+
+    @Test
+    fun `QR code preserves Chinese and rejects oversize input without throwing`() {
+        val matrix = requireNotNull(me.rerere.rikkahub.ui.components.ui.encodeQrCode("中文测试", 384))
+        val pixels = IntArray(384 * 384) { if (matrix[it % 384, it / 384]) 0 else 0xffffff }
+        val source = com.google.zxing.RGBLuminanceSource(384, 384, pixels)
+        val bitmap = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+        assertEquals("中文测试", com.google.zxing.qrcode.QRCodeReader().decode(bitmap).text)
+        assertNull(me.rerere.rikkahub.ui.components.ui.encodeQrCode("a".repeat(3000), 384))
+        assertNull(me.rerere.rikkahub.ui.components.ui.encodeQrCode("", 384))
+    }
+
 
     @Test
     fun `legacy blocks retain their original parser inside a declarative message`() {
@@ -446,4 +506,410 @@ class RikkaUiEngineTest {
             assertEquals(1, result.rejectedReasons.size)
             assertTrue(result.rejectedReasons[0].contains("invalid_rikka_ui"))
         }
+
+    @Test
+    fun `adaptive row planner prevents nested row and long title from crushing trailing badge or short text into vertical column`() {
+        // Simulates <row justify="between"><row><icon/><title>超长标题...</title></row><badge>推荐方案</badge></row>
+        // inside a 300px card with 8px gap.
+        val plan = RikkaUiLayoutPlanner.computeAdaptiveRowPlan(
+            items = listOf(
+                RowItemMeasure(index = 0, kind = RowItemKind.FLEX_FLOW, naturalWidthPx = 300),
+                RowItemMeasure(index = 1, kind = RowItemKind.COMPACT_ATOM, naturalWidthPx = 68),
+            ),
+            availWidthPx = 300,
+            gapPx = 8,
+            explicitWrap = false,
+            minTextColPx = 84,
+            minBlockColPx = 124,
+            minButtonColPx = 68,
+        )
+        assertEquals(1, plan.lines.size)
+        val line = plan.lines.single()
+        // Badge keeps its full 68px natural width; title wraps cleanly in remaining 224px (>= 84px floor)
+        assertEquals(224, line[0].allocatedWidthPx)
+        assertEquals(68, line[1].allocatedWidthPx)
+        assertFalse(line[1].needsRemeasure)
+
+        // Short trailing <text>2026-12</text> (54px < 84px floor) also stays intact on 1 line
+        val titleAndDate = RikkaUiLayoutPlanner.computeAdaptiveRowPlan(
+            items = listOf(
+                RowItemMeasure(index = 0, kind = RowItemKind.FLEX_FLOW, naturalWidthPx = 290),
+                RowItemMeasure(index = 1, kind = RowItemKind.FLEX_FLOW, naturalWidthPx = 54),
+            ),
+            availWidthPx = 300,
+            gapPx = 8,
+            explicitWrap = false,
+            minTextColPx = 84,
+            minBlockColPx = 124,
+            minButtonColPx = 68,
+        )
+        assertEquals(1, titleAndDate.lines.size)
+        assertEquals(238, titleAndDate.lines.single()[0].allocatedWidthPx)
+        assertEquals(54, titleAndDate.lines.single()[1].allocatedWidthPx)
+    }
+
+    @Test
+    fun `adaptive row planner stops unweighted long text from starving sibling box and wraps cramped 3-box rows`() {
+        // <row><box>Left</box><text>Very long right description...</text></row> in 300px card:
+        // Previously unweighted <text> took ~290px and crushed <box> into a 10px vertical column.
+        val boxAndText = RikkaUiLayoutPlanner.computeAdaptiveRowPlan(
+            items = listOf(
+                RowItemMeasure(index = 0, kind = RowItemKind.CONTAINER_BLOCK, naturalWidthPx = 260),
+                RowItemMeasure(index = 1, kind = RowItemKind.FLEX_FLOW, naturalWidthPx = 290),
+            ),
+            availWidthPx = 300,
+            gapPx = 8,
+            explicitWrap = false,
+            minTextColPx = 84,
+            minBlockColPx = 124,
+            minButtonColPx = 68,
+        )
+        assertEquals(1, boxAndText.lines.size)
+        val cells = boxAndText.lines.single()
+        assertTrue("Box must keep >= 124px readable floor, got ${cells[0].allocatedWidthPx}", cells[0].allocatedWidthPx >= 124)
+        assertTrue("Text must keep >= 84px readable floor, got ${cells[1].allocatedWidthPx}", cells[1].allocatedWidthPx >= 84)
+        assertEquals(292, cells[0].allocatedWidthPx + cells[1].allocatedWidthPx)
+
+        // 3 prose <box> columns in a 296px mobile card cannot each keep 124px -> wraps to 2 equal boxes + 1 full-width box
+        val threeBoxes = RikkaUiLayoutPlanner.computeAdaptiveRowPlan(
+            items = listOf(
+                RowItemMeasure(index = 0, kind = RowItemKind.CONTAINER_BLOCK, naturalWidthPx = 220),
+                RowItemMeasure(index = 1, kind = RowItemKind.CONTAINER_BLOCK, naturalWidthPx = 220),
+                RowItemMeasure(index = 2, kind = RowItemKind.CONTAINER_BLOCK, naturalWidthPx = 220),
+            ),
+            availWidthPx = 296,
+            gapPx = 8,
+            explicitWrap = false,
+            minTextColPx = 84,
+            minBlockColPx = 124,
+            minButtonColPx = 68,
+        )
+        assertEquals(2, threeBoxes.lines.size)
+        assertEquals(listOf(144, 144), threeBoxes.lines[0].map { it.allocatedWidthPx })
+        assertEquals(listOf(296), threeBoxes.lines[1].map { it.allocatedWidthPx })
+    }
+
+    @Test
+    fun `key-value row planner stacks cleanly inside narrow 2-column grid cards instead of vertical-wrapping labels`() {
+        // Inside a 144px-wide 2-column <grid> card:
+        // <MetricRow label="月均综合算力成本" value="¥12,480 / 月" icon="coins" />
+        val narrowMetric = RikkaUiLayoutPlanner.computeKeyValueRowPlan(
+            availWidthPx = 144,
+            gapPx = 10,
+            leadNaturalPx = 132,
+            trailNaturalPx = 98,
+            minLeadReadablePx = 102,
+            minTrailReadablePx = 64,
+        )
+        assertTrue("Narrow card with wide value must stack instead of squeezing label to 36px", narrowMetric.stacked)
+        assertEquals(144, narrowMetric.leadWidthPx)
+
+        // Short value ("60%", 34px) in the same 144px card still fits side-by-side without stacking!
+        val shortValueMetric = RikkaUiLayoutPlanner.computeKeyValueRowPlan(
+            availWidthPx = 144,
+            gapPx = 10,
+            leadNaturalPx = 132,
+            trailNaturalPx = 32,
+            minLeadReadablePx = 102,
+            minTrailReadablePx = 64,
+        )
+        assertFalse(shortValueMetric.stacked)
+        assertEquals(102, shortValueMetric.leadWidthPx)
+        assertEquals(32, shortValueMetric.trailWidthPx)
+
+        // <Stepper> (fixed 114px pill, trailCanWrap = false) inside 144px card stacks label above stepper
+        val narrowStepper = RikkaUiLayoutPlanner.computeKeyValueRowPlan(
+            availWidthPx = 144,
+            gapPx = 8,
+            leadNaturalPx = 110,
+            trailNaturalPx = 114,
+            minLeadReadablePx = 78,
+            minTrailReadablePx = 108,
+            trailCanWrap = false,
+        )
+        assertTrue(narrowStepper.stacked)
+        assertEquals(144, narrowStepper.leadWidthPx)
+        assertEquals(114, narrowStepper.trailWidthPx)
+    }
+
+    @Test
+    fun `R-3 expression engine fixes percent, parseInt, compound assignments, and destructured each Alias`() {
+        val surface = RikkaUiSurface()
+        val doc = RikkaUiParser.parse(
+            """
+            <state
+              a={null}
+              b={0}
+              c={3}
+              p={2}
+              items={[{ title: "Task 1", done: false }, { title: "Task 2", done: true }]}
+              pairs={[[10, 20]]}
+            />
+            {#each items as { title, done }}
+              <Toggle label={title} bind:checked={done} />
+            {/each}
+            {#each pairs as [x, y]}
+              <Stepper label="X" bind:value={x} />
+            {/each}
+            """.trimIndent(),
+            streaming = false,
+        )
+        surface.update(doc)
+
+        // percent(ratio, d) unified ratio semantics
+        assertEquals("65%", surface.evalExpr(RikkaUiExpr.parseExpression("percent(0.65)")))
+        assertEquals("65.4%", surface.evalExpr(RikkaUiExpr.parseExpression("percent(0.654, 1)")))
+        assertEquals("125%", surface.evalExpr(RikkaUiExpr.parseExpression("percent(1.25)")))
+
+        // JS-compatible parseInt
+        assertEquals(3.0, surface.evalExpr(RikkaUiExpr.parseExpression("parseInt(\"3.5\")")))
+        assertEquals(42.0, surface.evalExpr(RikkaUiExpr.parseExpression("parseInt(\"42px\")")))
+        assertEquals(-16.0, surface.evalExpr(RikkaUiExpr.parseExpression("parseInt(\"-0x10\")")))
+        assertTrue((surface.evalExpr(RikkaUiExpr.parseExpression("parseInt(\"abc\")")) as Double).isNaN())
+
+        // Compound assignments: ??=, ||=, &&=, **=
+        surface.runHandler(RikkaUiExpr.parseProgram("a ??= 7; b ||= 9; c &&= 5; p **= 3"))
+        assertEquals(7.0, surface.get("a"))
+        assertEquals(9.0, surface.get("b"))
+        assertEquals(5.0, surface.get("c"))
+        assertEquals(8.0, surface.get("p"))
+
+        // Short-circuit check: a is already non-null, so ??= does not overwrite
+        surface.runHandler(RikkaUiExpr.parseProgram("a ??= 99"))
+        assertEquals(7.0, surface.get("a"))
+
+        // Destructured {#each} preserves Alias for two-way bindings
+        val expanded = RikkaUiExpansion(surface).expand(doc.children)!!
+        val toggles = mutableListOf<Pair<RikkaNode.ElementNode, RikkaUiExpr.RikkaScope>>()
+        val steppers = mutableListOf<Pair<RikkaNode.ElementNode, RikkaUiExpr.RikkaScope>>()
+        fun collect(nodes: List<RikkaNode>, scope: RikkaUiExpr.RikkaScope) {
+            for (n in nodes) {
+                when (n) {
+                    is RikkaNode.Scoped -> collect(n.children, n.scope)
+                    is RikkaNode.ElementNode -> {
+                        if (n.name == "Toggle") toggles.add(n to scope)
+                        if (n.name == "Stepper") steppers.add(n to scope)
+                        collect(n.children, scope)
+                    }
+                    else -> {}
+                }
+            }
+        }
+        collect(expanded, surface.rootScope)
+        assertEquals(2, toggles.size)
+        val firstBind = (toggles[0].first.attrs.first { it.name == "bind:checked" }.value as RikkaAttrValue.ExprVal).expr
+        surface.writeBinding(firstBind, true, toggles[0].second)
+        @Suppress("UNCHECKED_CAST")
+        val updatedItems = surface.get("items") as List<Map<String, Any?>>
+        assertEquals(true, updatedItems[0]["done"])
+
+        assertEquals(1, steppers.size)
+        val xBind = (steppers[0].first.attrs.first { it.name == "bind:value" }.value as RikkaAttrValue.ExprVal).expr
+        surface.writeBinding(xBind, 99.0, steppers[0].second)
+        @Suppress("UNCHECKED_CAST")
+        val updatedPairs = surface.get("pairs") as List<List<Any?>>
+        assertEquals(99.0, updatedPairs[0][0])
+    }
+
+    @Test
+    fun `R-5 line and spark charts auto-fit narrow non-zero ranges while bar keeps zero baseline`() {
+        val (lineMin, lineMax) = computeChartYRange("line", listOf(36.5, 37.2, 38.0))
+        assertTrue("Line chart should not force 0 baseline on body temp, got $lineMin", lineMin > 36.0 && lineMin < 36.5)
+        assertTrue("Line chart should pad above max, got $lineMax", lineMax > 38.0 && lineMax < 38.5)
+
+        val (sparkMin, sparkMax) = computeChartYRange("spark", listOf(98.0, 99.0, 100.0))
+        assertTrue(sparkMin > 97.0 && sparkMin < 98.0)
+        assertTrue(sparkMax > 100.0 && sparkMax < 101.0)
+
+        val (barMin, barMax) = computeChartYRange("bar", listOf(36.5, 38.0))
+        assertEquals(0.0, barMin, 1e-6)
+        assertEquals(38.0, barMax, 1e-6)
+    }
+
+    @Test
+    fun `R-6 parser and checker fix streaming currency, unclosed artifact, markers, and dynamic blocked URLs`() {
+        // 1. Streaming `$19 and {tax}` must not swallow `{tax}` as unclosed math
+        val currencyDoc = RikkaUiParser.parse("<state tax={2} /><text>Price is \$19 and {tax} USD</text>", streaming = true)
+        val textEl = currencyDoc.children.filterIsInstance<RikkaNode.ElementNode>().first { it.name == "text" }
+        assertTrue(
+            "Streaming currency prefix must preserve trailing {tax} ExprNode",
+            textEl.children.any { it is RikkaNode.ExprNode },
+        )
+
+        // 2. Unclosed `<artifact id="a">` must NOT delete intermediate prose up to a later `</artifact>`
+        val artDoc = RikkaUiParser.parse(
+            """<artifact id="a">Important prose in between<artifact id="b" /></artifact>""",
+            streaming = false,
+        )
+        val hasProse = artDoc.children.any { it is RikkaNode.Markdown && it.text.contains("Important prose") }
+        assertTrue("Unclosed <artifact> must preserve following prose", hasProse)
+
+        // 3. Attribute-less declarative markers detected while keeping plain HTML doc explanation false
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("结论：<badge>推荐</badge>"))
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("<list><list-item>第一项</list-item></list>"))
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("<title>月度汇总</title>"))
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("<Collapsible title=\"详情\">内容</Collapsible>"))
+        assertTrue(RikkaUiFormatDetector.isDeclarativeRikkaUi("<Gauge value={75} max={100} />"))
+        assertFalse(
+            RikkaUiFormatDetector.isDeclarativeRikkaUi(
+                "In HTML, use <title> inside <head> and <link rel=\"stylesheet\"> for CSS, or <svg> elements."
+            )
+        )
+
+        // 4. Dynamic template URL & xlink:href blocked schemes caught
+        val badUrlCheck = RikkaUiChecker.check(
+            """
+            <state x="alert(1)" />
+            <card>
+              <link href="javascript:{x}">Bad 1</link>
+              <link xlink:href="data:text/html,<script>1</script>">Bad 2</link>
+              <link href={`vbscript:${'$'}{x}`}>Bad 3</link>
+            </card>
+            """.trimIndent()
+        )
+        val blockedCount = badUrlCheck.issues.count { it.code == "blocked-url" }
+        assertEquals(3, blockedCount)
+    }
+
+    @Test
+    fun `v2 data bridge parses json and csv artifacts, builds csv export, and enforces 64KB persist quota`() {
+        val csv = listOf(
+            "region,month,rev,note",
+            "APAC,2026-01,120.5,\"Growth, strong\"",
+            "EMEA,2026-01,95,\"Steady \"\"Q1\"\"\"",
+        ).joinToString("\n")
+        @Suppress("UNCHECKED_CAST")
+        val rows = RikkaUiDataBridge.parseArtifactPayload(csv, format = "csv") as List<Map<String, Any?>>
+        assertEquals(2, rows.size)
+        assertEquals("APAC", rows[0]["region"])
+        assertEquals("2026-01", rows[0]["month"])
+        assertEquals(120.5, rows[0]["rev"])
+        assertEquals("Growth, strong", rows[0]["note"])
+        assertEquals("Steady \"Q1\"", rows[1]["note"])
+
+        val jsonArr = """[{"k":"a","v":42,"ok":true}]"""
+        @Suppress("UNCHECKED_CAST")
+        val parsedJson = RikkaUiDataBridge.parseArtifactPayload(jsonArr, format = "auto") as List<Map<String, Any?>>
+        assertEquals(1, parsedJson.size)
+        assertEquals(42.0, parsedJson[0]["v"])
+        assertEquals(true, parsedJson[0]["ok"])
+
+        // CSV export roundtrip with BOM and RFC-4180 escaping
+        val exported = RikkaUiDataBridge.toCsv(rows, listOf("region" to "地区", "note" to "备注"))
+        assertTrue(exported.startsWith("\uFEFF"))
+        assertTrue(exported.contains("\"Growth, strong\""))
+        assertTrue(exported.contains("\"Steady \"\"Q1\"\"\""))
+
+        // Persist codec roundtrip & 64 KB quota cap
+        val small = mapOf("count" to 5.0, "entries" to listOf(mapOf("mood" to "happy")))
+        val encoded = RikkaUiDataBridge.encodeStateMap(small)
+        assertNotNull(encoded)
+        val decoded = RikkaUiDataBridge.decodeStateMap(encoded)
+        assertEquals(5.0, decoded?.get("count"))
+
+        val oversized = mapOf("blob" to "x".repeat(RikkaUiDataBridge.MAX_PERSIST_BYTES + 1024))
+        assertNull("Payloads exceeding 64 KB must be rejected by persist codec", RikkaUiDataBridge.encodeStateMap(oversized))
+    }
+
+    @Test
+    fun `v2 surface handles state persist, query, timer, and enforces Agentic reply and intent security boundaries`() {
+        val persisted = linkedMapOf<String, Map<String, Any?>>(
+            "mood_log" to mapOf("streak" to 12.0),
+        )
+        val replies = mutableListOf<Pair<String, Boolean>>()
+        val intents = mutableListOf<RikkaUiIntentSpec>()
+
+        val surface = RikkaUiSurface(
+            onReply = { text, imm -> replies.add(text to imm) },
+            onIntent = { intents.add(it) },
+            onLoadPersisted = { persisted[it] },
+            onSavePersisted = { k, v -> persisted[k] = v },
+        )
+        val doc = RikkaUiParser.parse(
+            """
+            <state persist="mood_log" streak={0} playing={true} />
+            <query artifact="art_q4_metrics" format="csv" into="rows" />
+            <timer interval={250} running={playing} maxTicks={100} on:tick={streak += 1; reply("auto", { immediate: true }); intent("timer", { seconds: 60 })} />
+            <card>
+              <Button on:click={reply("Go!", { immediate: true })}>Send</Button>
+              <Button on:click={intent("timer", { seconds: 2700, title: "面团一次醒发" })}>Timer</Button>
+            </card>
+            """.trimIndent(),
+            streaming = false,
+        )
+        surface.update(doc)
+
+        // Persisted value restored over default
+        assertEquals(12.0, surface.get("streak"))
+        assertEquals("mood_log", surface.primaryPersistKey)
+
+        // Query & Timer declarations collected and default-seeded
+        assertEquals(1, surface.queries.size)
+        assertEquals("art_q4_metrics", surface.queries[0].artifactId)
+        assertEquals("rows", surface.queries[0].into)
+        assertEquals(emptyList<Any?>(), surface.get("rows"))
+        assertEquals(1, surface.timers.size)
+
+        // Timer tick mutates state (and persists!), but CANNOT invoke reply() or intent()
+        surface.runHandler(surface.timers[0].onTickExpr, origin = RikkaHandlerOrigin.TIMER_SYSTEM)
+        assertEquals(13.0, surface.get("streak"))
+        assertEquals(13.0, persisted["mood_log"]?.get("streak"))
+        assertTrue("Timer must never trigger reply()", replies.isEmpty())
+        assertTrue("Timer must never trigger intent()", intents.isEmpty())
+
+        // Non-button user gesture downgrades immediate=true to draft (immediate=false)
+        surface.runHandler(RikkaUiExpr.parseProgram("""reply("Draft me", { immediate: true })"""), origin = RikkaHandlerOrigin.USER_GESTURE)
+        assertEquals(listOf("Draft me" to false), replies)
+
+        // Explicit USER_BUTTON click allows immediate=true & intent()
+        surface.runHandler(RikkaUiExpr.parseProgram("""reply("Go!", { immediate: true })"""), origin = RikkaHandlerOrigin.USER_BUTTON)
+        assertEquals("Go!" to true, replies.last())
+
+        surface.runHandler(
+            RikkaUiExpr.parseProgram("""intent("timer", { seconds: 2700, title: "面团一次醒发" })"""),
+            origin = RikkaHandlerOrigin.USER_BUTTON,
+        )
+        assertEquals(1, intents.size)
+        val timerIntent = intents.single() as RikkaUiIntentSpec.Timer
+        assertEquals(2700, timerIntent.seconds)
+        assertEquals("面团一次醒发", timerIntent.title)
+    }
+
+    @Test
+    fun `v2 checker validates all new components and prompt advertises v2 capabilities and Craft Floor guardrails`() {
+        val v2Doc = """
+            <state day="d1" loan={372.5} aqi={42} />
+            <card exportable>
+              <Tabs bind:value={day}>
+                <Tab value="d1" label="Day 1" icon="plane">抵达上海</Tab>
+                <Tab value="d2" label="Day 2" icon="compass">外滩漫步</Tab>
+              </Tabs>
+              <TextInput label="贷款总额" type="number" prefix="¥" suffix="万" bind:value={loan} />
+              <Collapsible title="详细推导" badge="2 项" defaultOpen={false}>
+                <Steps>
+                  <Step title="探测环境" status="done" time="0.4s">完成</Step>
+                  <Step title="生成报表" status="active">进行中</Step>
+                </Steps>
+              </Collapsible>
+              <Flashcard front="什么是 KV-Cache？" back="缓存历史注意力的 Key/Value 张量。" hint="提示：前缀冻结" />
+              <Quiz question="1+1=?" options={["1", "2", "3"]} answer={1} explanation="基础加法。" />
+              <Gauge value={aqi} min={0} max={300} label="AQI" animate />
+              <Chart type="radar" data={[{ k: "速度", a: 90 }, { k: "精度", a: 85 }, { k: "成本", a: 80 }]} x="k" y="a" animate />
+              <Chart type="stacked-bar" data={[{ m: "Q1", a: 30, b: 20 }]} x="m" y={["a", "b"]} goal={60} animate />
+              <QRCode value="https://example.com" label="扫码预览" size={160} />
+            </card>
+        """.trimIndent()
+        val res = RikkaUiChecker.check(v2Doc)
+        assertTrue("Expected zero checker errors for valid v2 markup, got: ${res.issues}", res.ok)
+
+        val prompt = me.rerere.rikkahub.data.ai.IntelligentUi.buildPrompt(webSearchEnabled = true)
+        listOf(
+            "reset(", "copy(", "toast(", "open(", "reply(", "intent(", "exportCard(",
+            "<query ", "persist=", "<timer ", "<define ", "show={",
+            "<Collapsible ", "<Tabs ", "<TextInput ", "<Steps>", "<Flashcard ", "<Quiz ", "<QRCode ", "<Gauge ",
+            "radar", "stacked-bar", "goal={", "Never nest `<card>` inside `<card>`", "percent(ratio, d)",
+        ).forEach { token ->
+            assertTrue("IntelligentUi prompt missing expected capability token: $token", prompt.contains(token))
+        }
+    }
 }

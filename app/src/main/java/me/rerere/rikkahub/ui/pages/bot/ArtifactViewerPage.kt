@@ -86,8 +86,11 @@ import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.RichContentParser
 import me.rerere.rikkahub.ui.components.richtext.copyPathToClipboard
 import me.rerere.rikkahub.ui.components.richtext.openArtifactExternally
+import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
 import me.rerere.rikkahub.ui.components.richtext.resolveArtifactImageModel
 import me.rerere.rikkahub.ui.components.richtext.tryReadArtifactTextForInAppPreview
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.components.webview.WEB_VIEW_BASE_URL
 import me.rerere.rikkahub.ui.components.webview.WebView
@@ -168,8 +171,11 @@ internal fun isHtmlArtifact(artifact: TaskArtifact): Boolean {
     return path.endsWith(".html") || path.endsWith(".htm") || mime == "text/html"
 }
 
+internal fun isRikkaUiArtifact(artifact: TaskArtifact): Boolean =
+    artifact.type == ArtifactType.RIKKA_UI
+
 internal fun isMarkdownArtifact(artifact: TaskArtifact): Boolean {
-    if (isHtmlArtifact(artifact)) return false
+    if (isHtmlArtifact(artifact) || isRikkaUiArtifact(artifact)) return false
     val path = artifact.uriOrPath?.trim().orEmpty().lowercase()
     val mime = artifact.mimeType?.trim()?.lowercase().orEmpty()
     if (path.endsWith(".md") || path.endsWith(".markdown") || mime == "text/markdown") return true
@@ -221,7 +227,7 @@ fun ArtifactViewerPage(
             return@LaunchedEffect
         }
         val path = art.uriOrPath?.trim().orEmpty()
-        if (path.isNotEmpty() && (art.type == ArtifactType.FILE || art.type == ArtifactType.TEXT)) {
+        if (path.isNotEmpty() && (art.type == ArtifactType.FILE || art.type == ArtifactType.TEXT || art.type == ArtifactType.RIKKA_UI)) {
             isLoadingText = true
             loadedText = tryReadArtifactTextForInAppPreview(context, path, art.mimeType)
             isLoadingText = false
@@ -240,6 +246,7 @@ fun ArtifactViewerPage(
     var showZoomImage by remember { mutableStateOf(false) }
 
     val isHtml = resolvedArtifact?.let(::isHtmlArtifact) == true
+    val isRikkaUi = resolvedArtifact?.let(::isRikkaUiArtifact) == true
     val isMarkdown = resolvedArtifact?.let(::isMarkdownArtifact) == true
     val normalizedUrl = remember(resolvedArtifact?.uriOrPath, resolvedArtifact?.content) {
         resolvedArtifact?.let {
@@ -349,7 +356,7 @@ fun ArtifactViewerPage(
                             )
                         }
 
-                        if ((isHtml && !loadedText.isNullOrBlank()) || (isMarkdown && !loadedText.isNullOrBlank())) {
+                        if ((isHtml || isMarkdown || isRikkaUi) && !loadedText.isNullOrBlank()) {
                             IconButton(onClick = { showSourceMode = !showSourceMode }) {
                                 Icon(
                                     imageVector = if (showSourceMode) HugeIcons.Eye else HugeIcons.Code,
@@ -423,7 +430,7 @@ fun ArtifactViewerPage(
                                         },
                                     )
                                 }
-                                if (showSourceMode || (!isMarkdown && !isHtml && !loadedText.isNullOrBlank())) {
+                                if (showSourceMode || (!isMarkdown && !isHtml && !isRikkaUi && !loadedText.isNullOrBlank())) {
                                     DropdownMenuItem(
                                         text = {
                                             Text(
@@ -562,6 +569,55 @@ fun ArtifactViewerPage(
                     )
                 }
 
+                isRikkaUi && !loadedText.isNullOrBlank() && !showSourceMode -> {
+                    val rawUi = loadedText.orEmpty()
+                    val useLegacyHtml = remember(rawUi) { RikkaUiFormatDetector.isLegacyHtmlWidget(rawUi) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (resolvedArtifact.description.isNotBlank()) {
+                            Text(
+                                text = resolvedArtifact.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        }
+                        if (useLegacyHtml) {
+                            RikkaWidgetCard(
+                                html = rawUi,
+                                complete = true,
+                                showFullscreenButton = false,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            RikkaUiView(
+                                source = rawUi,
+                                streaming = false,
+                                allowMediaQueryNetwork = false,
+                                onClickCitation = { url -> runCatching { uriHandler.openUri(url) } },
+                                renderMarkdown = { md ->
+                                    SelectionContainer {
+                                        MarkdownBlock(
+                                            content = md,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            onClickCitation = { url -> runCatching { uriHandler.openUri(url) } },
+                                        )
+                                    }
+                                },
+                                surfaceKey = "artifact_${resolvedArtifact.id}",
+                                viewerId = resolvedArtifact.taskConversationId,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Spacer(Modifier.height(24.dp))
+                    }
+                }
+
                 resolvedArtifact.type == ArtifactType.IMAGE -> {
                     val imgModel = resolveArtifactImageModel(resolvedArtifact.uriOrPath)
                     Column(
@@ -661,7 +717,7 @@ fun ArtifactViewerPage(
                 !loadedText.isNullOrBlank() -> {
                     ArtifactFullScreenCodeView(
                         code = loadedText.orEmpty(),
-                        language = if (isHtml) "xml" else highlightLanguage,
+                        language = if (isHtml || isRikkaUi) "xml" else highlightLanguage,
                         wrapLines = wrapCodeLines,
                         description = resolvedArtifact.description,
                         onCopy = { copyTextToClipboard(context, loadedText.orEmpty()) },

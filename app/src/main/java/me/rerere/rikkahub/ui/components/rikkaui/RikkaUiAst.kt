@@ -50,6 +50,7 @@ internal sealed interface RikkaNode {
         val svg: Boolean = false,
         val pos: Int = 0,
         val closed: Boolean = true,
+        val endExclusive: Int = -1,
     ) : RikkaNode
 
     /** Legacy HTML/CSS/JS fenced `rikka-ui` block routed to the sandboxed WebView fallback. */
@@ -135,15 +136,17 @@ internal object RikkaUiTags {
         "image", "link", "list", "list-item",
     )
 
-    val DECLARATION_TAGS = setOf("state", "derive", "define", "style", "query")
+    val DECLARATION_TAGS = setOf("state", "derive", "define", "style", "query", "timer")
 
     val CATALOG_COMPONENTS = setOf(
         "Slider", "Segmented", "Button", "Stepper", "Toggle",
         "MetricRow", "Callout", "Progress", "SearchImage", "SourceList",
+        "Collapsible", "Tabs", "Tab", "TextInput", "Steps", "Step", "Flashcard", "Quiz",
     )
 
     val PRESET_COMPONENTS = setOf(
         "Chart", "Stat", "Number", "Skeleton", "CodeBlock", "DataTable",
+        "QRCode", "Gauge",
     )
 
     val ALL_COMPONENTS = CATALOG_COMPONENTS + PRESET_COMPONENTS
@@ -177,7 +180,7 @@ internal object RikkaUiTags {
 
     val VOID_TAGS = setOf(
         "br", "hr", "img", "input", "col", "wbr",
-        "divider", "spacer", "icon", "image", "slot", "state", "derive", "query",
+        "divider", "spacer", "icon", "image", "slot", "state", "derive", "query", "timer",
     )
 
     val INLINE_TAGS = setOf(

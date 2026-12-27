@@ -1029,6 +1029,22 @@ class ChatService(
             runCatching { shell.close() }.onFailure { Log.w(TAG, "Task shell cleanup failed", it) }
         }
     }
+
+    private fun scratchTmpExporterFor(conversationId: Uuid): suspend (String, java.io.OutputStream) -> Unit =
+        { rootfsPath, out ->
+            val shell = scratchShells[conversationId]
+                ?: error("No temporary scratch shell active for task: $conversationId")
+            withContext(Dispatchers.IO) {
+                shell.exportGuestTmpFile(rootfsPath, out)
+            }
+        }
+
+    private suspend fun loadConversationLiveOrPersisted(targetId: Uuid): Conversation? {
+        val live = runCatching { getConversationFlow(targetId).value }
+            .getOrNull()
+            ?.takeIf { it.messageNodes.isNotEmpty() }
+        return live ?: conversationRepo.getConversationById(targetId)
+    }
     private val _sessionsVersion = MutableStateFlow(0L)
     private val prefixCache = me.rerere.rikkahub.data.ai.ConversationPrefixCache()
 
@@ -2745,6 +2761,7 @@ class ChatService(
                 .getOrDefault(emptySet())
         }
         if (!isMemoryCurationSession) {
+            val taskParentId = activeTaskSession?.parentConversationId
             tools += me.rerere.rikkahub.data.ai.tools.createConversationTools(
                 conversationRepo = conversationRepo,
                 assistantId = assistant.id,
@@ -2753,6 +2770,9 @@ class ChatService(
                 includeCrossConversationTools = !policy.isScratchpadSession &&
                     activeTaskSession == null &&
                     effectiveAssistant.enableRecentChatsReference,
+                parentConversationId = taskParentId,
+                allowedCrossConversationIds = setOfNotNull(taskParentId),
+                conversationLoader = ::loadConversationLiveOrPersisted,
             )
         }
 
@@ -2853,6 +2873,7 @@ class ChatService(
                 taskArtifactRepo = taskArtifactRepository,
                 taskConversationId = conversationId,
                 taskWorkspaceId = effectiveAssistant.workspaceId,
+                scratchTmpExporter = scratchTmpExporterFor(conversationId),
             ) + workerMemoryRecall
         }
 
@@ -2899,8 +2920,7 @@ class ChatService(
             baseline.add("scrape_web")
         }
         if (CapabilityPack.WORKSPACE !in packs && CapabilityPack.WORKSPACE in live.enabledCapabilityPacks &&
-            (owner.workspaceId?.let { workspaceRepository.isStdioWorkspaceReady(it.toString()) }
-                ?: workspaceRepository.getAll().any { it.shellStatus == WorkspaceShellStatus.READY.name })
+            owner.workspaceId?.let { workspaceRepository.isStdioWorkspaceReady(it.toString()) } == true
         ) baseline.add(SCRATCH_SHELL)
         return baseline.sorted()
     }
@@ -3317,14 +3337,14 @@ class ChatService(
                     conversation.workspaceCwd,
                 )
             } else if (isTaskToolCurrentlyAuthorized(SCRATCH_SHELL)) {
-                val ready = workspaceEntity ?: workspaceRepository.getAll().firstOrNull {
-                    it.shellStatus == WorkspaceShellStatus.READY.name
-                }
-                if (ready == null || ready.shellStatus != WorkspaceShellStatus.READY.name) {
+                val ready = workspaceEntity?.takeIf { it.shellStatus == WorkspaceShellStatus.READY.name }
+                if (ready == null) {
                     emptyList()
                 } else {
-                    val shell = scratchShells.computeIfAbsent(conversationId) { TaskScratchShell(context) }
-                    listOf(shell.tool(ready.shellCompatibilityMode) {
+                    val shell = scratchShells.computeIfAbsent(conversationId) {
+                        TaskScratchShell(context, ready.shellCompatibilityMode)
+                    }
+                    listOf(shell.tool {
                         isTaskToolCurrentlyAuthorized(SCRATCH_SHELL) && workspaceRepository.isStdioWorkspaceReady(ready.id)
                     })
                 }
@@ -3704,12 +3724,16 @@ class ChatService(
             val conversationRecallTools = if (isMemoryCurationSession) {
                 emptyList()
             } else {
+                val taskParentId = activeTaskSession?.parentConversationId
                 me.rerere.rikkahub.data.ai.tools.createConversationTools(
                     conversationRepo = conversationRepo,
                     assistantId = assistant.id,
                     currentConversationId = conversationId,
                     excludedConversationIdsProvider = scratchpadExcluder,
                     includeCrossConversationTools = !isScratchpadSession && activeTaskSession == null && effectiveAssistant.enableRecentChatsReference,
+                    parentConversationId = taskParentId,
+                    allowedCrossConversationIds = setOfNotNull(taskParentId),
+                    conversationLoader = ::loadConversationLiveOrPersisted,
                 )
             }
 
@@ -3906,6 +3930,7 @@ class ChatService(
                     taskArtifactRepo = taskArtifactRepository,
                     taskConversationId = conversationId,
                     taskWorkspaceId = effectiveAssistant.workspaceId,
+                    scratchTmpExporter = scratchTmpExporterFor(conversationId),
                 ) + workerMemoryRecall
             } else {
                 emptyList()
@@ -3973,6 +3998,19 @@ class ChatService(
                     includeRikkaUi = supportsRikkaUi,
                     webSearchEnabled = assistant.enableWebSearch,
                 )
+                supportsRikkaUi -> {
+                    // Place IntelligentUi prompt in the stable prefix (matching Main Bot's KV-Cache layout)
+                    // rather than in volatile systemAddendum so multi-turn regular chats maximize prefix cache hits.
+                    val basePrompt = if (effectiveAssistant.allowConversationSystemPrompt && !conversation.customSystemPrompt.isNullOrBlank()) {
+                        conversation.customSystemPrompt.trim()
+                    } else {
+                        effectiveAssistant.systemPrompt.trim()
+                    }
+                    listOf(
+                        basePrompt,
+                        me.rerere.rikkahub.data.ai.IntelligentUi.buildPrompt(webSearchEnabled = assistant.enableWebSearch).trimEnd(),
+                    ).filter { it.isNotBlank() }.joinToString("\n\n")
+                }
                 else -> null
             }
 
@@ -4009,8 +4047,6 @@ class ChatService(
                     }.takeIf { it.isNotBlank() }
                     listOfNotNull(mainDynamic, recentTasksPrompt, channelAddendum).joinToString("\n\n")
                 }
-                supportsRikkaUi -> me.rerere.rikkahub.data.ai.IntelligentUi
-                    .buildPrompt(webSearchEnabled = assistant.enableWebSearch)
                 else -> channelAddendum
             }
 

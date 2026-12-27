@@ -21,7 +21,25 @@ internal data class RikkaCheckResult(
 )
 
 internal object RikkaUiChecker {
-    private val BLOCKED_URL_SCHEMES = Regex("""^\s*(?:javascript|vbscript|data:text/html)\s*:""", RegexOption.IGNORE_CASE)
+    private val BLOCKED_URL_SCHEMES = Regex("""^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:?""", RegexOption.IGNORE_CASE)
+
+    fun isBlockedUrl(raw: String?): Boolean {
+        val cleaned = raw?.filter { it.code >= 0x20 }?.trim().orEmpty()
+        if (cleaned.isEmpty()) return false
+        return Regex("""^(?:javascript|vbscript)\s*:|^data\s*:\s*(?:text/html|image/svg\+xml)""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(cleaned)
+    }
+
+    private fun extractLeadingUrlPrefix(attr: RikkaAttrValue): String? = when (attr) {
+        is RikkaAttrValue.Static -> attr.value.toString()
+        is RikkaAttrValue.TemplateVal -> attr.parts.takeWhile { it is TemplatePart.Lit }
+            .joinToString("") { (it as TemplatePart.Lit).text }
+        is RikkaAttrValue.ExprVal -> when (val expr = attr.expr) {
+            is RikkaExpr.Literal -> expr.value?.toString()
+            is RikkaExpr.TemplateStr -> expr.quasis.firstOrNull()
+            else -> null
+        }
+    }
 
     private val REQUIRED_PROPS: Map<String, Set<String>> = mapOf(
         "Slider" to setOf("value", "min", "max"),
@@ -32,6 +50,11 @@ internal object RikkaUiChecker {
         "Progress" to setOf("value"),
         "SearchImage" to setOf("query"),
         "SourceList" to setOf("items"),
+        "Collapsible" to setOf("title"),
+        "QRCode" to setOf("value"),
+        "Gauge" to setOf("value"),
+        "Flashcard" to setOf("front", "back"),
+        "Quiz" to setOf("question", "options"),
     )
 
     private val ENUM_PROPS: Map<Pair<String, String>, Set<String>> = mapOf(
@@ -43,7 +66,9 @@ internal object RikkaUiChecker {
         ("Callout" to "tone") to setOf("info", "success", "warning", "danger", "neutral"),
         ("Progress" to "tone") to setOf("accent", "success", "warning", "danger", "info"),
         ("SearchImage" to "ratio") to setOf("16:9", "4:3", "3:2", "1:1", "2:3"),
-        ("Chart" to "type") to setOf("bar", "line", "area", "donut", "pie", "spark", "sparkline"),
+        ("Chart" to "type") to setOf("bar", "stacked-bar", "line", "area", "donut", "pie", "spark", "sparkline", "radar"),
+        ("Step" to "status") to setOf("done", "active", "pending", "warn", "error"),
+        ("TextInput" to "type") to setOf("text", "number", "search"),
     )
 
     fun check(source: String?): RikkaCheckResult {
@@ -204,9 +229,9 @@ internal object RikkaUiChecker {
                                 add("blocked-style", DiagnosticSeverity.ERROR, "Raw CSS attribute \"$an\" on <$tag> is forbidden", node.pos)
                             }
                             val lowerAn = an.lowercase()
-                            if (lowerAn == "href" || lowerAn == "src" || lowerAn == "poster") {
-                                val sv = (a.value as? RikkaAttrValue.Static)?.value?.toString()
-                                if (sv != null && BLOCKED_URL_SCHEMES.containsMatchIn(sv)) {
+                            if (lowerAn == "href" || lowerAn == "xlink:href" || lowerAn == "src" || lowerAn == "poster") {
+                                val candidate = extractLeadingUrlPrefix(a.value)
+                                if (candidate != null && isBlockedUrl(candidate)) {
                                     add("blocked-url", DiagnosticSeverity.ERROR, "$an on <$tag> uses a blocked URL scheme", node.pos)
                                 }
                             }

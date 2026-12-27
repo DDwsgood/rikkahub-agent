@@ -9,8 +9,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -41,7 +43,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,9 +56,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -82,8 +83,11 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.takeOrElse
 import androidx.compose.ui.util.fastForEach
 import androidx.core.net.toUri
+import com.hrm.latex.renderer.measure.LatexMeasurerState
+import com.hrm.latex.renderer.measure.rememberLatexMeasurer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.dropWhile
@@ -129,49 +133,11 @@ private val parser by lazy {
     MarkdownParser(flavour)
 }
 
-private val INLINE_LATEX_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
-private val BLOCK_LATEX_REGEX = Regex("\\\\\\[(.+?)\\\\\\]", RegexOption.DOT_MATCHES_ALL)
 val THINKING_REGEX = Regex("<think>([\\s\\S]*?)(?:</think>|$)", RegexOption.DOT_MATCHES_ALL)
-private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```|`[^`\n]*`", RegexOption.DOT_MATCHES_ALL)
 private val BREAK_LINE_REGEX = Regex("(?i)<br\\s*/?>")
-private val LATEX_BLOCK_LINE_BREAK_REGEX = Regex("""[ \t]*\r?\n[ \t]*""")
 
 // 预处理markdown内容
-private fun preProcess(content: String): String {
-    // 先找出所有代码块的位置
-    val codeBlocks = mutableListOf<IntRange>()
-    CODE_BLOCK_REGEX.findAll(content).forEach { match ->
-        codeBlocks.add(match.range)
-    }
-
-    // 检查位置是否在代码块内
-    fun isInCodeBlock(position: Int): Boolean {
-        return codeBlocks.any { range -> position in range }
-    }
-
-    // 替换行内公式 \( ... \) 到 $ ... $，但跳过代码块内的内容
-    var result = INLINE_LATEX_REGEX.replace(content) { matchResult ->
-        if (isInCodeBlock(matchResult.range.first)) {
-            matchResult.value // 保持原样
-        } else {
-            "$" + matchResult.groupValues[1] + "$"
-        }
-    }
-
-    // 替换块级公式 \[ ... \] 到 $$ ... $$，但跳过代码块内的内容
-    result = BLOCK_LATEX_REGEX.replace(result) { matchResult ->
-        if (isInCodeBlock(matchResult.range.first)) {
-            matchResult.value // 保持原样
-        } else {
-            val formula = matchResult.groupValues[1]
-                .trim()
-                .replace(LATEX_BLOCK_LINE_BREAK_REGEX, " ")
-            "$$" + formula + "$$"
-        }
-    }
-
-    return result
-}
+private fun preProcess(content: String): String = preprocessMarkdownLatex(content)
 
 @Preview(showBackground = true)
 @Composable
@@ -781,9 +747,6 @@ private fun Paragraph(
     }
 
     val colorScheme = MaterialTheme.colorScheme
-    val inlineContents = remember {
-        mutableStateMapOf<String, InlineTextContent>()
-    }
     val hasInlineMath = remember(node) {
         node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null
     }
@@ -797,46 +760,128 @@ private fun Paragraph(
     val paragraphText = node.getTextInNode(content)
     val currentCitationClick by rememberUpdatedState(onClickCitation)
     val textDirection = remember(paragraphText) { resolveTextDirection(paragraphText) }
-    val latexColorArgb = LocalContentColor.current.toArgb()
+    val latexColor = LocalContentColor.current
+    val latexMeasurer = if (hasInlineMath && enableLatexRendering) rememberLatexMeasurer() else null
+    val isSystemDark = isSystemInDarkTheme()
+    val fallbackMaxWidthPx = with(density) {
+        (LocalConfiguration.current.screenWidthDp.dp - 48.dp).toPx().coerceAtLeast(160f)
+    }
     FlowRow(
         modifier = modifier.then(
             if (node.nextSibling() != null) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp())
             else Modifier
         )
     ) {
-        val annotatedString = remember(
-            paragraphText, textStyle, colorScheme, enableLatexRendering, latexColorArgb, trim, density,
-        ) {
-            inlineContents.clear()
-            buildAnnotatedString {
-                node.children.fastForEach { child ->
-                    appendMarkdownNodeContent(
-                        node = child,
-                        content = content,
-                        inlineContents = inlineContents,
-                        colorScheme = colorScheme,
-                        onClickCitation = { currentCitationClick(it) },
-                        style = textStyle,
-                        density = density,
-                        trim = trim,
-                        enableLatexRendering = enableLatexRendering,
-                        latexColorArgb = latexColorArgb,
-                    )
+        if (hasInlineMath && enableLatexRendering) {
+            BoxWithConstraints(propagateMinConstraints = true) {
+                val maxInlineWidthPx = if (constraints.hasBoundedWidth && constraints.maxWidth > 0) {
+                    constraints.maxWidth.toFloat()
+                } else {
+                    fallbackMaxWidthPx
                 }
+                ParagraphInlineText(
+                    node = node,
+                    content = content,
+                    paragraphText = paragraphText,
+                    textStyle = textStyle,
+                    colorScheme = colorScheme,
+                    density = density,
+                    trim = trim,
+                    enableLatexRendering = true,
+                    hasInlineMath = true,
+                    latexColor = latexColor,
+                    latexMeasurer = latexMeasurer,
+                    isSystemDark = isSystemDark,
+                    maxInlineWidthPx = maxInlineWidthPx,
+                    textDirection = textDirection,
+                    onClickCitation = { currentCitationClick(it) },
+                )
+            }
+        } else {
+            ParagraphInlineText(
+                node = node,
+                content = content,
+                paragraphText = paragraphText,
+                textStyle = textStyle,
+                colorScheme = colorScheme,
+                density = density,
+                trim = trim,
+                enableLatexRendering = enableLatexRendering,
+                hasInlineMath = hasInlineMath,
+                latexColor = latexColor,
+                latexMeasurer = null,
+                isSystemDark = isSystemDark,
+                maxInlineWidthPx = null,
+                textDirection = textDirection,
+                onClickCitation = { currentCitationClick(it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ParagraphInlineText(
+    node: ASTNode,
+    content: String,
+    paragraphText: String,
+    textStyle: TextStyle,
+    colorScheme: ColorScheme,
+    density: Density,
+    trim: Boolean,
+    enableLatexRendering: Boolean,
+    hasInlineMath: Boolean,
+    latexColor: Color,
+    latexMeasurer: LatexMeasurerState?,
+    isSystemDark: Boolean,
+    maxInlineWidthPx: Float?,
+    textDirection: TextDirection,
+    onClickCitation: (String) -> Unit,
+) {
+    val (annotatedString, inlineContents) = remember(
+        paragraphText,
+        textStyle,
+        colorScheme,
+        enableLatexRendering,
+        latexColor,
+        latexMeasurer,
+        isSystemDark,
+        maxInlineWidthPx,
+        trim,
+        density,
+    ) {
+        val contents = mutableMapOf<String, InlineTextContent>()
+        val built = buildAnnotatedString {
+            node.children.fastForEach { child ->
+                appendMarkdownNodeContent(
+                    node = child,
+                    content = content,
+                    inlineContents = contents,
+                    colorScheme = colorScheme,
+                    onClickCitation = onClickCitation,
+                    style = textStyle,
+                    density = density,
+                    trim = trim,
+                    enableLatexRendering = enableLatexRendering,
+                    latexColor = latexColor,
+                    latexMeasurer = latexMeasurer,
+                    isSystemDark = isSystemDark,
+                    maxInlineWidthPx = maxInlineWidthPx,
+                )
             }
         }
-        Text(
-            text = annotatedString,
-            modifier = Modifier,
-            inlineContent = inlineContents,
-            softWrap = true,
-            overflow = TextOverflow.Visible,
-            style = LocalTextStyle.current.copy(
-                lineHeight = if (hasInlineMath && enableLatexRendering) TextUnit.Unspecified else LocalTextStyle.current.lineHeight,
-                textDirection = textDirection,
-            )
-        )
+        built to contents
     }
+    Text(
+        text = annotatedString,
+        modifier = Modifier,
+        inlineContent = inlineContents,
+        softWrap = true,
+        overflow = TextOverflow.Visible,
+        style = LocalTextStyle.current.copy(
+            lineHeight = if (hasInlineMath && enableLatexRendering) TextUnit.Unspecified else LocalTextStyle.current.lineHeight,
+            textDirection = textDirection,
+        )
+    )
 }
 
 @Composable
@@ -1005,7 +1050,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
     density: Density,
     style: TextStyle,
     enableLatexRendering: Boolean = true,
-    latexColorArgb: Int = 0,
+    latexColor: Color = Color.Unspecified,
+    latexMeasurer: LatexMeasurerState? = null,
+    isSystemDark: Boolean = false,
+    maxInlineWidthPx: Float? = null,
     onClickCitation: (String) -> Unit = {},
 ) {
     when {
@@ -1044,7 +1092,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                         density = density,
                         style = style,
                         enableLatexRendering = enableLatexRendering,
-                        latexColorArgb = latexColorArgb,
+                        latexColor = latexColor,
+                        latexMeasurer = latexMeasurer,
+                        isSystemDark = isSystemDark,
+                        maxInlineWidthPx = maxInlineWidthPx,
                         onClickCitation = onClickCitation
                     )
                 }
@@ -1062,7 +1113,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                         density = density,
                         style = style,
                         enableLatexRendering = enableLatexRendering,
-                        latexColorArgb = latexColorArgb,
+                        latexColor = latexColor,
+                        latexMeasurer = latexMeasurer,
+                        isSystemDark = isSystemDark,
+                        maxInlineWidthPx = maxInlineWidthPx,
                         onClickCitation = onClickCitation
                     )
                 }
@@ -1080,7 +1134,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                         density = density,
                         style = style,
                         enableLatexRendering = enableLatexRendering,
-                        latexColorArgb = latexColorArgb,
+                        latexColor = latexColor,
+                        latexMeasurer = latexMeasurer,
+                        isSystemDark = isSystemDark,
+                        maxInlineWidthPx = maxInlineWidthPx,
                         onClickCitation = onClickCitation
                     )
                 }
@@ -1170,56 +1227,30 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
 
         node.type == GFMElementTypes.INLINE_MATH -> {
             val formula = node.getTextInNode(content)
-            if (enableLatexRendering) {
-                val fontSizePx = with(density) { style.fontSize.toPx() }
-                // 将过长的行内公式按顶层运算符水平拆分为多段，每段最大宽度限制为字号的两倍，
-                // 使其能在文本流中换行，避免单体公式超出可用宽度被挤出屏幕
-                val drawables = splitLatex(
-                    latex = formula,
-                    maxWidthPx = fontSizePx * 2,
-                    fontSize = fontSizePx,
-                    color = latexColorArgb,
+            if (enableLatexRendering && latexMeasurer != null) {
+                val effectiveFontSize = style.fontSize.takeOrElse { 16.sp }
+                val effectiveColor = if (latexColor != Color.Unspecified) latexColor else colorScheme.onSurface
+                val inlineContent = latexMeasurer.buildInlineLatexContent(
+                    rawLatex = formula,
+                    fontSize = effectiveFontSize,
+                    color = effectiveColor,
+                    isDarkTheme = isSystemDark,
+                    density = density,
+                    maxWidthPx = maxInlineWidthPx,
+                    inlineStyle = true,
                 )
-                if (drawables.isEmpty()) {
-                    // 拆分失败时回退为单体内联渲染
-                    appendInlineContent(formula, "[Latex]")
-                    val (width, height) = with(density) {
-                        assumeLatexSize(
-                            latex = formula, fontSize = fontSizePx
-                        ).let {
-                            it.width().toSp() to it.height().toSp()
-                        }
-                    }
-                    inlineContents.putIfAbsent(/* key = */ formula,/* value = */ InlineTextContent(
-                        placeholder = Placeholder(
-                            width = width,
-                            height = height,
-                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
-                        ), children = {
-                            MathInline(
-                                latex = formula, modifier = Modifier
-                            )
-                        })
-                    )
+                if (inlineContent != null) {
+                    val key = "latex:${effectiveColor.value}:${effectiveFontSize.value}:$formula"
+                    inlineContents[key] = inlineContent
+                    appendInlineContent(key, "[Latex]")
                 } else {
-                    drawables.forEachIndexed { index, drawable ->
-                        // 段间插入零宽空格，提供换行点
-                        if (index > 0) append('\u200B')
-                        val key = "latex:${formula.hashCode()}:$index"
-                        appendInlineContent(key, "[Latex]")
-                        val (width, height) = with(density) {
-                            drawable.bounds.width().toSp() to drawable.bounds.height().toSp()
-                        }
-                        inlineContents.putIfAbsent(
-                            key, InlineTextContent(
-                                placeholder = Placeholder(
-                                    width = width,
-                                    height = height,
-                                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
-                                ), children = {
-                                    LatexDrawable(drawable = drawable)
-                                })
+                    withStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 0.95.em,
                         )
+                    ) {
+                        append(formula)
                     }
                 }
             } else {
@@ -1246,7 +1277,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                     density = density,
                     style = style,
                     enableLatexRendering = enableLatexRendering,
-                    latexColorArgb = latexColorArgb,
+                    latexColor = latexColor,
+                    latexMeasurer = latexMeasurer,
+                    isSystemDark = isSystemDark,
+                    maxInlineWidthPx = maxInlineWidthPx,
                     onClickCitation = onClickCitation
                 )
             }

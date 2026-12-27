@@ -59,6 +59,7 @@ fun <T> Select(
         onExpandedChange = { expanded = it }
     ) {
         Surface(
+            onClick = { expanded = true },
             tonalElevation = 4.dp,
             shape = RoundedCornerShape(50),
             modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
@@ -66,8 +67,6 @@ fun <T> Select(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable { expanded = true }
                     .padding(vertical = 8.dp, horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically

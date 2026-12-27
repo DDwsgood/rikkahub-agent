@@ -27,9 +27,12 @@ import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
+import me.rerere.ai.util.configureSessionHeaders
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -842,6 +845,68 @@ class ResponseApiRequestMessageTest {
 
         assertEquals(1, items.size)
         assertEquals("user", items.single().jsonObject["role"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `prompt_cache_key is emitted for Codex and OpenAI Responses when promptCaching and sessionId are set`() {
+        val params = createReasoningParams().copy(sessionId = "conv-123")
+        val codexSetting = ProviderSetting.OpenAI(
+            baseUrl = "https://chatgpt.com/backend-api/codex",
+            useResponseApi = true,
+            promptCaching = true,
+        )
+        val openAiSetting = ProviderSetting.OpenAI(
+            baseUrl = "https://api.openai.com/v1",
+            useResponseApi = true,
+            promptCaching = true,
+        )
+        val grokSetting = ProviderSetting.OpenAI(
+            baseUrl = "https://api.x.ai/v1",
+            useResponseApi = true,
+            promptCaching = true,
+        )
+
+        val codexBody = invokeBuildRequestBody(codexSetting, params = params, stream = true)
+        assertEquals("conv-123", codexBody["prompt_cache_key"]?.jsonPrimitive?.content)
+
+        val openAiBody = invokeBuildRequestBody(openAiSetting, params = params, stream = true)
+        assertEquals("conv-123", openAiBody["prompt_cache_key"]?.jsonPrimitive?.content)
+
+        val disabledCacheBody = invokeBuildRequestBody(codexSetting.copy(promptCaching = false), params = params, stream = true)
+        assertFalse("prompt_cache_key" in disabledCacheBody)
+
+        val blankSessionBody = invokeBuildRequestBody(codexSetting, params = params.copy(sessionId = "   "), stream = true)
+        assertFalse("prompt_cache_key" in blankSessionBody)
+
+        val grokBody = invokeBuildRequestBody(grokSetting, params = params, stream = true)
+        assertFalse("prompt_cache_key" in grokBody)
+    }
+
+    @Test
+    fun `configureSessionHeaders uses Codex session-id and thread-id headers for chatgpt host`() {
+        val codexReq = Request.Builder()
+            .url("https://chatgpt.com/backend-api/codex/responses")
+            .configureSessionHeaders("https://chatgpt.com/backend-api/codex", "conv-abc")
+            .build()
+        assertEquals("conv-abc", codexReq.header("session-id"))
+        assertEquals("conv-abc", codexReq.header("thread-id"))
+        assertEquals("conv-abc", codexReq.header("x-client-request-id"))
+        assertNull(codexReq.header("X-Session-ID"))
+
+        val openCodeReq = Request.Builder()
+            .url("https://opencode.ai/inference/openai/v1/responses")
+            .configureSessionHeaders("https://opencode.ai/inference/openai/v1", "conv-abc")
+            .build()
+        assertEquals("conv-abc", openCodeReq.header("X-Session-ID"))
+        assertEquals("conv-abc", openCodeReq.header("x-opencode-session"))
+        assertNull(openCodeReq.header("session-id"))
+
+        val blankReq = Request.Builder()
+            .url("https://chatgpt.com/backend-api/codex/responses")
+            .configureSessionHeaders("https://chatgpt.com/backend-api/codex", "  ")
+            .build()
+        assertNull(blankReq.header("session-id"))
+        assertNull(blankReq.header("X-Session-ID"))
     }
 
     // ==================== Helper Functions ====================

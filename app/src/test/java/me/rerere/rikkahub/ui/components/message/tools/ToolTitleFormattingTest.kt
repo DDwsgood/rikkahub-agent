@@ -87,4 +87,96 @@ class ToolTitleFormattingTest {
         val summary = formatToolArgumentSummary("termux_run_command", parse("""{"command":"$longCmd"}"""))
         assertEquals("a".repeat(60) + "…", summary)
     }
+
+    @Test
+    fun `task_wait title displays task names instead of task ids`() {
+        val idA = "11111111-1111-1111-1111-111111111111"
+        val idB = "22222222-2222-2222-2222-222222222222"
+        val args = parse("""{"task_ids":["$idA","$idB"]}""")
+        assertEquals(listOf(idA, idB), extractTaskWaitIds(args))
+
+        val singleArg = parse("""{"task_id":"$idA"}""")
+        assertEquals(listOf(idA), extractTaskWaitIds(singleArg))
+
+        // While running (no content yet), resolves from live repository titles.
+        assertEquals(
+            "等待任务完成 · 调研 Codex 模型, 修复工具显示",
+            formatTaskWaitTitle(
+                prefix = "等待任务完成",
+                taskIds = listOf(idA, idB),
+                contentTitlesById = emptyMap(),
+                liveTitlesById = mapOf(idA to "调研 Codex 模型", idB to "修复工具显示"),
+            ),
+        )
+
+        // When completed, reads titles from tool output JSON (case-insensitive id match).
+        val output = parse(
+            """{"reason":"all_completed","tasks":[{"task_id":"$idA","title":"调研 Codex 模型"},{"task_id":"$idB","title":"修复工具显示"}]}"""
+        )
+        val (byId, ordered) = extractTaskWaitContentTitles(output)
+        assertEquals(
+            "等待任务完成 · 调研 Codex 模型, 修复工具显示",
+            formatTaskWaitTitle(
+                prefix = "等待任务完成",
+                taskIds = listOf(idA.uppercase(), idB),
+                contentTitlesById = byId,
+                liveTitlesById = emptyMap(),
+                contentFallbackTitles = ordered,
+            ),
+        )
+
+        // Never leaks raw UUIDs if titles are unavailable.
+        assertEquals(
+            "等待任务完成",
+            formatTaskWaitTitle(
+                prefix = "等待任务完成",
+                taskIds = listOf(idA),
+                contentTitlesById = emptyMap(),
+                liveTitlesById = emptyMap(),
+            ),
+        )
+
+        // Caps long lists with +N overflow indicator.
+        assertEquals(
+            "等待任务完成 · 任务1, 任务2, 任务3 +1",
+            formatTaskWaitTitle(
+                prefix = "等待任务完成",
+                taskIds = listOf("a", "b", "c", "d"),
+                contentTitlesById = mapOf("a" to "任务1", "b" to "任务2", "c" to "任务3", "d" to "任务4"),
+                liveTitlesById = emptyMap(),
+            ),
+        )
+
+        // Canonicalizes unhyphenated 32-hex and mixed-case duplicate UUIDs.
+        val unhyphenatedA = "11111111111111111111111111111111"
+        assertEquals(
+            listOf(idA),
+            extractTaskWaitIds(parse("""{"task_ids":["$unhyphenatedA","${idA.uppercase()}"],"task_id":"$idA"}""")),
+        )
+        assertEquals(
+            "等待任务完成 · 调研 Codex 模型",
+            formatTaskWaitTitle(
+                prefix = "等待任务完成",
+                taskIds = listOf(unhyphenatedA),
+                contentTitlesById = byId,
+                liveTitlesById = emptyMap(),
+            ),
+        )
+
+        // Partial content + live resolution and error/blank content handling.
+        assertEquals(
+            "等待任务完成 · 调研 Codex 模型, 修复工具显示",
+            formatTaskWaitTitle(
+                prefix = "等待任务完成",
+                taskIds = listOf(idA, idB),
+                contentTitlesById = mapOf(idA to "调研 Codex 模型"),
+                liveTitlesById = mapOf(idB to "修复工具显示"),
+            ),
+        )
+        val (errById, errOrdered) = extractTaskWaitContentTitles(
+            parse("""{"error":"not_found","tasks":[{"task_id":"$idA","title":"   "}]}""")
+        )
+        assertEquals(emptyMap<String, String>(), errById)
+        assertEquals(emptyList<String>(), errOrdered)
+    }
 }

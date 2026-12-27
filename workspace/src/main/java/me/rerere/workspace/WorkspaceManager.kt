@@ -728,6 +728,51 @@ class WorkspaceManager(
         TrackedForegroundCommand(root = root, process = process)
     }
 
+    /**
+     * Starts an isolated foreground command that reuses [root]'s installed `linux/` rootfs
+     * (including `python3`, `node`, `bash`, `rg`, etc.) WITHOUT mounting `<workspace>/files`
+     * (`/workspace`) or the default workspace bind mounts (`/skills`, `/upload`, `/tool_outputs`,
+     * `/sdcard`, `/shared`). Still registers under [backgroundLifecycleLock] so rootfs reinstall
+     * or workspace deletion tears down running restricted commands atomically.
+     */
+    fun startTrackedRestrictedCommand(
+        root: String,
+        command: String,
+        guestTempDir: File,
+        prootTempDir: File,
+        bindMounts: List<WorkspaceBindMount> = emptyList(),
+        cwd: String = "",
+        timeoutMillis: Long = DEFAULT_COMMAND_TIMEOUT_MS,
+        stdin: ByteArray? = null,
+        shellCompatibilityMode: Boolean = false,
+    ): TrackedForegroundCommand = synchronized(backgroundLifecycleLock) {
+        require(command.isNotBlank()) { "Command is required" }
+        prootTempDir.mkdirs()
+        guestTempDir.mkdirs()
+        val process = shellRunner.start(
+            WorkspaceShellContext(
+                root = root,
+                command = command,
+                cwd = cwd,
+                filesDir = guestTempDir,
+                linuxDir = linuxDir(root),
+                tempDir = prootTempDir,
+                workingDir = guestTempDir,
+                timeoutMillis = timeoutMillis,
+                stdin = stdin,
+                bindMounts = bindMounts,
+                shellCompatibilityMode = shellCompatibilityMode,
+                mountWorkspace = false,
+                guestTempDirOverride = guestTempDir,
+            )
+        )
+        foregroundProcesses.computeIfAbsent(root) { ConcurrentHashMap.newKeySet() }.apply {
+            removeIf { !it.isAlive }
+            add(process)
+        }
+        TrackedForegroundCommand(root = root, process = process)
+    }
+
     fun finishTrackedForegroundCommand(tracked: TrackedForegroundCommand) {
         synchronized(backgroundLifecycleLock) {
             foregroundProcesses[tracked.root]?.remove(tracked.process)

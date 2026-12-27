@@ -95,6 +95,7 @@ import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.rememberLiveNowMillis
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.RichMarkdownContent
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
@@ -796,15 +797,7 @@ private fun TaskMetadataHeaderCard(
     session: TaskSession,
     settings: Settings,
 ) {
-    var nowMs by remember(session.conversationId) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(session.conversationId, session.status) {
-        if (session.status.isActive) {
-            while (true) {
-                nowMs = System.currentTimeMillis()
-                delay(1_000L)
-            }
-        }
-    }
+    val nowMs = rememberLiveNowMillis(active = session.status.isActive)
     val durationMs = ((session.finishedAtMs ?: nowMs) - session.createdAtMs).coerceAtLeast(0L)
     val (contextTokens, contextWindow) = rememberTaskContextUsage(session)
     val resolvedModelName = remember(settings, session.resolvedModelId) {

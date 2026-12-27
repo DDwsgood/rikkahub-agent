@@ -77,6 +77,7 @@ data class TextGenerationParams(
     val customHeaders: List<CustomHeader> = emptyList(),
     val customBody: List<CustomBody> = emptyList(),
     val sessionId: String? = null,
+    val turnId: String? = null,
 )
 
 @Serializable

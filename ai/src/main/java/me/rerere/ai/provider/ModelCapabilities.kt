@@ -60,7 +60,7 @@ fun JsonObject.modelCapabilities(): ModelCapabilities {
         input = (strings("input_modalities") ?: arch?.strings("input_modalities") ?: modalities?.strings("input"))?.modalities()
             ?: (flag("supportsImages") ?: caps?.flag("image_input"))?.let { if (it) listOf(Modality.TEXT, Modality.IMAGE) else listOf(Modality.TEXT) },
         output = (strings("output_modalities") ?: arch?.strings("output_modalities") ?: modalities?.strings("output"))?.modalities(),
-        context = listOf("context_window", "context_length", "max_input_tokens", "inputTokenLimit", "max_context_length")
+        context = listOf("context_window", "max_context_window", "context_length", "max_input_tokens", "inputTokenLimit", "max_context_length")
             .firstNotNullOfOrNull { (get(it) as? JsonPrimitive)?.intOrNull?.takeIf { n -> n > 0 } },
         tools = flag("tool_call", "supports_tools", "supports_tool_calls") ?: caps?.flag("tools", "tool_call", "tool_use")
             ?: parameters?.let { "tools" in it || "tool_choice" in it },
@@ -83,8 +83,11 @@ internal fun ProviderSetting.endpoint(): String? = when (this) {
 /** Scope cached provider declarations to the endpoint and model that advertised them. */
 private fun ProviderSetting.scopeFor(id: String) = "${endpoint() ?: this.id}:$id"
 
-fun Model.discovered(provider: ProviderSetting, row: JsonObject): Model = copy(
-    advertised = row.modelCapabilities(),
+fun Model.discovered(provider: ProviderSetting, row: JsonObject): Model =
+    discovered(provider, row.modelCapabilities())
+
+fun Model.discovered(provider: ProviderSetting, capabilities: ModelCapabilities): Model = copy(
+    advertised = capabilities,
     capabilityScope = provider.scopeFor(modelId),
 ).resolveCapabilities(provider, newModel = true)
 

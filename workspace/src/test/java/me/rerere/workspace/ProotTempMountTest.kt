@@ -126,4 +126,31 @@ class ProotTempMountTest {
         val guestTmp = File(context.tempDir, WorkspaceTempDirs.GUEST_DIR).absolutePath
         assertTrue(command.contains("$guestTmp:${WorkspaceTempDirs.GUEST_MOUNT_PATH}"))
     }
+
+    @Test
+    fun `context mountWorkspace false overrides guest tmp and allows shadowing workspace plus runtime dirs`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp")
+        val denyDir = tempFolder.newFolder("task-deny")
+        val varLog = tempFolder.newFolder("task-var-log")
+        val homeDir = tempFolder.newFolder("task-home")
+        val restricted = context.copy(
+            mountWorkspace = false,
+            guestTempDirOverride = taskTmp,
+            bindMounts = listOf(
+                WorkspaceBindMount(source = denyDir, target = "/workspace"),
+                WorkspaceBindMount(source = homeDir, target = "/root"),
+                WorkspaceBindMount(source = varLog, target = "/var/log"),
+            ),
+        )
+        val command = runner().buildCommand(restricted, proot())
+
+        assertTrue(command.contains("${taskTmp.absolutePath}:/tmp"))
+        assertTrue(command.contains("${denyDir.absolutePath}:/workspace"))
+        assertTrue(command.contains("${homeDir.absolutePath}:/root"))
+        assertTrue(command.contains("${varLog.absolutePath}:/var/log"))
+        assertEquals("/tmp", command[command.indexOf("-w") + 1])
+        assertEquals("/tmp", command[command.size - 2])
+        assertTrue(command.none { it.contains(context.filesDir.absolutePath) })
+    }
 }

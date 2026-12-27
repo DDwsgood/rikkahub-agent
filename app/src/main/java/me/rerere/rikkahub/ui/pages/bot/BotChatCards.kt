@@ -116,6 +116,7 @@ import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.components.ui.rememberLiveNowMillis
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -810,40 +811,72 @@ fun ActionEscalationCard(
             }
 
             if (isToolApproval) {
-                FlowRow(
+                // High-risk mis-tap guard: keep "Allow once" + "Deny" on the primary >=44dp row,
+                // and demote broader session-scoped approval onto a separate secondary row.
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Button(
-                        onClick = {
-                            onResolveToolApproval?.invoke(true, ChatService.ApprovalScope.Once)
-                        },
-                        enabled = onResolveToolApproval != null,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(stringResource(R.string.bot_approval_allow_once), style = MaterialTheme.typography.labelMedium)
+                        Button(
+                            onClick = {
+                                onResolveToolApproval?.invoke(true, ChatService.ApprovalScope.Once)
+                            },
+                            enabled = onResolveToolApproval != null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.bot_approval_allow_once),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onResolveToolApproval?.invoke(false, ChatService.ApprovalScope.Once)
+                            },
+                            enabled = onResolveToolApproval != null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.bot_approval_deny),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    FilledTonalButton(
-                        onClick = {
-                            onResolveToolApproval?.invoke(true, ChatService.ApprovalScope.ChatScope)
-                        },
-                        enabled = onResolveToolApproval != null,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
                     ) {
-                        Text(stringResource(R.string.bot_approval_allow_task), style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onResolveToolApproval?.invoke(false, ChatService.ApprovalScope.Once)
-                        },
-                        enabled = onResolveToolApproval != null,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ),
-                    ) {
-                        Text(stringResource(R.string.bot_approval_deny), style = MaterialTheme.typography.labelMedium)
+                        TextButton(
+                            onClick = {
+                                onResolveToolApproval?.invoke(true, ChatService.ApprovalScope.ChatScope)
+                            },
+                            enabled = onResolveToolApproval != null,
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.bot_approval_allow_task),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             } else if (isCapability) {
@@ -865,59 +898,90 @@ fun ActionEscalationCard(
                     }
                 }
 
-                FlowRow(
+                // Least-privilege hierarchy: one-time grant & deny on primary >=44dp row; global enable demoted below.
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Principle of least privilege: one-time grant is the primary filled action.
-                    Button(
-                        onClick = { onResolveCapability(true, false) },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(stringResource(R.string.bot_approval_grant_once), style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = { confirmGlobalGrant = true },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(stringResource(R.string.bot_approval_enable_globally), style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = { onResolveCapability(false, false) },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ),
-                    ) {
-                        Text(stringResource(R.string.bot_approval_deny), style = MaterialTheme.typography.labelMedium)
-                    }
-                    if (requestedPack == CapabilityPack.BROWSER_INTERACT && onTakeoverBrowser != null) {
-                        OutlinedButton(
-                            onClick = onTakeoverBrowser,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        Button(
+                            onClick = { onResolveCapability(true, false) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
-                            Icon(
-                                imageVector = HugeIcons.Earth,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp),
+                            Text(
+                                text = stringResource(R.string.bot_approval_grant_once),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.bot_escalation_takeover_browser), style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = { onResolveCapability(false, false) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.bot_approval_deny),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                    if (onOpenCapabilitiesSettings != null) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (requestedPack == CapabilityPack.BROWSER_INTERACT && onTakeoverBrowser != null) {
+                            OutlinedButton(
+                                onClick = onTakeoverBrowser,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Earth,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.bot_escalation_takeover_browser), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        if (onOpenCapabilitiesSettings != null) {
+                            TextButton(
+                                onClick = onOpenCapabilitiesSettings,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Settings03,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.bot_escalation_permission_settings), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                         TextButton(
-                            onClick = onOpenCapabilitiesSettings,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            onClick = { confirmGlobalGrant = true },
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
-                            Icon(
-                                imageVector = HugeIcons.Settings03,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
+                            Text(
+                                text = stringResource(R.string.bot_approval_enable_globally),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.bot_escalation_permission_settings), style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -1038,15 +1102,7 @@ fun InlineTaskCard(
         }
     }.collectAsStateWithLifecycle()
 
-    var nowMs by remember(task.conversationId) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(task.conversationId, task.status) {
-        if (task.status.isActive) {
-            while (true) {
-                nowMs = System.currentTimeMillis()
-                delay(1_000L)
-            }
-        }
-    }
+    val nowMs = rememberLiveNowMillis(active = task.status.isActive)
 
     val durationMs = ((task.finishedAtMs ?: nowMs) - task.createdAtMs).coerceAtLeast(0L)
     val (contextTokens, contextWindow) = rememberTaskContextUsage(task)

@@ -420,6 +420,11 @@ class ResponseAPI(
             put("stream", stream)
             put("store", false)
 
+            val promptCacheKey = params.sessionId?.trim()?.takeIf { it.isNotEmpty() }
+            if (capabilities.supportsPromptCacheKey && providerSetting.promptCaching && promptCacheKey != null) {
+                put("prompt_cache_key", promptCacheKey)
+            }
+
             if (isModelAllowTemperature(params.model)) {
                 if (params.temperature != null) put("temperature", params.temperature)
                 if (params.topP != null) put("top_p", params.topP)
@@ -953,14 +958,19 @@ private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
 
 internal data class ResponseProviderCapabilities(
     val supportsReasoningSummary: Boolean = true,
-    val supportEncryptedContent: Boolean = true
+    val supportEncryptedContent: Boolean = true,
+    val supportsPromptCacheKey: Boolean = false,
 )
 
 internal fun resolveResponseProviderCapabilities(host: String): ResponseProviderCapabilities {
     return when (host) {
         "ark.cn-beijing.volces.com" -> ResponseProviderCapabilities(
             supportsReasoningSummary = false,
-            supportEncryptedContent = false
+            supportEncryptedContent = false,
+        )
+
+        "chatgpt.com", "api.openai.com" -> ResponseProviderCapabilities(
+            supportsPromptCacheKey = true,
         )
 
         else -> ResponseProviderCapabilities()

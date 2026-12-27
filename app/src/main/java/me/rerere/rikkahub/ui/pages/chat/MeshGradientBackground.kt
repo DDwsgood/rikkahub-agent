@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
@@ -15,6 +16,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.lerp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -62,35 +64,55 @@ fun MeshGradientBackground(
     }
 
     val dark = LocalDarkMode.current
-    val baseGradient = if (dark) {
-        // 暗色:顶部深蓝,向下渐隐到接近纯黑
-        arrayOf(
-            0.0f to Color(0xFF1B2A45),
-            0.22f to Color(0xFF15223A),
-            0.45f to Color(0xFF0D1626),
-            0.65f to Color(0xFF0A0F18),
-            1.0f to Color(0xFF080B12),
-        )
-    } else {
-        // 亮色:顶部偏蓝,向下渐隐到白
-        arrayOf(
-            0.0f to Color(0xFFAFD0F2),
-            0.22f to Color(0xFFCBE0F6),
-            0.45f to Color(0xFFF1F7FD),
-            0.65f to Color(0xFFFFFFFF),
-            1.0f to Color(0xFFFFFFFF),
-        )
+    val cs = MaterialTheme.colorScheme
+    val isAmoled = dark && cs.background == Color.Black
+    val baseGradient = remember(dark, isAmoled, cs) {
+        if (dark) {
+            val topTint = lerp(cs.background, cs.primaryContainer, if (isAmoled) 0.24f else 0.42f)
+            val upperMid = lerp(cs.background, cs.secondaryContainer, if (isAmoled) 0.16f else 0.28f)
+            val midTint = lerp(cs.background, cs.surfaceContainerLow, if (isAmoled) 0.10f else 0.35f)
+            arrayOf(
+                0.0f to topTint,
+                0.22f to upperMid,
+                0.45f to midTint,
+                0.68f to cs.background,
+                1.0f to cs.background,
+            )
+        } else {
+            val topTint = lerp(cs.background, cs.primaryContainer, 0.58f)
+            val upperMid = lerp(cs.background, cs.secondaryContainer, 0.36f)
+            val midTint = lerp(cs.background, cs.surfaceContainerLow, 0.24f)
+            arrayOf(
+                0.0f to topTint,
+                0.22f to upperMid,
+                0.46f to midTint,
+                0.68f to cs.background,
+                1.0f to cs.background,
+            )
+        }
     }
 
-    // 光斑配色(蓝 / 青 / 淡蓝 / 暖色)及浓度,亮暗各一套
-    val blobBlue = if (dark) Color(0xFF3E6FB0) else Color(0xFF9EC5F0)
-    val blobTeal = if (dark) Color(0xFF2E7D74) else Color(0xFFA8E6E0)
-    val blobLightBlue = if (dark) Color(0xFF4A6E96) else Color(0xFFB6D7F2)
-    val blobWarm = if (dark) Color(0xFF7C5F9E) else Color(0xFFFFC8D2)
-    val alphaBlue = if (dark) 0.56f else 0.72f
-    val alphaTeal = if (dark) 0.44f else 0.56f
-    val alphaLightBlue = if (dark) 0.48f else 0.62f
-    val alphaWarm = if (dark) 0.32f else 0.42f
+    // 主题自适应光斑配色：遵循当前活跃 ColorScheme 色温（暖陶土、樱粉、深海、动态取色与 AMOLED 纯黑均协调）
+    val blobPrimary = remember(dark, cs) {
+        if (dark) lerp(cs.primary, cs.primaryContainer, 0.35f)
+        else lerp(cs.primaryContainer, cs.primary, 0.32f)
+    }
+    val blobSecondary = remember(dark, cs) {
+        if (dark) lerp(cs.secondary, cs.secondaryContainer, 0.35f)
+        else lerp(cs.secondaryContainer, cs.secondary, 0.28f)
+    }
+    val blobTertiary = remember(dark, cs) {
+        if (dark) lerp(cs.tertiary, cs.primaryContainer, 0.30f)
+        else lerp(cs.tertiaryContainer, cs.tertiary, 0.26f)
+    }
+    val blobWarmAccent = remember(dark, cs) {
+        if (dark) lerp(cs.tertiaryContainer, cs.primary, 0.38f)
+        else lerp(cs.tertiaryContainer, cs.secondaryContainer, 0.45f)
+    }
+    val alphaPrimary = if (isAmoled) 0.18f else if (dark) 0.28f else 0.38f
+    val alphaSecondary = if (isAmoled) 0.14f else if (dark) 0.22f else 0.30f
+    val alphaTertiary = if (isAmoled) 0.14f else if (dark) 0.22f else 0.30f
+    val alphaWarm = if (isAmoled) 0.10f else if (dark) 0.16f else 0.22f
 
     Box(
         modifier = modifier
@@ -111,44 +133,40 @@ fun MeshGradientBackground(
             val r = maxOf(w, h)
 
             // 光斑全部聚在顶部,向下渐隐,保留下半屏留白
-            // 顶部蓝(主色,横向缓慢漂移)
             drawBlob(
                 center = Offset(
                     w * 0.48f + sin(p1) * w * 0.38f,
                     h * 0.08f + cos(p1 * 1.15f) * h * 0.18f,
                 ),
                 radius = r * 0.36f,
-                color = blobBlue,
-                centerAlpha = alphaBlue,
+                color = blobPrimary,
+                centerAlpha = alphaPrimary,
             )
-            // 左上青绿点缀
             drawBlob(
                 center = Offset(
                     w * 0.18f + sin(p2 + PI.toFloat() * 0.55f) * w * 0.30f,
                     h * 0.24f + cos(p2) * h * 0.20f,
                 ),
                 radius = r * 0.28f,
-                color = blobTeal,
-                centerAlpha = alphaTeal,
+                color = blobSecondary,
+                centerAlpha = alphaSecondary,
             )
-            // 右上淡蓝
             drawBlob(
                 center = Offset(
                     w * 0.82f + sin(p3 + PI.toFloat() * 0.9f) * w * -0.34f,
                     h * 0.12f + cos(p3 * 0.9f) * h * 0.18f,
                 ),
                 radius = r * 0.30f,
-                color = blobLightBlue,
-                centerAlpha = alphaLightBlue,
+                color = blobTertiary,
+                centerAlpha = alphaTertiary,
             )
-            // 暖色光斑给运动提供更明显的色彩参照
             drawBlob(
                 center = Offset(
                     w * 0.58f + sin(p4 + PI.toFloat() * 1.25f) * w * 0.28f,
                     h * 0.34f + cos(p4 * 1.1f) * h * 0.16f,
                 ),
                 radius = r * 0.26f,
-                color = blobWarm,
+                color = blobWarmAccent,
                 centerAlpha = alphaWarm,
             )
         }

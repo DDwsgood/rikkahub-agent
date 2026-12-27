@@ -113,6 +113,7 @@ import org.koin.compose.koinInject
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.LocalChatListIsScrolling
 import me.rerere.rikkahub.ui.components.message.LocalStickyProcessCapsuleHost
+import me.rerere.rikkahub.ui.components.ui.rememberLiveNowMillis
 import me.rerere.rikkahub.ui.components.message.ProcessedSummaryPill
 import me.rerere.rikkahub.ui.components.message.StickyProcessCapsuleHost
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
@@ -893,13 +894,7 @@ private fun WaitingForTasksPill(
         }
     }.collectAsStateWithLifecycle()
 
-    var nowMs by remember(waitingForTasks.startedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(waitingForTasks.startedAtMs) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000L)
-        }
-    }
+    val nowMs = rememberLiveNowMillis(active = true)
     val elapsedMs = (nowMs - waitingForTasks.startedAtMs).coerceAtLeast(0L)
     val waitCount = waitingForTasks.taskIds.size
     val titleSummary = waitingForTasks.taskTitles

@@ -23,7 +23,7 @@ android {
         minSdk = 26
         targetSdk = 37
         versionCode = providers.gradleProperty("botVersionCode").orNull?.toInt() ?: 193
-        versionName = "2.5.27"
+        versionName = "2.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -363,11 +363,10 @@ dependencies {
     // image viewer
     implementation(libs.image.viewer)
 
-    // JLatexMath
-    // https://github.com/rikkahub/jlatexmath-android
-    implementation(libs.jlatexmath)
-    implementation(libs.jlatexmath.font.greek)
-    implementation(libs.jlatexmath.font.cyrillic)
+    // Compose LaTeX (io.github.huarangmeng:latex)
+    implementation(libs.latex.parser)
+    implementation(libs.latex.renderer)
+    implementation(libs.latex.fonts.katex)
 
     // mcp
     implementation(libs.modelcontextprotocol.kotlin.sdk)

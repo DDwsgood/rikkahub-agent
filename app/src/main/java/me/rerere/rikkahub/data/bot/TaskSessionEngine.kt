@@ -27,6 +27,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -197,6 +199,7 @@ data class TaskDispatchRequest(
     val triggerSource: TaskTriggerSource = TaskTriggerSource.USER_DISPATCH,
     val notifyParentOnFinish: Boolean = true,
     val contextSlice: String? = null,
+    val contextTurns: Int = TaskSessionEngine.DEFAULT_CONTEXT_TURNS,
     val targetTelegramChatId: Long? = null,
     val replyToTelegramMessageId: Long? = null,
 )
@@ -1010,7 +1013,7 @@ class TaskSessionEngine internal constructor(
             parentConversationId != null &&
             !isHeadlessDispatchParent(parentConversationId)
         ) {
-            resolveParentVerbatimContext(parentConversationId)
+            resolveParentVerbatimContext(parentConversationId, request.contextTurns)
         } else {
             null
         }
@@ -1176,6 +1179,7 @@ class TaskSessionEngine internal constructor(
                         taskBrief = cleanedTask,
                         contextSlice = request.contextSlice,
                         userContextVerbatim = parentVerbatimContext?.text,
+                        continuousSessionNotice = parentVerbatimContext?.let(::buildContinuousSessionNotice),
                         attachments = parentVerbatimContext?.attachments.orEmpty(),
                         runInBackground = true,
                         notifyParentOnFinish = request.notifyParentOnFinish,
@@ -1743,13 +1747,16 @@ class TaskSessionEngine internal constructor(
         }
     }
 
-    private suspend fun resolveParentVerbatimContext(parentConversationId: Uuid): ParentRequest? {
+    private suspend fun resolveParentVerbatimContext(
+        parentConversationId: Uuid,
+        contextTurns: Int = DEFAULT_CONTEXT_TURNS,
+    ): ParentRequest? {
         val liveConv = runCatching { chatService.getConversationFlow(parentConversationId).value }
             .getOrNull()
             ?.takeIf { it.messageNodes.isNotEmpty() }
         val conv = liveConv ?: runCatching { getConversationById(parentConversationId) }.getOrNull()
             ?: return null
-        return extractParentVerbatimContext(conv.currentMessages)
+        return extractParentVerbatimContext(conv.currentMessages, turns = contextTurns)
     }
 
     private suspend fun executeTask(
@@ -1757,6 +1764,7 @@ class TaskSessionEngine internal constructor(
         taskBrief: String,
         contextSlice: String?,
         userContextVerbatim: String? = null,
+        continuousSessionNotice: String? = null,
         attachments: List<UIMessagePart> = emptyList(),
         runInBackground: Boolean,
         notifyParentOnFinish: Boolean,
@@ -1780,6 +1788,8 @@ class TaskSessionEngine internal constructor(
             workspaceCwd = session.workspaceCwd,
             userContextVerbatim = userContextVerbatim,
             sdcardAccessMode = sdcardAccessMode,
+            taskTitle = session.title,
+            continuousSessionNotice = continuousSessionNotice,
         )
 
         runTaskTurn(
@@ -2245,6 +2255,9 @@ class TaskSessionEngine internal constructor(
         const val MIN_TIMEOUT_SECONDS = 0
         const val MAX_TIMEOUT_SECONDS = 0
         const val PARENT_IDLE_WAIT_MS = 5 * 60_000L
+        const val DEFAULT_CONTEXT_TURNS = 1
+        const val MAX_CONTEXT_TURNS = 8
+        const val CONTINUOUS_SESSION_GAP_MS = 20L * 60L * 1000L
 
         const val RUNAWAY_SUMMARY_CHAR_LIMIT = 40_000
         const val RUNAWAY_SUMMARY_HEAD_CHARS = 12_000
@@ -2299,49 +2312,173 @@ class TaskSessionEngine internal constructor(
             return "$head\n\n$notice\n\n$tail"
         }
 
-        internal data class ParentRequest(val text: String, val attachments: List<UIMessagePart>)
+        internal data class ParentRequest(
+            val text: String,
+            val attachments: List<UIMessagePart>,
+            val includedTurns: Int = 1,
+            val continuousSessionTurns: Int = 1,
+            val continuousSessionSpanMinutes: Long = 0L,
+            val hasOmittedContinuousHistory: Boolean = false,
+        )
+
+        private data class ConversationTurn(
+            val userMsg: UIMessage,
+            val userText: String,
+            val userAttachments: List<UIMessagePart>,
+            val assistantMsgs: MutableList<Pair<UIMessage, String>> = mutableListOf(),
+        )
 
         private fun UIMessagePart.isTaskAttachment() =
             this is UIMessagePart.Image || this is UIMessagePart.Document ||
                 this is UIMessagePart.Video || this is UIMessagePart.Audio
 
+        private fun isInternalParentEvent(text: String): Boolean =
+            text.startsWith("[Task Completed]") ||
+                text.startsWith("[系统事件 ·") ||
+                text.startsWith("[定时任务")
+
         /**
-         * Extracts the verbatim triggering user conversation window from the parent session
-         * (latest user message + at most one preceding clean user/assistant exchange), skipping
-         * internal system task-completion/escalation events and tool payloads so workers receive
-         * the user's actual request without Main Bot paraphrasing or adding invented constraints.
+         * Extracts the verbatim triggering user conversation window from the parent session:
+         * - Defaults to [turns] = 1 (ONLY the current triggering user turn + its attachments).
+         * - When [turns] > 1, prepends up to `turns - 1` preceding user/assistant exchanges within
+         *   a scaled character budget while never clipping the triggering user request.
+         * - Computes whether the parent conversation is an ongoing continuous multi-turn session
+         *   using inter-turn time intervals (<= [continuousGapMillis]) so the worker can be advised
+         *   to proactively query the parent conversation via `conversation_history` if needed.
          */
         internal fun extractParentVerbatimContext(
             messages: List<UIMessage>,
             maxChars: Int = 4_000,
+            turns: Int = DEFAULT_CONTEXT_TURNS,
+            continuousGapMillis: Long = CONTINUOUS_SESSION_GAP_MS,
+            timeZone: TimeZone = TimeZone.currentSystemDefault(),
         ): ParentRequest? {
-            val history = ArrayDeque<String>()
-            var request: ParentRequest? = null
-            for (msg in messages.asReversed()) {
-                val isUser = msg.role == MessageRole.USER
-                if (msg.isSynthetic || (!isUser && (request == null || msg.role != MessageRole.ASSISTANT))) continue
+            val conversationTurns = mutableListOf<ConversationTurn>()
+            for (msg in messages) {
+                if (msg.isSynthetic) continue
                 val text = msg.parts
                     .filterIsInstance<UIMessagePart.Text>()
                     .joinToString("\n") { it.text }
                     .trim()
-                if (isUser && (text.startsWith("[Task Completed]") || text.startsWith("[系统事件 ·") ||
-                        text.startsWith("[定时任务"))) continue
-                if (request == null) {
-                    val attachments = msg.parts.filter { it.isTaskAttachment() }
-                    if (text.isEmpty() && attachments.isEmpty()) continue
-                    request = ParentRequest(text.ifEmpty { "[User attachments]" }, attachments)
-                    // The limit applies to optional history only. Never clip the triggering request.
-                    if (text.isEmpty() || text.length >= maxChars) return request
-                    history.addFirst("[User]\n$text")
-                } else if (text.isNotEmpty()) {
-                    val label = if (isUser) "[User]" else "[Assistant]"
-                    val block = "$label\n$text"
-                    if (history.sumOf { it.length + 2 } + block.length > maxChars) break
-                    history.addFirst(block)
-                    if (history.size == 3) break
+                when (msg.role) {
+                    MessageRole.USER -> {
+                        if (isInternalParentEvent(text)) continue
+                        val attachments = msg.parts.filter { it.isTaskAttachment() }
+                        if (text.isEmpty() && attachments.isEmpty()) continue
+                        conversationTurns += ConversationTurn(
+                            userMsg = msg,
+                            userText = text,
+                            userAttachments = attachments,
+                        )
+                    }
+                    MessageRole.ASSISTANT -> {
+                        if (text.isEmpty()) continue
+                        conversationTurns.lastOrNull()?.assistantMsgs?.add(msg to text)
+                    }
+                    else -> Unit
                 }
             }
-            return if (history.size > 1) request?.copy(text = history.joinToString("\n\n")) else request
+            if (conversationTurns.isEmpty()) return null
+
+            val latestTurn = conversationTurns.last()
+            val latestUserMs = latestTurn.userMsg.createdAt.toInstant(timeZone).toEpochMilliseconds()
+            var continuousTurns = 1
+            var earliestContinuousMs = latestUserMs
+            for (i in conversationTurns.lastIndex downTo 1) {
+                val currMs = conversationTurns[i].userMsg.createdAt.toInstant(timeZone).toEpochMilliseconds()
+                val prevTurn = conversationTurns[i - 1]
+                val prevEndTime = prevTurn.assistantMsgs.lastOrNull()?.first?.let { it.finishedAt ?: it.createdAt }
+                    ?: prevTurn.userMsg.createdAt
+                val prevEndMs = prevEndTime.toInstant(timeZone).toEpochMilliseconds()
+                val gapMs = currMs - prevEndMs
+                if (gapMs in 0L..continuousGapMillis) {
+                    continuousTurns++
+                    val prevStartMs = prevTurn.userMsg.createdAt.toInstant(timeZone).toEpochMilliseconds()
+                    if (prevStartMs < earliestContinuousMs) {
+                        earliestContinuousMs = prevStartMs
+                    }
+                } else {
+                    break
+                }
+            }
+            val spanMinutes = ((latestUserMs - earliestContinuousMs).coerceAtLeast(0L) + 30_000L) / 60_000L
+
+            val requestedTurns = turns.coerceIn(1, MAX_CONTEXT_TURNS)
+            val triggerText = latestTurn.userText.ifEmpty { "[User attachments]" }
+            val effectiveMaxChars = if (requestedTurns <= 1) {
+                maxChars
+            } else {
+                maxOf(maxChars, (maxChars + (requestedTurns - 1) * 2_000).coerceAtMost(16_000))
+            }
+
+            if (requestedTurns == 1 || latestTurn.userText.isEmpty() || latestTurn.userText.length >= effectiveMaxChars) {
+                return ParentRequest(
+                    text = triggerText,
+                    attachments = latestTurn.userAttachments,
+                    includedTurns = 1,
+                    continuousSessionTurns = continuousTurns,
+                    continuousSessionSpanMinutes = spanMinutes,
+                    hasOmittedContinuousHistory = continuousTurns > 1,
+                )
+            }
+
+            val history = ArrayDeque<String>()
+            history.addFirst("[User]\n${latestTurn.userText}")
+            var includedTurns = 1
+            var usedChars = history.first().length
+
+            val minTurnIndex = (conversationTurns.size - requestedTurns).coerceAtLeast(0)
+            for (i in conversationTurns.lastIndex - 1 downTo minTurnIndex) {
+                val turn = conversationTurns[i]
+                val assistantText = turn.assistantMsgs.lastOrNull()?.second.orEmpty()
+                val userBlock = turn.userText.takeIf { it.isNotEmpty() }?.let { "[User]\n$it" }
+                val assistantBlock = assistantText.takeIf { it.isNotEmpty() }?.let { "[Assistant]\n$it" }
+
+                var addedForTurn = false
+                if (assistantBlock != null) {
+                    val delta = assistantBlock.length + 2
+                    if (usedChars + delta > effectiveMaxChars) break
+                    history.addFirst(assistantBlock)
+                    usedChars += delta
+                }
+                if (userBlock != null) {
+                    val delta = userBlock.length + 2
+                    if (usedChars + delta > effectiveMaxChars) break
+                    history.addFirst(userBlock)
+                    usedChars += delta
+                    addedForTurn = true
+                }
+                if (addedForTurn) includedTurns++
+            }
+
+            return ParentRequest(
+                text = if (history.size > 1) history.joinToString("\n\n") else triggerText,
+                attachments = latestTurn.userAttachments,
+                includedTurns = includedTurns,
+                continuousSessionTurns = continuousTurns,
+                continuousSessionSpanMinutes = spanMinutes,
+                hasOmittedContinuousHistory = continuousTurns > includedTurns,
+            )
+        }
+
+        internal fun buildContinuousSessionNotice(parentRequest: ParentRequest): String? {
+            if (parentRequest.continuousSessionTurns < 2) return null
+            val windowText = if (parentRequest.continuousSessionSpanMinutes <= 1L) {
+                "the last minute"
+            } else {
+                "the last ~${parentRequest.continuousSessionSpanMinutes} minutes"
+            }
+            val turnDetail = if (parentRequest.hasOmittedContinuousHistory) {
+                "This task was dispatched during a continuous multi-turn conversation " +
+                    "(${parentRequest.continuousSessionTurns} consecutive turns within $windowText; " +
+                    "only the latest ${parentRequest.includedTurns} turn(s) were forwarded above)."
+            } else {
+                "This task was dispatched during a continuous multi-turn conversation " +
+                    "(${parentRequest.continuousSessionTurns} consecutive turns within $windowText)."
+            }
+            return "$turnDetail If context seems incomplete, ambiguous, or potentially mistaken, " +
+                "proactively call `conversation_history(conversation_id=\"parent\", mode=\"recent\")` " +
+                "to inspect the Main Bot's conversation context before guessing."
         }
 
         /**

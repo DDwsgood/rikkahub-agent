@@ -30,9 +30,6 @@
 -keep class com.fasterxml.jackson.** { *; }
 -keep class com.auth0.jwt.** { *; }
 
-# JLaTeXMath loads alphabet registrations and font descriptors by binary name.
--keep class org.scilab.forge.jlatexmath.** {*;}
-
 # LiteRT-LM (com.google.ai.edge.litertlm:litertlm-android): the native side does
 # JNI GetMethodID lookups by name against the Kotlin SamplerConfig / Conversation
 # / Engine / etc. classes to read their fields. R8 strips/renames those methods
@@ -114,3 +111,8 @@
 -keepclasseswithmembers class me.rerere.common.quickjs.QuickJSInterrupt {
     native <methods>;
 }
+
+# rikka-ui resolves 1,300+ Lucide icons reflectively via
+# Class.forName("com.composables.icons.lucide.<PascalName>Kt") outside its hot static table
+# (RikkaUiIcons.reflectLucide). Keep the package so R8 optimization does not strip icons on release.
+-keep class com.composables.icons.lucide.** { *; }

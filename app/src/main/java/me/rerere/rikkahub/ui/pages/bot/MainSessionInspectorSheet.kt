@@ -53,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -213,6 +214,13 @@ fun MainSessionInspectorSheet(
         }
     }
 
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val adaptiveSheetFraction = when {
+        screenHeightDp < 640 -> 0.92f
+        screenHeightDp > 900 -> 0.78f
+        else -> 0.85f
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = rememberBottomSheetState(
@@ -223,7 +231,7 @@ fun MainSessionInspectorSheet(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.86f)
+                .fillMaxHeight(adaptiveSheetFraction)
                 .padding(horizontal = 16.dp),
             contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),

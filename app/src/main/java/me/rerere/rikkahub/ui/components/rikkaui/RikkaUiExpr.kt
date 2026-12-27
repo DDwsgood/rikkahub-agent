@@ -468,7 +468,7 @@ internal object RikkaUiExpr {
             tryParseArrow()?.let { return it }
             val left = parseCond()
             val t = cur()
-            if (t.kind == TokKind.PUNCT && t.text in setOf("=", "+=", "-=", "*=", "/=", "%=")) {
+            if (t.kind == TokKind.PUNCT && t.text in setOf("=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??=")) {
                 next()
                 val right = parseAssign()
                 return RikkaExpr.Assign(t.text, left, right)
@@ -896,10 +896,16 @@ internal object RikkaUiExpr {
         when (pat) {
             is RikkaPattern.Ident -> scope.declare(pat.name, value, alias)
             is RikkaPattern.ObjectPattern -> pat.names.forEach { key ->
-                scope.declare(key, getMember(value, key))
+                val propAlias = alias?.let {
+                    Alias(it.scope, RikkaExpr.Member(it.expr, key, null, computed = false, optional = false))
+                }
+                scope.declare(key, getMember(value, key), propAlias)
             }
             is RikkaPattern.ArrayPattern -> pat.names.forEachIndexed { idx, name ->
-                scope.declare(name, getMember(value, idx))
+                val elemAlias = alias?.let {
+                    Alias(it.scope, RikkaExpr.Member(it.expr, null, RikkaExpr.Literal(idx.toDouble()), computed = true, optional = false))
+                }
+                scope.declare(name, getMember(value, idx), elemAlias)
             }
         }
     }
@@ -1126,13 +1132,47 @@ internal object RikkaUiExpr {
                 }
             }
             is RikkaExpr.Assign -> {
-                var value = evalNode(node.value, scope, env)
-                if (node.op != "=") {
-                    val current = evalNode(node.target, scope, env)
-                    value = evalBinary(node.op.dropLast(1), current, value)
+                when (node.op) {
+                    "&&=" -> {
+                        val current = evalNode(node.target, scope, env)
+                        if (!isTruthy(current)) current
+                        else {
+                            val nextVal = evalNode(node.value, scope, env)
+                            assignTo(node.target, nextVal, scope, env)
+                            nextVal
+                        }
+                    }
+                    "||=" -> {
+                        val current = evalNode(node.target, scope, env)
+                        if (isTruthy(current)) current
+                        else {
+                            val nextVal = evalNode(node.value, scope, env)
+                            assignTo(node.target, nextVal, scope, env)
+                            nextVal
+                        }
+                    }
+                    "??=" -> {
+                        val current = evalNode(node.target, scope, env)
+                        if (current != null) current
+                        else {
+                            val nextVal = evalNode(node.value, scope, env)
+                            assignTo(node.target, nextVal, scope, env)
+                            nextVal
+                        }
+                    }
+                    "=" -> {
+                        val nextVal = evalNode(node.value, scope, env)
+                        assignTo(node.target, nextVal, scope, env)
+                        nextVal
+                    }
+                    else -> {
+                        val current = evalNode(node.target, scope, env)
+                        val rhs = evalNode(node.value, scope, env)
+                        val nextVal = evalBinary(node.op.dropLast(1), current, rhs)
+                        assignTo(node.target, nextVal, scope, env)
+                        nextVal
+                    }
                 }
-                assignTo(node.target, value, scope, env)
-                value
             }
             is RikkaExpr.Update -> {
                 val cur = toDouble(evalNode(node.target, scope, env))
@@ -1527,9 +1567,48 @@ internal object RikkaUiExpr {
             "String" to SafeCallable { args -> jsToString(args.getOrNull(0)) },
             "Boolean" to SafeCallable { args -> isTruthy(args.getOrNull(0)) },
             "parseInt" to SafeCallable { args ->
-                val s = jsToString(args.getOrNull(0)).trim()
-                val radix = args.getOrNull(1)?.let { toDouble(it).toInt().coerceIn(2, 36) } ?: 10
-                s.toLongOrNull(radix)?.toDouble() ?: Double.NaN
+                val raw = jsToString(args.getOrNull(0)).trimStart()
+                if (raw.isEmpty()) return@SafeCallable Double.NaN
+                var idx = 0
+                val sign = when (raw[0]) {
+                    '-' -> { idx++; -1.0 }
+                    '+' -> { idx++; 1.0 }
+                    else -> 1.0
+                }
+                val rawRadix = args.getOrNull(1)?.let {
+                    val d = toDouble(it)
+                    if (!d.isFinite()) 0 else d.toInt()
+                } ?: 0
+                var radix = rawRadix
+                if (radix == 0) {
+                    if (idx + 1 < raw.length && raw[idx] == '0' && (raw[idx + 1] == 'x' || raw[idx + 1] == 'X')) {
+                        radix = 16
+                        idx += 2
+                    } else {
+                        radix = 10
+                    }
+                } else {
+                    if (radix !in 2..36) return@SafeCallable Double.NaN
+                    if (radix == 16 && idx + 1 < raw.length && raw[idx] == '0' && (raw[idx + 1] == 'x' || raw[idx + 1] == 'X')) {
+                        idx += 2
+                    }
+                }
+                var acc = 0.0
+                var digits = 0
+                while (idx < raw.length) {
+                    val c = raw[idx]
+                    val d = when {
+                        c in '0'..'9' -> c - '0'
+                        c in 'a'..'z' -> 10 + (c - 'a')
+                        c in 'A'..'Z' -> 10 + (c - 'A')
+                        else -> -1
+                    }
+                    if (d < 0 || d >= radix) break
+                    acc = acc * radix + d
+                    digits++
+                    idx++
+                }
+                if (digits == 0) Double.NaN else sign * acc
             },
             "parseFloat" to SafeCallable { args ->
                 jsToString(args.getOrNull(0)).trim().toDoubleOrNull() ?: Double.NaN
@@ -1612,12 +1691,9 @@ internal object RikkaUiExpr {
                 if (!v.isFinite()) "" else "$sym${DecimalFormat("#,##0.##").format(v)}"
             },
             "percent" to SafeCallable { args ->
-                val v = toDouble(args.getOrNull(0))
+                val ratio = toDouble(args.getOrNull(0))
                 val d = args.getOrNull(1)?.let { toDouble(it).toInt().coerceIn(0, 4) } ?: 0
-                if (!v.isFinite()) "" else {
-                    val pct = if (abs(v) <= 1.0 && args.size == 1) v * 100.0 else v * 100.0
-                    String.format(Locale.US, "%.${d}f%%", pct)
-                }
+                if (!ratio.isFinite()) "" else String.format(Locale.US, "%.${d}f%%", ratio * 100.0)
             },
             "compact" to SafeCallable { args ->
                 val v = toDouble(args.getOrNull(0))

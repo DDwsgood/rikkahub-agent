@@ -2,13 +2,23 @@ package me.rerere.rikkahub.ui.components.rikkaui
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -65,6 +75,7 @@ private data class SvgGradDef(
 
 private data class SvgStyleState(
     val fill: String? = "foreground",
+    val fillExplicit: Boolean = false,
     val stroke: String? = null,
     val strokeWidth: Float = 1f,
     val opacity: Float = 1f,
@@ -83,16 +94,89 @@ private data class SvgHitRegion(
     val onClick: () -> Unit,
 )
 
+private val ANIMATABLE_SVG_NUM_ATTRS = setOf(
+    "cx", "cy", "x", "y", "width", "height", "r", "rx", "ry", "x1", "y1", "x2", "y2", "opacity",
+)
+
+private val TRANSFORM_NUM_REGEX = Regex("""-?\d+(?:\.\d+)?""")
+
+private fun collectNumericAttrSnapshot(
+    nodes: List<RikkaNode>,
+    surface: RikkaUiSurface,
+    scope: RikkaUiExpr.RikkaScope,
+    prefix: String,
+    outNums: MutableMap<String, Float>,
+    outTransforms: MutableMap<String, String>,
+) {
+    var curScope = scope
+    nodes.forEachIndexed { idx, n ->
+        val path = "$prefix/$idx"
+        when (n) {
+            is RikkaNode.ConstNode -> {
+                if (curScope === scope) curScope = scope.child()
+                RikkaUiExpr.declarePattern(curScope, n.pattern, surface.evalExpr(n.expr, curScope))
+            }
+            is RikkaNode.Scoped -> collectNumericAttrSnapshot(n.children, surface, n.scope, path, outNums, outTransforms)
+            is RikkaNode.ElementNode -> {
+                val keyBase = "$path:${n.name}"
+                for (a in n.attrs) {
+                    if (a.name in ANIMATABLE_SVG_NUM_ATTRS) {
+                        val v = surface.evalAttr(a.value, curScope)
+                        val f = parseFloat(v, Float.NaN)
+                        if (f.isFinite()) outNums["$keyBase@${a.name}"] = f
+                    } else if (a.name == "transform") {
+                        val raw = surface.evalAttr(a.value, curScope)?.toString()
+                        if (!raw.isNullOrBlank()) outTransforms[keyBase] = raw
+                    }
+                }
+                collectNumericAttrSnapshot(n.children, surface, curScope, keyBase, outNums, outTransforms)
+            }
+            else -> {}
+        }
+    }
+}
+
+private fun interpolateTransform(from: String?, to: String?, t: Float): String? {
+    if (to == null) return null
+    if (from == null || from == to || t >= 0.999f) return to
+    val fromNums = TRANSFORM_NUM_REGEX.findAll(from).mapNotNull { it.value.toFloatOrNull() }.toList()
+    val toMatches = TRANSFORM_NUM_REGEX.findAll(to).toList()
+    if (fromNums.size != toMatches.size || fromNums.isEmpty()) return to
+    val fromSkeleton = TRANSFORM_NUM_REGEX.replace(from, "#")
+    val toSkeleton = TRANSFORM_NUM_REGEX.replace(to, "#")
+    if (fromSkeleton != toSkeleton) return to
+    val sb = StringBuilder(to.length)
+    var cursor = 0
+    toMatches.forEachIndexed { i, match ->
+        sb.append(to, cursor, match.range.first)
+        val a = fromNums[i]
+        val b = match.value.toFloatOrNull() ?: a
+        val interp = a + (b - a) * t
+        sb.append(interp)
+        cursor = match.range.last + 1
+    }
+    sb.append(to, cursor, to.length)
+    return sb.toString()
+}
+
+private data class SvgAnimState(
+    val prevNums: Map<String, Float>,
+    val prevTransforms: Map<String, String>,
+    val t: Float,
+)
+
 @Composable
 internal fun RikkaSvgCanvas(
     node: RikkaNode.ElementNode,
     surface: RikkaUiSurface,
     scope: RikkaUiExpr.RikkaScope,
     palette: SvgPalette,
+    animate: Boolean = false,
+    isDragging: Boolean = false,
+    unclosedStreaming: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     // Subscribe to reactive state version so SVG re-draws at 0ms when sliders/buttons change state.
-    @Suppress("UNUSED_VARIABLE")
     val tick = surface.version.intValue
 
     val viewBoxRaw = surface.evalAttr(node.attrs.firstOrNull { it.name.equals("viewBox", ignoreCase = true) }?.value, scope)?.toString()
@@ -101,6 +185,41 @@ internal fun RikkaSvgCanvas(
 
     val (vbX, vbY, vbW, vbH) = parseViewBox(viewBoxRaw, widthAttr, heightAttr)
     val aspect = (vbW / vbH).coerceIn(0.25f, 6f)
+
+    // Smooth 200ms interpolation for `<svg animate>` (automatically 0ms instant follow during slider drag)
+    val targetNums = remember(node, tick, animate) {
+        if (!animate) emptyMap()
+        else LinkedHashMap<String, Float>().also { n ->
+            val tr = LinkedHashMap<String, String>()
+            collectNumericAttrSnapshot(node.children, surface, scope, "", n, tr)
+        }
+    }
+    val targetTransforms = remember(node, tick, animate) {
+        if (!animate) emptyMap()
+        else LinkedHashMap<String, String>().also { tr ->
+            val n = LinkedHashMap<String, Float>()
+            collectNumericAttrSnapshot(node.children, surface, scope, "", n, tr)
+        }
+    }
+    var prevNums by remember { mutableStateOf(targetNums) }
+    var prevTransforms by remember { mutableStateOf(targetTransforms) }
+    val animProgress = remember { Animatable(1f) }
+
+    LaunchedEffect(targetNums, targetTransforms, animate, isDragging) {
+        if (!animate || isDragging || (prevNums == targetNums && prevTransforms == targetTransforms)) {
+            prevNums = targetNums
+            prevTransforms = targetTransforms
+            animProgress.snapTo(1f)
+        } else {
+            animProgress.snapTo(0f)
+            animProgress.animateTo(1f, animationSpec = tween(200, easing = FastOutSlowInEasing))
+            prevNums = targetNums
+            prevTransforms = targetTransforms
+        }
+    }
+    val animState = if (animate && !isDragging && animProgress.value < 0.999f) {
+        SvgAnimState(prevNums, prevTransforms, animProgress.value)
+    } else null
 
     // Collect <defs> gradients + interactive click targets on every recomposition.
     val defs = remember(node, tick) { collectGradients(node.children, surface, scope, palette) }
@@ -126,19 +245,24 @@ internal fun RikkaSvgCanvas(
         }
     } else Modifier
 
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(aspect)
-            .then(tapMod),
-    ) {
-        val sx = size.width / vbW
-        val sy = size.height / vbH
-        withTransform({
-            scale(sx, sy, pivot = Offset.Zero)
-            translate(-vbX, -vbY)
-        }) {
-            drawSvgChildren(node.children, surface, scope, palette, defs, SvgStyleState())
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(aspect)
+                .then(tapMod),
+        ) {
+            val sx = size.width / vbW
+            val sy = size.height / vbH
+            withTransform({
+                scale(sx, sy, pivot = Offset.Zero)
+                translate(-vbX, -vbY)
+            }) {
+                drawSvgChildren(node.children, surface, scope, palette, defs, SvgStyleState(), "", animState)
+            }
+        }
+        if (unclosedStreaming) {
+            StreamingAutoShimmerBar()
         }
     }
 }
@@ -273,21 +397,82 @@ private fun computeApproxBounds(
             val ry = attrF("ry").coerceAtLeast(8f)
             Rect(cx - rx, cy - ry, cx + rx, cy + ry)
         }
-        "g" -> {
+        "line" -> {
+            val x1 = ox + attrF("x1")
+            val y1 = oy + attrF("y1")
+            val x2 = ox + attrF("x2")
+            val y2 = oy + attrF("y2")
+            Rect(minOf(x1, x2) - 6f, minOf(y1, y2) - 6f, maxOf(x1, x2) + 6f, maxOf(y1, y2) + 6f)
+        }
+        "polygon", "polyline" -> {
+            val pts = parsePoints(surface.evalAttr(n.attrs.firstOrNull { it.name == "points" }?.value, scope)?.toString())
+            if (pts.isEmpty()) null else {
+                var minX = Float.POSITIVE_INFINITY
+                var minY = Float.POSITIVE_INFINITY
+                var maxX = Float.NEGATIVE_INFINITY
+                var maxY = Float.NEGATIVE_INFINITY
+                for (p in pts) {
+                    val px = ox + p.x
+                    val py = oy + p.y
+                    if (px < minX) minX = px
+                    if (py < minY) minY = py
+                    if (px > maxX) maxX = px
+                    if (py > maxY) maxY = py
+                }
+                val padX = if (maxX - minX < 12f) 6f else 0f
+                val padY = if (maxY - minY < 12f) 6f else 0f
+                Rect(minX - padX, minY - padY, maxX + padX, maxY + padY)
+            }
+        }
+        "path" -> {
+            val d = surface.evalAttr(n.attrs.firstOrNull { it.name == "d" }?.value, scope)?.toString()?.trim().orEmpty()
+            if (d.isEmpty()) null else {
+                val b = runCatching { PathParser().parsePathString(d).toPath().getBounds() }.getOrNull()
+                if (b == null || !b.left.isFinite() || !b.top.isFinite()) null else {
+                    val padX = if (b.width < 12f) 6f else 0f
+                    val padY = if (b.height < 12f) 6f else 0f
+                    Rect(ox + b.left - padX, oy + b.top - padY, ox + b.right + padX, oy + b.bottom + padY)
+                }
+            }
+        }
+        "text" -> {
+            val x = ox + attrF("x")
+            val y = oy + attrF("y")
+            val fs = parseFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "font-size" || it.name == "fontSize" }?.value, scope), 12f)
+            val txt = collectSvgText(n.children, surface, scope).trim()
+            val estW = (txt.length * fs * 0.65f).coerceAtLeast(20f)
+            Rect(x - estW * 0.5f, y - fs, x + estW * 0.5f, y + fs * 0.4f)
+        }
+        "g", "a" -> {
             var union: Rect? = null
-            for (c in n.children) {
-                if (c is RikkaNode.ElementNode) {
-                    val r = computeApproxBounds(c, surface, scope, ox, oy)
-                    if (r != null) {
-                        union = if (union == null) r else Rect(
-                            minOf(union.left, r.left),
-                            minOf(union.top, r.top),
-                            maxOf(union.right, r.right),
-                            maxOf(union.bottom, r.bottom),
-                        )
+            fun mergeRect(r: Rect?) {
+                if (r == null) return
+                union = if (union == null) r else Rect(
+                    minOf(union!!.left, r.left),
+                    minOf(union!!.top, r.top),
+                    maxOf(union!!.right, r.right),
+                    maxOf(union!!.bottom, r.bottom),
+                )
+            }
+            fun collectGroupBounds(children: List<RikkaNode>, childScope: RikkaUiExpr.RikkaScope, gx: Float, gy: Float) {
+                var curScope = childScope
+                for (c in children) {
+                    when (c) {
+                        is RikkaNode.ConstNode -> {
+                            if (curScope === childScope) curScope = childScope.child()
+                            RikkaUiExpr.declarePattern(curScope, c.pattern, surface.evalExpr(c.expr, curScope))
+                        }
+                        is RikkaNode.Scoped -> collectGroupBounds(c.children, c.scope, gx, gy)
+                        is RikkaNode.ElementNode -> {
+                            val tRaw = surface.evalAttr(c.attrs.firstOrNull { it.name == "transform" }?.value, curScope)?.toString()
+                            val (tx, ty) = extractTranslate(tRaw)
+                            mergeRect(computeApproxBounds(c, surface, curScope, gx + tx, gy + ty))
+                        }
+                        else -> {}
                     }
                 }
             }
+            collectGroupBounds(n.children, scope, ox, oy)
             union
         }
         else -> null
@@ -301,18 +486,21 @@ private fun DrawScope.drawSvgChildren(
     palette: SvgPalette,
     defs: Map<String, SvgGradDef>,
     parentStyle: SvgStyleState,
+    prefix: String = "",
+    animState: SvgAnimState? = null,
 ) {
     var curScope = scope
-    for (node in nodes) {
+    nodes.forEachIndexed { idx, node ->
+        val path = "$prefix/$idx"
         when (node) {
             is RikkaNode.ConstNode -> {
                 if (curScope === scope) curScope = scope.child()
                 RikkaUiExpr.declarePattern(curScope, node.pattern, surface.evalExpr(node.expr, curScope))
             }
-            is RikkaNode.Scoped -> drawSvgChildren(node.children, surface, node.scope, palette, defs, parentStyle)
+            is RikkaNode.Scoped -> drawSvgChildren(node.children, surface, node.scope, palette, defs, parentStyle, path, animState)
             is RikkaNode.ElementNode -> {
-                if (node.name == "defs" || node.name == "style" || node.name == "desc" || node.name == "title") continue
-                drawSvgElement(node, surface, curScope, palette, defs, parentStyle)
+                if (node.name == "defs" || node.name == "style" || node.name == "desc" || node.name == "title") return@forEachIndexed
+                drawSvgElement(node, surface, curScope, palette, defs, parentStyle, "$path:${node.name}", animState)
             }
             else -> {}
         }
@@ -326,19 +514,35 @@ private fun DrawScope.drawSvgElement(
     palette: SvgPalette,
     defs: Map<String, SvgGradDef>,
     parentStyle: SvgStyleState,
+    elemKey: String = "",
+    animState: SvgAnimState? = null,
 ) {
     val attrs = HashMap<String, Any?>()
     for (a in node.attrs) {
         if (a.name.startsWith("on:") || a.name == "onClick" || a.name == "class" || a.name == "style") continue
-        attrs[a.name] = surface.evalAttr(a.value, scope)
+        val evaluated = surface.evalAttr(a.value, scope)
+        if (animState != null && a.name in ANIMATABLE_SVG_NUM_ATTRS) {
+            val prev = animState.prevNums["$elemKey@${a.name}"]
+            val cur = parseFloat(evaluated, Float.NaN)
+            if (prev != null && cur.isFinite()) {
+                attrs[a.name] = prev + (cur - prev) * animState.t
+            } else {
+                attrs[a.name] = evaluated
+            }
+        } else {
+            attrs[a.name] = evaluated
+        }
     }
 
     val style = mergeStyle(parentStyle, attrs)
-    val transformRaw = attrs["transform"]?.toString()
+    val rawTransform = attrs["transform"]?.toString()
+    val transformRaw = if (animState != null) {
+        interpolateTransform(animState.prevTransforms[elemKey], rawTransform, animState.t)
+    } else rawTransform
 
     val drawBody: DrawScope.() -> Unit = {
         when (node.name) {
-            "g", "a" -> drawSvgChildren(node.children, surface, scope, palette, defs, style)
+            "g", "a" -> drawSvgChildren(node.children, surface, scope, palette, defs, style, elemKey, animState)
             "rect" -> {
                 val x = parseFloat(attrs["x"], 0f)
                 val y = parseFloat(attrs["y"], 0f)
@@ -413,7 +617,14 @@ private fun DrawScope.drawSvgElement(
                         if (node.name == "polygon") close()
                     }
                     val bounds = path.getBounds()
-                    if (node.name == "polygon" || (style.fill != null && !style.fill.equals("none", ignoreCase = true))) {
+                    val shouldFill = if (node.name == "polygon") {
+                        true
+                    } else {
+                        // `<polyline>` defaults to unfilled so line/arrow traces aren't filled solid
+                        // unless an explicit fill attribute (not "none") was specified.
+                        attrs.containsKey("fill") && !style.fill.isNullOrBlank() && !style.fill.equals("none", ignoreCase = true)
+                    }
+                    if (shouldFill) {
                         resolveFillBrush(style.fill, bounds, style.opacity * style.fillOpacity, palette, defs)?.let { brush ->
                             drawPath(path, brush, style = Fill)
                         }
@@ -429,8 +640,13 @@ private fun DrawScope.drawSvgElement(
                     val path = runCatching { PathParser().parsePathString(d).toPath() }.getOrNull()
                     if (path != null) {
                         val bounds = path.getBounds()
-                        resolveFillBrush(style.fill, bounds, style.opacity * style.fillOpacity, palette, defs)?.let { brush ->
-                            drawPath(path, brush, style = Fill)
+                        val hasStroke = !style.stroke.isNullOrBlank() && !style.stroke.equals("none", ignoreCase = true)
+                        val isClosedPath = d.contains('Z', ignoreCase = true)
+                        val shouldFill = style.fillExplicit || !hasStroke || isClosedPath
+                        if (shouldFill) {
+                            resolveFillBrush(style.fill, bounds, style.opacity * style.fillOpacity, palette, defs)?.let { brush ->
+                                drawPath(path, brush, style = Fill)
+                            }
                         }
                         resolveStroke(style, palette)?.let { (color, stroke) ->
                             drawPath(path, color, style = stroke)
@@ -548,7 +764,9 @@ private fun collectSvgText(
 }
 
 private fun mergeStyle(parent: SvgStyleState, attrs: Map<String, Any?>): SvgStyleState {
-    val fill = if (attrs.containsKey("fill")) attrs["fill"]?.toString()?.trim() else parent.fill
+    val hasFillAttr = attrs.containsKey("fill")
+    val fill = if (hasFillAttr) attrs["fill"]?.toString()?.trim() else parent.fill
+    val fillExplicit = hasFillAttr || parent.fillExplicit
     val stroke = if (attrs.containsKey("stroke")) attrs["stroke"]?.toString()?.trim() else parent.stroke
     val strokeWidth = parseFloat(attrs["stroke-width"] ?: attrs["strokeWidth"], parent.strokeWidth)
     val opacity = parent.opacity * parseFloat(attrs["opacity"], 1f).coerceIn(0f, 1f)
@@ -575,7 +793,7 @@ private fun mergeStyle(parent: SvgStyleState, attrs: Map<String, Any?>): SvgStyl
         if (parts.isEmpty()) null else if (parts.size == 1) floatArrayOf(parts[0], parts[0]) else parts.toFloatArray()
     } else parent.dashArray
 
-    return SvgStyleState(fill, stroke, strokeWidth, opacity, fillOpacity, strokeOpacity, fontSize, fontWeight, textAnchor, cap, join, dashArray)
+    return SvgStyleState(fill, fillExplicit, stroke, strokeWidth, opacity, fillOpacity, strokeOpacity, fontSize, fontWeight, textAnchor, cap, join, dashArray)
 }
 
 private fun resolveFillBrush(

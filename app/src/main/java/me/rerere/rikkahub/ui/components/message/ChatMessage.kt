@@ -525,6 +525,7 @@ private fun MessagePartsBlock(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     RenderMessagePartBlocks(
+                        messageId = messageId,
                         blocks = processBlocks,
                         assistant = assistant,
                         role = role,
@@ -545,6 +546,7 @@ private fun MessagePartsBlock(
 
         if (finalBlocks.isNotEmpty()) {
             RenderMessagePartBlocks(
+                messageId = messageId,
                 blocks = finalBlocks,
                 assistant = assistant,
                 role = role,
@@ -568,6 +570,7 @@ private fun MessagePartsBlock(
             parts.groupMessageParts { expandedTools[index++] }
         }
         RenderMessagePartBlocks(
+            messageId = messageId,
             blocks = groupedParts,
             assistant = assistant,
             role = role,
@@ -644,6 +647,7 @@ private fun MessagePartsBlock(
 
 @Composable
 private fun RenderMessagePartBlocks(
+    messageId: Uuid,
     blocks: List<MessagePartBlock>,
     assistant: Assistant?,
     role: MessageRole,
@@ -779,6 +783,7 @@ private fun RenderMessagePartBlocks(
                                                 loading = loading,
                                                 allowMediaQueryNetwork = allowMediaNet,
                                                 onClickCitation = handleClickCitation,
+                                                surfaceKey = "${messageId}_${block.index}",
                                                 renderMarkdown = renderMd,
                                             )
                                         }
@@ -789,6 +794,7 @@ private fun RenderMessagePartBlocks(
                                         loading = loading,
                                         allowMediaQueryNetwork = allowMediaNet,
                                         onClickCitation = handleClickCitation,
+                                        surfaceKey = "${messageId}_${block.index}",
                                         renderMarkdown = renderMd,
                                     )
                                 }

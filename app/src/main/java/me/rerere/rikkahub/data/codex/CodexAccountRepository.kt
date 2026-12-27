@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.codex
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +18,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 class CodexAccountRepository internal constructor(
-    private val store: CodexCredentialStore,
+    private val store: CodexStateStorage,
     private val client: OkHttpClient,
     private val json: Json,
 ) {
@@ -38,6 +39,10 @@ class CodexAccountRepository internal constructor(
     }
     private val _accounts = MutableStateFlow(state.accounts)
     val accounts: StateFlow<List<CodexAccount>> = _accounts.asStateFlow()
+    private val sessionAccountAffinity = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_SESSION_AFFINITY_ENTRIES
+    }
 
     suspend fun saveLogin(tokenJson: String): CodexAccount = mutex.withLock {
         val token = json.parseToJsonElement(tokenJson).jsonObject
@@ -81,17 +86,51 @@ class CodexAccountRepository internal constructor(
         account
     }
 
-    suspend fun acquireAccount(): CodexAccount = mutex.withLock {
+    suspend fun acquireAccount(sessionId: String? = null): CodexAccount = mutex.withLock {
         if (state.accounts.isEmpty()) error("No Codex account is signed in")
+        val stickyKey = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        val attemptedIds = mutableSetOf<String>()
+
+        // Keep a conversation pinned to the same Codex account while it stays available so
+        // consecutive turns and tool steps hit the same account's KV-cache shard. Distinct
+        // conversations still load-balance via `nextAccountIndex`.
+        val preferredAccountId = stickyKey?.let { sessionAccountAffinity[it] }
+        if (preferredAccountId != null) {
+            val preferred = state.accounts.firstOrNull { it.id == preferredAccountId }
+            if (preferred != null && preferred.isAvailable()) {
+                attemptedIds += preferred.id
+                val fresh = try {
+                    ensureFreshLocked(preferred)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (fresh != null) return fresh
+            }
+            sessionAccountAffinity.remove(stickyKey)
+        }
+
         repeat(state.accounts.size) {
             val index = selectCodexAccountIndex(
                 accounts = state.accounts,
                 startIndex = state.nextAccountIndex,
+                excludedAccountIds = attemptedIds,
             ) ?: error("No available Codex account")
             val candidate = state.accounts[index]
             if (!candidate.isAvailable()) return@repeat
+            attemptedIds += candidate.id
             updateState(state.copy(nextAccountIndex = (index + 1) % state.accounts.size))
-            val fresh = runCatching { ensureFreshLocked(candidate) }.getOrNull() ?: return@repeat
+            val fresh = try {
+                ensureFreshLocked(candidate)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            } ?: return@repeat
+            if (stickyKey != null) {
+                sessionAccountAffinity[stickyKey] = fresh.id
+            }
             return fresh
         }
         error("No available Codex account")
@@ -102,14 +141,18 @@ class CodexAccountRepository internal constructor(
     }
 
     suspend fun setEnabled(accountId: String, enabled: Boolean) = mutex.withLock {
+        if (!enabled) {
+            sessionAccountAffinity.values.removeAll { it == accountId }
+        }
         replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
     suspend fun markInvalid(accountId: String) = mutex.withLock {
-        replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+        markInvalidLocked(accountId)
     }
 
     suspend fun delete(accountId: String) = mutex.withLock {
+        sessionAccountAffinity.values.removeAll { it == accountId }
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == accountId },
@@ -155,7 +198,7 @@ class CodexAccountRepository internal constructor(
         val responseBody = response.body.string()
         if (!response.isSuccessful) {
             if (isCodexRefreshAuthenticationFailure(response.code, responseBody, json)) {
-                replaceAccount(account.id) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+                markInvalidLocked(account.id)
             }
             error("Token refresh failed: ${response.code}")
         }
@@ -186,7 +229,7 @@ class CodexAccountRepository internal constructor(
         }
         if (!response.isSuccessful) {
             if (response.code == 401) {
-                replaceAccount(account.id) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+                markInvalidLocked(account.id)
             }
             error("Failed to fetch Codex usage: ${response.code}")
         }
@@ -204,6 +247,11 @@ class CodexAccountRepository internal constructor(
             .addHeader("ChatGPT-Account-Id", account.chatgptAccountId)
             .addHeader("originator", "codex_cli_rs")
             .addHeader("Accept", "application/json")
+    }
+
+    private fun markInvalidLocked(accountId: String) {
+        sessionAccountAffinity.values.removeAll { it == accountId }
+        replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
     }
 
     private fun replaceAccount(
@@ -228,6 +276,7 @@ class CodexAccountRepository internal constructor(
     companion object {
         const val CODEX_BASE_URL = "https://chatgpt.com/backend-api"
         private const val REFRESH_MARGIN_MS = 30_000L
+        private const val MAX_SESSION_AFFINITY_ENTRIES = 128
     }
 }
 
@@ -248,11 +297,13 @@ internal fun selectCodexAccountIndex(
     accounts: List<CodexAccount>,
     startIndex: Int,
     nowMillis: Long = System.currentTimeMillis(),
+    excludedAccountIds: Set<String> = emptySet(),
 ): Int? {
     if (accounts.isEmpty()) return null
     repeat(accounts.size) { offset ->
         val index = (startIndex + offset).mod(accounts.size)
-        if (accounts[index].isAvailable(nowMillis)) return index
+        val candidate = accounts[index]
+        if (candidate.id !in excludedAccountIds && candidate.isAvailable(nowMillis)) return index
     }
     return null
 }

@@ -107,6 +107,7 @@ internal fun RichMarkdownContent(
     loading: Boolean,
     allowMediaQueryNetwork: Boolean,
     onClickCitation: (String) -> Unit,
+    surfaceKey: String? = null,
     modifier: Modifier = Modifier,
     renderMarkdown: @Composable (String) -> Unit,
 ) {
@@ -128,12 +129,13 @@ internal fun RichMarkdownContent(
                     renderMarkdown = renderMarkdown,
                 )
             },
+            surfaceKey = surfaceKey,
             modifier = modifier,
         )
         return
     }
 
-    LegacyRichContent(content, loading, allowMediaQueryNetwork, onClickCitation, modifier, renderMarkdown)
+    LegacyRichContent(content, loading, allowMediaQueryNetwork, onClickCitation, surfaceKey, modifier, renderMarkdown)
 }
 
 @Composable
@@ -142,6 +144,7 @@ internal fun LegacyRichContent(
     loading: Boolean,
     allowMediaQueryNetwork: Boolean,
     onClickCitation: (String) -> Unit,
+    surfaceKey: String? = null,
     modifier: Modifier = Modifier,
     renderMarkdown: @Composable (String) -> Unit,
 ) {
@@ -158,7 +161,7 @@ internal fun LegacyRichContent(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        blocks.forEach { block ->
+        blocks.forEachIndexed { idx, block ->
             when (block) {
                 is RichBlock.Markdown -> renderMarkdown(block.text)
                 is RichBlock.Widget -> {
@@ -174,6 +177,7 @@ internal fun LegacyRichContent(
                             allowMediaQueryNetwork = allowMediaQueryNetwork,
                             onClickCitation = onClickCitation,
                             renderMarkdown = renderMarkdown,
+                            surfaceKey = surfaceKey?.let { "${it}_w$idx" },
                         )
                     }
                 }
@@ -354,47 +358,89 @@ private fun GlassMediaCard(
                 renderMarkdown = renderMarkdown,
             )
         } else {
-            // Cradle-style left-image + right-text editorial row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                if (hasImage) {
-                    val imgWidth = if (isPortrait) 118.dp else 120.dp
-                    Box(
-                        modifier = Modifier
-                            .width(imgWidth)
-                            .aspectRatio(aspectRatio)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(glassSubSurfaceColor(dark))
-                            .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
+            androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackOnNarrow = hasImage && maxWidth < 252.dp
+                if (stackOnNarrow) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        AsyncImage(
-                            model = resolvedImg,
-                            contentDescription = card.title.takeIf { it.isNotEmpty() },
+                        Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .clickable {
-                                    if (card.href.isNotEmpty()) context.openUrl(card.href)
+                                .fillMaxWidth()
+                                .aspectRatio(aspectRatio.coerceAtLeast(1.2f))
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(glassSubSurfaceColor(dark))
+                                .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
+                        ) {
+                            AsyncImage(
+                                model = resolvedImg,
+                                contentDescription = card.title.takeIf { it.isNotEmpty() },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clickable {
+                                        if (card.href.isNotEmpty()) context.openUrl(card.href)
+                                    },
+                                contentScale = ContentScale.Crop,
+                                onState = { state ->
+                                    if (state is AsyncImagePainter.State.Error) {
+                                        imageFailed = true
+                                    }
                                 },
-                            contentScale = ContentScale.Crop,
-                            onState = { state ->
-                                if (state is AsyncImagePainter.State.Error) {
-                                    imageFailed = true
-                                }
-                            },
+                            )
+                        }
+                        MediaCardTextColumn(
+                            card = card,
+                            dark = dark,
+                            showFooterSource = showFooterSource,
+                            onOpenHref = { if (card.href.isNotEmpty()) context.openUrl(card.href) },
+                            renderMarkdown = renderMarkdown,
                         )
                     }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    MediaCardTextColumn(
-                        card = card,
-                        dark = dark,
-                        showFooterSource = showFooterSource,
-                        onOpenHref = { if (card.href.isNotEmpty()) context.openUrl(card.href) },
-                        renderMarkdown = renderMarkdown,
-                    )
+                } else {
+                    // Cradle-style left-image + right-text editorial row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        if (hasImage) {
+                            val imgWidth = if (isPortrait) 118.dp else 120.dp
+                            Box(
+                                modifier = Modifier
+                                    .width(imgWidth)
+                                    .aspectRatio(aspectRatio)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(glassSubSurfaceColor(dark))
+                                    .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
+                            ) {
+                                AsyncImage(
+                                    model = resolvedImg,
+                                    contentDescription = card.title.takeIf { it.isNotEmpty() },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable {
+                                            if (card.href.isNotEmpty()) context.openUrl(card.href)
+                                        },
+                                    contentScale = ContentScale.Crop,
+                                    onState = { state ->
+                                        if (state is AsyncImagePainter.State.Error) {
+                                            imageFailed = true
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            MediaCardTextColumn(
+                                card = card,
+                                dark = dark,
+                                showFooterSource = showFooterSource,
+                                onOpenHref = { if (card.href.isNotEmpty()) context.openUrl(card.href) },
+                                renderMarkdown = renderMarkdown,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -900,6 +946,7 @@ private fun GlassRikkaUiArtifactCard(
                 allowMediaQueryNetwork = allowMediaQueryNetwork,
                 onClickCitation = onClickCitation,
                 renderMarkdown = renderMarkdown,
+                surfaceKey = "artifact_${artifact.id}",
             )
         }
     }

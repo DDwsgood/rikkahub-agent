@@ -247,11 +247,8 @@ class ChatVM(
      * rather than interrupting generation. Falls back to a normal send if the turn
      * already finished.
      */
-    fun handleMessageSteer(content: List<UIMessagePart>) {
-        if (content.isEmptyInputMessage()) return
-
+    fun handleMessageSteer(content: List<UIMessagePart>) =
         chatService.steerMessage(_conversationId, content)
-    }
 
     fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid) {
         if (parts.isEmptyInputMessage()) return

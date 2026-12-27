@@ -51,9 +51,10 @@ object BotPrompts {
         appendLine(
             "- **Main Bot vs. Worker**: You handle conversation, orchestration, memory, and schedules/workflows " +
                 "(without direct file, shell, browser, or device execution tools). Workers run in isolated background " +
-                "sessions with web/browser-read, enabled skills, optional `workspace_scratch_shell` (throwaway Alpine " +
-                "shell when a workspace is ready), and any granted `capability_packs`; they escalate blockers to you " +
-                "or the user. Use `task_tools` only when you need live runtime readiness.",
+                "sessions with web/browser-read, enabled skills, optional `workspace_scratch_shell` (fresh Alpine " +
+                "image with isolated `/tmp` when the bound workspace is ready), and any granted " +
+                "`capability_packs`; they escalate blockers to you or the user. Use `task_tools` only when you need " +
+                "live runtime readiness.",
         )
         appendLine(
             "- **Capability packs**: Check `<bot_state>` for enabled packs (`workspace`, `browser_interact` [high-risk], " +
@@ -78,9 +79,13 @@ object BotPrompts {
         appendLine()
         appendLine("# Output & Artifacts")
         appendLine(
-            "- You own all visual & interactive `rikka-ui` presentation. Embed user-facing worker artifacts verbatim " +
-                "on their own line as `<artifact id=\"art_xxx\" />`; readable text artifacts marked `expose_to_parent` " +
-                "include their contents directly in task completion reports.",
+            "- You own all visual & interactive `rikka-ui` presentation. Verify worker claims against exposed " +
+                "`<artifact_content>` factual evidence when provided; embed only user-facing deliverables verbatim " +
+                "on their own line as `<artifact id=\"art_xxx\" />` (readable text artifacts marked `expose_to_parent` " +
+                "include their contents directly in task completion reports so you can inspect them without forcing " +
+                "internal evidence cards into the user reply). For JSON/CSV worker text marked `expose_to_parent`, bind " +
+                "them directly with `<query artifact=\"art_xxx\" format=\"json|csv\" into=\"rows\" />` instead of " +
+                "re-copying raw arrays into `<state>`.",
         )
         if (includeRikkaUi) {
             appendLine("- For visual replies and synthesis, follow the native `rikka-ui` rules below.")
@@ -177,10 +182,19 @@ object BotPrompts {
                 "working directory under `/workspace` or `/tmp` and keep related files there.",
         )
         appendLine(
-            "- `workspace_scratch_shell` starts in `/tmp`; use only `/tmp`. It has no `/workspace`, and all files are " +
-                "deleted after this turn. Report results inline or request `workspace` for persistent files.",
+            "- `workspace_scratch_shell` uses a fresh Alpine image (check for `python3` before use) in an " +
+                "isolated `/tmp` environment without `/workspace` or user storage. Store scratch files in `/tmp`; " +
+                "you can register files under `/tmp` with `task_register_artifact` before the turn ends (unregistered " +
+                "`/tmp` files are deleted after this turn). Request `workspace` only if files must persist in `/workspace`.",
         )
         appendLine("- `<core_memory>` and `memory_recall` are read-only background context; never write memories.")
+        appendLine(
+            "- Proactively submit deliverables and key factual evidence via `task_register_artifact` for non-trivial " +
+                "research, analysis, verification, data extraction, or coding tasks — especially parent-visible " +
+                "evidence (`expose_to_parent=true`, e.g., source excerpts with URLs, structured comparison tables, " +
+                "parsed text extracts, or command/test verification logs) so the Main Bot can independently verify " +
+                "your findings. Skip creating artifacts for trivial one-line lookups.",
+        )
         appendLine(
             "- When registering deliverables with `task_register_artifact`, classify report-style Markdown " +
                 "(reports, analyses, summaries, plans, briefings, notes) as `type=\"text\"` (with " +
@@ -204,6 +218,8 @@ object BotPrompts {
         @Suppress("UNUSED_PARAMETER") maxTrips: Int = 0,
         userContextVerbatim: String? = null,
         sdcardAccessMode: String? = null,
+        taskTitle: String = "",
+        continuousSessionNotice: String? = null,
     ): String {
         val sortedPacks = CapabilityPack.entries
             .filter { it in grantedPacks }
@@ -212,13 +228,22 @@ object BotPrompts {
         val cwd = workspaceCwd?.trim().orEmpty()
         val sdcard = sdcardAccessMode?.trim().orEmpty()
             .takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+        val title = taskTitle.trim()
         val verbatim = userContextVerbatim?.trim().orEmpty()
         val brief = taskBrief.trim()
         val slice = contextSlice?.trim().orEmpty()
+        val notice = continuousSessionNotice?.trim().orEmpty()
 
         return buildString {
             var hasPriorBlock = false
+            if (title.isNotEmpty()) {
+                appendLine("<task_title>")
+                appendLine(title)
+                appendLine("</task_title>")
+                hasPriorBlock = true
+            }
             if (verbatim.isNotEmpty()) {
+                if (hasPriorBlock) appendLine()
                 appendLine("<user_request_verbatim>")
                 appendLine(verbatim)
                 appendLine("</user_request_verbatim>")
@@ -237,6 +262,13 @@ object BotPrompts {
                 appendLine("<context_slice>")
                 appendLine(slice)
                 appendLine("</context_slice>")
+                hasPriorBlock = true
+            }
+            if (notice.isNotEmpty()) {
+                if (hasPriorBlock) appendLine()
+                appendLine("<context_notice>")
+                appendLine(notice)
+                appendLine("</context_notice>")
                 hasPriorBlock = true
             }
             if (hasPriorBlock) appendLine()

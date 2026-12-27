@@ -1,13 +1,20 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
@@ -39,6 +46,7 @@ import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +69,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -151,6 +160,7 @@ internal fun ChatInput(
     attachmentActions: ChatAttachmentPickerActions,
     onUpdateSearchService: (Int) -> Unit,
     onMoreClick: () -> Unit,
+    attachmentsMenu: @Composable () -> Unit = {},
     onCancelClick: () -> Unit,
     onSendClick: () -> Unit,
     onLongSendClick: () -> Unit,
@@ -301,22 +311,25 @@ internal fun ChatInput(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        ComposerFanButton(
-                            label = stringResource(R.string.more_options),
-                            attachments = true,
-                            actions = listOf(
-                                FanAction(stringResource(R.string.take_picture), HugeIcons.Camera01,
-                                    select = attachmentActions.onTakePicture),
-                                FanAction(stringResource(R.string.composer_upload_image), HugeIcons.ImageUpload,
-                                    select = attachmentActions.onPickImage),
-                                FanAction(stringResource(R.string.upload_file), HugeIcons.FileUpload,
-                                    select = attachmentActions.onPickFile),
-                            ),
-                            modifier = Modifier.size(48.dp).testTag("composer_attachments")
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
-                            onClick = onMoreClick,
-                        ) {
-                            Icon(HugeIcons.Add01, null, Modifier.size(30.dp))
+                        Box {
+                            ComposerFanButton(
+                                label = stringResource(R.string.more_options),
+                                attachments = true,
+                                actions = listOf(
+                                    FanAction(stringResource(R.string.take_picture), HugeIcons.Camera01,
+                                        select = attachmentActions.onTakePicture),
+                                    FanAction(stringResource(R.string.composer_upload_image), HugeIcons.ImageUpload,
+                                        select = attachmentActions.onPickImage),
+                                    FanAction(stringResource(R.string.upload_file), HugeIcons.FileUpload,
+                                        select = attachmentActions.onPickFile),
+                                ),
+                                modifier = Modifier.size(48.dp).testTag("composer_attachments")
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
+                                onClick = onMoreClick,
+                            ) {
+                                Icon(HugeIcons.Add01, null, Modifier.size(30.dp))
+                            }
+                            attachmentsMenu()
                         }
                         // The animated recording label can grow, but never at the expense of Send.
                         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
@@ -437,26 +450,51 @@ private fun SendButton(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = when {
+    val targetContainer = when {
         showStop -> MaterialTheme.colorScheme.errorContainer
         empty -> MaterialTheme.colorScheme.surfaceContainerHigh
         else -> MaterialTheme.colorScheme.primary
     }
-    val contentColor = when {
+    val targetContent = when {
         showStop -> MaterialTheme.colorScheme.onErrorContainer
         empty -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
         else -> MaterialTheme.colorScheme.onPrimary
     }
+    val containerColor by animateColorAsState(
+        targetValue = targetContainer,
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        label = "SendBtnContainer",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = targetContent,
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        label = "SendBtnContent",
+    )
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed && (showStop || !empty)) 0.95f else 1f,
+        animationSpec = tween(100, easing = FastOutSlowInEasing),
+        label = "SendBtnScale",
+    )
+    val longPressHint = stringResource(R.string.chat_input_send_no_reply_hint)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(48.dp)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .testTag("chat_send_button")
             .clip(CircleShape)
             .combinedClickable(
                 enabled = showStop || !empty,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
                 onClick = onClick,
                 onLongClick = onLongClick,
+                onLongClickLabel = if (!showStop) longPressHint else null,
             )
     ) {
         Surface(
@@ -756,17 +794,27 @@ private fun QuickMessageButton(
 ) {
     var expanded by remember { mutableStateOf(false) }
     val hapticFeedback = LocalHapticFeedback.current
-    IconButton(
-        onClick = {
-            expanded = !expanded
-        }) {
-        Icon(HugeIcons.Zap, null)
+    Box {
+        IconButton(
+            onClick = {
+                expanded = !expanded
+            },
+        ) {
+            Icon(HugeIcons.Zap, null)
+        }
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = Modifier
-                .widthIn(min = 200.dp, max = 360.dp)
+                .widthIn(min = 210.dp, max = 360.dp)
         ) {
+            Text(
+                text = stringResource(R.string.chat_input_quick_phrase_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             quickMessages.forEach { quickMessage ->
                 // 短按追加到输入框末尾，长按替换输入框内容
                 Surface(
@@ -786,17 +834,18 @@ private fun QuickMessageButton(
                         ),
                 ) {
                     Column(
-                        modifier = Modifier.padding(8.dp)
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = quickMessage.title,
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = quickMessage.content,
                             style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

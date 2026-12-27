@@ -16,7 +16,12 @@ internal object RikkaUiFormatDetector {
     )
 
     private val DECLARATIVE_MARKER_REGEX = Regex(
-        """<(?:state|derive|define|card|grid|grid-item|row|box|divider|spacer|list-item|Slider|Segmented|Button|Stepper|Toggle|MetricRow|Callout|Progress|Stat|Chart|DataTable|SearchImage|SourceList|Number|Skeleton|CodeBlock)\b|\{#(?:if|each)\b|\{@const\b|<badge\b[^>]*\b(?:icon|color|variant)\s*=|<icon\b[^>]*\bname\s*=|<svg\b[^>]*\bviewBox\s*=""",
+        """<(?:state|derive|define|query|timer|card|grid|grid-item|row|box|divider|spacer|list-item|Slider|Segmented|Button|Stepper|Toggle|MetricRow|Callout|Progress|Stat|Chart|DataTable|SearchImage|SourceList|Number|Skeleton|CodeBlock|Collapsible|Tabs|Tab|TextInput|Steps|Step|Flashcard|Quiz|QRCode|Gauge)\b|\{#(?:if|each)\b|\{@const\b|<badge(?:\s[^>]*)?>[\s\S]*?</badge>|<badge\b[^>]*\b(?:icon|color|variant|tone)\s*=|<list(?:\s[^>]*)?>[\s\S]*?</list>|<list\b[^>]*\bmarker\s*=|<title(?:\s[^>]*)?>[^<\n]{1,120}</title>|<icon\b[^>]*\bname\s*=|<svg\b[^>]*\bviewBox\s*=""",
+    )
+
+    private val HTML_DOCUMENT_GUARD_REGEX = Regex(
+        """<!doctype\b|<(?:html|head|body)(?=[\s/>])""",
+        RegexOption.IGNORE_CASE,
     )
 
     private val RIKKA_FENCE_REGEX = Regex(
@@ -35,7 +40,7 @@ internal object RikkaUiFormatDetector {
         // paired with HTML/CSS/JS markers like <div>, <style>, <script>, class="w-".
         if (!hasDecl) return true
         val hasStrongDecl = Regex(
-            """<(?:state|derive|define|card|grid|row|box|MetricRow|Slider|Segmented|Button|Stepper|Toggle|Callout|Progress|Stat|Chart|DataTable|SearchImage|SourceList|Number|Skeleton|CodeBlock)\b|\{#(?:if|each)\b""",
+            """<(?:state|derive|define|query|timer|card|grid|row|box|MetricRow|Slider|Segmented|Button|Stepper|Toggle|Callout|Progress|Stat|Chart|DataTable|SearchImage|SourceList|Number|Skeleton|CodeBlock|Collapsible|Tabs|Tab|TextInput|Steps|Step|Flashcard|Quiz|QRCode|Gauge)\b|\{#(?:if|each)\b""",
         ).containsMatchIn(trimmed)
         return !hasStrongDecl
     }
@@ -54,7 +59,9 @@ internal object RikkaUiFormatDetector {
         }
         // Strip all fenced code blocks & inline code spans before scanning for bare declarative tags.
         val stripped = stripCodeRegions(text)
-        return DECLARATIVE_MARKER_REGEX.containsMatchIn(stripped)
+        if (!DECLARATIVE_MARKER_REGEX.containsMatchIn(stripped)) return false
+        if (HTML_DOCUMENT_GUARD_REGEX.containsMatchIn(stripped) && isLegacyHtmlWidget(stripped)) return false
+        return true
     }
 
     private fun stripCodeRegions(src: String): String {
@@ -196,6 +203,7 @@ internal object RikkaUiParser {
     private class Scanner(
         private val src: String,
         private val streaming: Boolean,
+        private val sourceOffset: Int = 0,
     ) {
         private var pos = 0
         private var end = src.length
@@ -551,6 +559,7 @@ internal object RikkaUiParser {
                 else -> "$"
             }
             var i = start + close.length
+            var hasBackslash = false
             while (i < end) {
                 // A currency prefix such as <text>${price}</text> must not absorb a sibling.
                 if (src.startsWith("</", i)) return null
@@ -561,10 +570,21 @@ internal object RikkaUiParser {
                     return i + close.length
                 }
                 if (close == "$" && src[i] == '\n') break
-                if (src[i] == '\\') i++
+                if (src[i] == '\\') {
+                    hasBackslash = true
+                    i++
+                }
                 i++
             }
-            return if (streaming && i >= end) end else null
+            if (streaming && i >= end) {
+                // Streaming currency like `$19 and {tax}` (digit right after `$`, no TeX command)
+                // must not swallow the trailing interpolation on the same line.
+                if (close == "$" && src.getOrNull(start + 1)?.isDigit() == true && !hasBackslash) {
+                    return null
+                }
+                return end
+            }
+            return null
         }
 
         private fun legacyBlockEnd(name: String, after: Int): Int? {
@@ -607,7 +627,7 @@ internal object RikkaUiParser {
                     if (RikkaUiFormatDetector.isLegacyHtmlWidget(body)) {
                         items.add(RikkaNode.LegacyHtmlWidget(body, complete = fenceClosed || !streaming))
                     } else if (body.isNotBlank()) {
-                        val sub = Scanner(body, streaming && !fenceClosed).parse()
+                        val sub = Scanner(body, streaming && !fenceClosed, sourceOffset + bodyStart).parse()
                         items.addAll(sub.children)
                         diagnostics.addAll(sub.diagnostics)
                     }
@@ -672,8 +692,11 @@ internal object RikkaUiParser {
                 val idAttr = attrs.firstOrNull { it.name.equals("id", ignoreCase = true) }?.value
                 val id = (idAttr as? RikkaAttrValue.Static)?.value?.toString()?.trim().orEmpty()
                 if (!selfClosing) {
-                    val close = src.indexOf("</artifact>", pos, ignoreCase = true)
-                    if (close in pos until end) pos = close + "</artifact>".length
+                    var p = pos
+                    while (p < end && src[p].isWhitespace()) p++
+                    if (src.startsWith("</artifact>", p, ignoreCase = true)) {
+                        pos = p + "</artifact>".length
+                    }
                 }
                 if (id.isNotEmpty()) return RikkaNode.ArtifactRef(id)
                 return null
@@ -687,8 +710,9 @@ internal object RikkaUiParser {
                     children = emptyList(),
                     origin = NodeOrigin.TAG,
                     svg = inSvg,
-                    pos = start,
+                    pos = sourceOffset + start,
                     closed = true,
+                    endExclusive = sourceOffset + pos,
                 )
             }
 
@@ -713,8 +737,9 @@ internal object RikkaUiParser {
                     children = listOf(RikkaNode.Text(rawBody)),
                     origin = NodeOrigin.TAG,
                     svg = inSvg,
-                    pos = start,
+                    pos = sourceOffset + start,
                     closed = closed,
+                    endExclusive = sourceOffset + pos,
                 )
             }
 
@@ -734,8 +759,9 @@ internal object RikkaUiParser {
                 children = coalesceNodes(items, isRoot = false),
                 origin = NodeOrigin.TAG,
                 svg = inSvg,
-                pos = start,
+                pos = sourceOffset + start,
                 closed = closed,
+                endExclusive = sourceOffset + pos,
             )
         }
 
@@ -830,6 +856,46 @@ internal object RikkaUiParser {
             null
         }
 
+        /**
+         * Detect a closed LaTeX math span (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) inside a
+         * quoted attribute value, stopping before an unescaped closing [quote] and preserving
+         * normal currency/template expressions (`"$50 and {name}"`, `"${a}/${b}"`).
+         */
+        private fun quotedMathEndAt(start: Int, quote: Char): Int? {
+            val close = when {
+                src.startsWith("\\(", start) -> "\\)"
+                src.startsWith("\\[", start) -> "\\]"
+                src[start] != '$' || (start > 0 && src[start - 1] == '\\') -> return null
+                src.startsWith("$$", start) -> "$$"
+                start + 1 >= end || src[start + 1].isWhitespace() || src[start + 1] == quote -> return null
+                else -> "$"
+            }
+            var i = start + close.length
+            while (i < end) {
+                val ch = src[i]
+                if (ch == quote) return null
+                if (ch == '\\') {
+                    if ((close == "\\)" || close == "\\]") && src.startsWith(close, i) && i + close.length <= end) {
+                        return if (src.substring(start + close.length, i).isNotBlank()) i + close.length else null
+                    }
+                    i += 2
+                    continue
+                }
+                if (src.startsWith(close, i) && i + close.length <= end) {
+                    if (close == "$") {
+                        val next = src.getOrNull(i + 1)
+                        if (src[i - 1].isWhitespace() || next?.isDigit() == true || next == '{') {
+                            return null
+                        }
+                    }
+                    return if (src.substring(start + close.length, i).isNotBlank()) i + close.length else null
+                }
+                if (close == "$" && ch == '\n') return null
+                i++
+            }
+            return null
+        }
+
         private fun parseQuoted(quote: Char): RikkaAttrValue? {
             val parts = mutableListOf<TemplatePart>()
             val sb = StringBuilder()
@@ -841,6 +907,24 @@ internal object RikkaUiParser {
                     if (parts.isEmpty()) return RikkaAttrValue.Static(decodeEntities(sb.toString()))
                     if (sb.isNotEmpty()) parts.add(TemplatePart.Lit(decodeEntities(sb.toString())))
                     return RikkaAttrValue.TemplateVal(parts)
+                }
+                if (ch == '$' || (ch == '\\' && i + 1 < end && (src[i + 1] == '(' || src[i + 1] == '['))) {
+                    val mathEnd = quotedMathEndAt(i, quote)
+                    if (mathEnd != null) {
+                        // Preserve TeX `{...}` and `\{` verbatim inside math delimiters; only unescape `\"`/`\'`.
+                        var k = i
+                        while (k < mathEnd) {
+                            if (src[k] == '\\' && k + 1 < mathEnd && src[k + 1] == quote) {
+                                sb.append(quote)
+                                k += 2
+                            } else {
+                                sb.append(src[k])
+                                k++
+                            }
+                        }
+                        i = mathEnd
+                        continue
+                    }
                 }
                 if (ch == '\\' && i + 1 < end && (src[i + 1] == '{' || src[i + 1] == quote)) {
                     sb.append(src[i + 1])

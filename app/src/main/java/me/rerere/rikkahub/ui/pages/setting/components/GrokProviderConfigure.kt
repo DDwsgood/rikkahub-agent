@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting.components
 
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
@@ -54,7 +56,7 @@ import kotlin.math.roundToInt
 @Composable
 fun GrokProviderConfigure(
     provider: ProviderSetting.Grok,
-    onEdit: (ProviderSetting.Grok) -> Unit,
+    onMutate: ((ProviderSetting.Grok) -> ProviderSetting.Grok) -> Unit,
 ) {
     val repository = koinInject<GrokAccountRepository>()
     val oauthManager = koinInject<GrokOAuthManager>()
@@ -72,7 +74,12 @@ fun GrokProviderConfigure(
                 runCatching {
                     providerManager.getProviderByType(provider).listModels(provider)
                 }.onSuccess { models ->
-                    onEdit(provider.copy(models = mergeGrokModels(provider.models, models)))
+                    onMutate { latest ->
+                        latest.copy(models = mergeGrokModels(latest.models, models))
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    Log.w("GrokProviderConfigure", "Failed to load Grok models after sign-in", error)
                 }
                 toaster.show(
                     context.getString(R.string.grok_oauth_success),
@@ -178,7 +185,7 @@ fun GrokProviderConfigure(
             }
             Switch(
                 checked = provider.enabled,
-                onCheckedChange = { onEdit(provider.copy(enabled = it)) },
+                onCheckedChange = { enabled -> onMutate { it.copy(enabled = enabled) } },
                 enabled = provider.enabled || canEnable,
             )
         }
@@ -235,8 +242,8 @@ fun GrokProviderConfigure(
                     onDelete = {
                         scope.launch {
                             repository.delete(account.id)
-                            if (repository.accounts.value.isEmpty() && provider.enabled) {
-                                onEdit(provider.copy(enabled = false))
+                            if (repository.accounts.value.isEmpty()) {
+                                onMutate { latest -> if (latest.enabled) latest.copy(enabled = false) else latest }
                             }
                         }
                     },
@@ -246,20 +253,8 @@ fun GrokProviderConfigure(
     }
 }
 
-internal fun mergeGrokModels(existing: List<Model>, refreshed: List<Model>): List<Model> {
-    val refreshedByModelId = refreshed.associateBy(Model::modelId)
-    val merged = existing.map { model ->
-        refreshedByModelId[model.modelId]?.let { refreshedModel ->
-            model.copy(
-                inputModalities = refreshedModel.inputModalities,
-                outputModalities = refreshedModel.outputModalities,
-                abilities = refreshedModel.abilities,
-            )
-        } ?: model
-    }
-    val existingModelIds = existing.mapTo(mutableSetOf(), Model::modelId)
-    return merged + refreshed.filterNot { it.modelId in existingModelIds }
-}
+internal fun mergeGrokModels(existing: List<Model>, refreshed: List<Model>): List<Model> =
+    mergeCodexModels(existing, refreshed)
 
 @Composable
 private fun GrokAccountCard(

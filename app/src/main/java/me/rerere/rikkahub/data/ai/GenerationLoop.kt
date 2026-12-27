@@ -1261,6 +1261,10 @@ class GenerationLoop(
             stepIndex += 1
             reportProgress()
         }
+        // Turn-scoped identifier shared across retries and tool-calling continuations within
+        // this single turn (used by Codex for `x-codex-turn-state` sticky routing, which must
+        // stay constant within a turn and reset on the next user turn).
+        val turnId = Uuid.random().toString()
         while (hasToolStepBudgetRemaining(stepIndex, effectiveMaxSteps)) {
             val repairedMessages = repairDuplicateToolCallIds(messages)
             if (repairedMessages !== messages) {
@@ -1480,6 +1484,7 @@ class GenerationLoop(
                                 processingStatus = processingStatus,
                                 conversationSystemPrompt = conversationSystemPrompt,
                                 conversationId = conversationId,
+                                turnId = turnId,
                                 conversationModeInjectionIds = conversationModeInjectionIds,
                                 conversationLorebookIds = conversationLorebookIds,
                                 workspaceCwd = workspaceCwd,
@@ -2149,6 +2154,7 @@ class GenerationLoop(
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
         conversationSystemPrompt: String? = null,
         conversationId: Uuid? = null,
+        turnId: String? = null,
         conversationModeInjectionIds: Set<Uuid> = emptySet(),
         conversationLorebookIds: Set<Uuid> = emptySet(),
         workspaceCwd: String? = null,
@@ -2318,6 +2324,7 @@ class GenerationLoop(
                 addAll(model.customBodies)
             },
             sessionId = conversationId?.toString(),
+            turnId = turnId,
         )
         try {
             if (stream) {

@@ -52,6 +52,9 @@ fun createConversationTools(
     currentConversationId: Uuid? = null,
     excludedConversationIdsProvider: (suspend () -> Set<Uuid>)? = null,
     includeCrossConversationTools: Boolean = true,
+    parentConversationId: Uuid? = null,
+    allowedCrossConversationIds: Set<Uuid> = emptySet(),
+    conversationLoader: (suspend (Uuid) -> Conversation?)? = null,
 ): List<Tool> = buildList {
     if (includeCrossConversationTools) {
         add(
@@ -151,6 +154,9 @@ fun createConversationTools(
             currentConversationId = currentConversationId,
             excludedConversationIdsProvider = excludedConversationIdsProvider,
             allowOtherConversations = includeCrossConversationTools,
+            parentConversationId = parentConversationId,
+            allowedCrossConversationIds = allowedCrossConversationIds,
+            conversationLoader = conversationLoader,
         )
     )
 }
@@ -160,19 +166,26 @@ fun createConversationTools(
  * 1. Recalling the exact original unmodified tool output or message pruned by MicroCompact
  *    (`record_id = "mc:<nodeId>:<toolCallId>"` or `<nodeId>`).
  * 2. Inspecting original messages compressed prior to full context compaction
- *    (`mode = "compacted"`, `before_node_id`, optional `query`, `offset`, `limit`).
+ *    (`mode = "compacted"`, `before_node_id`, optional `query`, `offset`, `limit`)
+ *    or recent messages (`mode = "recent"`), including read-only parent conversation lookup
+ *    via `conversation_id = "parent"` inside delegated Task Sessions.
  */
 fun createConversationHistoryTool(
     conversationRepo: ConversationRepository,
     currentConversationId: Uuid? = null,
     excludedConversationIdsProvider: (suspend () -> Set<Uuid>)? = null,
     allowOtherConversations: Boolean = true,
+    parentConversationId: Uuid? = null,
+    allowedCrossConversationIds: Set<Uuid> = emptySet(),
+    conversationLoader: (suspend (Uuid) -> Conversation?)? = null,
 ): Tool = createConversationHistoryToolWithLoader(
-    loadConversation = { id -> conversationRepo.getConversationById(id) },
+    loadConversation = conversationLoader ?: { id -> conversationRepo.getConversationById(id) },
     loadCompaction = { id -> conversationRepo.getCompaction(id) },
     currentConversationId = currentConversationId,
     excludedConversationIdsProvider = excludedConversationIdsProvider,
     allowOtherConversations = allowOtherConversations,
+    parentConversationId = parentConversationId,
+    allowedCrossConversationIds = allowedCrossConversationIds,
 )
 
 internal fun createConversationHistoryToolWithLoader(
@@ -181,13 +194,16 @@ internal fun createConversationHistoryToolWithLoader(
     currentConversationId: Uuid? = null,
     excludedConversationIdsProvider: (suspend () -> Set<Uuid>)? = null,
     allowOtherConversations: Boolean = true,
+    parentConversationId: Uuid? = null,
+    allowedCrossConversationIds: Set<Uuid> = emptySet(),
 ): Tool = Tool(
     name = "conversation_history",
     description = """
         Read original, unmodified conversation records directly from the database.
-        Use this ONE unified tool for BOTH:
+        Use this ONE unified tool for:
         1) MicroCompact recall: pass `record_id` (e.g. `mc:<nodeId>:<toolCallId>` shown in a `[MicroCompacted ...]` stub, a message node UUID, or any node id shown in a `<context_archive>` log) to retrieve the exact original tool output or message before pruning, with optional `offset_chars` and `max_chars`.
-        2) Pre-compaction history: pass `mode="compacted"` (with optional `before_node_id`, `query`, `offset`, `limit`) to inspect original messages stored before a full context compaction summary.
+        2) Pre-compaction or recent history: pass `mode="compacted"` (with optional `before_node_id`, `query`, `offset`, `limit`) or `mode="recent"` to inspect conversation turns.
+        3) Inside a delegated task session, pass `conversation_id="parent"` with `mode="recent"` (or `mode="compacted"`) to inspect the Main Bot's parent conversation context when earlier turns or details may be missing.
     """.trimIndent(),
     parameters = {
         InputSchema.Obj(
@@ -212,7 +228,7 @@ internal fun createConversationHistoryToolWithLoader(
                 })
                 put("conversation_id", buildJsonObject {
                     put("type", "string")
-                    put("description", "Optional conversation UUID (defaults to current conversation).")
+                    put("description", "Optional conversation UUID or \"parent\" (for a task worker to read the Main Bot's parent conversation; defaults to current conversation).")
                 })
                 put("before_node_id", buildJsonObject {
                     put("type", "string")
@@ -248,16 +264,25 @@ internal fun createConversationHistoryToolWithLoader(
             ?: if (recordId != null) "record" else "compacted"
         val requestedConvIdStr = obj["conversation_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val targetConvId = if (requestedConvIdStr != null) {
-            runCatching { Uuid.parse(requestedConvIdStr) }.getOrNull()
-                ?: return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"invalid_conversation_id"}"""))
+            if (requestedConvIdStr.equals("parent", ignoreCase = true)) {
+                parentConversationId
+                    ?: return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"parent_conversation_unavailable"}"""))
+            } else {
+                runCatching { Uuid.parse(requestedConvIdStr) }.getOrNull()
+                    ?: return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"invalid_conversation_id"}"""))
+            }
         } else {
             currentConversationId
                 ?: return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"conversation_id_required"}"""))
         }
 
         // Strict scratchpad isolation: a cross-conversation call can never read an excluded scratchpad,
-        // and a scratchpad session cannot read any conversation other than itself.
-        if (!allowOtherConversations && currentConversationId != null && targetConvId != currentConversationId) {
+        // and a restricted session can read only itself plus explicitly allowlisted parent conversations.
+        val isAllowlistedCrossConv = targetConvId in allowedCrossConversationIds ||
+            (parentConversationId != null && targetConvId == parentConversationId)
+        if (!allowOtherConversations && !isAllowlistedCrossConv &&
+            currentConversationId != null && targetConvId != currentConversationId
+        ) {
             return@Tool listOf(UIMessagePart.Text("""{"status":"error","error":"access_denied_cross_conversation"}"""))
         }
         val excluded = excludedConversationIdsProvider?.invoke().orEmpty()
@@ -407,6 +432,7 @@ internal fun createConversationHistoryToolWithLoader(
                 add(buildJsonObject {
                     put("node_id", node.id.toString())
                     put("role", msg.role.name.lowercase())
+                    put("created_at", msg.createdAt.toString())
                     put("content", clipped)
                 })
             }

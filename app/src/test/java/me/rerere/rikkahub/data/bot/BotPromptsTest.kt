@@ -27,6 +27,8 @@ class BotPromptsTest {
         assertTrue(base1.contains("<artifact id=\"art_xxx\" />"))
         assertTrue(base1.contains("You own all visual & interactive `rikka-ui` presentation"))
         assertTrue(base1.contains("expose_to_parent"))
+        assertFalse(base1.contains("title is forwarded", ignoreCase = true))
+        assertFalse(base1.contains("title will be passed", ignoreCase = true))
         assertFalse(base1.contains("minimum", ignoreCase = true))
         assertFalse(base1.contains("browser_interact` (stateful WebView, high-risk)"))
         assertFalse(base1.contains("Worker baseline with NO packs"))
@@ -104,6 +106,8 @@ class BotPromptsTest {
                 assertTrue(prompt.contains("<user_request_verbatim>"))
                 assertTrue(prompt.contains("/tmp"))
                 assertTrue(prompt.contains("workspace_scratch_shell"))
+                assertTrue(prompt.contains("python3"))
+                assertTrue(prompt.contains("expose_to_parent=true"))
                 assertTrue(prompt.contains("final direct assistant reply IS your task summary"))
                 assertFalse(prompt.contains("rikka-ui", ignoreCase = true))
                 assertFalse(prompt.contains("rikka_ui", ignoreCase = true))
@@ -122,11 +126,15 @@ class BotPromptsTest {
             workspaceCwd = "/workspace/bench",
             userContextVerbatim = "Check /sdcard/book.epub and summarize chapter 1",
             sdcardAccessMode = "read_only",
+            taskTitle = "Summarize EPUB Chapter 1",
+            continuousSessionNotice = "Call conversation_history(conversation_id=\"parent\") if context is incomplete.",
         )
+        assertTrue(withVerbatim.contains("<task_title>\nSummarize EPUB Chapter 1\n</task_title>"))
         assertTrue(withVerbatim.contains("<user_request_verbatim>\nCheck /sdcard/book.epub and summarize chapter 1\n</user_request_verbatim>"))
         assertTrue(withVerbatim.contains("<scope_note>\nHandle only Part A\n</scope_note>"))
         assertFalse(withVerbatim.contains("<task_brief>"))
         assertTrue(withVerbatim.contains("<context_slice>\nUser targets Android API 26+.\n</context_slice>"))
+        assertTrue(withVerbatim.contains("<context_notice>\nCall conversation_history(conversation_id=\"parent\") if context is incomplete.\n</context_notice>"))
         assertTrue(withVerbatim.contains("granted_packs: workspace, phone_daily"))
         assertTrue(withVerbatim.contains("workspace_cwd: /workspace/bench"))
         assertTrue(withVerbatim.contains("sdcard_access: read_only"))
@@ -141,7 +149,9 @@ class BotPromptsTest {
             workspaceCwd = null,
             sdcardAccessMode = "read_only",
         )
+        assertFalse(cronBriefOnly.contains("<task_title>"))
         assertFalse(cronBriefOnly.contains("<user_request_verbatim>"))
+        assertFalse(cronBriefOnly.contains("<context_notice>"))
         assertTrue(cronBriefOnly.contains("<task_brief>\nFetch weather summary\n</task_brief>"))
         assertFalse(cronBriefOnly.contains("<context_slice>"))
         assertTrue(cronBriefOnly.contains("granted_packs: none"))

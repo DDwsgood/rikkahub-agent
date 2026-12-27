@@ -10,10 +10,38 @@ import androidx.compose.runtime.mutableStateMapOf
  * `<Button>`, `<Stepper>`, `<Toggle>`, or clickable `<card>`/`<svg>` recompose only the affected
  * subtrees at 0ms.
  */
+internal enum class RikkaHandlerOrigin {
+    USER_BUTTON,
+    USER_GESTURE,
+    TIMER_SYSTEM,
+}
+
+internal data class RikkaQueryDecl(
+    val artifactId: String,
+    val format: String?,
+    val into: String,
+    val defaultValue: Any?,
+)
+
+internal data class RikkaTimerDecl(
+    val id: String,
+    val intervalAttr: RikkaAttrValue?,
+    val runningAttr: RikkaAttrValue?,
+    val maxTicksAttr: RikkaAttrValue?,
+    val onTickExpr: RikkaExpr,
+)
+
 internal class RikkaUiSurface(
     private val onToast: (String) -> Unit = {},
     private val onCopy: (String) -> Unit = {},
     private val onOpenUrl: (String) -> Unit = {},
+    private val onReply: (text: String, immediate: Boolean) -> Unit = { _, _ -> },
+    private val onIntent: (RikkaUiIntentSpec) -> Unit = {},
+    private val onExportCard: (mode: String, payload: Any?) -> Unit = { _, _ -> },
+    private val onLoadPersisted: (persistKey: String) -> Map<String, Any?>? = { null },
+    private val onSavePersisted: (persistKey: String, values: Map<String, Any?>) -> Unit = { _, _ -> },
+    private val onSnapshotChanged: (Map<String, Any?>) -> Unit = {},
+    initialSnapshot: Map<String, Any?>? = null,
 ) {
     private val state = mutableStateMapOf<String, Any?>()
     private val defaults = LinkedHashMap<String, Any?>()
@@ -21,6 +49,20 @@ internal class RikkaUiSurface(
     private var templates = LinkedHashMap<String, RikkaNode.ElementNode>()
     private val computing = HashSet<String>()
     private var streaming = false
+    private var currentOrigin: RikkaHandlerOrigin = RikkaHandlerOrigin.USER_GESTURE
+    private var currentCardExport: (() -> Unit)? = null
+    private val persistedScopes = LinkedHashMap<String, MutableSet<String>>()
+    private val loadedPersistKeys = HashSet<String>()
+    private val initialMemorySnapshot: Map<String, Any?> = initialSnapshot.orEmpty()
+    private var appliedMemorySnapshot = false
+
+    var queries: List<RikkaQueryDecl> = emptyList()
+        private set
+    var timers: List<RikkaTimerDecl> = emptyList()
+        private set
+    var primaryPersistKey: String? = null
+        private set
+
     val version = mutableIntStateOf(0)
     val rootScope = RikkaUiExpr.RikkaScope()
     private val builtins = RikkaUiExpr.createBuiltins()
@@ -35,11 +77,40 @@ internal class RikkaUiSurface(
             null
         },
         "copy" to RikkaUiExpr.SafeCallable { args ->
+            if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) return@SafeCallable null
             args.firstOrNull()?.toString()?.let(onCopy)
             null
         },
         "open" to RikkaUiExpr.SafeCallable { args ->
+            if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) return@SafeCallable null
             args.firstOrNull()?.toString()?.let(onOpenUrl)
+            null
+        },
+        "reply" to RikkaUiExpr.SafeCallable { args ->
+            // Timers/non-user callbacks may never inject or send chat replies.
+            if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) return@SafeCallable null
+            val text = args.getOrNull(0)?.toString()?.trim().orEmpty()
+            if (text.isEmpty()) return@SafeCallable null
+            val opts = args.getOrNull(1) as? Map<*, *>
+            val wantsImmediate = RikkaUiExpr.isTruthy(opts?.get("immediate"))
+            // `immediate: true` is strictly gated to an explicit user `<Button>` click gesture.
+            val allowImmediate = wantsImmediate && currentOrigin == RikkaHandlerOrigin.USER_BUTTON
+            onReply(text, allowImmediate)
+            null
+        },
+        "intent" to RikkaUiExpr.SafeCallable { args ->
+            if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) return@SafeCallable null
+            val kind = args.getOrNull(0)?.toString()
+            val payload = args.getOrNull(1) as? Map<*, *>
+            val spec = RikkaUiIntentSpec.parse(kind, payload) ?: return@SafeCallable null
+            onIntent(spec)
+            null
+        },
+        "exportCard" to RikkaUiExpr.SafeCallable { args ->
+            if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) return@SafeCallable null
+            val mode = args.getOrNull(0)?.toString()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "png"
+            if (mode == "png" && currentCardExport != null) currentCardExport?.invoke()
+            else onExportCard(mode, args.getOrNull(1))
             null
         },
     )
@@ -58,7 +129,12 @@ internal class RikkaUiSurface(
 
         override fun isComputed(name: String): Boolean = derived.containsKey(name)
         override val functions: Map<String, Any?> = builtins
-        override val actions: Map<String, RikkaUiExpr.SafeCallable> = actionBuiltins
+        override val actions: Map<String, RikkaUiExpr.SafeCallable>
+            get() = if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) timerActions else actionBuiltins
+    }
+
+    private val timerActions = actionBuiltins.mapValues { (name, action) ->
+        if (name == "reset") action else RikkaUiExpr.SafeCallable { null }
     }
 
     fun get(name: String): Any? = host.lookup(name).second
@@ -68,23 +144,52 @@ internal class RikkaUiSurface(
         if (state.containsKey(name) && state[name] == value) return
         state[name] = value
         version.intValue++
+        notifyStateChanged(setOf(name))
     }
 
     fun reset(vararg names: String) {
         val targets = if (names.isEmpty()) defaults.keys.toList() else names.toList()
-        var changed = false
+        val changedNames = mutableSetOf<String>()
         for (n in targets) {
             if (defaults.containsKey(n)) {
                 state[n] = defaults[n]
-                changed = true
+                changedNames.add(n)
             }
         }
-        if (changed) version.intValue++
+        if (changedNames.isNotEmpty()) {
+            version.intValue++
+            notifyStateChanged(changedNames)
+        }
+    }
+
+    private fun notifyStateChanged(changedNames: Set<String>) {
+        val snap = state.toMap()
+        onSnapshotChanged(snap)
+        for ((pKey, varNames) in persistedScopes) {
+            if (changedNames.any { it in varNames }) {
+                val subset = LinkedHashMap<String, Any?>()
+                for (v in varNames) {
+                    if (state.containsKey(v)) subset[v] = state[v]
+                }
+                onSavePersisted(pKey, subset)
+            }
+        }
     }
 
     fun getTemplate(name: String): RikkaNode.ElementNode? = templates[name]
 
     fun snapshot(): Map<String, Any?> = state.toMap()
+
+    val persistKeys: List<String> get() = persistedScopes.keys.toList()
+
+    fun restorePersisted(key: String, values: Map<String, Any?>) {
+        for (name in persistedScopes[key].orEmpty()) {
+            if (name in values && state[name] != values[name]) {
+                state[name] = values[name]
+                version.intValue++
+            }
+        }
+    }
 
     private fun computeDerived(name: String, expr: RikkaExpr): Any? {
         if (!computing.add(name)) return null
@@ -98,13 +203,16 @@ internal class RikkaUiSurface(
     }
 
     /**
-     * Reads `<state>`, `<derive>`, and `<define>` declarations from [doc].
+     * Reads `<state>`, `<derive>`, `<define>`, `<query>`, and `<timer>` declarations from [doc].
      * Safe to invoke repeatedly during streaming: existing user-modified state is never overwritten.
      */
     fun update(doc: RikkaDoc) {
         streaming = doc.streaming
         val nextDerived = LinkedHashMap<String, RikkaExpr>()
         val nextTemplates = LinkedHashMap<String, RikkaNode.ElementNode>()
+        val nextQueries = mutableListOf<RikkaQueryDecl>()
+        val nextTimers = mutableListOf<RikkaTimerDecl>()
+        var timerCounter = 0
 
         fun visit(nodes: List<RikkaNode>) {
             for (node in nodes) {
@@ -116,13 +224,37 @@ internal class RikkaUiSurface(
                             continue
                         }
                         when (node.name) {
-                            "state" -> node.attrs.forEach { attr ->
-                                if (attr.name == "persist" || attr.name == "...") return@forEach
-                                if (!defaults.containsKey(attr.name)) {
-                                    val initVal = evalAttr(attr.value, rootScope)
-                                    defaults[attr.name] = initVal
-                                    if (!state.containsKey(attr.name)) {
-                                        state[attr.name] = initVal
+                            "state" -> {
+                                val rawPersist = evalAttr(
+                                    node.attrs.firstOrNull { it.name == "persist" }?.value,
+                                    rootScope,
+                                )?.toString()
+                                val persistKey = RikkaUiDataBridge.sanitizePersistKey(rawPersist)
+                                if (persistKey != null && primaryPersistKey == null) {
+                                    primaryPersistKey = persistKey
+                                }
+                                val persistedMap = if (persistKey != null && loadedPersistKeys.add(persistKey)) {
+                                    onLoadPersisted(persistKey).orEmpty()
+                                } else null
+                                val scopeVars = persistKey?.let {
+                                    persistedScopes.getOrPut(it) { linkedSetOf() }
+                                }
+                                node.attrs.forEach { attr ->
+                                    if (attr.name == "persist" || attr.name == "...") return@forEach
+                                    scopeVars?.add(attr.name)
+                                    if (!defaults.containsKey(attr.name)) {
+                                        val initVal = evalAttr(attr.value, rootScope)
+                                        defaults[attr.name] = initVal
+                                        if (!state.containsKey(attr.name)) {
+                                            val restored = when {
+                                                persistedMap != null && persistedMap.containsKey(attr.name) -> persistedMap[attr.name]
+                                                !appliedMemorySnapshot && initialMemorySnapshot.containsKey(attr.name) -> initialMemorySnapshot[attr.name]
+                                                else -> initVal
+                                            }
+                                            state[attr.name] = restored
+                                        }
+                                    } else if (persistedMap != null && persistedMap.containsKey(attr.name)) {
+                                        state[attr.name] = persistedMap[attr.name]
                                     }
                                 }
                             }
@@ -136,6 +268,38 @@ internal class RikkaUiSurface(
                                 val n = (node.attrs.firstOrNull { it.name == "name" }?.value as? RikkaAttrValue.Static)?.value?.toString()
                                 if (!n.isNullOrBlank() && node.closed) nextTemplates[n] = node
                             }
+                            "query" -> {
+                                val artId = evalAttr(node.attrs.firstOrNull { it.name == "artifact" }?.value, rootScope)?.toString()?.trim().orEmpty()
+                                val into = evalAttr(node.attrs.firstOrNull { it.name == "into" }?.value, rootScope)?.toString()?.trim().orEmpty()
+                                val format = evalAttr(node.attrs.firstOrNull { it.name == "format" }?.value, rootScope)?.toString()?.trim()
+                                val defVal = node.attrs.firstOrNull { it.name == "default" }?.let { evalAttr(it.value, rootScope) }
+                                    ?: emptyList<Any?>()
+                                if (artId.isNotEmpty() && into.isNotEmpty()) {
+                                    nextQueries.add(RikkaQueryDecl(artId, format, into, defVal))
+                                    if (!defaults.containsKey(into)) {
+                                        defaults[into] = defVal
+                                    }
+                                    if (!state.containsKey(into)) {
+                                        state[into] = defVal
+                                    }
+                                }
+                            }
+                            "timer" -> {
+                                val onTick = (node.attrs.firstOrNull { it.name == "on:tick" || it.name == "onTick" }?.value as? RikkaAttrValue.ExprVal)?.expr
+                                if (onTick != null) {
+                                    val id = evalAttr(node.attrs.firstOrNull { it.name == "id" }?.value, rootScope)?.toString()
+                                        ?.takeIf { it.isNotBlank() } ?: "timer_${timerCounter++}"
+                                    nextTimers.add(
+                                        RikkaTimerDecl(
+                                            id = id,
+                                            intervalAttr = node.attrs.firstOrNull { it.name == "interval" }?.value,
+                                            runningAttr = node.attrs.firstOrNull { it.name == "running" }?.value,
+                                            maxTicksAttr = node.attrs.firstOrNull { it.name == "maxTicks" }?.value,
+                                            onTickExpr = onTick,
+                                        )
+                                    )
+                                }
+                            }
                             else -> visit(node.children)
                         }
                     }
@@ -144,8 +308,11 @@ internal class RikkaUiSurface(
             }
         }
         visit(doc.children)
+        appliedMemorySnapshot = true
         derived = nextDerived
         templates = nextTemplates
+        queries = nextQueries
+        timers = nextTimers
     }
 
     fun evalExpr(expr: RikkaExpr, scope: RikkaUiExpr.RikkaScope = rootScope): Any? = try {
@@ -166,7 +333,17 @@ internal class RikkaUiSurface(
         }
     }
 
-    fun runHandler(expr: RikkaExpr, scope: RikkaUiExpr.RikkaScope = rootScope, eventValue: Any? = null) {
+    fun runHandler(
+        expr: RikkaExpr,
+        scope: RikkaUiExpr.RikkaScope = rootScope,
+        eventValue: Any? = null,
+        origin: RikkaHandlerOrigin = RikkaHandlerOrigin.USER_GESTURE,
+        exportPng: (() -> Unit)? = null,
+    ) {
+        val prevOrigin = currentOrigin
+        val previousExport = currentCardExport
+        currentCardExport = exportPng
+        currentOrigin = origin
         try {
             if (expr is RikkaExpr.Arrow) {
                 val fn = RikkaUiExpr.runAction(expr, scope, host) as? RikkaUiExpr.SafeCallable
@@ -179,6 +356,9 @@ internal class RikkaUiSurface(
             }
         } catch (_: Throwable) {
             // Isolate action errors gracefully so UI never crashes
+        } finally {
+            currentOrigin = prevOrigin
+            currentCardExport = previousExport
         }
     }
 

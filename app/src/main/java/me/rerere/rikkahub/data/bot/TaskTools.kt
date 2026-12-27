@@ -171,8 +171,15 @@ fun taskWorkerLifecycleTools(
     taskArtifactRepo: TaskArtifactRepository,
     taskConversationId: Uuid,
     taskWorkspaceId: Uuid? = null,
+    scratchTmpExporter: (suspend (rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
 ): List<Tool> = listOf(
-    taskRegisterArtifactTool(engine, taskArtifactRepo, taskConversationId, taskWorkspaceId),
+    taskRegisterArtifactTool(
+        engine = engine,
+        taskArtifactRepo = taskArtifactRepo,
+        taskConversationId = taskConversationId,
+        taskWorkspaceId = taskWorkspaceId,
+        scratchTmpExporter = scratchTmpExporter,
+    ),
     taskFailTool(engine, taskConversationId),
     taskAskClarificationTool(engine, taskConversationId),
     taskRequestCapabilityTool(engine, taskConversationId),
@@ -277,6 +284,15 @@ fun taskDispatchTool(
                         put("type", "string")
                         put("description", "Optional recalled memory or earlier pruned facts not present in recent user turns.")
                     })
+                    put("context_turns", buildJsonObject {
+                        put("type", "integer")
+                        put(
+                            "description",
+                            "Optional number of recent user conversation turns to forward verbatim into " +
+                                "<user_request_verbatim> (default 1: only the current user message; range 1..${TaskSessionEngine.MAX_CONTEXT_TURNS}). " +
+                                "Increase only when the task directly depends on immediately preceding turns.",
+                        )
+                    })
                 },
                 required = listOf("title"),
             )
@@ -316,6 +332,10 @@ fun taskDispatchTool(
                 ?.let(ModelTier::fromWire)
             val (activeTgChatId, activeTgReplyToId) = turnRoutingProvider()
 
+            val contextTurns = obj["context_turns"]?.jsonPrimitive?.intOrNull
+                ?.coerceIn(1, TaskSessionEngine.MAX_CONTEXT_TURNS)
+                ?: TaskSessionEngine.DEFAULT_CONTEXT_TURNS
+
             val request = TaskDispatchRequest(
                 title = rawTitle,
                 task = rawTask,
@@ -326,6 +346,7 @@ fun taskDispatchTool(
                 presentationMode = TaskPresentationMode.INTERNAL_REPORT,
                 workspaceCwd = obj["workspace_cwd"]?.jsonPrimitive?.contentOrNull,
                 contextSlice = obj["context_slice"]?.jsonPrimitive?.contentOrNull,
+                contextTurns = contextTurns,
                 targetTelegramChatId = activeTgChatId,
                 replyToTelegramMessageId = activeTgReplyToId,
             )
@@ -998,18 +1019,21 @@ fun taskRegisterArtifactTool(
     appCacheDirOverride: java.io.File? = null,
     primaryStorageRootOverride: java.io.File? = null,
     rootfsExporter: (suspend (workspaceId: String, rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
+    scratchTmpExporter: (suspend (rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
     globalPacksProvider: (() -> Set<CapabilityPack>)? = null,
 ): Tool = Tool(
     name = "task_register_artifact",
-    description = "Register a deliverable artifact (file, image, video, url, or text) so the user can access it " +
-        "via <artifact id=\"...\" /> and optionally expose readable text contents directly to the Main Bot in your " +
-        "task report. Classify report-style Markdown documents (research reports, analyses, summaries, proposals, " +
-        "briefings, notes) as `type = \"text\"` (with `mime_type = \"text/markdown\"`, passing inline `content` or " +
+    description = "Register a deliverable or factual-evidence artifact (file, image, video, url, or text) so the user " +
+        "can access deliverables via <artifact id=\"...\" /> and the Main Bot can directly verify readable factual " +
+        "evidence in your task report. Proactively register key evidence (source excerpts/URLs, structured tables, " +
+        "parsed text extracts, command/test verification logs) with `expose_to_parent = true` on non-trivial tasks. " +
+        "Classify report-style Markdown documents (research reports, analyses, summaries, proposals, briefings, notes, " +
+        "evidence logs) as `type = \"text\"` (with `mime_type = \"text/markdown\"`, passing inline `content` or " +
         "a `/tmp/*.md` path) — NEVER as `type = \"file\"`. Reserve `type = \"file\"` for source code, HTML pages, " +
         "data exports (CSV/JSON/XLSX), binary deliverables (PDF/DOCX/archives), or persistent workspace files. " +
-        "Store temporary reports or converted text dumps in `/tmp`. Set `expose_to_parent = true` ONLY for " +
-        "directly readable text artifacts; NEVER set it on binary files (convert binary data such as Excel/PDF to " +
-        "readable text in `/tmp` using tools like openpyxl/python3 first).",
+        "Files written under `/tmp` work in both `workspace_shell` and `workspace_scratch_shell`. " +
+        "NEVER set `expose_to_parent = true` on binary files (convert binary data such as Excel/PDF to readable text " +
+        "in `/tmp` using tools like openpyxl/python3 first).",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -1054,9 +1078,10 @@ fun taskRegisterArtifactTool(
                     put(
                         "description",
                         "When true, the artifact's readable text content is embedded directly into the task report " +
-                            "seen by the Main Bot (binary files are never exposed). Default false. Set true ONLY " +
-                            "when the Main Bot must read the artifact's text directly; for binary files (e.g. .xlsx, " +
-                            ".pdf), convert needed data to readable text in `/tmp` first.",
+                            "seen by the Main Bot (binary files are never exposed). Default false. Recommended `true` " +
+                            "for readable factual evidence, research notes, extracted tables, and verification outputs " +
+                            "that help the Main Bot verify claims directly; for binary files (e.g. .xlsx, .pdf), " +
+                            "convert needed data to readable text in `/tmp` first.",
                     )
                 })
                 put("id", buildJsonObject {
@@ -1117,6 +1142,7 @@ fun taskRegisterArtifactTool(
             appCacheDirOverride = appCacheDirOverride,
             primaryStorageRootOverride = primaryStorageRootOverride,
             rootfsExporter = rootfsExporter,
+            scratchTmpExporter = scratchTmpExporter,
         )
         if (staging.rejectedReasons.isNotEmpty() || staging.staged.isEmpty()) {
             return@Tool toolError(
@@ -1625,6 +1651,7 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
     primaryStorageRootOverride: java.io.File? = null,
     workspaceExporter: (suspend (workspaceId: String, relPath: String, out: java.io.OutputStream) -> Unit)? = null,
     rootfsExporter: (suspend (workspaceId: String, rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
+    scratchTmpExporter: (suspend (rootfsPath: String, out: java.io.OutputStream) -> Unit)? = null,
 ): ArtifactStagingResult {
     if (artifacts.isEmpty()) return ArtifactStagingResult(emptyList())
     val koin = runCatching { org.koin.java.KoinJavaComponent.getKoin() }.getOrNull()
@@ -1739,7 +1766,9 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                     continue
                 }
 
-                // Case 1: PRoot `/workspace/...` or `/tmp/...` path -> MUST have WORKSPACE pack + bound taskWorkspaceId.
+                // Case 1: PRoot `/workspace/...` requires WORKSPACE pack + bound taskWorkspaceId.
+                // `/tmp/...` works either with WORKSPACE pack (workspace rootfs `/tmp`) OR via the
+                // task's own isolated `workspace_scratch_shell` `/tmp` exporter.
                 val normalizedRootfs = runCatching {
                     me.rerere.rikkahub.data.files.WorkspacePublicExport.normalizeRootfsPath(rawPath)
                 }.getOrNull()
@@ -1752,14 +1781,19 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                         rejected += "${artifact.title}: app_files_dir_unavailable"
                         continue
                     }
-                    if (!hasWorkspaceAccess) {
+                    val useScratchTmp = isTmpRootfs && !hasWorkspaceAccess
+                    if (isWorkspaceRootfs && !hasWorkspaceAccess) {
+                        rejected += "${artifact.title}: workspace_pack_not_authorized"
+                        continue
+                    }
+                    if (useScratchTmp && scratchTmpExporter == null) {
                         rejected += "${artifact.title}: workspace_pack_not_authorized"
                         continue
                     }
                     val boundWsId = taskWorkspaceId?.toString()
                     val prefix = if (isWorkspaceRootfs) "/workspace" else "/tmp"
                     val relPath = normalizedRootfs.removePrefix(prefix).removePrefix("/")
-                    if (boundWsId.isNullOrBlank()) {
+                    if (!useScratchTmp && boundWsId.isNullOrBlank()) {
                         rejected += "${artifact.title}: task_has_no_bound_workspace"
                         continue
                     }
@@ -1777,10 +1811,11 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                     val exported = runCatching {
                         stagedFile.outputStream().use { out ->
                             when {
-                                rootfsExporter != null -> rootfsExporter(boundWsId, normalizedRootfs, out)
-                                isWorkspaceRootfs && workspaceExporter != null -> workspaceExporter(boundWsId, relPath, out)
+                                useScratchTmp -> scratchTmpExporter!!.invoke(normalizedRootfs, out)
+                                rootfsExporter != null -> rootfsExporter(boundWsId!!, normalizedRootfs, out)
+                                isWorkspaceRootfs && workspaceExporter != null -> workspaceExporter(boundWsId!!, relPath, out)
                                 workspaceRepo != null -> workspaceRepo.exportRootfsFile(
-                                    id = boundWsId,
+                                    id = boundWsId!!,
                                     path = normalizedRootfs,
                                     outputStream = out,
                                 )
@@ -1799,7 +1834,8 @@ internal suspend fun stageAndSanitizeArtifactsStrict(
                         )
                     } else {
                         runCatching { stagedFile.delete() }
-                        rejected += "${artifact.title}: workspace_export_failed($normalizedRootfs)"
+                        val errKey = if (useScratchTmp) "scratch_tmp_export_failed" else "workspace_export_failed"
+                        rejected += "${artifact.title}: $errKey($normalizedRootfs)"
                     }
                     continue
                 }

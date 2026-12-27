@@ -45,13 +45,17 @@ data class WorkspaceShellContext(
     val cwd: String,
     val filesDir: File,
     val linuxDir: File,
-    /** 宿主暂存目录 `<workspace>/tmp` (proot 的 PROOT_TMP_DIR); 客机 `/tmp` 绑定的是其下的 `guest/`。 */
+    /** 宿主暂存目录 `<workspace>/tmp` (proot 的 PROOT_TMP_DIR); 客机 `/tmp` 默认绑定其下的 `guest/`。 */
     val tempDir: File,
     val workingDir: File,
     val timeoutMillis: Long,
     val stdin: ByteArray? = null,
     val bindMounts: List<WorkspaceBindMount> = emptyList(),
     val shellCompatibilityMode: Boolean = false,
+    /** 为 false 时不挂载 `/workspace`，客机工作目录基准切到 `/tmp`。 */
+    val mountWorkspace: Boolean = true,
+    /** 可选覆盖客机 `/tmp` 的宿主机目录（用于按任务隔离的受限 Shell）。 */
+    val guestTempDirOverride: File? = null,
 )
 
 class HostShellRunner : WorkspaceShellRunner {

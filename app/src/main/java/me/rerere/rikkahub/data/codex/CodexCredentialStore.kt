@@ -13,13 +13,18 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal interface CodexStateStorage {
+    fun read(): CodexAccountState
+    fun write(state: CodexAccountState)
+}
+
 internal class CodexCredentialStore(
     context: Context,
     private val json: Json,
-) {
+) : CodexStateStorage {
     private val file = File(context.noBackupFilesDir, FILE_NAME)
 
-    fun read(): CodexAccountState {
+    override fun read(): CodexAccountState {
         if (!file.exists()) return CodexAccountState()
         return runCatching {
             val bytes = file.readBytes()
@@ -34,7 +39,7 @@ internal class CodexCredentialStore(
         }
     }
 
-    fun write(state: CodexAccountState) {
+    override fun write(state: CodexAccountState) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.doFinal(json.encodeToString(state).encodeToByteArray())

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting.components
 
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +33,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
@@ -52,7 +54,7 @@ import kotlin.math.roundToInt
 @Composable
 fun GeminiProviderConfigure(
     provider: ProviderSetting.GeminiOAuth,
-    onEdit: (ProviderSetting.GeminiOAuth) -> Unit,
+    onMutate: ((ProviderSetting.GeminiOAuth) -> ProviderSetting.GeminiOAuth) -> Unit,
 ) {
     val repository = koinInject<GeminiAccountRepository>()
     val oauthManager = koinInject<GeminiOAuthManager>()
@@ -70,7 +72,12 @@ fun GeminiProviderConfigure(
                 runCatching {
                     providerManager.getProviderByType(provider).listModels(provider)
                 }.onSuccess { models ->
-                    onEdit(provider.copy(models = mergeCodexModels(provider.models, models)))
+                    onMutate { latest ->
+                        latest.copy(models = mergeCodexModels(latest.models, models))
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    Log.w("GeminiProviderConfigure", "Failed to load Gemini models after sign-in", error)
                 }
                 toaster.show(
                     context.getString(R.string.gemini_oauth_success),
@@ -159,7 +166,7 @@ fun GeminiProviderConfigure(
             }
             Switch(
                 checked = provider.enabled,
-                onCheckedChange = { onEdit(provider.copy(enabled = it)) },
+                onCheckedChange = { enabled -> onMutate { it.copy(enabled = enabled) } },
                 enabled = provider.enabled || canEnable,
             )
         }
@@ -218,8 +225,8 @@ fun GeminiProviderConfigure(
                     onDelete = {
                         scope.launch {
                             repository.delete(account.id)
-                            if (repository.accounts.value.isEmpty() && provider.enabled) {
-                                onEdit(provider.copy(enabled = false))
+                            if (repository.accounts.value.isEmpty()) {
+                                onMutate { latest -> if (latest.enabled) latest.copy(enabled = false) else latest }
                             }
                         }
                     },

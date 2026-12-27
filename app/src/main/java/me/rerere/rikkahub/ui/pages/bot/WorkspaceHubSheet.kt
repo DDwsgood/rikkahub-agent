@@ -59,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -92,6 +93,8 @@ import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
+import me.rerere.rikkahub.ui.components.ui.PillSegmentItem
+import me.rerere.rikkahub.ui.components.ui.PillSegmentedControl
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceFileType
@@ -313,6 +316,13 @@ fun WorkspaceHubSheet(
         )
     }
 
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val adaptiveSheetFraction = when {
+        screenHeightDp < 640 -> 0.92f
+        screenHeightDp > 900 -> 0.78f
+        else -> 0.85f
+    }
+
     val isBusyInstalling = isInstallingCore || isInstallingToolchain
     ModalBottomSheet(
         onDismissRequest = {
@@ -327,7 +337,7 @@ fun WorkspaceHubSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.86f)
+                .fillMaxHeight(adaptiveSheetFraction)
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -366,23 +376,17 @@ fun WorkspaceHubSheet(
                 }
             }
 
-            // 3-Tab Segmented Switcher
+            // 3-Tab Unified Capsule Segmented Switcher
             val tabs = listOf(
-                stringResource(R.string.workspace_hub_tab_status),
-                stringResource(R.string.workspace_hub_tab_files),
-                stringResource(R.string.workspace_hub_tab_processes),
+                PillSegmentItem(stringResource(R.string.workspace_hub_tab_status)),
+                PillSegmentItem(stringResource(R.string.workspace_hub_tab_files)),
+                PillSegmentItem(stringResource(R.string.workspace_hub_tab_processes)),
             )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                tabs.forEachIndexed { index, label ->
-                    SegmentedButton(
-                        selected = selectedTab == index,
-                        onClick = { selectedTab = index },
-                        shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
-                    ) {
-                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
+            PillSegmentedControl(
+                items = tabs,
+                selectedIndex = selectedTab,
+                onSelect = { selectedTab = it },
+            )
 
             when (selectedTab) {
                 0 -> WorkspaceHubStatusTab(

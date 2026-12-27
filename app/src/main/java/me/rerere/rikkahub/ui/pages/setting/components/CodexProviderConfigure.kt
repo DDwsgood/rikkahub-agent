@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting.components
 
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,10 +33,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.refreshAdvertisedModels
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.codex.CodexAccount
 import me.rerere.rikkahub.data.codex.CodexAccountRepository
@@ -53,7 +57,7 @@ import kotlin.math.roundToInt
 @Composable
 fun CodexProviderConfigure(
     provider: ProviderSetting.Codex,
-    onEdit: (ProviderSetting.Codex) -> Unit,
+    onMutate: ((ProviderSetting.Codex) -> ProviderSetting.Codex) -> Unit,
 ) {
     val repository = koinInject<CodexAccountRepository>()
     val oauthManager = koinInject<CodexOAuthManager>()
@@ -71,7 +75,12 @@ fun CodexProviderConfigure(
                 runCatching {
                     providerManager.getProviderByType(provider).listModels(provider)
                 }.onSuccess { models ->
-                    onEdit(provider.copy(models = mergeCodexModels(provider.models, models)))
+                    onMutate { latest ->
+                        latest.copy(models = mergeCodexModels(latest.models, models))
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    Log.w("CodexProviderConfigure", "Failed to load Codex models after sign-in", error)
                 }
                 toaster.show(
                     context.getString(R.string.codex_oauth_success),
@@ -135,7 +144,7 @@ fun CodexProviderConfigure(
             }
             Switch(
                 checked = provider.enabled,
-                onCheckedChange = { onEdit(provider.copy(enabled = it)) },
+                onCheckedChange = { enabled -> onMutate { it.copy(enabled = enabled) } },
                 enabled = provider.enabled || canEnable,
             )
         }
@@ -153,6 +162,21 @@ fun CodexProviderConfigure(
                 onClick = {
                     scope.launch {
                         repository.refreshAll()
+                        runCatching {
+                            providerManager.getProviderByType(provider).listModels(provider)
+                        }.onSuccess { models ->
+                            onMutate { latest ->
+                                if (latest.models.isEmpty()) {
+                                    latest.copy(models = mergeCodexModels(latest.models, models))
+                                } else {
+                                    (latest.refreshAdvertisedModels(models) as? ProviderSetting.Codex)
+                                        ?: latest
+                                }
+                            }
+                        }.onFailure { error ->
+                            if (error is CancellationException) throw error
+                            Log.w("CodexProviderConfigure", "Failed to refresh Codex models", error)
+                        }
                     }
                 },
                 enabled = accounts.isNotEmpty(),
@@ -198,8 +222,8 @@ fun CodexProviderConfigure(
                     onDelete = {
                         scope.launch {
                             repository.delete(account.id)
-                            if (repository.accounts.value.isEmpty() && provider.enabled) {
-                                onEdit(provider.copy(enabled = false))
+                            if (repository.accounts.value.isEmpty()) {
+                                onMutate { latest -> if (latest.enabled) latest.copy(enabled = false) else latest }
                             }
                         }
                     },
@@ -212,11 +236,22 @@ fun CodexProviderConfigure(
 internal fun mergeCodexModels(existing: List<Model>, refreshed: List<Model>): List<Model> {
     val refreshedByModelId = refreshed.associateBy(Model::modelId)
     val merged = existing.map { model ->
+        if (model.providerOverwrite != null) return@map model
         refreshedByModelId[model.modelId]?.let { refreshedModel ->
+            val mergedReasoningLevels = when {
+                ModelAbility.REASONING !in refreshedModel.abilities -> emptyList()
+                refreshedModel.advertised != null -> refreshedModel.supportedReasoningLevels
+                refreshedModel.supportedReasoningLevels.isNotEmpty() -> refreshedModel.supportedReasoningLevels
+                else -> model.supportedReasoningLevels
+            }
             model.copy(
                 inputModalities = refreshedModel.inputModalities,
                 outputModalities = refreshedModel.outputModalities,
                 abilities = refreshedModel.abilities,
+                contextLength = refreshedModel.contextLength ?: model.contextLength,
+                supportedReasoningLevels = mergedReasoningLevels,
+                advertised = refreshedModel.advertised ?: model.advertised,
+                capabilityScope = refreshedModel.capabilityScope ?: model.capabilityScope,
             )
         } ?: model
     }

@@ -95,10 +95,18 @@ fun Request.Builder.configureReferHeaders(url: String): Request.Builder {
 }
 
 fun Request.Builder.configureSessionHeaders(url: String, sessionId: String?): Request.Builder = apply {
-    if (sessionId != null) {
-        header("X-Session-ID", sessionId)
-        if (url.toHttpUrl().host == "opencode.ai") {
-            header("x-opencode-session", sessionId)
+    val normalizedSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() } ?: return@apply
+    val host = url.toHttpUrl().host
+    if (host == "chatgpt.com") {
+        // ChatGPT's Codex Responses backend derives KV-cache affinity from `session-id`
+        // (paired with `thread-id` and `x-client-request-id`, matching codex-rs).
+        header("session-id", normalizedSessionId)
+        header("thread-id", normalizedSessionId)
+        header("x-client-request-id", normalizedSessionId)
+    } else {
+        header("X-Session-ID", normalizedSessionId)
+        if (host == "opencode.ai") {
+            header("x-opencode-session", normalizedSessionId)
         }
     }
 }

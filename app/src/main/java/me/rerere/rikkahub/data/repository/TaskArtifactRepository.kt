@@ -7,10 +7,13 @@ import kotlinx.coroutines.withContext
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.TaskArtifact
+import me.rerere.rikkahub.data.bot.isExposedReadableArtifact
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.files.decodeBoundedUtf8
+import me.rerere.rikkahub.data.files.readBoundedBytes
 import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.File
 import kotlin.uuid.Uuid
@@ -41,6 +44,34 @@ class TaskArtifactRepository(
 
     suspend fun getById(id: String): TaskArtifact? =
         dao.getById(id)?.toModel()
+
+    /** A parent receives only the text explicitly staged for it, never the original file. */
+    suspend fun getForWidget(id: String, viewer: Uuid, sessions: TaskSessionRepository): TaskArtifact? {
+        val artifact = getById(id) ?: return null
+        if (artifact.taskConversationId == viewer) return artifact
+        if (!isExposedReadableArtifact(artifact)) return null
+        if (sessions.getById(artifact.taskConversationId)?.parentConversationId != viewer) return null
+        return artifact.copy(uriOrPath = null)
+    }
+
+    /** Never resolve a widget's path against a default workspace or an arbitrary content URI. */
+    internal suspend fun readWidgetText(id: String, viewer: Uuid, sessions: TaskSessionRepository): Pair<String?, String?> {
+        val artifact = getForWidget(id, viewer, sessions) ?: return null to null
+        val hint = artifact.mimeType ?: artifact.uriOrPath
+        artifact.content?.takeIf { it.isNotBlank() }?.let { return it to hint }
+        val root = managedArtifactsRoot ?: return null to hint
+        val path = artifact.uriOrPath?.let { File(it).toPath().normalize() } ?: return null to hint
+        val taskDir = root.toPath().resolve(viewer.toString()).normalize()
+        if (!path.startsWith(taskDir) || path == taskDir) return null to hint
+        return withContext(Dispatchers.IO) {
+            val relative = root.toPath().relativize(path).toString()
+            val (bytes, truncated) = WorkspaceSafeFiles.openInputStreamNoFollow(root, relative).use {
+                readBoundedBytes(it, 512 * 1024)
+            }
+            if (truncated || bytes.any { it == 0.toByte() }) null to hint
+            else decodeBoundedUtf8(bytes, false) to hint
+        }
+    }
 
     fun observeById(id: String): Flow<TaskArtifact?> =
         dao.observeById(id).map { it?.toModel() }

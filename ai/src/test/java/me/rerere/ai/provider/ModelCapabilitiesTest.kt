@@ -81,4 +81,34 @@ class ModelCapabilitiesTest {
         assertEquals(listOf(AUTO, HIGH), refreshed.reasoningOptions(configured))
         assertEquals(AUTO, refreshed.safeReasoning(configured, XHIGH))
     }
+
+    @Test fun `Codex discovery and refresh preserve context window, tool ability and reasoning levels`() {
+        val codex = ProviderSetting.Codex(
+            models = listOf(
+                Model(
+                    modelId = "gpt-6.2-sol",
+                    displayName = "My Sol",
+                    abilities = emptyList(),
+                    contextLength = null,
+                )
+            )
+        )
+        val caps = row(
+            """{"context_window":500000,"max_context_window":872000,"input_modalities":["text","image"],"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"},{"effort":"ultra"}]}"""
+        ).modelCapabilities().copy(tools = true, reasoning = true)
+        val discovered = Model(modelId = "gpt-6.2-sol").discovered(codex, caps)
+        assertEquals(500_000, discovered.contextLength)
+        assertEquals(listOf(ModelAbility.TOOL, ModelAbility.REASONING), discovered.abilities)
+        assertEquals(listOf(LOW, HIGH, MAX), discovered.supportedReasoningLevels)
+        assertEquals("chatgpt.com/backend-api/codex:gpt-6.2-sol", discovered.capabilityScope)
+
+        val refreshed = codex.refreshAdvertisedModels(listOf(discovered)).models.single()
+        assertEquals("My Sol", refreshed.displayName)
+        assertEquals(500_000, refreshed.contextLength)
+        assertEquals(listOf(ModelAbility.TOOL, ModelAbility.REASONING), refreshed.abilities)
+        assertEquals(listOf(AUTO, LOW, HIGH, MAX), refreshed.reasoningOptions(codex))
+
+        val maxOnly = row("""{"max_context_window":872000}""").modelCapabilities()
+        assertEquals(872_000, maxOnly.context)
+    }
 }

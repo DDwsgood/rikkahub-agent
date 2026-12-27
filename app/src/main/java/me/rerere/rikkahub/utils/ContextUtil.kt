@@ -156,7 +156,7 @@ fun Context.exportImage(
     activity: Activity,
     bitmap: Bitmap,
     fileName: String = "RikkaHub_${System.currentTimeMillis()}.png"
-) {
+): Boolean {
     // 检查存储权限（Android 9及以下需要）
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -167,7 +167,7 @@ fun Context.exportImage(
                 arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
                 1
             )
-            return
+            return false
         }
     }
 
@@ -185,13 +185,13 @@ fun Context.exportImage(
                 ?: error("MediaStore returned no URI for $fileName")
             outputStream = contentResolver.openOutputStream(uri)
                 ?: error("Could not open output stream for $fileName")
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream))
         } else {
             // Android 9及以下直接写入文件
             val imagesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
             val image = File(imagesDir, fileName)
             outputStream = FileOutputStream(image)
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream))
 
             // 通知图库更新
             @Suppress("DEPRECATION")  // MediaStore is the modern path; this still works for gallery refresh
@@ -200,6 +200,7 @@ fun Context.exportImage(
             sendBroadcast(mediaScanIntent)
         }
         Log.i(TAG, "Image saved successfully: $fileName")
+        return true
     } catch (e: Exception) {
         Log.e(TAG, "Failed to save image", e)
         throw e

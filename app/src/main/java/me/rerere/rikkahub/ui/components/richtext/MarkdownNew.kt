@@ -4,8 +4,10 @@ import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -23,6 +25,7 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
@@ -41,8 +44,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -66,8 +71,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.takeOrElse
 import androidx.compose.ui.util.fastForEach
 import androidx.core.graphics.toColorInt
+import com.hrm.latex.renderer.measure.LatexMeasurerState
+import com.hrm.latex.renderer.measure.rememberLatexMeasurer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -91,23 +99,7 @@ import org.jsoup.nodes.TextNode
 
 private const val TAG = "MarkdownNew"
 
-private val INLINE_LATEX_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
-private val BLOCK_LATEX_REGEX = Regex("\\\\\\[(.+?)\\\\\\]", RegexOption.DOT_MATCHES_ALL)
-private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```|`[^`\n]*`", RegexOption.DOT_MATCHES_ALL)
-
-private fun preProcess(content: String): String {
-    val codeBlocks = mutableListOf<IntRange>()
-    CODE_BLOCK_REGEX.findAll(content).forEach { codeBlocks.add(it.range) }
-    fun isInCodeBlock(pos: Int) = codeBlocks.any { pos in it }
-
-    var result = INLINE_LATEX_REGEX.replace(content) { m ->
-        if (isInCodeBlock(m.range.first)) m.value else "$" + m.groupValues[1] + "$"
-    }
-    result = BLOCK_LATEX_REGEX.replace(result) { m ->
-        if (isInCodeBlock(m.range.first)) m.value else "$$" + m.groupValues[1] + "$$"
-    }
-    return result
-}
+private fun preProcess(content: String): String = preprocessMarkdownLatex(content)
 
 // ---- HTML generation ----
 
@@ -350,18 +342,89 @@ private fun HtmlParagraphContent(
     val hasInlineMath = element.select("span.math").any { it.attr("inline") == "true" }
     val colorScheme = MaterialTheme.colorScheme
     val textStyle = LocalTextStyle.current
+    val latexColor = LocalContentColor.current
+    val latexMeasurer = if (hasInlineMath && enableLatexRendering) rememberLatexMeasurer() else null
+    val isSystemDark = isSystemInDarkTheme()
+    val fallbackMaxWidthPx = with(density) {
+        (LocalConfiguration.current.screenWidthDp.dp - 48.dp).toPx().coerceAtLeast(160f)
+    }
     // Per-paragraph direction from the first strong directional character so an
     // Arabic paragraph renders RTL and an English one stays LTR in one message.
     val textDirection = remember(element.outerHtml()) {
         resolveTextDirection(element.text())
     }
 
+    if (hasInlineMath && enableLatexRendering) {
+        BoxWithConstraints(
+            modifier = modifier.fillMaxWidth(),
+            propagateMinConstraints = true,
+        ) {
+            val maxInlineWidthPx = if (constraints.hasBoundedWidth && constraints.maxWidth > 0) {
+                constraints.maxWidth.toFloat()
+            } else {
+                fallbackMaxWidthPx
+            }
+            HtmlParagraphInlineText(
+                element = element,
+                colorScheme = colorScheme,
+                density = density,
+                textStyle = textStyle,
+                textDirection = textDirection,
+                enableLatexRendering = true,
+                hasInlineMath = true,
+                latexColor = latexColor,
+                latexMeasurer = latexMeasurer,
+                isSystemDark = isSystemDark,
+                maxInlineWidthPx = maxInlineWidthPx,
+                onClickCitation = onClickCitation,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    } else {
+        HtmlParagraphInlineText(
+            element = element,
+            colorScheme = colorScheme,
+            density = density,
+            textStyle = textStyle,
+            textDirection = textDirection,
+            enableLatexRendering = enableLatexRendering,
+            hasInlineMath = hasInlineMath,
+            latexColor = latexColor,
+            latexMeasurer = null,
+            isSystemDark = isSystemDark,
+            maxInlineWidthPx = null,
+            onClickCitation = onClickCitation,
+            modifier = modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun HtmlParagraphInlineText(
+    element: Element,
+    colorScheme: androidx.compose.material3.ColorScheme,
+    density: Density,
+    textStyle: TextStyle,
+    textDirection: TextDirection,
+    enableLatexRendering: Boolean,
+    hasInlineMath: Boolean,
+    latexColor: Color,
+    latexMeasurer: LatexMeasurerState?,
+    isSystemDark: Boolean,
+    maxInlineWidthPx: Float?,
+    onClickCitation: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val (annotatedString, inlineContents) = remember(
         element.outerHtml(),
         enableLatexRendering,
         colorScheme,
         density,
         textStyle,
+        latexColor,
+        latexMeasurer,
+        isSystemDark,
+        maxInlineWidthPx,
         onClickCitation,
     ) {
         val contents = mutableMapOf<String, InlineTextContent>()
@@ -374,6 +437,10 @@ private fun HtmlParagraphContent(
                     density = density,
                     style = textStyle,
                     enableLatexRendering = enableLatexRendering,
+                    latexColor = latexColor,
+                    latexMeasurer = latexMeasurer,
+                    isSystemDark = isSystemDark,
+                    maxInlineWidthPx = maxInlineWidthPx,
                     onClickCitation = onClickCitation,
                 )
             }
@@ -386,7 +453,7 @@ private fun HtmlParagraphContent(
         inlineContent = inlineContents,
         softWrap = true,
         overflow = TextOverflow.Visible,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier,
         style = textStyle.copy(
             lineHeight = if (hasInlineMath && enableLatexRendering)
                 TextUnit.Unspecified
@@ -711,20 +778,97 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
     val colorScheme = MaterialTheme.colorScheme
     val textStyle = LocalTextStyle.current
     val density = LocalDensity.current
+    val latexColor = LocalContentColor.current
+    val isSystemDark = isSystemInDarkTheme()
 
     val key = remember(nodes) { nodes.joinToString("") { if (it is Element) it.outerHtml() else it.toString() } }
+    val hasInlineMath = remember(key) {
+        nodes.any { node ->
+            node is Element && (
+                (node.tagName().equals("span", ignoreCase = true) && node.hasClass("math") && node.attr("inline") == "true") ||
+                    node.select("span.math").any { it.attr("inline") == "true" }
+            )
+        }
+    }
+    val latexMeasurer = if (hasInlineMath && enableLatexRendering) rememberLatexMeasurer() else null
+    val fallbackMaxWidthPx = with(density) {
+        (LocalConfiguration.current.screenWidthDp.dp - 48.dp).toPx().coerceAtLeast(160f)
+    }
     // Per-block direction so RTL list items / table cells render right-aligned.
     val textDirection = remember(key) {
         resolveTextDirection(
             nodes.joinToString("") { if (it is Element) it.text() else it.toString() }
         )
     }
+
+    if (hasInlineMath && enableLatexRendering) {
+        BoxWithConstraints(propagateMinConstraints = true) {
+            val maxInlineWidthPx = if (constraints.hasBoundedWidth && constraints.maxWidth > 0) {
+                constraints.maxWidth.toFloat()
+            } else {
+                fallbackMaxWidthPx
+            }
+            HtmlInlineGroupText(
+                nodes = nodes,
+                key = key,
+                colorScheme = colorScheme,
+                density = density,
+                textStyle = textStyle,
+                textDirection = textDirection,
+                enableLatexRendering = true,
+                hasInlineMath = true,
+                latexColor = latexColor,
+                latexMeasurer = latexMeasurer,
+                isSystemDark = isSystemDark,
+                maxInlineWidthPx = maxInlineWidthPx,
+                onClickCitation = onClickCitation,
+            )
+        }
+    } else {
+        HtmlInlineGroupText(
+            nodes = nodes,
+            key = key,
+            colorScheme = colorScheme,
+            density = density,
+            textStyle = textStyle,
+            textDirection = textDirection,
+            enableLatexRendering = enableLatexRendering,
+            hasInlineMath = hasInlineMath,
+            latexColor = latexColor,
+            latexMeasurer = null,
+            isSystemDark = isSystemDark,
+            maxInlineWidthPx = null,
+            onClickCitation = onClickCitation,
+        )
+    }
+}
+
+@Composable
+private fun HtmlInlineGroupText(
+    nodes: List<Node>,
+    key: String,
+    colorScheme: androidx.compose.material3.ColorScheme,
+    density: Density,
+    textStyle: TextStyle,
+    textDirection: TextDirection,
+    enableLatexRendering: Boolean,
+    hasInlineMath: Boolean,
+    latexColor: Color,
+    latexMeasurer: LatexMeasurerState?,
+    isSystemDark: Boolean,
+    maxInlineWidthPx: Float?,
+    onClickCitation: (String) -> Unit,
+) {
     val (annotatedString, inlineContents) = remember(
         key,
         enableLatexRendering,
         colorScheme,
         density,
         textStyle,
+        latexColor,
+        latexMeasurer,
+        isSystemDark,
+        maxInlineWidthPx,
         onClickCitation,
     ) {
         val contents = mutableMapOf<String, InlineTextContent>()
@@ -737,6 +881,10 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
                     density = density,
                     style = textStyle,
                     enableLatexRendering = enableLatexRendering,
+                    latexColor = latexColor,
+                    latexMeasurer = latexMeasurer,
+                    isSystemDark = isSystemDark,
+                    maxInlineWidthPx = maxInlineWidthPx,
                     onClickCitation = onClickCitation,
                 )
             }
@@ -748,7 +896,13 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
         Text(
             text = annotatedString,
             inlineContent = inlineContents,
-            style = LocalTextStyle.current.copy(textDirection = textDirection),
+            style = LocalTextStyle.current.copy(
+                lineHeight = if (hasInlineMath && enableLatexRendering)
+                    TextUnit.Unspecified
+                else
+                    LocalTextStyle.current.lineHeight,
+                textDirection = textDirection,
+            ),
         )
     }
 }
@@ -799,12 +953,26 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
                     val textStyle = LocalTextStyle.current
                     val density = LocalDensity.current
                     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
+                    val latexColor = LocalContentColor.current
+                    val isSystemDark = isSystemInDarkTheme()
+                    val hasInlineMath = remember(node.outerHtml()) {
+                        (tag == "span" && node.hasClass("math") && node.attr("inline") == "true") ||
+                            node.select("span.math").any { it.attr("inline") == "true" }
+                    }
+                    val latexMeasurer = if (hasInlineMath && enableLatexRendering) rememberLatexMeasurer() else null
+                    val maxInlineWidthPx = if (hasInlineMath && enableLatexRendering) {
+                        with(density) { (LocalConfiguration.current.screenWidthDp.dp - 48.dp).toPx().coerceAtLeast(160f) }
+                    } else null
                     val (annotated, inlineContents) = remember(
                         node.outerHtml(),
                         enableLatexRendering,
                         colorScheme,
                         density,
                         textStyle,
+                        latexColor,
+                        latexMeasurer,
+                        isSystemDark,
+                        maxInlineWidthPx,
                         onClickCitation,
                     ) {
                         val contents = mutableMapOf<String, InlineTextContent>()
@@ -816,12 +984,25 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
                                 density = density,
                                 style = textStyle,
                                 enableLatexRendering = enableLatexRendering,
+                                latexColor = latexColor,
+                                latexMeasurer = latexMeasurer,
+                                isSystemDark = isSystemDark,
+                                maxInlineWidthPx = maxInlineWidthPx,
                                 onClickCitation = onClickCitation,
                             )
                         }
                         text to contents
                     }
-                    Text(text = annotated, inlineContent = inlineContents)
+                    Text(
+                        text = annotated,
+                        inlineContent = inlineContents,
+                        style = textStyle.copy(
+                            lineHeight = if (hasInlineMath && enableLatexRendering)
+                                TextUnit.Unspecified
+                            else
+                                textStyle.lineHeight,
+                        ),
+                    )
                 }
             }
         }
@@ -837,6 +1018,10 @@ private fun AnnotatedString.Builder.appendHtmlInlineNode(
     density: Density,
     style: TextStyle,
     enableLatexRendering: Boolean,
+    latexColor: Color,
+    latexMeasurer: LatexMeasurerState?,
+    isSystemDark: Boolean,
+    maxInlineWidthPx: Float?,
     onClickCitation: (String) -> Unit,
 ) {
     when (node) {
@@ -848,6 +1033,10 @@ private fun AnnotatedString.Builder.appendHtmlInlineNode(
             density = density,
             style = style,
             enableLatexRendering = enableLatexRendering,
+            latexColor = latexColor,
+            latexMeasurer = latexMeasurer,
+            isSystemDark = isSystemDark,
+            maxInlineWidthPx = maxInlineWidthPx,
             onClickCitation = onClickCitation,
         )
     }
@@ -860,6 +1049,10 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
     density: Density,
     style: TextStyle,
     enableLatexRendering: Boolean,
+    latexColor: Color,
+    latexMeasurer: LatexMeasurerState?,
+    isSystemDark: Boolean,
+    maxInlineWidthPx: Float?,
     onClickCitation: (String) -> Unit,
 ) {
     val cssStyle = element.attr("style").takeIf { it.isNotBlank() }?.let {
@@ -878,6 +1071,10 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
             density = density,
             style = inheritedStyle,
             enableLatexRendering = enableLatexRendering,
+            latexColor = latexColor,
+            latexMeasurer = latexMeasurer,
+            isSystemDark = isSystemDark,
+            maxInlineWidthPx = maxInlineWidthPx,
             onClickCitation = onClickCitation,
         )
     }
@@ -983,26 +1180,29 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
         "span" -> {
             if (element.hasClass("math") && element.attr("inline") == "true") {
                 val formula = element.text()
-                if (enableLatexRendering) {
-                    appendInlineContent(formula, "[Latex]")
-                    val (width, height) = with(density) {
-                        assumeLatexSize(latex = formula, fontSize = style.fontSize.toPx()).let {
-                            it.width().toSp() to it.height().toSp()
+                if (enableLatexRendering && latexMeasurer != null) {
+                    val effectiveFontSize = style.fontSize.takeOrElse { 16.sp }
+                    val effectiveColor = style.color.takeOrElse {
+                        if (latexColor != Color.Unspecified) latexColor else colorScheme.onSurface
+                    }
+                    val inlineContent = latexMeasurer.buildInlineLatexContent(
+                        rawLatex = formula,
+                        fontSize = effectiveFontSize,
+                        color = effectiveColor,
+                        isDarkTheme = isSystemDark,
+                        density = density,
+                        maxWidthPx = maxInlineWidthPx,
+                        inlineStyle = true,
+                    )
+                    if (inlineContent != null) {
+                        val key = "latex:${effectiveColor.value}:${effectiveFontSize.value}:$formula"
+                        inlineContents[key] = inlineContent
+                        appendInlineContent(key, "[Latex]")
+                    } else {
+                        withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.95.em)) {
+                            append(formula)
                         }
                     }
-                    inlineContents.putIfAbsent(
-                        formula,
-                        InlineTextContent(
-                            placeholder = Placeholder(
-                                width = width,
-                                height = height,
-                                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
-                            ),
-                            children = {
-                                MathInline(latex = formula, modifier = Modifier, fontSize = style.fontSize)
-                            },
-                        ),
-                    )
                 } else {
                     withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.95.em)) {
                         append(formula)

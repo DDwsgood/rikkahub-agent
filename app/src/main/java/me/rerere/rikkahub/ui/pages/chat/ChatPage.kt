@@ -29,19 +29,18 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.adaptive.currentWindowDpSize
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -85,6 +84,7 @@ import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.LockOpen
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Robot01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.SecurityLock
@@ -107,8 +107,11 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
+import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.ui.components.rikkaui.LocalRikkaUiHost
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiHostCallbacks
 import me.rerere.rikkahub.ui.pages.bot.BotCompactTaskStrip
 import me.rerere.rikkahub.ui.pages.bot.MainSessionInspectorSheet
 import me.rerere.rikkahub.ui.pages.bot.ProotOnboardingSheet
@@ -120,10 +123,14 @@ import me.rerere.rikkahub.utils.navigateToMainBot
 import me.rerere.workspace.WorkspaceShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
+import me.rerere.rikkahub.ui.components.ai.ChatAttachmentsDropdownMenu
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ConversationCompressionDialog
-import me.rerere.rikkahub.ui.components.ai.FilesPicker
+import me.rerere.rikkahub.ui.components.ai.InjectionQuickConfigSheet
+import me.rerere.rikkahub.ui.components.ai.McpPickerModalSheet
 import me.rerere.rikkahub.ui.components.ai.SearchMode
+import me.rerere.rikkahub.ui.components.ai.WorkspaceCwdPickerSheet
+import me.rerere.rikkahub.ui.components.ai.WorkspaceSelectSheet
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
 import me.rerere.rikkahub.ui.components.ai.useCropLauncher
 import me.rerere.rikkahub.ui.components.ui.LocalBackgroundHazeState
@@ -380,7 +387,59 @@ private fun ChatPageContent(
         if (isMainBot) setting.mainBotAssistant()
         else setting.findAssistantById(conversation.assistantId) ?: setting.mainBotAssistant()
     }
-    var showFilesSheet by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var showFilesMenu by remember(conversation.id) { mutableStateOf(false) }
+    var pendingDraft by remember(conversation.id) { mutableStateOf<String?>(null) }
+    fun insertDraft(prompt: String) {
+        if (inputState.isEmpty() && !inputState.isEditing()) {
+            inputState.setMessageText(prompt)
+            toaster.show(context.getString(R.string.rikka_ui_reply_drafted), type = ToastType.Normal)
+        } else {
+            pendingDraft = prompt
+        }
+    }
+    pendingDraft?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = { pendingDraft = null },
+            title = { Text(stringResource(R.string.rikka_draft_title)) },
+            text = { Text(prompt, maxLines = 6, overflow = TextOverflow.Ellipsis) },
+            confirmButton = {
+                TextButton(onClick = { inputState.appendText(prompt); pendingDraft = null }) {
+                    Text(stringResource(R.string.rikka_append))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDraft = null }) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = { inputState.setMessageText(prompt); pendingDraft = null }) {
+                    Text(stringResource(R.string.rikka_replace))
+                }
+            },
+        )
+    }
+
+    fun sendCardPrompt(prompt: String) {
+        if (currentChatModel == null || inputState.isEditing()) {
+            insertDraft(prompt)
+            return
+        }
+        // Let the service choose between steering and a new turn at the moment of dispatch.
+        // This path never clears the composer's unrelated draft.
+        val result = vm.handleMessageSteer(listOf(me.rerere.ai.ui.UIMessagePart.Text(prompt)))
+        scope.launch {
+            if (!result.await().success) {
+                toaster.show(context.getString(R.string.rikka_send_failed), type = ToastType.Error)
+            }
+        }
+        scope.launch {
+            delay(100.milliseconds)
+            chatListState.requestScrollToItem((chatListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+        }
+    }
+    var showWorkspaceSelectSheet by remember(conversation.id) { mutableStateOf(false) }
+    var showMcpSheet by remember(conversation.id) { mutableStateOf(false) }
+    var showInjectionSheet by remember(conversation.id) { mutableStateOf(false) }
+    var showWorkspaceCwdSheet by remember(conversation.id) { mutableStateOf(false) }
     var showMainInspector by remember { mutableStateOf(false) }
     var showInspectorCompression by remember(conversation.id) { mutableStateOf(false) }
     var expandTasksSheetRequest by remember { mutableStateOf(false) }
@@ -388,13 +447,34 @@ private fun ChatPageContent(
     val activeTasks by taskSessionRepo.observeActiveTasks().collectAsStateWithLifecycle(initialValue = emptyList())
     val pendingEscalations by escalationCoordinator.pendingEscalations.collectAsStateWithLifecycle()
     val workspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
+    val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
         setting = setting,
-        onAttachmentAdded = { showFilesSheet = false },
+        onAttachmentAdded = { showFilesMenu = false },
     )
     val allowAudioVideoAttachments =
         currentChatModel?.findProvider(setting.providers) is ProviderSetting.Google
+    val startVoiceAction: (() -> Unit)? = if (
+        isVoiceModeAllowedForSession(sessionKind) &&
+        setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
+        voiceState.phase == VoicePhase.Off
+    ) {
+        {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            onStartVoiceMode()
+        }
+    } else null
+    fun updateAssistant(updatedAssistant: Assistant) {
+        vm.updateSettings { latest ->
+            latest.copy(
+                assistants = latest.assistants.map { item ->
+                    if (item.id == updatedAssistant.id) updatedAssistant else item
+                }
+            )
+        }
+    }
 
     val completionProviders = remember(assistant.workspaceId, conversation.workspaceCwd, workspaceRepository) {
         assistant.workspaceId?.let { workspaceId ->
@@ -419,9 +499,11 @@ private fun ChatPageContent(
     }
     // Do not fall back to an unrelated workspace when the assistant is explicitly unbound.
     val boundWorkspaceId = assistant.workspaceId?.toString()
-    val workspaceReady = remember(workspaces, boundWorkspaceId) {
-        boundWorkspaceId != null &&
-            workspaces.firstOrNull { it.id == boundWorkspaceId }?.shellStatus == WorkspaceShellStatus.READY.name
+    val boundWorkspace = remember(workspaces, boundWorkspaceId) {
+        boundWorkspaceId?.let { id -> workspaces.firstOrNull { it.id == id } }
+    }
+    val workspaceReady = remember(boundWorkspace) {
+        boundWorkspace?.shellStatus == WorkspaceShellStatus.READY.name
     }
     val awaitingCount = remember(activeTasks, pendingEscalations) {
         val ids = linkedSetOf<Uuid>()
@@ -443,6 +525,7 @@ private fun ChatPageContent(
                 .hazeSource(hazeState)
                 .hazeSource(backgroundHazeState)
         )
+        val showTaskStrip = isMainBot && (activeTasks.isNotEmpty() || awaitingCount > 0)
         Scaffold(
             topBar = {
                 TopBar(
@@ -458,6 +541,7 @@ private fun ChatPageContent(
                     waitingTasksCount = waitingForTasks?.taskIds?.size ?: 0,
                     activeTaskCount = activeTasks.size,
                     awaitingCount = awaitingCount,
+                    taskStripVisible = showTaskStrip,
                     permissionMode = permissionMode,
                     workspaceReady = workspaceReady,
                     navController = navController,
@@ -469,7 +553,6 @@ private fun ChatPageContent(
             },
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
-                val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
                 ChatInput(
                     onStartVoiceMode = onStartVoiceMode,
                     voiceState = voiceState,
@@ -537,15 +620,19 @@ private fun ChatPageContent(
                             // Generation running: steer — inject into the current turn
                             // instead of interrupting it. ChatService falls back to a
                             // normal send if the turn already finished.
-                            vm.handleMessageSteer(inputState.getContents())
-                            toaster.show(
-                                context.getString(R.string.chat_input_steer_sent),
-                                type = ToastType.Normal,
-                            )
+                            val contents = inputState.getContents()
+                            val result = vm.handleMessageSteer(contents)
                             scope.launch {
+                                if (!result.await().success) {
+                                    toaster.show(context.getString(R.string.task_detail_toast_send_failed), type = ToastType.Error)
+                                    return@launch
+                                }
+                                if (!inputState.isEditing() && inputState.getContents() == contents) inputState.clearInput()
+                                toaster.show(context.getString(R.string.chat_input_steer_sent), type = ToastType.Normal)
                                 val target = (chatListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
                                 chatListState.requestScrollToItem(target)
                             }
+                            return@ChatInput
                         } else {
                             vm.handleMessageSend(inputState.getContents())
                             scope.launch {
@@ -588,14 +675,43 @@ private fun ChatPageContent(
                         }
                     },
                     onMoreClick = {
-                        showFilesSheet = true
+                        showFilesMenu = true
+                    },
+                    attachmentsMenu = {
+                        ChatAttachmentsDropdownMenu(
+                            expanded = showFilesMenu,
+                            onDismissRequest = { showFilesMenu = false },
+                            conversation = conversation,
+                            isMainBot = isMainBot,
+                            assistant = assistant,
+                            allowAudioVideoAttachments = allowAudioVideoAttachments,
+                            workspaces = workspaces,
+                            mcpServers = setting.mcpServers,
+                            mcpManager = vm.mcpManager,
+                            onTakePic = attachmentPickerActions.onTakePicture,
+                            onPickImage = attachmentPickerActions.onPickImage,
+                            onPickVideo = attachmentPickerActions.onPickVideo,
+                            onPickAudio = attachmentPickerActions.onPickAudio,
+                            onPickFile = attachmentPickerActions.onPickFile,
+                            onStartVoiceMode = startVoiceAction,
+                            onOpenWorkspaceSelect = { showWorkspaceSelectSheet = true },
+                            onOpenMcpSheet = { showMcpSheet = true },
+                            onOpenExtensionsSheet = { showInjectionSheet = true },
+                            onOpenCompressDialog = { showInspectorCompression = true },
+                            onOpenWorkspaceCwdSheet = { showWorkspaceCwdSheet = true },
+                            onNavigateToWorkspaceDetail = { id ->
+                                navController.navigate(Screen.WorkspaceDetail(id))
+                            },
+                            onNavigateToWorkspaceTerminal = { id ->
+                                navController.navigate(Screen.WorkspaceTerminal(id))
+                            },
+                        )
                     },
                 )
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
             val layoutDirection = LocalLayoutDirection.current
-            val showTaskStrip = isMainBot && (activeTasks.isNotEmpty() || awaitingCount > 0)
             val chatListInnerPadding = if (showTaskStrip) {
                 PaddingValues(
                     start = innerPadding.calculateStartPadding(layoutDirection),
@@ -619,7 +735,20 @@ private fun ChatPageContent(
                         )
                     }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        CompositionLocalProvider(LocalBackgroundHazeState provides backgroundHazeState) {
+                        val rikkaUiHost = remember(conversation.id, currentChatModel, loadingJob != null, inputState, vm) {
+                            RikkaUiHostCallbacks(
+                                conversationId = conversation.id,
+                                onReplyDraft = ::insertDraft,
+                                onReplyImmediate = ::sendCardPrompt,
+                                onRepairRequest = { repairPrompt ->
+                                    if (loadingJob != null) insertDraft(repairPrompt) else sendCardPrompt(repairPrompt)
+                                },
+                            )
+                        }
+                        CompositionLocalProvider(
+                            LocalBackgroundHazeState provides backgroundHazeState,
+                            LocalRikkaUiHost provides rikkaUiHost,
+                        ) {
                             ChatList(
                                 innerPadding = chatListInnerPadding,
                                 conversation = conversation,
@@ -777,105 +906,65 @@ private fun ChatPageContent(
             )
         }
 
-    if (showFilesSheet) {
-            ChatFilesPickerSheet(
-                inputState = inputState,
-                setting = setting,
-                conversation = conversation,
+        if (showWorkspaceSelectSheet) {
+            WorkspaceSelectSheet(
                 assistant = assistant,
-                vm = vm,
-                attachmentPickerActions = attachmentPickerActions,
-                sessionKind = sessionKind,
-                isMainBot = isMainBot,
-                onStartVoiceMode = onStartVoiceMode,
-                onDismiss = { showFilesSheet = false },
+                workspaces = workspaces,
+                onSelect = { workspaceId ->
+                    val newId = workspaceId?.let { Uuid.parse(it) }
+                    if (newId != assistant.workspaceId) {
+                        updateAssistant(assistant.copy(workspaceId = newId))
+                        if (conversation.workspaceCwd != null) {
+                            vm.updateConversation(conversation.copy(workspaceCwd = null))
+                            vm.saveConversationAsync()
+                        }
+                    }
+                    showWorkspaceSelectSheet = false
+                },
+                onManage = {
+                    showWorkspaceSelectSheet = false
+                    navController.navigate(Screen.Workspaces)
+                },
+                onDismiss = { showWorkspaceSelectSheet = false },
             )
         }
-    }
-}
 
-@Composable
-private fun ChatFilesPickerSheet(
-    inputState: ChatInputState,
-    setting: Settings,
-    conversation: Conversation,
-    assistant: Assistant,
-    vm: ChatVM,
-    attachmentPickerActions: ChatAttachmentPickerActions,
-    sessionKind: SessionKind?,
-    isMainBot: Boolean,
-    onStartVoiceMode: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
-    var showInjectionSheet by remember { mutableStateOf(false) }
-    var showCompressDialog by remember { mutableStateOf(false) }
+        if (showMcpSheet) {
+            McpPickerModalSheet(
+                assistant = assistant,
+                servers = setting.mcpServers,
+                mcpManager = vm.mcpManager,
+                onUpdateAssistant = ::updateAssistant,
+                onDismiss = { showMcpSheet = false },
+            )
+        }
 
-    fun dismissAll() {
-        showInjectionSheet = false
-        showCompressDialog = false
-        onDismiss()
-    }
+        if (showInjectionSheet) {
+            InjectionQuickConfigSheet(
+                conversation = conversation,
+                assistant = assistant,
+                settings = setting,
+                onUpdateAssistant = ::updateAssistant,
+                onUpdateConversation = { updated ->
+                    vm.updateConversation(updated)
+                    vm.saveConversationAsync()
+                },
+                onDismiss = { showInjectionSheet = false },
+                onDismissAll = { showInjectionSheet = false },
+            )
+        }
 
-    val filesSheetState = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
-    )
-    ModalBottomSheet(
-        sheetState = filesSheetState,
-        onDismissRequest = { dismissAll() },
-    ) {
-        FilesPicker(
-            conversation = conversation,
-            isMainBot = isMainBot,
-            state = inputState,
-            assistant = assistant,
-            mcpManager = vm.mcpManager,
-            onCompressContext = { additionalPrompt, targetTokens, keepRecentMessages ->
-                vm.handleCompressContext(additionalPrompt, targetTokens, keepRecentMessages)
-            },
-            onUpdateAssistant = { updatedAssistant ->
-                vm.updateSettings { latest ->
-                    latest.copy(
-                        assistants = latest.assistants.map { assistant ->
-                            if (assistant.id == updatedAssistant.id) {
-                                updatedAssistant
-                            } else {
-                                assistant
-                            }
-                        }
-                    )
-                }
-            },
-            onUpdateConversation = {
-                vm.updateConversation(it)
-                vm.saveConversationAsync()
-            },
-            showInjectionSheet = showInjectionSheet,
-            onShowInjectionSheetChange = { showInjectionSheet = it },
-            showCompressDialog = showCompressDialog,
-            onShowCompressDialogChange = { showCompressDialog = it },
-            onDismiss = { dismissAll() },
-            onTakePic = attachmentPickerActions.onTakePicture,
-            onPickImage = attachmentPickerActions.onPickImage,
-            onPickVideo = attachmentPickerActions.onPickVideo,
-            onPickAudio = attachmentPickerActions.onPickAudio,
-            onPickFile = attachmentPickerActions.onPickFile,
-            onStartVoiceMode = if (
-                isVoiceModeAllowedForSession(sessionKind) &&
-                setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
-                voiceState.phase == VoicePhase.Off
-            ) {
-                {
-                    dismissAll()
-                    focusManager.clearFocus(force = true)
-                    keyboardController?.hide()
-                    onStartVoiceMode()
-                }
-            } else null,
-        )
+        if (showWorkspaceCwdSheet && boundWorkspace != null) {
+            WorkspaceCwdPickerSheet(
+                workspaceId = boundWorkspace.id,
+                currentCwd = conversation.workspaceCwd,
+                onSelectCwd = { newCwd ->
+                    vm.updateConversation(conversation.copy(workspaceCwd = newCwd))
+                    vm.saveConversationAsync()
+                },
+                onDismiss = { showWorkspaceCwdSheet = false },
+            )
+        }
     }
 }
 
@@ -893,6 +982,7 @@ private fun TopBar(
     waitingTasksCount: Int,
     activeTaskCount: Int,
     awaitingCount: Int,
+    taskStripVisible: Boolean,
     permissionMode: ChatPermissionMode,
     workspaceReady: Boolean,
     navController: Navigator,
@@ -967,8 +1057,18 @@ private fun TopBar(
                         toaster.show(editTitleWarning, type = ToastType.Warning)
                     }
                 },
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(if (isMainBot) 999.dp else 12.dp),
+                color = if (isMainBot) {
+                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f)
+                } else {
+                    Color.Transparent
+                },
+                border = if (isMainBot) {
+                    androidx.compose.foundation.BorderStroke(
+                        0.75.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    )
+                } else null,
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -1080,7 +1180,9 @@ private fun TopBar(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            if (isMainBot && isBusy && awaitingCount == 0) {
+                            // Avoid concurrent stacked spinners: when BotCompactTaskStrip is visible
+                            // directly beneath TopBar, degrade the capsule spinner to a calm status dot.
+                            if (isMainBot && isBusy && awaitingCount == 0 && !taskStripVisible) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(9.dp),
                                     strokeWidth = 1.5.dp,
@@ -1114,6 +1216,13 @@ private fun TopBar(
                             modifier = Modifier.size(14.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    } else if (conversation.messageNodes.isNotEmpty()) {
+                        Icon(
+                            imageVector = HugeIcons.PencilEdit01,
+                            contentDescription = null,
+                            modifier = Modifier.size(13.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        )
                     }
                 }
             }
@@ -1142,16 +1251,15 @@ private fun TopBar(
                     expanded = showOverflowMenu,
                     onDismissRequest = { showOverflowMenu = false },
                 ) {
-                    if (!isMainBot) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_bot_menu_context_only)) },
-                            leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
-                            onClick = {
-                                showOverflowMenu = false
-                                onClickContextInspector()
-                            },
-                        )
-                    }
+                    // Always keep Session/Context Inspector accessible in ⋮ menu across Main Bot & Scratchpad.
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.chat_bot_menu_context_only)) },
+                        leadingIcon = { Icon(HugeIcons.Brain02, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            showOverflowMenu = false
+                            onClickContextInspector()
+                        },
+                    )
                     DropdownMenuItem(
                         text = {
                             Text(

@@ -1,190 +1,293 @@
 package me.rerere.rikkahub.ui.components.ai
 
-import androidx.compose.foundation.LocalIndication
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Deferred
-import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.Codesandbox
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Image02
+import me.rerere.hugeicons.stroke.McpServer
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Video01
+import me.rerere.hugeicons.stroke.Voice
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getCompactionContextLength
 import me.rerere.rikkahub.data.datastore.getContextCompactionTargetTokens
-import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.ui.ExtensionSelector
-import me.rerere.rikkahub.ui.components.ui.permission.PermissionCamera
-import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
-import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkahub.ui.context.LocalNavController
-import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.rikkahub.ui.context.LocalSettings
-import me.rerere.rikkahub.ui.hooks.ChatInputState
+import me.rerere.rikkahub.ui.pages.setting.bot.mainBotChatModel
 import me.rerere.workspace.WorkspaceShellStatus
-import org.koin.compose.koinInject
-import kotlin.uuid.Uuid
 
+/**
+ * Anchored floating popover menu triggered by tapping the composer's `+` button.
+ *
+ * Secondary sheets and dialogs opened from non-Bot rows must be hoisted by the caller
+ * so dismissing this popup does not unmount them.
+ */
 @Composable
-internal fun FilesPicker(
+internal fun ChatAttachmentsDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
     conversation: Conversation,
     isMainBot: Boolean,
     assistant: Assistant,
-    state: ChatInputState,
+    allowAudioVideoAttachments: Boolean,
+    workspaces: List<WorkspaceEntity>,
+    mcpServers: List<McpServerConfig>,
     mcpManager: McpManager,
-    onCompressContext: (additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int) -> Deferred<Result<Unit>>,
-    onUpdateAssistant: (Assistant) -> Unit,
-    onUpdateConversation: (Conversation) -> Unit,
-    showInjectionSheet: Boolean,
-    onShowInjectionSheetChange: (Boolean) -> Unit,
-    showCompressDialog: Boolean,
-    onShowCompressDialogChange: (Boolean) -> Unit,
-    onDismiss: () -> Unit,
     onTakePic: () -> Unit,
     onPickImage: () -> Unit,
     onPickVideo: () -> Unit,
     onPickAudio: () -> Unit,
     onPickFile: () -> Unit,
     onStartVoiceMode: (() -> Unit)? = null,
+    onOpenWorkspaceSelect: () -> Unit,
+    onOpenMcpSheet: () -> Unit,
+    onOpenExtensionsSheet: () -> Unit,
+    onOpenCompressDialog: () -> Unit,
+    onOpenWorkspaceCwdSheet: () -> Unit,
+    onNavigateToWorkspaceDetail: (String) -> Unit,
+    onNavigateToWorkspaceTerminal: (String) -> Unit,
 ) {
-    val settings = LocalSettings.current
-    val provider = settings.mainBotChatModel()?.findProvider(providers = settings.providers)
-    val navController = LocalNavController.current
-    val workspaceRepository: WorkspaceRepository = koinInject()
-    val workspaces by workspaceRepository.listFlow().collectAsState(initial = emptyList())
+    val scrollState = rememberScrollState()
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            scrollState.scrollTo(0)
+        }
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)
+    val boundWorkspace = remember(workspaces, assistant.workspaceId) {
+        workspaces.find { it.id == assistant.workspaceId?.toString() }
+    }
+    val showWorkspaceItem = !isMainBot && workspaces.isNotEmpty()
+    val showMcpItem = !isMainBot && mcpServers.isNotEmpty()
+    val showExtensionsItem = !isMainBot
+    val showCompressItem = !isMainBot
+    val showWorkspaceCwdItem = !isMainBot &&
+        boundWorkspace != null &&
+        boundWorkspace.shellStatus == WorkspaceShellStatus.READY.name
+    val hasNonBotItems =
+        showWorkspaceItem || showMcpItem || showExtensionsItem || showCompressItem || showWorkspaceCwdItem
+
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = Modifier.widthIn(min = 216.dp, max = 280.dp),
+        offset = DpOffset(0.dp, 8.dp),
+        scrollState = scrollState,
+        shape = RoundedCornerShape(18.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 0.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
-        FlowRow(
-            modifier = Modifier.fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally),
-            horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.Start),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            TakePicButton(onLaunchCamera = onTakePic)
-
-            ImagePickButton(onClick = onPickImage)
-
-            if (provider != null && provider is ProviderSetting.Google) {
-                VideoPickButton(onClick = onPickVideo)
-
-                AudioPickButton(onClick = onPickAudio)
-            }
-
-            FilePickButton(onClick = onPickFile)
-
-            onStartVoiceMode?.let { start ->
-                BigIconTextButton(
-                    icon = { Icon(HugeIcons.Voice, contentDescription = null) },
-                    text = { Text(stringResource(R.string.chat_page_voice_title)) },
-                    onClick = start,
-                )
-            }
+        AttachmentMenuItem(
+            label = stringResource(R.string.take_picture),
+            icon = HugeIcons.Camera01,
+            onClick = {
+                onDismissRequest()
+                onTakePic()
+            },
+        )
+        AttachmentMenuItem(
+            label = stringResource(R.string.photo),
+            icon = HugeIcons.Image02,
+            onClick = {
+                onDismissRequest()
+                onPickImage()
+            },
+        )
+        if (allowAudioVideoAttachments) {
+            AttachmentMenuItem(
+                label = stringResource(R.string.video),
+                icon = HugeIcons.Video01,
+                onClick = {
+                    onDismissRequest()
+                    onPickVideo()
+                },
+            )
+            AttachmentMenuItem(
+                label = stringResource(R.string.audio),
+                icon = HugeIcons.MusicNote03,
+                onClick = {
+                    onDismissRequest()
+                    onPickAudio()
+                },
+            )
+        }
+        AttachmentMenuItem(
+            label = stringResource(R.string.upload_file),
+            icon = HugeIcons.Files02,
+            onClick = {
+                onDismissRequest()
+                onPickFile()
+            },
+        )
+        if (onStartVoiceMode != null) {
+            AttachmentMenuItem(
+                label = stringResource(R.string.chat_page_voice_title),
+                icon = HugeIcons.Voice,
+                onClick = {
+                    onDismissRequest()
+                    onStartVoiceMode()
+                },
+            )
         }
 
-        HorizontalDivider(
-            modifier = Modifier.fillMaxWidth()
-        )
+        if (hasNonBotItems) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 4.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+            )
+        }
 
-        if (!isMainBot) {
-            if (workspaces.isNotEmpty()) {
-                WorkspacePickerListItem(
-                    assistant = assistant,
-                    conversation = conversation,
-                    workspaces = workspaces,
-                    onUpdateAssistant = onUpdateAssistant,
-                    onUpdateConversation = onUpdateConversation,
-                    onNavigateToDetail = { id ->
-                        onDismiss()
-                        navController.navigate(Screen.WorkspaceDetail(id))
-                    },
-                    onNavigateToTerminal = { id ->
-                        onDismiss()
-                        navController.navigate(Screen.WorkspaceTerminal(id))
-                    },
-                    onNavigateToManage = {
-                        onDismiss()
-                        navController.navigate(Screen.Workspaces)
-                    },
-                )
+        if (showWorkspaceItem) {
+            AttachmentMenuItem(
+                label = stringResource(R.string.assistant_page_workspace),
+                subtitle = boundWorkspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
+                icon = HugeIcons.Codesandbox,
+                trailingContent = if (boundWorkspace != null) {
+                    {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    onDismissRequest()
+                                    onNavigateToWorkspaceDetail(boundWorkspace.id)
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Settings02,
+                                    contentDescription = stringResource(R.string.workspace_detail),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            if (boundWorkspace.shellStatus != WorkspaceShellStatus.DISABLED.name) {
+                                IconButton(
+                                    onClick = {
+                                        onDismissRequest()
+                                        onNavigateToWorkspaceTerminal(boundWorkspace.id)
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.ComputerTerminal01,
+                                        contentDescription = stringResource(R.string.workspace_terminal),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else null,
+                onClick = {
+                    onDismissRequest()
+                    onOpenWorkspaceSelect()
+                },
+            )
+        }
+
+        if (showMcpItem) {
+            val mcpStatus by mcpManager.syncingStatus.collectAsStateWithLifecycle()
+            val mcpLoading = mcpStatus.values.any { it == McpStatus.Connecting }
+            val enabledMcpCount = remember(mcpServers, assistant.mcpServers) {
+                mcpServers.count { it.commonOptions.enable && assistant.mcpServers.contains(it.id) }
             }
+            DropdownMenuItem(
+                modifier = Modifier.heightIn(min = 48.dp),
+                leadingIcon = {
+                    if (mcpLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = HugeIcons.McpServer,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                },
+                text = {
+                    Text(
+                        text = stringResource(R.string.mcp_picker_title),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                trailingIcon = if (enabledMcpCount > 0) {
+                    {
+                        Text(
+                            text = enabledMcpCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                } else null,
+                onClick = {
+                    onDismissRequest()
+                    onOpenMcpSheet()
+                },
+            )
+        }
 
-            if (settings.mcpServers.isNotEmpty()) {
-                McpPickerListItem(
-                    assistant = assistant,
-                    servers = settings.mcpServers,
-                    mcpManager = mcpManager,
-                    onUpdateAssistant = onUpdateAssistant,
-                )
-            }
-
-            // Extensions (Quick Messages + Prompt Injections + Skills)
+        if (showExtensionsItem) {
             val modeAndLorebookCount =
                 if (assistant.allowConversationPromptInjection) {
                     conversation.modeInjectionIds.size + conversation.lorebookIds.size
@@ -195,124 +298,97 @@ internal fun FilesPicker(
                 assistant.quickMessageIds.size +
                     modeAndLorebookCount +
                     assistant.enabledSkills.size
-            ListItem(
-                leadingContent = {
-                    Icon(
-                        imageVector = HugeIcons.Package,
-                        contentDescription = stringResource(R.string.assistant_page_tab_extensions),
-                    )
-                },
-                headlineContent = {
-                    Text(stringResource(R.string.assistant_page_tab_extensions))
-                },
-                trailingContent = {
-                    if (activeCount > 0) {
+            AttachmentMenuItem(
+                label = stringResource(R.string.assistant_page_tab_extensions),
+                icon = HugeIcons.Package,
+                trailingContent = if (activeCount > 0) {
+                    {
                         Text(
                             text = activeCount.toString(),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
+                } else null,
+                onClick = {
+                    onDismissRequest()
+                    onOpenExtensionsSheet()
                 },
-                colors = ListItemDefaults.colors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
-                ),
-                modifier = Modifier
-                    .clip(MaterialTheme.shapes.large)
-                    .clickable {
-                        onShowInjectionSheetChange(true)
-                    },
             )
         }
 
-        // Compress History Button (Main Bot exposes this inside MainSessionInspectorSheet via TopBar)
-        if (!isMainBot) {
-            ListItem(
-                leadingContent = {
-                    Icon(
-                        imageVector = HugeIcons.Package01,
-                        contentDescription = stringResource(R.string.chat_page_compress_context),
-                    )
-                },
-                headlineContent = {
-                    Text(stringResource(R.string.chat_page_compress_context))
-                },
-                trailingContent = {
-                    if (conversation.messageNodes.isNotEmpty()) {
+        if (showCompressItem) {
+            AttachmentMenuItem(
+                label = stringResource(R.string.chat_page_compress_context),
+                icon = HugeIcons.Package01,
+                trailingContent = if (conversation.messageNodes.isNotEmpty()) {
+                    {
                         Text(
                             text = stringResource(R.string.chat_page_message_count, conversation.messageNodes.size),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                } else null,
+                onClick = {
+                    onDismissRequest()
+                    onOpenCompressDialog()
                 },
-                colors = ListItemDefaults.colors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
-                ),
-                modifier = Modifier
-                    .clip(MaterialTheme.shapes.large)
-                    .clickable {
-                        onShowCompressDialogChange(true)
-                    },
             )
         }
 
-        // Workspace CWD
-        val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-            workspaces.find { it.id == assistant.workspaceId?.toString() }
+        if (showWorkspaceCwdItem) {
+            AttachmentMenuItem(
+                label = conversation.workspaceCwd ?: "/workspace",
+                icon = HugeIcons.Folder01,
+                onClick = {
+                    onDismissRequest()
+                    onOpenWorkspaceCwdSheet()
+                },
+            )
         }
-        if (!isMainBot && boundWorkspace != null && boundWorkspace.shellStatus == WorkspaceShellStatus.READY.name) {
-            var showCwdSheet by remember { mutableStateOf(false) }
-            TextButton(
-                onClick = { showCwdSheet = true },
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Folder01,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(4.dp))
+    }
+}
+
+@Composable
+private fun AttachmentMenuItem(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    trailingContent: (@Composable () -> Unit)? = null,
+) {
+    DropdownMenuItem(
+        modifier = modifier.heightIn(min = 48.dp),
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+        text = {
+            Column {
                 Text(
-                    text = conversation.workspaceCwd ?: "/workspace",
+                    text = label,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            if (showCwdSheet) {
-                WorkspaceCwdPickerSheet(
-                    workspaceId = boundWorkspace.id,
-                    currentCwd = conversation.workspaceCwd,
-                    onSelectCwd = { newCwd ->
-                        onUpdateConversation(conversation.copy(workspaceCwd = newCwd))
-                    },
-                    onDismiss = { showCwdSheet = false },
-                )
-            }
-        }
-    }
-
-    // Injection Bottom Sheet
-    if (showInjectionSheet) {
-        InjectionQuickConfigSheet(
-            conversation = conversation,
-            assistant = assistant,
-            settings = settings,
-            onUpdateAssistant = onUpdateAssistant,
-            onUpdateConversation = onUpdateConversation,
-            onDismiss = { onShowInjectionSheetChange(false) },
-            onDismissAll = onDismiss,
-        )
-    }
-
-    // Compress Context Dialog
-    if (showCompressDialog) {
-        ConversationCompressionDialog(conversation, onDismiss = {
-            onShowCompressDialogChange(false)
-            onDismiss()
-        }, onConfirm = onCompressContext)
-    }
+        },
+        trailingIcon = trailingContent,
+        onClick = onClick,
+    )
 }
 
 @Composable
@@ -331,93 +407,63 @@ internal fun ConversationCompressionDialog(
 }
 
 @Composable
-private fun WorkspacePickerListItem(
+internal fun McpPickerModalSheet(
     assistant: Assistant,
-    conversation: Conversation,
-    workspaces: List<WorkspaceEntity>,
+    servers: List<McpServerConfig>,
+    mcpManager: McpManager,
     onUpdateAssistant: (Assistant) -> Unit,
-    onUpdateConversation: (Conversation) -> Unit,
-    onNavigateToDetail: (String) -> Unit,
-    onNavigateToTerminal: (String) -> Unit,
-    onNavigateToManage: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    var showSheet by remember { mutableStateOf(false) }
-    val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-        workspaces.find { it.id == assistant.workspaceId?.toString() }
-    }
-
-    ListItem(
-        leadingContent = {
-            Icon(
-                imageVector = HugeIcons.Codesandbox,
-                contentDescription = stringResource(R.string.assistant_page_workspace),
-            )
-        },
-        headlineContent = {
-            Text(stringResource(R.string.assistant_page_workspace))
-        },
-        supportingContent = {
+    val status by mcpManager.syncingStatus.collectAsStateWithLifecycle()
+    val loading = status.values.any { it == McpStatus.Connecting }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.7f)
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
             Text(
-                text = boundWorkspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                text = stringResource(id = R.string.mcp_picker_title),
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontWeight = FontWeight.Bold,
+                ),
             )
-        },
-        trailingContent = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (boundWorkspace != null) {
-                    IconButton(onClick = { onNavigateToDetail(boundWorkspace.id) }) {
-                        Icon(
-                            imageVector = HugeIcons.Settings02,
-                            contentDescription = stringResource(R.string.workspace_detail),
-                        )
-                    }
-                    if (boundWorkspace.shellStatus != WorkspaceShellStatus.DISABLED.name) {
-                        IconButton(onClick = { onNavigateToTerminal(boundWorkspace.id) }) {
-                            Icon(
-                                imageVector = HugeIcons.ComputerTerminal01,
-                                contentDescription = stringResource(R.string.workspace_terminal),
-                            )
-                        }
-                    }
+            AnimatedVisibility(loading) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(vertical = 4.dp),
+                ) {
+                    LinearWavyProgressIndicator()
+                    Text(
+                        text = stringResource(id = R.string.mcp_picker_syncing),
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
                 }
             }
-        },
-        colors = ListItemDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        modifier = Modifier
-            .clip(MaterialTheme.shapes.large)
-            .clickable { showSheet = true },
-    )
-
-    if (showSheet) {
-        WorkspaceSelectSheet(
-            assistant = assistant,
-            workspaces = workspaces,
-            onSelect = { workspaceId ->
-                val newId = workspaceId?.let { Uuid.parse(it) }
-                if (newId != assistant.workspaceId) {
-                    onUpdateAssistant(assistant.copy(workspaceId = newId))
-                    if (conversation.workspaceCwd != null) {
-                        onUpdateConversation(conversation.copy(workspaceCwd = null))
-                    }
-                }
-                showSheet = false
-            },
-            onManage = {
-                showSheet = false
-                onNavigateToManage()
-            },
-            onDismiss = { showSheet = false },
-        )
+            McpPicker(
+                assistant = assistant,
+                servers = servers,
+                onUpdateAssistant = onUpdateAssistant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        }
     }
 }
 
 @Composable
-private fun InjectionQuickConfigSheet(
+internal fun InjectionQuickConfigSheet(
     conversation: Conversation,
     assistant: Assistant,
     settings: Settings,
@@ -426,7 +472,10 @@ private fun InjectionQuickConfigSheet(
     onDismiss: () -> Unit,
     onDismissAll: () -> Unit,
 ) {
-    val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
     val navController = LocalNavController.current
 
     ModalBottomSheet(
@@ -457,113 +506,10 @@ private fun InjectionQuickConfigSheet(
                 onNavigateToSkills = {
                     onDismissAll()
                     navController.navigate(Screen.Skills)
-                })
+                },
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
         }
-    }
-}
-
-@Composable
-private fun ImagePickButton(onClick: () -> Unit = {}) {
-    BigIconTextButton(icon = {
-        Icon(HugeIcons.Image02, null)
-    }, text = {
-        Text(stringResource(R.string.photo))
-    }) {
-        onClick()
-    }
-}
-
-@Composable
-fun TakePicButton(onLaunchCamera: () -> Unit = {}) {
-    BigIconTextButton(icon = {
-        Icon(HugeIcons.Camera01, null)
-    }, text = {
-        Text(stringResource(R.string.take_picture))
-    }) {
-        onLaunchCamera()
-    }
-}
-
-@Composable
-fun VideoPickButton(onClick: () -> Unit = {}) {
-    BigIconTextButton(icon = {
-        Icon(HugeIcons.Video01, null)
-    }, text = {
-        Text(stringResource(R.string.video))
-    }) {
-        onClick()
-    }
-}
-
-@Composable
-fun AudioPickButton(onClick: () -> Unit = {}) {
-    BigIconTextButton(icon = {
-        Icon(HugeIcons.MusicNote03, null)
-    }, text = {
-        Text(stringResource(R.string.audio))
-    }) {
-        onClick()
-    }
-}
-
-@Composable
-fun FilePickButton(onClick: () -> Unit = {}) {
-    BigIconTextButton(icon = {
-        Icon(HugeIcons.Files02, null)
-    }, text = {
-        Text(stringResource(R.string.upload_file))
-    }) {
-        onClick()
-    }
-}
-
-@Composable
-private fun BigIconTextButton(
-    modifier: Modifier = Modifier,
-    icon: @Composable () -> Unit,
-    text: @Composable () -> Unit,
-    onClick: () -> Unit,
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(
-                interactionSource = interactionSource, indication = LocalIndication.current, onClick = onClick
-            )
-            .semantics {
-                role = Role.Button
-            }
-            .wrapContentWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(8.dp)
-        ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 32.dp, vertical = 16.dp)
-            ) {
-                icon()
-            }
-        }
-        ProvideTextStyle(MaterialTheme.typography.bodySmall) {
-            text()
-        }
-    }
-}
-
-@Preview(showBackground = true)
-@Composable
-private fun BigIconTextButtonPreview() {
-    Row(
-        modifier = Modifier.padding(16.dp)
-    ) {
-        BigIconTextButton(icon = {
-            Icon(HugeIcons.Image02, null)
-        }, text = {
-            Text(stringResource(R.string.photo))
-        }) {}
     }
 }

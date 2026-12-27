@@ -1,12 +1,23 @@
 package me.rerere.rikkahub.ui.components.rikkaui
 
 import android.content.ClipData
+import android.graphics.Bitmap
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.material3.Slider
+import androidx.compose.material3.TextButton
+import kotlin.uuid.Uuid
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,7 +31,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,42 +40,68 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import me.rerere.rikkahub.ui.theme.LocalChatFontFamily
+import me.rerere.rikkahub.ui.theme.rememberChatFontFamily
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.context.LocalSettings
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
+import me.rerere.rikkahub.ui.components.richtext.InlineMathText
 import me.rerere.rikkahub.ui.components.richtext.LegacyRichContent
 import me.rerere.rikkahub.ui.components.richtext.MediaQueryResolver
 import me.rerere.rikkahub.ui.components.richtext.RichContentParser
@@ -76,6 +112,8 @@ import me.rerere.rikkahub.ui.components.ui.acrylicSubSurfaceTint
 import me.rerere.rikkahub.ui.components.ui.acrylicSurface
 import me.rerere.rikkahub.utils.openUrl
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -94,14 +132,59 @@ internal fun RikkaUiView(
     onClickCitation: (String) -> Unit,
     renderMarkdown: @Composable (String) -> Unit,
     renderArtifact: @Composable (String) -> Unit = {},
+    surfaceKey: String? = null,
+    viewerId: Uuid? = LocalRikkaUiHost.current.conversationId,
+    pinnedId: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
+    val settings = LocalSettings.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val hostCallbacks = LocalRikkaUiHost.current
+    val latestHost by rememberUpdatedState(hostCallbacks)
+    val stateStore = remember(context) { RikkaUiStateStore.getInstance(context) }
+    val pinnedWidgets by stateStore.pinnedWidgets.collectAsStateWithLifecycle()
     val coroutineScope = rememberCoroutineScope()
-    var toastMsg by remember { mutableStateOf<String?>(null) }
+    val effectiveSurfaceKey = remember(viewerId, surfaceKey) {
+        if (surfaceKey == null) "anon" else "${viewerId ?: "local"}:$surfaceKey"
+    }
+    var toastMsg by remember(effectiveSurfaceKey) { mutableStateOf<String?>(null) }
+    var isVisibleOnScreen by remember(effectiveSurfaceKey) { mutableStateOf(true) }
+    val isDraggingControl = remember(effectiveSurfaceKey) { mutableStateOf(false) }
+    var repairResult by remember(effectiveSurfaceKey) { mutableStateOf<RikkaCheckResult?>(null) }
+    var repairDismissed by remember(effectiveSurfaceKey) { mutableStateOf(false) }
 
-    val surface = remember {
+    // Silent post-stream syntax validation; surfaces a low-profile one-tap micro-repair pill on fatal errors.
+    LaunchedEffect(effectiveSurfaceKey, source, streaming) {
+        if (streaming) {
+            repairResult = null
+            return@LaunchedEffect
+        }
+        val checked = withContext(Dispatchers.Default) {
+            runCatching { RikkaUiChecker.check(source) }.getOrNull()
+        }
+        val hasFatal = checked?.issues?.any {
+            it.severity == DiagnosticSeverity.ERROR && it.code in setOf(
+                "blocked-html", "blocked-style", "unclosed-element", "unclosed-tag",
+                "unknown-tag", "unknown-component", "bad-expression",
+            )
+        } == true
+        repairResult = if (hasFatal) checked else null
+        repairDismissed = false
+    }
+
+    val doc = remember(source, streaming) { RikkaUiParser.parse(source, streaming = streaming) }
+    val extractedTitle = remember(doc) { extractRikkaDocTitle(doc.children) }
+    val exportCsvFn by rememberUpdatedState<(List<Map<*, *>>, List<Pair<String, String>>?) -> Unit>({ rows, cols ->
+        coroutineScope.launch {
+            val csv = withContext(Dispatchers.Default) { RikkaUiDataBridge.toCsv(rows, cols) }
+            val ok = rows.isNotEmpty() && exportRikkaTableCsv(context, csv, extractedTitle ?: "rikka-table")
+            toastMsg = context.getString(if (ok) R.string.rikka_ui_export_success else R.string.rikka_ui_export_failed)
+        }
+    })
+
+    val surface = remember(effectiveSurfaceKey) {
         RikkaUiSurface(
             onToast = { toastMsg = it },
             onCopy = { txt ->
@@ -110,33 +193,137 @@ internal fun RikkaUiView(
                 }
             },
             onOpenUrl = { url ->
-                val safe = RichContentParser.normalizeExternalUrl(url)
-                if (safe.isNotEmpty()) context.openUrl(safe)
+                if (!RikkaUiChecker.isBlockedUrl(url)) {
+                    val safe = RichContentParser.normalizeExternalUrl(url)
+                    if (safe.isNotEmpty()) context.openUrl(safe)
+                }
             },
+            onReply = { text, immediate ->
+                val host = latestHost
+                if (immediate && host.onReplyImmediate != null) {
+                    host.onReplyImmediate.invoke(text)
+                } else if (host.onReplyDraft != null) {
+                    host.onReplyDraft.invoke(text)
+                } else {
+                    coroutineScope.launch {
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("rikka-ui", text)))
+                    }
+                    toastMsg = context.getString(R.string.chat_message_copied)
+                }
+            },
+            onIntent = { spec ->
+                val ok = launchRikkaIntent(context, spec)
+                if (!ok) toastMsg = context.getString(R.string.rikka_ui_intent_failed)
+            },
+            onExportCard = { mode, payload ->
+                if (mode == "csv") {
+                    val rows = (payload as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+                    exportCsvFn(rows, null)
+                } else {
+                    // A PNG must have an enclosing card. Never fall back to the entire message.
+                    toastMsg = context.getString(R.string.rikka_ui_export_failed)
+                }
+            },
+            onSavePersisted = { key, values ->
+                if (surfaceKey != null) stateStore.savePersisted(effectiveSurfaceKey, key, values)
+            },
+            onSnapshotChanged = { snap -> RikkaUiMemoryCache.put(effectiveSurfaceKey, snap) },
+            initialSnapshot = RikkaUiMemoryCache.get(effectiveSurfaceKey),
         )
     }
 
-    val doc = remember(source, streaming) {
-        RikkaUiParser.parse(source, streaming = streaming)
-    }
-    // Keep state/derive/template declarations synced on every streaming chunk without losing user interactions.
     surface.update(doc)
+    // Load on IO before allowing gestures/timers, so a late restore cannot replace an edit.
+    val persistKeys = if (surfaceKey == null) emptyList() else surface.persistKeys
+    var restored by remember(surface) { mutableStateOf(emptySet<String>()) }
+    if (!restored.containsAll(persistKeys)) {
+        LaunchedEffect(surface, persistKeys) {
+            for (key in persistKeys - restored) {
+                stateStore.loadPersisted(effectiveSurfaceKey, key)?.let { surface.restorePersisted(key, it) }
+                restored = restored + key
+            }
+        }
+        StreamingAutoShimmerBar(modifier)
+        return
+    }
+
+    // Zero-token `<query artifact="art_xxx" format="json|csv" into="rows" />` async loader
+    val querySignature = remember(surface.queries) {
+        surface.queries.joinToString("|") { "${it.artifactId}:${it.format}:${it.into}" }
+    }
+    LaunchedEffect(effectiveSurfaceKey, querySignature, streaming) {
+        if (streaming || surface.queries.isEmpty()) return@LaunchedEffect
+        for (q in surface.queries) {
+            val viewer = viewerId ?: continue
+            val parsed = try {
+                withContext(Dispatchers.IO) {
+                    val (raw, hint) = defaultQueryArtifact(viewer, q.artifactId)
+                    raw?.let { RikkaUiDataBridge.parseArtifactPayload(it, q.format, hint) }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            surface.set(q.into, parsed ?: q.defaultValue)
+        }
+    }
+
+    // Lifecycle & visibility-aware `<timer interval={...} running={...} maxTicks={...} on:tick={...} />`
+    for (timerDecl in surface.timers) {
+        val tickRead = surface.version.intValue
+        val timerRunning = remember(timerDecl, tickRead) {
+            timerDecl.runningAttr == null || RikkaUiExpr.isTruthy(surface.evalAttr(timerDecl.runningAttr, surface.rootScope))
+        }
+        val intervalMs = remember(timerDecl, tickRead) {
+            val v = RikkaUiExpr.toDouble(surface.evalAttr(timerDecl.intervalAttr, surface.rootScope))
+            (if (v.isFinite() && v > 0.0) v.toLong() else 1000L).coerceIn(40L, 60_000L)
+        }
+        val maxTicks = remember(timerDecl, tickRead) {
+            val v = RikkaUiExpr.toDouble(surface.evalAttr(timerDecl.maxTicksAttr, surface.rootScope))
+            (if (v.isFinite() && v > 0.0) v.toInt() else 600).coerceIn(1, 3_600)
+        }
+        LaunchedEffect(effectiveSurfaceKey, timerDecl.id, timerRunning, intervalMs, maxTicks, isVisibleOnScreen, streaming, lifecycleOwner) {
+            if (streaming || !timerRunning || !isVisibleOnScreen) return@LaunchedEffect
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                var ticks = 0
+                while (isActive && ticks < maxTicks) {
+                    delay(intervalMs)
+                    if (!isVisibleOnScreen) break
+                    ticks++
+                    surface.runHandler(
+                        expr = timerDecl.onTickExpr,
+                        scope = surface.rootScope,
+                        eventValue = ticks.toDouble(),
+                        origin = RikkaHandlerOrigin.TIMER_SYSTEM,
+                    )
+                }
+            }
+        }
+    }
 
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val palette = rememberRikkaPalette(dark)
 
     // Hold last non-empty child list while streaming so mid-token parses never flash empty.
-    var lastStable by remember { mutableStateOf<List<RikkaNode>>(emptyList()) }
+    var lastStable by remember(effectiveSurfaceKey) { mutableStateOf<List<RikkaNode>>(emptyList()) }
     if (doc.children.isNotEmpty() || !streaming) {
         lastStable = doc.children
     }
     val visibleNodes = if (streaming && doc.children.isEmpty()) lastStable else doc.children
-    val expanded = remember(visibleNodes, surface.version.intValue) {
+    val expanded = remember(surface, visibleNodes, surface.version.intValue) {
         RikkaUiExpansion(surface).expand(visibleNodes)
     }
     if (expanded == null) {
-        Text(context.getString(me.rerere.rikkahub.R.string.rikka_ui_too_complex), modifier = modifier)
+        Text(context.getString(R.string.rikka_ui_too_complex), modifier = modifier)
         return
+    }
+
+    val pinCandidates = remember(doc, pinnedId, effectiveSurfaceKey) {
+        if (surfaceKey == null || streaming) emptyMap() else doc.children
+            .filterIsInstance<RikkaNode.ElementNode>()
+            .filter { it.name == "card" && it.closed }
+            .associate { it.pos to (pinnedId ?: "${effectiveSurfaceKey}:card:${it.pos}") }
     }
 
     val ctx = RenderCtx(
@@ -149,29 +336,141 @@ internal fun RikkaUiView(
         onClickCitation = onClickCitation,
         renderMarkdown = renderMarkdown,
         renderArtifact = renderArtifact,
+        isDraggingControl = isDraggingControl,
+        onExportCsv = exportCsvFn,
+        hasExportHandler = remember(source) { "exportCard" in source },
+        pinIds = pinCandidates,
+        pinnedIds = pinnedWidgets.mapTo(mutableSetOf()) { it.id },
+        onTogglePin = { card, id ->
+            if (stateStore.isPinned(id)) {
+                stateStore.unpinWidget(id)
+                toastMsg = context.getString(R.string.rikka_ui_unpinned_toast)
+            } else {
+                val cardSource = RikkaUiDataBridge.pinSource(source, doc, card)
+                if (cardSource != null) {
+                    val title = extractRikkaDocTitle(listOf(card))
+                        ?: card.children.filterIsInstance<RikkaNode.Text>().firstOrNull()?.value?.trim()?.takeIf { it.isNotBlank() }
+                    stateStore.pinWidget(PinnedRikkaWidget(
+                        id = id,
+                        title = title?.take(32) ?: "rikka-ui",
+                        source = cardSource,
+                        surfaceKey = surfaceKey,
+                        conversationId = viewerId?.toString(),
+                        persistKey = surface.primaryPersistKey,
+                        pinnedAtMs = System.currentTimeMillis(),
+                    ))
+                    toastMsg = context.getString(R.string.rikka_ui_pinned_toast)
+                }
+            }
+        },
+        showFeedback = { toastMsg = context.getString(it) },
     )
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        RenderBlockSequence(expanded, ctx)
-        val toast = toastMsg
-        if (!toast.isNullOrBlank()) {
-            LaunchedEffect(toast) {
-                kotlinx.coroutines.delay(2400)
-                toastMsg = null
+    val chatFontFamily = LocalChatFontFamily.current ?: rememberChatFontFamily(settings.displaySetting)
+    val rikkaTextStyle = LocalTextStyle.current.copy(fontFamily = chatFontFamily)
+
+    ProvideTextStyle(rikkaTextStyle) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    if (!coords.isAttached) {
+                        isVisibleOnScreen = false
+                    } else {
+                        val bounds = coords.boundsInWindow()
+                        isVisibleOnScreen = bounds.width > 1f && bounds.height > 1f && bounds.bottom > 0f
+                    }
+                },
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            RenderBlockSequence(expanded, ctx)
+            val pendingRepair = repairResult
+            if (!streaming && pendingRepair != null && !repairDismissed) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ctx.palette.warning.copy(alpha = if (dark) 0.16f else 0.12f))
+                            .border(0.75.dp, ctx.palette.warning.copy(alpha = 0.42f), RoundedCornerShape(999.dp))
+                            .clickable {
+                                val prompt = RikkaUiChecker.repairMessage(pendingRepair)
+                                if (prompt.isNotBlank()) {
+                                    repairDismissed = true
+                                    if (hostCallbacks.onRepairRequest != null) {
+                                        hostCallbacks.onRepairRequest.invoke(prompt)
+                                    } else if (hostCallbacks.onReplyDraft != null) {
+                                        hostCallbacks.onReplyDraft.invoke(prompt)
+                                    } else {
+                                        coroutineScope.launch {
+                                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("rikka-ui-repair", prompt)))
+                                        }
+                                        toastMsg = context.getString(R.string.chat_message_copied)
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RikkaUiIcons.RikkaIcon(
+                            name = "sparkles",
+                            size = 12.dp,
+                            tint = ctx.palette.warning,
+                            variant = "line",
+                        )
+                        Text(
+                            text = stringResource(R.string.rikka_ui_syntax_repair_pill),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = ctx.palette.warning,
+                        )
+                    }
+                }
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .acrylicSurface(shape = RoundedCornerShape(10.dp), highOpacity = false)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-            ) {
-                Text(text = toast, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurface)
+            val toast = toastMsg
+            if (!toast.isNullOrBlank()) {
+                LaunchedEffect(toast) {
+                    delay(2400)
+                    toastMsg = null
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .acrylicSurface(shape = RoundedCornerShape(10.dp), highOpacity = false)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Text(text = toast, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurface)
+                }
             }
         }
     }
+}
+
+private fun extractRikkaDocTitle(nodes: List<RikkaNode>): String? {
+    for (n in nodes) {
+        when (n) {
+            is RikkaNode.ElementNode -> {
+                if (n.name == "title") {
+                    val txt = n.children.mapNotNull {
+                        when (it) {
+                            is RikkaNode.Text -> it.value
+                            is RikkaNode.Markdown -> it.text
+                            else -> null
+                        }
+                    }.joinToString("").trim()
+                    if (txt.isNotEmpty()) return txt
+                }
+                extractRikkaDocTitle(n.children)?.let { return it }
+            }
+            is RikkaNode.Scoped -> extractRikkaDocTitle(n.children)?.let { return it }
+            is RikkaNode.IfNode -> n.branches.forEach { b -> extractRikkaDocTitle(b.children)?.let { return it } }
+            else -> {}
+        }
+    }
+    return null
 }
 
 internal data class RenderCtx(
@@ -184,32 +483,378 @@ internal data class RenderCtx(
     val onClickCitation: (String) -> Unit,
     val renderMarkdown: @Composable (String) -> Unit,
     val renderArtifact: @Composable (String) -> Unit,
+    val inRow: Boolean = false,
+    val cardDepth: Int = 0,
+    val isDraggingControl: MutableState<Boolean> = mutableStateOf(false),
+    val onExportPng: (() -> Unit)? = null,
+    val hasExportHandler: Boolean = false,
+    val onExportCsv: ((List<Map<*, *>>, List<Pair<String, String>>?) -> Unit)? = null,
+    val pinIds: Map<Int, String> = emptyMap(),
+    val pinnedIds: Set<String> = emptySet(),
+    val onTogglePin: ((RikkaNode.ElementNode, String) -> Unit)? = null,
+    val showFeedback: (Int) -> Unit = {},
 )
+
+internal fun Modifier.fillBlockWidth(ctx: RenderCtx): Modifier =
+    if (ctx.inRow) this else this.fillMaxWidth()
+
+/**
+ * Unwraps [RikkaNode.Scoped] and evaluates [RikkaNode.ConstNode] bindings so horizontal rows and
+ * lists inspect the real expanded child elements produced by `{#if}`, `{#each}`, and `<define>`.
+ */
+internal fun flattenFlowEntries(
+    nodes: List<RikkaNode>,
+    ctx: RenderCtx,
+    mergeContiguousText: Boolean,
+): List<Pair<RikkaNode, RenderCtx>> {
+    val out = mutableListOf<Pair<RikkaNode, RenderCtx>>()
+    var currentCtx = ctx
+    var i = 0
+    while (i < nodes.size) {
+        val node = nodes[i]
+        if (node is RikkaNode.ConstNode) {
+            if (currentCtx === ctx) currentCtx = ctx.copy(scope = ctx.scope.child())
+            RikkaUiExpr.declarePattern(
+                currentCtx.scope,
+                node.pattern,
+                currentCtx.surface.evalExpr(node.expr, currentCtx.scope),
+            )
+            i++
+            continue
+        }
+        if (node is RikkaNode.Scoped) {
+            out.addAll(flattenFlowEntries(node.children, currentCtx.copy(scope = node.scope), mergeContiguousText))
+            i++
+            continue
+        }
+        if (mergeContiguousText && isTextualFlowNode(node)) {
+            val sb = StringBuilder()
+            while (i < nodes.size && isTextualFlowNode(nodes[i])) {
+                when (val cur = nodes[i]) {
+                    is RikkaNode.Markdown -> sb.append(cur.text)
+                    is RikkaNode.Text -> sb.append(cur.value)
+                    is RikkaNode.ExprNode -> sb.append(
+                        RikkaUiExpr.displayValue(currentCtx.surface.evalExpr(cur.expr, currentCtx.scope)).orEmpty()
+                    )
+                    else -> {}
+                }
+                i++
+            }
+            val merged = sb.toString().trim()
+            if (merged.isNotEmpty()) {
+                out.add(RikkaNode.Markdown(merged) to currentCtx)
+            }
+            continue
+        }
+        if (node is RikkaNode.ElementNode && !node.svg && node.name in RikkaUiTags.DECLARATION_TAGS) {
+            i++
+            continue
+        }
+        if (node is RikkaNode.Markdown && node.text.isBlank()) {
+            i++
+            continue
+        }
+        if (node is RikkaNode.Text && node.value.isBlank()) {
+            i++
+            continue
+        }
+        out.add(node to currentCtx)
+        i++
+    }
+    return out
+}
+
+/**
+ * Two-phase adaptive horizontal row layout that guarantees no sibling text or card/box container
+ * is ever starved into 1-character-per-line vertical wrapping ("竖向排版").
+ */
+@Composable
+private fun AdaptiveRikkaRow(
+    entries: List<Pair<RikkaNode, RenderCtx>>,
+    gap: Dp,
+    wrap: Boolean,
+    justify: String,
+    verticalAlignment: Alignment.Vertical,
+    fillRowWidth: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (entries.isEmpty()) return
+    val density = LocalDensity.current
+    val fontScale = density.fontScale.coerceIn(1f, 1.35f)
+
+    SubcomposeLayout(modifier = modifier) { constraints ->
+        val hasBounded = constraints.hasBoundedWidth && constraints.maxWidth < Constraints.Infinity
+        val availW = if (hasBounded) constraints.maxWidth else Int.MAX_VALUE
+        val gapPx = gap.roundToPx().coerceAtLeast(0)
+        val minTextColPx = (84f * fontScale).dp.roundToPx()
+        val minBlockColPx = (124f * fontScale).dp.roundToPx()
+        val minButtonColPx = (68f * fontScale).dp.roundToPx()
+
+        val p1Constraints = Constraints(
+            minWidth = 0,
+            maxWidth = if (hasBounded) availW else Constraints.Infinity,
+            minHeight = 0,
+            maxHeight = Constraints.Infinity,
+        )
+
+        val p1Placeables = arrayOfNulls<Placeable>(entries.size)
+        val measures = ArrayList<RowItemMeasure>(entries.size)
+
+        for (idx in entries.indices) {
+            val (childNode, childCtx) = entries[idx]
+            val kind = RikkaUiLayoutPlanner.classifyNode(childNode)
+            if (kind == RowItemKind.SPACER) {
+                measures.add(RowItemMeasure(idx, kind, 0))
+                continue
+            }
+            // Only measure lightweight inline content speculatively. Composing a chart,
+            // image or interactive subtree twice starts its effects twice and forks local state.
+            if (hasBounded && kind == RowItemKind.CONTAINER_BLOCK) {
+                measures.add(RowItemMeasure(idx, kind, availW))
+                continue
+            }
+            val rowChildCtx = childCtx.copy(inRow = true)
+            val measurables = subcompose("p1_$idx") {
+                RenderSingleNode(childNode, rowChildCtx)
+            }
+            val measured = measurables.firstOrNull()?.measure(p1Constraints)
+            p1Placeables[idx] = measured
+            measures.add(RowItemMeasure(idx, kind, measured?.width ?: 0))
+        }
+
+        val plan = RikkaUiLayoutPlanner.computeAdaptiveRowPlan(
+            items = measures,
+            availWidthPx = availW,
+            gapPx = gapPx,
+            explicitWrap = wrap,
+            minTextColPx = minTextColPx,
+            minBlockColPx = minBlockColPx,
+            minButtonColPx = minButtonColPx,
+        )
+
+        data class PlacedCell(val placeable: Placeable?, val width: Int, val height: Int)
+
+        val resolvedLines = plan.lines.map { line ->
+            line.map { cell ->
+                val (childNode, childCtx) = entries[cell.index]
+                val kind = measures[cell.index].kind
+                if (kind == RowItemKind.SPACER) {
+                    PlacedCell(null, cell.allocatedWidthPx, 0)
+                } else if (!cell.needsRemeasure && p1Placeables[cell.index] != null) {
+                    val p = p1Placeables[cell.index]!!
+                    PlacedCell(p, p.width, p.height)
+                } else {
+                    val targetW = cell.allocatedWidthPx.coerceAtLeast(0)
+                    val c2 = Constraints(
+                        minWidth = if (cell.fillExactWidth) targetW else 0,
+                        maxWidth = targetW,
+                        minHeight = 0,
+                        maxHeight = Constraints.Infinity,
+                    )
+                    // When a block container is given an exact column width, allow inner elements to fill it.
+                    val rowChildCtx = childCtx.copy(inRow = !cell.fillExactWidth)
+                    val measurables = subcompose("p2_${cell.index}") {
+                        RenderSingleNode(childNode, rowChildCtx)
+                    }
+                    val p = measurables.firstOrNull()?.measure(c2)
+                    PlacedCell(p, p?.width ?: targetW, p?.height ?: 0)
+                }
+            }
+        }
+
+        val lineWidths = IntArray(resolvedLines.size) { lineIdx ->
+            val line = resolvedLines[lineIdx]
+            if (line.isEmpty()) 0 else line.sumOf { it.width } + gapPx * (line.size - 1)
+        }
+        val lineHeights = IntArray(resolvedLines.size) { lineIdx ->
+            resolvedLines[lineIdx].maxOfOrNull { it.height } ?: 0
+        }
+
+        val contentMaxW = lineWidths.maxOrNull() ?: 0
+        val shouldSpanFull = hasBounded && (
+            fillRowWidth ||
+                justify == "between" ||
+                justify == "space-between" ||
+                justify == "center" ||
+                justify == "end" ||
+                resolvedLines.size > 1 ||
+                measures.any { it.kind == RowItemKind.SPACER }
+            )
+        val layoutW = if (shouldSpanFull) {
+            availW.coerceIn(constraints.minWidth, constraints.maxWidth)
+        } else {
+            contentMaxW.coerceIn(constraints.minWidth, constraints.maxWidth)
+        }
+        val totalH = (if (lineHeights.isEmpty()) 0 else lineHeights.sum() + gapPx * (lineHeights.size - 1))
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+
+        layout(layoutW, totalH) {
+            var y = 0
+            for (lineIdx in resolvedLines.indices) {
+                val line = resolvedLines[lineIdx]
+                val lineH = lineHeights[lineIdx]
+                val lineW = lineWidths[lineIdx]
+                val extra = (layoutW - lineW).coerceAtLeast(0)
+
+                val isBetween = (justify == "between" || justify == "space-between") &&
+                    line.size >= 2 &&
+                    line.none { it.placeable == null }
+
+                var x = when {
+                    isBetween -> 0
+                    justify == "center" -> extra / 2
+                    justify == "end" -> extra
+                    else -> 0
+                }
+                val betweenStep = if (isBetween && line.size > 1) extra.toFloat() / (line.size - 1) else 0f
+
+                for (cellIdx in line.indices) {
+                    val cell = line[cellIdx]
+                    val drawX = if (isBetween) {
+                        (x + (betweenStep * cellIdx).roundToInt())
+                    } else {
+                        x
+                    }
+                    cell.placeable?.let { p ->
+                        val dy = verticalAlignment.align(p.height, lineH)
+                        p.placeRelative(drawX, y + dy)
+                    }
+                    x += cell.width + gapPx
+                }
+                y += lineH + gapPx
+            }
+        }
+    }
+}
+
+/**
+ * Adaptive 2-slot key/value (or label/control) row that keeps Leading and Trailing side-by-side
+ * whenever Leading retains readable horizontal width, and stacks cleanly onto 2 rows on narrow
+ * cards or large font scales instead of turning Leading or Trailing into 1-char vertical text.
+ */
+@Composable
+internal fun AdaptiveKeyValueRow(
+    gap: Dp = 10.dp,
+    stackedGap: Dp = 4.dp,
+    minLeadReadableDp: Dp = 84.dp,
+    minTrailReadableDp: Dp = 64.dp,
+    maxTrailFraction: Float = 0.48f,
+    trailCanWrap: Boolean = true,
+    alignStackedTrailEnd: Boolean = false,
+    verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    modifier: Modifier = Modifier,
+    leading: @Composable () -> Unit,
+    trailing: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val fontScale = density.fontScale.coerceIn(1f, 1.35f)
+
+    SubcomposeLayout(modifier = modifier) { constraints ->
+        val hasBounded = constraints.hasBoundedWidth && constraints.maxWidth < Constraints.Infinity
+        val availW = if (hasBounded) constraints.maxWidth else Int.MAX_VALUE
+        val gapPx = gap.roundToPx().coerceAtLeast(0)
+        val stackedGapPx = stackedGap.roundToPx().coerceAtLeast(0)
+        val minLeadPx = (minLeadReadableDp.value * fontScale).dp.roundToPx()
+        val minTrailPx = (minTrailReadableDp.value * fontScale).dp.roundToPx()
+
+        val p1Constraints = Constraints(
+            minWidth = 0,
+            maxWidth = if (hasBounded) availW else Constraints.Infinity,
+            minHeight = 0,
+            maxHeight = Constraints.Infinity,
+        )
+
+        val leadP1 = subcompose("lead_1", leading).firstOrNull()?.measure(p1Constraints)
+        val trailP1 = subcompose("trail_1", trailing).firstOrNull()?.measure(p1Constraints)
+
+        val plan = RikkaUiLayoutPlanner.computeKeyValueRowPlan(
+            availWidthPx = availW,
+            gapPx = gapPx,
+            leadNaturalPx = leadP1?.width ?: 0,
+            trailNaturalPx = trailP1?.width ?: 0,
+            minLeadReadablePx = minLeadPx,
+            minTrailReadablePx = minTrailPx,
+            maxTrailFraction = maxTrailFraction,
+            trailCanWrap = trailCanWrap,
+        )
+
+        val finalLead = if (!plan.remeasureLead && leadP1 != null) {
+            leadP1
+        } else {
+            val w = plan.leadWidthPx.coerceAtLeast(0)
+            subcompose("lead_2", leading).firstOrNull()?.measure(
+                Constraints(minWidth = 0, maxWidth = w, minHeight = 0, maxHeight = Constraints.Infinity)
+            )
+        }
+        val finalTrail = if (!plan.remeasureTrail && trailP1 != null) {
+            trailP1
+        } else {
+            val w = plan.trailWidthPx.coerceAtLeast(0)
+            subcompose("trail_2", trailing).firstOrNull()?.measure(
+                Constraints(minWidth = 0, maxWidth = w, minHeight = 0, maxHeight = Constraints.Infinity)
+            )
+        }
+
+        val leadW = finalLead?.width ?: 0
+        val leadH = finalLead?.height ?: 0
+        val trailW = finalTrail?.width ?: 0
+        val trailH = finalTrail?.height ?: 0
+
+        if (plan.stacked) {
+            val layoutW = (if (hasBounded) availW else max(leadW, trailW))
+                .coerceIn(constraints.minWidth, constraints.maxWidth)
+            val totalH = (leadH + (if (leadH > 0 && trailH > 0) stackedGapPx else 0) + trailH)
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(layoutW, totalH) {
+                finalLead?.placeRelative(0, 0)
+                val trailY = if (leadH > 0) leadH + stackedGapPx else 0
+                val trailX = if (alignStackedTrailEnd) (layoutW - trailW).coerceAtLeast(0) else 0
+                finalTrail?.placeRelative(trailX, trailY)
+            }
+        } else {
+            val naturalRowW = leadW + (if (leadW > 0 && trailW > 0) gapPx else 0) + trailW
+            val layoutW = (if (hasBounded) availW else naturalRowW)
+                .coerceIn(constraints.minWidth, constraints.maxWidth)
+            val rowH = max(leadH, trailH).coerceIn(constraints.minHeight, constraints.maxHeight)
+            layout(layoutW, rowH) {
+                finalLead?.placeRelative(0, verticalAlignment.align(leadH, rowH))
+                finalTrail?.placeRelative(
+                    (layoutW - trailW).coerceAtLeast(0),
+                    verticalAlignment.align(trailH, rowH),
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun rememberRikkaPalette(dark: Boolean): SvgPalette {
     val cs = MaterialTheme.colorScheme
     return remember(dark, cs) {
+        val success = if (dark) Color(0xFF34D399) else Color(0xFF116334)
+        val warning = if (dark) Color(0xFFFBBF24) else Color(0xFF844205)
+        val danger = if (dark) Color(0xFFF87171) else Color(0xFFA51D2D)
+        val info = lerp(cs.tertiary, if (dark) Color(0xFF38BDF8) else Color(0xFF0284C7), 0.55f)
         SvgPalette(
             background = cs.background,
-            surface = if (dark) Color(0xFF232934) else Color(0xFFFFFFFF),
+            surface = cs.surfaceContainerHigh,
             foreground = cs.onSurface,
-            muted = if (dark) Color(0xFF1A202B) else Color(0xFFEFF3F8),
+            muted = cs.surfaceContainerLow,
             mutedForeground = cs.onSurfaceVariant,
-            border = if (dark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.14f),
-            primary = if (dark) Color(0xFF60A5FA) else cs.primary,
-            accent = if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB),
-            success = if (dark) Color(0xFF34D399) else Color(0xFF16A34A),
-            warning = if (dark) Color(0xFFFBBF24) else Color(0xFFD97706),
-            danger = if (dark) Color(0xFFF87171) else Color(0xFFDC2626),
-            info = if (dark) Color(0xFF38BDF8) else Color(0xFF0284C7),
+            border = cs.outlineVariant.copy(alpha = if (dark) 0.55f else 0.72f),
+            primary = cs.primary,
+            accent = cs.primary,
+            success = success,
+            warning = warning,
+            danger = danger,
+            info = info,
             chartColors = listOf(
-                if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB),
-                if (dark) Color(0xFF34D399) else Color(0xFF10B981),
-                if (dark) Color(0xFFFBBF24) else Color(0xFFF59E0B),
-                if (dark) Color(0xFFA78BFA) else Color(0xFF7C3AED),
-                if (dark) Color(0xFFF87171) else Color(0xFFEF4444),
-                if (dark) Color(0xFF38BDF8) else Color(0xFF06B6D4),
+                cs.primary,
+                success,
+                warning,
+                cs.tertiary,
+                danger,
+                cs.secondary,
             ),
         )
     }
@@ -218,8 +863,63 @@ private fun rememberRikkaPalette(dark: Boolean): SvgPalette {
 private fun isTextualFlowNode(node: RikkaNode): Boolean =
     node is RikkaNode.Markdown || node is RikkaNode.Text || node is RikkaNode.ExprNode
 
+private fun isInlineTagNode(node: RikkaNode): Boolean =
+    node is RikkaNode.ElementNode && !node.svg && node.name in RikkaUiTags.INLINE_TAGS
+
+private fun isInlineCompatibleNode(node: RikkaNode): Boolean =
+    isTextualFlowNode(node) || isInlineTagNode(node)
+
+private val BLOCK_MARKDOWN_LINE_REGEX = Regex("""^(?:\s*#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|\s*>\s|\s*```|\s*~~~|\s*\|)""")
+
+private fun hasBlockMarkdownStructure(text: String): Boolean {
+    if (text.contains("\n\n")) return true
+    return text.lines().any { BLOCK_MARKDOWN_LINE_REGEX.containsMatchIn(it) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
+private fun RenderMixedInlineRun(nodes: List<RikkaNode>, ctx: RenderCtx) {
+    val inlineCtx = ctx.copy(inRow = true)
+    FlowRow(
+        modifier = Modifier.fillBlockWidth(ctx),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        var idx = 0
+        while (idx < nodes.size) {
+            if (isTextualFlowNode(nodes[idx])) {
+                val sb = StringBuilder()
+                while (idx < nodes.size && isTextualFlowNode(nodes[idx])) {
+                    when (val cur = nodes[idx]) {
+                        is RikkaNode.Markdown -> sb.append(cur.text)
+                        is RikkaNode.Text -> sb.append(cur.value)
+                        is RikkaNode.ExprNode -> sb.append(
+                            RikkaUiExpr.displayValue(ctx.surface.evalExpr(cur.expr, ctx.scope)).orEmpty()
+                        )
+                        else -> {}
+                    }
+                    idx++
+                }
+                val chunk = sb.toString().trim()
+                if (chunk.isNotEmpty()) {
+                    InlineMathText(
+                        text = chunk,
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        lineHeight = 20.sp,
+                    )
+                }
+            } else {
+                RenderSingleNode(nodes[idx], inlineCtx)
+                idx++
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
     // Subscribe to reactive version so `{expr}` and `{#if}`/`{#each}` recompose live on state change.
     @Suppress("UNUSED_VARIABLE")
     val tick = ctx.surface.version.intValue
@@ -233,6 +933,73 @@ private fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
             RikkaUiExpr.declarePattern(currentCtx.scope, node.pattern, currentCtx.surface.evalExpr(node.expr, currentCtx.scope))
             i++
             continue
+        }
+
+        // Check if this starts a mixed inline paragraph containing both text and INLINE_TAGS
+        // (e.g. "Status: <badge>OK</badge> · <Number value={12} unit=\"ms\" />").
+        if (isInlineCompatibleNode(node)) {
+            var endIdx = i
+            var hasInlineTag = false
+            var hasText = false
+            while (endIdx < nodes.size && isInlineCompatibleNode(nodes[endIdx])) {
+                val cur = nodes[endIdx]
+                if (isInlineTagNode(cur)) hasInlineTag = true
+                if (cur is RikkaNode.Markdown) {
+                    if (hasBlockMarkdownStructure(cur.text)) {
+                        if (endIdx == i) break
+                        // Split at first blank line so trailing block markdown stays separate.
+                        break
+                    }
+                    if (cur.text.isNotBlank()) hasText = true
+                } else if (cur is RikkaNode.Text && cur.value.isNotBlank()) {
+                    hasText = true
+                } else if (cur is RikkaNode.ExprNode) {
+                    hasText = true
+                }
+                endIdx++
+            }
+            // Also check trailing paragraph split: Markdown("Heading\n\nPrefix ") followed immediately by <badge>
+            if (endIdx == i && node is RikkaNode.Markdown && i + 1 < nodes.size && isInlineTagNode(nodes[i + 1])) {
+                val sep = node.text.lastIndexOf("\n\n")
+                if (sep >= 0) {
+                    val before = node.text.substring(0, sep).trim()
+                    val tail = node.text.substring(sep + 2)
+                    if (before.isNotEmpty()) currentCtx.renderMarkdown(before)
+                    val inlineRun = mutableListOf<RikkaNode>()
+                    if (tail.isNotBlank()) inlineRun.add(RikkaNode.Text(tail))
+                    var j = i + 1
+                    while (j < nodes.size && isInlineCompatibleNode(nodes[j])) {
+                        val c = nodes[j]
+                        if (c is RikkaNode.Markdown && hasBlockMarkdownStructure(c.text)) {
+                            val nextSep = c.text.indexOf("\n\n")
+                            if (nextSep > 0) {
+                                val head = c.text.substring(0, nextSep)
+                                if (head.isNotBlank()) inlineRun.add(RikkaNode.Text(head))
+                                RenderMixedInlineRun(inlineRun, currentCtx)
+                                val rest = c.text.substring(nextSep + 2).trim()
+                                if (rest.isNotEmpty()) currentCtx.renderMarkdown(rest)
+                                i = j + 1
+                                inlineRun.clear()
+                                break
+                            }
+                            break
+                        }
+                        inlineRun.add(c)
+                        j++
+                    }
+                    if (inlineRun.isNotEmpty()) {
+                        RenderMixedInlineRun(inlineRun, currentCtx)
+                        i = j
+                    }
+                    continue
+                }
+            }
+            if (hasInlineTag && (hasText || endIdx - i > 1)) {
+                val slice = nodes.subList(i, endIdx)
+                RenderMixedInlineRun(slice, currentCtx)
+                i = endIdx
+                continue
+            }
         }
 
         // Merge contiguous Markdown / Text / ExprNode runs so inline `{var}` interpolates right inside Markdown!
@@ -281,6 +1048,10 @@ private fun RenderInlineFlow(nodes: List<RikkaNode>, ctx: RenderCtx) {
         if (txt.isNotEmpty()) ctx.renderMarkdown(txt)
         return
     }
+    if (nodes.all { isInlineCompatibleNode(it) && (it !is RikkaNode.Markdown || !hasBlockMarkdownStructure(it.text)) }) {
+        RenderMixedInlineRun(nodes, ctx)
+        return
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         RenderBlockSequence(nodes, ctx)
     }
@@ -291,11 +1062,11 @@ private fun RenderSingleNode(node: RikkaNode, ctx: RenderCtx) {
     when (node) {
         is RikkaNode.Markdown -> if (node.text.isNotBlank()) ctx.renderMarkdown(node.text.trim())
         is RikkaNode.Text -> if (node.value.isNotBlank()) {
-            Text(text = node.value, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
+            InlineMathText(text = node.value, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
         }
         is RikkaNode.ExprNode -> {
             val s = RikkaUiExpr.displayValue(ctx.surface.evalExpr(node.expr, ctx.scope))
-            if (!s.isNullOrEmpty()) Text(text = s, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
+            if (!s.isNullOrEmpty()) InlineMathText(text = s, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
         }
         is RikkaNode.ConstNode -> {}
         is RikkaNode.LegacyHtmlWidget -> RikkaWidgetCard(html = node.html, complete = node.complete)
@@ -313,7 +1084,7 @@ private fun RenderSingleNode(node: RikkaNode, ctx: RenderCtx) {
     }
 }
 
-private fun evalPropsMap(node: RikkaNode.ElementNode, ctx: RenderCtx): Map<String, Any?> {
+internal fun evalPropsMap(node: RikkaNode.ElementNode, ctx: RenderCtx): Map<String, Any?> {
     val map = LinkedHashMap<String, Any?>()
     for (attr in node.attrs) {
         if (attr.name == "...") {
@@ -334,15 +1105,15 @@ private fun evalPropsMap(node: RikkaNode.ElementNode, ctx: RenderCtx): Map<Strin
     return map
 }
 
-private fun findBindExpr(node: RikkaNode.ElementNode, prop: String): RikkaExpr? =
+internal fun findBindExpr(node: RikkaNode.ElementNode, prop: String): RikkaExpr? =
     (node.attrs.firstOrNull { it.name == "bind:$prop" }?.value as? RikkaAttrValue.ExprVal)?.expr
 
-private fun findHandlerExpr(node: RikkaNode.ElementNode, event: String): RikkaExpr? {
+internal fun findHandlerExpr(node: RikkaNode.ElementNode, event: String): RikkaExpr? {
     val camel = "on" + event.replaceFirstChar { it.uppercaseChar() }
     return (node.attrs.firstOrNull { it.name == "on:$event" || it.name == camel }?.value as? RikkaAttrValue.ExprVal)?.expr
 }
 
-private fun collectPlainText(nodes: List<RikkaNode>, ctx: RenderCtx): String {
+internal fun collectPlainText(nodes: List<RikkaNode>, ctx: RenderCtx): String {
     val sb = StringBuilder()
     for (n in nodes) {
         when (n) {
@@ -357,7 +1128,7 @@ private fun collectPlainText(nodes: List<RikkaNode>, ctx: RenderCtx): String {
     return sb.toString().trim()
 }
 
-private fun spacingDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.lowercase()) {
+internal fun spacingDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.lowercase()) {
     null, "" -> default
     "0", "none" -> 0.dp
     "xs", "1" -> 4.dp
@@ -369,7 +1140,7 @@ private fun spacingDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.l
     else -> v.toString().toFloatOrNull()?.let { (it * 4f).coerceIn(0f, 36f).dp } ?: default
 }
 
-private fun radiusDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.lowercase()) {
+internal fun radiusDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.lowercase()) {
     null, "" -> default
     "none", "0" -> 0.dp
     "sm" -> 8.dp
@@ -380,7 +1151,7 @@ private fun radiusDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.lo
     else -> default
 }
 
-private fun toneColor(tone: Any?, palette: SvgPalette, fallback: Color): Color = when (tone?.toString()?.trim()?.lowercase()) {
+internal fun toneColor(tone: Any?, palette: SvgPalette, fallback: Color): Color = when (tone?.toString()?.trim()?.lowercase()) {
     "accent", "primary" -> palette.accent
     "success", "ok" -> palette.success
     "warning", "warn" -> palette.warning
@@ -398,7 +1169,17 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
     val name = node.name
     if (!node.svg && name in RikkaUiTags.DECLARATION_TAGS) return
     if (name == "svg") {
-        RikkaSvgCanvas(node = node, surface = ctx.surface, scope = ctx.scope, palette = ctx.palette)
+        val svgProps = evalPropsMap(node, ctx)
+        if (svgProps.containsKey("show") && !RikkaUiExpr.isTruthy(svgProps["show"])) return
+        RikkaSvgCanvas(
+            node = node,
+            surface = ctx.surface,
+            scope = ctx.scope,
+            palette = ctx.palette,
+            animate = RikkaUiExpr.isTruthy(svgProps["animate"]),
+            isDragging = ctx.isDraggingControl.value,
+            unclosedStreaming = ctx.streaming && !node.closed,
+        )
         return
     }
 
@@ -463,13 +1244,35 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
             heightDp = RikkaUiExpr.toDouble(props["height"]).toFloat().let { if (it.isFinite() && it > 0f) it else 0f },
             unit = props["unit"]?.toString(),
             palette = ctx.palette,
+            goal = props["goal"]?.let { RikkaUiExpr.toDouble(it) }?.takeIf { it.isFinite() },
+            goalLabel = props["goalLabel"]?.toString(),
+            animate = RikkaUiExpr.isTruthy(props["animate"]),
+            isDragging = ctx.isDraggingControl.value,
+            unclosedStreaming = ctx.streaming && !node.closed,
         )
         "DataTable" -> RenderDataTable(props, ctx)
         "SearchImage" -> RenderSearchImage(props, ctx)
         "SourceList" -> RenderSourceList(props, ctx)
+        "Collapsible" -> RenderCollapsible(node, props, ctx)
+        "Tabs" -> RenderTabs(node, props, ctx)
+        "Tab" -> RenderBlockSequence(node.children, ctx)
+        "TextInput" -> RenderTextInput(node, props, ctx)
+        "Steps" -> RenderSteps(node, ctx)
+        "Step" -> RenderStepItem(node, props, ctx)
+        "Flashcard" -> RenderFlashcard(node, props, ctx)
+        "Quiz" -> RenderQuiz(node, props, ctx)
+        "QRCode" -> RenderQRCode(props, ctx)
+        "Gauge" -> RenderGauge(props, ctx)
         "Number" -> {
             val v = RikkaUiExpr.toDouble(props["value"])
-            val txt = if (v.isFinite()) RikkaUiExpr.formatNum(v) + (props["unit"]?.toString().orEmpty()) else ""
+            val shouldAnimate = RikkaUiExpr.isTruthy(props["animate"])
+            val animVal by animateFloatAsState(
+                targetValue = if (v.isFinite()) v.toFloat() else 0f,
+                animationSpec = if (!shouldAnimate || ctx.isDraggingControl.value) snap() else tween(200, easing = FastOutSlowInEasing),
+                label = "NumberRoll",
+            )
+            val displayNum = if (shouldAnimate && v.isFinite()) animVal.toDouble() else v
+            val txt = if (v.isFinite()) RikkaUiExpr.formatNum(displayNum) + (props["unit"]?.toString().orEmpty()) else ""
             Text(
                 text = txt,
                 fontSize = 15.sp,
@@ -498,6 +1301,7 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
 
 // ==================== Glassmorphic Primitives ====================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RenderCard(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
     val variant = props["variant"]?.toString()?.lowercase() ?: "default"
@@ -505,9 +1309,32 @@ private fun RenderCard(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
     val gap = spacingDp(props["gap"], 10.dp)
     val shape = RoundedCornerShape(radiusDp(props["radius"], 16.dp))
     val clickExpr = findHandlerExpr(node, "click")
-    val clickMod = if (clickExpr != null) {
-        Modifier.clickable { ctx.surface.runHandler(clickExpr, ctx.scope) }
-    } else Modifier
+    val exportable = RikkaUiExpr.isTruthy(props["exportable"])
+    val pinnable = RikkaUiExpr.isTruthy(props["pinnable"]) || ctx.surface.primaryPersistKey != null
+    val topLevel = ctx.cardDepth == 0 && !ctx.streaming
+    val pinId = ctx.pinIds[node.pos]?.takeIf { topLevel && pinnable }
+    val pinned = pinId != null && pinId in ctx.pinnedIds
+    val scope = rememberCoroutineScope()
+    val layer = if (topLevel && (exportable || ctx.hasExportHandler)) rememberGraphicsLayer() else null
+    val exportBackground = MaterialTheme.colorScheme.surface
+    var preview by remember(node.pos) { mutableStateOf<Bitmap?>(null) }
+    val export: (() -> Unit)? = if (layer == null) ctx.onExportPng else ({
+        scope.launch {
+            try {
+                check(layer.size.width.toLong() * layer.size.height in 1L..12_000_000L)
+                val image = layer.toImageBitmap()
+                preview = image.asAndroidBitmap()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                ctx.showFeedback(R.string.rikka_ui_export_failed)
+            }
+        }
+    })
+    preview?.let { CardExportPreview(it, onDismiss = { preview = null }, onResult = ctx.showFeedback) }
+    val clickMod = if (clickExpr == null) Modifier else Modifier.clickable {
+        ctx.surface.runHandler(clickExpr, ctx.scope, exportPng = export)
+    }
 
     val surfaceMod = when (variant) {
         "ghost" -> Modifier.clip(shape)
@@ -521,15 +1348,40 @@ private fun RenderCard(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
         else -> Modifier.acrylicSurface(shape = shape, highOpacity = false)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(surfaceMod)
-            .then(clickMod)
-            .padding(pad),
-        verticalArrangement = Arrangement.spacedBy(gap),
-    ) {
-        RenderBlockSequence(node.children, ctx)
+    Column(modifier = Modifier.fillBlockWidth(ctx).then(surfaceMod)) {
+        Column(
+            modifier = Modifier.fillBlockWidth(ctx)
+                .then(if (layer == null) Modifier else Modifier.drawWithContent {
+                    layer.record {
+                        drawRect(exportBackground)
+                        this@drawWithContent.drawContent()
+                    }
+                    drawLayer(layer)
+                })
+                .then(clickMod)
+                .padding(pad),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            RenderBlockSequence(node.children, ctx.copy(
+                inRow = false, cardDepth = ctx.cardDepth + 1, onExportPng = export,
+            ))
+            if (ctx.streaming && !node.closed) StreamingAutoShimmerBar()
+        }
+        if (topLevel && (exportable || pinId != null)) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                if (pinId != null && ctx.onTogglePin != null) {
+                    TextButton(onClick = { ctx.onTogglePin.invoke(node, pinId) }) {
+                        Text(stringResource(if (pinned) R.string.rikka_ui_unpin_widget else R.string.rikka_ui_pin_widget))
+                    }
+                }
+                if (exportable && export != null) {
+                    TextButton(onClick = export) { Text(stringResource(R.string.rikka_ui_export_png)) }
+                }
+            }
+        }
     }
 }
 
@@ -544,7 +1396,7 @@ private fun RenderBox(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx
     val isRow = props["direction"]?.toString()?.equals("row", ignoreCase = true) == true
     val wrap = RikkaUiExpr.isTruthy(props["wrap"])
 
-    var mod: Modifier = Modifier.fillMaxWidth()
+    var mod: Modifier = Modifier.fillBlockWidth(ctx)
     mod = when (bg) {
         "surface" -> mod.acrylicSurface(shape = shape, highOpacity = false)
         "muted" -> mod.clip(shape).background(acrylicSubSurfaceTint())
@@ -556,31 +1408,23 @@ private fun RenderBox(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx
     if (pad > 0.dp) mod = mod.padding(pad)
 
     if (isRow) {
-        if (wrap) {
-            FlowRow(
-                modifier = mod,
-                horizontalArrangement = Arrangement.spacedBy(gap),
-                verticalArrangement = Arrangement.spacedBy(gap),
-            ) {
-                node.children.forEach { RenderSingleNode(it, ctx) }
-            }
-        } else {
-            Row(
-                modifier = mod,
-                horizontalArrangement = Arrangement.spacedBy(gap),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                node.children.forEach { RenderSingleNode(it, ctx) }
-            }
-        }
+        val entries = flattenFlowEntries(node.children, ctx, mergeContiguousText = true)
+        AdaptiveRikkaRow(
+            entries = entries,
+            gap = gap,
+            wrap = wrap,
+            justify = props["justify"]?.toString()?.lowercase() ?: "start",
+            verticalAlignment = Alignment.CenterVertically,
+            fillRowWidth = !ctx.inRow,
+            modifier = mod,
+        )
     } else {
         Column(modifier = mod, verticalArrangement = Arrangement.spacedBy(gap)) {
-            RenderBlockSequence(node.children, ctx)
+            RenderBlockSequence(node.children, ctx.copy(inRow = false))
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RenderRow(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
     val gap = spacingDp(props["gap"], 8.dp)
@@ -591,50 +1435,16 @@ private fun RenderRow(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx
         "end", "bottom" -> Alignment.Bottom
         else -> Alignment.CenterVertically
     }
-    val hArr: Arrangement.Horizontal = when (justify) {
-        "between", "space-between" -> Arrangement.SpaceBetween
-        "center" -> Arrangement.spacedBy(gap, Alignment.CenterHorizontally)
-        "end" -> Arrangement.spacedBy(gap, Alignment.End)
-        else -> Arrangement.spacedBy(gap)
-    }
-
-    val hasSpacer = node.children.any { it is RikkaNode.ElementNode && it.name == "spacer" }
-    val hasWideBlock = node.children.any {
-        it is RikkaNode.ElementNode && it.name in setOf("Button", "card", "box", "MetricRow", "Stat")
-    }
-    val useFlow = wrap || (node.children.size >= 4 && !hasSpacer && justify != "between")
-
-    if (useFlow && !hasSpacer) {
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = hArr,
-            verticalArrangement = Arrangement.spacedBy(gap),
-        ) {
-            node.children.forEach { child ->
-                RenderSingleNode(child, ctx)
-            }
-        }
-    } else {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = hArr,
-            verticalAlignment = align,
-        ) {
-            node.children.forEach { child ->
-                if (child is RikkaNode.ElementNode && child.name == "spacer") {
-                    Spacer(modifier = Modifier.weight(1f))
-                } else if (hasWideBlock && node.children.size in 2..3 && child is RikkaNode.ElementNode &&
-                    child.name in setOf("Button", "card", "box")
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        RenderSingleNode(child, ctx)
-                    }
-                } else {
-                    RenderSingleNode(child, ctx)
-                }
-            }
-        }
-    }
+    val entries = flattenFlowEntries(node.children, ctx, mergeContiguousText = true)
+    AdaptiveRikkaRow(
+        entries = entries,
+        gap = gap,
+        wrap = wrap,
+        justify = justify,
+        verticalAlignment = align,
+        fillRowWidth = !ctx.inRow,
+        modifier = Modifier.fillBlockWidth(ctx),
+    )
 }
 
 @Composable
@@ -643,8 +1453,10 @@ private fun RenderGrid(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
     val requestedCols = RikkaUiExpr.toDouble(props["columns"]).let {
         if (it.isFinite() && it >= 1.0) it.roundToInt().coerceIn(1, 4) else 2
     }
+    val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
+    val safeFloorDp = 136f * fontScale
     val minColW = RikkaUiExpr.toDouble(props["minColumnWidth"]).let {
-        if (it.isFinite() && it >= 80.0) it.toFloat().dp else 152.dp
+        if (it.isFinite() && it >= 80.0) max(it.toFloat(), safeFloorDp).dp else max(152f, safeFloorDp).dp
     }
 
     // Flatten immediate {#if} / {#each} into concrete renderable grid cells
@@ -757,7 +1569,7 @@ private fun RenderTitle(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
     val color = toneColor(props["color"], ctx.palette, MaterialTheme.colorScheme.onSurface)
     val txt = collectPlainText(node.children, ctx)
     if (txt.isEmpty()) return
-    Text(
+    InlineMathText(
         text = txt,
         fontSize = fontSize,
         lineHeight = fontSize * 1.28f,
@@ -789,7 +1601,7 @@ private fun RenderText(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
     }
     val txt = collectPlainText(node.children, ctx)
     if (txt.isEmpty()) return
-    Text(
+    InlineMathText(
         text = txt,
         fontSize = fontSize,
         lineHeight = fontSize * 1.45f,
@@ -839,10 +1651,10 @@ private fun RenderBadge(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
             RikkaUiIcons.RikkaIcon(name = iconName, size = 12.dp, tint = fg, variant = "line")
         }
         if (txt.isNotEmpty()) {
-            Text(
+            InlineMathText(
                 text = txt,
-                fontSize = 11.5.sp,
-                lineHeight = 14.sp,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = fg,
                 maxLines = 1,
@@ -856,17 +1668,18 @@ private fun RenderBadge(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
 private fun RenderList(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
     val marker = props["marker"]?.toString()?.lowercase() ?: "bullet"
     val gap = spacingDp(props["gap"], 8.dp)
+    val entries = flattenFlowEntries(node.children, ctx.copy(inRow = false), mergeContiguousText = false)
     var itemIdx = 0
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillBlockWidth(ctx),
         verticalArrangement = Arrangement.spacedBy(gap),
     ) {
-        node.children.forEach { child ->
+        entries.forEach { (child, childCtx) ->
             if (child is RikkaNode.ElementNode && child.name == "list-item") {
                 itemIdx++
-                RenderListItem(child, evalPropsMap(child, ctx), ctx, marker, itemIdx)
+                RenderListItem(child, evalPropsMap(child, childCtx), childCtx, marker, itemIdx)
             } else {
-                RenderSingleNode(child, ctx)
+                RenderSingleNode(child, childCtx)
             }
         }
     }
@@ -882,7 +1695,7 @@ private fun RenderListItem(
 ) {
     val iconName = props["icon"]?.toString()
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillBlockWidth(ctx),
         horizontalArrangement = Arrangement.spacedBy(9.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -932,11 +1745,12 @@ private fun RenderListItem(
 @Composable
 private fun RenderLink(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
     val context = LocalContext.current
-    val href = RichContentParser.normalizeExternalUrl(props["href"]?.toString())
+    val rawHref = (props["href"] ?: props["xlink:href"])?.toString()
+    val href = if (RikkaUiChecker.isBlockedUrl(rawHref)) "" else RichContentParser.normalizeExternalUrl(rawHref)
     val clickExpr = findHandlerExpr(node, "click")
     val txt = collectPlainText(node.children, ctx)
     if (txt.isEmpty()) return
-    Text(
+    InlineMathText(
         text = txt,
         fontSize = 14.sp,
         color = ctx.palette.accent,
@@ -950,7 +1764,8 @@ private fun RenderLink(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
 
 @Composable
 private fun RenderImage(props: Map<String, Any?>, ctx: RenderCtx) {
-    val src = RichContentParser.normalizeExternalUrl(props["src"]?.toString())
+    val rawSrc = props["src"]?.toString()
+    val src = if (RikkaUiChecker.isBlockedUrl(rawSrc)) "" else RichContentParser.normalizeExternalUrl(rawSrc)
     val alt = props["alt"]?.toString()
     if (src.isEmpty()) return
     ZoomableAsyncImage(
@@ -968,7 +1783,7 @@ private fun RenderImage(props: Map<String, Any?>, ctx: RenderCtx) {
 @Composable
 private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
     val minVal = RikkaUiExpr.toDouble(props["min"]).let { if (it.isFinite()) it else 0.0 }
-    val rawMax = RikkaUiExpr.toDouble(props["max"]).let { if (it.isFinite()) it else 100.0 }
+    val rawMax = props["max"]?.let { RikkaUiExpr.toDouble(it) }?.takeIf { it.isFinite() } ?: 100.0
     val maxVal = if (rawMax > minVal) rawMax else minVal + 1.0
     val step = RikkaUiExpr.toDouble(props["step"]).let { if (it.isFinite() && it > 0.0) it else 1.0 }
     val rawVal = RikkaUiExpr.toDouble(props["value"]).let { if (it.isFinite()) it else minVal }
@@ -981,8 +1796,9 @@ private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     val onChangeExpr = findHandlerExpr(node, "change")
 
     fun commitValue(next: Double) {
-        val snapped = (minVal + ((next - minVal) / step).roundToInt() * step).coerceIn(minVal, maxVal)
-        val rounded = if (step >= 1.0) snapped.roundToInt().toDouble() else (snapped * 1000.0).roundToInt() / 1000.0
+        if (!next.isFinite()) return
+        val snapped = (minVal + kotlin.math.round((next - minVal) / step) * step).coerceIn(minVal, maxVal)
+        val rounded = kotlin.math.round(snapped * 1e9) / 1e9
         if (bindExpr != null) ctx.surface.writeBinding(bindExpr, rounded, ctx.scope)
         if (onChangeExpr != null) ctx.surface.runHandler(onChangeExpr, ctx.scope, rounded)
     }
@@ -995,94 +1811,68 @@ private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     }.orEmpty()
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillBlockWidth(ctx),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = label,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(acrylicSubSurfaceTint())
-                    .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 9.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = valueText,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                )
-            }
-        }
-
-        // Tactile glassmorphic gradient track + crisp circular drag thumb
-        val density = LocalDensity.current
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(28.dp)
-                .pointerInput(minVal, maxVal, step) {
-                    detectTapGestures { offset ->
-                        val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        commitValue(minVal + (maxVal - minVal) * f)
-                    }
+        AdaptiveKeyValueRow(
+            gap = 8.dp,
+            minLeadReadableDp = 78.dp,
+            minTrailReadableDp = 56.dp,
+            maxTrailFraction = 0.46f,
+            trailCanWrap = true,
+            modifier = Modifier.fillBlockWidth(ctx),
+            leading = {
+                if (label.isNotEmpty()) {
+                    InlineMathText(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                .pointerInput(minVal, maxVal, step) {
-                    detectHorizontalDragGestures { change, _ ->
-                        change.consume()
-                        val f = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        commitValue(minVal + (maxVal - minVal) * f)
-                    }
-                },
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            val widthPx = with(density) { maxWidth.toPx() }
-            val thumbSize = 18.dp
-            val thumbPx = with(density) { thumbSize.toPx() }
-            val trackBg = if (ctx.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.10f)
-            val fillBrush = Brush.horizontalGradient(
-                listOf(ctx.palette.accent, Color(0xFF34D399))
-            )
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(trackBg),
-            ) {
+            },
+            trailing = {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(frac.coerceAtLeast(0.01f))
-                        .fillMaxHeight()
                         .clip(RoundedCornerShape(999.dp))
-                        .background(fillBrush),
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .offset {
-                        IntOffset(((widthPx - thumbPx) * frac).roundToInt(), 0)
-                    }
-                    .size(thumbSize)
-                    .shadow(3.dp, CircleShape)
-                    .clip(CircleShape)
-                    .background(if (ctx.dark) Color(0xFF1E293B) else Color.White)
-                    .border(2.5.dp, ctx.palette.accent, CircleShape),
-            )
-        }
+                        .background(acrylicSubSurfaceTint())
+                        .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 9.dp, vertical = 2.dp),
+                ) {
+                    InlineMathText(
+                        text = valueText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    )
+                }
+            },
+        )
+
+        val sliderLabel = label.ifEmpty { stringResource(R.string.rikka_slider_label) }
+        val intervals = (maxVal - minVal) / step
+        val steps = if (intervals in 2.0..1001.0 && abs(intervals - intervals.roundToInt()) < 1e-6) {
+            intervals.roundToInt() - 1
+        } else 0
+        Slider(
+            value = frac.coerceIn(0f, 1f),
+            onValueChange = {
+                ctx.isDraggingControl.value = true
+                commitValue(minVal + (maxVal - minVal) * it)
+            },
+            onValueChangeFinished = { ctx.isDraggingControl.value = false },
+            steps = steps,
+            enabled = bindExpr != null || onChangeExpr != null,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
+                contentDescription = sliderLabel
+                stateDescription = valueText
+            },
+        )
 
         if (safeMarks.isNotEmpty()) {
             Row(
@@ -1096,7 +1886,10 @@ private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
                         fontSize = 11.5.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (active) ctx.palette.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { commitValue(mv) }
                             .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -1129,7 +1922,8 @@ private fun RenderSegmented(node: RikkaNode.ElementNode, props: Map<String, Any?
     val bindExpr = findBindExpr(node, "value")
     val changeExpr = findHandlerExpr(node, "change")
     val small = props["size"]?.toString() == "sm"
-    val useTwoByTwo = items.size >= 4 && items.any { it.second.length >= 4 }
+    val blockProp = props["block"]
+    val fillWidth = if (blockProp != null) RikkaUiExpr.isTruthy(blockProp) else !ctx.inRow
 
     fun select(v: Any) {
         if (bindExpr != null) ctx.surface.writeBinding(bindExpr, v, ctx.scope)
@@ -1140,18 +1934,23 @@ private fun RenderSegmented(node: RikkaNode.ElementNode, props: Map<String, Any?
     fun TabPill(v: Any, label: String, modifier: Modifier) {
         val active = activeVal?.toString() == v.toString() ||
             (activeVal is Number && v is Number && activeVal.toDouble() == v.toDouble())
-        val activeBg = if (ctx.dark) Color(0xFF60A5FA) else MaterialTheme.colorScheme.primary
-        val activeFg = if (ctx.dark) Color(0xFF0B1220) else MaterialTheme.colorScheme.onPrimary
-        val inactiveBg = if (ctx.dark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.04f)
+        val activeBg = MaterialTheme.colorScheme.primary
+        val activeFg = MaterialTheme.colorScheme.onPrimary
+        val inactiveBg = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (ctx.dark) 0.52f else 0.72f)
         Box(
             modifier = modifier
-                .clip(RoundedCornerShape(10.dp))
+                .heightIn(min = if (small) 38.dp else 42.dp)
+                .clip(RoundedCornerShape(12.dp))
                 .background(if (active) activeBg else inactiveBg)
                 .border(
                     width = 0.75.dp,
                     color = if (active) Color.Transparent else acrylicDividerColor(),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                 )
+                .semantics {
+                    role = Role.Tab
+                    selected = active
+                }
                 .clickable { select(v) }
                 .padding(horizontal = if (small) 8.dp else 10.dp, vertical = if (small) 6.dp else 8.dp),
             contentAlignment = Alignment.Center,
@@ -1168,27 +1967,55 @@ private fun RenderSegmented(node: RikkaNode.ElementNode, props: Map<String, Any?
         }
     }
 
-    if (useTwoByTwo) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
+    if (!fillWidth) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    pair.forEach { (v, l) -> TabPill(v, l, Modifier.weight(1f)) }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+            items.forEach { (v, l) -> TabPill(v, l, Modifier) }
+        }
+        return
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
+        val minPillWidth = (76f * fontScale).dp
+        val perItemWidth = (maxWidth - 6.dp * (items.size - 1).coerceAtLeast(0)) / items.size
+        val cols = when {
+            maxWidth < minPillWidth * 2 + 6.dp && items.any { it.second.length >= 4 } -> 1
+            (items.size >= 4 && items.any { it.second.length >= 4 }) || perItemWidth < minPillWidth -> 2
+            else -> items.size
+        }.coerceAtLeast(1)
+
+        if (cols >= items.size) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items.forEach { (v, l) -> TabPill(v, l, Modifier.weight(1f)) }
+            }
+        } else if (cols == 1) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items.forEach { (v, l) -> TabPill(v, l, Modifier.fillMaxWidth()) }
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        pair.forEach { (v, l) -> TabPill(v, l, Modifier.weight(1f)) }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    }
                 }
             }
-        }
-    } else {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items.forEach { (v, l) -> TabPill(v, l, Modifier.weight(1f)) }
         }
     }
 }
@@ -1237,14 +2064,21 @@ private fun RenderButton(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     val alpha = if (disabled) 0.45f else 1f
     Row(
         modifier = (if (block) Modifier.fillMaxWidth() else Modifier)
+            .heightIn(min = if (small) 38.dp else 44.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bg.copy(alpha = bg.alpha * alpha))
             .then(
                 if (border != Color.Transparent) Modifier.border(0.9.dp, border.copy(alpha = border.alpha * alpha), RoundedCornerShape(10.dp))
                 else Modifier
             )
+            .semantics { role = Role.Button }
             .clickable(enabled = !disabled && clickExpr != null) {
-                if (clickExpr != null) ctx.surface.runHandler(clickExpr, ctx.scope)
+                if (clickExpr != null) ctx.surface.runHandler(
+                    expr = clickExpr,
+                    scope = ctx.scope,
+                    origin = RikkaHandlerOrigin.USER_BUTTON,
+                    exportPng = ctx.onExportPng,
+                )
             }
             .padding(horizontal = if (small) 10.dp else 13.dp, vertical = if (small) 6.dp else 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
@@ -1260,6 +2094,8 @@ private fun RenderButton(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
                 fontWeight = FontWeight.Medium,
                 color = fg.copy(alpha = alpha),
                 textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1267,73 +2103,122 @@ private fun RenderButton(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
 
 @Composable
 private fun RenderStepper(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
-    val minVal = RikkaUiExpr.toDouble(props["min"]).let { if (it.isFinite()) it else 1.0 }
-    val maxVal = RikkaUiExpr.toDouble(props["max"]).let { if (it.isFinite()) it else 99.0 }
+    val rawCur = RikkaUiExpr.toDouble(props["value"])
+    val minVal = RikkaUiExpr.toDouble(props["min"]).let {
+        if (props.containsKey("min") && it.isFinite()) it
+        else if (rawCur.isFinite() && rawCur < 1.0) min(0.0, rawCur) else 0.0
+    }
+    val maxVal = RikkaUiExpr.toDouble(props["max"]).let { if (props.containsKey("max") && it.isFinite()) it else 99.0 }
     val step = RikkaUiExpr.toDouble(props["step"]).let { if (it.isFinite() && it > 0.0) it else 1.0 }
-    val curVal = RikkaUiExpr.toDouble(props["value"]).let { if (it.isFinite()) it else minVal }
+    val curVal = if (rawCur.isFinite()) rawCur else minVal
     val label = props["label"]?.toString().orEmpty()
     val unit = props["unit"]?.toString().orEmpty()
     val bindExpr = findBindExpr(node, "value")
+    val changeExpr = findHandlerExpr(node, "change")
 
     fun write(next: Double) {
         val clamped = next.coerceIn(minVal, maxVal)
-        if (bindExpr != null) ctx.surface.writeBinding(bindExpr, clamped, ctx.scope)
+        val rounded = if (step >= 1.0 && minVal == minVal.roundToInt().toDouble()) {
+            clamped.roundToInt().toDouble()
+        } else {
+            (clamped * 1000.0).roundToInt() / 1000.0
+        }
+        if (bindExpr != null) ctx.surface.writeBinding(bindExpr, rounded, ctx.scope)
+        if (changeExpr != null) ctx.surface.runHandler(changeExpr, ctx.scope, rounded)
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (label.isNotEmpty()) {
-            Text(
-                text = label,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(acrylicSubSurfaceTint())
-                .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(999.dp))
-                .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            StepperBtn(enabled = curVal > minVal, symbol = "−", ctx = ctx) { write(curVal - step) }
-            Text(
-                text = RikkaUiExpr.formatNum(curVal) + if (unit.isNotEmpty()) " $unit" else "",
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                modifier = Modifier.widthIn(min = 28.dp),
-                textAlign = TextAlign.Center,
-            )
-            StepperBtn(enabled = curVal < maxVal, symbol = "+", ctx = ctx) { write(curVal + step) }
-        }
-    }
+    AdaptiveKeyValueRow(
+        gap = 8.dp,
+        minLeadReadableDp = 78.dp,
+        minTrailReadableDp = 108.dp,
+        trailCanWrap = false,
+        alignStackedTrailEnd = label.isNotEmpty(),
+        modifier = Modifier.fillBlockWidth(ctx),
+        leading = {
+            if (label.isNotEmpty()) {
+                InlineMathText(
+                    text = label,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        trailing = {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(acrylicSubSurfaceTint())
+                    .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(999.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StepperBtn(
+                    enabled = curVal > minVal,
+                    symbol = "−",
+                    description = if (label.isNotEmpty()) "Decrease $label" else "Decrease",
+                    ctx = ctx,
+                ) { write(curVal - step) }
+                Text(
+                    text = RikkaUiExpr.formatNum(curVal) + if (unit.isNotEmpty()) " $unit" else "",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(min = 28.dp),
+                    textAlign = TextAlign.Center,
+                )
+                StepperBtn(
+                    enabled = curVal < maxVal,
+                    symbol = "+",
+                    description = if (label.isNotEmpty()) "Increase $label" else "Increase",
+                    ctx = ctx,
+                ) { write(curVal + step) }
+            }
+        },
+    )
 }
 
 @Composable
-private fun StepperBtn(enabled: Boolean, symbol: String, ctx: RenderCtx, onClick: () -> Unit) {
+private fun StepperBtn(
+    enabled: Boolean,
+    symbol: String,
+    description: String,
+    ctx: RenderCtx,
+    onClick: () -> Unit,
+) {
+    // 44dp accessible hit target wrapping a sleek 32dp visual circular button
     Box(
         modifier = Modifier
-            .size(28.dp)
+            .size(44.dp)
             .clip(CircleShape)
-            .background(if (ctx.dark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.85f))
+            .semantics {
+                role = Role.Button
+                contentDescription = description
+            }
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = symbol,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.35f),
-        )
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = if (ctx.dark) 0.72f else 0.92f))
+                .border(0.6.dp, acrylicDividerColor(), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = symbol,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.35f),
+            )
+        }
     }
 }
 
@@ -1350,26 +2235,37 @@ private fun RenderToggle(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
         if (changeExpr != null) ctx.surface.runHandler(changeExpr, ctx.scope, next)
     }
 
-    Row(
+    AdaptiveKeyValueRow(
+        gap = 12.dp,
+        minLeadReadableDp = 84.dp,
+        minTrailReadableDp = 56.dp,
+        trailCanWrap = false,
+        alignStackedTrailEnd = true,
         modifier = Modifier
-            .fillMaxWidth()
+            .fillBlockWidth(ctx)
+            .heightIn(min = 48.dp)
+            .semantics(mergeDescendants = true) {
+                role = Role.Switch
+                stateDescription = if (checked) "On" else "Off"
+            }
             .clickable { flip(!checked) }
             .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
-            if (desc.isNotEmpty()) {
-                Text(text = desc, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        leading = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                InlineMathText(text = label, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
+                if (desc.isNotEmpty()) {
+                    InlineMathText(text = desc, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = ::flip,
-            colors = SwitchDefaults.colors(checkedTrackColor = ctx.palette.accent),
-        )
-    }
+        },
+        trailing = {
+            Switch(
+                checked = checked,
+                onCheckedChange = ::flip,
+                colors = SwitchDefaults.colors(checkedTrackColor = ctx.palette.accent),
+            )
+        },
+    )
 }
 
 @Composable
@@ -1379,58 +2275,66 @@ private fun RenderMetricRow(props: Map<String, Any?>, ctx: RenderCtx) {
     val sub = props["sub"]?.toString().orEmpty()
     val iconName = props["icon"]?.toString()
     val valColor = toneColor(props["tone"], ctx.palette, MaterialTheme.colorScheme.onSurface)
+    val minLead = if (iconName.isNullOrBlank()) 82.dp else 102.dp
 
-    Row(
+    AdaptiveKeyValueRow(
+        gap = 10.dp,
+        stackedGap = 3.dp,
+        minLeadReadableDp = minLead,
+        minTrailReadableDp = 64.dp,
+        maxTrailFraction = 0.46f,
+        trailCanWrap = true,
+        alignStackedTrailEnd = false,
         modifier = Modifier
-            .fillMaxWidth()
+            .fillBlockWidth(ctx)
             .padding(vertical = 3.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        leading = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                if (!iconName.isNullOrBlank()) {
-                    RikkaUiIcons.RikkaIcon(
-                        name = iconName,
-                        size = 14.dp,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        variant = "line",
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!iconName.isNullOrBlank()) {
+                        RikkaUiIcons.RikkaIcon(
+                            name = iconName,
+                            size = 14.dp,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            variant = "line",
+                        )
+                    }
+                    InlineMathText(
+                        text = label,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text(
-                    text = label,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (sub.isNotEmpty()) {
+                    InlineMathText(
+                        text = sub,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            if (sub.isNotEmpty()) {
-                Text(
-                    text = sub,
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
-                )
-            }
-        }
-        Text(
-            text = value,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = valColor,
-            textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-            modifier = Modifier.widthIn(max = 156.dp),
-        )
-    }
+        },
+        trailing = {
+            InlineMathText(
+                text = value,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = valColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+            )
+        },
+    )
 }
 
 @Composable
@@ -1455,7 +2359,7 @@ private fun RenderCallout(node: RikkaNode.ElementNode, props: Map<String, Any?>,
     val shape = RoundedCornerShape(14.dp)
     Row(
         modifier = Modifier
-            .fillMaxWidth()
+            .fillBlockWidth(ctx)
             .acrylicSurface(shape = shape, highOpacity = false)
             .background(accent.copy(alpha = if (ctx.dark) 0.13f else 0.08f), shape)
             .border(1.dp, accent.copy(alpha = if (ctx.dark) 0.34f else 0.25f), shape)
@@ -1471,14 +2375,14 @@ private fun RenderCallout(node: RikkaNode.ElementNode, props: Map<String, Any?>,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (title.isNotEmpty()) {
-                Text(
+                InlineMathText(
                     text = title,
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            RenderInlineFlow(node.children, ctx)
+            RenderInlineFlow(node.children, ctx.copy(inRow = false))
         }
     }
 }
@@ -1488,46 +2392,62 @@ private fun RenderProgress(props: Map<String, Any?>, ctx: RenderCtx) {
     val maxVal = RikkaUiExpr.toDouble(props["max"]).let { if (it.isFinite() && it > 0.0) it else 100.0 }
     val curVal = RikkaUiExpr.toDouble(props["value"]).let { if (it.isFinite()) it else 0.0 }
     val pct = (curVal / maxVal).toFloat().coerceIn(0f, 1f)
+    val shouldAnimate = props["animate"] == null || RikkaUiExpr.isTruthy(props["animate"])
+    val animatedPct by animateFloatAsState(
+        targetValue = pct,
+        animationSpec = if (!shouldAnimate || ctx.isDraggingControl.value) snap() else tween(200, easing = FastOutSlowInEasing),
+        label = "ProgressFill",
+    )
     val label = props["label"]?.toString().orEmpty()
     val valueText = props["valueText"]?.toString() ?: "${(pct * 100f).roundToInt()}%"
     val tone = props["tone"]?.toString()?.lowercase() ?: "accent"
 
     val barBrush = when (tone) {
-        "success" -> Brush.horizontalGradient(listOf(Color(0xFF10B981), Color(0xFF34D399)))
-        "warning" -> Brush.horizontalGradient(listOf(Color(0xFFF59E0B), Color(0xFFFBBF24)))
-        "danger" -> Brush.horizontalGradient(listOf(Color(0xFFEF4444), Color(0xFFF87171)))
-        "info" -> Brush.horizontalGradient(listOf(Color(0xFF38BDF8), Color(0xFF60A5FA)))
-        // Signature RikkaHub cyan-to-mint gradient progress bar (matches user screenshot!)
-        else -> Brush.horizontalGradient(listOf(Color(0xFF60A5FA), Color(0xFF5EEAD4)))
+        "success" -> Brush.horizontalGradient(listOf(ctx.palette.success, ctx.palette.success.copy(alpha = 0.8f)))
+        "warning" -> Brush.horizontalGradient(listOf(ctx.palette.warning, ctx.palette.warning.copy(alpha = 0.8f)))
+        "danger" -> Brush.horizontalGradient(listOf(ctx.palette.danger, ctx.palette.danger.copy(alpha = 0.8f)))
+        "info" -> Brush.horizontalGradient(listOf(ctx.palette.info, ctx.palette.accent))
+        else -> Brush.horizontalGradient(listOf(ctx.palette.accent, lerp(ctx.palette.accent, MaterialTheme.colorScheme.tertiary, 0.45f)))
     }
-    val trackBg = if (ctx.dark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.09f)
+    val trackBg = MaterialTheme.colorScheme.onSurface.copy(alpha = if (ctx.dark) 0.12f else 0.09f)
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillBlockWidth(ctx),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         if (label.isNotEmpty() || valueText.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = label,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = valueText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                )
-            }
+            AdaptiveKeyValueRow(
+                gap = 8.dp,
+                minLeadReadableDp = 78.dp,
+                minTrailReadableDp = 48.dp,
+                maxTrailFraction = 0.45f,
+                trailCanWrap = true,
+                modifier = Modifier.fillBlockWidth(ctx),
+                leading = {
+                    if (label.isNotEmpty()) {
+                        InlineMathText(
+                            text = label,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                trailing = {
+                    if (valueText.isNotEmpty()) {
+                        InlineMathText(
+                            text = valueText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                },
+            )
         }
         Box(
             modifier = Modifier
@@ -1536,10 +2456,10 @@ private fun RenderProgress(props: Map<String, Any?>, ctx: RenderCtx) {
                 .clip(RoundedCornerShape(999.dp))
                 .background(trackBg),
         ) {
-            if (pct > 0f) {
+            if (animatedPct > 0f) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(pct)
+                        .fillMaxWidth(animatedPct)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(999.dp))
                         .background(barBrush),
@@ -1549,6 +2469,7 @@ private fun RenderProgress(props: Map<String, Any?>, ctx: RenderCtx) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RenderStat(props: Map<String, Any?>, ctx: RenderCtx) {
     val label = props["label"]?.toString().orEmpty()
@@ -1560,7 +2481,7 @@ private fun RenderStat(props: Map<String, Any?>, ctx: RenderCtx) {
     val iconName = props["icon"]?.toString()
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillBlockWidth(ctx),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         if (label.isNotEmpty() || !iconName.isNullOrBlank()) {
@@ -1577,16 +2498,18 @@ private fun RenderStat(props: Map<String, Any?>, ctx: RenderCtx) {
                     )
                 }
                 if (label.isNotEmpty()) {
-                    Text(
+                    InlineMathText(
                         text = label,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
         }
-        Text(
+        InlineMathText(
             text = rawVal + if (unit.isNotEmpty()) " $unit" else "",
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
@@ -1596,9 +2519,10 @@ private fun RenderStat(props: Map<String, Any?>, ctx: RenderCtx) {
             overflow = TextOverflow.Ellipsis,
         )
         if (delta.isNotEmpty() || caption.isNotEmpty()) {
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 if (delta.isNotEmpty()) {
                     val deltaCol = when (trend) {
@@ -1611,10 +2535,17 @@ private fun RenderStat(props: Map<String, Any?>, ctx: RenderCtx) {
                         "down" -> "↓ "
                         else -> ""
                     }
-                    Text(text = arrow + delta, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = deltaCol)
+                    InlineMathText(
+                        text = arrow + delta,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = deltaCol,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (caption.isNotEmpty()) {
-                    Text(
+                    InlineMathText(
                         text = caption,
                         fontSize = 11.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
@@ -1684,7 +2615,7 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
+                InlineMathText(
                     text = label,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1701,7 +2632,7 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
         rawCols.map { (key, _) ->
             @Composable {
                 val cell = RikkaUiExpr.displayValue(row[key]) ?: row[key]?.toString().orEmpty()
-                Text(
+                InlineMathText(
                     text = cell,
                     fontSize = 12.5.sp,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1712,15 +2643,51 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
         }
     }
 
-    DataTable(
-        headers = headers,
-        rows = bodyRows,
-        cellPadding = 6.dp,
-        columnMinWidths = List(rawCols.size) { 78.dp },
-        columnMaxWidths = List(rawCols.size) { 210.dp },
-        shape = RoundedCornerShape(14.dp),
-        outerBorder = BorderStroke(1.dp, acrylicDividerColor()),
-    )
+    val exportable = RikkaUiExpr.isTruthy(props["exportable"])
+    Column(
+        modifier = Modifier.fillBlockWidth(ctx),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (exportable && sortedRows.isNotEmpty() && ctx.onExportCsv != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(acrylicSubSurfaceTint())
+                        .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(999.dp))
+                        .clickable { ctx.onExportCsv.invoke(sortedRows, rawCols) }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RikkaUiIcons.RikkaIcon(
+                        name = "download",
+                        size = 12.dp,
+                        tint = ctx.palette.accent,
+                        variant = "line",
+                    )
+                    Text(
+                        text = stringResource(R.string.rikka_ui_export_csv),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = ctx.palette.accent,
+                    )
+                }
+            }
+        }
+        DataTable(
+            headers = headers,
+            rows = bodyRows,
+            cellPadding = 6.dp,
+            columnMinWidths = List(rawCols.size) { 78.dp },
+            columnMaxWidths = List(rawCols.size) { 210.dp },
+            shape = RoundedCornerShape(14.dp),
+            outerBorder = BorderStroke(1.dp, acrylicDividerColor()),
+        )
+    }
 }
 
 @Composable
@@ -1796,7 +2763,7 @@ private fun RenderSearchImage(props: Map<String, Any?>, ctx: RenderCtx) {
             }
         }
         if (caption.isNotEmpty()) {
-            Text(
+            InlineMathText(
                 text = caption,
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

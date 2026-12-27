@@ -1,5 +1,12 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -16,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -34,6 +43,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -49,6 +59,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.delay
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -117,6 +129,7 @@ internal fun ComposerFanButton(
     val currentActions by rememberUpdatedState(actions)
     var open by remember { mutableStateOf(false) }
     var selected by remember { mutableIntStateOf(-1) }
+    var hasHoveredAction by remember { mutableStateOf(false) }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier.clip(CircleShape)
@@ -134,6 +147,7 @@ internal fun ComposerFanButton(
                     val press = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
                     if (press.id != down.id) return@awaitEachGesture
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    hasHoveredAction = false
                     open = true
                     try {
                         while (true) {
@@ -150,6 +164,9 @@ internal fun ComposerFanButton(
                                 (change.position.y - size.height / 2f) / density,
                                 selected,
                             )
+                            if (hit >= 0) {
+                                hasHoveredAction = true
+                            }
                             if (hit != selected && hit >= 0) {
                                 haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                             }
@@ -161,6 +178,7 @@ internal fun ComposerFanButton(
                         }
                     } finally {
                         selected = -1
+                        hasHoveredAction = false
                         open = false
                     }
                 }
@@ -186,16 +204,46 @@ internal fun ComposerFanButton(
             popupPositionProvider = position,
             properties = PopupProperties(focusable = false, excludeFromSystemGesture = false, clippingEnabled = false),
         ) {
+            val headerAlpha = remember { Animatable(0f) }
+            LaunchedEffect(Unit) {
+                headerAlpha.animateTo(1f, tween(150, easing = FastOutSlowInEasing))
+            }
+            val inCancelZone = selected < 0 && hasHoveredAction
+            val releaseCancelText = stringResource(R.string.composer_fan_release_to_cancel)
+            val pillLabel = when {
+                selected >= 0 -> actions.getOrNull(selected)?.label ?: menuLabel
+                inCancelZone -> releaseCancelText
+                else -> menuLabel
+            }
+            val pillBg by animateColorAsState(
+                targetValue = if (inCancelZone) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.inverseSurface,
+                animationSpec = tween(140),
+                label = "FanPillBg",
+            )
+            val pillFg by animateColorAsState(
+                targetValue = if (inCancelZone) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.inverseOnSurface,
+                animationSpec = tween(140),
+                label = "FanPillFg",
+            )
+
             Box(Modifier.size(width.dp, 236.dp), contentAlignment = AbsoluteAlignment.TopLeft) {
                 Surface(
-                    modifier = Modifier.align(Alignment.TopCenter).widthIn(max = (width - 12).dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .widthIn(max = (width - 12).dp)
+                        .graphicsLayer {
+                            alpha = headerAlpha.value
+                            val s = 0.92f + 0.08f * headerAlpha.value
+                            scaleX = s
+                            scaleY = s
+                        },
                     shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.inverseSurface,
-                    contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                    color = pillBg,
+                    contentColor = pillFg,
                     shadowElevation = 3.dp,
                 ) {
                     Text(
-                        text = actions.getOrNull(selected)?.label ?: menuLabel,
+                        text = pillLabel,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 2,
@@ -203,19 +251,50 @@ internal fun ComposerFanButton(
                     )
                 }
                 actions.forEachIndexed { index, action ->
+                    val enterProgress = remember(index) { Animatable(0f) }
+                    LaunchedEffect(index) {
+                        if (index > 0) delay(index * 20L)
+                        enterProgress.animateTo(1f, tween(150, easing = FastOutSlowInEasing))
+                    }
+                    val p = enterProgress.value
                     val radians = Math.toRadians(geometry.angle(index).toDouble())
-                    val x = centerX + direction * geometry.radius * cos(radians).toFloat()
-                    val y = centerY - geometry.radius * sin(radians).toFloat()
-                    val diameter = if (index == selected) 58 else 50
+                    // Expand cleanly from anchor center with 150ms scale(0.92 -> 1f) + alpha & 20ms stagger
+                    val effectiveRadius = geometry.radius * (0.72f + 0.28f * p)
+                    val x = centerX + direction * effectiveRadius * cos(radians).toFloat()
+                    val y = centerY - effectiveRadius * sin(radians).toFloat()
+                    val isSel = index == selected
+                    val diameter by animateDpAsState(
+                        targetValue = if (isSel) 58.dp else 50.dp,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+                        label = "FanItemDiameter",
+                    )
                     val scheme = MaterialTheme.colorScheme
+                    val itemBg by animateColorAsState(
+                        targetValue = if (isSel) scheme.primaryContainer else scheme.surfaceContainerHigh,
+                        animationSpec = tween(140),
+                        label = "FanItemBg",
+                    )
+                    val itemBorder by animateColorAsState(
+                        targetValue = if (isSel) scheme.primary else scheme.outlineVariant,
+                        animationSpec = tween(140),
+                        label = "FanItemBorder",
+                    )
                     Surface(
-                        modifier = Modifier.absoluteOffset((x - diameter / 2).dp, (y - diameter / 2).dp).size(diameter.dp),
-                        color = if (index == selected) scheme.primaryContainer else scheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .absoluteOffset(x.dp - diameter / 2, y.dp - diameter / 2)
+                            .size(diameter)
+                            .graphicsLayer {
+                                alpha = p
+                                val s = 0.92f + 0.08f * p
+                                scaleX = s
+                                scaleY = s
+                            },
+                        color = itemBg,
                         shape = CircleShape,
-                        shadowElevation = 5.dp,
+                        shadowElevation = if (isSel) 7.dp else 4.dp,
                         border = androidx.compose.foundation.BorderStroke(
-                            if (index == selected) 2.dp else 1.dp,
-                            if (index == selected) scheme.primary else scheme.outlineVariant,
+                            if (isSel) 2.dp else 1.dp,
+                            itemBorder,
                         ),
                     ) {
                         Box(contentAlignment = Alignment.Center) {

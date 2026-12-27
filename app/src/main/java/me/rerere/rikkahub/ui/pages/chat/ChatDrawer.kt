@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -35,6 +36,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -43,7 +45,9 @@ import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,6 +66,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -87,6 +93,8 @@ import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.hugeicons.stroke.Pin
+import me.rerere.hugeicons.stroke.PinOff
 import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.hugeicons.stroke.Robot01
 import me.rerere.hugeicons.stroke.Search01
@@ -108,8 +116,15 @@ import me.rerere.rikkahub.data.db.entity.ScheduledJobEntity
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.rikkaui.PinnedRikkaWidget
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiStateStore
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
+import me.rerere.rikkahub.ui.components.ui.PillSegmentItem
+import me.rerere.rikkahub.ui.components.ui.PillSegmentedControl
 import me.rerere.rikkahub.ui.components.ui.UpdateCard
+import me.rerere.rikkahub.ui.components.ui.rememberLiveNowMillis
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
 import me.rerere.rikkahub.ui.hooks.rememberIsPlayStoreVersion
@@ -308,12 +323,22 @@ fun ChatDrawerContent(
         }
     }
 
+    val rikkaUiStateStore = remember(context) { RikkaUiStateStore.getInstance(context) }
+    val pinnedWidgets by rikkaUiStateStore.pinnedWidgets.collectAsStateWithLifecycle()
+    var activePinnedWidget by remember { mutableStateOf<PinnedRikkaWidget?>(null) }
+    var pinsExpanded by rememberSaveable { mutableStateOf(false) }
+    val compactHeight = LocalConfiguration.current.screenHeightDp < 560 * LocalDensity.current.fontScale ||
+        scratchpadExpanded || pinsExpanded
+
     ModalDrawerSheet(
-        modifier = Modifier.width(320.dp),
+        modifier = Modifier
+            .widthIn(min = 280.dp, max = 360.dp)
+            .fillMaxWidth(0.92f),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxHeight()
+                .then(if (compactHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -490,68 +515,97 @@ fun ChatDrawerContent(
                 }
             }
 
-            // 3. 4-Tab Segmented Selector: 进行中 | 已完成 | 产物 | 例行
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                val tabs = listOf(
-                    stringResource(R.string.drawer_tab_active),
-                    stringResource(R.string.drawer_tab_done),
-                    stringResource(R.string.drawer_tab_artifacts),
-                    stringResource(R.string.drawer_tab_routines_short),
-                )
-                tabs.forEachIndexed { idx, label ->
-                    val selected = selectedTab == idx
-                    val showAmberDot = idx == 0 && awaitingCount > 0 && !selected
-                    val showCount = idx == 0 && activeTasks.isNotEmpty()
-                    Surface(
-                        onClick = { selectedTab = idx },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
-                        tonalElevation = if (selected) 2.dp else 0.dp,
-                        modifier = Modifier.weight(1f),
+            // 2.5. Pinned `rikka-ui` Micro-App Widgets Strip
+            if (pinnedWidgets.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .clickable { pinsExpanded = !pinsExpanded }.padding(horizontal = 4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-                        ) {
-                            if (showAmberDot) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.tertiary),
-                                )
+                        Icon(
+                            imageVector = HugeIcons.Pin,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.drawer_pinned_widgets_label) + " · ${pinnedWidgets.size}",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f),
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Icon(
+                            imageVector = if (pinsExpanded) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
+                            contentDescription = stringResource(if (pinsExpanded) R.string.code_block_collapse else R.string.code_block_expand),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (pinsExpanded) Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        pinnedWidgets.forEach { widget ->
+                            Surface(
+                                onClick = { activePinnedWidget = widget },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                                modifier = Modifier.widthIn(max = 206.dp).heightIn(min = 48.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.Sparkles,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = widget.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
-                            Text(
-                                text = if (showCount) "$label·${activeTasks.size}" else label,
-                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = when {
-                                    selected -> MaterialTheme.colorScheme.onSurface
-                                    showAmberDot -> MaterialTheme.colorScheme.tertiary
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
                 }
             }
+
+            // 3. Unified Rounded-Capsule 4-Tab Segmented Selector: 进行中 | 已完成 | 产物 | 例行
+            val activeLabel = stringResource(R.string.drawer_tab_active)
+            val segItems = listOf(
+                PillSegmentItem(
+                    label = if (activeTasks.isNotEmpty()) "$activeLabel·${activeTasks.size}" else activeLabel,
+                    badgeDotColor = if (awaitingCount > 0) MaterialTheme.colorScheme.tertiary else null,
+                    status = if (awaitingCount > 0) stringResource(R.string.drawer_pending_count, awaitingCount) else null,
+                    accentUnselectedColor = if (awaitingCount > 0) MaterialTheme.colorScheme.tertiary else null,
+                ),
+                PillSegmentItem(label = stringResource(R.string.drawer_tab_done)),
+                PillSegmentItem(label = stringResource(R.string.drawer_tab_artifacts)),
+                PillSegmentItem(label = stringResource(R.string.drawer_tab_routines_short)),
+            )
+            PillSegmentedControl(
+                items = segItems,
+                selectedIndex = selectedTab,
+                onSelect = { selectedTab = it },
+            )
 
             val scheduleToggleErrorMsg = stringResource(R.string.drawer_toggle_schedule_failed)
             // Main Scrollable Feed Area
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .then(if (compactHeight) Modifier.heightIn(min = 220.dp, max = 420.dp) else Modifier.weight(1f)),
                 contentPadding = PaddingValues(vertical = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -1006,6 +1060,81 @@ fun ChatDrawerContent(
         }
     }
 
+    // Live interactive sheet for a pinned `rikka-ui` micro-app widget
+    activePinnedWidget?.let { widget ->
+        ModalBottomSheet(
+            onDismissRequest = { activePinnedWidget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Sparkles,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = widget.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            rikkaUiStateStore.unpinWidget(widget.id)
+                            activePinnedWidget = null
+                            toaster.show(context.getString(R.string.rikka_ui_unpinned_toast), type = ToastType.Normal)
+                        },
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.PinOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.rikka_ui_unpin_widget))
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    RikkaUiView(
+                        source = widget.source,
+                        streaming = false,
+                        allowMediaQueryNetwork = false,
+                        onClickCitation = {},
+                        renderMarkdown = { md -> MarkdownBlock(content = md) },
+                        surfaceKey = widget.surfaceKey ?: widget.id,
+                        pinnedId = widget.id,
+                        viewerId = widget.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+
     // Steer running task directly from Drawer
     steerTarget?.let { target ->
         SteerTaskDialog(
@@ -1190,13 +1319,7 @@ private fun DrawerActiveTaskCard(
         chatService.getProcessingStatusFlow(task.conversationId)
     }.collectAsStateWithLifecycle()
 
-    var nowMs by remember(task.conversationId) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(task.conversationId) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000L)
-        }
-    }
+    val nowMs = rememberLiveNowMillis(active = true)
     val durationMs = (nowMs - task.createdAtMs).coerceAtLeast(0L)
     val (contextTokens, contextWindow) = rememberTaskContextUsage(task)
     val statusColor = taskStatusColor(task.status)

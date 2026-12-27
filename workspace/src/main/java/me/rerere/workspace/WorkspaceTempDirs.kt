@@ -51,6 +51,16 @@ object WorkspaceTempDirs {
         return guestTempDir(workspaceDir)
     }
 
+    /**
+     * 为独立指定的客机 `/tmp` 目录（例如每任务隔离的 scratch 临时目录）安全创建 `.cache` / `.runtime`。
+     */
+    fun ensureGuestTempSubdirs(guestDir: File): File {
+        guestDir.mkdirs()
+        createDirsInside(guestDir, listOf(GUEST_CACHE_DIR))
+        createDirsInside(guestDir, listOf(GUEST_RUNTIME_DIR), ownerOnly = true)
+        return guestDir
+    }
+
     private fun createDirsInside(
         workspaceDir: File,
         segments: List<String>,

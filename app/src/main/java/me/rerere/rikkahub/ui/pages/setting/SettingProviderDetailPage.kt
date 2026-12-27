@@ -94,6 +94,7 @@ import androidx.compose.ui.util.fastFilter
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Modality
@@ -108,6 +109,12 @@ import me.rerere.ai.provider.resolveCapabilities
 import me.rerere.ai.provider.refreshAdvertisedModels
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.codex.CodexAccountRepository
+import me.rerere.rikkahub.data.codex.CodexTokenStatus
+import me.rerere.rikkahub.data.gemini.GeminiAccountRepository
+import me.rerere.rikkahub.data.gemini.GeminiTokenStatus
+import me.rerere.rikkahub.data.grok.GrokAccountRepository
+import me.rerere.rikkahub.data.grok.GrokTokenStatus
 import me.rerere.rikkahub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkahub.ui.components.ai.ModelModalityTag
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
@@ -288,6 +295,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                                 type = ToastType.Success
                             )
                         },
+                        onMutateProvider = onMutateProvider,
                         onDelete = {
                             showDeleteProviderDialog = true
                         }
@@ -348,26 +356,39 @@ private fun SettingProviderConfigPage(
     draft: ProviderSetting,
     onDraftChange: (ProviderSetting) -> Unit,
     onEdit: (ProviderSetting) -> Unit,
+    onMutateProvider: ((ProviderSetting) -> ProviderSetting) -> Unit,
     onDelete: () -> Unit
 ) {
     if (provider is ProviderSetting.Codex) {
         CodexProviderConfigure(
             provider = provider,
-            onEdit = onEdit,
+            onMutate = { transform ->
+                onMutateProvider { latest ->
+                    if (latest is ProviderSetting.Codex) transform(latest) else latest
+                }
+            },
         )
         return
     }
     if (provider is ProviderSetting.Grok) {
         GrokProviderConfigure(
             provider = provider,
-            onEdit = onEdit,
+            onMutate = { transform ->
+                onMutateProvider { latest ->
+                    if (latest is ProviderSetting.Grok) transform(latest) else latest
+                }
+            },
         )
         return
     }
     if (provider is ProviderSetting.GeminiOAuth) {
         GeminiProviderConfigure(
             provider = provider,
-            onEdit = onEdit,
+            onMutate = { transform ->
+                onMutateProvider { latest ->
+                    if (latest is ProviderSetting.GeminiOAuth) transform(latest) else latest
+                }
+            },
         )
         return
     }
@@ -612,8 +633,35 @@ private fun ModelList(
     val connectionKey = remember(providerSetting) {
         providerSetting.copyProvider(models = emptyList())
     }
+    val codexRepo = if (providerSetting is ProviderSetting.Codex) koinInject<CodexAccountRepository>() else null
+    val grokRepo = if (providerSetting is ProviderSetting.Grok) koinInject<GrokAccountRepository>() else null
+    val geminiRepo = if (providerSetting is ProviderSetting.GeminiOAuth) koinInject<GeminiAccountRepository>() else null
+    val emptyCodexAccounts = remember { MutableStateFlow(emptyList<me.rerere.rikkahub.data.codex.CodexAccount>()) }
+    val emptyGrokAccounts = remember { MutableStateFlow(emptyList<me.rerere.rikkahub.data.grok.GrokAccount>()) }
+    val emptyGeminiAccounts = remember { MutableStateFlow(emptyList<me.rerere.rikkahub.data.gemini.GeminiAccount>()) }
+    val codexAccounts by (codexRepo?.accounts ?: emptyCodexAccounts).collectAsStateWithLifecycle()
+    val grokAccounts by (grokRepo?.accounts ?: emptyGrokAccounts).collectAsStateWithLifecycle()
+    val geminiAccounts by (geminiRepo?.accounts ?: emptyGeminiAccounts).collectAsStateWithLifecycle()
+    val oauthAccountKey = remember(providerSetting::class, codexAccounts, grokAccounts, geminiAccounts) {
+        when (providerSetting) {
+            is ProviderSetting.Codex -> codexAccounts
+                .filter { it.enabled && it.tokenStatus != CodexTokenStatus.INVALID }
+                .map { it.id }
+            is ProviderSetting.Grok -> grokAccounts
+                .filter { it.enabled && it.tokenStatus != GrokTokenStatus.INVALID }
+                .map { it.id }
+            is ProviderSetting.GeminiOAuth -> geminiAccounts
+                .filter { it.enabled && it.tokenStatus != GeminiTokenStatus.INVALID }
+                .map { it.id }
+            else -> null
+        }
+    }
     val cacheDir = LocalContext.current.cacheDir
-    val modelList by produceState<List<Model>>(emptyList(), connectionKey) {
+    val modelList by produceState<List<Model>>(emptyList(), connectionKey, oauthAccountKey) {
+        if (oauthAccountKey != null && oauthAccountKey.isEmpty()) {
+            value = emptyList()
+            return@produceState
+        }
         if (localRuntime == null && providerSetting !is ProviderSetting.AICore) launch {
             if (ModelsDevCatalog.load(cacheDir, refresh = true)) {
                 value = value.map { it.resolveCapabilities(providerSetting) }
@@ -761,20 +809,62 @@ private fun ModelList(
     }
 }
 
+internal fun applyManualModelId(
+    model: Model,
+    id: String,
+    parentProvider: ProviderSetting?,
+    remoteModels: List<Model>,
+): Model {
+    val discovered = remoteModels.firstOrNull { it.modelId == id }
+    return if (discovered != null) {
+        model.copy(
+            modelId = id,
+            displayName = discovered.displayName.ifBlank { id },
+            type = discovered.type,
+            inputModalities = discovered.inputModalities,
+            outputModalities = discovered.outputModalities,
+            abilities = discovered.abilities,
+            contextLength = discovered.contextLength,
+            supportedParameters = discovered.supportedParameters,
+            pricePromptPerToken = discovered.pricePromptPerToken,
+            priceCompletionPerToken = discovered.priceCompletionPerToken,
+            supportedReasoningLevels = discovered.supportedReasoningLevels,
+            advertised = discovered.advertised,
+            capabilityScope = discovered.capabilityScope,
+        )
+    } else {
+        val base = model.copy(
+            modelId = id,
+            displayName = id,
+            type = ModelType.CHAT,
+            inputModalities = listOf(Modality.TEXT),
+            outputModalities = listOf(Modality.TEXT),
+            abilities = emptyList(),
+            contextLength = null,
+            supportedParameters = emptyList(),
+            pricePromptPerToken = null,
+            priceCompletionPerToken = null,
+            advertised = null,
+            supportedReasoningLevels = emptyList(),
+            capabilityScope = null,
+        )
+        parentProvider?.let { base.resolveCapabilities(it, newModel = true) } ?: base
+    }
+}
+
 @Composable
 private fun ModelSettingsForm(
     model: Model,
     onModelChange: (Model) -> Unit,
     isEdit: Boolean,
-    parentProvider: ProviderSetting? = null
+    parentProvider: ProviderSetting? = null,
+    remoteModels: List<Model> = emptyList(),
 ) {
     val pagerState = rememberPagerState { 3 }
     val scope = rememberCoroutineScope()
 
     fun setModelId(id: String) {
-        val next = model.copy(modelId = id, displayName = id, advertised = null,
-            supportedReasoningLevels = emptyList(), capabilityScope = null)
-        onModelChange(parentProvider?.let { next.resolveCapabilities(it, newModel = true) } ?: next)
+        onModelChange(applyManualModelId(model, id, parentProvider, remoteModels))
     }
 
     Column {
@@ -1050,7 +1140,8 @@ private fun AddModelButton(
                             model = modelState,
                             onModelChange = { dialogState.currentState = it },
                             isEdit = false,
-                            parentProvider = parentProvider
+                            parentProvider = parentProvider,
+                            remoteModels = models,
                         )
                     }
 

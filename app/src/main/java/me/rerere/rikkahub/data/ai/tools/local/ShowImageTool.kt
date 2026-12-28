@@ -21,17 +21,20 @@ import java.io.File
  * structured envelope with width/height/size for the LLM's own context.
  *
  * In-app chat:  the file:// URL renders inline in the assistant's message bubble.
- * Telegram bot: the existing reply pump in handleIncoming surfaces image parts to
- *               Telegram as photos automatically.
+ * Telegram bot: image parts whose path is inside the controlled Telegram outbound media
+ *               roots (task_artifacts/chat_files/upload/workspace/app-private cache) may be
+ *               delivered as photos by the reply/rescue path. Showing a file does NOT grant
+ *               Telegram egress permission: `/sdcard` and arbitrary external paths are still
+ *               rejected by the outbound media allowlist (use an allowed root + normal
+ *               `telegram_send_photo` approval when Telegram delivery is intended).
  *
  * Path arg accepts:
  *  - `~/foo.png` (workspace tilde-expanded by [AgentWorkspace])
  *  - `/sdcard/Pictures/...` (any user-visible path)
  *  - any path PathSafetyGuard allows
  *
- * No approval required — same risk profile as `take_photo`, which is also
- * auto-approved (the LLM can already see arbitrary screen content; reading a file
- * the file tools can already read isn't a privilege escalation).
+ * Normal tool-approval policy applies; `show_image` is not auto-approved for Telegram
+ * delivery and never widens Telegram's outbound file boundary.
  *
  * [modelCanSeeImages] gates what the LLM is told in the result envelope. The
  * `UIMessagePart.Image` is always returned (it's the *user's* display — the in-app bubble
@@ -45,7 +48,7 @@ fun showImageTool(
     modelCanSeeImages: Boolean = true,
 ): Tool = Tool(
     name = "show_image",
-    description = "Display an image file inline in the chat (Telegram: sends as a real photo). Use when the user wants to see an image at a known path, or after take_photo to surface the result. Path accepts ~ or absolute. Supported: PNG, JPEG, WebP, GIF, BMP.",
+    description = "Display an image file inline in the chat (Telegram auto-delivery only for images inside the app's allowed media roots). Use when the user wants to see an image at a known path, or after take_photo to surface the result. Path accepts ~ or absolute. Supported: PNG, JPEG, WebP, GIF, BMP.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {

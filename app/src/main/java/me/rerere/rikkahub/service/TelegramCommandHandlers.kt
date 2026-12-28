@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.service
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
@@ -19,6 +20,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.telegram.TelegramCallbackQuery
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import me.rerere.rikkahub.data.telegram.TelegramIncomingMessage
+import me.rerere.rikkahub.data.telegram.telegramOutboundMediaRoots
 import me.rerere.rikkahub.service.TelegramBotService.Companion.ApprovalPromptRegistry
 import me.rerere.rikkahub.service.TelegramBotService.Companion.BUILT_IN_COMMANDS
 import me.rerere.rikkahub.service.TelegramBotService.Companion.DOCTOR_FIX_CB_PREFIX
@@ -556,6 +558,94 @@ internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
     }
 }
 
+internal data class TelegramRescueImageTarget(
+    val toolName: String,
+    val file: java.io.File,
+    val caption: String,
+)
+
+/**
+ * Pure selection/allowlist stage for the empty-final-reply image rescue. Tool output paths
+ * (JSON path keys or `file://` image parts) are resolved through the same canonical
+ * [resolveLocalArtifactFile] allowlist used by `telegram_send_photo`/`telegram_send_document`,
+ * so paths outside the controlled app media roots (e.g. /sdcard), directory paths, traversal,
+ * and symlink escapes are rejected before any Telegram send call.
+ */
+internal fun findTelegramRescueImageTarget(
+    tools: List<UIMessagePart.Tool>,
+    allowedRoots: List<java.io.File>,
+): TelegramRescueImageTarget? {
+    if (tools.isEmpty() || allowedRoots.isEmpty()) return null
+    val rescueable = setOf(
+        "take_photo",
+        "show_image",
+    )
+    // Walk newest-first so if the model took multiple screenshots we send the last one.
+    for (tool in tools.asReversed()) {
+        if (tool.toolName !in rescueable) continue
+        val outText = tool.output.filterIsInstance<UIMessagePart.Text>()
+            .joinToString("") { it.text }
+        val parsed = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(outText)
+                as? kotlinx.serialization.json.JsonObject
+        }.getOrNull() ?: continue
+        // Tools emit success either as a JSON boolean (`put("success", true)`) or
+        // a quoted-string boolean. JsonPrimitive.booleanOrNull handles the boolean
+        // case; toBooleanStrictOrNull catches the string case. Either path = ok.
+        val ok = parsed["success"]?.jsonPrimitive?.let { p ->
+            p.booleanOrNull ?: p.contentOrNull?.toBooleanStrictOrNull()
+        } == true
+        if (!ok) continue
+        val candidatePaths = buildList<String> {
+            for (key in listOf("gallery_path", "file_path", "path")) {
+                parsed[key]?.jsonPrimitive?.contentOrNull
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.startsWith("(") }
+                    ?.let(::add)
+            }
+            // take_photo saves the copy the model sees under cacheDir and returns it as an
+            // Image part even when gallery_path is an external MediaStore path. Including
+            // the image part lets the allowlist rescue the safe cache copy while still
+            // rejecting the external gallery path.
+            tool.output.filterIsInstance<UIMessagePart.Image>()
+                .map { it.url }
+                .forEach(::add)
+        }
+        val file = candidatePaths.asSequence()
+            .mapNotNull { resolveLocalArtifactFile(it, allowedRoots) }
+            .firstOrNull() ?: continue
+        val caption = when (tool.toolName) {
+            "take_photo" ->
+                "📸 (rescued — model captured the photo but didn't reply with a description)"
+            "show_image" ->
+                "📸 (rescued — model surfaced an image but didn't reply with a description)"
+            else ->
+                "📸 (rescued — model captured an image but didn't reply with a description)"
+        }
+        return TelegramRescueImageTarget(tool.toolName, file, caption)
+    }
+    return null
+}
+
+internal suspend fun rescueTelegramImageFromTools(
+    tools: List<UIMessagePart.Tool>,
+    allowedRoots: List<java.io.File>,
+    authorize: suspend () -> Boolean,
+    sendPhoto: suspend (java.io.File, String) -> Unit,
+): Boolean {
+    if (!authorize()) return false
+    val target = findTelegramRescueImageTarget(tools, allowedRoots) ?: return false
+    if (!authorize()) return false
+    return try {
+        sendPhoto(target.file, target.caption)
+        true
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        false
+    }
+}
+
 /**
  * Rescue an image artifact when the model called an image-producing tool but forgot
  * to chain into `telegram_send_photo`. Returns true if we actually dispatched a
@@ -567,8 +657,9 @@ internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
  *
  * Walks the most recent assistant message's tool calls newest-first, finds the
  * first one matching the allowlist whose output JSON has `success: true` and any of
- * the recognised path keys pointing at an existing local image file, then sends
- * that file via the Telegram Bot API with a caption that explains the rescue.
+ * the recognised path keys / Image parts pointing at an existing local image file
+ * inside the Telegram outbound media allowlist, then sends that file via the
+ * Telegram Bot API with a caption that explains the rescue.
  */
 internal suspend fun TelegramBotService.tryRescueImageFromTurn(
     convId: Uuid,
@@ -584,54 +675,26 @@ internal suspend fun TelegramBotService.tryRescueImageFromTurn(
     }.getOrNull() ?: return false
     val tools = lastAssistant.parts.filterIsInstance<UIMessagePart.Tool>()
     if (tools.isEmpty()) return false
-    // Tools that produce a single image file we can re-upload as a photo. Order
-    // doesn't matter — we walk the assistant's tool calls newest-first.
-    val rescueable = setOf(
-        "take_photo",
-        "show_image",
+    val allowedRoots = telegramOutboundMediaRoots(
+        filesDir = applicationContext.filesDir,
+        cacheDir = applicationContext.cacheDir,
     )
-    // Walk newest-first so if the model took multiple screenshots we send the last one.
-    for (tool in tools.reversed()) {
-        if (tool.toolName !in rescueable) continue
-        val outText = tool.output.filterIsInstance<UIMessagePart.Text>()
-            .joinToString("") { it.text }
-        val parsed = runCatching {
-            kotlinx.serialization.json.Json.parseToJsonElement(outText)
-                as? kotlinx.serialization.json.JsonObject
-        }.getOrNull() ?: continue
-        // Tools emit success either as a JSON boolean (`put("success", true)`) or
-        // a quoted-string boolean. JsonPrimitive.booleanOrNull handles the boolean
-        // case; toBooleanStrictOrNull catches the string case. Either path = ok.
-        val ok = parsed["success"]?.jsonPrimitive?.let { p ->
-            p.booleanOrNull ?: p.contentOrNull?.toBooleanStrictOrNull()
-        } == true
-        if (!ok) continue
-        val path = parsed["gallery_path"]?.jsonPrimitive?.contentOrNull
-            ?.takeIf { it.isNotBlank() && !it.startsWith("(") }
-            ?: parsed["file_path"]?.jsonPrimitive?.contentOrNull
-            ?: parsed["path"]?.jsonPrimitive?.contentOrNull
-            ?: continue
-        val file = java.io.File(path)
-        if (!file.exists() || !file.isFile) continue
-        val caption = when (tool.toolName) {
-            "take_photo" ->
-                "📸 (rescued — model captured the photo but didn't reply with a description)"
-            "show_image" ->
-                "📸 (rescued — model surfaced an image but didn't reply with a description)"
-            else ->
-                "📸 (rescued — model captured an image but didn't reply with a description)"
-        }
-        if (!authorize()) return false
-        return runCatching {
-            client.sendPhoto(chatId, file, caption)
-            Log.i(TAG, "tryRescueImageFromTurn: sent ${tool.toolName} artifact")
-            true
-        }.getOrElse {
-            Log.w(TAG, "tryRescueImageFromTurn: sendPhoto failed", it)
-            false
-        }
-    }
-    return false
+    return rescueTelegramImageFromTools(
+        tools = tools,
+        allowedRoots = allowedRoots,
+        authorize = authorize,
+        sendPhoto = { file, caption ->
+            try {
+                client.sendPhoto(chatId, file, caption)
+                Log.i(TAG, "tryRescueImageFromTurn: sent rescued artifact")
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                Log.w(TAG, "tryRescueImageFromTurn: sendPhoto failed", t)
+                throw t
+            }
+        },
+    )
 }
 
 /**

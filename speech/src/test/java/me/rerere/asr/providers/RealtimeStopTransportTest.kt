@@ -52,7 +52,7 @@ class RealtimeStopTransportTest {
         )
 
         assertEquals(listOf(COMMIT_EVENT_JSON), transport.sent)
-        assertEquals(1000, transport.closedCode)
+        assertEquals(1000, transport.closedCode ?: -1)
         assertEquals("stop", transport.closedReason)
         assertFalse(timedOut)
         assertTrue(pending.value.isSettled)
@@ -84,7 +84,7 @@ class RealtimeStopTransportTest {
         )
 
         assertEquals(1, transport.sent.size)
-        assertEquals(1000, transport.closedCode)
+        assertEquals(1000, transport.closedCode ?: -1)
         assertTrue(pending.value.isSettled)
         recorderScope.cancel()
     }
@@ -105,7 +105,7 @@ class RealtimeStopTransportTest {
 
         assertTrue(timedOut)
         assertTrue(transport.sent.single() == COMMIT_EVENT_JSON)
-        assertEquals(1000, transport.closedCode)
+        assertEquals(1000, transport.closedCode ?: -1)
         assertTrue("pending waits for a final event after timeout", pending.value.awaitingCommit)
     }
 
@@ -125,6 +125,6 @@ class RealtimeStopTransportTest {
 
         assertFalse(timedOut)
         assertTrue(pending.value.isSettled)
-        assertEquals(1000, transport.closedCode)
+        assertEquals(1000, transport.closedCode ?: -1)
     }
 }

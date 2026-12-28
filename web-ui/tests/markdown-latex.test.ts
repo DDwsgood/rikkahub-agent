@@ -33,9 +33,31 @@ test("disabled LaTeX leaves math unrendered without KaTeX", () => {
   assert.match(block, /\\frac\{a\}\{b\}/);
 });
 
+function assertNoActiveHtml(html: string) {
+  const tags = html.match(/<[^>]*>/g) ?? [];
+  for (const tag of tags) {
+    assert.doesNotMatch(
+      tag,
+      /^<\s*(?:script|iframe|object|embed|svg|img|style|link|meta|form|base|video|audio|source)\b/i,
+      `unexpected raw HTML tag: ${tag}`,
+    );
+    assert.doesNotMatch(tag, /\son[a-z]+\s*=/i, `unexpected event handler attribute: ${tag}`);
+    assert.doesNotMatch(
+      tag,
+      /\s(?:href|src|action|formaction|xlink:href)\s*=\s*["']?\s*(?:javascript|data|vbscript|file):/i,
+      `unexpected dangerous URL attribute: ${tag}`,
+    );
+  }
+}
+
 test("disabled LaTeX keeps raw HTML inert", () => {
-  const html = renderWithLatexPreference("<script>alert(1)</script><img src=x onerror=alert(1)>", false);
-  assert.doesNotMatch(html, /<script\b/i);
-  assert.doesNotMatch(html, /<img\b/i);
-  assert.doesNotMatch(html, /\sonerror\s*=/i);
+  const html = renderWithLatexPreference(
+    "<script>alert(1)</script><img src=x onerror=alert(1)>",
+    false,
+  );
+  // Raw HTML stays escaped text instead of becoming real elements/attributes.
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(html, /<\s*\/?\s*(?:script|img)\b/i);
+  assertNoActiveHtml(html);
 });

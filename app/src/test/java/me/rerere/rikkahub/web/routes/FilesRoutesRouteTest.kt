@@ -116,12 +116,12 @@ class FilesRoutesRouteTest {
     }
 
     private suspend fun withServer(block: suspend (Fixture) -> Unit) {
-        val filesDir = tmp.newFolder("files-${Uuid.random()}")
+        val rootFilesDir = tmp.newFolder("files-${Uuid.random()}")
         val dao = FakeDao()
         val ownership = FakeOwnershipStore()
         val scope = AppScope()
         val context = object : ContextWrapper(null) {
-            override fun getFilesDir(): File = filesDir
+            override fun getFilesDir(): File = rootFilesDir
         }
         val filesManager = FilesManager(
             context = context,
@@ -149,7 +149,7 @@ class FilesRoutesRouteTest {
             .readTimeout(5, TimeUnit.SECONDS)
             .build()
         val fixture = Fixture(
-            filesDir = filesDir,
+            filesDir = rootFilesDir,
             dao = dao,
             ownership = ownership,
             client = client,

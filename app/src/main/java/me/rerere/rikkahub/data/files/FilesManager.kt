@@ -251,7 +251,7 @@ class FilesManager(
                 if (failures.isNotEmpty()) {
                     Logging.log(
                         TAG,
-                        "deleteChatFiles: cleanup failures=${failures.joinToString { it.message ?: it::class.simpleName }}",
+                        "deleteChatFiles: cleanup failures=${failures.joinToString { it.shortDiagnostic() }}",
                     )
                 }
             }
@@ -508,7 +508,7 @@ class FilesManager(
         runCatching { store.release(relativePath) }.onFailure { error ->
             Logging.log(
                 TAG,
-                "releaseUploadOwnership: failed for $relativePath: ${error.message ?: error::class.simpleName}",
+                "releaseUploadOwnership: failed for $relativePath: ${error.shortDiagnostic()}",
             )
         }
     }
@@ -518,7 +518,7 @@ class FilesManager(
         runCatching { store.pruneMissing(context.filesDir) }.onFailure { error ->
             Logging.log(
                 TAG,
-                "pruneUploadOwnership: failed: ${error.message ?: error::class.simpleName}",
+                "pruneUploadOwnership: failed: ${error.shortDiagnostic()}",
             )
         }
     }
@@ -604,6 +604,9 @@ data class SyncResult(
     val inserted: Int,
     val removed: Int,
 )
+
+private fun Throwable.shortDiagnostic(): String =
+    message?.takeIf { it.isNotBlank() } ?: this::class.simpleName.orEmpty().ifBlank { "unknown" }
 
 object FileFolders {
     const val UPLOAD = "upload"

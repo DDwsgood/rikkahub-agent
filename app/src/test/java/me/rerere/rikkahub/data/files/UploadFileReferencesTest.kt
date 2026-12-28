@@ -1,7 +1,8 @@
 package me.rerere.rikkahub.data.files
 
-import kotlinx.serialization.json.Json
-import me.rerere.rikkahub.utils.JsonInstant
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -52,26 +53,36 @@ class UploadFileReferencesTest {
         val uri = appFileUri(relative)
         val otherUri = appFileUri("upload/other.png")
 
-        val json = JsonInstant.encodeToString(
+        val json = JsonArray(
             listOf(
-                """{"role":"user","parts":[{"type":"text","text":"$otherUri"}]}""",
-                """{"role":"user","parts":[{"type":"text","text":"see $uri"}]}""",
+                JsonPrimitive("""{"role":"user","parts":[{"type":"text","text":"$otherUri"}]}"""),
+                JsonPrimitive("""{"role":"user","parts":[{"type":"text","text":"see $uri"}]}"""),
             )
-        )
+        ).toString()
         assertTrue(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 1))
         assertFalse(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 0))
         assertTrue(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = null))
 
-        val bodyOnly = JsonInstant.encodeToString(listOf("""{"text":"upload/a b!.png"}"""))
+        val bodyOnly = JsonArray(listOf(JsonPrimitive("""{"text":"upload/a b!.png"}"""))).toString()
         assertFalse(messageJsonReferencesUploadPath(bodyOnly, relative, filesDir, selectedIndex = null))
 
         val encodedUri = appFileUri("upload/a b!.png")
-        val escapedToolInput = JsonInstant.encodeToString(
-            listOf(mapOf("tool" to mapOf("input" to """{"url":"${encodedUri.replace("/", "\\/")}"}""")))
-        )
+        val escapedToolInput = JsonArray(
+            listOf(
+                JsonObject(
+                    mapOf(
+                        "tool" to JsonObject(
+                            mapOf("input" to JsonPrimitive("""{"url":"${encodedUri.replace("/", "\\/")}"}"""))
+                        )
+                    )
+                )
+            )
+        ).toString()
         assertTrue(messageJsonReferencesUploadPath(escapedToolInput, relative, filesDir, selectedIndex = null))
 
-        val external = JsonInstant.encodeToString(listOf("""{"url":"file:///other/path/$relative"}"""))
+        val external = JsonArray(
+            listOf(JsonPrimitive("""{"url":"file:///other/path/$relative"}"""))
+        ).toString()
         assertFalse(messageJsonReferencesUploadPath(external, relative, filesDir, selectedIndex = null))
     }
 
@@ -79,13 +90,11 @@ class UploadFileReferencesTest {
     fun `json element scanning handles nested JSON strings and Unicode without overmatching`() {
         val relative = "upload/%s".format("文件 1!.png")
         val uri = appFileUri(relative)
-        val nested = JsonInstant.encodeToString("""{"image":{"url":"$uri"}}""")
-        val element = Json.parseToJsonElement(JsonInstant.encodeToString(mapOf("text" to nested)))
+        val nested = """{"image":{"url":"$uri"}}"""
+        val element = JsonObject(mapOf("text" to JsonPrimitive(nested)))
         assertTrue(jsonElementReferencesUploadPath(element, relative, filesDir))
-        assertFalse(jsonElementReferencesUploadPath(JsonPrimitiveString("upload/文件 1!.png"), relative, filesDir))
+        assertFalse(jsonElementReferencesUploadPath(JsonPrimitive("upload/文件 1!.png"), relative, filesDir))
         assertTrue(textReferencesUploadPath("\"src\":\"$uri\"", relative, filesDir))
         assertFalse(textReferencesUploadPath("\"src\":\"$uri.bak\"", relative, filesDir))
     }
-
-    private fun JsonPrimitiveString(text: String) = Json.parseToJsonElement(JsonInstant.encodeToString(text))
 }

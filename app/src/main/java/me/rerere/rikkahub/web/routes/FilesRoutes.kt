@@ -102,7 +102,9 @@ internal fun Route.filesRoutes(
                     Logging.log(
                         FILES_ROUTES_TAG,
                         "upload rollback left ${cleanupFailures.size} cleanup failure(s): " +
-                            cleanupFailures.joinToString { it.message ?: it::class.simpleName },
+                            cleanupFailures.joinToString { failure ->
+                                failure.message ?: failure::class.simpleName.orEmpty().ifBlank { "unknown" }
+                            },
                     )
                 }
                 throw error

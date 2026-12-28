@@ -57,7 +57,7 @@ internal fun normalizeUploadPathOrNull(path: String): String? {
  * backup (and included explicitly in Android Auto Backup/Data Extraction rules). Deletions
  * and restore-time pruning keep it in sync with the upload directory.
  */
-internal interface WebFileOwnershipStore {
+interface WebFileOwnershipStore {
     suspend fun ownerOf(relativePath: String): Uuid?
     suspend fun claim(relativePath: String, assistantId: Uuid)
     suspend fun release(relativePath: String)

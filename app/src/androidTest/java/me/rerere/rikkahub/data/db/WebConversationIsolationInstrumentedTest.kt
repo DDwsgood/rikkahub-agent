@@ -356,11 +356,11 @@ class WebConversationIsolationInstrumentedTest {
     }
 
     private suspend fun <T> withWebRepository(
-        filesDir: File,
+        rootFilesDir: File,
         block: suspend (ConversationRepository) -> T,
     ): T {
         val wrapper = object : ContextWrapper(context) {
-            override fun getFilesDir(): File = filesDir
+            override fun getFilesDir(): File = rootFilesDir
         }
         val scope = AppScope()
         val repoFts = MessageFtsManager(database)

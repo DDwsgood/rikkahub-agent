@@ -61,6 +61,9 @@ internal fun List<UIMessage>.transformThinkTags(
     }
     val textPart = working.parts.getOrNull(textPartIndex) as? UIMessagePart.Text
         ?: return@map working
+    // Visual transforms run on every stream tick; ordinary answers without a leading tag
+    // should not run the multiline regex over the growing text.
+    if (!textPart.text.hasLeadingThinkTag()) return@map working
 
     var remaining = textPart.text
     val reasoningBlocks = mutableListOf<String>()
@@ -94,4 +97,10 @@ internal fun List<UIMessage>.transformThinkTags(
         addAll(working.parts.subList(textPartIndex + 1, working.parts.size))
     }
     working.copy(parts = newParts)
+}
+
+private fun String.hasLeadingThinkTag(): Boolean {
+    var index = 0
+    while (index < length && this[index].isWhitespace()) index++
+    return startsWith(" thinking", index)
 }

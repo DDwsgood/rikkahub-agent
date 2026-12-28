@@ -320,54 +320,32 @@ private fun ChatListNormal(
         if (settings.displaySetting.enableAutoScroll) {
             val loadingState by rememberUpdatedState(loading)
             LaunchedEffect(state, conversation.id) {
-                var following = !state.canScrollForward
-                var prevTotalItems = state.layoutInfo.totalItemsCount
-                var prevTailBottom = state.layoutInfo.visibleItemsInfo.lastOrNull()?.let { it.offset + it.size } ?: 0
+                val initialLayout = state.layoutInfo
+                val initialLastVisible = initialLayout.visibleItemsInfo.lastOrNull()
+                val controller = ChatAutoFollowController(initiallyFollowing = !state.canScrollForward).apply {
+                    seed(
+                        totalItemsCount = initialLayout.totalItemsCount,
+                        tailBottom = initialLastVisible?.let { it.offset + it.size } ?: 0,
+                    )
+                }
                 snapshotFlow {
-                    val active = loadingState
-                    val scrolling = state.isScrollInProgress
-                    val canScroll = state.canScrollForward
                     val layout = state.layoutInfo
-                    val count = layout.totalItemsCount
                     val lastVisible = layout.visibleItemsInfo.lastOrNull()
-                    val viewportEnd = layout.viewportEndOffset
-                    val tailBottom = lastVisible?.let { it.offset + it.size } ?: 0
-                    val nearBottom = !canScroll || (
-                        lastVisible != null &&
-                            lastVisible.index >= count - 2 &&
-                            (tailBottom - viewportEnd) <= 96
-                        )
-                    listOf(active, scrolling, canScroll, nearBottom, count, tailBottom, viewportEnd)
+                    ChatAutoFollowSnapshot(
+                        active = loadingState,
+                        scrolling = state.isScrollInProgress,
+                        canScrollForward = state.canScrollForward,
+                        totalItemsCount = layout.totalItemsCount,
+                        lastVisibleIndex = lastVisible?.index,
+                        tailBottom = lastVisible?.let { it.offset + it.size } ?: 0,
+                        viewportEndOffset = layout.viewportEndOffset,
+                    )
                 }.collect { snapshot ->
-                    val active = snapshot[0] as Boolean
-                    val scrolling = snapshot[1] as Boolean
-                    val canScroll = snapshot[2] as Boolean
-                    val nearBottom = snapshot[3] as Boolean
-                    val count = snapshot[4] as Int
-                    val tailBottom = snapshot[5] as Int
-                    val viewportEnd = snapshot[6] as Int
-
-                    if (scrolling) {
-                        // User is actively dragging or flinging: disengage auto-follow the moment
-                        // they move away from the bottom; only re-arm once they reach the bottom.
-                        following = !canScroll
-                    } else if (!active) {
-                        following = !canScroll
-                    } else if (!canScroll) {
-                        following = true
-                    } else if (following && count > 0) {
-                        val contentGrew = count > prevTotalItems || tailBottom > prevTailBottom
-                        if (contentGrew) {
-                            val overshoot = (tailBottom - viewportEnd).toFloat()
-                            if (nearBottom && overshoot > 0f && overshoot < 2000f) {
-                                state.scrollBy(overshoot)
-                            } else {
-                                state.scrollToItem(count - 1)
-                            }
-                        }
+                    when (val action = controller.onSnapshot(snapshot)) {
+                        ChatAutoFollowAction.Stay -> Unit
+                        is ChatAutoFollowAction.ScrollBy -> state.scrollBy(action.deltaPx)
+                        is ChatAutoFollowAction.ScrollToTail -> state.scrollToItem(action.itemIndex)
                     }
-                    prevTotalItems = count
-                    prevTailBottom = tailBottom
                 }
             }
         }

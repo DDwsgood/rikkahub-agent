@@ -188,7 +188,7 @@ private fun MarkdownPreview() {
     }
 }
 
-private data class MarkdownParseResult(
+internal data class MarkdownParseResult(
     val preprocessed: String,
     val astTree: ASTNode,
     val hasHtml: Boolean,
@@ -199,11 +199,60 @@ private fun ASTNode.containsHtml(): Boolean {
     return children.any { it.containsHtml() }
 }
 
-private fun parseMarkdown(content: String): MarkdownParseResult {
+/**
+ * Small bounded LRU cache of parsed Markdown ASTs. During streaming the same final content is
+ * parsed once asynchronously and then reused when the completed message wraps its Markdown block
+ * in SelectionContainer (which remounts the block); cache hits avoid a synchronous main-thread
+ * re-parse and the visible flicker/blank frame that came with it.
+ */
+internal class MarkdownParseCache(
+    private val maxEntries: Int = 16,
+    private val maxTotalChars: Long = 1_000_000L,
+    private val maxEntryChars: Int = 500_000,
+) {
+    private val entries = LinkedHashMap<String, MarkdownParseResult>(16, 0.75f, true)
+    private var totalChars = 0L
+
+    @Synchronized
+    fun get(content: String): MarkdownParseResult? = entries[content]
+
+    @Synchronized
+    fun put(content: String, result: MarkdownParseResult) {
+        if (content.length > maxEntryChars) return
+        val previous = entries.put(content, result)
+        if (previous == null) totalChars += content.length
+        trim()
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+        totalChars = 0L
+    }
+
+    private fun trim() {
+        while (entries.size > maxEntries || totalChars > maxTotalChars) {
+            val iterator = entries.entries.iterator()
+            if (!iterator.hasNext()) break
+            val eldest = iterator.next()
+            iterator.remove()
+            totalChars -= eldest.key.length
+        }
+    }
+}
+
+internal val markdownParseCache = MarkdownParseCache()
+
+internal fun parseMarkdownTree(content: String): MarkdownParseResult {
     val preprocessed = preProcess(content)
     val astTree = parser.buildMarkdownTreeFromString(preprocessed)
     return MarkdownParseResult(preprocessed, astTree, astTree.containsHtml())
 }
+
+internal fun parseMarkdown(content: String): MarkdownParseResult =
+    markdownParseCache.get(content) ?: parseMarkdownTree(content).also {
+        markdownParseCache.put(content, it)
+    }
 
 @Composable
 fun MarkdownBlock(

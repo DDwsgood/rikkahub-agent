@@ -154,6 +154,17 @@ internal fun LegacyRichContent(
     modifier: Modifier = Modifier,
     renderMarkdown: @Composable (String) -> Unit,
 ) {
+    val hasRichSyntax = remember(content) {
+        content.contains("<citation", ignoreCase = true) || RichContentParser.hasRichBlocks(content)
+    }
+    if (!hasRichSyntax) {
+        // Ordinary Markdown streams through the same render call site during loading and
+        // completion; never parse or allocate a one-element block list per delta.
+        if (content.isNotEmpty()) {
+            renderMarkdown(content)
+        }
+        return
+    }
     val blocks = remember(content, loading) {
         RichContentParser.parse(content, streaming = loading)
     }

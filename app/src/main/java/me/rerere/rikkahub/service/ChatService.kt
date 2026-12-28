@@ -1084,7 +1084,13 @@ class ChatService(
      */
     private val streamingPersistenceSequence = AtomicLong(0L)
     private val pendingStreamingPersistence = ConcurrentHashMap<Uuid, Long>()
-    private val lastStreamingPersistAt = ConcurrentHashMap<Uuid, Long>()
+    private val streamingPersistScheduler = StreamingPersistScheduler(
+        scope = appScope,
+        intervalMs = STREAMING_PERSIST_INTERVAL_MS,
+        persist = { conversationId ->
+            persistStreamingStateNow(conversationId)
+        },
+    )
 
     // This starts before the chat coroutine is dispatched, so a user can background the app
     // immediately after pressing Send without racing the foreground-service promotion.
@@ -1247,7 +1253,7 @@ class ChatService(
         compactionMutexes.clear()
         persistenceMutexes.clear()
         pendingStreamingPersistence.clear()
-        lastStreamingPersistAt.clear()
+        streamingPersistScheduler.clear()
     }.onFailure {
         // Don't let a teardown hiccup escape, but don't swallow it silently either —
         // a failure here can leave the lifecycle observer registered (slow leak).
@@ -1305,7 +1311,7 @@ class ChatService(
             clearMicroCompactState(conversationId)
             if (!pendingStreamingPersistence.containsKey(conversationId)) {
                 persistenceMutexes.remove(conversationId)
-                lastStreamingPersistAt.remove(conversationId)
+                streamingPersistScheduler.forget(conversationId)
             }
             _sessionsVersion.update { version -> version + 1 }
             Log.i(TAG, "removeSession: $conversationId (remaining: ${sessions.size})")
@@ -1325,7 +1331,7 @@ class ChatService(
         compactionMutexes.remove(conversationId)
         clearMicroCompactState(conversationId)
         pendingStreamingPersistence.remove(conversationId)
-        lastStreamingPersistAt.remove(conversationId)
+        streamingPersistScheduler.forget(conversationId)
         persistenceMutexes.remove(conversationId)
         _sessionsVersion.update { version -> version + 1 }
         Log.i(TAG, "dropSession: $conversationId (remaining: ${sessions.size})")
@@ -1342,6 +1348,7 @@ class ChatService(
         shadowCompactionJobs.remove(id)?.cancelAndJoin()
         persistenceMutexFor(id).withLock {
             pendingStreamingPersistence.remove(id)
+            streamingPersistScheduler.forget(id)
             conversationRepo.deleteConversation(conversation)
             dropSession(id)
         }
@@ -4334,7 +4341,9 @@ class ChatService(
                 // onCompletion also runs for cancellation. Keep this final write alive after a
                 // user presses Stop so a cancelled job cannot discard its last partial chunk.
                 withContext(NonCancellable) {
-                    persistStreamingStateNow(conversationId, updateSearchIndex = true)
+                    if (persistStreamingStateNow(conversationId, updateSearchIndex = true)) {
+                        streamingPersistScheduler.markPersisted(conversationId)
+                    }
                     // Update TaskSession progress counters if this is an isolated Task Session.
                     if (activeTaskSession != null && taskSessionRepository != null) {
                         // Same counters the task engine persists, so the order of the two writes
@@ -4388,12 +4397,19 @@ class ChatService(
                 when (chunk) {
                     is GenerationChunk.Messages -> {
                         val updatedConversation = persistenceMutexFor(conversationId).withLock {
-                            transitionConversationState(conversationId) { current ->
+                            // Ordinary stream snapshots only update already-generated messages;
+                            // they cannot remove an attachment. Skip the O(history) cleanup scan
+                            // on every frame and keep it for rollback/delete/explicit saves.
+                            transitionConversationState(
+                                conversationId,
+                                cleanupRemovedFiles = chunk.rollbackMessageIds.isNotEmpty(),
+                            ) { current ->
                                 mergeSnapshotInto(current, chunk.messages, chunk.rollbackMessageIds)
                             }?.second ?: getConversationFlow(conversationId).value
                         }
                         markStreamingPersistence(conversationId)
-                        persistStreamingStateIfDue(conversationId)
+                        // Non-suspending: the throttled Room write runs on IO off the collector.
+                        streamingPersistScheduler.schedule(conversationId)
 
                         chunk.toolExecutionPersistenceAck?.let { acknowledgement ->
                             saveConversation(conversationId, updatedConversation)
@@ -6070,6 +6086,7 @@ class ChatService(
      */
     private fun transitionSessionState(
         session: ConversationSession,
+        cleanupRemovedFiles: Boolean = true,
         update: (Conversation) -> Conversation,
     ): ConversationStateTransition? {
         val conversationId = session.id
@@ -6085,7 +6102,9 @@ class ChatService(
             val next = withNextConversationRevision(current, guardedCandidate)
             if (next === current) return ConversationStateTransition(current, current)
             if (session.state.compareAndSet(current, next)) {
-                scheduleRemovedFileCleanup(conversationId, current, next)
+                if (cleanupRemovedFiles) {
+                    scheduleRemovedFileCleanup(conversationId, current, next)
+                }
                 return ConversationStateTransition(current, next)
             }
         }
@@ -6093,15 +6112,20 @@ class ChatService(
 
     private fun transitionConversationState(
         conversationId: Uuid,
+        cleanupRemovedFiles: Boolean = true,
         update: (Conversation) -> Conversation,
     ): ConversationStateTransition? =
-        transitionSessionState(getOrCreateSession(conversationId), update)
+        transitionSessionState(
+            getOrCreateSession(conversationId),
+            cleanupRemovedFiles = cleanupRemovedFiles,
+            update = update,
+        )
 
     fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) {
         // Atomic compare-and-set via StateFlow.compareAndSet so two concurrent writers can't
         // race on read-modify-write (each reading the SAME pre-state and overwriting each
         // other). Also schedules attachment cleanup from the actual authoritative state diff.
-        transitionConversationState(conversationId, update)
+        transitionConversationState(conversationId, update = update)
     }
 
     /**
@@ -6245,42 +6269,37 @@ class ChatService(
         pendingStreamingPersistence[conversationId] = streamingPersistenceSequence.incrementAndGet()
     }
 
-    /** Persist a stream snapshot at most twice per second while keeping the collector ordered. */
-    private suspend fun persistStreamingStateIfDue(conversationId: Uuid) {
-        val now = SystemClock.elapsedRealtime()
-        val last = lastStreamingPersistAt[conversationId]
-        if (last == null || now - last >= STREAMING_PERSIST_INTERVAL_MS) {
-            persistStreamingStateNow(conversationId)
-        }
-    }
-
     /**
      * Persist the newest in-memory state. The snapshot is read while the persistence mutex is
      * held, so a user edit/approval racing with a stream flush cannot be overwritten by an older
      * chunk. A failed write leaves the dirty marker in place for the next chunk or lifecycle flush.
+     *
+     * @return true when a snapshot was written; false when there was no pending marker, the
+     * session was deleted while waiting for the persistence mutex, or the write failed.
      */
     private suspend fun persistStreamingStateNow(
         conversationId: Uuid,
         updateSearchIndex: Boolean = false,
-    ) {
-        val observedMarker = pendingStreamingPersistence[conversationId] ?: return
-        val persisted = runCatching {
+    ): Boolean {
+        val observedMarker = pendingStreamingPersistence[conversationId] ?: return false
+        return runCatching {
             persistenceMutexFor(conversationId).withLock {
-                persistConversationSnapshot(
+                // A delete/session drop may have cleared the dirty marker while this write waited.
+                if (pendingStreamingPersistence[conversationId] == null) return@withLock false
+                val persisted = persistConversationSnapshot(
                     conversationId = conversationId,
                     conversation = getConversationFlow(conversationId).value,
                     updateSearchIndex = updateSearchIndex,
                 )
+                if (persisted) {
+                    // Keep a marker that arrived while the transaction was running.
+                    pendingStreamingPersistence.remove(conversationId, observedMarker)
+                }
+                persisted
             }
         }.onFailure {
             Log.w(TAG, "persistStreamingStateNow failed for $conversationId", it)
         }.getOrDefault(false)
-
-        if (persisted) {
-            lastStreamingPersistAt[conversationId] = SystemClock.elapsedRealtime()
-            // Keep a marker that arrived while the transaction was running.
-            pendingStreamingPersistence.remove(conversationId, observedMarker)
-        }
     }
 
     private suspend fun flushStreamingPersistence() {
@@ -6290,7 +6309,11 @@ class ChatService(
                 .filter { it.isGenerating }
                 .mapTo(this) { it.id }
         }
-        ids.forEach { persistStreamingStateNow(it) }
+        ids.forEach {
+            if (persistStreamingStateNow(it)) {
+                streamingPersistScheduler.markPersisted(it)
+            }
+        }
     }
 
     /**

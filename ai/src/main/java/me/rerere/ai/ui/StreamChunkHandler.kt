@@ -84,6 +84,23 @@ class StreamChunkHandler(private val model: Model? = null) {
         return targetMessages.dropLast(1) + updatedMessage
     }
 
+    /**
+     * Applies a frame-batched burst of provider chunks to the trailing assistant message.
+     *
+     * Semantically identical to calling [handle] for each chunk in order, but adjacent deltas for
+     * the same part are coalesced first (see [coalesceStreamChunks]) so a fast SSE burst performs
+     * one message/part copy per contiguous run instead of one per wire delta.
+     */
+    fun handleBatch(messages: List<UIMessage>, chunks: List<StreamChunk>): List<UIMessage> {
+        require(messages.isNotEmpty()) { "messages must not be empty" }
+        if (chunks.isEmpty()) return messages
+        var current = messages
+        for (chunk in coalesceStreamChunks(chunks)) {
+            current = handle(current, chunk)
+        }
+        return current
+    }
+
     private fun append(message: UIMessage, chunk: StreamChunk): UIMessage = with(message) {
         when (chunk) {
             is StreamChunk.TextStart -> {

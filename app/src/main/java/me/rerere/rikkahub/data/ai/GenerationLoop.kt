@@ -2403,6 +2403,7 @@ class GenerationLoop(
                 var receivedAnyChunk = false
                 val streamAttemptBaseline = messages
                 var streamChunkHandler = StreamChunkHandler(model)
+                val streamAttemptEpoch = java.util.concurrent.atomic.AtomicLong(0L)
                 providerImpl.streamText(
                     providerSetting = provider,
                     messages = internalMessages,
@@ -2451,6 +2452,7 @@ class GenerationLoop(
                         // per-attempt flags/handler/merged message snapshot so fragments or
                         // usage from this failed attempt can never leak into the retry.
                         receivedAnyChunk = false
+                        streamAttemptEpoch.incrementAndGet()
                         streamChunkHandler = StreamChunkHandler(model)
                         messages = streamAttemptBaseline
                         onMerged(messages)
@@ -2470,10 +2472,13 @@ class GenerationLoop(
                         delay(delayMs)
                     }
                     shouldRetry
-                }.collectStreamUpdates(merge = {
-                    messages = streamChunkHandler.handle(messages, it)
-                    onMerged(messages)
-                }) {
+                }.collectStreamBatchedUpdates(
+                    mergeBatch = { batch ->
+                        messages = streamChunkHandler.handleBatch(messages, batch)
+                        onMerged(messages)
+                    },
+                    epoch = { streamAttemptEpoch.get() },
+                ) {
                     onUpdateMessages(messages)
                 }
             } else {

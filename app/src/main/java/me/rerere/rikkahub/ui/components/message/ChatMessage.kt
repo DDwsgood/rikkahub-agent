@@ -459,8 +459,8 @@ private fun MessagePartsBlock(
     val hasPendingApproval = parts.any {
         it is UIMessagePart.Tool && it.approvalState is ToolApprovalState.Pending
     }
-    val shouldCollapseProcess = collapseAssistantProcess &&
-        role == MessageRole.ASSISTANT && !loading && !hasPendingApproval
+    val collapseProcess = collapseAssistantProcess &&
+        role == MessageRole.ASSISTANT && !hasPendingApproval
     val split = remember(partsKey) { parts.splitAssistantProcess() }
 
     var processExpanded by remember(messageId) { mutableStateOf(false) }
@@ -470,8 +470,13 @@ private fun MessagePartsBlock(
         }
     }
 
-    if (shouldCollapseProcess && split.processParts.isNotEmpty()) {
-        val processBlocks = remember(partsKey) { split.processParts.groupMessageParts() }
+    if (collapseProcess && split.processParts.isNotEmpty()) {
+        val processTools = split.processParts.filterIsInstance<UIMessagePart.Tool>()
+        val expandedProcessTools = remember(processTools) { processTools.map { it.expandBatchToolForDisplay() } }
+        val processBlocks = remember(partsKey) {
+            var index = 0
+            split.processParts.groupMessageParts { expandedProcessTools[index++] }
+        }
         val finalBlocks = remember(partsKey) {
             // Keep the same widget namespace before and after collapsing the tool transcript.
             split.finalParts.groupMessageParts(indexOffset = split.processParts.size)
@@ -493,85 +498,113 @@ private fun MessagePartsBlock(
             }
         }
 
-        Column(
-            modifier = Modifier
-                .then(
-                    if (processExpanded && stickyHost != null) {
-                        Modifier.onGloballyPositioned { coords ->
-                            if (!coords.isAttached) return@onGloballyPositioned
-                            val topY = coords.positionInRoot().y
-                            val bottomY = topY + coords.size.height
-                            stickyHost.update(
-                                ExpandedProcessEntry(
-                                    messageId = messageId,
-                                    nodeIndex = nodeIndex,
-                                    summaryLabel = summaryLabel,
-                                    containerTopY = topY,
-                                    containerBottomY = bottomY,
-                                    pillHeightPx = pillHeightPx,
-                                    onCollapse = { processExpanded = false },
-                                )
-                            )
-                        }
-                    } else {
-                        Modifier
-                    }
-                ),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            ProcessedSummaryPill(
-                summaryLabel = summaryLabel,
-                expanded = processExpanded,
-                onClick = { processExpanded = !processExpanded },
-                modifier = Modifier.onSizeChanged { size ->
-                    pillHeightPx = size.height.toFloat()
-                },
-            )
-
-            if (processExpanded) {
+        if (loading) {
+            // While streaming, keep the process transcript expanded in place. The final answer
+            // below stays in the same keyed slot when loading flips to false, so completion only
+            // folds the process section instead of remounting the final Markdown subtree.
+            key("process_live_$messageId") {
+                RenderMessagePartBlocks(
+                    messageId = messageId,
+                    blocks = processBlocks,
+                    assistant = assistant,
+                    role = role,
+                    model = model,
+                    loading = true,
+                    forceExpandThinking = !collapseChainOfThoughtSteps,
+                    collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
+                    handleClickCitation = handleClickCitation,
+                    onToolApproval = onToolApproval,
+                    onToolAnswer = onToolAnswer,
+                    onUserMessageClick = onUserMessageClick,
+                    generationActive = generationActive,
+                    onRerunTool = onRerunTool,
+                )
+            }
+        } else {
+            key("process_summary_$messageId") {
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 6.dp),
+                        .then(
+                            if (processExpanded && stickyHost != null) {
+                                Modifier.onGloballyPositioned { coords ->
+                                    if (!coords.isAttached) return@onGloballyPositioned
+                                    val topY = coords.positionInRoot().y
+                                    val bottomY = topY + coords.size.height
+                                    stickyHost.update(
+                                        ExpandedProcessEntry(
+                                            messageId = messageId,
+                                            nodeIndex = nodeIndex,
+                                            summaryLabel = summaryLabel,
+                                            containerTopY = topY,
+                                            containerBottomY = bottomY,
+                                            pillHeightPx = pillHeightPx,
+                                            onCollapse = { processExpanded = false },
+                                        )
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            }
+                        ),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    RenderMessagePartBlocks(
-                        messageId = messageId,
-                        blocks = processBlocks,
-                        assistant = assistant,
-                        role = role,
-                        model = model,
-                        loading = false,
-                        forceExpandThinking = true,
-                        collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
-                        handleClickCitation = handleClickCitation,
-                        onToolApproval = onToolApproval,
-                        onToolAnswer = onToolAnswer,
-                        onUserMessageClick = onUserMessageClick,
-                        generationActive = generationActive,
-                        onRerunTool = onRerunTool,
+                    ProcessedSummaryPill(
+                        summaryLabel = summaryLabel,
+                        expanded = processExpanded,
+                        onClick = { processExpanded = !processExpanded },
+                        modifier = Modifier.onSizeChanged { size ->
+                            pillHeightPx = size.height.toFloat()
+                        },
                     )
+
+                    if (processExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            RenderMessagePartBlocks(
+                                messageId = messageId,
+                                blocks = processBlocks,
+                                assistant = assistant,
+                                role = role,
+                                model = model,
+                                loading = false,
+                                forceExpandThinking = true,
+                                collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
+                                handleClickCitation = handleClickCitation,
+                                onToolApproval = onToolApproval,
+                                onToolAnswer = onToolAnswer,
+                                onUserMessageClick = onUserMessageClick,
+                                generationActive = generationActive,
+                                onRerunTool = onRerunTool,
+                            )
+                        }
+                    }
                 }
             }
         }
 
         if (finalBlocks.isNotEmpty()) {
-            RenderMessagePartBlocks(
-                messageId = messageId,
-                blocks = finalBlocks,
-                assistant = assistant,
-                role = role,
-                model = model,
-                loading = false,
-                forceExpandThinking = false,
-                collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
-                handleClickCitation = handleClickCitation,
-                onToolApproval = onToolApproval,
-                onToolAnswer = onToolAnswer,
-                onUserMessageClick = onUserMessageClick,
-                generationActive = generationActive,
-                onRerunTool = onRerunTool,
-            )
+            key("final_$messageId") {
+                RenderMessagePartBlocks(
+                    messageId = messageId,
+                    blocks = finalBlocks,
+                    assistant = assistant,
+                    role = role,
+                    model = model,
+                    loading = loading,
+                    forceExpandThinking = !collapseChainOfThoughtSteps,
+                    collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
+                    handleClickCitation = handleClickCitation,
+                    onToolApproval = onToolApproval,
+                    onToolAnswer = onToolAnswer,
+                    onUserMessageClick = onUserMessageClick,
+                    generationActive = generationActive,
+                    onRerunTool = onRerunTool,
+                )
+            }
         }
     } else {
         val tools = parts.filterIsInstance<UIMessagePart.Tool>()

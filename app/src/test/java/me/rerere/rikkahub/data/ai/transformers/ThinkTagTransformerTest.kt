@@ -73,6 +73,14 @@ class ThinkTagTransformerTest {
     }
 
     @Test
+    fun `leading whitespace before think tag still parses`() {
+        val result = transform("\n   thinkingreason</think>answer")
+
+        assertEquals("reason", result.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning)
+        assertEquals("answer", result.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+    }
+
+    @Test
     fun `generation finish should close reasoning created by visual transform`() {
         val message = UIMessage.assistant("<think>reason in progress")
         val visualResult = listOf(message).transformThinkTags(now, generationFinished = false)

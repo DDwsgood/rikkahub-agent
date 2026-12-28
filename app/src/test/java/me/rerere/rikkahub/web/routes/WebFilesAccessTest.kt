@@ -328,6 +328,20 @@ class WebFilesAccessTest {
     }
 
     @Test
+    fun `file id parsing reports missing and invalid ids as bad requests`() {
+        assertEquals(42L, parseFileId("42"))
+
+        val missing = assertThrows(BadRequestException::class.java) { parseFileId(null) }
+        assertEquals("Missing file id", missing.message)
+
+        val invalid = assertThrows(BadRequestException::class.java) { parseFileId("not-a-number") }
+        assertEquals("Invalid file id", invalid.message)
+
+        val overflow = assertThrows(BadRequestException::class.java) { parseFileId("999999999999999999999") }
+        assertEquals("Invalid file id", overflow.message)
+    }
+
+    @Test
     fun `upload limits enforce file count storage quota and free space`() {
         WebUploadLimits.requireFileCount(WebUploadLimits.MAX_FILES_PER_REQUEST)
         val countError = assertThrows(BadRequestException::class.java) {

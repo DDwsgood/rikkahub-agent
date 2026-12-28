@@ -124,7 +124,7 @@ fun Route.filesRoutes(
 
         // DELETE /api/files/{id} - Delete a visible upload owned/referenced by the Main Bot
         delete("/{id}") {
-            val id = parseFileId(call)
+            val id = parseFileId(call.pathParameters["id"])
             val entity = filesManager.get(id) ?: throw NotFoundException(WEB_FILE_NOT_FOUND)
             val relativePath = webFilesAccess.requireDeletableEntity(entity)
 
@@ -139,7 +139,7 @@ fun Route.filesRoutes(
 
         // GET /api/files/id/{id} - Get upload file by ID
         get("/id/{id}") {
-            val id = parseFileId(call)
+            val id = parseFileId(call.pathParameters["id"])
             val entity = filesManager.get(id) ?: throw NotFoundException(WEB_FILE_NOT_FOUND)
             val relativePath = webFilesAccess.requireVisibleEntity(entity)
 
@@ -159,9 +159,8 @@ fun Route.filesRoutes(
     }
 }
 
-private fun parseFileId(call: ApplicationCall): Long {
-    val idParam = call.pathParameters["id"]
-        ?: throw BadRequestException("Missing file id")
+internal fun parseFileId(rawId: String?): Long {
+    val idParam = rawId ?: throw BadRequestException("Missing file id")
     return idParam.toLongOrNull()
         ?: throw BadRequestException("Invalid file id")
 }

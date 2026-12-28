@@ -24,6 +24,11 @@ import me.rerere.ai.provider.refreshAdvertisedModels
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.credential.CredentialFailure
+import me.rerere.rikkahub.data.credential.CredentialLoadResult
+import me.rerere.rikkahub.data.credential.CredentialStatus
+import me.rerere.rikkahub.data.credential.CredentialUnreadableException
+import me.rerere.rikkahub.data.credential.CredentialWriteException
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -671,18 +676,105 @@ class CodexAccountTest {
         assertEquals(listOf(Modality.TEXT), parsed[2].inputModalities)
     }
 
+    @Test
+    fun `failed credential save keeps in-memory accounts unchanged`() = runBlocking {
+        val storage = InMemoryCodexStorage(
+            CodexAccountState(accounts = listOf(account("acc-a"), account("acc-b")))
+        )
+        val repo = CodexAccountRepository(storage, OkHttpClient(), json)
+        repo.ensureLoaded()
+        assertEquals(listOf("acc-a", "acc-b"), repo.accounts.value.map { it.id })
+
+        storage.failWrites = true
+        val error = runCatching { repo.setEnabled("acc-a", false) }.exceptionOrNull()
+        assertTrue(error is CredentialWriteException)
+        assertEquals(listOf("acc-a", "acc-b"), repo.accounts.value.map { it.id })
+        assertTrue(repo.accounts.value.first { it.id == "acc-a" }.enabled)
+        assertEquals(listOf("acc-a", "acc-b"), (storage.load() as CredentialLoadResult.Loaded).state.accounts.map { it.id })
+    }
+
+    @Test
+    fun `unreadable credentials are reported explicitly and login replaces after quarantine`() = runBlocking {
+        val storage = InMemoryCodexStorage().apply {
+            loadResult = CredentialLoadResult.Unreadable(CredentialFailure.CORRUPT)
+        }
+        val repo = CodexAccountRepository(storage, OkHttpClient(), json)
+
+        val acquireError = runCatching { repo.acquireAccount() }.exceptionOrNull()
+        assertTrue(acquireError is CredentialUnreadableException)
+        assertEquals(CredentialFailure.CORRUPT, (acquireError as CredentialUnreadableException).failure)
+        assertTrue(acquireError.message.orEmpty().contains("unreadable"))
+        assertEquals(
+            CredentialStatus.Unreadable(CredentialFailure.CORRUPT),
+            repo.credentialStatus.value,
+        )
+        assertEquals(emptyList<CodexAccount>(), repo.accounts.value)
+
+        val account = repo.saveLogin(loginTokenJson())
+        assertEquals("user-1:account-1", account.id)
+        assertEquals(1, storage.replaceCount)
+        assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+        assertEquals(listOf(account), repo.accounts.value)
+    }
+
+    @Test
+    fun `non-critical rotation write failure does not fail acquireAccount`() = runBlocking {
+        val storage = InMemoryCodexStorage(
+            CodexAccountState(accounts = listOf(account("acc-a"), account("acc-b")))
+        )
+        val repo = CodexAccountRepository(storage, OkHttpClient(), json)
+        // First load has no write. Rotation persistence fails, but acquisition still returns an account.
+        storage.failWrites = true
+        val acquired = repo.acquireAccount("conv-1")
+        assertEquals("acc-a", acquired.id)
+        assertEquals(0, storage.writeCount)
+    }
+
     private class InMemoryCodexStorage(
         private var state: CodexAccountState = CodexAccountState(),
     ) : CodexStateStorage {
         var writeCount: Int = 0
             private set
+        var replaceCount: Int = 0
+            private set
+        var loadResult: CredentialLoadResult<CodexAccountState>? = null
+        var failWrites: Boolean = false
 
-        override fun read(): CodexAccountState = state
+        override suspend fun load(): CredentialLoadResult<CodexAccountState> =
+            loadResult ?: CredentialLoadResult.Loaded(state)
 
-        override fun write(state: CodexAccountState) {
+        override suspend fun save(state: CodexAccountState) {
+            if (failWrites) throw CredentialWriteException("injected write failure")
             this.state = state
             writeCount++
         }
+
+        override suspend fun replaceAfterUnreadable(state: CodexAccountState) {
+            if (failWrites) throw CredentialWriteException("injected write failure")
+            this.state = state
+            replaceCount++
+            writeCount++
+        }
+    }
+
+    private fun loginTokenJson(
+        accessToken: String = "access-token",
+        refreshToken: String = "refresh-token",
+    ): String {
+        val payload = """
+            {
+              "sub": "user-1",
+              "email": "user@example.com",
+              "name": "Test User",
+              "https://api.openai.com/auth": {
+                "chatgpt_account_id": "account-1",
+                "chatgpt_user_id": "user-1"
+              }
+            }
+        """.trimIndent()
+        val idToken = listOf("{}", payload, "signature")
+            .joinToString(".") { Base64.getUrlEncoder().withoutPadding().encodeToString(it.encodeToByteArray()) }
+        return """{"access_token":"$accessToken","refresh_token":"$refreshToken","id_token":"$idToken","expires_in":3600}"""
     }
 
     private fun account(

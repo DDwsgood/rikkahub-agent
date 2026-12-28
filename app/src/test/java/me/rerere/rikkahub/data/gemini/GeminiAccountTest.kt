@@ -1,8 +1,16 @@
 package me.rerere.rikkahub.data.gemini
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.data.credential.AccountStateStorage
+import me.rerere.rikkahub.data.credential.CredentialFailure
+import me.rerere.rikkahub.data.credential.CredentialLoadResult
+import me.rerere.rikkahub.data.credential.CredentialStatus
+import me.rerere.rikkahub.data.credential.CredentialUnreadableException
+import me.rerere.rikkahub.data.credential.CredentialWriteException
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -84,6 +92,76 @@ class GeminiAccountTest {
     @Test
     fun `selection returns null for an empty list`() {
         assertNull(selectGeminiAccountIndex(emptyList(), startIndex = 0))
+    }
+
+    @Test
+    fun `acquireAccount skips no-op rotation write for a single account`() = runBlocking {
+        val storage = InMemoryGeminiStorage(
+            GeminiAccountState(accounts = listOf(account("a")))
+        )
+        val repo = GeminiAccountRepository(storage, OkHttpClient(), json)
+
+        val acquired = repo.acquireAccount()
+
+        assertEquals("a", acquired.id)
+        assertEquals(0, storage.writeCount)
+    }
+
+    @Test
+    fun `failed credential save keeps in-memory Gemini accounts unchanged`() = runBlocking {
+        val storage = InMemoryGeminiStorage(
+            GeminiAccountState(accounts = listOf(account("a")))
+        )
+        val repo = GeminiAccountRepository(storage, OkHttpClient(), json)
+        assertEquals("a", repo.acquireAccount().id)
+        storage.failWrites = true
+
+        val error = runCatching { repo.setEnabled("a", false) }.exceptionOrNull()
+
+        assertTrue(error is CredentialWriteException)
+        assertTrue(repo.accounts.value.single().enabled)
+        assertTrue((storage.load() as CredentialLoadResult.Loaded).state.accounts.single().enabled)
+    }
+
+    @Test
+    fun `unreadable Gemini credentials are reported instead of no-account error`() = runBlocking {
+        val storage = InMemoryGeminiStorage().apply {
+            loadResult = CredentialLoadResult.Unreadable(CredentialFailure.CORRUPT)
+        }
+        val repo = GeminiAccountRepository(storage, OkHttpClient(), json)
+
+        val error = runCatching { repo.acquireAccount() }.exceptionOrNull()
+
+        assertTrue(error is CredentialUnreadableException)
+        assertTrue(error!!.message.orEmpty().contains("unreadable"))
+        assertEquals(
+            CredentialStatus.Unreadable(CredentialFailure.CORRUPT),
+            repo.credentialStatus.value,
+        )
+    }
+
+    private class InMemoryGeminiStorage(
+        private var state: GeminiAccountState = GeminiAccountState(),
+    ) : AccountStateStorage<GeminiAccountState> {
+        var writeCount: Int = 0
+            private set
+        var loadResult: CredentialLoadResult<GeminiAccountState>? = null
+        var failWrites: Boolean = false
+
+        override suspend fun load(): CredentialLoadResult<GeminiAccountState> =
+            loadResult ?: CredentialLoadResult.Loaded(state)
+
+        override suspend fun save(state: GeminiAccountState) {
+            if (failWrites) throw CredentialWriteException("injected write failure")
+            this.state = state
+            writeCount++
+        }
+
+        override suspend fun replaceAfterUnreadable(state: GeminiAccountState) {
+            if (failWrites) throw CredentialWriteException("injected write failure")
+            this.state = state
+            writeCount++
+        }
     }
 
     @Test

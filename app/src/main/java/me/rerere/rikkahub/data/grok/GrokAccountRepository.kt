@@ -1,9 +1,12 @@
 package me.rerere.rikkahub.data.grok
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,34 +15,117 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.common.http.await
+import me.rerere.rikkahub.data.credential.AccountStateStorage
+import me.rerere.rikkahub.data.credential.CredentialFailure
+import me.rerere.rikkahub.data.credential.CredentialLoadResult
+import me.rerere.rikkahub.data.credential.CredentialLog
+import me.rerere.rikkahub.data.credential.CredentialStatus
+import me.rerere.rikkahub.data.credential.CredentialUnreadableException
+import me.rerere.rikkahub.data.credential.CredentialWriteException
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
 class GrokAccountRepository internal constructor(
-    private val store: GrokCredentialStore,
+    private val store: AccountStateStorage<GrokAccountState>,
     private val client: OkHttpClient,
     private val json: Json,
+    scope: CoroutineScope? = null,
 ) {
     private val mutex = Mutex()
-    private var state = store.read().let { stored ->
-        stored.copy(
-            accounts = stored.accounts.map { account ->
-                if (
-                    account.tokenStatus != GrokTokenStatus.INVALID &&
-                    account.expiresAt <= System.currentTimeMillis()
-                ) {
-                    account.copy(tokenStatus = GrokTokenStatus.EXPIRED)
-                } else {
-                    account
+    private val loadMutex = Mutex()
+    @Volatile
+    private var loaded = false
+    private var state = GrokAccountState()
+    private val _accounts = MutableStateFlow<List<GrokAccount>>(emptyList())
+    val accounts: StateFlow<List<GrokAccount>> = _accounts.asStateFlow()
+    private val _credentialStatus = MutableStateFlow<CredentialStatus>(CredentialStatus.Loading)
+    internal val credentialStatus: StateFlow<CredentialStatus> = _credentialStatus.asStateFlow()
+
+    init {
+        scope?.launch {
+            try {
+                ensureLoaded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
+                CredentialLog.warn(TAG, "Failed to load Grok credentials", t)
+                _credentialStatus.value = CredentialStatus.Unreadable(CredentialFailure.IO)
+                loaded = true
+            }
+        }
+    }
+
+    internal suspend fun ensureLoaded() {
+        if (loaded) return
+        loadMutex.withLock {
+            if (loaded) return
+            val result = try {
+                store.load()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
+                CredentialLoadResult.Unreadable(CredentialFailure.IO, t)
+            }
+            when (result) {
+                CredentialLoadResult.Absent -> {
+                    state = GrokAccountState()
+                    _accounts.value = emptyList()
+                    _credentialStatus.value = CredentialStatus.Ready
+                }
+
+                is CredentialLoadResult.Loaded -> {
+                    val normalized = normalizeLoadedState(result.state)
+                    state = normalized
+                    _accounts.value = normalized.accounts
+                    _credentialStatus.value = CredentialStatus.Ready
+                    if (result.recoveredFrom != null) {
+                        CredentialLog.warn(
+                            TAG,
+                            "Recovered Grok credentials from ${result.recoveredFrom}" +
+                                (if (result.quarantinedPath != null) ", quarantined=${result.quarantinedPath}" else ""),
+                        )
+                    }
+                }
+
+                is CredentialLoadResult.Unreadable -> {
+                    state = GrokAccountState()
+                    _accounts.value = emptyList()
+                    _credentialStatus.value = CredentialStatus.Unreadable(result.failure)
+                    CredentialLog.warn(
+                        TAG,
+                        "Grok credentials are unreadable: failure=${result.failure}" +
+                            (if (result.quarantinedPath != null) ", quarantined=${result.quarantinedPath}" else ""),
+                        result.cause,
+                    )
                 }
             }
-        )
+            loaded = true
+        }
     }
-    private val _accounts = MutableStateFlow(state.accounts)
-    val accounts: StateFlow<List<GrokAccount>> = _accounts.asStateFlow()
+
+    private fun normalizeLoadedState(stored: GrokAccountState): GrokAccountState = stored.copy(
+        accounts = stored.accounts.map { account ->
+            if (
+                account.tokenStatus != GrokTokenStatus.INVALID &&
+                account.expiresAt <= System.currentTimeMillis()
+            ) {
+                account.copy(tokenStatus = GrokTokenStatus.EXPIRED)
+            } else {
+                account
+            }
+        }
+    )
+
+    private fun ensureReadable() {
+        val status = _credentialStatus.value
+        if (status is CredentialStatus.Unreadable) {
+            throw CredentialUnreadableException(status.failure, "Grok")
+        }
+    }
 
     suspend fun saveLogin(tokenJson: String): GrokAccount = mutex.withLock {
+        ensureLoaded()
         val token = json.parseToJsonElement(tokenJson).jsonObject
         val accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull
             ?: error("Missing access token")
@@ -68,15 +154,19 @@ class GrokAccountRepository internal constructor(
             tokenStatus = GrokTokenStatus.AVAILABLE,
             usage = existing?.usage,
         )
+        val replaceUnreadable = _credentialStatus.value is CredentialStatus.Unreadable
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == account.id } + account
-            )
+            ),
+            replaceUnreadable = replaceUnreadable,
         )
         account
     }
 
     suspend fun acquireAccount(): GrokAccount = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         if (state.accounts.isEmpty()) error("No Grok account is signed in")
         repeat(state.accounts.size) {
             val index = selectGrokAccountIndex(
@@ -85,22 +175,41 @@ class GrokAccountRepository internal constructor(
             ) ?: error("No available Grok account")
             val candidate = state.accounts[index]
             if (!candidate.isAvailable()) return@repeat
-            updateState(state.copy(nextAccountIndex = (index + 1) % state.accounts.size))
-            val fresh = runCatching { ensureFreshLocked(candidate) }.getOrNull() ?: return@repeat
+            updateState(
+                state.copy(nextAccountIndex = (index + 1) % state.accounts.size),
+                critical = false,
+            )
+            val fresh = try {
+                ensureFreshLocked(candidate)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CredentialWriteException) {
+                throw e
+            } catch (e: CredentialUnreadableException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            } ?: return@repeat
             return fresh
         }
         error("No available Grok account")
     }
 
     suspend fun setEnabled(accountId: String, enabled: Boolean) = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
     suspend fun markInvalid(accountId: String) = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         replaceAccount(accountId) { it.copy(tokenStatus = GrokTokenStatus.INVALID) }
     }
 
     suspend fun delete(accountId: String) = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == accountId },
@@ -110,6 +219,8 @@ class GrokAccountRepository internal constructor(
     }
 
     suspend fun refreshAccount(accountId: String): GrokAccount = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         val account = state.accounts.firstOrNull { it.id == accountId }
             ?: error("Grok account not found")
         val fresh = ensureFreshLocked(account, force = true)
@@ -117,6 +228,7 @@ class GrokAccountRepository internal constructor(
     }
 
     suspend fun refreshAll() {
+        ensureLoaded()
         accounts.value.forEach { account ->
             runCatching { refreshAccount(account.id) }
         }
@@ -197,7 +309,7 @@ class GrokAccountRepository internal constructor(
             tokenStatus = GrokTokenStatus.AVAILABLE,
             usage = snapshot.copy(planName = planName ?: account.usage?.planName),
         )
-        replaceAccount(account.id) { updated }
+        replaceAccount(account.id, critical = false) { updated }
         return updated
     }
 
@@ -207,8 +319,9 @@ class GrokAccountRepository internal constructor(
             .addHeader("Accept", "application/json")
     }
 
-    private fun replaceAccount(
+    private suspend fun replaceAccount(
         accountId: String,
+        critical: Boolean = true,
         transform: (GrokAccount) -> GrokAccount,
     ) {
         updateState(
@@ -216,17 +329,43 @@ class GrokAccountRepository internal constructor(
                 accounts = state.accounts.map {
                     if (it.id == accountId) transform(it) else it
                 }
-            )
+            ),
+            critical = critical,
         )
     }
 
-    private fun updateState(newState: GrokAccountState) {
+    private suspend fun updateState(
+        newState: GrokAccountState,
+        critical: Boolean = true,
+        replaceUnreadable: Boolean = false,
+    ) {
+        val status = _credentialStatus.value
+        if (status is CredentialStatus.Unreadable && !replaceUnreadable) {
+            throw CredentialUnreadableException(status.failure, "Grok")
+        }
+        if (newState == state && !replaceUnreadable) return
+        try {
+            if (replaceUnreadable) {
+                store.replaceAfterUnreadable(newState)
+            } else {
+                store.save(newState)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (critical) {
+                throw CredentialWriteException("Failed to persist Grok credentials", e)
+            }
+            CredentialLog.warn(TAG, "Failed to persist non-critical Grok credential state", e)
+            return
+        }
         state = newState
-        store.write(newState)
         _accounts.value = newState.accounts
+        _credentialStatus.value = CredentialStatus.Ready
     }
 
     companion object {
+        private const val TAG = "GrokAccountRepository"
         private const val REFRESH_MARGIN_MS = 30_000L
         // Grok subscription usage lives on the CLI billing proxy (same surface the Grok CLI uses),
         // not on api.x.ai. The credits format returns the shared weekly pool.

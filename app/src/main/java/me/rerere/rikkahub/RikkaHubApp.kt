@@ -423,6 +423,7 @@ class RikkaHubApp : Application() {
                 val settingsStore = get<SettingsStore>()
                 val rawSettings = settingsStore.settingsFlowRaw.first { !it.init }
                 val codexRepo = get<me.rerere.rikkahub.data.codex.CodexAccountRepository>()
+                codexRepo.ensureLoaded()
                 val hasAvailableCodexAccount = codexRepo.accounts.value.any {
                     it.enabled && it.tokenStatus != me.rerere.rikkahub.data.codex.CodexTokenStatus.INVALID
                 }

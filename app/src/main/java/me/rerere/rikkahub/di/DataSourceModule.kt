@@ -288,6 +288,7 @@ val dataSourceModule = module {
             store = GrokCredentialStore(context = get(), json = get()),
             client = get(named("grok")),
             json = get(),
+            scope = get<AppScope>(),
         )
     }
 
@@ -306,6 +307,7 @@ val dataSourceModule = module {
             store = GeminiCredentialStore(context = get(), json = get()),
             client = get(named("gemini")),
             json = get(),
+            scope = get<AppScope>(),
         )
     }
 
@@ -331,6 +333,7 @@ val dataSourceModule = module {
             store = CodexCredentialStore(context = get(), json = get()),
             client = get(named("codex")),
             json = get(),
+            scope = get<AppScope>(),
         )
     }
 

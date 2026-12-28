@@ -1,10 +1,12 @@
 package me.rerere.rikkahub.data.codex
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -13,6 +15,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.common.http.await
+import me.rerere.rikkahub.data.credential.CredentialFailure
+import me.rerere.rikkahub.data.credential.CredentialLoadResult
+import me.rerere.rikkahub.data.credential.CredentialLog
+import me.rerere.rikkahub.data.credential.CredentialStatus
+import me.rerere.rikkahub.data.credential.CredentialUnreadableException
+import me.rerere.rikkahub.data.credential.CredentialWriteException
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,30 +29,106 @@ class CodexAccountRepository internal constructor(
     private val store: CodexStateStorage,
     private val client: OkHttpClient,
     private val json: Json,
+    scope: CoroutineScope? = null,
 ) {
     private val mutex = Mutex()
-    private var state = store.read().let { stored ->
-        stored.copy(
-            accounts = stored.accounts.map { account ->
-                if (
-                    account.tokenStatus != CodexTokenStatus.INVALID &&
-                    account.expiresAt <= System.currentTimeMillis()
-                ) {
-                    account.copy(tokenStatus = CodexTokenStatus.EXPIRED)
-                } else {
-                    account
-                }
-            }
-        )
-    }
-    private val _accounts = MutableStateFlow(state.accounts)
+    private val loadMutex = Mutex()
+    @Volatile
+    private var loaded = false
+    private var state = CodexAccountState()
+    private val _accounts = MutableStateFlow<List<CodexAccount>>(emptyList())
     val accounts: StateFlow<List<CodexAccount>> = _accounts.asStateFlow()
+    private val _credentialStatus = MutableStateFlow<CredentialStatus>(CredentialStatus.Loading)
+    internal val credentialStatus: StateFlow<CredentialStatus> = _credentialStatus.asStateFlow()
     private val sessionAccountAffinity = object : LinkedHashMap<String, String>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
             size > MAX_SESSION_AFFINITY_ENTRIES
     }
 
+    init {
+        scope?.launch {
+            try {
+                ensureLoaded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
+                CredentialLog.warn(TAG, "Failed to load Codex credentials", t)
+                _credentialStatus.value = CredentialStatus.Unreadable(CredentialFailure.IO)
+                loaded = true
+            }
+        }
+    }
+
+    internal suspend fun ensureLoaded() {
+        if (loaded) return
+        loadMutex.withLock {
+            if (loaded) return
+            val result = try {
+                store.load()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
+                CredentialLoadResult.Unreadable(CredentialFailure.IO, t)
+            }
+            when (result) {
+                CredentialLoadResult.Absent -> {
+                    state = CodexAccountState()
+                    _accounts.value = emptyList()
+                    _credentialStatus.value = CredentialStatus.Ready
+                }
+
+                is CredentialLoadResult.Loaded -> {
+                    val normalized = normalizeLoadedState(result.state)
+                    state = normalized
+                    _accounts.value = normalized.accounts
+                    _credentialStatus.value = CredentialStatus.Ready
+                    if (result.recoveredFrom != null) {
+                        CredentialLog.warn(
+                            TAG,
+                            "Recovered Codex credentials from ${result.recoveredFrom}" +
+                                (if (result.quarantinedPath != null) ", quarantined=${result.quarantinedPath}" else ""),
+                        )
+                    }
+                }
+
+                is CredentialLoadResult.Unreadable -> {
+                    state = CodexAccountState()
+                    _accounts.value = emptyList()
+                    _credentialStatus.value = CredentialStatus.Unreadable(result.failure)
+                    CredentialLog.warn(
+                        TAG,
+                        "Codex credentials are unreadable: failure=${result.failure}" +
+                            (if (result.quarantinedPath != null) ", quarantined=${result.quarantinedPath}" else ""),
+                        result.cause,
+                    )
+                }
+            }
+            loaded = true
+        }
+    }
+
+    private fun normalizeLoadedState(stored: CodexAccountState): CodexAccountState = stored.copy(
+        accounts = stored.accounts.map { account ->
+            if (
+                account.tokenStatus != CodexTokenStatus.INVALID &&
+                account.expiresAt <= System.currentTimeMillis()
+            ) {
+                account.copy(tokenStatus = CodexTokenStatus.EXPIRED)
+            } else {
+                account
+            }
+        }
+    )
+
+    private fun ensureReadable() {
+        val status = _credentialStatus.value
+        if (status is CredentialStatus.Unreadable) {
+            throw CredentialUnreadableException(status.failure, "Codex")
+        }
+    }
+
     suspend fun saveLogin(tokenJson: String): CodexAccount = mutex.withLock {
+        ensureLoaded()
         val token = json.parseToJsonElement(tokenJson).jsonObject
         val identity = parseCodexIdentity(
             idToken = token["id_token"]?.jsonPrimitive?.contentOrNull
@@ -78,15 +162,19 @@ class CodexAccountRepository internal constructor(
             tokenStatus = CodexTokenStatus.AVAILABLE,
             usage = existing?.usage,
         )
+        val replaceUnreadable = _credentialStatus.value is CredentialStatus.Unreadable
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == account.id } + account
-            )
+            ),
+            replaceUnreadable = replaceUnreadable,
         )
         account
     }
 
     suspend fun acquireAccount(sessionId: String? = null): CodexAccount = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         if (state.accounts.isEmpty()) error("No Codex account is signed in")
         val stickyKey = sessionId?.trim()?.takeIf { it.isNotEmpty() }
         val attemptedIds = mutableSetOf<String>()
@@ -102,6 +190,10 @@ class CodexAccountRepository internal constructor(
                 val fresh = try {
                     ensureFreshLocked(preferred)
                 } catch (e: CancellationException) {
+                    throw e
+                } catch (e: CredentialWriteException) {
+                    throw e
+                } catch (e: CredentialUnreadableException) {
                     throw e
                 } catch (_: Throwable) {
                     null
@@ -120,10 +212,17 @@ class CodexAccountRepository internal constructor(
             val candidate = state.accounts[index]
             if (!candidate.isAvailable()) return@repeat
             attemptedIds += candidate.id
-            updateState(state.copy(nextAccountIndex = (index + 1) % state.accounts.size))
+            updateState(
+                state.copy(nextAccountIndex = (index + 1) % state.accounts.size),
+                critical = false,
+            )
             val fresh = try {
                 ensureFreshLocked(candidate)
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: CredentialWriteException) {
+                throw e
+            } catch (e: CredentialUnreadableException) {
                 throw e
             } catch (_: Throwable) {
                 null
@@ -137,10 +236,14 @@ class CodexAccountRepository internal constructor(
     }
 
     suspend fun updateUsage(accountId: String, usage: CodexUsageSnapshot) = mutex.withLock {
-        replaceAccount(accountId) { it.copy(usage = usage) }
+        ensureLoaded()
+        ensureReadable()
+        replaceAccount(accountId, critical = false) { it.copy(usage = usage) }
     }
 
     suspend fun setEnabled(accountId: String, enabled: Boolean) = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         if (!enabled) {
             sessionAccountAffinity.values.removeAll { it == accountId }
         }
@@ -148,10 +251,14 @@ class CodexAccountRepository internal constructor(
     }
 
     suspend fun markInvalid(accountId: String) = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         markInvalidLocked(accountId)
     }
 
     suspend fun delete(accountId: String) = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         sessionAccountAffinity.values.removeAll { it == accountId }
         updateState(
             state.copy(
@@ -162,6 +269,8 @@ class CodexAccountRepository internal constructor(
     }
 
     suspend fun refreshAccount(accountId: String): CodexAccount = mutex.withLock {
+        ensureLoaded()
+        ensureReadable()
         val account = state.accounts.firstOrNull { it.id == accountId }
             ?: error("Codex account not found")
         val fresh = ensureFreshLocked(account)
@@ -169,6 +278,7 @@ class CodexAccountRepository internal constructor(
     }
 
     suspend fun refreshAll() {
+        ensureLoaded()
         accounts.value.forEach { account ->
             runCatching { refreshAccount(account.id) }
         }
@@ -238,7 +348,7 @@ class CodexAccountRepository internal constructor(
             tokenStatus = CodexTokenStatus.AVAILABLE,
             usage = usage,
         )
-        replaceAccount(account.id) { updated }
+        replaceAccount(account.id, critical = false) { updated }
         return updated
     }
 
@@ -249,13 +359,14 @@ class CodexAccountRepository internal constructor(
             .addHeader("Accept", "application/json")
     }
 
-    private fun markInvalidLocked(accountId: String) {
+    private suspend fun markInvalidLocked(accountId: String) {
         sessionAccountAffinity.values.removeAll { it == accountId }
         replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
     }
 
-    private fun replaceAccount(
+    private suspend fun replaceAccount(
         accountId: String,
+        critical: Boolean = true,
         transform: (CodexAccount) -> CodexAccount,
     ) {
         updateState(
@@ -263,20 +374,46 @@ class CodexAccountRepository internal constructor(
                 accounts = state.accounts.map {
                     if (it.id == accountId) transform(it) else it
                 }
-            )
+            ),
+            critical = critical,
         )
     }
 
-    private fun updateState(newState: CodexAccountState) {
+    private suspend fun updateState(
+        newState: CodexAccountState,
+        critical: Boolean = true,
+        replaceUnreadable: Boolean = false,
+    ) {
+        val status = _credentialStatus.value
+        if (status is CredentialStatus.Unreadable && !replaceUnreadable) {
+            throw CredentialUnreadableException(status.failure, "Codex")
+        }
+        if (newState == state && !replaceUnreadable) return
+        try {
+            if (replaceUnreadable) {
+                store.replaceAfterUnreadable(newState)
+            } else {
+                store.save(newState)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (critical) {
+                throw CredentialWriteException("Failed to persist Codex credentials", e)
+            }
+            CredentialLog.warn(TAG, "Failed to persist non-critical Codex credential state", e)
+            return
+        }
         state = newState
-        store.write(newState)
         _accounts.value = newState.accounts
+        _credentialStatus.value = CredentialStatus.Ready
     }
 
     companion object {
         const val CODEX_BASE_URL = "https://chatgpt.com/backend-api"
         private const val REFRESH_MARGIN_MS = 30_000L
         private const val MAX_SESSION_AFFINITY_ENTRIES = 128
+        private const val TAG = "CodexAccountRepository"
     }
 }
 

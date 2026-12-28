@@ -43,6 +43,7 @@ import me.rerere.rikkahub.data.gemini.GeminiAccountRepository
 import me.rerere.rikkahub.data.gemini.GeminiOAuthManager
 import me.rerere.rikkahub.data.gemini.GeminiOAuthStatus
 import me.rerere.rikkahub.data.gemini.GeminiTokenStatus
+import me.rerere.rikkahub.data.credential.CredentialStatus
 import me.rerere.rikkahub.data.gemini.GeminiUsageWindow
 import me.rerere.rikkahub.ui.context.LocalToaster
 import org.koin.compose.koinInject
@@ -60,6 +61,7 @@ fun GeminiProviderConfigure(
     val oauthManager = koinInject<GeminiOAuthManager>()
     val providerManager = koinInject<ProviderManager>()
     val accounts by repository.accounts.collectAsStateWithLifecycle()
+    val credentialStatus by repository.credentialStatus.collectAsStateWithLifecycle()
     val oauthStatus by oauthManager.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -189,16 +191,32 @@ fun GeminiProviderConfigure(
         }
 
         if (accounts.isEmpty()) {
+            val unreadable = credentialStatus as? CredentialStatus.Unreadable
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    containerColor = if (unreadable != null) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
                 ),
             ) {
                 Text(
-                    text = stringResource(R.string.gemini_no_accounts),
+                    text = if (unreadable != null) {
+                        stringResource(
+                            R.string.provider_credentials_unreadable,
+                            unreadable.failure.name.lowercase(),
+                        )
+                    } else {
+                        stringResource(R.string.gemini_no_accounts)
+                    },
                     modifier = Modifier.padding(16.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (unreadable != null) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
             }
         } else {

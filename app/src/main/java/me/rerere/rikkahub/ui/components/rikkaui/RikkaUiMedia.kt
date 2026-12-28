@@ -45,6 +45,52 @@ private fun isStaticMediaAttr(value: RikkaAttrValue): Boolean = when (value) {
     }
 }
 
+/** Monotonic callback token; never resets across retries or request changes. */
+internal class MediaCallbackGeneration {
+    private var currentToken = 0L
+    fun next(): Long {
+        currentToken += 1
+        return currentToken
+    }
+    fun isCurrent(token: Long): Boolean = token == currentToken
+    val current: Long get() = currentToken
+}
+
+internal enum class MediaResolutionKind { SEARCH, REF, DIRECT }
+
+internal data class MediaFailureTransition(
+    val rejected: Set<String>,
+    val clearLoaded: Boolean,
+    val pending: Boolean,
+    val directFailed: Boolean,
+)
+
+/**
+ * Pure image-error transition shared by native and legacy media cards. A search failure enters
+ * loading only when the rejected URL is new and will actually trigger another resolution pass;
+ * otherwise it settles on the error action instead of getting stuck loading forever.
+ */
+internal fun mediaFailureTransition(
+    kind: MediaResolutionKind,
+    failedLoadedUrl: String?,
+    rejected: Set<String>,
+): MediaFailureTransition {
+    if (kind == MediaResolutionKind.DIRECT) {
+        return MediaFailureTransition(rejected = rejected, clearLoaded = false, pending = false, directFailed = true)
+    }
+    if (failedLoadedUrl.isNullOrBlank()) {
+        return MediaFailureTransition(rejected = rejected, clearLoaded = true, pending = false, directFailed = false)
+    }
+    val isNew = failedLoadedUrl !in rejected
+    val next = if (isNew) rejected + failedLoadedUrl else rejected
+    return MediaFailureTransition(
+        rejected = next,
+        clearLoaded = true,
+        pending = kind == MediaResolutionKind.SEARCH && isNew,
+        directFailed = false,
+    )
+}
+
 // Avoid sending values from clocks, inputs, artifacts or timers to external hosts automatically.
 internal fun staticMediaRequest(node: RikkaNode.ElementNode): Boolean = node.attrs.none { attr ->
     val name = attr.name.removePrefix("bind:")
@@ -87,6 +133,7 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
         else -> false
     }
     val requestKey = listOf(search, directUrl, refCandidate, ctx.allowMediaNetwork)
+    val callbackGeneration = remember { MediaCallbackGeneration() }
     var attempt by remember(requestKey) { mutableIntStateOf(0) }
     val online = auto || attempt > 0
     var rejected by remember(requestKey, attempt) { mutableStateOf(emptySet<String>()) }
@@ -137,7 +184,7 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     val scale = LocalDensity.current.fontScale
     val frameRatio = (mediaRatio(ratio) ?: aspect?.takeIf { it.isFinite() && it > 0f } ?: 4f / 3)
     val loadedNow = loaded
-    val mediaAttempt = attempt
+    val hadLoaded = loadedNow != null
     val failedLoadedUrl = loadedNow?.item?.url
     val loadedModel = loadedNow?.let { media ->
         media.localUri.ifBlank { publicImageUrl(media.item.url).orEmpty() }
@@ -148,6 +195,12 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
         refCandidate != null -> loadedModel
         else -> directModel
     }
+    val resolutionKind = when {
+        search != null -> MediaResolutionKind.SEARCH
+        refCandidate != null -> MediaResolutionKind.REF
+        else -> MediaResolutionKind.DIRECT
+    }
+    val imageToken = remember(requestKey, attempt, ready, displayModel) { callbackGeneration.next() }
     val isPending = pending
     val showAction = ready && !isPending && displayModel.isEmpty() &&
         (search != null || refCandidate != null || directUrl != null)
@@ -163,16 +216,23 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
                     .clip(RoundedCornerShape(12.dp)).background(palette.muted.copy(alpha = .45f)),
                     contentAlignment = Alignment.Center) {
                     when {
-                        displayModel.isNotEmpty() -> key(displayModel, attempt) {
+                        displayModel.isNotEmpty() -> key(imageToken) {
                             ZoomableAsyncImage(displayModel, alt, Modifier.fillMaxSize(),
                                 contentScale = if (props["fit"] == "cover") ContentScale.Crop else ContentScale.Fit,
                                 onError = {
-                                    if (mediaAttempt == attempt) {
-                                        if (failedLoadedUrl != null) {
-                                            if (failedLoadedUrl !in rejected) rejected = rejected + failedLoadedUrl
-                                            if (loaded?.item?.url == failedLoadedUrl) loaded = null
-                                        } else if (directUrl != null) {
-                                            directFailed = true
+                                    if (callbackGeneration.isCurrent(imageToken)) {
+                                        val liveLoadedUrl = loaded?.item?.url
+                                        if (hadLoaded && liveLoadedUrl == failedLoadedUrl) {
+                                            val transition = mediaFailureTransition(resolutionKind, failedLoadedUrl, rejected)
+                                            rejected = transition.rejected
+                                            if (transition.clearLoaded) loaded = null
+                                            pending = transition.pending
+                                        } else if (!hadLoaded && loaded == null && directUrl != null && !directFailed) {
+                                            val transition = mediaFailureTransition(MediaResolutionKind.DIRECT, null, rejected)
+                                            rejected = transition.rejected
+                                            if (transition.clearLoaded) loaded = null
+                                            pending = transition.pending
+                                            if (transition.directFailed) directFailed = true
                                         }
                                     }
                                 })

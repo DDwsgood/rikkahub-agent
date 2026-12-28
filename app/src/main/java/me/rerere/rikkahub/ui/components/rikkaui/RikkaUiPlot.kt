@@ -64,26 +64,29 @@ internal fun buildPlot(props: Map<String, Any?>): PlotModel? {
     if (points.isNotEmpty()) lines += PlotLine(props["label"]?.toString() ?: "y", props["color"], points)
     val domain = props["domain"].plotRange() ?: points.map { it.x }.bounds()
     val functions = props["functions"] as? List<*> ?: listOfNotNull(props["fn"])
-    // Each inline arrow has an isolated expression budget; limit function count for bounded work.
+    // Each Plot function line gets a fresh shared budget; every nested/derived/stored closure
+    // invoked by that line is charged to the same budget, so work stays bounded per line.
     for ((index, entry) in functions.take(4).withIndex()) {
         val options = entry as? Map<*, *>
         val fn = (options?.get("fn") ?: entry) as? RikkaUiExpr.PureArrow ?: continue
         val samples = ArrayList<PlotPoint>(161)
         try {
-            for (i in 0..160) {
-                val x = domain.value(i / 160f)
-                val y = fn.call(listOf(x)).coordinate()
-                val last = samples.lastOrNull()
-                // Probe sign reversals to avoid joining opposite sides of an unsampled pole.
-                if (last?.y != null && y != null && last.y * y < 0) {
-                    val mid = (x + last.x) / 2
-                    val test = fn.call(listOf(mid)).coordinate()
-                    if (test == null || test !in minOf(y, last.y)..maxOf(y, last.y)) samples += PlotPoint(mid, null)
+            RikkaUiExpr.withFreshStepBudget {
+                for (i in 0..160) {
+                    val x = domain.value(i / 160f)
+                    val y = fn.call(listOf(x)).coordinate()
+                    val last = samples.lastOrNull()
+                    // Probe sign reversals to avoid joining opposite sides of an unsampled pole.
+                    if (last?.y != null && y != null && last.y * y < 0) {
+                        val mid = (x + last.x) / 2
+                        val test = fn.call(listOf(mid)).coordinate()
+                        if (test == null || test !in minOf(y, last.y)..maxOf(y, last.y)) samples += PlotPoint(mid, null)
+                    }
+                    samples += PlotPoint(x, y)
                 }
-                samples += PlotPoint(x, y)
             }
         } catch (_: Exception) {
-            // Each function has its own budget; a failed function is skipped without hiding siblings.
+            // A failed function is skipped without hiding sibling lines.
             continue
         }
         lines += PlotLine(options?.get("label")?.toString() ?: "f${index + 1}(x)", options?.get("color"), samples)
@@ -93,15 +96,22 @@ internal fun buildPlot(props: Map<String, Any?>): PlotModel? {
     return PlotModel(domain, props["range"].plotRange() ?: values.bounds(), lines)
 }
 
+/** Props key with live PureArrow dependency snapshots so stored closures invalidate reliably. */
+internal fun plotPropsKey(props: Map<String, Any?>): Map<String, Any?> =
+    props.mapValues { (key, value) ->
+        if (key == "fn" || key == "functions") RikkaUiExpr.plotKeyValue(value) else value
+    }
+
 private fun plotLabel(value: Double) = if (!value.isFinite()) "—" else if (value != 0.0 && (abs(value) < .001 || abs(value) >= 1e6)) {
     String.format(java.util.Locale.ROOT, "%.2g", value)
 } else RikkaUiExpr.formatNum(kotlin.math.round(value * 1000) / 1000)
 
 @Composable
 internal fun RenderPlot(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
-    // PureArrow values compare by expression + captured dependency values, so unrelated state or
-    // timer/clock ticks preserve props equality and skip re-sampling all functions.
-    val model = remember(props) { buildPlot(props) } ?: return DiagramFallback(props, ctx)
+    // PureArrow keys use live dependency snapshots, so state-stored closures invalidate when their
+    // dependencies change while unrelated state/timer ticks preserve equality and skip re-sampling.
+    val plotKey = plotPropsKey(props)
+    val model = remember(plotKey) { buildPlot(props) } ?: return DiagramFallback(props, ctx)
     val palette = ctx.palette
     val colors = model.lines.mapIndexed { i, line -> toneColor(line.color, palette, palette.chartColors[i % palette.chartColors.size]) }
     var probe by remember(node.pos) { mutableStateOf<Double?>(null) }

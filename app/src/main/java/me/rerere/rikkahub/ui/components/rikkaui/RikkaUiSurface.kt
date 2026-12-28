@@ -83,16 +83,23 @@ internal class RikkaUiSurface(
     var clocks: Map<String, Boolean> = emptyMap()
         private set
     private val clockValues = mutableStateMapOf<String, Map<String, Any>>()
+    private val clockRevision = mutableIntStateOf(0)
 
     fun refreshClocks(now: ZonedDateTime) {
         val snapshot = deviceTime(now)
+        var changed = false
         for ((name, seconds) in clocks) {
             val time = now.toLocalTime().withSecond(0).withNano(0).toString()
             val formatted = if (seconds) "$time:${now.second.toString().padStart(2, '0')}" else time
+            val next = snapshot + ("time" to formatted)
             // clockValues is snapshot state: readers of that clock recompose without bumping
             // surface.version (which would rebuild expansion/plots on every tick).
-            clockValues[name] = snapshot + ("time" to formatted)
+            if (clockValues[name] != next) {
+                clockValues[name] = next
+                changed = true
+            }
         }
+        if (changed) clockRevision.intValue++
     }
     var primaryPersistKey: String? = null
         private set
@@ -100,6 +107,9 @@ internal class RikkaUiSurface(
     val version = mutableIntStateOf(0)
     val rootScope = RikkaUiExpr.RikkaScope()
     private val builtins = RikkaUiExpr.createBuiltins()
+    private var declarationRevision = 0L
+    private val derivedCache = HashMap<String, Any?>()
+    private var derivedCacheKey: Pair<Int, Pair<Int, Long>>? = null
 
     private val actionBuiltins: Map<String, RikkaUiExpr.SafeCallable> = mapOf(
         // No tool discovery or arbitrary dispatch from model-authored UI.
@@ -167,7 +177,12 @@ internal class RikkaUiSurface(
 
     val host: RikkaUiExpr.RikkaEvalHost = object : RikkaUiExpr.RikkaEvalHost {
         override fun lookup(name: String): Pair<Boolean, Any?> {
-            if (name in clocks) return true to clockValues[name]
+            if (name in clocks) {
+                // Touch the revision state so readers observe ticks even before the first value exists.
+                @Suppress("UNUSED_VARIABLE")
+                val revision = clockRevision.intValue
+                return true to clockValues[name]
+            }
             if (state.containsKey(name)) return true to state[name]
             val dExpr = derived[name]
             if (dExpr != null) return true to computeDerived(name, dExpr)
@@ -274,14 +289,25 @@ internal class RikkaUiSurface(
     }
 
     private fun computeDerived(name: String, expr: RikkaExpr): Any? {
+        val key = version.intValue to (clockRevision.intValue to declarationRevision)
+        if (key != derivedCacheKey) {
+            derivedCache.clear()
+            derivedCacheKey = key
+        }
+        if (derivedCache.containsKey(name)) return derivedCache[name]
         if (!computing.add(name)) return null
-        return try {
-            RikkaUiExpr.evaluate(expr, rootScope, host)
+        var succeeded = false
+        val result = try {
+            val value = RikkaUiExpr.evaluate(expr, rootScope, host)
+            succeeded = true
+            value
         } catch (_: Throwable) {
             null
         } finally {
             computing.remove(name)
         }
+        if (succeeded) derivedCache[name] = result
+        return result
     }
 
     /**
@@ -296,6 +322,7 @@ internal class RikkaUiSurface(
         val nextTimers = mutableListOf<RikkaTimerDecl>()
         val nextClocks = linkedMapOf<String, Boolean>()
         var timerCounter = 0
+        var declarationsChanged = false
 
         fun visit(nodes: List<RikkaNode>) {
             for (node in nodes) {
@@ -328,6 +355,7 @@ internal class RikkaUiSurface(
                                     if (attr.name == "persist" || attr.name == "scope" || attr.name == "...") return@forEach
                                     if (!defaults.containsKey(attr.name)) {
                                         scopeVars?.add(attr.name)
+                                        declarationsChanged = true
                                         val initVal = evalAttr(attr.value, rootScope)
                                         defaults[attr.name] = initVal
                                         if (!state.containsKey(attr.name)) {
@@ -369,9 +397,11 @@ internal class RikkaUiSurface(
                                     nextQueries.add(RikkaQueryDecl(artId, format, into, defVal))
                                     if (!defaults.containsKey(into)) {
                                         defaults[into] = defVal
+                                        declarationsChanged = true
                                     }
                                     if (!state.containsKey(into)) {
                                         state[into] = defVal
+                                        declarationsChanged = true
                                     }
                                 }
                             }
@@ -399,11 +429,14 @@ internal class RikkaUiSurface(
             }
         }
         visit(doc.children)
+        val filteredClocks = nextClocks.filterKeys { it !in defaults && it !in nextDerived }
+        val derivedChanged = derived != nextDerived
+        if (derivedChanged || declarationsChanged || clocks != filteredClocks) declarationRevision++
         derived = nextDerived
         templates = nextTemplates
         queries = nextQueries
         timers = nextTimers
-        clocks = nextClocks.filterKeys { it !in defaults && it !in derived }
+        clocks = filteredClocks
     }
 
     fun evalExpr(expr: RikkaExpr, scope: RikkaUiExpr.RikkaScope = rootScope): Any? = try {

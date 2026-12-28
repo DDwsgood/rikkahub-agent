@@ -89,9 +89,12 @@ import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
+import me.rerere.rikkahub.ui.components.rikkaui.MediaCallbackGeneration
+import me.rerere.rikkahub.ui.components.rikkaui.MediaResolutionKind
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiChecker
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
+import me.rerere.rikkahub.ui.components.rikkaui.mediaFailureTransition
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.utils.openUrl
 import me.rerere.workspace.WorkspaceShellStatus
@@ -313,13 +316,15 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
     val directUrl = remember(src) {
         if (RikkaUiChecker.isBlockedUrl(src)) null else directImageUrl(src)
     }
-    var attempt by remember(src, query, ratio) { mutableIntStateOf(0) }
-    var directFailed by remember(src, attempt) { mutableStateOf(false) }
-    var queryResult by remember(src, query, ratio) { mutableStateOf<LoadedMedia?>(null) }
-    var queryFinished by remember(src, query, ratio) { mutableStateOf(false) }
-    var queryImageFailed by remember(src, query, ratio, attempt) { mutableStateOf(false) }
-    var rejected by remember(src, query, ratio, attempt) { mutableStateOf(emptySet<String>()) }
-    var loading by remember(src, query, ratio) { mutableStateOf(false) }
+    val requestKey = listOf(src, query, ratio, allowNetwork)
+    val callbackGeneration = remember { MediaCallbackGeneration() }
+    var attempt by remember(requestKey) { mutableIntStateOf(0) }
+    var directFailed by remember(requestKey, attempt) { mutableStateOf(false) }
+    var queryResult by remember(requestKey, attempt) { mutableStateOf<LoadedMedia?>(null) }
+    var queryFinished by remember(requestKey) { mutableStateOf(false) }
+    var queryImageFailed by remember(requestKey, attempt) { mutableStateOf(false) }
+    var rejected by remember(requestKey, attempt) { mutableStateOf(emptySet<String>()) }
+    var loading by remember(requestKey) { mutableStateOf(false) }
     val canNetwork = allowNetwork || attempt > 0
     val shouldResolveQuery = directUrl == null || directFailed
     LaunchedEffect(src, query, ratio, allowNetwork, attempt, directFailed, rejected) {
@@ -359,26 +364,36 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
     val canRequest = model == null && !effectiveLoading && (directUrl != null || query.isNotBlank())
     val retrying = attempt > 0 || (directFailed && query.isBlank()) ||
         (allowNetwork && queryFinished && query.isNotBlank())
+    val imageToken = remember(requestKey, attempt, model, shouldResolveQuery, queryFinished, queryImageFailed, directFailed) {
+        callbackGeneration.next()
+    }
     return LegacyImageUi(
         model = model,
         item = item,
         loading = effectiveLoading,
         canRequest = canRequest,
         retrying = retrying,
-        onRequest = { attempt++ },
-        onError = {
+        onRequest = {
+            // Enter the loading state in the same frame as attempt++ so retry never flashes a button.
+            if (shouldResolveQuery && query.isNotBlank()) {
+                loading = true
+                queryFinished = false
+            }
+            attempt++
+        },
+        onError = error@{
+            if (!callbackGeneration.isCurrent(imageToken)) return@error
             if (directModel != null) {
-                directFailed = true
+                if (!directFailed) directFailed = true
             } else if (queryModel != null) {
+                val liveResult = queryResult
+                if (liveResult == null || liveResult.item.url != queryItemUrl) return@error
+                val transition = mediaFailureTransition(MediaResolutionKind.SEARCH, queryItemUrl, rejected)
                 queryImageFailed = true
                 queryResult = null
-                val failedUrl = queryItemUrl
-                if (failedUrl != null && failedUrl !in rejected) {
-                    rejected = rejected + failedUrl
-                    queryFinished = false
-                } else {
-                    queryFinished = true
-                }
+                rejected = transition.rejected
+                loading = transition.pending
+                queryFinished = !transition.pending
             }
         },
     )

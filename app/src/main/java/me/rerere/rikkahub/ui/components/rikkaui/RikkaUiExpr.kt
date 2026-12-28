@@ -803,55 +803,222 @@ internal object RikkaUiExpr {
 
     private data class ReturnBox(val value: Any?)
 
+    private class StepBudget {
+        private var steps = 0
+        fun tick() {
+            if (++steps > MAX_STEPS) throw ExprRuntimeError("Expression step limit exceeded")
+        }
+    }
+
+    // A single evaluation session shares one budget across derived lookups, nested callbacks,
+    // pre-created closures and state-stored functions. Top-level Plot function lines each get a
+    // fresh session so one heavy function cannot starve its siblings.
+    private val activeBudget = ThreadLocal<StepBudget?>()
+
+    private fun <T> withActiveBudget(budget: StepBudget, block: () -> T): T {
+        val previous = activeBudget.get()
+        activeBudget.set(budget)
+        return try {
+            block()
+        } finally {
+            if (previous == null) activeBudget.remove() else activeBudget.set(previous)
+        }
+    }
+
+    internal fun <T> withFreshStepBudget(block: () -> T): T =
+        withActiveBudget(StepBudget()) { block() }
+
+    private fun <T> withSharedOrFreshBudget(block: (StepBudget) -> T): T {
+        val existing = activeBudget.get()
+        if (existing != null) return block(existing)
+        val budget = StepBudget()
+        return withActiveBudget(budget) { block(budget) }
+    }
+
     // Recursion depth must cover calls across independently budgeted function closures.
     private val arrowCallDepth = ThreadLocal<Int>()
 
-    private data class PureArrowSignature(
+    private data class PureArrowDependencySnapshot(
         val expr: RikkaExpr.Arrow,
         val dependencies: Map<String, Any?>,
     )
 
     private data class HostFunctionDependency(val name: String)
     private data object UndefinedDependency
+    private data class CyclicArrowDependency(val expr: RikkaExpr.Arrow)
+
+    private class ArrowSnapshotContext {
+        private val visitingArrows = java.util.IdentityHashMap<StablePureArrow, Boolean>()
+        private val visitingContainers = java.util.IdentityHashMap<Any, Boolean>()
+        private var depth = 0
+
+        fun snapshotRoot(arrow: StablePureArrow): PureArrowDependencySnapshot {
+            if (visitingArrows.put(arrow, true) != null) return PureArrowDependencySnapshot(arrow.node, emptyMap())
+            depth++
+            return try {
+                arrow.snapshotIn(this)
+            } finally {
+                depth--
+                visitingArrows.remove(arrow)
+            }
+        }
+
+        fun normalize(value: Any?): Any? {
+            if (depth >= 24) return value
+            return when (value) {
+                is StablePureArrow -> {
+                    if (visitingArrows.put(value, true) != null) {
+                        CyclicArrowDependency(value.node)
+                    } else {
+                        depth++
+                        try {
+                            value.snapshotIn(this)
+                        } finally {
+                            depth--
+                            visitingArrows.remove(value)
+                        }
+                    }
+                }
+                is List<*> -> {
+                    if (visitingContainers.put(value, true) != null) return value
+                    depth++
+                    try {
+                        var out: ArrayList<Any?>? = null
+                        var index = 0
+                        for (item in value) {
+                            val normalized = normalize(item)
+                            val current = out
+                            if (current == null) {
+                                if (normalized !== item) {
+                                    val copy = ArrayList<Any?>(value.size)
+                                    for (i in 0 until index) copy.add(value[i])
+                                    copy.add(normalized)
+                                    out = copy
+                                }
+                            } else {
+                                current.add(normalized)
+                            }
+                            index++
+                        }
+                        out ?: value
+                    } finally {
+                        depth--
+                        visitingContainers.remove(value)
+                    }
+                }
+                is Map<*, *> -> {
+                    if (visitingContainers.put(value, true) != null) return value
+                    depth++
+                    try {
+                        var changed = false
+                        for (v in value.values) {
+                            if (normalize(v) !== v) {
+                                changed = true
+                                break
+                            }
+                        }
+                        if (!changed) {
+                            value
+                        } else {
+                            val out = LinkedHashMap<Any?, Any?>(value.size)
+                            for ((k, v) in value) out[k] = normalize(v)
+                            out
+                        }
+                    } finally {
+                        depth--
+                        visitingContainers.remove(value)
+                    }
+                }
+                else -> value
+            }
+        }
+    }
 
     private class StablePureArrow(
-        private val signature: PureArrowSignature,
-        private val invoke: (List<Any?>) -> Any?,
+        val node: RikkaExpr.Arrow,
+        private val captured: RikkaScope,
+        private val host: RikkaEvalHost,
+        private val freeNames: Set<String>,
     ) : PureArrow {
-        override fun call(args: List<Any?>): Any? = invoke(args)
-        override fun equals(other: Any?): Boolean =
-            other is StablePureArrow && other.signature == signature
-        override fun hashCode(): Int = signature.hashCode()
+        private val ownBudget = StepBudget()
+        private val nodeHash = node.hashCode()
+
+        override fun call(args: List<Any?>): Any? {
+            val active = activeBudget.get()
+            if (active != null) return invokeWithBudget(args, active)
+            activeBudget.set(ownBudget)
+            return try {
+                invokeWithBudget(args, ownBudget)
+            } finally {
+                activeBudget.remove()
+            }
+        }
+
+        private fun invokeWithBudget(args: List<Any?>, budget: StepBudget): Any? {
+            val env = EvalEnv(host, actionMode = false, budget = budget)
+            return invokeArrow(node, captured, args, env)
+        }
+
+        fun snapshotIn(ctx: ArrowSnapshotContext): PureArrowDependencySnapshot {
+            if (freeNames.isEmpty()) return PureArrowDependencySnapshot(node, emptyMap())
+            val out = LinkedHashMap<String, Any?>(freeNames.size)
+            for (name in freeNames) {
+                val owner = captured.owner(name)
+                val raw: Any? = if (owner != null) {
+                    owner.read(name)
+                } else {
+                    val (found, value) = host.lookup(name)
+                    if (found) value
+                    else if (host.functions.containsKey(name)) HostFunctionDependency(name)
+                    else UndefinedDependency
+                }
+                out[name] = ctx.normalize(raw)
+            }
+            return PureArrowDependencySnapshot(node, out)
+        }
+
+        private fun liveSnapshot(): PureArrowDependencySnapshot =
+            ArrowSnapshotContext().snapshotRoot(this)
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is StablePureArrow) return false
+            if (node != other.node) return false
+            return liveSnapshot() == other.liveSnapshot()
+        }
+
+        override fun hashCode(): Int = nodeHash
     }
 
     private class EvalEnv(
         val host: RikkaEvalHost,
         val actionMode: Boolean,
-        var steps: Int = 0,
+        val budget: StepBudget,
     ) {
         var actionActive = actionMode
-        var arrowDepth: Int = 0
 
         fun tick() {
-            if (++steps > MAX_STEPS) throw ExprRuntimeError("Expression step limit exceeded")
+            budget.tick()
         }
     }
 
-    fun evaluate(expr: RikkaExpr, scope: RikkaScope, host: RikkaEvalHost): Any? {
-        val env = EvalEnv(host, actionMode = false)
-        return unwrapReturn(evalNode(expr, scope, env))
-    }
-
-    fun runAction(expr: RikkaExpr, scope: RikkaScope, host: RikkaEvalHost, eventValue: Any? = null): Any? {
-        val env = EvalEnv(host, actionMode = true)
-        return try {
-            val res = if (expr is RikkaExpr.Block) evalBlock(expr.body, scope, env) else evalNode(expr, scope, env)
-            if (expr is RikkaExpr.Arrow) (res as? SafeCallable)?.call(listOf(eventValue)) else unwrapReturn(res)
-        } finally {
-            // A callback stored by a handler must not retain its authority during later renders.
-            env.actionActive = false
+    fun evaluate(expr: RikkaExpr, scope: RikkaScope, host: RikkaEvalHost): Any? =
+        withSharedOrFreshBudget { budget ->
+            val env = EvalEnv(host, actionMode = false, budget = budget)
+            unwrapReturn(evalNode(expr, scope, env))
         }
-    }
+
+    fun runAction(expr: RikkaExpr, scope: RikkaScope, host: RikkaEvalHost, eventValue: Any? = null): Any? =
+        withSharedOrFreshBudget { budget ->
+            val env = EvalEnv(host, actionMode = true, budget = budget)
+            try {
+                val res = if (expr is RikkaExpr.Block) evalBlock(expr.body, scope, env) else evalNode(expr, scope, env)
+                if (expr is RikkaExpr.Arrow) (res as? SafeCallable)?.call(listOf(eventValue)) else unwrapReturn(res)
+            } finally {
+                // A callback stored by a handler must not retain its authority during later renders.
+                env.actionActive = false
+            }
+        }
 
     private fun unwrapReturn(v: Any?): Any? = if (v is ReturnBox) v.value else v
 
@@ -1153,14 +1320,7 @@ internal object RikkaUiExpr {
                         if (!env.actionActive) null else invokeArrow(node, captured, args, env)
                     }
                 } else {
-                    // Independent top-level function values get isolated step budgets so one heavy
-                    // sibling cannot exhaust the plot sampler budget for every other function.
-                    // Callbacks created while executing an arrow share their caller's budget.
-                    val arrowEnv = if (env.arrowDepth > 0) env else EvalEnv(env.host, actionMode = false)
-                    val dependencies = captureArrowDependencies(node, captured, arrowEnv.host)
-                    StablePureArrow(PureArrowSignature(node, dependencies)) { args ->
-                        invokeArrow(node, captured, args, arrowEnv)
-                    }
+                    StablePureArrow(node, captured, env.host, freeIdentifiers(node))
                 }
             }
             is RikkaExpr.Assign -> {
@@ -1235,7 +1395,6 @@ internal object RikkaUiExpr {
         val depth = arrowCallDepth.get() ?: 0
         if (depth >= MAX_DEPTH) throw ExprRuntimeError("Too much recursion")
         arrowCallDepth.set(depth + 1)
-        env.arrowDepth++
         try {
             val inner = captured.child()
             node.params.forEachIndexed { idx, pat -> bindPattern(pat, args.getOrNull(idx), inner) }
@@ -1246,41 +1405,16 @@ internal object RikkaUiExpr {
             }
             return unwrapReturn(res)
         } finally {
-            env.arrowDepth--
             if (depth == 0) arrowCallDepth.remove() else arrowCallDepth.set(depth)
         }
     }
 
     /**
-     * Snapshots the current values of free identifiers referenced by an arrow. Two arrows created
-     * from the same expression with identical captured dependencies are semantically identical and
-     * compare equal, so Plot can memoize its model without rebuilding on every clock/timer tick.
+     * Live dependency snapshot for memoization: arrows compare and key by their expression plus
+     * the current values of free identifiers. This keeps a state-stored closure invalidating when
+     * captured state/clock dependencies change, while unrelated state/timer ticks stay equal.
      */
-    private fun captureArrowDependencies(
-        node: RikkaExpr.Arrow,
-        scope: RikkaScope,
-        host: RikkaEvalHost,
-    ): Map<String, Any?> {
-        val names = freeIdentifiers(node)
-        if (names.isEmpty()) return emptyMap()
-        val out = LinkedHashMap<String, Any?>(names.size)
-        for (name in names) {
-            val owner = scope.owner(name)
-            if (owner != null) {
-                out[name] = owner.read(name)
-                continue
-            }
-            val (found, value) = host.lookup(name)
-            if (found) {
-                out[name] = value
-            } else if (host.functions.containsKey(name)) {
-                out[name] = HostFunctionDependency(name)
-            } else {
-                out[name] = UndefinedDependency
-            }
-        }
-        return out
-    }
+    internal fun plotKeyValue(value: Any?): Any? = ArrowSnapshotContext().normalize(value)
 
     private fun patternNames(pattern: RikkaPattern): List<String> = when (pattern) {
         is RikkaPattern.Ident -> listOf(pattern.name)

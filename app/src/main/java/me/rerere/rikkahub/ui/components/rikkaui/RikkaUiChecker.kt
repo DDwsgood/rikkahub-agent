@@ -99,6 +99,7 @@ internal object RikkaUiChecker {
         val deriveDecls = linkedMapOf<String, Pair<RikkaExpr, Int>>()
         val templates = linkedSetOf<String>()
         val clockDecls = linkedMapOf<String, Int>()
+        val queryIntoNames = linkedMapOf<String, Int>()
 
         fun collectDecls(nodes: List<RikkaNode>) {
             for (node in nodes) {
@@ -142,6 +143,16 @@ internal object RikkaUiChecker {
                                     } else {
                                         clockDecls[into] = node.pos
                                     }
+                                } else if (node.attrs.any { it.name == "artifact" }) {
+                                    val artifactAttr = node.attrs.firstOrNull { it.name == "artifact" }?.value
+                                    val artifactStatic = staticAttrValue(artifactAttr)
+                                    val artifactText = artifactStatic?.toString()?.trim().orEmpty()
+                                    val artifactUsable = artifactStatic === DYNAMIC_STATIC || artifactText.isNotEmpty()
+                                    val intoStatic = staticAttrValue(node.attrs.firstOrNull { it.name == "into" }?.value)
+                                    if (artifactUsable && intoStatic !== DYNAMIC_STATIC && intoStatic != null) {
+                                        val into = intoStatic.toString().trim()
+                                        if (into.isNotEmpty()) queryIntoNames[into] = node.pos
+                                    }
                                 }
                                 "derive" -> node.attrs.forEach { a ->
                                     val v = a.value
@@ -168,7 +179,7 @@ internal object RikkaUiChecker {
         }
         collectDecls(doc.children)
         for ((name, pos) in clockDecls) {
-            val collides = stateDecls.containsKey(name) || deriveDecls.containsKey(name)
+            val collides = stateDecls.containsKey(name) || deriveDecls.containsKey(name) || queryIntoNames.containsKey(name)
             if (collides) add("duplicate-name", DiagnosticSeverity.WARNING, "Clock \"$name\" collides with another declaration", pos)
         }
         for ((name, pair) in deriveDecls) {
@@ -869,6 +880,17 @@ internal object RikkaUiChecker {
         }
     }
 
+    private fun isDefinitelyNonList(expr: RikkaExpr): Boolean = when (expr) {
+        is RikkaExpr.Literal -> expr.value !is List<*>
+        is RikkaExpr.TemplateStr -> true
+        is RikkaExpr.ObjectLit -> true
+        is RikkaExpr.Arrow -> true
+        is RikkaExpr.Unary -> expr.op != "await"
+        is RikkaExpr.Binary -> true
+        is RikkaExpr.Cond -> isDefinitelyNonList(expr.thenBranch) && isDefinitelyNonList(expr.elseBranch)
+        else -> false
+    }
+
     private fun containsImpureOperation(expr: RikkaExpr): Boolean = when (expr) {
         is RikkaExpr.Assign, is RikkaExpr.Update -> true
         is RikkaExpr.Literal, is RikkaExpr.Ident -> false
@@ -883,7 +905,7 @@ internal object RikkaUiChecker {
                 } else {
                     callee.propName
                 }
-                key in setOf("push", "pop", "shift", "unshift", "splice")
+                key in setOf("push", "pop", "shift", "unshift", "splice") && !isDefinitelyNonList(callee.obj)
             } else false
             mutator || containsImpureOperation(callee) ||
                 expr.args.any { arg ->
@@ -936,7 +958,7 @@ internal object RikkaUiChecker {
         expr: RikkaExpr,
         issue: (String, DiagnosticSeverity, String) -> Unit,
     ): Boolean? = when (expr) {
-        is RikkaExpr.Arrow -> true
+        is RikkaExpr.Arrow -> validatePlotCallableExpr(expr, "Plot functions entries", issue)
         is RikkaExpr.ObjectLit -> {
             var fnExpr: RikkaExpr? = null
             var ambiguous = false
@@ -1101,7 +1123,8 @@ internal object RikkaUiChecker {
             is RikkaNode.ConstNode -> false
             is RikkaNode.Scoped -> hasMeaningfulChildren(node.children)
             is RikkaNode.IfNode -> node.branches.any { hasMeaningfulChildren(it.children) }
-            is RikkaNode.EachNode -> hasMeaningfulChildren(node.children)
+            is RikkaNode.EachNode -> hasMeaningfulChildren(node.children) ||
+                (node.empty?.let { hasMeaningfulChildren(it) } == true)
             is RikkaNode.ElementNode -> node.name !in RikkaUiTags.DECLARATION_TAGS
         }
     }

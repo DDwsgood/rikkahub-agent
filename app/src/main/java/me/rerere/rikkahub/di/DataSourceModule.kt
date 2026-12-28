@@ -10,6 +10,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.common.http.AcceptLanguageBuilder
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.ai.RedactingHttpLoggingLogger
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.ai.transformers.AssistantTemplateLoader
 import me.rerere.rikkahub.data.ai.GenerationLoop
@@ -233,10 +234,12 @@ val dataSourceModule = module {
             }
             .addNetworkInterceptor(RequestLoggingInterceptor())
             .apply {
-                // HEADERS-level logging prints Authorization: Bearer <api-key> to logcat.
-                // Debug-only so release builds never leak provider keys to logcat.
+                // Debug-only protocol header logging. The redacting logger masks sensitive
+                // request/response headers (Authorization/Cookie/API keys) and URL
+                // userinfo/query values before logcat, so raw provider keys never appear in
+                // adb logcat. Release builds do not install this interceptor at all.
                 if (BuildConfig.DEBUG) {
-                    addInterceptor(HttpLoggingInterceptor().apply {
+                    addInterceptor(HttpLoggingInterceptor(RedactingHttpLoggingLogger()).apply {
                         level = HttpLoggingInterceptor.Level.HEADERS
                     })
                 }

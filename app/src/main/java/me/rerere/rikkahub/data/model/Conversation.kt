@@ -36,7 +36,15 @@ data class Conversation(
     // 所属文件夹（助手内分组），null 表示未归入任何文件夹
     val folderId: Uuid? = null,
     @Transient
-    val newConversation: Boolean = false
+    val newConversation: Boolean = false,
+    /**
+     * Process-local revision of the mutable conversation state. Incremented by ChatService on
+     * every successful state transition so stale whole-object snapshots (aux tasks, Web/UI
+     * reads taken before a streaming turn advanced) can be rejected instead of overwriting
+     * newer message nodes. Never serialized/persisted.
+     */
+    @Transient
+    val revision: Long = 0L,
 ) {
     val files: List<Uri>
         get() = buildSet {

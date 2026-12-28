@@ -790,17 +790,7 @@ private fun ChatPageContent(
                                     }
                                 },
                                 onUpdateMessage = { newNode ->
-                                    vm.updateConversation(
-                                        conversation.copy(
-                                            messageNodes = conversation.messageNodes.map { node ->
-                                                if (node.id == newNode.id) {
-                                                    newNode
-                                                } else {
-                                                    node
-                                                }
-                                            }
-                                        ))
-                                    vm.saveConversationAsync()
+                                    vm.updateMessageNodeSelection(newNode)
                                 },
                                 onClickSuggestion = { suggestion ->
                                     inputState.editingMessage = null
@@ -832,8 +822,7 @@ private fun ChatPageContent(
                                     vm.toggleMessageFavorite(node)
                                 },
                                 onConversationSystemPromptChange = { newPrompt ->
-                                    vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
-                                    vm.saveConversationAsync()
+                                    vm.updateCustomSystemPrompt(newPrompt)
                                 },
                                 onOpenTaskDetail = { taskId ->
                                     navController.navigate(Screen.TaskDetail(taskId.toString()))
@@ -915,8 +904,7 @@ private fun ChatPageContent(
                     if (newId != assistant.workspaceId) {
                         updateAssistant(assistant.copy(workspaceId = newId))
                         if (conversation.workspaceCwd != null) {
-                            vm.updateConversation(conversation.copy(workspaceCwd = null))
-                            vm.saveConversationAsync()
+                            vm.updateWorkspaceCwd(null)
                         }
                     }
                     showWorkspaceSelectSheet = false
@@ -946,8 +934,7 @@ private fun ChatPageContent(
                 settings = setting,
                 onUpdateAssistant = ::updateAssistant,
                 onUpdateConversation = { updated ->
-                    vm.updateConversation(updated)
-                    vm.saveConversationAsync()
+                    vm.updateConversationInjections(updated)
                 },
                 onDismiss = { showInjectionSheet = false },
                 onDismissAll = { showInjectionSheet = false },
@@ -959,8 +946,7 @@ private fun ChatPageContent(
                 workspaceId = boundWorkspace.id,
                 currentCwd = conversation.workspaceCwd,
                 onSelectCwd = { newCwd ->
-                    vm.updateConversation(conversation.copy(workspaceCwd = newCwd))
-                    vm.saveConversationAsync()
+                    vm.updateWorkspaceCwd(newCwd)
                 },
                 onDismiss = { showWorkspaceCwdSheet = false },
             )

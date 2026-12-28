@@ -327,20 +327,14 @@ class ChatVM(
         }
     }
 
-    fun saveConversationAsync() {
-        viewModelScope.launch {
-            chatService.saveConversation(_conversationId, conversation.value)
-        }
-    }
-
     fun deleteConversation(conversation: Conversation): Job =
         viewModelScope.launch {
-            conversationRepo.deleteConversation(conversation)
+            chatService.deleteHistoryConversation(conversation)
         }
 
     fun updatePinnedStatus(conversation: Conversation) {
         viewModelScope.launch {
-            conversationRepo.togglePinStatus(conversation.id)
+            chatService.toggleConversationPin(conversation.id)
         }
     }
 
@@ -365,9 +359,35 @@ class ChatVM(
         chatService.clearTranslationField(_conversationId, messageId)
     }
 
-    fun updateConversation(newConversation: Conversation) {
-        chatService.updateConversationState(_conversationId) {
-            newConversation
+    fun updateMessageNodeSelection(node: MessageNode) {
+        viewModelScope.launch {
+            runCatching {
+                chatService.selectMessageNode(_conversationId, node.id, node.selectIndex)
+            }.onFailure {
+                chatService.addError(it, _conversationId)
+            }
+        }
+    }
+
+    fun updateCustomSystemPrompt(prompt: String?) {
+        viewModelScope.launch {
+            chatService.updateConversationCustomSystemPrompt(_conversationId, prompt)
+        }
+    }
+
+    fun updateWorkspaceCwd(cwd: String?) {
+        viewModelScope.launch {
+            chatService.updateConversationWorkspaceCwd(_conversationId, cwd)
+        }
+    }
+
+    fun updateConversationInjections(conversation: Conversation) {
+        viewModelScope.launch {
+            chatService.updateConversationInjections(
+                conversationId = _conversationId,
+                modeInjectionIds = conversation.modeInjectionIds,
+                lorebookIds = conversation.lorebookIds,
+            )
         }
     }
 

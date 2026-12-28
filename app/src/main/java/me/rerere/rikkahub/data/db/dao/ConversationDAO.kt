@@ -148,7 +148,10 @@ interface ConversationDAO {
 
     /** Toggle is_pinned atomically in a single UPDATE — avoids read→write TOCTOU. */
     @Query("UPDATE conversationentity SET is_pinned = NOT is_pinned WHERE id = :id")
-    suspend fun togglePinStatus(id: String)
+    suspend fun togglePinStatus(id: String): Int
+
+    @Query("SELECT is_pinned FROM conversationentity WHERE id = :id")
+    suspend fun getPinnedState(id: String): Int?
 
     @Query("UPDATE conversationentity SET folder_id = :folderId WHERE id = :id")
     suspend fun updateFolderId(id: String, folderId: String)
@@ -160,6 +163,20 @@ interface ConversationDAO {
     /** Atomic conditional title update for non-forced auto-titling — only fills a blank title. */
     @Query("UPDATE conversationentity SET title = :title WHERE id = :id AND TRIM(title) = ''")
     suspend fun updateTitleIfBlank(id: String, title: String): Int
+
+    /** Atomic suggestions update — auxiliary suggestion generation must never rewrite messages. */
+    @Query("UPDATE conversationentity SET suggestions = :suggestions WHERE id = :id")
+    suspend fun updateChatSuggestions(id: String, suggestions: String): Int
+
+    /** Atomic conversation-scoped prompt injection update (single-column family, no node rewrite). */
+    @Query("UPDATE conversationentity SET mode_injection_ids = :modeInjectionIds, lorebook_ids = :lorebookIds WHERE id = :id")
+    suspend fun updateInjectionIds(id: String, modeInjectionIds: String, lorebookIds: String): Int
+
+    @Query("UPDATE conversationentity SET custom_system_prompt = :prompt WHERE id = :id")
+    suspend fun updateCustomSystemPrompt(id: String, prompt: String): Int
+
+    @Query("UPDATE conversationentity SET workspace_cwd = :cwd WHERE id = :id")
+    suspend fun updateWorkspaceCwd(id: String, cwd: String): Int
 
     @Query("UPDATE conversationentity SET folder_id = '' WHERE folder_id = :folderId")
     suspend fun clearFolder(folderId: String)

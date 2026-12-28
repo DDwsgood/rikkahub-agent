@@ -74,6 +74,12 @@ class ConversationRepository(
     suspend fun hasFileReference(fileUrl: String): Boolean =
         messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
 
+    suspend fun hasFileReferenceExcludingConversation(fileUrl: String, conversationId: Uuid): Boolean =
+        messageNodeDAO.hasFileReferenceExcludingConversation(
+            JsonInstant.encodeToString(fileUrl),
+            conversationId.toString(),
+        )
+
     suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
         return conversationDAO.getRecentConversationsOfAssistant(
             assistantId = assistantId.toString(),
@@ -583,10 +589,14 @@ class ConversationRepository(
             }
     }
 
-    suspend fun togglePinStatus(conversationId: Uuid) {
-        // Single atomic UPDATE: avoids the read->write TOCTOU that existed when
-        // we read isPinned with getConversationById() and then flipped it.
-        conversationDAO.togglePinStatus(conversationId.toString())
+    /**
+     * Atomically flips is_pinned and returns the resulting value, or null when the row no
+     * longer exists. Never rewrites message nodes or metadata columns.
+     */
+    suspend fun togglePinStatus(conversationId: Uuid): Boolean? = database.withTransaction {
+        val id = conversationId.toString()
+        if (conversationDAO.togglePinStatus(id) == 0) return@withTransaction null
+        conversationDAO.getPinnedState(id)?.let { it != 0 }
     }
 
     /**
@@ -597,6 +607,46 @@ class ConversationRepository(
             id = conversationId.toString(),
             folderId = folderId?.toString() ?: ""
         )
+    }
+
+    /** Atomic single-column suggestions update; returns false when the row no longer exists. */
+    suspend fun updateConversationChatSuggestions(
+        conversationId: Uuid,
+        suggestions: List<String>,
+    ): Boolean {
+        val encoded = JsonInstant.encodeToString(suggestions).replaceLoneSurrogates()
+        return conversationDAO.updateChatSuggestions(conversationId.toString(), encoded) > 0
+    }
+
+    /** Atomic single-row injection update; never touches message_node rows or attachments. */
+    suspend fun updateConversationInjections(
+        conversationId: Uuid,
+        modeInjectionIds: Set<Uuid>,
+        lorebookIds: Set<Uuid>,
+    ): Boolean {
+        val encodedModeIds = JsonInstant.encodeToString(modeInjectionIds).replaceLoneSurrogates()
+        val encodedLorebookIds = JsonInstant.encodeToString(lorebookIds).replaceLoneSurrogates()
+        return conversationDAO.updateInjectionIds(
+            conversationId.toString(),
+            encodedModeIds,
+            encodedLorebookIds,
+        ) > 0
+    }
+
+    suspend fun updateConversationCustomSystemPrompt(
+        conversationId: Uuid,
+        prompt: String?,
+    ): Boolean {
+        val encoded = (prompt ?: "").replaceLoneSurrogates()
+        return conversationDAO.updateCustomSystemPrompt(conversationId.toString(), encoded) > 0
+    }
+
+    suspend fun updateConversationWorkspaceCwd(
+        conversationId: Uuid,
+        cwd: String?,
+    ): Boolean {
+        val encoded = (cwd ?: "").replaceLoneSurrogates()
+        return conversationDAO.updateWorkspaceCwd(conversationId.toString(), encoded) > 0
     }
 
     /**

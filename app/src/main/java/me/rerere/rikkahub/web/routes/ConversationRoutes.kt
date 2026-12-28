@@ -363,10 +363,8 @@ internal fun Route.conversationRoutes(
         // POST /api/conversations/{id}/pin - Toggle pinned status
         post("/{id}/pin") {
             val conversation = webAccess.requireVisibleConversation(call.parameters["id"])
-            chatService.saveConversation(
-                conversation.id,
-                conversation.copy(isPinned = !conversation.isPinned),
-            )
+            chatService.toggleConversationPin(conversation.id)
+                ?: throw NotFoundException("Conversation not found")
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
@@ -412,11 +410,10 @@ internal fun Route.conversationRoutes(
                 modeInjectionIds = request.modeInjectionIds,
                 lorebookIds = request.lorebookIds,
             )
-            val updatedConversation = conversation.copy(
-                modeInjectionIds = modeInjectionIds,
-                lorebookIds = lorebookIds,
-            )
-            chatService.saveConversation(uuid, updatedConversation)
+            if (!chatService.updateConversationInjections(uuid, modeInjectionIds, lorebookIds)) {
+                throw NotFoundException("Conversation not found")
+            }
+            val updatedConversation = chatService.getConversationFlow(uuid).first()
 
             val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
             call.respond(HttpStatusCode.OK, updatedConversation.toDto(isGenerating))
@@ -720,10 +717,9 @@ private suspend fun applyInitialConversationInjections(
         lorebookIds = lorebookIds ?: conversation.lorebookIds.map { it.toString() },
     )
 
-    chatService.updateConversationState(conversationId) {
-        it.copy(
-            modeInjectionIds = requestedModeInjectionIds,
-            lorebookIds = requestedLorebookIds,
-        )
-    }
+    chatService.updateConversationInjections(
+        conversationId = conversationId,
+        modeInjectionIds = requestedModeInjectionIds,
+        lorebookIds = requestedLorebookIds,
+    )
 }

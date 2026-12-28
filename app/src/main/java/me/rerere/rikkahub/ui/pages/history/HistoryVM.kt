@@ -169,13 +169,13 @@ class HistoryVM(
             _selectedFolderId.value = null
         }
         viewModelScope.launch {
-            runCatching { folderRepo.deleteFolder(folderId) }
+            runCatching { chatService.deleteFolder(folderId) }
         }
     }
 
     fun togglePinStatus(conversationId: Uuid) {
         viewModelScope.launch {
-            conversationRepo.togglePinStatus(conversationId)
+            chatService.toggleConversationPin(conversationId)
         }
     }
 

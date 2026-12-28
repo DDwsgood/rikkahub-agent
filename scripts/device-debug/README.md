@@ -39,15 +39,20 @@ scripts/device-debug/setup_device.sh --apk app/build/outputs/apk/debug/app-unive
 `setup_device.sh` performs only these actions (critical adb/install failures are reported and
 abort; individual grant commands are best-effort because OEM/Android versions may reject some):
 
-- **Before install/grants** (unless `--dry-run` or `--no-grants`), records the pre-setup
+- **Before install/grants** (unless `--dry-run`, `--no-grants`, or state file already exists),
+  records the pre-setup
   `enabled_accessibility_services`, `enabled_notification_listeners`, `accessibility_enabled`,
   battery-whitelist membership, appops presence/modes for `MANAGE_EXTERNAL_STORAGE` /
   `SYSTEM_ALERT_WINDOW`, and known permission grant states to a 0600 host state file (no secrets):
   `$DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<actual-adb-serial>.state`
-  (default output root `/home/ddwsgood/swarm-research/device-debug`; override with `--state-file`).
-  The file records the actual serial returned by `adb get-serialno`; setup, `--revert`, and
-  `--dry-run` (when a device is reachable) validate it against the currently connected device
-  and refuse on mismatch so state from device A is not reused/restored on device B. Existing
+  (default output root `/home/ddwsgood/swarm-research/device-debug`; override with `--state-file`,
+  which rejects symlink/directory/non-regular targets). The file records the actual serial
+  returned by `adb get-serialno`; setup, `--revert`, and `--dry-run` (when a device is reachable)
+  validate it against the currently connected device and refuse on mismatch so state from device
+  A is not reused/restored on device B. Critical settings/appops/permission/whitelist reads use
+  strict error checks: a failed or empty read aborts before any state file is written, avoiding
+  incomplete snapshots. Appops parsing accepts Android 15/16 `Uid mode:`/`Default mode:` lines
+  and dual-line output (first valid `allow|deny|ignore|foreground|default` mode). Existing
   matching state files are reused so a second setup run preserves the true pre-setup baseline.
 - installs/updates the debug APK (`adb install -r -t`),
 - grants `POST_NOTIFICATIONS` and `MANAGE_EXTERNAL_STORAGE` (appops `allow`) plus overlay appop,
@@ -144,14 +149,17 @@ for concurrent scripts prefer the per-request file name or use the host scripts.
   Paths are canonicalized; other paths are rejected.
 - Max size 512 KiB, enforced with a bounded stream read (no read-all-then-check TOCTOU); JSON
   must be an object; unknown top-level keys are ignored.
-- `deleteSource` boolean extra defaults to `true`: the receiver deletes the source config file
-  even when JSON parsing, validation, workspace resolution, or persistence fails (the host script
-  also removes it in `finally` and cleanup handlers). This fail-safe cleanup prevents a rejected
-  key-bearing file from lingering, but means a failed import cannot be retried with the same
-  source file — re-push it if needed, or pass `deleteSource=false` only while debugging a config
-  file you own. Error results include `sourceDeleted`/`sourceRetained` (and
-  `warnings: ["source_delete_failed"]` if the final two-attempt retry still failed); success
-  results report the final retry result as well. Error details never echo secret values.
+- `deleteSource` boolean extra defaults to `true`: the allowed canonical source path is tracked
+  before size/read/JSON checks, so empty, oversized (>512 KiB), read-failure, invalid-JSON,
+  validation, workspace-resolution, and persistence failures all delete the source config file
+  (the host script also removes it in `finally` and cleanup handlers). A disallowed/not-found path
+  is never deleted. This fail-safe cleanup prevents a rejected key-bearing file from lingering,
+  but means a failed import cannot be retried with the same source file — re-push it if needed,
+  or pass `deleteSource=false` only while debugging a config file you own. Error and success
+  results always report `sourceDeleted` and `sourceRetained` computed from the actual final
+  state: `sourceRetained=true` whenever `deleteSource=false` or the file still exists after a
+  failed deletion retry (which also adds `warnings: ["source_delete_failed"]`), never claiming
+  both not-deleted and not-retained for a tracked source. Error details never echo secret values.
 - `assistant.workspaceId`/`workspaceName` are validated against `WorkspaceRepository`; if the
   repository is unavailable the result is `invalid_state` (an unverified UUID is never accepted).
 - Explicit model `id` values are respected; previous-model metadata is reused only when the
@@ -298,8 +306,9 @@ settings DataStore size). No key/token values, prompts, or message contents are 
   - **Shared system dirs**: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are still reused
     read/write from the bound workspace rootfs to provide the full toolchain (PRoot has no
     native read-only bind). Avoid package-manager changes in scratch; `/usr/local` and `/opt`
-    are hidden, so apt or global npm/pip/cargo installs into task-private dirs are not
-    guaranteed to match workspace tooling.
+    are hidden, so `apt` writes to shared `/usr`/`/var` (not task-private) while global
+    npm/pip/cargo installs into task-private dirs are not guaranteed to match workspace
+    tooling.
 - Runs the fixed asset `app/src/debug/assets/debug/shell-probe.sh` (no arbitrary command
   input): tool presence/versions, writable-dir tests using throwaway marker files, deny-path
   boundary checks, overlay marker/forbidden-path checks, `/proc`/`/dev/fd` escape checks,
@@ -444,12 +453,16 @@ variants (>=4 chars containing letters) longest-first with occurrence counts, pl
 `sk-...` patterns and URL userinfo/secret-query fallbacks in **every text artifact** before
 writing. `redact_json` matches secret-looking key substrings/regex (including `proxyPassword`,
 `telegramToken`, `authorization`, `apiKey`, etc.) while preserving boolean presence flags such as
-`hasApiKey`/`tokenSet`. Screenshot PNGs are written through `os.open(..., 0o600)`/fchmod so the
-file is never briefly world-readable. It never prints secret values. Run the synthetic-value
-self-test with `PYTHONDONTWRITEBYTECODE=1 python3 -B
-scripts/device-debug/_selftest_redaction.py`. Options: `--output`, `--skip-status`,
-`--skip-logcat`, `--logcat-lines`, `--redact-env`, plus the redaction sources and screenshot flag
-above.
+`hasApiKey`/`tokenSet`. Screenshot/private output files are written through
+`os.open(O_NOFOLLOW, ..., 0o600)`/fchmod, so pre-existing symlink targets are refused and files
+are never briefly world-readable. It never prints secret values. Dry-run summaries are
+redacted per string value (including URL userinfo/escaped-slash/protocol-relative URLs and
+secret query values) before JSON serialization with loaded env-file/env-var secrets, so
+`json.loads` still succeeds. Run the synthetic-value self-tests with
+`PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/device-debug/_selftest_redaction.py` and
+`PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/device-debug/test_debug_consistency.py`. Options:
+`--output`, `--skip-status`, `--skip-logcat`, `--logcat-lines`, `--redact-env`, plus the
+redaction sources and screenshot flag above.
 
 **Screenshot caveat:** PNG output cannot be redacted. Use a clean test device/screen; do not
 pass `--allow-screenshot` while credentials are visible, and verify any PNG before sharing.
@@ -475,10 +488,13 @@ created/exported/content-matching. `--require-toolchain` additionally requires t
 `complete:true` (required tools exclude manual-only `uv`); pass `--require-manual-tools` to
 also fail when manual-only tools such as `uv` are missing.
 
-Host-only parser/health self-test (no adb/device; optional lightweight check):
+Host-only parser/health self-test and debug consistency/setup fake-adb selftests
+(no real adb/device access; optional lightweight checks):
 
 ```bash
 python3 -B scripts/device-debug/test_probe_shell.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/device-debug/test_debug_consistency.py
+bash scripts/device-debug/test_setup_device.sh
 ```
 
 ### `smoke_test.py`
@@ -518,9 +534,10 @@ and cleanup.
    `absent`/`unreadable`; `escapeBoundary.safe:true` with all `/proc/self/root|cwd|fd|exe`,
    `/proc/thread-self/root|cwd`, `/dev/fd|stdin|stdout|stderr|core` `blocked`; `distro` matches
    the rootfs and its matching package metadata is `readable` (`/lib/apk/db` on Alpine,
-   `/var/lib/dpkg/status` on Debian; never `unreadable`); `resolvConf` has nameserver;
-   `dns.ok:true` if network/DNS works; `tmpArtifact.createdOnGuestTmp`, `exportedNoFollow`,
-   and `contentMatches` true; `cleanupVerified:true`.
+   `/var/lib/dpkg/status` on Debian; never `unreadable`); `resolvConf` and `dns` are collected
+   for diagnostics only (not part of the probe exit-code health gate; nameserver/DNS depends on
+   device networking); `tmpArtifact.createdOnGuestTmp`, `exportedNoFollow`, and
+   `contentMatches` true; `cleanupVerified:true`.
 3. Manual real-task checks (LLM + UI):
    - Ask Main Bot to run a task with scratch shell: e.g. check `command -v` for the toolchain,
      write/read `/tmp/probe.txt`, verify `/workspace` and `/sdcard` expose no host/user entries
@@ -671,14 +688,17 @@ no longer needed.
   canonicalization and the bounded `FileInputStream` read is accepted for this debug-only,
   DUMP-protected bridge (same trust boundary as adb shell), while reads remain size-bounded.
 - Report files use unique temp names and NIO `ATOMIC_MOVE`/`REPLACE_EXISTING` with a non-atomic
-  move and legacy rename fallback for filesystems that reject atomic moves; the fallback is only
-  a last-resort compatibility path (same-action requests are already serialized).
+  move and a legacy fallback that backs up any existing target before replacing it and restores
+  the backup if the final rename fails (keeping the backup and logging its name only if restore
+  itself also fails); the fallback is only a last-resort compatibility path (same-action requests
+  are already serialized).
 - Setup state is keyed and validated by actual adb serial; older state files named
-  `setup-default.state` are not automatically reused (remove them or pass `--state-file` if they
-  truly belong to the current device, and the serial check still applies). Where Android rejects
-  per-op `appops reset <pkg> <op>`, revert falls back to package-wide reset for the dedicated
-  debug package and restores tracked originally-present appops; unrelated appops configured on
-  that debug package may be reset.
+  `setup-default.state` were written by older scripts with literal serial `default`, so they will
+  never match a real adb serial and cannot be reused via `--state-file` (the serial check refuses
+  them). Treat them as unreusable: delete them and rely on the warned surgical fallback or clean
+  up manually. Where Android rejects per-op `appops reset <pkg> <op>`, revert falls back to
+  package-wide reset for the dedicated debug package and restores tracked originally-present
+  appops; unrelated appops configured on that debug package may be reset.
 - Redaction skips values shorter than 3 chars and common boolean/log words to avoid destroying
   logs; it cannot cover arbitrary unlisted encodings (e.g. compressed/encrypted/split secrets) or
   binaries such as screenshots.
@@ -703,10 +723,13 @@ no longer needed.
   may degrade or fail; core `sh/bash/python3/node/git/rg/fd/jq/curl/ssh/zip` remain the target
   toolchain. Overlay source directories are validated/rebuild+reseeded with NOFOLLOW before
   every scratch command (a command after guest `rm -rf /etc` never silently falls back to the
-  shared rootfs; invalid/unrecoverable state returns `scratch_overlay_failed`/exit 126).
-  Alpine `apk` signature verification keys are seeded only from public `*.pub` files; apt and
-  global npm/pip/cargo installs into `/usr/local`, `/opt`, or `/root` remain task-private and
-  are not guaranteed to match workspace tooling.
+  shared rootfs; invalid/unrecoverable state returns `scratch_overlay_failed` JSON without an
+  `exitCode` field, while ProotShellRunner security rejections report `exitCode: 126`).
+  Alpine `apk` signature verification keys are seeded only from public `*.pub` files; `apt`
+  writes to shared `/usr` and `/var` (not task-private and can persist across tasks in the bound
+  workspace), while global npm/pip/cargo installs into `/usr/local`, `/opt`, or `/root` land in
+  task-private/ephemeral dirs and are not guaranteed to match workspace tooling — avoid
+  package-manager/global changes in scratch.
 - Detached `SHELL_PROBE`/`MODEL_SEARCH_SMOKE` work assumes the app process stays alive long
   enough to finish and write its report; if the device kills the process, re-run.
 - Telegram service start from a broadcast is best-effort and may be blocked by background

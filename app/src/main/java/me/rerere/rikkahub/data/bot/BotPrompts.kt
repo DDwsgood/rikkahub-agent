@@ -197,8 +197,9 @@ object BotPrompts {
                 "are hidden with empty task-private shadows and `/dev` exposes only safe basic devices (no `/dev/fd`, " +
                 "`/dev/stdin`, `/dev/stdout`, `/dev/stderr`, or `/dev/core`). System toolchain dirs " +
                 "(`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) are shared with the bound workspace rootfs — do not modify " +
-                "them; Alpine apk public keys/db are seeded, but apt or global npm/pip/cargo installs into `/usr/local`, " +
-                "`/opt`, or `/root` are task-private/ephemeral and not guaranteed. Store scratch files under `/tmp`; " +
+                "them; Alpine apk public keys/db are seeded, but `apt` writes to shared `/usr` and `/var` (not " +
+                "task-private), and global npm/pip/cargo installs into `/usr/local`, `/opt`, or `/root` are " +
+                "task-private/ephemeral and not guaranteed. Store scratch files under `/tmp`; " +
                 "`/tmp` files survive across calls in this task turn but unregistered files are deleted after the turn, " +
                 "so register deliverables with `task_register_artifact` before the turn ends. Request `workspace` only " +
                 "if files must persist in `/workspace`.",

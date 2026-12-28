@@ -296,8 +296,8 @@ fun SettingTelegramPage() {
             }
 
             // Proxy for the bot's own network calls only (never the shared app-wide client).
-            // Locked while the bot is running: the OkHttp clients are built once per
-            // TelegramBotClient instance, so a proxy change only takes effect on restart.
+            // Locked while the bot is running: stop the bot, edit, then start it again —
+            // TelegramBotService rebuilds TelegramBotClient's OkHttp network layer on start.
             item {
                 CardGroup(
                     modifier = Modifier

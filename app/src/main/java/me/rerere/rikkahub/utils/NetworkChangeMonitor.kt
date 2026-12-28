@@ -81,6 +81,16 @@ object NetworkChangeMonitor {
         runCatching { Log.d(TAG, "registered OkHttp client (now ${clients.size} active)") }
     }
 
+    /** Remove a client when it is being rebuilt/closed so stale weak refs are dropped promptly. */
+    @Synchronized
+    fun unregister(client: OkHttpClient) {
+        val iter = clients.iterator()
+        while (iter.hasNext()) {
+            val c = iter.next().get()
+            if (c == null || c === client) iter.remove()
+        }
+    }
+
     /**
      * Bootstrap from the application context. Registers the default-network callback
      * once. Any [client]s passed are auto-registered. Idempotent — extra calls just add

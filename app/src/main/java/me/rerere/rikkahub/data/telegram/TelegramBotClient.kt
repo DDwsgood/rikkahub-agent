@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.telegram
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -52,7 +53,8 @@ class TelegramApiException(
     val errorCode: Int,
     val description: String,
     val retryAfterSec: Int? = null,
-) : RuntimeException("Telegram API $errorCode: $description")
+    cause: Throwable? = null,
+) : RuntimeException("Telegram API $errorCode: $description", cause)
 
 /**
  * Resolves a [TelegramBotConfig]'s proxy fields to a [Proxy], scoped to TelegramBotClient's
@@ -68,29 +70,41 @@ internal fun telegramProxyOrNull(cfg: TelegramBotConfig): Proxy? {
     return Proxy(type, InetSocketAddress.createUnresolved(cfg.proxyHost, cfg.proxyPort))
 }
 
-class TelegramBotClient(
-    private val tokenProvider: () -> String,
-    proxyConfigProvider: () -> TelegramBotConfig,
-) {
-    private val tag = "TelegramBotClient"
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+internal data class TelegramHttpClients(
+    val shortClient: OkHttpClient,
+    val pollClient: OkHttpClient,
+)
 
-    // Resolved once at construction, not per-request like tokenProvider: OkHttp bakes the
-    // proxy into the client at build time, so changing it requires restarting the bot (see
-    // SettingTelegramPage, which locks the proxy fields while the bot is running).
-    private val proxyConfig: TelegramBotConfig =
-        runCatching { proxyConfigProvider() }.getOrDefault(TelegramBotConfig())
-    private val resolvedProxy: Proxy? = telegramProxyOrNull(proxyConfig).also { resolved ->
-        if (proxyConfig.proxyEnabled && resolved == null) {
-            Log.w(tag, "Telegram proxy enabled but host/port invalid; continuing without a proxy")
+/** Proxy-relevant config equality: only a real proxy change should rebuild the OkHttp layer. */
+internal fun sameTelegramProxyConfig(a: TelegramBotConfig, b: TelegramBotConfig): Boolean =
+    a.proxyEnabled == b.proxyEnabled &&
+        a.proxyType == b.proxyType &&
+        a.proxyHost == b.proxyHost &&
+        a.proxyPort == b.proxyPort &&
+        a.proxyUsername == b.proxyUsername &&
+        a.proxyPassword == b.proxyPassword
+
+private fun safeProxyConfig(provider: () -> TelegramBotConfig): TelegramBotConfig =
+    runCatching { provider() }.getOrDefault(TelegramBotConfig())
+
+/**
+ * Build the pair of OkHttp clients for [cfg]. Extracted as a top-level factory so tests can
+ * substitute a fake factory and observe rebuilds / stale-client cleanup without networking.
+ */
+internal fun createTelegramHttpClients(cfg: TelegramBotConfig): TelegramHttpClients {
+    val resolvedProxy: Proxy? = telegramProxyOrNull(cfg).also { resolved ->
+        if (cfg.proxyEnabled && resolved == null) {
+            runCatching {
+                Log.w("TelegramBotClient", "Telegram proxy enabled but host/port invalid; continuing without a proxy")
+            }
         }
     }
 
-    private fun OkHttpClient.Builder.applyTelegramProxy(): OkHttpClient.Builder = apply {
+    fun OkHttpClient.Builder.applyTelegramProxy(): OkHttpClient.Builder = apply {
         val p = resolvedProxy ?: return@apply
         proxy(p)
-        if (proxyConfig.proxyType == "HTTP" && proxyConfig.proxyUsername.isNotBlank()) {
-            val credential = Credentials.basic(proxyConfig.proxyUsername, proxyConfig.proxyPassword)
+        if (cfg.proxyType == "HTTP" && cfg.proxyUsername.isNotBlank()) {
+            val credential = Credentials.basic(cfg.proxyUsername, cfg.proxyPassword)
             proxyAuthenticator { _, response ->
                 response.request.newBuilder()
                     .header("Proxy-Authorization", credential)
@@ -99,7 +113,7 @@ class TelegramBotClient(
         }
     }
 
-    private val shortClient: OkHttpClient = OkHttpClient.Builder()
+    val short = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         // End-to-end cap. readTimeout only catches gaps BETWEEN bytes; downloadFile streams
@@ -110,9 +124,8 @@ class TelegramBotClient(
         .callTimeout(10, TimeUnit.MINUTES)
         .applyTelegramProxy()
         .build()
-        .also { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) }
 
-    private val pollClient: OkHttpClient = OkHttpClient.Builder()
+    val poll = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)   // server-side max 50s + headroom
         // End-to-end cap on the whole call. readTimeout only catches gaps BETWEEN bytes;
@@ -125,39 +138,116 @@ class TelegramBotClient(
         .callTimeout(120, TimeUnit.SECONDS)
         .applyTelegramProxy()
         .build()
-        .also { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) }
 
-    private fun base() = "https://api.telegram.org/bot${tokenProvider()}"
+    return TelegramHttpClients(short, poll)
+}
+
+class TelegramBotClient internal constructor(
+    private val tokenProvider: () -> String,
+    private val proxyConfigProvider: () -> TelegramBotConfig,
+    private val clientFactory: (TelegramBotConfig) -> TelegramHttpClients,
+    private val registerClient: (OkHttpClient) -> Unit,
+    private val unregisterClient: (OkHttpClient) -> Unit,
+) {
+    constructor(
+        tokenProvider: () -> String,
+        proxyConfigProvider: () -> TelegramBotConfig,
+    ) : this(
+        tokenProvider = tokenProvider,
+        proxyConfigProvider = proxyConfigProvider,
+        clientFactory = ::createTelegramHttpClients,
+        registerClient = { me.rerere.rikkahub.utils.NetworkChangeMonitor.register(it) },
+        unregisterClient = { me.rerere.rikkahub.utils.NetworkChangeMonitor.unregister(it) },
+    )
+
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+    private val proxyLock = Any()
 
     /**
-     * Replace the live bot token in any string with "***REDACTED***". Used at the boundary
-     * of every network call so the token can't escape into a stack trace, IOException
-     * message, or crash report. OkHttp generally doesn't include the request URL in its
-     * IOException messages, but better safe than sorry — a wrong logging interceptor or a
-     * future OkHttp change could otherwise expose the token.
+     * Proxy config currently baked into [network]. OkHttp bakes the proxy + proxy
+     * authenticator into each client at build time, so a config change needs a fresh pair.
+     * Kept as an internal swappable pair so every Koin-injected caller keeps the same
+     * TelegramBotClient identity (tokenProvider stays dynamic per request).
      */
-    private fun redactToken(s: String?): String {
-        if (s.isNullOrEmpty()) return s.orEmpty()
-        val token = try { tokenProvider() } catch (t: Throwable) {
-            Log.w(tag, "tokenProvider failed while redacting token", t)
-            ""
+    @Volatile
+    private var appliedProxyConfig: TelegramBotConfig = safeProxyConfig(proxyConfigProvider)
+
+    @Volatile
+    private var network: TelegramHttpClients = createAndRegisterNetwork(appliedProxyConfig)
+
+    private val shortClient: OkHttpClient get() = network.shortClient
+    private val pollClient: OkHttpClient get() = network.pollClient
+
+    private fun createAndRegisterNetwork(cfg: TelegramBotConfig): TelegramHttpClients {
+        val created = clientFactory(cfg)
+        linkedSetOf(created.shortClient, created.pollClient).forEach { client ->
+            runCatching { registerClient(client) }
         }
-        return if (token.isNotBlank() && s.contains(token)) s.replace(token, "***REDACTED***") else s
+        return created
     }
 
-    /** Like [redactToken] but produces a fresh IOException so the (immutable) message is scrubbed. */
-    private fun redactException(e: IOException): IOException {
-        val msg = e.message
-        val token = try { tokenProvider() } catch (t: Throwable) {
-            Log.w(tag, "tokenProvider failed while redacting exception", t)
-            ""
+    private fun closeNetwork(clients: TelegramHttpClients) {
+        linkedSetOf(clients.shortClient, clients.pollClient).forEach { client ->
+            runCatching { unregisterClient(client) }
+            runCatching { client.dispatcher.cancelAll() }
+            runCatching { client.connectionPool.evictAll() }
+            runCatching { client.dispatcher.executorService.shutdown() }
         }
-        if (token.isBlank() || msg == null || !msg.contains(token)) return e
-        return IOException(redactToken(msg), e.cause)
+    }
+
+    /**
+     * Rebuild the OkHttp network layer if the proxy settings changed. Safe to call on every
+     * service start / poll-loop start: unchanged configs are a no-op, so the long-poll
+     * connection and tools are not disturbed. Returns true when a rebuild happened.
+     */
+    fun rebuildNetwork(cfg: TelegramBotConfig): Boolean = synchronized(proxyLock) {
+        if (sameTelegramProxyConfig(appliedProxyConfig, cfg)) return@synchronized false
+        val created = createAndRegisterNetwork(cfg)
+        val previous = network
+        network = created
+        appliedProxyConfig = cfg
+        closeNetwork(previous)
+        true
+    }
+
+    /** Re-read the latest persisted config and rebuild the network layer if proxy changed. */
+    fun refreshNetwork(): Boolean {
+        val cfg = runCatching { proxyConfigProvider() }.getOrNull() ?: return false
+        return rebuildNetwork(cfg)
+    }
+
+    /** No-arg alias for callers that just want to refresh from the configured provider. */
+    fun rebuildNetwork(): Boolean = refreshNetwork()
+
+    private fun secretsFor(tokenOverride: String?): List<String> = buildList {
+        runCatching { tokenProvider() }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { if (it !in this) add(it) }
+        tokenOverride?.takeIf { it.isNotBlank() }
+            ?.let { if (it !in this) add(it) }
+    }
+
+    private fun requireValidToken(token: String): String {
+        if (!isValidTelegramBotToken(token)) throw TelegramTokenFormatException()
+        return token
+    }
+
+    /** Redact known tokens + token-shaped substrings from arbitrary display text. */
+    internal fun sanitizedText(text: String?): String? =
+        redactTelegramSecrets(text, secretsFor(null))
+
+    /** Return a throwable safe to log / surface to the LLM, with its cause chain scrubbed. */
+    internal fun sanitizedThrowable(t: Throwable): Throwable =
+        redactTelegramThrowable(t, secretsFor(null))
+
+    internal fun sanitizedErrorMessage(t: Throwable): String {
+        val safe = sanitizedThrowable(t)
+        return safe.message?.takeIf { it.isNotBlank() } ?: safe::class.simpleName ?: "unknown"
     }
 
     /** Verify the token by calling getMe. Returns the bot info JSON. */
-    suspend fun getMe(): JsonObject = call(shortClient, "getMe", buildJsonObject {}).jsonObject
+    suspend fun getMe(tokenOverride: String? = null): JsonObject =
+        call(shortClient, "getMe", buildJsonObject {}, tokenOverride).jsonObject
 
     /**
      * Long-poll for new updates. Suspends up to ~50s on the server side. Returns the array
@@ -316,10 +406,13 @@ class TelegramBotClient(
 
     /** Download a Telegram-hosted file by its relative file_path (returned from getFile). */
     suspend fun downloadFile(filePath: String, dest: File): Unit = withContext(Dispatchers.IO) {
-        val url = "https://api.telegram.org/file/bot${tokenProvider()}/$filePath"
-        val req = Request.Builder().url(url).get().build()
+        var secrets = secretsFor(null)
         try {
-            shortClient.newCall(req).execute().use { resp ->
+            val token = tokenProvider()
+            if (token.isNotBlank() && token !in secrets) secrets = secrets + token
+            val url = "https://api.telegram.org/file/bot${requireValidToken(token)}/$filePath"
+            val req = Request.Builder().url(url).get().build()
+            network.shortClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("downloadFile $filePath -> HTTP ${resp.code}")
                 }
@@ -328,28 +421,44 @@ class TelegramBotClient(
                     dest.outputStream().use { out -> input.copyTo(out) }
                 }
             }
-        } catch (e: IOException) {
-            throw redactException(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw redactTelegramThrowable(t, secrets)
         }
     }
 
     /* ------------ low-level dispatch ------------ */
 
-    private suspend fun call(client: OkHttpClient, method: String, body: JsonObject): kotlinx.serialization.json.JsonElement {
-        val req = Request.Builder()
-            .url("${base()}/$method")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        val raw = client.newCall(req).awaitString()
-        val obj = json.parseToJsonElement(raw).jsonObject
-        if (obj["ok"]?.jsonPrimitive?.boolean != true) {
-            val code = obj["error_code"]?.jsonPrimitive?.intOrNull ?: -1
-            val desc = obj["description"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-            val retryAfter = obj["parameters"]?.jsonObject?.get("retry_after")
-                ?.jsonPrimitive?.intOrNull
-            throw TelegramApiException(code, desc, retryAfter)
+    private suspend fun call(
+        client: OkHttpClient,
+        method: String,
+        body: JsonObject,
+        tokenOverride: String? = null,
+    ): kotlinx.serialization.json.JsonElement {
+        var secrets = secretsFor(tokenOverride)
+        try {
+            val token = tokenOverride ?: tokenProvider()
+            if (token.isNotBlank() && token !in secrets) secrets = secrets + token
+            val req = Request.Builder()
+                .url("https://api.telegram.org/bot${requireValidToken(token)}/$method")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val raw = client.newCall(req).awaitString(secrets)
+            val obj = json.parseToJsonElement(raw).jsonObject
+            if (obj["ok"]?.jsonPrimitive?.boolean != true) {
+                val code = obj["error_code"]?.jsonPrimitive?.intOrNull ?: -1
+                val desc = obj["description"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val retryAfter = obj["parameters"]?.jsonObject?.get("retry_after")
+                    ?.jsonPrimitive?.intOrNull
+                throw TelegramApiException(code, desc, retryAfter)
+            }
+            return obj["result"]!!
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw redactTelegramThrowable(t, secrets)
         }
-        return obj["result"]!!
     }
 
     private suspend fun callMultipart(
@@ -361,36 +470,45 @@ class TelegramBotClient(
         mime: String,
         caption: String?,
     ): JsonObject {
-        val multipart = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("chat_id", chatId.toString())
-            .also { if (caption != null) it.addFormDataPart("caption", caption) }
-            .addFormDataPart(fieldName, file.name, file.asRequestBody(mime.toMediaType()))
-            .build()
-        val req = Request.Builder()
-            .url("${base()}/$method")
-            .post(multipart)
-            .build()
-        val raw = client.newCall(req).awaitString()
-        val obj = json.parseToJsonElement(raw).jsonObject
-        if (obj["ok"]?.jsonPrimitive?.boolean != true) {
-            val code = obj["error_code"]?.jsonPrimitive?.intOrNull ?: -1
-            val desc = obj["description"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-            val retryAfter = obj["parameters"]?.jsonObject?.get("retry_after")
-                ?.jsonPrimitive?.intOrNull
-            throw TelegramApiException(code, desc, retryAfter)
+        var secrets = secretsFor(null)
+        try {
+            val token = tokenProvider()
+            if (token.isNotBlank() && token !in secrets) secrets = secrets + token
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chatId.toString())
+                .also { if (caption != null) it.addFormDataPart("caption", caption) }
+                .addFormDataPart(fieldName, file.name, file.asRequestBody(mime.toMediaType()))
+                .build()
+            val req = Request.Builder()
+                .url("https://api.telegram.org/bot${requireValidToken(token)}/$method")
+                .post(multipart)
+                .build()
+            val raw = client.newCall(req).awaitString(secrets)
+            val obj = json.parseToJsonElement(raw).jsonObject
+            if (obj["ok"]?.jsonPrimitive?.boolean != true) {
+                val code = obj["error_code"]?.jsonPrimitive?.intOrNull ?: -1
+                val desc = obj["description"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val retryAfter = obj["parameters"]?.jsonObject?.get("retry_after")
+                    ?.jsonPrimitive?.intOrNull
+                throw TelegramApiException(code, desc, retryAfter)
+            }
+            return obj["result"]!!.jsonObject
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw redactTelegramThrowable(t, secrets)
         }
-        return obj["result"]!!.jsonObject
     }
 
-    private suspend fun Call.awaitString(): String = withContext(Dispatchers.IO) {
+    private suspend fun Call.awaitString(secrets: Collection<String>): String = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { cont ->
             enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     // Redact the token from any IOException OkHttp surfaces. OkHttp doesn't
                     // typically include the URL in its messages, but a SocketTimeoutException
                     // chain or a debug interceptor could, and the URL contains the bot token.
-                    if (cont.isActive) cont.resumeWithException(redactException(e))
+                    if (cont.isActive) cont.resumeWithException(redactTelegramThrowable(e, secrets))
                 }
                 override fun onResponse(call: Call, response: Response) {
                     response.use { r ->
@@ -398,7 +516,7 @@ class TelegramBotClient(
                             try {
                                 cont.resume(r.body.string())
                             } catch (e: IOException) {
-                                cont.resumeWithException(redactException(e))
+                                cont.resumeWithException(redactTelegramThrowable(e, secrets))
                             }
                         }
                     }

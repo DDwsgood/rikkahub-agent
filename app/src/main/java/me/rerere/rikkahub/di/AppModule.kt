@@ -98,9 +98,9 @@ val appModule = module {
         TelegramBotClient(
             tokenProvider = { runCatching { kotlinx.coroutines.runBlocking { get<TelegramBotPreferences>().current().token } }.getOrDefault("") },
             proxyConfigProvider = {
-                runCatching {
-                    kotlinx.coroutines.runBlocking { get<TelegramBotPreferences>().current() }
-                }.getOrDefault(me.rerere.rikkahub.data.telegram.TelegramBotConfig())
+                // Let TelegramBotClient handle read failures (constructor falls back to
+                // defaults; refreshNetwork keeps the existing network layer on failure).
+                kotlinx.coroutines.runBlocking { get<TelegramBotPreferences>().current() }
             },
         )
     }

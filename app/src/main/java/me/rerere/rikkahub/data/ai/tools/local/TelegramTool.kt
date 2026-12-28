@@ -18,19 +18,23 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.telegram.TelegramApiException
 import me.rerere.rikkahub.data.telegram.TelegramBotClient
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
+import me.rerere.rikkahub.data.telegram.TelegramTokenFormatException
+import me.rerere.rikkahub.data.telegram.isValidTelegramBotToken
+import me.rerere.rikkahub.data.telegram.redactTelegramSecrets
 import me.rerere.rikkahub.service.TelegramBotService
 import java.io.File
 
 private fun textPart(o: JsonObject) = listOf(UIMessagePart.Text(o.toString()))
 
-private inline fun safeApi(block: () -> JsonObject): JsonObject = try {
+private inline fun safeApi(client: TelegramBotClient, block: () -> JsonObject): JsonObject = try {
     block()
 } catch (e: TelegramApiException) {
     buildJsonObject {
-        put("error", "telegram api ${e.errorCode}: ${e.description}")
+        val description = client.sanitizedText(e.description) ?: e.description
+        put("error", "telegram api ${e.errorCode}: $description")
     }
 } catch (e: Throwable) {
-    buildJsonObject { put("error", e.message ?: e::class.simpleName ?: "unknown") }
+    buildJsonObject { put("error", client.sanitizedErrorMessage(e)) }
 }
 
 /**
@@ -38,20 +42,46 @@ private inline fun safeApi(block: () -> JsonObject): JsonObject = try {
  * `{error, detail, recovery}` envelope. The distinction matters because the LLM
  * retry policy differs:
  *
- *  - HTTP 401 from the Telegram API => the token is permanently invalid. Retrying
- *    the SAME token will always fail; the model must go get a fresh token from
- *    @BotFather. error = "token_invalid".
- *  - Anything else (network failure, timeout, DNS, non-401 HTTP error) => transient
- *    or unknown. Retrying is reasonable. error = "network_error".
+ *  - HTTP 401/404 from the Telegram API, or a locally malformed token => the token is
+ *    permanently invalid. Retrying the SAME token will always fail; the model must go get
+ *    a fresh token from @BotFather. error = "token_invalid".
+ *  - Anything else (network failure, timeout, DNS, 5xx/429 server error) => transient or
+ *    unknown. Retrying is reasonable. error = "network_error".
  *
- * Pure function: takes the thrown exception, returns the envelope. Unit-tested.
+ * Pure function: takes the thrown exception, returns the envelope. Unit-tested. Detail text
+ * is scrubbed so a token never leaks through a library exception message.
  */
 internal fun classifyTokenVerifyError(t: Throwable): JsonObject {
-    val isInvalidToken = t is TelegramApiException && t.errorCode == 401
-    return if (isInvalidToken) {
+    val invalidToken = when (t) {
+        is TelegramTokenFormatException -> true
+        is TelegramApiException -> t.errorCode == 401 || t.errorCode == 404
+        is IllegalArgumentException -> {
+            // Defensive classification for OkHttp's URL-builder errors if a malformed token
+            // ever bypasses the local validator (e.g. a fake/older client implementation).
+            val message = t.message.orEmpty()
+            message.contains("unexpected url", ignoreCase = true) ||
+                message.contains("malformed url", ignoreCase = true) ||
+                message.contains("api.telegram.org", ignoreCase = true)
+        }
+        else -> false
+    }
+    return if (invalidToken) {
+        val detail = when (t) {
+            is TelegramTokenFormatException ->
+                "Telegram bot token format is invalid (expected digits:letters/digits/_- with no whitespace)."
+            is TelegramApiException -> {
+                val description = redactTelegramSecrets(t.description, emptyList()) ?: t.description
+                "Telegram API rejected the token (HTTP ${t.errorCode}: $description)."
+            }
+            is IllegalArgumentException -> {
+                val safeMessage = redactTelegramSecrets(t.message, emptyList()) ?: "invalid token URL"
+                "Telegram bot token produced an invalid request URL ($safeMessage)."
+            }
+            else -> "Telegram bot token was rejected."
+        }
         buildJsonObject {
             put("error", "token_invalid")
-            put("detail", "Telegram API rejected the token (HTTP 401: ${t.description}).")
+            put("detail", detail)
             put(
                 "recovery",
                 "The token is permanently invalid — do NOT retry with the same value. " +
@@ -60,22 +90,64 @@ internal fun classifyTokenVerifyError(t: Throwable): JsonObject {
         }
     } else {
         val detail = when (t) {
-            is TelegramApiException -> "Telegram API error ${t.errorCode}: ${t.description}"
-            else -> t.message ?: t::class.simpleName ?: "unknown network failure"
+            is TelegramApiException -> {
+                val description = redactTelegramSecrets(t.description, emptyList()) ?: t.description
+                "Telegram API error ${t.errorCode}: $description"
+            }
+            else -> {
+                val message = redactTelegramSecrets(t.message, emptyList())
+                message?.takeIf { it.isNotBlank() } ?: t::class.simpleName ?: "unknown network failure"
+            }
         }
         buildJsonObject {
             put("error", "network_error")
             put("detail", detail)
             put(
                 "recovery",
-                "Verification failed for a transient reason (network / timeout / non-401 server error). " +
+                "Verification failed for a transient reason (network / timeout / server error). " +
                     "The token may still be valid — retry telegram_set_token, optionally after a short delay."
             )
         }
     }
 }
 
-/** Set/replace the bot token. Triggers a getMe to verify before persisting. */
+/**
+ * Verify a candidate token through [verify] **before** mutating preferences. Only a
+ * verified token is persisted (trimmed), and persistence atomically resets offset/fingerprint/
+ * recent-update-id state for the new token. Any failure leaves the previous token, offset and
+ * dedup ring untouched; the previous token is read up front to make that invariant explicit.
+ */
+internal suspend fun verifyAndPersistTelegramToken(
+    prefs: TelegramBotPreferences,
+    rawToken: String,
+    verify: suspend (String) -> JsonObject,
+): JsonObject {
+    // Read the previous token up front; it is intentionally never overwritten on failure
+    // (the old implementation rolled back by writing token="" and destroyed a working bot).
+    val previousToken = runCatching { prefs.current().token }.getOrDefault("")
+    val token = rawToken.trim()
+    if (!isValidTelegramBotToken(token)) {
+        return classifyTokenVerifyError(TelegramTokenFormatException())
+    }
+    val payload = try {
+        val me = verify(token)
+        buildJsonObject {
+            put("success", true)
+            put("bot", me)
+        }
+    } catch (t: Throwable) {
+        if (t is kotlinx.coroutines.CancellationException) throw t
+        classifyTokenVerifyError(t)
+    }
+    if (payload["error"] == null) {
+        prefs.setTokenAndResetPollState(token)
+    }
+    // On failure the persisted token remains `previousToken` (or whatever is currently
+    // stored); no blank rollback is ever written.
+    return payload
+}
+
+/** Set/replace the bot token. Verifies via getMe with an explicit token override before persisting. */
 fun telegramSetTokenTool(prefs: TelegramBotPreferences, client: TelegramBotClient): Tool = Tool(
     name = "telegram_set_token",
     description = "Save the Telegram bot token (the long string from BotFather, e.g. 1234567890:ABC...). Verifies via getMe before persisting; on success returns bot info.".trimIndent().replace("\n", " "),
@@ -90,24 +162,8 @@ fun telegramSetTokenTool(prefs: TelegramBotPreferences, client: TelegramBotClien
     execute = { input ->
         val token = input.jsonObject["token"]?.jsonPrimitive?.contentOrNull
             ?: error("token is required")
-        // Provisionally persist; the client uses tokenProvider() lazily so getMe will use it.
-        prefs.update { it.copy(token = token) }
-        // Verify the token. A 401 from Telegram means the token is permanently invalid
-        // (don't retry); a network/timeout/non-401 failure is transient (retry OK). The
-        // classifier produces distinct {error, detail, recovery} envelopes so the model
-        // doesn't burn turns retrying a dead token.
-        val payload = try {
-            val me = client.getMe()
-            buildJsonObject {
-                put("success", true)
-                put("bot", me)
-            }
-        } catch (t: Throwable) {
-            classifyTokenVerifyError(t)
-        }
-        // If verification failed, roll back the token so we don't leave a bad value behind.
-        if (payload["error"] != null) {
-            prefs.update { it.copy(token = "") }
+        val payload = verifyAndPersistTelegramToken(prefs, token) { candidate ->
+            client.getMe(tokenOverride = candidate)
         }
         textPart(payload)
     }
@@ -126,7 +182,7 @@ fun telegramStatusTool(
         val cfg = prefs.current()
         val botInfo = if (cfg.token.isNotBlank()) {
             try { client.getMe() } catch (e: Throwable) {
-                buildJsonObject { put("error", "getMe failed: ${e.message ?: "unknown"}") }
+                buildJsonObject { put("error", "getMe failed: ${client.sanitizedErrorMessage(e)}") }
             }
         } else null
         // Best-effort runtime check: the service writes to its companion isRunning flag while
@@ -276,7 +332,7 @@ fun telegramSendMessageTool(prefs: TelegramBotPreferences, client: TelegramBotCl
         val chatId = p["chat_id"]?.jsonPrimitive?.longOrNull ?: prefs.current().defaultChatId
             ?: return@Tool textPart(buildJsonObject { put("error", "no chat_id and no default_chat_id set") })
         val parseMode = p["parse_mode"]?.jsonPrimitive?.contentOrNull
-        textPart(safeApi { buildJsonObject {
+        textPart(safeApi(client) { buildJsonObject {
             put("success", true)
             put("result", client.sendMessage(chatId, text, parseMode))
         } })
@@ -350,7 +406,7 @@ fun telegramSendPhotoTool(prefs: TelegramBotPreferences, client: TelegramBotClie
         if (file.length() > TG_BOT_PHOTO_CAP_BYTES) {
             return@Tool textPart(fileTooLargeEnvelope(file, TG_BOT_PHOTO_CAP_BYTES, kind = "photo"))
         }
-        textPart(safeApi { buildJsonObject {
+        textPart(safeApi(client) { buildJsonObject {
             put("success", true)
             put("result", client.sendPhoto(chatId, file, caption))
         } })
@@ -390,7 +446,7 @@ fun telegramSendDocumentTool(prefs: TelegramBotPreferences, client: TelegramBotC
         if (file.length() > TG_BOT_DOC_CAP_BYTES) {
             return@Tool textPart(fileTooLargeEnvelope(file, TG_BOT_DOC_CAP_BYTES, kind = "document"))
         }
-        textPart(safeApi { buildJsonObject {
+        textPart(safeApi(client) { buildJsonObject {
             put("success", true)
             put("result", client.sendDocument(chatId, file, caption))
         } })
@@ -450,7 +506,7 @@ fun telegramSetCommandsTool(prefs: TelegramBotPreferences, client: TelegramBotCl
         prefs.update { it.copy(customCommands = customList) }
         val merged = TelegramBotService.BUILT_IN_COMMANDS + customList
         val skipped = userList.size - userList.count { it.first.lowercase() !in builtinNames }
-        textPart(safeApi { buildJsonObject {
+        textPart(safeApi(client) { buildJsonObject {
             put("success", client.setMyCommands(merged))
             put("builtin_count", TelegramBotService.BUILT_IN_COMMANDS.size)
             put("custom_count", customList.size)
@@ -468,7 +524,7 @@ fun telegramGetCommandsTool(client: TelegramBotClient): Tool = Tool(
     description = "Get the current /commands menu the bot exposes to Telegram users.".trimIndent().replace("\n", " "),
     parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
     execute = {
-        textPart(safeApi { buildJsonObject {
+        textPart(safeApi(client) { buildJsonObject {
             put("commands", client.getMyCommands())
         } })
     }
@@ -483,7 +539,7 @@ fun telegramDeleteCommandsTool(prefs: TelegramBotPreferences, client: TelegramBo
         // Drop persisted custom commands BEFORE re-pushing so a crash between the two
         // doesn't leave a phantom registered on Telegram with no record locally.
         prefs.update { it.copy(customCommands = emptyList()) }
-        textPart(safeApi { buildJsonObject {
+        textPart(safeApi(client) { buildJsonObject {
             put("success", client.setMyCommands(TelegramBotService.BUILT_IN_COMMANDS))
             put("kept", TelegramBotService.BUILT_IN_COMMANDS.size)
             put("note", "Custom commands cleared. Built-in commands are preserved.")

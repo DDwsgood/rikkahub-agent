@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.telegram
 
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -15,8 +16,8 @@ import kotlinx.coroutines.flow.map
 private val Context.telegramDataStore by preferencesDataStore(name = "telegram_bot")
 
 // Top-level (not class members) so TelegramProxyConfigTest can round-trip a hand-built
-// Preferences map directly — TelegramBotPreferences itself needs a real Context-backed
-// DataStore to construct, which this project has no Robolectric/Mockito seam to fake.
+// Preferences map directly — TelegramBotPreferences also has an internal DataStore<Preferences>
+// constructor seam for JVM tests, avoiding any Android Context/Robolectric dependency.
 private val K_PROXY_ENABLED = booleanPreferencesKey("proxy_enabled")
 private val K_PROXY_TYPE = stringPreferencesKey("proxy_type")
 private val K_PROXY_HOST = stringPreferencesKey("proxy_host")
@@ -44,8 +45,17 @@ internal fun writeTelegramProxyConfig(p: MutablePreferences, cfg: TelegramBotCon
     p[K_PROXY_PASSWORD] = cfg.proxyPassword
 }
 
-class TelegramBotPreferences(private val context: Context) {
-    private val store = context.telegramDataStore
+/** Snapshot of long-poll progress resolved against the current token. */
+internal data class TelegramPollResumeState(
+    val offset: Long,
+    val recentUpdateIds: List<Long>,
+    val tokenFingerprint: String?,
+)
+
+class TelegramBotPreferences internal constructor(
+    private val store: DataStore<Preferences>,
+) {
+    constructor(context: Context) : this(context.telegramDataStore)
 
     private val K_TOKEN = stringPreferencesKey("token")
     private val K_ENABLED = booleanPreferencesKey("enabled")
@@ -60,6 +70,14 @@ class TelegramBotPreferences(private val context: Context) {
     // to messages from yesterday on every cold start. Kept out of TelegramBotConfig
     // because it's runtime state, not user-facing configuration.
     private val K_LAST_OFFSET = longPreferencesKey("last_offset")
+    // SHA-256 fingerprint of the token that K_LAST_OFFSET belongs to. update_id is a
+    // per-bot monotonically increasing value; reusing bot A's offset after switching to
+    // bot B makes bot B silently ignore its own low-numbered updates.
+    private val K_LAST_OFFSET_TOKEN_HASH = stringPreferencesKey("last_offset_token_hash")
+    // Bounded ring of recently processed update_ids (oldest -> newest, comma-separated),
+    // persisted atomically with the offset to suppress duplicate dispatch after crashes,
+    // restarts, or poll-loop stall recycles.
+    private val K_RECENT_UPDATE_IDS = stringPreferencesKey("recent_update_ids")
 
     val flow = store.data.map { p -> readConfig(p) }
 
@@ -81,7 +99,30 @@ class TelegramBotPreferences(private val context: Context) {
             } else p.remove(K_CUSTOM_COMMANDS)
             p[K_STREAM_SCREENSHOTS] = next.streamScreenshots
             writeTelegramProxyConfig(p, next)
+            if (next.token != cur.token) {
+                resetPollStateForToken(p, next.token)
+            }
         }
+    }
+
+    /**
+     * Atomically replace the token and clear all poll progress bound to the old token.
+     * Used by telegram_set_token only after the new token has passed getMe verification.
+     * Other config (whitelist/proxy/commands/etc.) is preserved.
+     */
+    suspend fun setTokenAndResetPollState(token: String) {
+        store.edit { p ->
+            p[K_TOKEN] = token
+            resetPollStateForToken(p, token)
+        }
+    }
+
+    private fun resetPollStateForToken(p: MutablePreferences, token: String) {
+        val fp = telegramTokenFingerprint(token)
+        if (fp != null) p[K_LAST_OFFSET_TOKEN_HASH] = fp
+        else p.remove(K_LAST_OFFSET_TOKEN_HASH)
+        p[K_LAST_OFFSET] = 0L
+        p.remove(K_RECENT_UPDATE_IDS)
     }
 
     private fun readConfig(p: Preferences): TelegramBotConfig {
@@ -105,14 +146,112 @@ class TelegramBotPreferences(private val context: Context) {
         )
     }
 
-    /** Last update_id confirmed to Telegram. The next getUpdates pass uses this + 1
-     *  so server-cached updates from before a process restart don't replay. */
-    suspend fun lastOffset(): Long = store.data.first()[K_LAST_OFFSET] ?: 0L
+    /**
+     * Resolve persisted poll progress for the current token and repair legacy/mismatched
+     * metadata:
+     *  - legacy rows without a fingerprint bind the current token's fingerprint while
+     *    keeping the old offset (upgrade does not lose progress);
+     *  - a token mismatch resets offset to 0 and clears the recent-update-id ring;
+     *  - blank token always resolves to offset 0 / empty recent IDs.
+     */
+    internal suspend fun pollResumeState(): TelegramPollResumeState {
+        val snapshot = store.data.first()
+        val token = snapshot[K_TOKEN].orEmpty()
+        val currentFp = telegramTokenFingerprint(token)
+        val storedOffset = snapshot[K_LAST_OFFSET] ?: 0L
+        val storedFp = snapshot[K_LAST_OFFSET_TOKEN_HASH]
+        val offset = resolveResumedOffset(storedOffset, storedFp, token)
+        val bindingMatches = currentFp != null && storedFp == currentFp
+        val recent = if (bindingMatches) {
+            parseRecentUpdateIds(snapshot[K_RECENT_UPDATE_IDS])
+        } else {
+            emptyList()
+        }
 
-    /** Persist after every successful getUpdates cycle. Reset to 0 on token change
-     *  (handled by the poll loop). */
+        if (currentFp != null && storedFp != currentFp) {
+            store.edit { p ->
+                val freshFp = telegramTokenFingerprint(p[K_TOKEN].orEmpty())
+                if (freshFp != currentFp) return@edit
+                if (p[K_LAST_OFFSET_TOKEN_HASH].isNullOrBlank()) {
+                    // Legacy upgrade: bind the current token but keep the already stored
+                    // offset so the user doesn't replay unconfirmed updates.
+                    p[K_LAST_OFFSET_TOKEN_HASH] = currentFp
+                    val stored = p[K_LAST_OFFSET] ?: 0L
+                    if (stored < 0L) p[K_LAST_OFFSET] = 0L
+                    p.remove(K_RECENT_UPDATE_IDS)
+                } else {
+                    // Token changed outside the normal update path (or stale metadata):
+                    // never carry another bot's offset/dedup ring forward.
+                    p[K_LAST_OFFSET_TOKEN_HASH] = currentFp
+                    p[K_LAST_OFFSET] = 0L
+                    p.remove(K_RECENT_UPDATE_IDS)
+                }
+            }
+        }
+
+        return TelegramPollResumeState(
+            offset = offset,
+            recentUpdateIds = recent,
+            tokenFingerprint = currentFp,
+        )
+    }
+
+    /** Last update_id confirmed to Telegram, bound to the current token fingerprint. */
+    suspend fun lastOffset(): Long = pollResumeState().offset
+
+    /**
+     * Atomically advance offset + recent-update-id ring, but only if the stored token still
+     * matches [expectedTokenFingerprint]. Guards against a stale poll batch (for bot A)
+     * overwriting progress after the user replaced the token with bot B.
+     */
+    internal suspend fun commitPollProgress(
+        expectedTokenFingerprint: String,
+        offset: Long,
+        recentUpdateIds: Collection<Long>,
+    ): Boolean {
+        var committed = false
+        store.edit { p ->
+            val currentFp = telegramTokenFingerprint(p[K_TOKEN].orEmpty())
+            if (currentFp == null || currentFp != expectedTokenFingerprint) {
+                committed = false
+                return@edit
+            }
+            p[K_LAST_OFFSET] = offset.coerceAtLeast(0L)
+            p[K_LAST_OFFSET_TOKEN_HASH] = currentFp
+            val serialized = serializeRecentUpdateIds(recentUpdateIds)
+            if (serialized.isEmpty()) p.remove(K_RECENT_UPDATE_IDS)
+            else p[K_RECENT_UPDATE_IDS] = serialized
+            committed = true
+        }
+        return committed
+    }
+
+    /** Explicit reset for runtime token change detected by the poll loop. */
+    internal suspend fun resetPollProgress() {
+        store.edit { p ->
+            resetPollStateForToken(p, p[K_TOKEN].orEmpty())
+        }
+    }
+
+    /**
+     * Persist after every successful getUpdates cycle. Binds the current token fingerprint
+     * so legacy/plain callers stay compatible; pollLoop uses [commitPollProgress] to also
+     * persist the recent-update-id dedup ring in the same atomic DataStore edit.
+     */
     suspend fun setLastOffset(offset: Long) {
-        store.edit { p -> p[K_LAST_OFFSET] = offset }
+        store.edit { p ->
+            val fp = telegramTokenFingerprint(p[K_TOKEN].orEmpty())
+            if (fp == null) {
+                p[K_LAST_OFFSET] = 0L
+                p.remove(K_LAST_OFFSET_TOKEN_HASH)
+                p.remove(K_RECENT_UPDATE_IDS)
+                return@edit
+            }
+            val previousFp = p[K_LAST_OFFSET_TOKEN_HASH]
+            p[K_LAST_OFFSET] = offset.coerceAtLeast(0L)
+            p[K_LAST_OFFSET_TOKEN_HASH] = fp
+            if (previousFp != fp) p.remove(K_RECENT_UPDATE_IDS)
+        }
     }
 
     private fun parseWhitelist(s: String): Set<Long> =

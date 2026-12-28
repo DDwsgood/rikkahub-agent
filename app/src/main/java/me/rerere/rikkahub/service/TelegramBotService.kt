@@ -10,11 +10,13 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -22,6 +24,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,9 +78,13 @@ import me.rerere.rikkahub.data.telegram.TelegramCallbackQuery
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import me.rerere.rikkahub.data.telegram.TelegramIncomingMessage
 import me.rerere.rikkahub.data.telegram.TelegramMyChatMember
+import me.rerere.rikkahub.data.telegram.TelegramTokenFormatException
+import me.rerere.rikkahub.data.telegram.TelegramUpdateIdDeduper
+import me.rerere.rikkahub.data.telegram.advanceTelegramOffset
 import me.rerere.rikkahub.data.telegram.parseCallbackQuery
 import me.rerere.rikkahub.data.telegram.parseIncoming
 import me.rerere.rikkahub.data.telegram.parseMyChatMember
+import me.rerere.rikkahub.data.telegram.telegramTokenFingerprint
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -274,7 +281,20 @@ class TelegramBotService : Service() {
             return START_NOT_STICKY
         }
         if (pollJob?.isActive != true) {
-            pollJob = scope.launch { pollLoop() }
+            pollJob = scope.launch {
+                // Apply proxy config changes made while the bot was stopped before the
+                // first long-poll; pollLoop also refreshes (no-op when unchanged).
+                runCatching { client.refreshNetwork() }
+                    .onFailure { android.util.Log.w(TAG, "onStartCommand: refreshNetwork failed", client.sanitizedThrowable(it)) }
+                pollLoop()
+            }
+        } else {
+            // Proxy settings are normally locked while the bot runs, but an explicit
+            // start while the service is already alive should still pick up config changes.
+            scope.launch {
+                runCatching { client.refreshNetwork() }
+                    .onFailure { android.util.Log.w(TAG, "onStartCommand: refreshNetwork failed", client.sanitizedThrowable(it)) }
+            }
         }
         // Phase 24 — launch the poll-stall checker as a child of the service scope (so it
         // is auto-cancelled on FGS teardown). It periodically asks the tracker whether
@@ -609,14 +629,22 @@ class TelegramBotService : Service() {
     private suspend fun pollLoop() {
         android.util.Log.i(TAG, "pollLoop: starting")
         val loopSerial = pollLoopSerial.incrementAndGet()
+        // Pick up proxy config changes made while the service was stopped (the client is a
+        // Koin singleton, so its OkHttp layer is rebuilt here before the first long-poll).
+        runCatching { client.refreshNetwork() }
+            .onFailure { android.util.Log.w(TAG, "pollLoop: refreshNetwork failed", client.sanitizedThrowable(it)) }
         val pm = applicationContext.getSystemService(android.os.PowerManager::class.java)
-        // Persisted offset survives process death: a cold start replays no more than
-        // the updates that arrived in the gap.
-        var offset = runCatching { prefs.lastOffset() }.getOrDefault(0L)
-        android.util.Log.i(TAG, "pollLoop: starting at offset=$offset")
+        // Persisted offset + recent-update-id ring survives process death and is bound to the
+        // current token fingerprint (a token swap resets both to avoid skipping new bot updates).
+        val resumeState = runCatching { prefs.pollResumeState() }
+            .onFailure { android.util.Log.w(TAG, "pollLoop: failed to load poll resume state", client.sanitizedThrowable(it)) }
+            .getOrNull()
+        var offset = resumeState?.offset ?: runCatching { prefs.lastOffset() }.getOrDefault(0L)
+        val updateIdDeduper = TelegramUpdateIdDeduper(resumeState?.recentUpdateIds.orEmpty())
+        var lastTokenFingerprint: String? = resumeState?.tokenFingerprint
+        android.util.Log.i(TAG, "pollLoop: starting at offset=$offset (recent_updates=${updateIdDeduper.size})")
         var cycle = 0L
         var consecutiveErrors = 0
-        var lastTokenSeen: String? = null
         // One bounded non-reference-counted WakeLock held across the whole poll loop,
         // INCLUDING retry backoff delays, renewed every cycle. Bounded timeout ensures a
         // wedged loop cannot leak the lock forever.
@@ -646,19 +674,24 @@ class TelegramBotService : Service() {
         try {
             while (true) {
                 val cfg = try { prefs.current() } catch (e: Throwable) {
-                    android.util.Log.e(TAG, "pollLoop: prefs.current() failed", e); null
+                    android.util.Log.e(TAG, "pollLoop: prefs.current() failed", client.sanitizedThrowable(e)); null
                 }
                 if (cfg == null || !cfg.isUsable) {
                     android.util.Log.w(TAG, "pollLoop: cfg unusable (token_set=${cfg?.token?.isNotBlank()} enabled=${cfg?.enabled}); stopping")
                     stopSelf(); return
                 }
-                if (lastTokenSeen != null && lastTokenSeen != cfg.token) {
-                    android.util.Log.i(TAG, "pollLoop: token changed; resetting offset")
+                val currentTokenFingerprint = telegramTokenFingerprint(cfg.token)
+                if (lastTokenFingerprint != null && lastTokenFingerprint != currentTokenFingerprint) {
+                    android.util.Log.i(TAG, "pollLoop: token changed; resetting offset and update dedup")
                     offset = 0L
-                    runCatching { prefs.setLastOffset(0L) }
+                    updateIdDeduper.clear()
                     consecutiveErrors = 0
+                    withContext(NonCancellable) {
+                        runCatching { prefs.resetPollProgress() }
+                            .onFailure { android.util.Log.w(TAG, "pollLoop: failed to persist poll reset", client.sanitizedThrowable(it)) }
+                    }
                 }
-                lastTokenSeen = cfg.token
+                lastTokenFingerprint = currentTokenFingerprint
                 refreshWakeLock()
                 try {
                     cycle++
@@ -668,54 +701,103 @@ class TelegramBotService : Service() {
                         android.util.Log.i(TAG, "pollLoop: cycle=$cycle offset=$offset updates=${updates.size}")
                     }
                     val offsetBefore = offset
+                    var dedupStateChanged = false
                     for (u in updates.map { it as kotlinx.serialization.json.JsonObject }) {
                         val updateId = u["update_id"]?.jsonPrimitive?.longOrNull
-                        if (updateId != null && updateId >= offset) offset = updateId + 1
+                        // Always advance offset for every received update (including duplicates
+                        // being skipped) so Telegram can confirm/drop it; only the side-effect
+                        // dispatch is deduplicated.
+                        offset = advanceTelegramOffset(offset, updateId)
                         val incoming = parseIncoming(u)
                         if (incoming != null) {
+                            if (updateId != null && !updateIdDeduper.markSeen(updateId)) {
+                                android.util.Log.i(TAG, "pollLoop: skipping duplicate update_id=$updateId")
+                                continue
+                            }
+                            if (updateId != null) dedupStateChanged = true
                             android.util.Log.i(TAG, "pollLoop: dispatching message ${incoming.messageId} from chat=${incoming.chatId} sender=${incoming.senderId}")
                             scope.launch {
                                 try { handleIncoming(cfg, incoming) }
-                                catch (e: Throwable) { android.util.Log.e(TAG, "handleIncoming threw for message ${incoming.messageId}", e) }
+                                catch (e: Throwable) { android.util.Log.e(TAG, "handleIncoming threw for message ${incoming.messageId}", client.sanitizedThrowable(e)) }
                             }
                             continue
                         }
                         val cq = parseCallbackQuery(u)
                         if (cq != null) {
+                            if (updateId != null && !updateIdDeduper.markSeen(updateId)) {
+                                android.util.Log.i(TAG, "pollLoop: skipping duplicate update_id=$updateId")
+                                continue
+                            }
+                            if (updateId != null) dedupStateChanged = true
                             android.util.Log.i(TAG, "pollLoop: dispatching callback_query ${cq.callbackQueryId} from chat=${cq.chatId} sender=${cq.senderId}")
                             scope.launch {
                                 try { handleCallbackQuery(cfg, cq) }
-                                catch (e: Throwable) { android.util.Log.e(TAG, "handleCallbackQuery threw for ${cq.callbackQueryId}", e) }
+                                catch (e: Throwable) { android.util.Log.e(TAG, "handleCallbackQuery threw for ${cq.callbackQueryId}", client.sanitizedThrowable(e)) }
                             }
                             continue
                         }
                         val mcm = parseMyChatMember(u)
                         if (mcm != null) {
+                            if (updateId != null && !updateIdDeduper.markSeen(updateId)) {
+                                android.util.Log.i(TAG, "pollLoop: skipping duplicate update_id=$updateId")
+                                continue
+                            }
+                            if (updateId != null) dedupStateChanged = true
                             android.util.Log.i(TAG, "pollLoop: my_chat_member chat=${mcm.chatId} newStatus=${mcm.newStatus}")
                             scope.launch {
                                 try { handleMyChatMember(mcm) }
-                                catch (e: Throwable) { android.util.Log.e(TAG, "handleMyChatMember threw for chat=${mcm.chatId}", e) }
+                                catch (e: Throwable) { android.util.Log.e(TAG, "handleMyChatMember threw for chat=${mcm.chatId}", client.sanitizedThrowable(e)) }
                             }
                             continue
                         }
                     }
-                    if (offset != offsetBefore) {
-                        runCatching { prefs.setLastOffset(offset) }
+                    val expectedTokenFp = currentTokenFingerprint
+                    if ((offset != offsetBefore || dedupStateChanged) && expectedTokenFp != null) {
+                        // Persist offset + dedup ring atomically. NonCancellable ensures a
+                        // stall-recycle cancellation right after dispatch still commits the
+                        // batch instead of replaying it on the fresh poll loop.
+                        withContext(NonCancellable) {
+                            runCatching {
+                                prefs.commitPollProgress(
+                                    expectedTokenFingerprint = expectedTokenFp,
+                                    offset = offset,
+                                    recentUpdateIds = updateIdDeduper.snapshot(),
+                                )
+                            }.onSuccess { committed ->
+                                if (!committed) {
+                                    android.util.Log.i(TAG, "pollLoop: token changed during poll; discarding stale batch progress")
+                                }
+                            }.onFailure {
+                                android.util.Log.w(TAG, "pollLoop: failed to persist poll progress", client.sanitizedThrowable(it))
+                            }
+                        }
                     }
                     consecutiveErrors = 0
+                } catch (e: TelegramTokenFormatException) {
+                    android.util.Log.e(TAG, "pollLoop: malformed bot token; stopping", e)
+                    runCatching { prefs.update { it.copy(enabled = false) } }
+                    postTokenInvalidNotification(400, "invalid token format")
+                    stopSelf(); return
                 } catch (e: TelegramApiException) {
-                    android.util.Log.e(TAG, "pollLoop: telegram api error ${e.errorCode}: ${e.description}", e)
+                    val safeDescription = client.sanitizedText(e.description) ?: "unknown"
+                    android.util.Log.e(
+                        TAG,
+                        "pollLoop: telegram api error ${e.errorCode}: $safeDescription",
+                        client.sanitizedThrowable(e),
+                    )
                     if (e.errorCode == 401 || e.errorCode == 404) {
                         android.util.Log.w(TAG, "pollLoop: bailing out; bot token rejected (${e.errorCode})")
                         runCatching { prefs.update { it.copy(enabled = false) } }
-                        postTokenInvalidNotification(e.errorCode, e.description)
+                        postTokenInvalidNotification(e.errorCode, safeDescription)
                         stopSelf(); return
                     }
                     consecutiveErrors++
                     val retryAfterMs = e.retryAfterSec?.let { it * 1000L + 1000L } ?: 0L
                     delay(maxOf(computeBackoffMs(consecutiveErrors), retryAfterMs))
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Throwable) {
-                    android.util.Log.e(TAG, "pollLoop: unexpected error in cycle=$cycle", e)
+                    android.util.Log.e(TAG, "pollLoop: unexpected error in cycle=$cycle", client.sanitizedThrowable(e))
                     consecutiveErrors++
                     delay(computeBackoffMs(consecutiveErrors))
                 }
@@ -742,8 +824,19 @@ class TelegramBotService : Service() {
      */
     private fun restartPollLoop() {
         android.util.Log.w(TAG, "restartPollLoop: recycling the long-poll coroutine")
-        runCatching { pollJob?.cancel() }
-        pollJob = scope.launch { pollLoop() }
+        val previous = pollJob
+        // Wait for the cancelled loop to finish (including its NonCancellable progress
+        // commit) before the replacement reads the persisted offset/dedup ring, so a stall
+        // restart cannot race the old loop and re-dispatch the same batch.
+        pollJob = scope.launch {
+            try {
+                previous?.cancelAndJoin()
+            } catch (_: CancellationException) {
+                return@launch
+            }
+            pollLoop()
+        }
+        previous?.cancel()
     }
 
     /**
@@ -3032,18 +3125,56 @@ class TelegramBotService : Service() {
         }
 
         fun start(context: Context) {
-            val intent = Intent(context, TelegramBotService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            runTelegramBotStartActions(
+                context = context,
+                startService = { ctx ->
+                    val intent = Intent(ctx, TelegramBotService::class.java)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ctx.startForegroundService(intent)
+                    } else {
+                        ctx.startService(intent)
+                    }
+                },
+                scheduleHealthWorker = { ctx ->
+                    runCatching { TelegramBotHealthWorker.schedule(ctx) }
+                        .onFailure { android.util.Log.w(TAG, "failed to schedule Telegram health worker", it) }
+                },
+            )
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, TelegramBotService::class.java))
+            runTelegramBotStopActions(
+                context = context,
+                stopService = { ctx ->
+                    ctx.stopService(Intent(ctx, TelegramBotService::class.java))
+                },
+                cancelHealthWorker = { ctx ->
+                    runCatching { TelegramBotHealthWorker.cancel(ctx) }
+                        .onFailure { android.util.Log.w(TAG, "failed to cancel Telegram health worker", it) }
+                },
+            )
         }
     }
+}
+
+/** Testable lifecycle wrapper: starting the bot always re-arms the periodic health worker. */
+internal fun <T> runTelegramBotStartActions(
+    context: T,
+    startService: (T) -> Unit,
+    scheduleHealthWorker: (T) -> Unit,
+) {
+    startService(context)
+    scheduleHealthWorker(context)
+}
+
+/** Testable lifecycle wrapper: stopping the bot cancels the periodic health worker. */
+internal fun <T> runTelegramBotStopActions(
+    context: T,
+    stopService: (T) -> Unit,
+    cancelHealthWorker: (T) -> Unit,
+) {
+    stopService(context)
+    cancelHealthWorker(context)
 }
 
 internal enum class TelegramArtifactDeliveryKind {

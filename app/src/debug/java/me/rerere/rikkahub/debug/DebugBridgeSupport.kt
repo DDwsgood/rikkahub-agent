@@ -3,11 +3,15 @@ package me.rerere.rikkahub.debug
 import android.content.Context
 import android.os.Environment
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.net.URI
+import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -37,6 +41,12 @@ internal object DebugBridgeSupport {
     const val MAX_CONFIG_BYTES = 512L * 1024L
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val actionLocks = mutableMapOf<String, Mutex>()
+
+    fun actionMutex(action: String): Mutex = synchronized(actionLocks) {
+        actionLocks.getOrPut(action) { Mutex() }
+    }
 
     fun reportsDir(context: Context): File {
         val dir = context.getExternalFilesDir(REPORT_DIR_NAME)
@@ -79,6 +89,22 @@ internal object DebugBridgeSupport {
         return canonical
     }
 
+    fun readFileBounded(file: File, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) throw DebugBridgeException("config_file_too_large")
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
+
     fun reportFileName(action: String): String = when (action) {
         DebugBridgeReceiver.ACTION_PING -> "result-ping.json"
         DebugBridgeReceiver.ACTION_IMPORT_CONFIG -> "result-import-config.json"
@@ -88,18 +114,68 @@ internal object DebugBridgeSupport {
         else -> "result-last.json"
     }
 
+    private fun requestIdSlug(requestId: String?): String? {
+        val raw = requestId?.takeIf { it.isNotBlank() } ?: return null
+        val safe = buildString {
+            raw.forEach { ch ->
+                val allowed = (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') ||
+                    ch == '-' || ch == '_' || ch == '.'
+                append(if (allowed) ch else '_')
+            }
+        }.take(64)
+        if (safe == raw && raw.length <= 64) return safe
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(6).joinToString("") { byte ->
+            (byte.toInt() and 0xff).toString(16).padStart(2, '0')
+        }
+        return safe.take(48) + "-" + hex
+    }
+
+    fun requestReportFileName(action: String, requestId: String?): String? {
+        val slug = requestIdSlug(requestId) ?: return null
+        val canonical = reportFileName(action)
+        return (if (canonical.endsWith(".json")) canonical.dropLast(5) else canonical) + "-" + slug + ".json"
+    }
+
+    private fun writeReportAtomically(dir: File, file: File, text: String): Boolean {
+        var tmp: File? = null
+        return try {
+            val temp = File.createTempFile(".tmp-${file.name}-", ".tmp", dir)
+            tmp = temp
+            temp.writeText(text, Charsets.UTF_8)
+            if (temp.renameTo(file)) {
+                true
+            } else {
+                if (file.delete()) {
+                    temp.renameTo(file)
+                } else {
+                    false
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Report temp write failed action=${file.name} type=${t::class.java.simpleName}")
+            false
+        } finally {
+            if (tmp != null && tmp.exists()) tmp.delete()
+        }
+    }
+
     fun writeReport(context: Context, action: String, report: JsonObject): File? =
         runCatching {
             val dir = reportsDir(context)
-            val file = File(dir, reportFileName(action))
-            val tmp = File(dir, file.name + ".tmp")
             val text = JsonInstantPretty.encodeToString(JsonObject.serializer(), report)
-            tmp.writeText(text, Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.writeText(text, Charsets.UTF_8)
-                tmp.delete()
+            val requestId = (report["requestId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val canonical = File(dir, reportFileName(action))
+            val requestName = requestReportFileName(action, requestId)
+            var primary: File? = null
+            if (requestName != null) {
+                val requestFile = File(dir, requestName)
+                if (writeReportAtomically(dir, requestFile, text)) {
+                    primary = requestFile
+                }
             }
-            file
+            val canonicalOk = writeReportAtomically(dir, canonical, text)
+            primary ?: canonical.takeIf { canonicalOk }
         }.onFailure { t ->
             Log.w(TAG, "Failed to write report action=$action type=${t::class.java.simpleName}")
         }.getOrNull()

@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <!-- Debug-only ADB bridge. This manifest is merged only into the debug variant; release and
-       main manifests never see the receiver. android.permission.DUMP is held by the adb shell
-       UID (com.android.shell) and cannot be granted to ordinary third-party apps, so only
-       adb shell (or a privileged/signature component) can invoke these narrow actions. -->
+       main manifests never see the receiver. android.permission.DUMP has protectionLevel
+       signature|privileged|development: it is not granted by default to ordinary third-party
+       apps, but platform/privileged components and apps explicitly granted DUMP via ADB
+       (`pm grant`, using the development flag) can hold it. The adb shell UID normally holds
+       DUMP; the debug bridge is still intended only for dedicated test devices. -->
   <application>
     <receiver
       android:name=".debug.DebugBridgeReceiver"

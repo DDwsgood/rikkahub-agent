@@ -33,6 +33,7 @@ import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.telegram.TelegramBotConfig
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.service.TelegramBotService
 import me.rerere.rikkahub.utils.JsonInstant
@@ -168,11 +169,34 @@ internal object DebugConfigImporter {
         val deleteSource = intent.getBooleanExtra("deleteSource", true)
         var sourceFile: File? = null
         var sourceDeleted = false
+        var sourceDeleteAttempted = false
+
+        fun deleteSourceWithRetry(target: File): Boolean {
+            repeat(2) {
+                val deleted = runCatching { target.delete() }.getOrDefault(false)
+                if (deleted || !target.exists()) return true
+            }
+            return !target.exists()
+        }
+
+        fun finalizeSourceDeletion(): Boolean {
+            if (!deleteSource) return false
+            if (sourceDeleteAttempted) return sourceDeleted
+            sourceDeleteAttempted = true
+            val target = sourceFile ?: return sourceDeleted
+            val deleted = deleteSourceWithRetry(target)
+            sourceDeleted = deleted
+            if (deleted) sourceFile = null
+            return deleted
+        }
+
         try {
             val file = DebugBridgeSupport.resolveReadableConfig(context, intent.getStringExtra("path"))
             sourceFile = file
             val bytes = try {
-                file.readBytes()
+                DebugBridgeSupport.readFileBounded(file, DebugBridgeSupport.MAX_CONFIG_BYTES.toInt())
+            } catch (e: DebugBridgeException) {
+                throw e
             } catch (_: Throwable) {
                 throw DebugBridgeException("config_read_failed")
             }
@@ -195,38 +219,183 @@ internal object DebugConfigImporter {
                 ?: throw DebugBridgeException("invalid_state", "settings store unavailable")
             val applied = mutableListOf<String>()
             val providerSummaries = mutableListOf<JsonObject>()
+            val warnings = mutableListOf<String>()
             var updatedSettings: Settings? = null
-            settingsStore.update { current ->
-                val next = applySettings(
-                    current = current,
-                    plan = plan,
-                    workspaceBinding = workspaceBinding,
-                    applied = applied,
-                    providerSummaries = providerSummaries,
-                )
-                updatedSettings = next
-                next
-            }
-            val finalSettings = updatedSettings ?: settingsStore.awaitLoadedSettings()
+            var previousSettings: Settings? = null
+            var settingsApplied = false
+            var toolApprovalApplied = false
+            var telegramPrefsApplied = false
+            var toolApprovalBefore: Pair<ChatPermissionMode, Boolean>? = null
+            var telegramBefore: TelegramBotConfig? = null
+            var toolApprovalPrefs: ToolApprovalPreferences? = null
+            var telegramPrefs: TelegramBotPreferences? = null
+            var telegramStartRequested = false
+            var telegramStartError: String? = null
 
-            val toolApprovalSummary = plan.toolApproval?.let {
-                applyToolApproval(context, it, applied)
+            val settingsAppliedFields = mutableListOf<String>()
+            val settingsProviderSummaries = mutableListOf<JsonObject>()
+            try {
+                settingsStore.update { current ->
+                    previousSettings = current
+                    val next = applySettings(
+                        current = current,
+                        plan = plan,
+                        workspaceBinding = workspaceBinding,
+                        applied = settingsAppliedFields,
+                        providerSummaries = settingsProviderSummaries,
+                        warnings = warnings,
+                    )
+                    updatedSettings = next
+                    next
+                }
+                settingsApplied = true
+                applied += settingsAppliedFields
+                providerSummaries += settingsProviderSummaries
+
+                plan.toolApproval?.let { spec ->
+                    val prefs = koinGet<ToolApprovalPreferences>() ?: ToolApprovalPreferences(context)
+                    toolApprovalPrefs = prefs
+                    toolApprovalBefore = prefs.currentPermissionMode() to
+                        prefs.currentAllowBuiltInServerToolsInManual()
+                    spec.permissionMode?.let {
+                        prefs.setPermissionMode(it)
+                        toolApprovalApplied = true
+                        applied += "toolApproval.permissionMode"
+                    }
+                    spec.allowBuiltInServerToolsInManual?.let {
+                        prefs.setAllowBuiltInServerToolsInManual(it)
+                        toolApprovalApplied = true
+                        applied += "toolApproval.allowBuiltInServerToolsInManual"
+                    }
+                }
+
+                plan.telegram?.let { spec ->
+                    val prefs = koinGet<TelegramBotPreferences>() ?: TelegramBotPreferences(context)
+                    telegramPrefs = prefs
+                    telegramBefore = prefs.current()
+                    prefs.update { cfg ->
+                        cfg.copy(
+                            token = spec.token ?: cfg.token,
+                            enabled = spec.enabled ?: cfg.enabled,
+                            defaultChatId = if (spec.defaultChatIdPresent) spec.defaultChatId else cfg.defaultChatId,
+                            whitelist = spec.whitelist ?: cfg.whitelist,
+                            streamScreenshots = spec.streamScreenshots ?: cfg.streamScreenshots,
+                            assistantId = if (spec.assistantIdPresent) spec.assistantId else cfg.assistantId,
+                        )
+                    }
+                    telegramPrefsApplied = true
+                    if (spec.token != null) applied += "telegram.token"
+                    if (spec.enabled != null) applied += "telegram.enabled"
+                    if (spec.defaultChatIdPresent) applied += "telegram.defaultChatId"
+                    if (spec.whitelist != null) applied += "telegram.whitelist"
+                    if (spec.streamScreenshots != null) applied += "telegram.streamScreenshots"
+                    if (spec.assistantIdPresent) applied += "telegram.assistantId"
+                    if (spec.start != null) applied += "telegram.start"
+                }
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                val rolledBack = mutableListOf<String>()
+                var rollbackFailed = false
+                val settingsMaybeWritten = settingsApplied || updatedSettings != null
+                if (settingsMaybeWritten) {
+                    val before = previousSettings
+                    if (before != null) {
+                        val ok = runCatching { settingsStore.update { before } }.isSuccess
+                        if (ok) {
+                            rolledBack += "settings"
+                            settingsApplied = false
+                        } else {
+                            rollbackFailed = true
+                        }
+                    } else {
+                        rollbackFailed = true
+                    }
+                }
+                if (toolApprovalApplied) {
+                    val before = toolApprovalBefore
+                    val prefs = toolApprovalPrefs
+                    if (before != null && prefs != null) {
+                        val modeRestored = runCatching { prefs.setPermissionMode(before.first) }.isSuccess
+                        val allowRestored = runCatching {
+                            prefs.setAllowBuiltInServerToolsInManual(before.second)
+                        }.isSuccess
+                        if (modeRestored && allowRestored) rolledBack += "toolApproval" else rollbackFailed = true
+                    } else {
+                        rollbackFailed = true
+                    }
+                }
+                if (telegramPrefsApplied) {
+                    val before = telegramBefore
+                    val prefs = telegramPrefs
+                    if (before != null && prefs != null) {
+                        val ok = runCatching { prefs.update { before } }.isSuccess
+                        if (ok) rolledBack += "telegram" else rollbackFailed = true
+                    } else {
+                        rollbackFailed = true
+                    }
+                }
+                val errorCode: String
+                val errorDetail: String?
+                if (t is DebugBridgeException) {
+                    errorCode = t.code
+                    errorDetail = t.message?.takeIf { it != t.code }?.take(300)
+                } else {
+                    errorCode = "internal_error"
+                    errorDetail = t::class.java.simpleName.ifBlank { "unknown" }
+                }
+                val deleted = finalizeSourceDeletion()
+                if (deleteSource && !deleted) warnings += "source_delete_failed"
+                if (rollbackFailed) warnings += "partial_apply_rollback_failed"
+                val partialApplied = rollbackFailed && applied.isNotEmpty()
+                val appliedSnapshot = applied.toList()
+                val rolledBackSnapshot = rolledBack.toList()
+                val warningSnapshot = warnings.toList()
+                return DebugBridgeSupport.report(
+                    action = DebugBridgeReceiver.ACTION_IMPORT_CONFIG,
+                    requestId = requestId,
+                    startedAtMs = startedAt,
+                    ok = false,
+                ) {
+                    put("error", errorCode)
+                    if (!errorDetail.isNullOrBlank()) put("detail", errorDetail)
+                    put("partialApplied", partialApplied)
+                    putJsonArray("appliedFields") { appliedSnapshot.forEach { add(it) } }
+                    putJsonArray("rolledBackFields") { rolledBackSnapshot.forEach { add(it) } }
+                    putJsonArray("warnings") { warningSnapshot.forEach { add(it) } }
+                    put("sourceDeleted", deleted)
+                    put("sourceRetained", !deleteSource)
+                }
             }
-            val telegramSummary = plan.telegram?.let {
-                applyTelegram(context, it, applied)
+
+            plan.telegram?.let { spec ->
+                if (spec.start == true) {
+                    telegramStartRequested = true
+                    runCatching { TelegramBotService.start(context) }.onFailure {
+                        telegramStartError = it::class.java.simpleName
+                    }
+                }
+            }
+            val toolApprovalSummary = if (plan.toolApproval != null) {
+                summarizeToolApproval(toolApprovalPrefs)
+            } else {
+                null
+            }
+            val telegramSummary = if (plan.telegram != null) {
+                summarizeTelegram(telegramPrefs, plan.telegram, telegramStartRequested, telegramStartError)
+            } else {
+                null
             }
 
             if (deleteSource) {
-                sourceDeleted = runCatching { file.delete() }.getOrDefault(false)
-                if (sourceDeleted) sourceFile = null
+                val deleted = finalizeSourceDeletion()
+                if (!deleted) warnings += "source_delete_failed"
             }
+            val finalSettings = updatedSettings ?: settingsStore.awaitLoadedSettings()
 
             val defaultAssistant = finalSettings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
             val selectedChatModel = finalSettings.findModelById(finalSettings.chatModelId)
             val selectedFastModel = finalSettings.findModelById(finalSettings.fastModelId)
             val selectedDeepModel = finalSettings.deepModelId?.let { finalSettings.findModelById(it) }
-            val warnings = mutableListOf<String>()
-            if (deleteSource && !sourceDeleted) warnings += "source_delete_failed"
 
             return DebugBridgeSupport.report(
                 action = DebugBridgeReceiver.ACTION_IMPORT_CONFIG,
@@ -280,8 +449,13 @@ internal object DebugConfigImporter {
                 putJsonArray("warnings") { warnings.forEach { add(it) } }
             }
         } finally {
-            if (deleteSource && sourceFile != null) {
-                runCatching { sourceFile?.delete() }
+            if (deleteSource && !sourceDeleteAttempted && sourceFile != null) {
+                sourceDeleteAttempted = true
+                val deleted = runCatching { sourceFile?.delete() }.getOrDefault(false)
+                if (deleted) {
+                    sourceDeleted = true
+                    sourceFile = null
+                }
             }
         }
     }
@@ -740,12 +914,10 @@ internal object DebugConfigImporter {
         if (spec.workspaceIdPresent) {
             if (spec.workspaceId == null) return WorkspaceBinding(true, null, null)
             val repo = koinGet<WorkspaceRepository>()
-            if (repo != null) {
-                val workspace = repo.getById(spec.workspaceId.toString())
-                    ?: throw DebugBridgeException("invalid_config", "assistant.workspaceId does not match a workspace")
-                return WorkspaceBinding(true, spec.workspaceId, workspace.name)
-            }
-            return WorkspaceBinding(true, spec.workspaceId, null)
+                ?: throw DebugBridgeException("invalid_state", "workspace repository unavailable")
+            val workspace = repo.getById(spec.workspaceId.toString())
+                ?: throw DebugBridgeException("invalid_config", "assistant.workspaceId does not match a workspace")
+            return WorkspaceBinding(true, spec.workspaceId, workspace.name)
         }
         if (spec.workspaceName != null) {
             val repo = koinGet<WorkspaceRepository>()
@@ -767,6 +939,7 @@ internal object DebugConfigImporter {
         workspaceBinding: WorkspaceBinding,
         applied: MutableList<String>,
         providerSummaries: MutableList<JsonObject>,
+        warnings: MutableList<String>,
     ): Settings {
         var next = current
 
@@ -955,6 +1128,52 @@ internal object DebugConfigImporter {
             if (spec.useGlobalMemory != null) applied += "assistant.useGlobalMemory"
         }
 
+        if (plan.providers.isNotEmpty() || plan.defaults != null) {
+            val validIds = next.providers.flatMap { provider -> provider.models.map { it.id } }.toSet()
+            val preferredModel = next.providers
+                .asSequence()
+                .filter { it.enabled }
+                .flatMap { it.models.asSequence() }
+                .firstOrNull()
+                ?: next.providers.asSequence().flatMap { it.models.asSequence() }.firstOrNull()
+            val fallbackId = preferredModel?.id
+            fun repairTier(currentId: Uuid?, field: String, allowNull: Boolean): Uuid? {
+                if (currentId != null && currentId in validIds) return currentId
+                if (currentId == null && allowNull) return null
+                if (fallbackId == null) {
+                    throw DebugBridgeException(
+                        "invalid_config",
+                        "no models configured; cannot repair dangling defaults.$field",
+                    )
+                }
+                warnings += "defaults.${field}_repaired"
+                return fallbackId
+            }
+            val repairedChat = repairTier(next.chatModelId, "chatModel", allowNull = false)!!
+            val repairedFast = repairTier(next.fastModelId, "fastModel", allowNull = false)!!
+            val repairedDeep = repairTier(next.deepModelId, "deepModel", allowNull = true)
+            var repaired = next.copy(
+                chatModelId = repairedChat,
+                fastModelId = repairedFast,
+                deepModelId = repairedDeep,
+            )
+            var clearedAssistantModel = false
+            val repairedAssistants = repaired.assistants.map { assistant ->
+                val assistantModel = assistant.chatModelId
+                if (assistantModel != null && assistantModel !in validIds) {
+                    clearedAssistantModel = true
+                    assistant.copy(chatModelId = null)
+                } else {
+                    assistant
+                }
+            }
+            if (clearedAssistantModel) {
+                repaired = repaired.copy(assistants = repairedAssistants)
+                warnings += "assistant.chatModelId_cleared"
+            }
+            next = repaired
+        }
+
         return next
     }
 
@@ -1081,8 +1300,11 @@ internal object DebugConfigImporter {
         val seenIds = mutableSetOf<Uuid>()
         val seenModelIds = mutableSetOf<String>()
         return specs.mapIndexed { index, spec ->
-            val prev = spec.id?.let { id -> previous.firstOrNull { it.id == id } }
-                ?: previous.firstOrNull { it.modelId == spec.modelId }
+            val prev = if (spec.id != null) {
+                previous.firstOrNull { it.id == spec.id }
+            } else {
+                previous.firstOrNull { it.modelId == spec.modelId }
+            }
             val id = spec.id ?: prev?.id ?: Uuid.random()
             if (!seenIds.add(id)) {
                 throw DebugBridgeException("invalid_config", "models[$index].id duplicates another model")
@@ -1106,20 +1328,8 @@ internal object DebugConfigImporter {
         }
     }
 
-    private suspend fun applyToolApproval(
-        context: Context,
-        spec: ToolApprovalSpec,
-        applied: MutableList<String>,
-    ): JsonObject {
-        val prefs = koinGet<ToolApprovalPreferences>() ?: ToolApprovalPreferences(context)
-        spec.permissionMode?.let {
-            prefs.setPermissionMode(it)
-            applied += "toolApproval.permissionMode"
-        }
-        spec.allowBuiltInServerToolsInManual?.let {
-            prefs.setAllowBuiltInServerToolsInManual(it)
-            applied += "toolApproval.allowBuiltInServerToolsInManual"
-        }
+    private suspend fun summarizeToolApproval(prefs: ToolApprovalPreferences?): JsonObject? {
+        prefs ?: return null
         val mode = runCatching { prefs.currentPermissionMode() }.getOrNull()
         val allowBuiltIn = runCatching { prefs.currentAllowBuiltInServerToolsInManual() }.getOrNull()
         return buildJsonObject {
@@ -1128,48 +1338,22 @@ internal object DebugConfigImporter {
         }
     }
 
-    private suspend fun applyTelegram(
-        context: Context,
-        spec: TelegramSpec,
-        applied: MutableList<String>,
-    ): JsonObject {
-        val prefs = koinGet<TelegramBotPreferences>() ?: TelegramBotPreferences(context)
-        prefs.update { cfg ->
-            cfg.copy(
-                token = spec.token ?: cfg.token,
-                enabled = spec.enabled ?: cfg.enabled,
-                defaultChatId = if (spec.defaultChatIdPresent) spec.defaultChatId else cfg.defaultChatId,
-                whitelist = spec.whitelist ?: cfg.whitelist,
-                streamScreenshots = spec.streamScreenshots ?: cfg.streamScreenshots,
-                assistantId = if (spec.assistantIdPresent) spec.assistantId else cfg.assistantId,
-            )
-        }
-        if (spec.token != null) applied += "telegram.token"
-        if (spec.enabled != null) applied += "telegram.enabled"
-        if (spec.defaultChatIdPresent) applied += "telegram.defaultChatId"
-        if (spec.whitelist != null) applied += "telegram.whitelist"
-        if (spec.streamScreenshots != null) applied += "telegram.streamScreenshots"
-        if (spec.assistantIdPresent) applied += "telegram.assistantId"
-        if (spec.start != null) applied += "telegram.start"
-
-        var startError: String? = null
-        var startRequested = false
-        if (spec.start == true) {
-            startRequested = true
-            runCatching { TelegramBotService.start(context) }.onFailure {
-                startError = it::class.java.simpleName
-            }
-        }
+    private suspend fun summarizeTelegram(
+        prefs: TelegramBotPreferences?,
+        spec: TelegramSpec?,
+        startRequested: Boolean,
+        startError: String?,
+    ): JsonObject? {
+        prefs ?: return null
         val current = runCatching { prefs.current() }.getOrNull()
-        val startErrorValue = startError
         return buildJsonObject {
             put("configured", true)
-            put("enabled", current?.enabled ?: spec.enabled ?: false)
+            put("enabled", current?.enabled ?: spec?.enabled ?: false)
             put("tokenSet", current?.token?.isNotBlank() == true)
             put("whitelistCount", current?.whitelist?.size ?: 0)
             put("streamScreenshots", current?.streamScreenshots ?: true)
             put("serviceStartRequested", startRequested)
-            if (startErrorValue != null) put("serviceStartError", startErrorValue)
+            if (startError != null) put("serviceStartError", startError)
         }
     }
 }

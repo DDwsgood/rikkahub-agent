@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.put
 import me.rerere.rikkahub.AppStartupGate
 import me.rerere.rikkahub.BuildConfig
@@ -51,27 +52,29 @@ class DebugBridgeReceiver : BroadcastReceiver() {
         intent: Intent,
         requestId: String?,
     ) {
-        val startedAt = System.currentTimeMillis()
-        try {
-            AppStartupGate.awaitCriticalReady()
-            val report = when (action) {
-                ACTION_PING -> DebugBridgeSupport.report(action, requestId, startedAt) {
-                    put("pong", true)
-                    put("packageName", context.packageName)
-                }
+        DebugBridgeSupport.actionMutex(action).withLock {
+            val startedAt = System.currentTimeMillis()
+            try {
+                AppStartupGate.awaitCriticalReady()
+                val report = when (action) {
+                    ACTION_PING -> DebugBridgeSupport.report(action, requestId, startedAt) {
+                        put("pong", true)
+                        put("packageName", context.packageName)
+                    }
 
-                ACTION_IMPORT_CONFIG -> DebugConfigImporter.importConfig(context, intent)
-                ACTION_STATUS -> DebugStatusCollector.collect(context, intent)
-                ACTION_SHELL_PROBE -> DebugShellProbe.run(context, intent)
-                ACTION_MODEL_SEARCH_SMOKE -> DebugModelSearchSmoke.run(context, intent)
-                else -> throw DebugBridgeException("unsupported_action")
+                    ACTION_IMPORT_CONFIG -> DebugConfigImporter.importConfig(context, intent)
+                    ACTION_STATUS -> DebugStatusCollector.collect(context, intent)
+                    ACTION_SHELL_PROBE -> DebugShellProbe.run(context, intent)
+                    ACTION_MODEL_SEARCH_SMOKE -> DebugModelSearchSmoke.run(context, intent)
+                    else -> throw DebugBridgeException("unsupported_action")
+                }
+                val file = DebugBridgeSupport.writeReport(context, action, report)
+                Log.i(TAG, "Debug action=$action ok=${report["ok"]} report=${file?.name ?: "none"}")
+            } catch (t: Throwable) {
+                val errorReport = DebugBridgeSupport.errorReport(action, requestId, startedAt, t)
+                runCatching { DebugBridgeSupport.writeReport(context, action, errorReport) }
+                Log.w(TAG, "Debug action=$action failed type=${t::class.java.simpleName}")
             }
-            val file = DebugBridgeSupport.writeReport(context, action, report)
-            Log.i(TAG, "Debug action=$action ok=${report["ok"]} report=${file?.name ?: "none"}")
-        } catch (t: Throwable) {
-            val errorReport = DebugBridgeSupport.errorReport(action, requestId, startedAt, t)
-            runCatching { DebugBridgeSupport.writeReport(context, action, errorReport) }
-            Log.w(TAG, "Debug action=$action failed type=${t::class.java.simpleName}")
         }
     }
 

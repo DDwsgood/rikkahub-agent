@@ -1,0 +1,314 @@
+package me.rerere.rikkahub.debug
+
+import android.content.Context
+import android.os.Environment
+import android.util.Log
+import java.io.File
+import java.net.URI
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.utils.JsonInstantPretty
+import me.rerere.search.SearchServiceOptions
+
+internal class DebugBridgeException(
+    val code: String,
+    detail: String? = null,
+) : Exception(detail ?: code)
+
+internal object DebugBridgeSupport {
+    const val TAG = "DebugBridge"
+    const val REPORT_DIR_NAME = "debug-bridge"
+    const val DEFAULT_CONFIG_FILE_NAME = "rikkahub-debug-config.json"
+    const val MAX_CONFIG_BYTES = 512L * 1024L
+
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun reportsDir(context: Context): File {
+        val dir = context.getExternalFilesDir(REPORT_DIR_NAME)
+            ?: File(context.filesDir, REPORT_DIR_NAME)
+        dir.mkdirs()
+        return dir
+    }
+
+    fun defaultConfigFile(context: Context): File =
+        File(context.getExternalFilesDir(null) ?: context.filesDir, DEFAULT_CONFIG_FILE_NAME)
+
+    private fun allowedConfigRoots(context: Context): List<File> {
+        val raw = buildList {
+            context.getExternalFilesDir(null)?.let { add(it) }
+            add(context.filesDir)
+            runCatching {
+                add(File(Environment.getExternalStorageDirectory(), Environment.DIRECTORY_DOWNLOADS))
+            }
+        }
+        return raw.mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+    }
+
+    fun resolveReadableConfig(context: Context, rawPath: String?): File {
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        val candidate = when {
+            rawPath.isNullOrBlank() -> defaultConfigFile(context)
+            File(rawPath).isAbsolute -> File(rawPath)
+            else -> File(base, rawPath)
+        }
+        val canonical = runCatching { candidate.canonicalFile }.getOrNull()
+            ?: throw DebugBridgeException("config_path_invalid")
+        val roots = allowedConfigRoots(context)
+        val allowed = roots.any { root ->
+            canonical.path == root.path || canonical.path.startsWith(root.path + File.separator)
+        }
+        if (!allowed) throw DebugBridgeException("config_path_not_allowed")
+        if (!canonical.isFile) throw DebugBridgeException("config_file_not_found")
+        if (canonical.length() <= 0L) throw DebugBridgeException("config_file_empty")
+        if (canonical.length() > MAX_CONFIG_BYTES) throw DebugBridgeException("config_file_too_large")
+        return canonical
+    }
+
+    fun reportFileName(action: String): String = when (action) {
+        DebugBridgeReceiver.ACTION_PING -> "result-ping.json"
+        DebugBridgeReceiver.ACTION_IMPORT_CONFIG -> "result-import-config.json"
+        DebugBridgeReceiver.ACTION_STATUS -> "result-status.json"
+        DebugBridgeReceiver.ACTION_SHELL_PROBE -> "result-shell-probe.json"
+        DebugBridgeReceiver.ACTION_MODEL_SEARCH_SMOKE -> "result-model-search-smoke.json"
+        else -> "result-last.json"
+    }
+
+    fun writeReport(context: Context, action: String, report: JsonObject): File? =
+        runCatching {
+            val dir = reportsDir(context)
+            val file = File(dir, reportFileName(action))
+            val tmp = File(dir, file.name + ".tmp")
+            val text = JsonInstantPretty.encodeToString(JsonObject.serializer(), report)
+            tmp.writeText(text, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(text, Charsets.UTF_8)
+                tmp.delete()
+            }
+            file
+        }.onFailure { t ->
+            Log.w(TAG, "Failed to write report action=$action type=${t::class.java.simpleName}")
+        }.getOrNull()
+
+    fun report(
+        action: String,
+        requestId: String?,
+        startedAtMs: Long,
+        ok: Boolean = true,
+        body: JsonObjectBuilder.() -> Unit = {},
+    ): JsonObject = buildJsonObject {
+        put("ok", ok)
+        put("action", action)
+        if (!requestId.isNullOrBlank()) put("requestId", requestId)
+        put("startedAtMs", startedAtMs)
+        put("finishedAtMs", System.currentTimeMillis())
+        body()
+    }
+
+    fun errorReport(
+        action: String,
+        requestId: String?,
+        startedAtMs: Long,
+        t: Throwable,
+    ): JsonObject {
+        val code: String
+        val detail: String?
+        if (t is DebugBridgeException) {
+            code = t.code
+            detail = t.message?.takeIf { it != t.code }?.take(300)
+        } else {
+            code = "internal_error"
+            detail = t::class.java.simpleName.ifBlank { "unknown" }
+        }
+        val detailValue = detail
+        return buildJsonObject {
+            put("ok", false)
+            put("action", action)
+            if (!requestId.isNullOrBlank()) put("requestId", requestId)
+            put("startedAtMs", startedAtMs)
+            put("finishedAtMs", System.currentTimeMillis())
+            put("error", code)
+            if (!detailValue.isNullOrBlank()) put("detail", detailValue.take(300))
+        }
+    }
+
+    fun providerTypeName(provider: ProviderSetting): String = when (provider) {
+        is ProviderSetting.OpenAI -> "openai"
+        is ProviderSetting.Google -> "google"
+        is ProviderSetting.Claude -> "claude"
+        else -> provider::class.java.simpleName.lowercase()
+    }
+
+    fun providerHasApiKey(provider: ProviderSetting): Boolean = when (provider) {
+        is ProviderSetting.OpenAI -> provider.apiKey.isNotBlank()
+        is ProviderSetting.Google -> provider.apiKey.isNotBlank()
+        is ProviderSetting.Claude -> provider.apiKey.isNotBlank()
+        else -> false
+    }
+
+    fun hostOf(url: String): String = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+
+    fun summarizeProvider(provider: ProviderSetting): JsonObject = buildJsonObject {
+        put("id", provider.id.toString())
+        put("type", providerTypeName(provider))
+        put("name", provider.name)
+        put("enabled", provider.enabled)
+        put("hasApiKey", providerHasApiKey(provider))
+        put("modelCount", provider.models.size)
+        putJsonArray("models") {
+            provider.models.forEach { model ->
+                addJsonObject {
+                    put("id", model.id.toString())
+                    put("modelId", model.modelId)
+                    put("displayName", model.displayName)
+                    put("type", model.type.name.lowercase())
+                    putJsonArray("abilities") { model.abilities.forEach { add(it.name.lowercase()) } }
+                }
+            }
+        }
+        when (provider) {
+            is ProviderSetting.OpenAI -> {
+                put("baseUrlHost", hostOf(provider.baseUrl))
+                put("chatCompletionsPath", provider.chatCompletionsPath)
+                put("useResponseApi", provider.useResponseApi)
+            }
+
+            is ProviderSetting.Google -> {
+                put("baseUrlHost", hostOf(provider.baseUrl))
+                put("vertexAI", provider.vertexAI)
+            }
+
+            is ProviderSetting.Claude -> {
+                put("baseUrlHost", hostOf(provider.baseUrl))
+                put("promptCaching", provider.promptCaching)
+            }
+
+            else -> Unit
+        }
+    }
+
+    fun searchTypeName(option: SearchServiceOptions): String = when (option) {
+        is SearchServiceOptions.ExaOptions -> "exa"
+        is SearchServiceOptions.OllamaOptions -> "ollama"
+        is SearchServiceOptions.DuckDuckGoOptions -> "duckduckgo"
+        else -> option::class.java.simpleName.removeSuffix("Options").lowercase()
+    }
+
+    fun searchHasApiKey(option: SearchServiceOptions): Boolean = when (option) {
+        is SearchServiceOptions.ExaOptions -> option.apiKey.isNotBlank()
+        is SearchServiceOptions.OllamaOptions -> option.apiKey.isNotBlank()
+        else -> false
+    }
+
+    fun summarizeSearch(
+        options: List<SearchServiceOptions>,
+        selectedIndex: Int,
+        enableWebFetchTools: Boolean,
+    ): JsonObject {
+        val idx = selectedIndex.coerceIn(0, maxOf(0, options.size - 1))
+        val selected = options.getOrNull(idx)
+        return buildJsonObject {
+            put("selectedIndex", idx)
+            if (selected != null) {
+                put("selectedType", searchTypeName(selected))
+                put("selectedDisplayName", selected.displayName)
+            }
+            put("enableWebFetchTools", enableWebFetchTools)
+            putJsonArray("services") {
+                options.forEach { option ->
+                    addJsonObject {
+                        put("id", option.id.toString())
+                        put("type", searchTypeName(option))
+                        put("displayName", option.displayName)
+                        put("hasApiKey", searchHasApiKey(option))
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun JsonObject.optStringStrict(key: String, path: String = key): String? {
+    val el = this[key] ?: return null
+    if (el is JsonNull) return null
+    val primitive = el as? JsonPrimitive
+        ?: throw DebugBridgeException("invalid_config", "$path must be a string")
+    if (!primitive.isString) {
+        throw DebugBridgeException("invalid_config", "$path must be a string")
+    }
+    return primitive.content
+}
+
+internal fun JsonObject.reqStringStrict(key: String, path: String = key): String =
+    optStringStrict(key, path) ?: throw DebugBridgeException("invalid_config", "$path is required")
+
+internal fun JsonObject.optBoolStrict(key: String, path: String = key): Boolean? {
+    val el = this[key] ?: return null
+    if (el is JsonNull) return null
+    val primitive = el as? JsonPrimitive
+        ?: throw DebugBridgeException("invalid_config", "$path must be a boolean")
+    if (primitive.isString) {
+        throw DebugBridgeException("invalid_config", "$path must be a boolean")
+    }
+    return primitive.booleanOrNull
+        ?: throw DebugBridgeException("invalid_config", "$path must be a boolean")
+}
+
+internal fun JsonObject.optIntStrict(key: String, path: String = key): Int? {
+    val el = this[key] ?: return null
+    if (el is JsonNull) return null
+    val primitive = el as? JsonPrimitive
+        ?: throw DebugBridgeException("invalid_config", "$path must be an integer")
+    if (primitive.isString) {
+        throw DebugBridgeException("invalid_config", "$path must be an integer")
+    }
+    return primitive.intOrNull
+        ?: throw DebugBridgeException("invalid_config", "$path must be an integer")
+}
+
+internal fun JsonObject.optLongStrict(key: String, path: String = key): Long? {
+    val el = this[key] ?: return null
+    if (el is JsonNull) return null
+    val primitive = el as? JsonPrimitive
+        ?: throw DebugBridgeException("invalid_config", "$path must be an integer")
+    if (primitive.isString) {
+        throw DebugBridgeException("invalid_config", "$path must be an integer")
+    }
+    return primitive.longOrNull
+        ?: throw DebugBridgeException("invalid_config", "$path must be an integer")
+}
+
+internal fun JsonObject.optObjectStrict(key: String, path: String = key): JsonObject? {
+    val el = this[key] ?: return null
+    if (el is JsonNull) return null
+    return el as? JsonObject
+        ?: throw DebugBridgeException("invalid_config", "$path must be an object")
+}
+
+internal fun JsonObject.optArrayStrict(key: String, path: String = key): JsonArray? {
+    val el = this[key] ?: return null
+    if (el is JsonNull) return null
+    return el as? JsonArray
+        ?: throw DebugBridgeException("invalid_config", "$path must be an array")
+}
+
+internal fun JsonObject.isExplicitNull(key: String): Boolean = this[key] is JsonNull
+
+internal fun JsonObject.hasNonNull(key: String): Boolean {
+    val el = this[key] ?: return false
+    return el !is JsonNull
+}

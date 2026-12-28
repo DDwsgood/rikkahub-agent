@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Debug-only ADB bridge. This manifest is merged only into the debug variant; release and
+       main manifests never see the receiver. android.permission.DUMP is held by the adb shell
+       UID (com.android.shell) and cannot be granted to ordinary third-party apps, so only
+       adb shell (or a privileged/signature component) can invoke these narrow actions. -->
+  <application>
+    <receiver
+      android:name=".debug.DebugBridgeReceiver"
+      android:enabled="true"
+      android:exported="true"
+      android:permission="android.permission.DUMP">
+      <intent-filter>
+        <action android:name="me.rerere.rikkahub.debug.action.PING" />
+        <action android:name="me.rerere.rikkahub.debug.action.IMPORT_CONFIG" />
+        <action android:name="me.rerere.rikkahub.debug.action.STATUS" />
+        <action android:name="me.rerere.rikkahub.debug.action.SHELL_PROBE" />
+        <action android:name="me.rerere.rikkahub.debug.action.MODEL_SEARCH_SMOKE" />
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>

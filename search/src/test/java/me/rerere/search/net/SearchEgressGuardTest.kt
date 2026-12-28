@@ -251,13 +251,16 @@ class SearchEgressGuardTest {
             val error = try {
                 client.newCall(Request.Builder().url("http://example.test/start").build()).execute()
                 fail("expected redirect to private literal to be blocked")
-            } catch (e: UnknownHostException) {
+            } catch (e: IOException) {
                 e
             }
             assertTrue("proxy must have received the initial request", requestReceived.await(5, TimeUnit.SECONDS))
+            val blocked = generateSequence(error) { it.cause }
+                .filterIsInstance<UnknownHostException>()
+                .firstOrNull()
             assertTrue(
-                "unexpected redirect error: ${error.message}",
-                error.message.orEmpty().contains("blocked_private_address: 127.0.0.1"),
+                "unexpected redirect error: $error (cause=${error.cause})",
+                blocked?.message.orEmpty().contains("blocked_private_address: 127.0.0.1"),
             )
         } finally {
             runCatching { server.close() }

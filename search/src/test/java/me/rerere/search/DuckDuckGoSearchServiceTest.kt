@@ -138,15 +138,15 @@ class DuckDuckGoSearchServiceTest {
             .build()
         val url = "http://127.0.0.1:${server.localPort}/stall"
         val caught = AtomicReference<Throwable?>(null)
-        try {
-            val job = launch {
-                try {
-                    executeDuckDuckGoSearch(client, url, "en-US,en", 10)
-                } catch (e: CancellationException) {
-                    caught.set(e)
-                    throw e
-                }
+        val job = launch {
+            try {
+                executeDuckDuckGoSearch(client, url, "en-US,en", 10)
+            } catch (e: CancellationException) {
+                caught.set(e)
+                throw e
             }
+        }
+        try {
             assertTrue("server must receive the search request", requestReceived.await(5, TimeUnit.SECONDS))
             assertTrue("stalled response must start before cancellation", partialBodySent.await(5, TimeUnit.SECONDS))
             job.cancel()
@@ -158,6 +158,7 @@ class DuckDuckGoSearchServiceTest {
                 clientClosedConnection.await(5, TimeUnit.SECONDS),
             )
         } finally {
+            job.cancel()
             runCatching { server.close() }
             serverThread.join(1_000)
         }

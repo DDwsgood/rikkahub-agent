@@ -128,7 +128,10 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
   const [error, setError] = React.useState<string | null>(null);
 
   const currentModelId = currentAssistant?.chatModelId ?? settings?.chatModelId ?? null;
-  const favoriteModelIds = settings?.favoriteModels ?? [];
+  const favoriteModelIds = React.useMemo(
+    () => Array.from(new Set(settings?.favoriteModels ?? [])),
+    [settings?.favoriteModels],
+  );
   const favoriteModelIdSet = React.useMemo(() => new Set(favoriteModelIds), [favoriteModelIds]);
 
   const allModels = React.useMemo(() => {
@@ -282,7 +285,7 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
       const isFavorite = favoriteModelIds.includes(model.id);
       const newFavoriteModels = isFavorite
         ? favoriteModelIds.filter((id) => id !== model.id)
-        : [...favoriteModelIds, model.id];
+        : Array.from(new Set([...favoriteModelIds, model.id]));
 
       setUpdatingModelId(model.id);
       setError(null);

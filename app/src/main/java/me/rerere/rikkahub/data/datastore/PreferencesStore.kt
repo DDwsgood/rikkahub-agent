@@ -138,6 +138,31 @@ private fun decodeProvidersTolerant(raw: String): List<ProviderSetting> {
 }
 
 /**
+ * Favorites are an ordered set of model UUIDs: drop entries that no longer reference an
+ * existing model and keep only the first occurrence of each remaining UUID. Applying this on
+ * every decode/read/write cleans legacy duplicated data and keeps LazyColumn keys unique.
+ */
+internal fun normalizeFavoriteModels(
+    favoriteModels: List<Uuid>,
+    providers: List<ProviderSetting>,
+): List<Uuid> {
+    val validModelIds = providers.flatMap { it.models }.mapTo(HashSet()) { it.id }
+    return favoriteModels.filter { it in validModelIds }.distinct()
+}
+
+/**
+ * Toggle a favorite against the authoritative settings passed to the transaction, never a
+ * composition-time snapshot. Deduplicates while toggling on and removes all occurrences off.
+ */
+internal fun Settings.toggleFavoriteModel(modelId: Uuid): Settings = copy(
+    favoriteModels = if (modelId in favoriteModels) {
+        favoriteModels.filter { it != modelId }
+    } else {
+        favoriteModels.distinct() + modelId
+    }
+)
+
+/**
  * `models` transform for the GeminiOAuth normalization branch below: de-duplicate by id, then
  * drop any entry whose modelId is in [DENIED_MODEL_IDS].
  *
@@ -550,7 +575,9 @@ class SettingsStore internal constructor(
             )
             preferences[NETWORK_SETTING] = JsonInstant.encodeToString(settings.networkSetting)
 
-            preferences[FAVORITE_MODELS] = JsonInstant.encodeToString(settings.favoriteModels)
+            preferences[FAVORITE_MODELS] = JsonInstant.encodeToString(
+                normalizeFavoriteModels(settings.favoriteModels, settings.providers)
+            )
             preferences[SELECT_MODEL] = settings.chatModelId.toString()
             preferences[FAST_MODEL] = settings.fastModelId.toString()
             settings.deepModelId?.let {
@@ -988,9 +1015,7 @@ class SettingsStore internal constructor(
             selectedASRProviderId = settings.selectedASRProviderId
                 ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
                 ?: asrProviders.firstOrNull()?.id,
-            favoriteModels = settings.favoriteModels.filter { uuid ->
-                settings.providers.flatMap { it.models }.any { it.id == uuid }
-            },
+            favoriteModels = normalizeFavoriteModels(settings.favoriteModels, settings.providers),
             modeInjections = settings.modeInjections.distinctBy { it.id },
             lorebooks = settings.lorebooks.distinctBy { it.id },
             quickMessages = settings.quickMessages.distinctBy { it.id },
@@ -1160,9 +1185,7 @@ class SettingsStore internal constructor(
                 selectedASRProviderId = settings.selectedASRProviderId
                     ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
                     ?: asrProviders.firstOrNull()?.id,
-                favoriteModels = settings.favoriteModels.filter { uuid ->
-                    settings.providers.flatMap { it.models }.any { it.id == uuid }
-                },
+                favoriteModels = normalizeFavoriteModels(settings.favoriteModels, settings.providers),
                 modeInjections = settings.modeInjections.distinctBy { it.id },
                 lorebooks = settings.lorebooks.distinctBy { it.id },
                 quickMessages = settings.quickMessages.distinctBy { it.id },

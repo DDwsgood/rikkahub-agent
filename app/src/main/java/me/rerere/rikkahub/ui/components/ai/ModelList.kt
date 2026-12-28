@@ -81,6 +81,7 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.toggleFavoriteModel
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
@@ -335,12 +336,15 @@ private fun ColumnScope.ModelList(
     val settings = settingsStore.settingsFlow
         .collectAsStateWithLifecycle()
 
-    val favoriteModels = settings.value.favoriteModels.mapNotNull { modelId ->
-        val model = settings.value.providers.findModelById(modelId) ?: return@mapNotNull null
-        if (!model.matchesPickerType(modelType)) return@mapNotNull null
-        val provider = model.findProvider(providers = settings.value.providers, checkOverwrite = false) ?: return@mapNotNull null
-        model to provider
-    }
+    val favoriteModels = settings.value.favoriteModels
+        .distinctBy { it }
+        .mapNotNull { modelId ->
+            val model = settings.value.providers.findModelById(modelId) ?: return@mapNotNull null
+            if (!model.matchesPickerType(modelType)) return@mapNotNull null
+            val provider = model.findProvider(providers = settings.value.providers, checkOverwrite = false) ?: return@mapNotNull null
+            model to provider
+        }
+        .distinctBy { it.first.id }
 
     var searchKeywords by remember { mutableStateOf("") }
 
@@ -420,12 +424,14 @@ private fun ColumnScope.ModelList(
         if (fromIndex >= 0 && toIndex >= 0 &&
             fromIndex < favoriteModels.size && toIndex < favoriteModels.size
         ) {
-            val newFavoriteModels = settings.value.favoriteModels.toMutableList().apply {
-                add(toIndex, removeAt(fromIndex))
-            }
             coroutineScope.launch {
                 settingsStore.update { oldSettings ->
-                    oldSettings.copy(favoriteModels = newFavoriteModels)
+                    val updated = oldSettings.favoriteModels.toMutableList()
+                    if (fromIndex !in updated.indices || toIndex !in updated.indices) {
+                        return@update oldSettings
+                    }
+                    updated.add(toIndex, updated.removeAt(fromIndex))
+                    oldSettings.copy(favoriteModels = updated.distinct())
                 }
             }
         }
@@ -616,17 +622,13 @@ private fun ColumnScope.ModelList(
                         IconButton(
                             onClick = {
                                 coroutineScope.launch {
+                                    // Await loaded settings (fail-closed) and toggle against the
+                                    // transaction's latest favoriteModels, never the stale
+                                    // composition snapshot. Rapid clicks stay deduplicated.
+                                    val loaded = settingsStore.awaitLoadedSettingsResult().getOrElse { return@launch }
+                                    if (loaded.init) return@launch
                                     settingsStore.update { settings ->
-                                        if (favorite) {
-                                            settings.copy(
-                                                favoriteModels = settings.favoriteModels.filter { it != model.id }
-                                            )
-
-                                        } else {
-                                            settings.copy(
-                                                favoriteModels = settings.favoriteModels + model.id
-                                            )
-                                        }
+                                        settings.toggleFavoriteModel(model.id)
                                     }
                                 }
                             }

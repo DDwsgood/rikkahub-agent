@@ -10,10 +10,12 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.web.BadRequestException
+import me.rerere.rikkahub.web.ConflictException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.UpdateAssistantModelRequest
 import me.rerere.rikkahub.web.dto.UpdateAssistantRequest
@@ -25,6 +27,7 @@ import me.rerere.rikkahub.web.dto.UpdateFavoriteModelsRequest
 import me.rerere.rikkahub.web.dto.UpdateSearchEnabledRequest
 import me.rerere.rikkahub.web.dto.UpdateSearchServiceRequest
 import java.util.Locale
+import kotlin.uuid.Uuid
 
 fun Route.settingsRoutes(
     settingsStore: SettingsStore
@@ -204,14 +207,44 @@ fun Route.settingsRoutes(
 
         post("/favorite-models") {
             val request = call.receive<UpdateFavoriteModelsRequest>()
-            val favoriteModelIds = request.modelIds.map { it.toUuid("modelId") }
+            val requestedFavoriteIds = request.modelIds.map { it.toUuid("modelId") }
+            val loadedSettings = settingsStore.awaitLoadedSettings()
+            if (loadedSettings.init) {
+                throw ConflictException("Settings are not loaded yet")
+            }
+            val favoriteModelIds = resolveFavoriteModelIds(requestedFavoriteIds, loadedSettings)
 
             settingsStore.update { settings ->
-                settings.copy(favoriteModels = favoriteModelIds)
+                if (settings.init) {
+                    throw ConflictException("Settings are not loaded yet")
+                }
+                settings.copy(
+                    favoriteModels = resolveFavoriteModelIds(favoriteModelIds, settings),
+                )
             }
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
         }
     }
+}
+
+/**
+ * Validates the Web favorite list against the loaded settings: duplicate UUIDs collapse to
+ * their first occurrence (preserving order), unknown model IDs are rejected with 400, and a
+ * not-yet-loaded dummy settings snapshot is rejected instead of being persisted.
+ */
+internal fun resolveFavoriteModelIds(
+    requestedIds: List<Uuid>,
+    settings: Settings,
+): List<Uuid> {
+    if (settings.init) {
+        throw ConflictException("Settings are not loaded yet")
+    }
+    val ids = requestedIds.distinct()
+    val validModelIds = settings.providers.flatMap { it.models }.mapTo(HashSet()) { it.id }
+    if (ids.any { it !in validModelIds }) {
+        throw BadRequestException("modelIds contains unknown model id")
+    }
+    return ids
 }
 
 private fun parseBuiltInTool(tool: String): BuiltInTools {

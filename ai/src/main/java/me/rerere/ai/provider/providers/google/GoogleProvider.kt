@@ -68,14 +68,15 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.logStreamParseFailure
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseRetryAfterMs
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.sanitizeForGeminiSchema
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
-import me.rerere.common.android.Logging
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
 import okhttp3.HttpUrl
@@ -168,7 +169,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             val response = client.newCall(request).await()
             if (response.isSuccessful) {
                 val body = response.body.string()
-                Log.d(TAG, "listModels: $body")
+                logResponseContent(TAG) { "listModels: $body" }
                 val bodyObject = json.parseToJsonElement(body).jsonObject
                 val models = bodyObject["models"]?.jsonArray ?: return@withContext emptyList()
 
@@ -278,9 +279,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .build()
         )
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "streamText: ${json.encodeToString(redactSecrets(requestBody))}")
-        }
+        logRequestBody(TAG, "streamText") { json.encodeToString(redactSecrets(requestBody)) }
 
         val responseId = Uuid.random().toString()
         val decoder = GoogleStreamDecoder(responseId, params.model.modelId)
@@ -315,7 +314,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     // A single malformed/unparseable chunk must not escape this callback:
                     // an uncaught exception here propagates through OkHttp's SSE reader and
                     // aborts the whole stream instead of just skipping this one line.
-                    Log.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
+                    logStreamParseFailure(TAG, e)
                 }
             }
 
@@ -341,7 +340,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         responseBody = bodyStr,
                         retryAfterMs = retryAfter,
                     )
-                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                    runCatching { logResponseContent(TAG) { "onFailure: $exception" } }
                 } catch (e: Throwable) {
                     exception = buildStreamFailureException(
                         transportFailure = t ?: e,
@@ -354,7 +353,6 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             }
 
             override fun onClosed(eventSource: EventSource) {
-                println("[onClosed] 连接已关闭")
                 sendChunks(decoder.onClosed())
                 close()
             }
@@ -364,7 +362,6 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .newEventSource(request, listener)
 
         awaitClose {
-            println("[awaitClose] 关闭eventSource")
             eventSource.cancel()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界
@@ -575,7 +572,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         val parts = parseMessageParts(content["parts"]?.jsonArray)
 
         val groundingMetadata = message["groundingMetadata"]?.jsonObject
-        Log.i(TAG, "parseMessage: $groundingMetadata")
+        logResponseContent(TAG) { "parseMessage: $groundingMetadata" }
         val annotations = parseSearchGroundingMetadata(groundingMetadata)
 
         return UIMessage(
@@ -597,7 +594,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 url = uri
             )
         }
-        Log.i(TAG, "parseSearchGroundingMetadata: $chunks")
+        logResponseContent(TAG) { "parseSearchGroundingMetadata: $chunks" }
         return chunks
     }
 

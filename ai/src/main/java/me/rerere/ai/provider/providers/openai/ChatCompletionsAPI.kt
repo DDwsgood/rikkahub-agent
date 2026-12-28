@@ -57,12 +57,13 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.logStreamParseFailure
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
-import me.rerere.common.android.Logging
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
@@ -117,9 +118,7 @@ class ChatCompletionsAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "generateText: ${json.encodeToString(redactSecrets(requestBody))}")
-        }
+        logRequestBody(TAG, "generateText") { json.encodeToString(redactSecrets(requestBody)) }
 
         val response = client.newCall(request).await()
         if (!response.isSuccessful) {
@@ -172,12 +171,7 @@ class ChatCompletionsAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "streamText: ${json.encodeToString(redactSecrets(requestBody))}")
-        }
-
-        // just for debugging response body
-        // println(client.newCall(request).await().body.string())
+        logRequestBody(TAG, "streamText") { json.encodeToString(redactSecrets(requestBody)) }
 
         val decoder = ChatCompletionsStreamDecoder()
 
@@ -208,7 +202,7 @@ class ChatCompletionsAPI(
                     // callback: an uncaught exception here propagates through
                     // OkHttp's SSE reader and aborts the whole stream instead of
                     // just skipping this one line.
-                    Log.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
+                    logStreamParseFailure(TAG, e)
                 }
             }
 
@@ -231,7 +225,7 @@ class ChatCompletionsAPI(
                         responseBody = bodyRaw,
                         retryAfterMs = parseRetryAfterMs(response?.header("Retry-After")),
                     )
-                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                    runCatching { logResponseContent(TAG) { "onFailure: $exception" } }
                 } catch (e: Throwable) {
                     exception = buildStreamFailureException(
                         transportFailure = t ?: e,
@@ -253,7 +247,6 @@ class ChatCompletionsAPI(
         val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
 
         awaitClose {
-            println("[awaitClose] 关闭eventSource ")
             eventSource.cancel()
         }
         // trySend 在缓冲满时会静默丢弃 delta，导致回复中间缺字 (#1295)，因此缓冲必须无界

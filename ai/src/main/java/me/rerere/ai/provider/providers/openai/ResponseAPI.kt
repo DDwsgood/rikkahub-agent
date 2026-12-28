@@ -59,6 +59,7 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
@@ -66,7 +67,6 @@ import me.rerere.ai.util.parseRetryAfterMs
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
-import me.rerere.common.android.Logging
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
@@ -218,9 +218,7 @@ class ResponseAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "generateText: ${json.encodeToString(redactSecrets(requestBody))}")
-        }
+        logRequestBody(TAG, "generateText") { json.encodeToString(redactSecrets(requestBody)) }
 
         // await() waits for the response headers; reading the body can still block.
         client.newCall(request).await().use { response ->
@@ -229,8 +227,8 @@ class ResponseAPI(
             }
 
             val bodyStr = response.body.string()
-            if (Logging.isDebugLoggingEnabled()) {
-                Log.i(TAG, "generateText: ${redactSecrets(json.parseToJsonElement(bodyStr))}")
+            logResponseContent(TAG) {
+                "generateText: ${redactSecrets(json.parseToJsonElement(bodyStr))}"
             }
             val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
             parseResponseOutput(bodyJson)
@@ -260,9 +258,7 @@ class ResponseAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "streamText: ${json.encodeToString(redactSecrets(requestBody))}")
-        }
+        logRequestBody(TAG, "streamText") { json.encodeToString(redactSecrets(requestBody)) }
 
         val completionReceived = AtomicBoolean(false)
         val canceledByCollector = AtomicBoolean(false)
@@ -354,7 +350,7 @@ class ResponseAPI(
                     val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
                     val retryAfter = runCatching { parseRetryAfterMs(response?.header("Retry-After")) }.getOrNull()
                     if (!bodyRaw.isNullOrBlank()) {
-                        runCatching { Log.d(TAG, "onFailure: error body $bodyRaw") }
+                        runCatching { logResponseContent(TAG) { "onFailure: error body $bodyRaw" } }
                     }
                     val detail = buildStreamFailureException(
                         transportFailure = t,
@@ -384,7 +380,7 @@ class ResponseAPI(
                     } else {
                         ioFailure
                     }
-                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                    runCatching { logResponseContent(TAG) { "onFailure: $exception" } }
                 } catch (e: Throwable) {
                     val fallback = buildStreamFailureException(
                         transportFailure = t ?: e,
@@ -825,7 +821,6 @@ class ResponseAPI(
     }
 
     internal fun parseResponseOutput(jsonObject: JsonObject): TextGenerationResult {
-        println(jsonObject)
         val outputs = jsonObject["output"]?.jsonArray ?: error("output not found")
         val status = jsonObject["status"]?.jsonPrimitive?.contentOrNull
         val parts = arrayListOf<UIMessagePart>()

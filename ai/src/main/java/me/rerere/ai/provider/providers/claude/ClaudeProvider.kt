@@ -67,12 +67,13 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.logResponseContent
+import me.rerere.ai.util.logStreamParseFailure
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
-import me.rerere.common.android.Logging
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -357,9 +358,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "generateText: ${json.encodeToString(redactSecrets(requestBody))}")
-        }
+        logRequestBody(TAG, "generateText") { json.encodeToString(redactSecrets(requestBody)) }
 
         val response = client.newCall(request).await()
         if (!response.isSuccessful) {
@@ -410,12 +409,9 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        if (Logging.isDebugLoggingEnabled()) {
-            Log.i(TAG, "streamText: ${json.encodeToString(redactSecrets(requestBody))}")
-
-            requestBody["messages"]!!.jsonArray.forEach {
-                Log.i(TAG, "streamText: ${redactSecrets(it)}")
-            }
+        logRequestBody(TAG, "streamText") { json.encodeToString(redactSecrets(requestBody)) }
+        requestBody["messages"]!!.jsonArray.forEach { message ->
+            logRequestBody(TAG, "streamText message") { redactSecrets(message).toString() }
         }
 
         val decoder = ClaudeStreamDecoder()
@@ -446,7 +442,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                     // A single malformed/unparseable chunk must not escape this callback:
                     // an uncaught exception here propagates through OkHttp's SSE reader and
                     // aborts the whole stream instead of just skipping this one line.
-                    Log.w(TAG, "onEvent: skipping malformed chunk (${e.message})", e)
+                    logStreamParseFailure(TAG, e)
                 }
             }
 
@@ -469,7 +465,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                         responseBody = bodyRaw,
                         retryAfterMs = parseRetryAfterMs(response?.header("Retry-After")),
                     )
-                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                    runCatching { logResponseContent(TAG) { "onFailure: $exception" } }
                 } catch (e: Throwable) {
                     exception = buildStreamFailureException(
                         transportFailure = t ?: e,
@@ -812,7 +808,8 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                     put("data", encoded.base64)
                 })
             }.onFailure {
-                Log.w(TAG, "encode image failed: $url", it)
+                val scheme = url.substringBefore(':', missingDelimiterValue = "none")
+                Log.w(TAG, "encode image failed: url scheme=$scheme", it)
                 put("type", "text")
                 put("text", "")
             }

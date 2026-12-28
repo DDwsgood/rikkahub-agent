@@ -40,7 +40,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -506,25 +505,13 @@ internal data class AddSkillDialogState(
         copy(saving = false, saveFailed = !success)
 }
 
-private val AddSkillDialogStateSaver = listSaver<AddSkillDialogState, Any>(
-    save = { listOf(it.content, it.saveFailed) },
-    restore = {
-        // A save in flight belongs to the previous composition's callback; don't restore
-        // `saving = true` into a new dialog that nobody will ever finish.
-        AddSkillDialogState(
-            content = it[0] as String,
-            saving = false,
-            saveFailed = it[1] as Boolean,
-        )
-    },
-)
-
 @Composable
 private fun AddSkillDialog(
     onDismiss: () -> Unit,
     onConfirm: (name: String, content: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
-    var state by rememberSaveable(stateSaver = AddSkillDialogStateSaver) {
+    // Whole-skill content can be very large; keep it out of the saved-state Bundle.
+    var state by remember {
         mutableStateOf(AddSkillDialogState())
     }
     val errorColor = MaterialTheme.colorScheme.error

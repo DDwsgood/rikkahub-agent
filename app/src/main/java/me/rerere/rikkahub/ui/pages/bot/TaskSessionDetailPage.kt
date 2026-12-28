@@ -183,7 +183,7 @@ fun TaskSessionDetailPage(
     var selectedTab by rememberSaveable(conversationId.toString(), initialTab) {
         mutableIntStateOf(initialTab.coerceIn(0, 1))
     }
-    var inputText by rememberSaveable(conversationId.toString()) { mutableStateOf("") }
+    var inputText by remember(conversationId.toString()) { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
     var showBrowserViewer by remember { mutableStateOf(false) }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }

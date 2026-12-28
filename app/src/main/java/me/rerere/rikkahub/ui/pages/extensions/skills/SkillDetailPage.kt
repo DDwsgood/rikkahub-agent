@@ -236,7 +236,7 @@ fun SkillDetailPage(skillName: String) {
 private fun SkillTesterSheet(skillName: String, onDismiss: () -> Unit) {
     val runner = koinInject<SkillTestRunner>()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var prompt by rememberSaveable { mutableStateOf("") }
+    var prompt by remember { mutableStateOf("") }
     val stateFlow = remember { MutableStateFlow<SkillTestRunner.TestRunState>(SkillTestRunner.TestRunState.Idle) }
     val state by stateFlow.collectAsStateWithLifecycle()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -508,7 +508,7 @@ private fun EditFileDialog(
     onDismiss: () -> Unit,
     onConfirm: (content: String) -> Unit,
 ) {
-    var content by rememberSaveable(skillFile.relativePath) { mutableStateOf(initialContent) }
+    var content by remember(skillFile.relativePath) { mutableStateOf(initialContent) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -539,7 +539,7 @@ private fun AddFileDialog(
     onConfirm: (fileName: String, content: String) -> Unit,
 ) {
     var fileName by rememberSaveable { mutableStateOf("") }
-    var content by rememberSaveable { mutableStateOf("") }
+    var content by remember { mutableStateOf("") }
     val trimmedFileName = fileName.trim()
     val fileNameError = trimmedFileName.isNotBlank() && !isValidNewSkillFilePath(trimmedFileName)
 

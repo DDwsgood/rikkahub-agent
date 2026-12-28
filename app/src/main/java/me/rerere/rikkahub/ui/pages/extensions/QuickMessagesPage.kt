@@ -263,7 +263,7 @@ private fun EditQuickMessageDialog(
     var quickMessageTitle by rememberSaveable(initialQuickMessage?.id) {
         mutableStateOf(initialQuickMessage?.title ?: "")
     }
-    var quickMessageContent by rememberSaveable(initialQuickMessage?.id) {
+    var quickMessageContent by remember(initialQuickMessage?.id) {
         mutableStateOf(initialQuickMessage?.content ?: "")
     }
 

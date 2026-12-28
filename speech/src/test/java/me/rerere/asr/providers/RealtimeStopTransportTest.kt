@@ -78,14 +78,19 @@ class RealtimeStopTransportTest {
     fun `stop waits for cancelled recorder before sending commit`() = runBlocking {
         val pending = MutableStateFlow(PendingTranscription())
         val recorderFinished = AtomicBoolean(false)
+        val recorderStarted = CompletableDeferred<Unit>()
         val recorderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val recorder = recorderScope.launch {
             try {
+                recorderStarted.complete(Unit)
                 awaitCancellation()
             } finally {
                 recorderFinished.set(true)
             }
         }
+        // Wait until the coroutine body actually started before cancelling: cancelling an
+        // unstarted Job skips its body/finally entirely and would make this assert meaningless.
+        recorderStarted.await()
         recorder.cancel()
         val transport = RecordingTransport { _ ->
             assertTrue("recorder must finish before commit is sent", recorderFinished.get())
@@ -148,7 +153,12 @@ class RealtimeStopTransportTest {
     fun `stuck recorder join times out and closes without sending a late commit`() = runBlocking {
         val pending = MutableStateFlow(PendingTranscription())
         val recorderScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val stuckRecorder = recorderScope.launch { awaitCancellation() }
+        val stuckStarted = CompletableDeferred<Unit>()
+        val stuckRecorder = recorderScope.launch {
+            stuckStarted.complete(Unit)
+            awaitCancellation()
+        }
+        stuckStarted.await()
         var joinTimedOut = false
         val transport = RecordingTransport { true }
 

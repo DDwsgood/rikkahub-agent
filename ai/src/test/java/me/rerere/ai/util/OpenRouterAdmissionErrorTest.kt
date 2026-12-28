@@ -81,23 +81,44 @@ class OpenRouterAdmissionErrorTest {
         assertEquals(reset, failure.cause)
     }
 
-    @Test
-    fun `non json error body is truncated to a bounded length`() {
-        val longBody = "<html>" + "x".repeat(2_000) + "</html>"
+    private fun assertTruncatedFallback(body: String, statusCode: Int): HttpException {
         val failure = buildStreamFailureException(
             transportFailure = null,
-            statusCode = 502,
-            responseBody = longBody,
+            statusCode = statusCode,
+            responseBody = body,
         )
-
-        assertTrue(failure is HttpException)
-        failure as HttpException
-        assertEquals(502, failure.statusCode)
+        assertTrue("expected HttpException, got $failure", failure is HttpException)
+        val http = failure as HttpException
+        assertEquals(statusCode, http.statusCode)
         assertEquals(
-            "Response stream failed (HTTP 502): " + longBody.take(500),
-            failure.message,
+            "Response stream failed (HTTP $statusCode): " + body.trim().take(500),
+            http.message,
         )
-        assertTrue(!failure.message.orEmpty().contains("</html>"))
+        return http
+    }
+
+    @Test
+    fun `non json error body is truncated to a bounded length`() {
+        val longHtml = "<html>" + "x".repeat(2_000) + "</html>"
+        val htmlFailure = assertTruncatedFallback(longHtml, 502)
+        assertTrue(!htmlFailure.message.orEmpty().contains("</html>"))
+
+        // Plain text and a JSON string (not an object/array) also stay on the truncated fallback.
+        assertTruncatedFallback("plain proxy failure " + "p".repeat(2_000), 503)
+        val longJsonString = "\"" + "q".repeat(2_000) + "\""
+        val stringFailure = assertTruncatedFallback(longJsonString, 500)
+        assertTrue(stringFailure.message.orEmpty().startsWith("Response stream failed (HTTP 500): \""))
+
+        // Short non-JSON text keeps the status prefix rather than being returned raw.
+        val short = buildStreamFailureException(
+            transportFailure = null,
+            statusCode = 502,
+            responseBody = "  <html>Bad Gateway</html>  ",
+        ) as HttpException
+        assertEquals(
+            "Response stream failed (HTTP 502): <html>Bad Gateway</html>",
+            short.message,
+        )
     }
 
     @Test

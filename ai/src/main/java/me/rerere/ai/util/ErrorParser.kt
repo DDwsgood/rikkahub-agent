@@ -145,7 +145,14 @@ fun buildStreamFailureException(
 
     if (!responseBody.isNullOrBlank()) {
         val parsed = runCatching {
-            Json.parseToJsonElement(responseBody).parseErrorDetail(
+            val trimmedBody = responseBody.trim()
+            val element = Json.parseToJsonElement(trimmedBody)
+            // Non-JSON bodies (HTML/plain text) can be parsed as a bare JsonPrimitive by
+            // kotlinx.serialization; only structured JSON objects/arrays are provider errors.
+            if (element !is JsonObject && element !is JsonArray) {
+                return@runCatching null
+            }
+            element.parseErrorDetail(
                 statusCode = httpStatus,
                 retryAfterMs = retryAfter,
                 limitSource = effectiveLimitSource,

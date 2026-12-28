@@ -904,13 +904,20 @@ ensure_accessibility_service_bound() {
   remove_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
   append_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
   adb_best_effort shell settings put secure accessibility_enabled 1
-  sleep 0.5
-  if out="$(accessibility_dumpsys_output)"; then
-    if accessibility_service_bound "$out" && ! accessibility_service_crashed "$out"; then
-      say "Reconnected Rikka accessibility service (bound and not crashed)."
-      return 0
+  waits=0
+  while true; do
+    if out="$(accessibility_dumpsys_output)"; then
+      if accessibility_service_bound "$out" && ! accessibility_service_crashed "$out"; then
+        say "Reconnected Rikka accessibility service (bound and not crashed)."
+        return 0
+      fi
     fi
-  fi
+    if [[ "$waits" -ge 6 ]]; then
+      break
+    fi
+    waits=$((waits + 1))
+    sleep 0.5
+  done
   echo "Warning: Rikka accessibility service is still not bound after reconnect; toggle RikkaHub off/on in Settings → Accessibility or rerun setup." >&2
   return 0
 }

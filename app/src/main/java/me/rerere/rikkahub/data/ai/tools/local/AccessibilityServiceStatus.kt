@@ -59,12 +59,11 @@ internal fun evaluateAccessibilityServiceStatus(
         )
     val notActiveReason = when {
         running -> null
-        !facts.enabledInSettings && !facts.systemBound && !facts.instancePresent -> "accessibility_disabled"
-        facts.instancePresent && !facts.lifecycleConnected -> "accessibility_connection_stale"
-        connected && responsive == false -> "accessibility_unresponsive"
-        facts.enabledInSettings && !facts.systemBound -> "accessibility_not_bound"
-        facts.enabledInSettings && facts.systemBound && !connected -> "accessibility_not_connected"
         !facts.enabledInSettings -> "accessibility_disabled"
+        facts.instancePresent && !facts.lifecycleConnected -> "accessibility_connection_stale"
+        !facts.systemBound -> "accessibility_not_bound"
+        connected && responsive == false -> "accessibility_unresponsive"
+        facts.systemBound && !connected -> "accessibility_not_connected"
         else -> "accessibility_not_active"
     }
     return AccessibilityServiceStatus(

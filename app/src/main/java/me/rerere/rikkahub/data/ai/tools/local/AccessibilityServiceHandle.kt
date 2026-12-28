@@ -117,7 +117,11 @@ object AccessibilityServiceHandle {
         val lifecycleConnected = svc?.isConnected == true
         val enabled = isEnabledInSettings(ctx)
         val systemBound = isSystemBound(ctx)
-        val responsive = if (svc != null && lifecycleConnected) probeInteraction(svc) else null
+        val responsive = if (svc != null && lifecycleConnected && enabled && systemBound) {
+            probeInteraction(svc)
+        } else {
+            null
+        }
         return evaluateAccessibilityServiceStatus(
             AccessibilityServiceFacts(
                 enabledInSettings = enabled,

@@ -342,6 +342,9 @@ class DatabaseBackupTest {
         for (suffix in listOf("-shm", "-journal")) {
             val link = File(source.path + suffix)
             val missing = File(directory, "missing${suffix}-target")
+            // requery SQLite can leave a real rollback journal after open(); replace it with the
+            // dangling symlink this case is testing.
+            java.nio.file.Files.deleteIfExists(link.toPath())
             java.nio.file.Files.createSymbolicLink(link.toPath(), missing.toPath())
             val destination = File(directory, "dangling${suffix}-snapshot")
             val danglingError = runCatching {

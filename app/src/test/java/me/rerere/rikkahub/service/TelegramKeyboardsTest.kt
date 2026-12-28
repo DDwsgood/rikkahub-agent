@@ -249,9 +249,115 @@ class TelegramKeyboardsTest {
         )
         assertEquals(
             "call-expiring",
-            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(token),
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(
+                token,
+                nowMs = now + TelegramCallbackTokenRegistry.TOKEN_TTL_MS + 1L,
+            ),
         )
         assertEquals(0, TelegramCallbackTokenRegistry.count())
+    }
+
+    @Test
+    fun `retired tombstones expire after ttl and stay bounded at capacity`() {
+        val now = 20_000L
+        val token = TelegramCallbackTokenRegistry.register("call-retired-ttl", nowMs = now, protectActive = true)
+        TelegramCallbackTokenRegistry.removeForToolCall("call-retired-ttl", nowMs = now)
+        assertEquals(
+            "call-retired-ttl",
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(
+                token,
+                nowMs = now + TelegramCallbackTokenRegistry.RETIRED_TTL_MS,
+            ),
+        )
+        assertNull(
+            "expired retired tombstone must not resolve",
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(
+                token,
+                nowMs = now + TelegramCallbackTokenRegistry.RETIRED_TTL_MS + 1L,
+            ),
+        )
+        assertEquals(
+            0,
+            TelegramCallbackTokenRegistry.retiredCount(
+                nowMs = now + TelegramCallbackTokenRegistry.RETIRED_TTL_MS + 1L,
+            ),
+        )
+
+        val base = 100_000L
+        val retiredTokens = (0 until TelegramCallbackTokenRegistry.RETIRED_MAX_ENTRIES + 5).map { index ->
+            val id = "call-retired-$index"
+            val registered = TelegramCallbackTokenRegistry.register(
+                id,
+                nowMs = base + index,
+                protectActive = true,
+                chatId = 101L,
+            )
+            TelegramCallbackTokenRegistry.removeForToolCall(id, nowMs = base + index)
+            registered
+        }
+        val latestNow = base + TelegramCallbackTokenRegistry.RETIRED_MAX_ENTRIES + 5
+        assertEquals(
+            TelegramCallbackTokenRegistry.RETIRED_MAX_ENTRIES,
+            TelegramCallbackTokenRegistry.retiredCount(nowMs = latestNow),
+        )
+        assertNull(
+            "oldest retired tombstone must be evicted at capacity",
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(retiredTokens.first(), nowMs = latestNow),
+        )
+        assertEquals(
+            "call-retired-${TelegramCallbackTokenRegistry.RETIRED_MAX_ENTRIES + 4}",
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(retiredTokens.last(), nowMs = latestNow),
+        )
+    }
+
+    @Test
+    fun `reusing toolCallId invalidates old tombstone so old token cannot cancel new prompt`() {
+        val now = 30_000L
+        val id = "toolu_reused_" + "r".repeat(80)
+        val oldToken = TelegramCallbackTokenRegistry.register(
+            id,
+            nowMs = now,
+            protectActive = true,
+            chatId = 101L,
+        )
+        TelegramCallbackTokenRegistry.removeForToolCall(id, nowMs = now + 1L)
+        assertEquals(
+            id,
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(oldToken, nowMs = now + 2L),
+        )
+        assertNull(
+            "removed old token must not resolve as active",
+            parseApprovalCallbackData("apv:1:$oldToken", nowMs = now + 3L),
+        )
+
+        val newToken = TelegramCallbackTokenRegistry.register(
+            id,
+            nowMs = now + 4L,
+            protectActive = true,
+            chatId = 101L,
+        )
+        assertNotEquals(oldToken, newToken)
+        assertNull(
+            "old tombstone must be invalidated once the toolCallId is reused",
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(oldToken, nowMs = now + 5L),
+        )
+        assertEquals(id, TelegramCallbackTokenRegistry.resolve(newToken, nowMs = now + 5L))
+        assertNotNull(parseApprovalCallbackData("apv:1:$newToken", nowMs = now + 5L))
+        assertEquals(101L, TelegramCallbackTokenRegistry.ownerChatIdForToken(newToken, nowMs = now + 5L))
+        assertEquals(101L, TelegramCallbackTokenRegistry.ownerChatIdForToolCall(id))
+    }
+
+    @Test
+    fun `legacy callback ref detection and expired restart guidance`() {
+        assertTrue(isLegacyTelegramRawTokenRef("~t123"))
+        assertFalse(isLegacyTelegramRawTokenRef("~t123abc"))
+        assertFalse(isLegacyTelegramRawTokenRef("~t:abcdef-1"))
+        assertTrue(TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT.contains("older session"))
+        assertTrue(TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT.contains("/stop"))
+        assertTrue(TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT.contains("/new"))
+        assertTrue(TELEGRAM_UNKNOWN_CALLBACK_TOKEN_TEXT.contains("restart"))
+        assertTrue(TELEGRAM_UNKNOWN_CALLBACK_TOKEN_TEXT.contains("/stop"))
+        assertTrue(TELEGRAM_UNKNOWN_CALLBACK_TOKEN_TEXT.contains("/new"))
     }
 
     @Test

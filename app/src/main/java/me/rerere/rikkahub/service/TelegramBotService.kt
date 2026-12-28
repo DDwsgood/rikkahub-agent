@@ -101,6 +101,29 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.koin.android.ext.android.inject
 
+internal const val TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT: String =
+    "This button is from an older session and has expired — send /stop or /new to clear it, then ask again."
+
+internal const val TELEGRAM_UNKNOWN_CALLBACK_TOKEN_TEXT: String =
+    "This button expired after a bot restart or the prompt was replaced — send /stop or /new, then ask again."
+
+/**
+ * Cross-chat ownership decision for expired approval-button cleanup. A live approval entry (or
+ * the short token itself) names its owning chat; a foreign chat must only receive a toast and
+ * must never clear the registry/token or cancel the pending tool. When neither carries chat info
+ * (legacy raw ids), require a live chat mapping as the minimal fallback validation.
+ */
+internal fun shouldCleanupExpiredApprovalForChat(
+    callbackChatId: Long,
+    approvalChatId: Long?,
+    tokenChatId: Long?,
+    hasChatMapping: Boolean,
+): Boolean = when {
+    approvalChatId != null -> approvalChatId == callbackChatId
+    tokenChatId != null -> tokenChatId == callbackChatId
+    else -> hasChatMapping
+}
+
 /**
  * Foreground service that long-polls Telegram for incoming messages and routes them into the
  * existing chat pipeline so the LLM can reply, with full tool-calling.
@@ -2854,7 +2877,12 @@ class TelegramBotService : Service() {
             } else {
                 client.sendMessage(
                     entry.chatId, body, parseMode = PARSE_MODE_HTML,
-                    replyMarkup = buildClarifyKeyboard(entry.toolCallId, entry.currentIdx, q.options),
+                    replyMarkup = buildClarifyKeyboard(
+                        entry.toolCallId,
+                        entry.currentIdx,
+                        q.options,
+                        chatId = entry.chatId,
+                    ),
                 )
             }
         }
@@ -2902,8 +2930,18 @@ class TelegramBotService : Service() {
         val toolCallId = parsed.toolCallId
         val entry = clarifyPending[toolCallId]
         if (entry == null) {
-            TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
-            client.answerCallbackQuery(cq.callbackQueryId, "question expired")
+            val tokenOwnerChatId = TelegramCallbackTokenRegistry.ownerChatIdForToolCall(toolCallId)
+            if (tokenOwnerChatId == null || tokenOwnerChatId == cq.chatId) {
+                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+            }
+            client.answerCallbackQuery(
+                cq.callbackQueryId,
+                if (isLegacyTelegramRawTokenRef(toolCallId)) {
+                    TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT
+                } else {
+                    "question expired"
+                },
+            )
             return
         }
         if (entry.chatId != cq.chatId) {
@@ -2987,11 +3025,23 @@ class TelegramBotService : Service() {
         return parts[2].takeIf { it.isNotEmpty() }
     }
 
-    private fun resolveCallbackRefForCleanup(ref: String?): String? {
+    private data class ResolvedExpiredCallbackRef(
+        val toolCallId: String,
+        val tokenChatId: Long?,
+    )
+
+    private fun resolveCallbackRefForCleanup(ref: String?): ResolvedExpiredCallbackRef? {
         if (ref.isNullOrBlank()) return null
-        if (!TelegramCallbackTokenRegistry.isTokenRef(ref)) return ref
-        return TelegramCallbackTokenRegistry.resolve(ref)
-            ?: TelegramCallbackTokenRegistry.resolveRetiredToolCallId(ref)
+        if (!TelegramCallbackTokenRegistry.isTokenRef(ref)) {
+            return ResolvedExpiredCallbackRef(ref, tokenChatId = null)
+        }
+        val tokenChatId = TelegramCallbackTokenRegistry.ownerChatIdForToken(ref)
+        val activeToolCallId = TelegramCallbackTokenRegistry.resolve(ref)
+        if (activeToolCallId != null) {
+            return ResolvedExpiredCallbackRef(activeToolCallId, tokenChatId)
+        }
+        val retired = TelegramCallbackTokenRegistry.resolveRetired(ref) ?: return null
+        return ResolvedExpiredCallbackRef(retired.toolCallId, retired.chatId ?: tokenChatId)
     }
 
     private suspend fun cleanupExpiredApprovalCallback(cq: TelegramCallbackQuery) {
@@ -3004,12 +3054,36 @@ class TelegramBotService : Service() {
             runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
             return
         }
-        val toolCallId = resolveCallbackRefForCleanup(extractApprovalCallbackRef(cq.data))
+        val rawRef = extractApprovalCallbackRef(cq.data)
+        val resolvedRef = resolveCallbackRefForCleanup(rawRef)
         var cancelledPending = false
-        if (toolCallId != null) {
+        if (resolvedRef != null) {
+            val toolCallId = resolvedRef.toolCallId
             val mapping = me.rerere.rikkahub.utils.runSuspendCatching {
                 chatRepo.getByChatId(cq.chatId)
             }.getOrNull()
+            val approvalEntry = ApprovalPromptRegistry.get(toolCallId)
+            val ownershipOk = shouldCleanupExpiredApprovalForChat(
+                callbackChatId = cq.chatId,
+                approvalChatId = approvalEntry?.chatId,
+                tokenChatId = resolvedRef.tokenChatId,
+                hasChatMapping = mapping != null,
+            )
+            if (!ownershipOk) {
+                // A foreign/forwarded tap must not clear another chat's live approval entry or
+                // token, nor cancel its pending tool. Only toast.
+                runCatching {
+                    client.answerCallbackQuery(
+                        cq.callbackQueryId,
+                        if (isLegacyTelegramRawTokenRef(toolCallId)) {
+                            TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT
+                        } else {
+                            "approval prompt expired — try again or send /new"
+                        },
+                    )
+                }
+                return
+            }
             val convId = mapping?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
             if (convId != null) {
                 chatService.ensureHydrated(convId)
@@ -3042,15 +3116,17 @@ class TelegramBotService : Service() {
                 TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
             }
         }
+        val toast = when {
+            cancelledPending ->
+                "Approval prompt expired — cancelled pending tool; ask again or send /new"
+            resolvedRef == null && rawRef != null && TelegramCallbackTokenRegistry.isTokenRef(rawRef) ->
+                TELEGRAM_UNKNOWN_CALLBACK_TOKEN_TEXT
+            resolvedRef != null && isLegacyTelegramRawTokenRef(resolvedRef.toolCallId) ->
+                TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT
+            else -> "approval prompt expired — try again or send /new"
+        }
         runCatching {
-            client.answerCallbackQuery(
-                cq.callbackQueryId,
-                if (cancelledPending) {
-                    "Approval prompt expired — cancelled pending tool; ask again or send /new"
-                } else {
-                    "approval prompt expired — try again or send /new"
-                },
-            )
+            client.answerCallbackQuery(cq.callbackQueryId, toast)
         }
     }
 
@@ -3064,7 +3140,8 @@ class TelegramBotService : Service() {
             runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
             return
         }
-        val toolCallId = resolveCallbackRefForCleanup(extractClarifyCallbackRef(cq.data))
+        val rawRef = extractClarifyCallbackRef(cq.data)
+        val toolCallId = resolveCallbackRefForCleanup(rawRef)?.toolCallId
         var cancelledPending = false
         when (val plan = planExpiredClarifyCleanup(toolCallId, cq.chatId, clarifyPending)) {
             is ExpiredClarifyCleanupPlan.Cancel -> {
@@ -3087,8 +3164,12 @@ class TelegramBotService : Service() {
                 cancelledPending = true
             }
             is ExpiredClarifyCleanupPlan.MissingEntry -> {
-                // Orphan token with no pending prompt: remove only when no live entry owns it.
-                if (clarifyPending[plan.toolCallId] == null) {
+                // Orphan token with no pending prompt: remove only when no live entry owns it
+                // and the token does not belong to another chat's live prompt.
+                val tokenOwnerChatId = TelegramCallbackTokenRegistry.ownerChatIdForToolCall(plan.toolCallId)
+                if (clarifyPending[plan.toolCallId] == null &&
+                    (tokenOwnerChatId == null || tokenOwnerChatId == cq.chatId)
+                ) {
                     TelegramCallbackTokenRegistry.removeForToolCall(plan.toolCallId)
                 }
             }
@@ -3097,15 +3178,16 @@ class TelegramBotService : Service() {
             }
             ExpiredClarifyCleanupPlan.UnknownToken -> Unit
         }
+        val toast = when {
+            cancelledPending -> "Question expired — cancelled pending prompt; ask again"
+            toolCallId == null && rawRef != null && TelegramCallbackTokenRegistry.isTokenRef(rawRef) ->
+                TELEGRAM_UNKNOWN_CALLBACK_TOKEN_TEXT
+            toolCallId != null && isLegacyTelegramRawTokenRef(toolCallId) ->
+                TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT
+            else -> "question expired — ask again or send /new"
+        }
         runCatching {
-            client.answerCallbackQuery(
-                cq.callbackQueryId,
-                if (cancelledPending) {
-                    "Question expired — cancelled pending prompt; ask again"
-                } else {
-                    "question expired — ask again or send /new"
-                },
-            )
+            client.answerCallbackQuery(cq.callbackQueryId, toast)
         }
     }
 
@@ -3353,7 +3435,12 @@ class TelegramBotService : Service() {
                 chatId = chatId,
                 text = text,
                 parseMode = PARSE_MODE_HTML,
-                replyMarkup = buildApprovalKeyboard(tool.toolCallId, tool.toolName, m.chatType),
+                replyMarkup = buildApprovalKeyboard(
+                    tool.toolCallId,
+                    tool.toolName,
+                    m.chatType,
+                    chatId = chatId,
+                ),
             )
         }
         when (delivery) {
@@ -3669,9 +3756,19 @@ class TelegramBotService : Service() {
                 .firstOrNull { it.toolCallId == toolCallId }
             val toolName = tool?.toolName ?: ""
             if (tool == null) {
-                ApprovalPromptRegistry.clear(toolCallId)
-                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
-                client.answerCallbackQuery(cq.callbackQueryId, "tool no longer active")
+                val approvalEntry = ApprovalPromptRegistry.get(toolCallId)
+                if (approvalEntry == null || approvalEntry.chatId == cq.chatId) {
+                    ApprovalPromptRegistry.clear(toolCallId)
+                    TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+                }
+                client.answerCallbackQuery(
+                    cq.callbackQueryId,
+                    if (isLegacyTelegramRawTokenRef(toolCallId)) {
+                        TELEGRAM_LEGACY_CALLBACK_EXPIRED_TEXT
+                    } else {
+                        "tool no longer active"
+                    },
+                )
                 return@withLock
             }
             if (!tool.isPending) {

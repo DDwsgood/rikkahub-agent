@@ -64,7 +64,8 @@ internal fun requireCallbackDataFits(data: String): String {
 internal object TelegramCallbackTokenRegistry {
     const val TOKEN_TTL_MS: Long = 24L * 60 * 60 * 1000
     const val MAX_ENTRIES: Int = 256
-    private const val RETIRED_MAX_ENTRIES: Int = 256
+    const val RETIRED_MAX_ENTRIES: Int = 256
+    const val RETIRED_TTL_MS: Long = TOKEN_TTL_MS
     // New tokens are "~t:<process nonce>-<counter in base36>". The colon deliberately keeps
     // them disjoint from legacy raw toolCallIds shaped "~t<digits>" (which must keep working
     // as raw ids after the upgrade). Callback parsers use split(limit=...) that preserves the
@@ -74,19 +75,32 @@ internal object TelegramCallbackTokenRegistry {
     private val TOKEN_REF_REGEX = Regex("""^~t:[A-Za-z0-9_-]+$""")
     private val random = SecureRandom()
 
+    internal data class RetiredCallbackToken(
+        val toolCallId: String,
+        val chatId: Long?,
+    )
+
     private data class Entry(
         val token: String,
         val toolCallId: String,
         val createdAtMs: Long,
         val protected: Boolean = false,
+        val chatId: Long? = null,
+    )
+
+    private data class RetiredEntry(
+        val toolCallId: String,
+        val chatId: Long?,
+        val retiredAtMs: Long,
     )
 
     private val byToolCallId = ConcurrentHashMap<String, Entry>()
     private val byToken = ConcurrentHashMap<String, Entry>()
-    // Recently expired/evicted/removed token -> toolCallId, bounded. Lets callback handlers
-    // cancel a pending prompt instead of only showing "expired" while leaving the turn parked
-    // forever, and lets stale-but-known buttons report accurately after normal resolution.
-    private val retiredByToken = LinkedHashMap<String, String>()
+    // Recently expired/evicted/removed token -> retired metadata, bounded and TTL-pruned. Lets
+    // callback handlers cancel a pending prompt instead of only showing "expired" while leaving
+    // the turn parked forever, and lets stale-but-known buttons report accurately after normal
+    // resolution. Entries are also invalidated when a new prompt reuses the same toolCallId.
+    private val retiredByToken = LinkedHashMap<String, RetiredEntry>()
     private val nextToken = AtomicLong(0)
     private var processNonce: String = generateNonce()
 
@@ -111,18 +125,27 @@ internal object TelegramCallbackTokenRegistry {
         toolCallId: String,
         nowMs: Long = System.currentTimeMillis(),
         protectActive: Boolean = false,
+        chatId: Long? = null,
     ): String {
         pruneExpiredLocked(nowMs)
         val existing = byToolCallId[toolCallId]
-        if (existing != null && (existing.protected || nowMs - existing.createdAtMs <= TOKEN_TTL_MS)) {
-            if (protectActive && !existing.protected) {
-                val upgraded = existing.copy(protected = true)
+        val sameChat = existing?.chatId == null || chatId == null || existing.chatId == chatId
+        if (existing != null && sameChat &&
+            (existing.protected || nowMs - existing.createdAtMs <= TOKEN_TTL_MS)
+        ) {
+            if ((protectActive && !existing.protected) ||
+                (existing.chatId == null && chatId != null)
+            ) {
+                val upgraded = existing.copy(
+                    protected = existing.protected || protectActive,
+                    chatId = existing.chatId ?: chatId,
+                )
                 byToolCallId[toolCallId] = upgraded
                 byToken[upgraded.token] = upgraded
             }
             return existing.token
         }
-        if (existing != null) evictEntryLocked(existing)
+        if (existing != null) evictEntryLocked(existing, nowMs)
         while (byToolCallId.size >= MAX_ENTRIES) {
             // Never evict an active/pending prompt token by LRU; only retired/unprotected
             // entries are eviction candidates. If every entry is protected, allow growth
@@ -130,8 +153,11 @@ internal object TelegramCallbackTokenRegistry {
             val oldestEvictable = byToolCallId.values.filter { !it.protected }.minWithOrNull(
                 compareBy<Entry> { it.createdAtMs }.thenBy { it.token }
             ) ?: break
-            evictEntryLocked(oldestEvictable)
+            evictEntryLocked(oldestEvictable, nowMs)
         }
+        // A fresh registration supersedes retired tombstones for the same toolCallId: an old
+        // button must never be able to cancel a new prompt that reuses the provider call id.
+        pruneRetiredForToolCallLocked(toolCallId)
         var token = "$TOKEN_PREFIX$processNonce-${nextToken.incrementAndGet().toString(36)}"
         while (byToken.containsKey(token)) {
             token = "$TOKEN_PREFIX$processNonce-${nextToken.incrementAndGet().toString(36)}"
@@ -141,45 +167,86 @@ internal object TelegramCallbackTokenRegistry {
             toolCallId = toolCallId,
             createdAtMs = nowMs,
             protected = protectActive,
+            chatId = chatId,
         )
         byToolCallId[toolCallId] = entry
         byToken[token] = entry
+        retiredByToken.remove(token)
         return token
     }
 
     /** Non-consuming lookup. Expired/unknown unprotected tokens return null and are evicted. */
     @Synchronized
     fun resolve(token: String, nowMs: Long = System.currentTimeMillis()): String? {
+        pruneRetiredLocked(nowMs)
         val entry = byToken[token] ?: return null
         if (!entry.protected && nowMs - entry.createdAtMs > TOKEN_TTL_MS) {
-            evictEntryLocked(entry)
+            evictEntryLocked(entry, nowMs)
             return null
         }
         return entry.toolCallId
     }
 
-    /** Looks up the toolCallId of a recently expired/evicted short token for pending cleanup. */
+    /**
+     * Looks up retired metadata for a recently expired/evicted/removed short token. Returns null
+     * once the tombstone TTL elapses or when a live prompt currently owns the same toolCallId.
+     */
     @Synchronized
-    fun resolveRetiredToolCallId(token: String): String? = retiredByToken[token]
+    fun resolveRetired(
+        token: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): RetiredCallbackToken? {
+        pruneRetiredLocked(nowMs)
+        val retired = retiredByToken[token] ?: return null
+        // If a new prompt currently owns this toolCallId, the old tombstone must not be used to
+        // cancel it (providers can reuse call IDs across turns/alternative responses).
+        if (byToolCallId.containsKey(retired.toolCallId)) return null
+        return RetiredCallbackToken(retired.toolCallId, retired.chatId)
+    }
+
+    /** Looks up the toolCallId of a recently expired/evicted/removed short token for cleanup. */
+    @Synchronized
+    fun resolveRetiredToolCallId(
+        token: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? = resolveRetired(token, nowMs)?.toolCallId
 
     @Synchronized
-    fun remove(token: String) {
+    fun ownerChatIdForToken(token: String, nowMs: Long = System.currentTimeMillis()): Long? {
+        pruneRetiredLocked(nowMs)
+        byToken[token]?.let { return it.chatId }
+        return retiredByToken[token]?.chatId
+    }
+
+    @Synchronized
+    fun ownerChatIdForToolCall(toolCallId: String): Long? = byToolCallId[toolCallId]?.chatId
+
+    @Synchronized
+    fun retiredCount(nowMs: Long = System.currentTimeMillis()): Int {
+        pruneRetiredLocked(nowMs)
+        return retiredByToken.size
+    }
+
+    @Synchronized
+    fun remove(token: String, nowMs: Long = System.currentTimeMillis()) {
+        pruneRetiredLocked(nowMs)
         val entry = byToken.remove(token) ?: return
         byToolCallId.remove(entry.toolCallId, entry)
-        recordRetiredLocked(entry)
+        recordRetiredLocked(entry, nowMs)
     }
 
     /**
      * Removes the active token for [toolCallId] (resolved/cancelled/failed prompt) and records
-     * a bounded retired tombstone so a late tap can still be traced to the tool call for
-     * cleanup/diagnostics. The token itself no longer resolves via [resolve], so the main
-     * callback path treats it as expired instead of re-applying the decision.
+     * a bounded, TTL-expiring retired tombstone so a late tap can still be traced to the tool
+     * call for cleanup/diagnostics. The token itself no longer resolves via [resolve], so the
+     * main callback path treats it as expired instead of re-applying the decision.
      */
     @Synchronized
-    fun removeForToolCall(toolCallId: String) {
+    fun removeForToolCall(toolCallId: String, nowMs: Long = System.currentTimeMillis()) {
+        pruneRetiredLocked(nowMs)
         val entry = byToolCallId.remove(toolCallId) ?: return
         byToken.remove(entry.token, entry)
-        recordRetiredLocked(entry)
+        recordRetiredLocked(entry, nowMs)
     }
 
     @Synchronized
@@ -188,20 +255,42 @@ internal object TelegramCallbackTokenRegistry {
     }
 
     private fun pruneExpiredLocked(nowMs: Long) {
+        pruneRetiredLocked(nowMs)
         val expired = byToken.values.filter {
             !it.protected && nowMs - it.createdAtMs > TOKEN_TTL_MS
         }
-        expired.forEach { evictEntryLocked(it) }
+        expired.forEach { evictEntryLocked(it, nowMs) }
     }
 
-    private fun evictEntryLocked(entry: Entry) {
+    private fun pruneRetiredLocked(nowMs: Long) {
+        if (retiredByToken.isEmpty()) return
+        val iterator = retiredByToken.entries.iterator()
+        while (iterator.hasNext()) {
+            if (nowMs - iterator.next().value.retiredAtMs > RETIRED_TTL_MS) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun pruneRetiredForToolCallLocked(toolCallId: String) {
+        if (retiredByToken.isEmpty()) return
+        val iterator = retiredByToken.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().value.toolCallId == toolCallId) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun evictEntryLocked(entry: Entry, nowMs: Long) {
         removeEntryLocked(entry)
-        recordRetiredLocked(entry)
+        recordRetiredLocked(entry, nowMs)
     }
 
-    private fun recordRetiredLocked(entry: Entry) {
+    private fun recordRetiredLocked(entry: Entry, nowMs: Long) {
+        pruneRetiredLocked(nowMs)
         retiredByToken.remove(entry.token)
-        retiredByToken[entry.token] = entry.toolCallId
+        retiredByToken[entry.token] = RetiredEntry(entry.toolCallId, entry.chatId, nowMs)
         while (retiredByToken.size > RETIRED_MAX_ENTRIES) {
             val oldestKey = retiredByToken.keys.firstOrNull() ?: break
             retiredByToken.remove(oldestKey)
@@ -227,6 +316,12 @@ internal object TelegramCallbackTokenRegistry {
         processNonce = generateNonce()
     }
 }
+
+private val LEGACY_RAW_TOKEN_REF_REGEX = Regex("""^~t\d+$""")
+
+/** Legacy pre-nonce short callback tokens looked like `~t<digits>` and were mistaken for raw ids. */
+internal fun isLegacyTelegramRawTokenRef(ref: String): Boolean =
+    LEGACY_RAW_TOKEN_REF_REGEX.matches(ref)
 
 /** Resolve the callback_data tool-call reference: short token if token-shaped, else legacy raw id. */
 internal fun resolveCallbackToolCallRef(
@@ -589,6 +684,7 @@ internal fun buildApprovalKeyboard(
     toolCallId: String,
     toolName: String? = null,
     chatType: TelegramChatType = TelegramChatType.PRIVATE,
+    chatId: Long? = null,
 ): JsonObject {
     val allScopes = listOf(APPROVAL_CB_ONCE, APPROVAL_CB_CHAT, APPROVAL_CB_ALWAYS, APPROVAL_CB_DENY)
     val rawCallbackFits = !TelegramCallbackTokenRegistry.isTokenRef(toolCallId) &&
@@ -596,7 +692,11 @@ internal fun buildApprovalKeyboard(
     val callbackRef = if (rawCallbackFits) {
         toolCallId
     } else {
-        TelegramCallbackTokenRegistry.register(toolCallId, protectActive = true)
+        TelegramCallbackTokenRegistry.register(
+            toolCallId,
+            protectActive = true,
+            chatId = chatId,
+        )
     }
     return buildJsonObject {
         val allowsStandingGrant = toolName == null ||
@@ -640,14 +740,23 @@ internal fun buildApprovalKeyboard(
  * "type your own answer" button (sel = "o") that flips the entry into text-capture mode. Open-
  * ended questions (no options) skip this keyboard entirely and just await the next message.
  */
-internal fun buildClarifyKeyboard(toolCallId: String, qIdx: Int, options: List<String>): JsonObject {
+internal fun buildClarifyKeyboard(
+    toolCallId: String,
+    qIdx: Int,
+    options: List<String>,
+    chatId: Long? = null,
+): JsonObject {
     val rawCallbackFits = !TelegramCallbackTokenRegistry.isTokenRef(toolCallId) &&
         options.indices.all { i -> callbackDataFits("$CLARIFY_CB_PREFIX$qIdx:$i:$toolCallId") } &&
         callbackDataFits("$CLARIFY_CB_PREFIX$qIdx:o:$toolCallId")
     val callbackRef = if (rawCallbackFits) {
         toolCallId
     } else {
-        TelegramCallbackTokenRegistry.register(toolCallId, protectActive = true)
+        TelegramCallbackTokenRegistry.register(
+            toolCallId,
+            protectActive = true,
+            chatId = chatId,
+        )
     }
     return buildJsonObject {
         put("inline_keyboard", buildJsonArray {

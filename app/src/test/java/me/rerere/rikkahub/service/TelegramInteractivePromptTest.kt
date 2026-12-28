@@ -238,6 +238,90 @@ class TelegramInteractivePromptTest {
     }
 
     @Test
+    fun `expired approval cleanup ownership protects another chat entry and token`() {
+        val toolCallId = "toolu_cross_chat_" + "c".repeat(80)
+        val token = TelegramCallbackTokenRegistry.register(
+            toolCallId,
+            protectActive = true,
+            chatId = 101L,
+        )
+        ApprovalPromptRegistry.register(toolCallId, chatId = 101L, messageId = 55L)
+        val approvalChatId = ApprovalPromptRegistry.get(toolCallId)?.chatId
+        val tokenChatId = TelegramCallbackTokenRegistry.ownerChatIdForToken(token)
+        assertEquals(101L, approvalChatId)
+        assertEquals(101L, tokenChatId)
+
+        assertFalse(
+            "a foreign chat tap must not clean another chat's approval",
+            shouldCleanupExpiredApprovalForChat(
+                callbackChatId = 202L,
+                approvalChatId = approvalChatId,
+                tokenChatId = tokenChatId,
+                hasChatMapping = true,
+            ),
+        )
+        assertEquals(
+            "cross-chat rejection must leave the live approval entry intact",
+            toolCallId,
+            ApprovalPromptRegistry.get(toolCallId)?.let { toolCallId },
+        )
+        assertNotNull(ApprovalPromptRegistry.get(toolCallId))
+        assertEquals(toolCallId, TelegramCallbackTokenRegistry.resolve(token))
+        assertTrue(
+            shouldCleanupExpiredApprovalForChat(
+                callbackChatId = 101L,
+                approvalChatId = approvalChatId,
+                tokenChatId = tokenChatId,
+                hasChatMapping = true,
+            ),
+        )
+        ApprovalPromptRegistry.clear(toolCallId)
+
+        TelegramCallbackTokenRegistry.clear()
+        val tokenOnlyId = "toolu_cross_token_" + "t".repeat(80)
+        val tokenOnly = TelegramCallbackTokenRegistry.register(
+            tokenOnlyId,
+            protectActive = true,
+            chatId = 303L,
+        )
+        assertFalse(
+            shouldCleanupExpiredApprovalForChat(
+                callbackChatId = 101L,
+                approvalChatId = null,
+                tokenChatId = TelegramCallbackTokenRegistry.ownerChatIdForToken(tokenOnly),
+                hasChatMapping = true,
+            ),
+        )
+        assertTrue(
+            shouldCleanupExpiredApprovalForChat(
+                callbackChatId = 303L,
+                approvalChatId = null,
+                tokenChatId = TelegramCallbackTokenRegistry.ownerChatIdForToken(tokenOnly),
+                hasChatMapping = false,
+            ),
+        )
+        assertFalse(
+            "no approval/token owner and no chat mapping cannot validate ownership",
+            shouldCleanupExpiredApprovalForChat(
+                callbackChatId = 101L,
+                approvalChatId = null,
+                tokenChatId = null,
+                hasChatMapping = false,
+            ),
+        )
+        assertTrue(
+            "legacy raw id fallback uses the live chat mapping",
+            shouldCleanupExpiredApprovalForChat(
+                callbackChatId = 101L,
+                approvalChatId = null,
+                tokenChatId = null,
+                hasChatMapping = true,
+            ),
+        )
+        TelegramCallbackTokenRegistry.clear()
+    }
+
+    @Test
     fun `expired clarify cleanup never removes another chat token`() {
         val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
         val entry = ClarifyPending(

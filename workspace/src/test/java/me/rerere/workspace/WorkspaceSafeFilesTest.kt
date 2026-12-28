@@ -12,6 +12,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.PosixFilePermissions
 
 class WorkspaceSafeFilesTest {
 
@@ -462,6 +463,114 @@ class WorkspaceSafeFilesTest {
             "no move backup staging entries may remain",
             baseDir.listFiles().orEmpty().none { it.name.startsWith(".rk_move_old_") },
         )
+    }
+
+    @Test
+    fun replaceFileNoFollowWithMetaReplacesTamperedLeavesWithoutFollowingSymlinks() {
+        val root = tempFolder.newFolder("replace_overlay")
+        val rel = "etc/profile"
+        Files.createDirectories(File(root, "etc").toPath())
+        val leaf = File(root, rel)
+        val perms = PosixFilePermissions.fromString("rw-r--r--")
+
+        // chmod 000 regular file is replaced and permissions restored.
+        leaf.writeText("OLD")
+        Files.setPosixFilePermissions(leaf.toPath(), PosixFilePermissions.fromString("---------"))
+        WorkspaceSafeFiles.replaceFileNoFollowWithMeta(root, rel, "NEW".toByteArray(), "/etc/profile", perms)
+        assertEquals("NEW", leaf.readText())
+        assertEquals(perms, Files.getPosixFilePermissions(leaf.toPath()))
+
+        // Symlink leaf is unlinked; external target stays untouched.
+        val outside = tempFolder.newFile("outside_target.txt").apply { writeText("OUTSIDE") }
+        Files.delete(leaf.toPath())
+        Files.createSymbolicLink(leaf.toPath(), outside.toPath())
+        WorkspaceSafeFiles.replaceFileNoFollowWithMeta(root, rel, "HEALED".toByteArray(), "/etc/profile", perms)
+        assertFalse(Files.isSymbolicLink(leaf.toPath()))
+        assertEquals("HEALED", leaf.readText())
+        assertEquals("OUTSIDE", outside.readText())
+
+        // Non-empty directory leaf (containing a symlink) is cleared without touching the target.
+        Files.delete(leaf.toPath())
+        leaf.mkdirs()
+        File(leaf, "nested.txt").writeText("NESTED")
+        Files.createSymbolicLink(File(leaf, "escape").toPath(), outside.toPath())
+        WorkspaceSafeFiles.replaceFileNoFollowWithMeta(root, rel, "FROM-DIR".toByteArray(), "/etc/profile", perms)
+        assertTrue(leaf.isFile)
+        assertEquals("FROM-DIR", leaf.readText())
+        assertEquals("OUTSIDE", outside.readText())
+
+        // Ancestor symlink still fails closed and never writes to the external directory.
+        val outsideDir = tempFolder.newFolder("outside_etc")
+        File(root, "etc").deleteRecursively()
+        Files.createSymbolicLink(File(root, "etc").toPath(), outsideDir.toPath())
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceSafeFiles.replaceFileNoFollowWithMeta(root, rel, "BAD".toByteArray(), "/etc/profile", perms)
+        }
+        assertFalse(Files.exists(File(outsideDir, "profile").toPath(), LinkOption.NOFOLLOW_LINKS))
+
+        // Normal writes keep rejecting an existing symlink leaf.
+        val normalRoot = tempFolder.newFolder("normal_write")
+        Files.createDirectories(File(normalRoot, "etc").toPath())
+        val normalLeaf = File(normalRoot, "etc/profile")
+        Files.createSymbolicLink(normalLeaf.toPath(), outside.toPath())
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+                normalRoot,
+                "etc/profile",
+                "X".toByteArray(),
+                overwrite = true,
+            )
+        }
+        assertEquals("OUTSIDE", outside.readText())
+    }
+
+    @Test
+    fun writeBytesPermissionFailureCleansUpCreatedAndOverwrittenLeaves() {
+        val root = tempFolder.newFolder("write_perm_cleanup")
+        val perms = PosixFilePermissions.fromString("rw-r--r--")
+
+        // CREATE_NEW failure cleans up the new file.
+        assertThrows(IOException::class.java) {
+            WorkspaceSafeFiles.writeBytesNoFollowWithMetaInternal(
+                root = root,
+                relPath = "marker",
+                bytes = "DATA".toByteArray(),
+                overwrite = false,
+                displayPath = "/marker",
+                permissions = perms,
+                setPermissions = { _, _ -> throw IOException("injected permission failure") },
+            )
+        }
+        assertFalse(Files.exists(File(root, "marker").toPath(), LinkOption.NOFOLLOW_LINKS))
+
+        // Verification failure (no-op setter leaves default 0644 instead of 0700) also cleans up.
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceSafeFiles.writeBytesNoFollowWithMetaInternal(
+                root = root,
+                relPath = "verified",
+                bytes = "DATA".toByteArray(),
+                overwrite = false,
+                displayPath = "/verified",
+                permissions = PosixFilePermissions.fromString("rwx------"),
+                setPermissions = { _, _ -> Unit },
+            )
+        }
+        assertFalse(Files.exists(File(root, "verified").toPath(), LinkOption.NOFOLLOW_LINKS))
+
+        // Overwrite failure removes the unvalidated overwritten leaf rather than leaving it.
+        val existing = File(root, "existing").apply { writeText("ORIGINAL") }
+        assertThrows(IOException::class.java) {
+            WorkspaceSafeFiles.writeBytesNoFollowWithMetaInternal(
+                root = root,
+                relPath = "existing",
+                bytes = "NEW".toByteArray(),
+                overwrite = true,
+                displayPath = "/existing",
+                permissions = perms,
+                setPermissions = { _, _ -> throw IOException("injected overwrite permission failure") },
+            )
+        }
+        assertFalse(Files.exists(existing.toPath(), LinkOption.NOFOLLOW_LINKS))
     }
 
     @Test

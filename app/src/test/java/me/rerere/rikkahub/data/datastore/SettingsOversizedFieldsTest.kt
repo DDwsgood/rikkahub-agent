@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -47,6 +48,12 @@ class SettingsOversizedFieldsTest {
 
     private fun dataStore(file: File, scope: CoroutineScope): DataStore<Preferences> =
         PreferenceDataStoreFactory.create(scope = scope) { file }
+
+    /** DataStore releases its active-file registration when the scope job completes, not on cancel(). */
+    private suspend fun CoroutineScope.cancelAndJoin() {
+        cancel()
+        coroutineContext[Job]?.join()
+    }
 
     private class FailingDataStore : DataStore<Preferences> {
         override val data: Flow<Preferences> = flow { throw IOException("disk busy") }
@@ -153,8 +160,8 @@ class SettingsOversizedFieldsTest {
             assertTrue(after.lorebooks.isEmpty())
             assertEquals("kept", after.titlePrompt)
         } finally {
-            dataStoreScope.cancel()
-            storeScope.cancel()
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
         }
 
         val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -181,7 +188,7 @@ class SettingsOversizedFieldsTest {
             val big = Lorebook(name = "big", description = "y".repeat(200_000))
             seedStore.update { it.copy(lorebooks = listOf(big), titlePrompt = "kept", botName = "Saved") }
         } finally {
-            seedScope.cancel()
+            seedScope.cancelAndJoin()
         }
 
         val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

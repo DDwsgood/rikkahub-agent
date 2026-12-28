@@ -39,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,6 +88,7 @@ import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
+import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiChecker
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiFormatDetector
 import me.rerere.rikkahub.ui.components.rikkaui.RikkaUiView
 import me.rerere.rikkahub.ui.components.ui.Favicon
@@ -294,23 +296,98 @@ internal fun MediaCredit(item: MediaCandidate) {
         color = if (license == null) colors.onSurfaceVariant else colors.primary, fontSize = 12.sp)
 }
 
+private data class LegacyImageUi(
+    val model: String? = null,
+    val item: MediaCandidate? = null,
+    val loading: Boolean = false,
+    val canRequest: Boolean = false,
+    val retrying: Boolean = false,
+    val onRequest: () -> Unit = {},
+    val onError: () -> Unit = {},
+)
+
 @Composable
-private fun legacyImage(src: String, query: String, ratio: String, allowNetwork: Boolean): LoadedMedia? {
+private fun rememberLegacyImage(src: String, query: String, ratio: String, allowNetwork: Boolean): LegacyImageUi {
     val context = LocalContext.current
-    var image by remember(src, query, ratio) { mutableStateOf<LoadedMedia?>(null) }
-    var requested by remember(src) { mutableStateOf(false) }
-    val url = publicImageUrl(src)
-    LaunchedEffect(src, query, ratio, allowNetwork, requested) {
-        image = when {
-            url != null -> MediaQueryResolver.load(context, MediaCandidate(url), allowNetwork || requested)
-            src.isBlank() && query.isNotBlank() -> MediaQueryResolver.resolve(context, MediaQuery(query, ratio = ratio), allowNetwork)
-            else -> null
+    val directUrl = remember(src) {
+        if (RikkaUiChecker.isBlockedUrl(src)) null else directImageUrl(src)
+    }
+    var attempt by remember(src, query, ratio) { mutableIntStateOf(0) }
+    var directFailed by remember(src) { mutableStateOf(false) }
+    var queryResult by remember(src, query, ratio) { mutableStateOf<LoadedMedia?>(null) }
+    var queryFinished by remember(src, query, ratio) { mutableStateOf(false) }
+    var queryImageFailed by remember(src, query, ratio, attempt) { mutableStateOf(false) }
+    var loading by remember(src, query, ratio) { mutableStateOf(false) }
+    val canNetwork = allowNetwork || attempt > 0
+    val shouldResolveQuery = directUrl == null || directFailed
+    LaunchedEffect(src, query, ratio, allowNetwork, attempt, directFailed) {
+        if (!shouldResolveQuery) {
+            queryResult = null
+            queryFinished = false
+            loading = false
+            return@LaunchedEffect
+        }
+        if (query.isBlank()) {
+            queryResult = null
+            queryFinished = true
+            loading = false
+            return@LaunchedEffect
+        }
+        loading = true
+        queryFinished = false
+        queryImageFailed = false
+        queryResult = null
+        val result = MediaQueryResolver.resolve(context, MediaQuery(query, ratio = ratio), canNetwork)
+        queryResult = result
+        loading = false
+        queryFinished = true
+    }
+    val directModel = directUrl?.takeIf { !directFailed }
+    val queryModel = queryResult
+        ?.takeUnless { queryImageFailed }
+        ?.let { it.localUri.ifBlank { publicImageUrl(it.item.url).orEmpty() } }
+        ?.takeIf { it.isNotBlank() }
+    val model = directModel ?: queryModel
+    val item = if (directModel == null) queryResult?.item else null
+    val canRequest = model == null && !loading && (directUrl != null || query.isNotBlank())
+    val retrying = attempt > 0 || (directFailed && query.isBlank()) ||
+        (allowNetwork && queryFinished && query.isNotBlank())
+    return LegacyImageUi(
+        model = model,
+        item = item,
+        loading = loading,
+        canRequest = canRequest,
+        retrying = retrying,
+        onRequest = {
+            if (directFailed && query.isBlank()) directFailed = false
+            attempt++
+        },
+        onError = {
+            if (directModel != null) directFailed = true else if (queryModel != null) queryImageFailed = true
+        },
+    )
+}
+
+@Composable
+private fun LegacyImagePlaceholder(
+    loading: Boolean,
+    canRequest: Boolean,
+    retrying: Boolean,
+    onRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        when {
+            loading -> Text(
+                text = stringResource(R.string.artifact_viewer_loading),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            canRequest -> TextButton(onClick = onRequest) {
+                Text(stringResource(if (retrying) R.string.rikka_ui_quiz_retry else R.string.rikka_ui_load_image))
+            }
         }
     }
-    if (url != null && !allowNetwork && image == null && !requested) {
-        TextButton(onClick = { requested = true }) { Text(stringResource(R.string.rikka_ui_load_image)) }
-    }
-    return image
 }
 
 @Composable
@@ -322,11 +399,10 @@ private fun GlassMediaCard(
 ) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val context = LocalContext.current
-    val image = legacyImage(card.img, card.query, card.ratio, allowNetwork)
-    val resolvedImg = image?.localUri.orEmpty()
-    var imageFailed by remember(resolvedImg) { mutableStateOf(false) }
-    val aspectRatio = mediaRatio(card.ratio.trim()) ?: image?.item?.aspect?.coerceIn(.5f, 2f) ?: 4f / 3f
-    val hasImage = resolvedImg.isNotEmpty() && !imageFailed
+    val image = rememberLegacyImage(card.img, card.query, card.ratio, allowNetwork)
+    val resolvedImg = image.model.orEmpty()
+    val aspectRatio = mediaRatio(card.ratio.trim()) ?: image.item?.aspect?.coerceIn(.5f, 2f) ?: 4f / 3f
+    val hasImage = resolvedImg.isNotEmpty()
     val isPortrait = aspectRatio < 0.9f
     val isHeroBanner = hasImage && !isPortrait && aspectRatio >= 1.5f
     val showFooterSource = card.source.isNotEmpty() &&
@@ -350,6 +426,24 @@ private fun GlassMediaCard(
         modifier = containerModifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (!hasImage && (image.loading || image.canRequest)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(aspectRatio.coerceAtLeast(1.2f))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(glassSubSurfaceColor(dark))
+                    .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
+            ) {
+                LegacyImagePlaceholder(
+                    loading = image.loading,
+                    canRequest = image.canRequest,
+                    retrying = image.retrying,
+                    onRequest = image.onRequest,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
         if (isHeroBanner) {
             // Wide 16:9 hero banner on top
             Box(
@@ -364,7 +458,7 @@ private fun GlassMediaCard(
                     contentDescription = card.title.takeIf { it.isNotEmpty() },
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
-                    onError = { imageFailed = true },
+                    onError = image.onError,
                 )
             }
             MediaCardTextColumn(
@@ -400,9 +494,7 @@ private fun GlassMediaCard(
                                     },
                                 contentScale = ContentScale.Fit,
                                 onState = { state ->
-                                    if (state is AsyncImagePainter.State.Error) {
-                                        imageFailed = true
-                                    }
+                                    if (state is AsyncImagePainter.State.Error) image.onError()
                                 },
                             )
                         }
@@ -441,9 +533,7 @@ private fun GlassMediaCard(
                                         },
                                     contentScale = ContentScale.Fit,
                                     onState = { state ->
-                                        if (state is AsyncImagePainter.State.Error) {
-                                            imageFailed = true
-                                        }
+                                        if (state is AsyncImagePainter.State.Error) image.onError()
                                     },
                                 )
                             }
@@ -461,7 +551,7 @@ private fun GlassMediaCard(
                 }
             }
         }
-        image?.item?.let { MediaCredit(it) }
+        image.item?.let { MediaCredit(it) }
     }
 }
 
@@ -535,56 +625,62 @@ private fun GlassGallery(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(photos) { photo ->
-            val image = legacyImage(photo.src, photo.query, "4:3", allowNetwork)
-            val resolvedSrc = image?.localUri.orEmpty()
-            var failed by remember(resolvedSrc) { mutableStateOf(false) }
-
-            if (resolvedSrc.isNotEmpty() && !failed) {
-                Column(
+            val image = rememberLegacyImage(photo.src, photo.query, "4:3", allowNetwork)
+            val resolvedSrc = image.model.orEmpty()
+            Column(
+                modifier = Modifier
+                    .width(210.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(glassSurfaceColor(dark))
+                    .border(1.dp, glassBorderColor(dark), RoundedCornerShape(14.dp)),
+            ) {
+                Box(
                     modifier = Modifier
-                        .width(210.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(glassSurfaceColor(dark))
-                        .border(1.dp, glassBorderColor(dark), RoundedCornerShape(14.dp)),
+                        .fillMaxWidth()
+                        .aspectRatio(4f / 3f)
+                        .background(glassSubSurfaceColor(dark)),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(4f / 3f)
-                            .background(glassSubSurfaceColor(dark)),
-                    ) {
+                    if (resolvedSrc.isNotEmpty()) {
                         ZoomableAsyncImage(
                             model = resolvedSrc,
                             contentDescription = photo.caption.takeIf { it.isNotEmpty() },
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Fit,
-                            onError = { failed = true },
+                            onError = image.onError,
+                        )
+                    } else {
+                        LegacyImagePlaceholder(
+                            loading = image.loading,
+                            canRequest = image.canRequest,
+                            retrying = image.retrying,
+                            onRequest = image.onRequest,
+                            modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    image?.item?.let { MediaCredit(it) }
-                    if (photo.caption.isNotEmpty() || photo.source.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            if (photo.caption.isNotEmpty()) {
-                                Text(
-                                    text = photo.caption,
-                                    fontSize = 12.5.sp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (photo.source.isNotEmpty()) {
-                                Text(
-                                    text = photo.source,
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                }
+                image.item?.let { MediaCredit(it) }
+                if (photo.caption.isNotEmpty() || photo.source.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (photo.caption.isNotEmpty()) {
+                            Text(
+                                text = photo.caption,
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (photo.source.isNotEmpty()) {
+                            Text(
+                                text = photo.source,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }

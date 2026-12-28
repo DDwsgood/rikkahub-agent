@@ -90,9 +90,10 @@ internal class RikkaUiSurface(
         for ((name, seconds) in clocks) {
             val time = now.toLocalTime().withSecond(0).withNano(0).toString()
             val formatted = if (seconds) "$time:${now.second.toString().padStart(2, '0')}" else time
+            // clockValues is snapshot state: readers of that clock recompose without bumping
+            // surface.version (which would rebuild expansion/plots on every tick).
             clockValues[name] = snapshot + ("time" to formatted)
         }
-        version.intValue++
     }
     var primaryPersistKey: String? = null
         private set
@@ -355,9 +356,10 @@ internal class RikkaUiSurface(
                                 val artId = evalAttr(node.attrs.firstOrNull { it.name == "artifact" }?.value, rootScope)?.toString()?.trim().orEmpty()
                                 val into = evalAttr(node.attrs.firstOrNull { it.name == "into" }?.value, rootScope)?.toString()?.trim().orEmpty()
                                 if (node.attrs.any { it.name == "source" }) {
-                                    fun fixed(key: String) = (node.attrs.firstOrNull { it.name == key }?.value as? RikkaAttrValue.Static)?.value
+                                    fun fixed(key: String) = (node.attrs.firstOrNull { it.name == key }?.value as? RikkaAttrValue.Static)
+                                        ?.value?.toString()?.trim()
                                     if (fixed("source") == "clock" && fixed("into") == into && into.isNotBlank() &&
-                                        artId.isEmpty() && nextClocks.size < 8
+                                        artId.isEmpty() && nextClocks.size < 8 && into !in nextClocks
                                     ) nextClocks[into] = fixed("refresh") == "second"
                                     continue
                                 }

@@ -3980,6 +3980,7 @@ class ChatService(
             val channelAddendum = session.activeTurnAddendum?.takeIf { it.isNotBlank() }
                 ?: me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.get(conversationId)
             val supportsRikkaUi = !baseInvocationCtx.isHeadless && channelAddendum.isNullOrBlank() && !isSetupSession
+            val hasMediaSearchTool = webSearchTools.any { it.name == "search_media" }
 
             val overrideStableSystemPrompt: String? = when {
                 isMemoryCurationSession -> me.rerere.rikkahub.data.bot.MemoryCurationPrompts.SYSTEM_PROMPT
@@ -3998,6 +3999,7 @@ class ChatService(
                     customSoulPrompt = settings.botSoulPrompt,
                     includeRikkaUi = supportsRikkaUi,
                     webSearchEnabled = assistant.enableWebSearch,
+                    hasMediaSearchTool = hasMediaSearchTool,
                 )
                 supportsRikkaUi -> {
                     // Place IntelligentUi prompt in the stable prefix (matching Main Bot's KV-Cache layout)
@@ -4009,7 +4011,10 @@ class ChatService(
                     }
                     listOf(
                         basePrompt,
-                        me.rerere.rikkahub.data.ai.IntelligentUi.buildPrompt(webSearchEnabled = assistant.enableWebSearch).trimEnd(),
+                        me.rerere.rikkahub.data.ai.IntelligentUi.buildPrompt(
+                            webSearchEnabled = assistant.enableWebSearch,
+                            hasMediaSearchTool = hasMediaSearchTool,
+                        ).trimEnd(),
                     ).filter { it.isNotBlank() }.joinToString("\n\n")
                 }
                 else -> null

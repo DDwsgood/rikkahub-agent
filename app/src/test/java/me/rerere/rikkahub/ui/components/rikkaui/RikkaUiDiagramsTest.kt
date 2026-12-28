@@ -115,5 +115,23 @@ class RikkaUiDiagramsTest {
         assertTrue(staticMediaRequest(node("""<image src="https://example.org/photo.jpg" alt={title}/>""")))
         assertFalse(staticMediaRequest(node("""<image src="https://example.org/{now.time}"/>""")))
         assertFalse(staticMediaRequest(node("""<SearchImage query={input}/>""")))
+        assertFalse(staticMediaRequest(node("""<Media ref={now.ref}/>""")))
+    }
+
+    @Test
+    fun `clock declarations trim names and reject duplicate or excessive clocks`() {
+        val source = """<query source="clock" into=" now " refresh="second"/><text>{now.time}</text>"""
+        val surface = RikkaUiSurface()
+        surface.update(RikkaUiParser.parse(source))
+        surface.refreshClocks(ZonedDateTime.parse("2026-12-28T07:03:00+08:00[Asia/Shanghai]"))
+        assertEquals("07:03:00", (surface.get("now") as Map<*, *>)["time"])
+        assertTrue(RikkaUiChecker.check(source).ok)
+
+        val duplicate = """<query source="clock" into="now"/><query source="clock" into="now"/><text>{now.time}</text>"""
+        assertTrue(RikkaUiChecker.check(duplicate).issues.any { it.code == "duplicate-name" })
+
+        val tooMany = (1..9).joinToString("") { """<query source="clock" into="c$it"/>""" } + "<text>{c1.time}</text>"
+        assertFalse(RikkaUiChecker.check(tooMany).ok)
+        assertFalse(RikkaUiChecker.check("""<query source="clock" into="bad name"/><text>x</text>""").ok)
     }
 }

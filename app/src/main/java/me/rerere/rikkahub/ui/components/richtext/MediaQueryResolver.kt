@@ -26,6 +26,7 @@ internal object MediaQueryResolver {
     private const val WIKIDATA = "https://www.wikidata.org/w/api.php"
     private const val USER_AGENT = "RikkaHub/2.6 (Android; https://github.com/DDwsgood/rikkahub-agent)"
     private const val MAX_IMAGE = 6L * 1024 * 1024
+    private const val MAX_QUERY_CACHE = 512L * 1024
     private val client by lazy {
         OkHttpClient().withEgressGuard().newBuilder()
             .followSslRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
@@ -36,11 +37,22 @@ internal object MediaQueryResolver {
     private fun lock(key: String) = locks[key.hashCode() and 31]
     private val json = Json { ignoreUnknownKeys = true }
 
+    private data class ImageDimensions(val width: Int, val height: Int, val rotation: Int)
+
     private suspend fun bytes(url: String, limit: Long, image: Boolean): ByteArray? = permits.withPermit {
         val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful || response.body.contentLength() > limit) return@use null
-            if (image && response.body.contentType()?.type != "image") return@use null
+            if (image) {
+                // Some CDNs omit Content-Type or serve image bytes as application/octet-stream.
+                // Reject clearly non-image responses (HTML/JSON) and rely on magic/decode checks.
+                val contentType = response.body.contentType()
+                if (contentType != null) {
+                    val type = contentType.type.lowercase()
+                    val subtype = contentType.subtype.lowercase()
+                    if (type != "image" && subtype != "octet-stream") return@use null
+                }
+            }
             val source = response.body.source()
             if (source.request(limit + 1)) null else source.readByteArray()
         }
@@ -147,22 +159,50 @@ internal object MediaQueryResolver {
         return rankMedia(primary + others.filter { matchesMediaCategory(category, it.title) }, q.ratio)
     }
 
-    /** Bounded cache of *positive* results only. Failed lookups and temporary service errors never stick. */
-    private fun folder(context: Context) = File(context.cacheDir, "rikka_media_v3").apply { mkdirs() }
+    private fun folder(context: Context): File = File(context.cacheDir, "rikka_media_v3").apply { mkdirs() }
 
-    private fun write(file: File, data: ByteArray) {
-        val tmp = File.createTempFile("media", ".tmp", file.parentFile)
-        try {
-            tmp.writeBytes(data)
-            check(tmp.renameTo(file))
-        } finally {
-            tmp.delete()
+    internal fun readCacheFile(file: File, maxBytes: Long = MAX_IMAGE): ByteArray? {
+        return try {
+            if (!file.isFile) return null
+            val length = file.length()
+            if (length <= 0L || length > maxBytes) return null
+            file.readBytes().takeIf { it.isNotEmpty() && it.size.toLong() <= maxBytes }
+        } catch (_: Exception) {
+            null
         }
-        val files = file.parentFile?.listFiles()?.filterNot { it.name.endsWith(".tmp") }?.sortedByDescending { it.lastModified() } ?: return
+    }
+
+    private fun pruneCache(file: File) {
+        val files = runCatching {
+            file.parentFile?.listFiles()
+                ?.filterNot { it.name.endsWith(".tmp") }
+                ?.sortedByDescending { it.lastModified() }
+        }.getOrNull() ?: return
         var size = 0L
         files.forEachIndexed { i, f ->
             size += f.length()
-            if (i >= 256 || size > 64L * 1024 * 1024) f.delete()
+            if (i >= 256 || size > 64L * 1024 * 1024) runCatching { f.delete() }
+        }
+    }
+
+    /** Best-effort atomic cache write. Returns false instead of throwing on read-only/full storage. */
+    internal fun writeCacheFile(file: File, data: ByteArray): Boolean {
+        val parent = file.parentFile ?: return false
+        var tmp: File? = null
+        return try {
+            if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) return false
+            tmp = File.createTempFile("media", ".tmp", parent)
+            tmp.writeBytes(data)
+            var renamed = tmp.renameTo(file)
+            if (!renamed && file.exists() && file.delete()) {
+                renamed = tmp.renameTo(file)
+            }
+            if (renamed) pruneCache(file)
+            renamed
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { tmp?.delete() }
         }
     }
 
@@ -172,14 +212,36 @@ internal object MediaQueryResolver {
         val key = RikkaUiDataBridge.storageKey("query", q.key)
         lock(key).withLock {
             val cache = context?.let { File(folder(it), "$key.json") }
-            if (!alternatives && cache != null && cache.isFile && (!allowNetwork || System.currentTimeMillis() - cache.lastModified() < 86_400_000)) {
-                runCatching { json.decodeFromString<List<MediaCandidate>>(cache.readText()) }.getOrNull()?.let { return@withLock it }
+            if (!alternatives && cache != null && cache.isFile &&
+                (!allowNetwork || System.currentTimeMillis() - cache.lastModified() < 86_400_000)
+            ) {
+                runCatching {
+                    if (cache.length() !in 1..MAX_QUERY_CACHE) null else cache.readText()
+                }.getOrNull()?.let { raw ->
+                    runCatching { json.decodeFromString<List<MediaCandidate>>(raw) }.getOrNull()
+                }?.let { return@withLock it }
             }
             if (!allowNetwork) return@withLock emptyList()
             val items = withTimeoutOrNull(10_000) { discover(q.qualified(), alternatives) }.orEmpty()
-            if (cache != null && items.isNotEmpty()) runCatching { write(cache, json.encodeToString(items).encodeToByteArray()) }
+            // Alternatives are only a retry hint; never overwrite the primary query cache.
+            if (!alternatives && cache != null && items.isNotEmpty()) {
+                writeCacheFile(cache, json.encodeToString(items).encodeToByteArray())
+            }
             items
         }
+    }
+
+    private fun inspectImage(data: ByteArray): ImageDimensions? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w < 32 || h < 32 || w.toLong() * h > 40_000_000L) return null
+        val check = BitmapFactory.Options().apply { inSampleSize = (maxOf(w, h) / 128).coerceAtLeast(1) }
+        val preview = BitmapFactory.decodeByteArray(data, 0, data.size, check) ?: return null
+        preview.recycle()
+        val rotation = runCatching { data.inputStream().use { ExifInterface(it).rotationDegrees } }.getOrDefault(0)
+        return ImageDimensions(w, h, rotation)
     }
 
     /** Download once, bound both bytes and pixels, then give Coil only the local file. */
@@ -188,30 +250,42 @@ internal object MediaQueryResolver {
         lock(url).withLock { imagePermits.withPermit {
             try {
                 val file = context?.let { File(folder(it), RikkaUiDataBridge.storageKey("image", url)) }
-                val cached = file?.isFile == true
-                val data = when {
-                    cached -> file.readBytes()
-                    allowNetwork -> bytes(url, MAX_IMAGE, true)
-                    else -> null
-                } ?: return@withPermit null
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
-                val w = bounds.outWidth
-                val h = bounds.outHeight
-                if (w < 32 || h < 32 || w.toLong() * h > 40_000_000L) {
-                    file?.delete()
-                    return@withPermit null
+                var data: ByteArray? = null
+                var dimensions: ImageDimensions? = null
+                if (file?.isFile == true) {
+                    val cached = readCacheFile(file)
+                    if (cached == null) {
+                        runCatching { file.delete() }
+                    } else {
+                        val info = runCatching { inspectImage(cached) }.getOrNull()
+                        if (info == null) {
+                            // Drop corrupt/stale cache so a later retry can recover.
+                            runCatching { file.delete() }
+                        } else {
+                            data = cached
+                            dimensions = info
+                        }
+                    }
                 }
-                if (!cached) {
-                    val check = BitmapFactory.Options().apply { inSampleSize = (maxOf(w, h) / 128).coerceAtLeast(1) }
-                    val preview = BitmapFactory.decodeByteArray(data, 0, data.size, check) ?: return@withPermit null
-                    preview.recycle()
-                    if (file != null) write(file, data)
+                var localUri = if (data != null) file?.absolutePath.orEmpty() else ""
+                if (data == null) {
+                    if (!allowNetwork) return@withPermit null
+                    val downloaded = bytes(url, MAX_IMAGE, true) ?: return@withPermit null
+                    val info = runCatching { inspectImage(downloaded) }.getOrNull() ?: return@withPermit null
+                    data = downloaded
+                    dimensions = info
+                    if (file != null && writeCacheFile(file, downloaded)) {
+                        localUri = file.absolutePath
+                    }
                 }
-                val rotation = runCatching { data.inputStream().use { ExifInterface(it).rotationDegrees } }.getOrDefault(0)
-                val oriented = if (rotation == 90 || rotation == 270) candidate.copy(width = h, height = w)
-                    else candidate.copy(width = w, height = h)
-                LoadedMedia(oriented, file?.absolutePath.orEmpty())
+                val info = dimensions ?: return@withPermit null
+                val oriented = if (info.rotation == 90 || info.rotation == 270) {
+                    candidate.copy(width = info.height, height = info.width)
+                } else {
+                    candidate.copy(width = info.width, height = info.height)
+                }
+                // A cache write failure must not turn a validated image into an unreadable result.
+                LoadedMedia(oriented, localUri)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -236,7 +310,11 @@ internal object MediaQueryResolver {
         // Reopening the same message (including its pinned copy) reuses the selected file.
         val key = owner?.let { RikkaUiDataBridge.storageKey("selection:$it", q.key) }
         val selected = if (key == null) null else withContext(Dispatchers.IO) {
-            runCatching { json.decodeFromString<MediaCandidate>(File(folder(context), "$key.json").readText()) }.getOrNull()
+            runCatching {
+                val file = File(folder(context), "$key.json")
+                if (file.length() !in 1..MAX_QUERY_CACHE) return@runCatching null
+                json.decodeFromString<MediaCandidate>(file.readText())
+            }.getOrNull()
         }
         if (selected != null && selected.url !in rejected) {
             onCandidate(selected)
@@ -251,7 +329,7 @@ internal object MediaQueryResolver {
                 onCandidate(item)
                 val image = load(context, item, allowNetwork) ?: continue
                 if (key != null) withContext(Dispatchers.IO) {
-                    runCatching { write(File(folder(context), "$key.json"), json.encodeToString(image.item).encodeToByteArray()) }
+                    writeCacheFile(File(folder(context), "$key.json"), json.encodeToString(image.item).encodeToByteArray())
                 }
                 return image
             }

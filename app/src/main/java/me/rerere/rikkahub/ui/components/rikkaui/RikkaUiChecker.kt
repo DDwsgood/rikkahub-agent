@@ -97,6 +97,7 @@ internal object RikkaUiChecker {
         val stateStaticVals = linkedMapOf<String, Any>()
         val deriveDecls = linkedMapOf<String, Pair<RikkaExpr, Int>>()
         val templates = linkedSetOf<String>()
+        val clockDecls = linkedMapOf<String, Int>()
 
         fun collectDecls(nodes: List<RikkaNode>) {
             for (node in nodes) {
@@ -122,12 +123,24 @@ internal object RikkaUiChecker {
                                     }
                                 }
                                 "query" -> if (node.attrs.any { it.name == "source" }) {
-                                    fun fixed(key: String) = (effectivePropAttr(node, key) as? RikkaAttrValue.Static)?.value
-                                    if (fixed("source") != "clock" || fixed("into")?.toString().isNullOrBlank() ||
+                                    fun fixed(key: String) = (effectivePropAttr(node, key) as? RikkaAttrValue.Static)
+                                        ?.value?.toString()?.trim()
+                                    val into = fixed("into")
+                                    if (fixed("source") != "clock" || into.isNullOrBlank() ||
+                                        !Regex("""^[\p{L}_$][\p{L}\p{N}_$]*$""").matches(into) ||
                                         node.attrs.any { it.name == "artifact" } ||
                                         (node.attrs.any { it.name == "refresh" } && fixed("refresh") !in setOf("minute", "second"))
                                     ) add("bad-expression", DiagnosticSeverity.ERROR,
                                         "Use <query source=\"clock\" into=\"now\" refresh=\"minute\" /> or refresh=\"second\"", node.pos)
+                                    else if (into in clockDecls) {
+                                        add("duplicate-name", DiagnosticSeverity.WARNING,
+                                            "Clock \"$into\" is declared twice", node.pos)
+                                    } else if (clockDecls.size >= 8) {
+                                        add("bad-expression", DiagnosticSeverity.ERROR,
+                                            "At most 8 clocks are supported per rikka-ui surface", node.pos)
+                                    } else {
+                                        clockDecls[into] = node.pos
+                                    }
                                 }
                                 "derive" -> node.attrs.forEach { a ->
                                     val v = a.value

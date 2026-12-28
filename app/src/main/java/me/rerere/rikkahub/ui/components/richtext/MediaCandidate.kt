@@ -10,6 +10,98 @@ import kotlin.math.min
 
 internal val mediaKinds = setOf("auto", "landmark", "plant", "person", "animal", "photo", "product", "book", "poster", "film", "scene")
 
+private val qualifierPriority = listOf("plant", "poster", "film", "book", "landmark", "animal", "person", "product", "scene", "photo")
+
+private fun Char.isCjk(): Boolean =
+    this in '\u3040'..'\u30ff' || this in '\u3400'..'\u4dbf' || this in '\u4e00'..'\u9fff'
+
+private fun String.hasCjk(): Boolean = any { it.isCjk() }
+
+/** Recognized legacy qualifier tokens. Keep these anchored so ordinary titles containing 植物园 etc. stay intact. */
+private val chineseQualifierRules = listOf(
+    "plant" to Regex("""^(?:蔷薇|薔薇|月季|玫瑰|植物|花卉)(?:属|屬|品种|品種|科|类|類|栽培种|栽培種)?$"""),
+    "poster" to Regex("""^(?:电影海报|電影海報|海报|海報)$"""),
+    "film" to Regex("""^(?:电影|電影|影片)$"""),
+    "book" to Regex("""^(?:图书|圖書|书封|書封|书籍|書籍|图书封面|書籍封面|封面)$"""),
+    "landmark" to Regex("""^(?:地标|地標|建筑|建築|地标建筑|地標建築)$"""),
+    "animal" to Regex("""^(?:动物|動物)$"""),
+    "person" to Regex("""^(?:人物|肖像)$"""),
+    "product" to Regex("""^(?:产品|產品|商品)$"""),
+    "scene" to Regex("""^(?:风景|風景|场景|場景)$"""),
+    "photo" to Regex("""^(?:照片|摄影|攝影)$"""),
+)
+
+private val englishQualifierTokens = mapOf(
+    "landmark" to "landmark", "building" to "landmark", "architecture" to "landmark",
+    "monument" to "landmark", "tower" to "landmark",
+    "film" to "film", "movie" to "film",
+    "book" to "book",
+    "poster" to "poster",
+    "plant" to "plant", "rose" to "plant", "flora" to "plant",
+    "animal" to "animal", "wildlife" to "animal",
+    "person" to "person", "portrait" to "person",
+    "product" to "product", "brand" to "product",
+    "photo" to "photo", "photograph" to "photo",
+    "scene" to "scene", "landscape" to "scene",
+)
+
+private fun chineseQualifierKind(token: String): String? =
+    chineseQualifierRules.firstOrNull { (_, regex) -> regex.matches(token) }?.first
+
+private fun englishQualifierKind(token: String): String? {
+    // Only lowercase English tokens are treated as legacy qualifiers ("The Book" keeps its title).
+    if (token.any { it in 'A'..'Z' } || token.none { it in 'a'..'z' }) return null
+    return englishQualifierTokens[token]
+}
+
+private fun inferKindFromText(text: String): String? {
+    if (text.isBlank()) return null
+    return when {
+        Regex("""蔷薇|薔薇|月季|玫瑰|植物|花卉|(?i)\b(?:plant|cultivar|rose|botanical)\b""").containsMatchIn(text) -> "plant"
+        Regex("""电影海报|電影海報|海报|海報|(?i)\b(?:film|movie)\s+poster\b""").containsMatchIn(text) -> "poster"
+        Regex("""电影|電影|影片|(?i)\bfilm\b|\bmovie\b""").containsMatchIn(text) -> "film"
+        Regex("""图书|圖書|书封|書封|书籍|書籍|图书封面|書籍封面|封面|(?i)\bbook\s+cover\b|\bbook\b""").containsMatchIn(text) -> "book"
+        Regex("""地标|地標|建筑|建築|(?i)\blandmark\b|\bbuilding\b|\barchitecture\b""").containsMatchIn(text) -> "landmark"
+        Regex("""动物|動物|(?i)\banimal\b|\bwildlife\b""").containsMatchIn(text) -> "animal"
+        Regex("""人物|肖像|(?i)\bperson\b|\bportrait\b""").containsMatchIn(text) -> "person"
+        Regex("""产品|產品|商品|(?i)\bproduct\b|\bbrand\b""").containsMatchIn(text) -> "product"
+        Regex("""风景|風景|场景|場景|(?i)\bscene\b|\blandscape\b""").containsMatchIn(text) -> "scene"
+        Regex("""照片|摄影|攝影|(?i)\bphoto\b|\bphotograph\b""").containsMatchIn(text) -> "photo"
+        else -> null
+    }
+}
+
+/**
+ * Legacy queries append qualifiers to the exact title after a space. Never blindly treat the
+ * first whitespace token as the title: Chinese titles can be multi-word ("纽约 时代广场 地标")
+ * and Latin titles can be followed by a Chinese qualifier ("Eiffel Tower 地标").
+ * Only tokens that are actually known qualifier words are stripped from the title.
+ */
+private fun splitLegacyTitle(tokens: List<String>, inferredKind: String): Pair<List<String>, List<String>> {
+    if (tokens.size <= 1) return tokens to emptyList()
+    if (tokens.none { it.hasCjk() }) {
+        if (inferredKind in setOf("film", "poster")) {
+            val year = tokens.drop(1).lastOrNull { Regex("""^(?:18|19|20)\d{2}$""").matches(it) }
+            if (year != null) return (tokens - year) to listOf(year)
+        }
+        return tokens to emptyList()
+    }
+    val first = tokens.first()
+    val rest = tokens.drop(1)
+    // A short CJK prefix such as 纽约/北京 belongs to the multi-word title itself.
+    if (first.hasCjk() && first.count { it.isCjk() } <= 2 && rest.all { it.hasCjk() }) {
+        return tokens to emptyList()
+    }
+    val strongCue = rest.any { token ->
+        token.any { it.isDigit() } ||
+            token.contains('·') || token.contains('/') || token.contains('(') || token.contains('（') ||
+            Regex("""属|屬|科|种|種|品种|品種""").containsMatchIn(token) ||
+            (!token.hasCjk() && token.any { it.isLetter() })
+    }
+    val weakCue = rest.size == 1 && rest[0].hasCjk() && rest[0].count { it.isCjk() } <= 2
+    return if (strongCue || weakCue) listOf(first) to rest else tokens to emptyList()
+}
+
 internal data class MediaQuery(
     val query: String,
     val kind: String = "auto",
@@ -31,23 +123,44 @@ internal data class MediaQuery(
     val key get() = listOf(query, kind, context, ratio, entity, canonical, lang)
         .joinToString("") { "${it.length}:$it" }
 
-    /** Legacy queries often append Chinese qualifiers to the exact title after a space. */
     fun qualified(): MediaQuery {
         if (canonical.isNotBlank() || entity.isNotBlank()) return this
-        val title = query.substringBefore(' ').trim()
-        val suffix = if (title.any { it in '\u4e00'..'\u9fff' }) query.substringAfter(' ', "").trim() else ""
-        val hints = "$context $suffix".trim()
-        if (hints.isEmpty()) return this
-        val inferred = when {
-            Regex("蔷薇|薔薇|月季|玫瑰|植物").containsMatchIn(hints) -> "plant"
-            Regex("电影海报|電影海報").containsMatchIn(hints) -> "poster"
-            Regex("电影|電影").containsMatchIn(hints) -> "film"
-            Regex("图书|圖書|书封|書封|书籍|書籍").containsMatchIn(hints) -> "book"
-            Regex("地标|地標|建筑|建築").containsMatchIn(hints) -> "landmark"
-            else -> return this
+        val tokens = query.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val tokenKinds = arrayOfNulls<String>(tokens.size)
+        var i = 0
+        while (i < tokens.size) {
+            val lower = tokens[i].lowercase()
+            val next = tokens.getOrNull(i + 1)?.lowercase()
+            if (lower == "book" && next == "cover" && i + 1 == tokens.lastIndex) {
+                tokenKinds[i] = "book"; tokenKinds[i + 1] = "book"; i += 2; continue
+            }
+            if ((lower == "film" || lower == "movie") && next == "poster" && i + 1 == tokens.lastIndex) {
+                tokenKinds[i] = "poster"; tokenKinds[i + 1] = "poster"; i += 2; continue
+            }
+            tokenKinds[i] = chineseQualifierKind(tokens[i]) ?:
+                if (i == tokens.lastIndex) englishQualifierKind(tokens[i]) else null
+            i++
         }
+        val matchedKinds = tokenKinds.filterNotNull().distinct()
+        val suffixTokens = tokens.filterIndexed { idx, _ -> tokenKinds[idx] != null }
+        val titleTokens = tokens.filterIndexed { idx, _ -> tokenKinds[idx] == null }
+        val contextKind = inferKindFromText(context)
+        if (suffixTokens.isEmpty()) {
+            if (contextKind == null) return this
+            if (kind != "auto" && kind != contextKind) return this
+            return copy(kind = contextKind)
+        }
+        if (titleTokens.isEmpty()) return this
+        val inferred = qualifierPriority.firstOrNull { it in matchedKinds } ?: contextKind ?: return this
         if (kind != "auto" && kind != inferred) return this
-        return copy(kind = inferred, canonical = if (suffix.isEmpty()) query else title, context = hints)
+        val (title, extraContext) = splitLegacyTitle(titleTokens, inferred)
+        val suffix = (extraContext + suffixTokens).joinToString(" ").trim()
+        val hints = listOf(context.trim(), suffix).filter { it.isNotEmpty() }.joinToString(" ").trim()
+        return copy(
+            kind = inferred,
+            canonical = title.joinToString(" ").trim(),
+            context = hints,
+        )
     }
 }
 
@@ -60,12 +173,24 @@ internal fun mediaRatio(value: String?): Float? = when (value) {
     else -> null
 }
 
-internal fun publicImageUrl(value: String?): String? {
-    val url = value?.takeIf { it.length <= 4096 }?.toHttpUrlOrNull() ?: return null
-    if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty() ||
-        url.host.trimEnd('.').let { it == "localhost" || it.endsWith(".localhost") } || hostIsBlockedLiteral(url.host)) return null
+private fun safeImageUrl(value: String?, requireHttps: Boolean): String? {
+    val url = value?.trim()?.takeIf { it.length <= 4096 }?.toHttpUrlOrNull() ?: return null
+    if (requireHttps && !url.isHttps) return null
+    if (url.username.isNotEmpty() || url.password.isNotEmpty() ||
+        url.host.trimEnd('.').let { it.equals("localhost", true) || it.endsWith(".localhost", true) } ||
+        hostIsBlockedLiteral(url.host)
+    ) return null
     return url.toString()
 }
+
+/** Strict URL policy for tool-discovered public media: HTTPS only, no private/literal targets. */
+internal fun publicImageUrl(value: String?): String? = safeImageUrl(value, requireHttps = true)
+
+/**
+ * Direct display URLs may use HTTP legacy content, but still reject userinfo, localhost and
+ * private IP literals. Network fetches additionally pass through the egress-guarded client.
+ */
+internal fun directImageUrl(value: String?): String? = safeImageUrl(value, requireHttps = false)
 
 @Serializable
 internal data class MediaCandidate(
@@ -163,26 +288,129 @@ internal fun parseCommons(response: JsonObject, entity: String = ""): List<Media
     }
 
 internal fun matchesEntity(kind: String, description: String): Boolean {
-    if (description.contains("disambiguation", true)) return false
+    val normalized = description.trim().lowercase()
+    if (normalized.contains("disambiguation", true)) return false
+    if (kind in setOf("auto", "photo", "scene", "book") || kind !in mediaKinds) return true
+    // Reject paintings, replicas and other works when looking for a concrete entity. Person
+    // descriptions legitimately mention film/novel occupations, so skip this exclusion for people.
+    if (kind != "person" && kind != "film" && kind != "poster") {
+        val work = Regex("""\b(?:painting|drawing|illustration|book|novel|film|movie|song|album|essay|replica|sculpture|artwork)\b""")
+        val filmCamera = kind == "product" && Regex("""\bfilm camera\b""").containsMatchIn(normalized)
+        if (!filmCamera && work.containsMatchIn(normalized)) return false
+    }
     val pattern = when (kind) {
-        "plant" -> "plant|cultivar|rose|botanical|species of (tree|flower)"
-        "animal" -> "species|breed|animal"
-        "landmark" -> "tower|landmark|monument|building|palace|temple|bridge|museum|mountain|park|castle|structure|cathedral|statue|site"
-        "film", "poster" -> "film|movie"
-        "product" -> "product|smartphone|computer|device|model|camera|vehicle|car"
-        "person" -> "actor|artist|writer|author|singer|player|politician|scientist|physicist|engineer|director|musician"
+        "plant" -> """\b(?:plant|cultivar|cultivated|rose|rosa|botanical|species|genus|flowering|shrub|tree|herb|flora|taxon)\b"""
+        "animal" -> """\b(?:species|genus|taxon|breed|animal|bird|fish|mammal|reptile|insect|amphibian|creature|wildlife|invertebrate|mollusc|arachnid)\b"""
+        "landmark" -> """\b(?:tower|landmark|monument|building|palace|temple|bridge|museum|mountain|park|castle|structure|cathedral|church|basilica|chapel|mosque|synagogue|stadium|arena|waterfall|island|lighthouse|monastery|abbey|fort|fortress|ruins|arch|gate|square|plaza|statue|memorial|mausoleum|tomb|pyramid|theatre|theater|opera|library|hall|site|skyscraper|pagoda|shrine|observatory|dam|canal|harbou?r|beach|lake|river|volcano|cave|glacier|desert|valley|peninsula|tourist attraction|world heritage|historic|resort|garden|zoo|aquarium|tower block)\b"""
+        "film", "poster" -> """\b(?:film|movie|motion picture|documentary|animated|animation|short subject|feature film|television film|series)\b"""
+        "product" -> """\b(?:product|brand|company|corporation|manufacturer|enterprise|business|smartphone|computer|tablet|laptop|device|gadget|model|camera|vehicle|car|automobile|aircraft|airplane|ship|boat|software|application|app|technology|electronics|fashion brand|watch|beverage|food brand|locomotive|train|motorcycle|bicycle|robot|game console|operating system|console|instrument|furniture|clothing)\b"""
+        "person" -> """\b(?:actor|actress|artist|writer|author|singer|musician|player|athlete|politician|president|emperor|empress|king|queen|monarch|leader|general|military|scientist|physicist|chemist|biologist|mathematician|engineer|director|producer|composer|poet|novelist|painter|sculptor|philosopher|historian|economist|businessperson|entrepreneur|founder|explorer|astronaut|model|person|human|statesperson|diplomat|judge|lawyer|architect|photographer|dancer|chef|presenter|noble|duke|duchess|prince|princess|revolutionary|officer|commander|ruler)\b"""
         else -> return true
     }
-    if (kind !in setOf("film", "poster") &&
-        Regex("""(?i)\b(painting|book|novel|film|song|album|essay|replica)\b""").containsMatchIn(description)) return false
-    return Regex("""(?i)\b(?:$pattern)\b""").containsMatchIn(description)
+    if (!Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(normalized)) return false
+    if (kind == "person" && Regex("""\b(?:fictional|character in|character from|mythological)\b""").containsMatchIn(normalized)) {
+        return false
+    }
+    return true
+}
+
+private fun normalizeEntityText(value: String): String = value
+    .lowercase()
+    .replace(Regex("""[’`´]"""), "'")
+    .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
+    .trim()
+
+private fun stripParentheticals(value: String): String =
+    value.replace(Regex("""\s*\([^)]*\)"""), " ").replace(Regex("""\s+"""), " ").trim()
+
+private fun entityNameMatchesExact(row: JsonObject, subject: String): Boolean {
+    val target = normalizeEntityText(subject)
+    if (target.isEmpty()) return false
+    val candidates = listOf(
+        row.child("match").string("text"),
+        row.string("label"),
+        row.child("display").string("label"),
+    ).filter { it.isNotBlank() }
+    return candidates.any { raw ->
+        val normalized = normalizeEntityText(raw)
+        normalized == target || stripParentheticals(normalized) == target
+    }
+}
+
+private fun entityNameMatchesFuzzy(row: JsonObject, subject: String): Boolean {
+    val targetNormalized = normalizeEntityText(subject)
+    val targetTokens = targetNormalized.split(' ').filter { it.isNotEmpty() }
+    if (targetTokens.isEmpty()) return false
+    val names = listOf(
+        row.child("match").string("text"),
+        row.string("label"),
+        row.child("display").string("label"),
+    ).filter { it.isNotBlank() }
+    return names.any { raw ->
+        val normalized = normalizeEntityText(raw)
+        if (normalized == targetNormalized) return@any true
+        val tokens = normalized.split(' ').filter { it.isNotEmpty() }
+        when {
+            tokens.size >= 2 && tokens.all { it in targetTokens } -> true
+            tokens.size == 1 && tokens[0].hasCjk() && tokens[0].length >= 2 && normalized in targetNormalized -> true
+            else -> false
+        }
+    }
+}
+
+private val contextGlossary = mapOf(
+    "法国" to listOf("france", "french"), "巴黎" to listOf("paris"),
+    "英国" to listOf("united kingdom", "british", "england", "english"), "伦敦" to listOf("london"),
+    "美国" to listOf("united states", "american", "usa"), "纽约" to listOf("new york"),
+    "中国" to listOf("china", "chinese"), "北京" to listOf("beijing"),
+    "日本" to listOf("japan", "japanese"), "东京" to listOf("tokyo"),
+    "德国" to listOf("germany", "german"), "意大利" to listOf("italy", "italian"),
+    "西班牙" to listOf("spain", "spanish"), "俄罗斯" to listOf("russia", "russian"),
+    "月季" to listOf("rose", "rosa", "cultivar"), "玫瑰" to listOf("rose", "rosa"),
+    "蔷薇" to listOf("rose", "rosa"), "植物" to listOf("plant", "botanical"),
+    "建筑" to listOf("building", "landmark", "architecture", "tower"),
+    "地标" to listOf("landmark", "monument", "tower"),
+    "电影" to listOf("film", "movie"), "图书" to listOf("book", "novel"),
+)
+
+private fun contextTermGroups(raw: String): List<List<String>> {
+    val tokens = raw.lowercase()
+        .split(Regex("""[^\p{L}\p{N}]+"""))
+        .filter { it.length >= 2 }
+    return tokens.map { term ->
+        val aliases = linkedSetOf(term)
+        contextGlossary.forEach { (key, english) ->
+            if (term.contains(key)) aliases.addAll(english)
+        }
+        if (Regex("""^(?:18|19|20)\d{2}年$""").matches(term)) aliases.add(term.removeSuffix("年"))
+        aliases.toList()
+    }
 }
 
 internal fun matchWikidata(rows: List<JsonObject>, subject: String, q: MediaQuery): String? {
-    val terms = q.context.lowercase().split(Regex("""[^\p{L}\d]+""")).filter { it.length > 2 }
-    return rows.filter { row ->
+    fun eligible(row: JsonObject, fuzzy: Boolean): Boolean {
         val description = row.string("description")
-        (row.child("match").string("text").equals(subject, true) || row.string("label").equals(subject, true)) &&
-            matchesEntity(q.kind, description) && q.year?.let { description.contains(it) } != false
-    }.maxByOrNull { row -> terms.count { row.string("description").contains(it, true) } }?.string("id")
+        val nameOk = if (fuzzy) entityNameMatchesFuzzy(row, subject) else entityNameMatchesExact(row, subject)
+        return nameOk &&
+            matchesEntity(q.kind, description) &&
+            q.year?.let { description.contains(it) } != false
+    }
+    val exact = rows.filter { eligible(it, fuzzy = false) }
+    val candidates = exact.ifEmpty { rows.filter { eligible(it, fuzzy = true) } }
+    if (candidates.isEmpty()) return null
+    val termGroups = contextTermGroups(q.context)
+    if (termGroups.isEmpty()) return candidates.first().string("id").takeIf { it.isNotBlank() }
+    fun score(row: JsonObject): Int {
+        val haystack = listOf(
+            row.string("description"),
+            row.string("label"),
+            row.child("match").string("text"),
+        ).joinToString(" ").lowercase()
+        return termGroups.count { aliases -> aliases.any { haystack.contains(it) } }
+    }
+    val scored = candidates.map { it to score(it) }
+    val bestScore = scored.maxOf { it.second }
+    val top = scored.filter { it.second == bestScore }.map { it.first }
+    if (top.size != 1) return null
+    return top.first().string("id").takeIf { it.isNotBlank() }
 }

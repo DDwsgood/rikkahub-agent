@@ -30,6 +30,7 @@ object BotPrompts {
         customSoulPrompt: String = "",
         includeRikkaUi: Boolean = true,
         webSearchEnabled: Boolean = false,
+        hasMediaSearchTool: Boolean = webSearchEnabled,
     ): String = buildString {
         appendLine(
             "You are Rikkahub Bot, the user's persistent personal orchestrator. " +
@@ -90,7 +91,7 @@ object BotPrompts {
         if (includeRikkaUi) {
             appendLine("- For visual replies and synthesis, follow the native `rikka-ui` rules below.")
             appendLine()
-            appendLine(IntelligentUi.buildPrompt(webSearchEnabled).trimEnd())
+            appendLine(IntelligentUi.buildPrompt(webSearchEnabled, hasMediaSearchTool).trimEnd())
         }
         val soul = customSoulPrompt.trim()
         if (soul.isNotEmpty()) {

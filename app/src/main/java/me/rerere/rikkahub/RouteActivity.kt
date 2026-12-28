@@ -64,6 +64,7 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.DEFAULT_CODEX_PROVIDER_ID
 import me.rerere.rikkahub.data.datastore.DEFAULT_GEMINI_OAUTH_PROVIDER_ID
+import me.rerere.rikkahub.data.ai.net.withEgressGuard
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
 import me.rerere.rikkahub.data.event.AppEvent
@@ -152,6 +153,13 @@ class RouteActivity : ComponentActivity() {
     }
 
     private val okHttpClient by inject<OkHttpClient>()
+    // Direct image URLs (legacy Markdown/HTML/RikkaUI <image src>) stream through Coil. Guard the
+    // fetcher against private/literal targets and redirect hops while keeping long image timeouts.
+    private val imageHttpClient: OkHttpClient by lazy {
+        okHttpClient.withEgressGuard().newBuilder()
+            .callTimeout(2, java.util.concurrent.TimeUnit.MINUTES)
+            .build()
+    }
     private val settingsStore by inject<SettingsStore>()
     private val cronJobScheduler by inject<CronJobScheduler>()
     private var navStack: MutableList<NavKey>? = null
@@ -199,7 +207,7 @@ class RouteActivity : ComponentActivity() {
                         .crossfade(true)
                         .components {
                             add(OkHttpNetworkFetcherFactory(
-                                callFactory = { okHttpClient },
+                                callFactory = { imageHttpClient },
                                 cacheStrategy = { CacheControlCacheStrategy() },
                             ))
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

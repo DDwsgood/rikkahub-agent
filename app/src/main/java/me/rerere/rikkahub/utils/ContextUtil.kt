@@ -228,25 +228,27 @@ fun Context.exportImageFile(
         }
     }
 
-    // 保存到相册
+    // 保存到相册。缓存图片没有扩展名且可能是 JPEG/WebP，必须按实际字节决定名称与 MIME。
+    val metadata = resolveExportImageMetadata(fileName, readFileHeader(file))
+    val resolvedName = metadata.fileName
     var outputStream: OutputStream? = null
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Android 10及以上使用MediaStore API
             val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName)
+                put(MediaStore.MediaColumns.MIME_TYPE, metadata.mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
             }
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-                ?: error("MediaStore returned no URI for $fileName")
+                ?: error("MediaStore returned no URI for $resolvedName")
             outputStream = contentResolver.openOutputStream(uri)
-                ?: error("Could not open output stream for $fileName")
+                ?: error("Could not open output stream for $resolvedName")
             file.inputStream().copyTo(outputStream)
         } else {
             // Android 9及以下直接写入文件
             val imagesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val image = File(imagesDir, fileName)
+            val image = File(imagesDir, resolvedName)
             file.copyTo(image, overwrite = true)
 
             // 通知图库更新
@@ -255,7 +257,7 @@ fun Context.exportImageFile(
             mediaScanIntent.data = Uri.fromFile(image)
             sendBroadcast(mediaScanIntent)
         }
-        Log.i(TAG, "Image file saved successfully: $fileName")
+        Log.i(TAG, "Image file saved successfully: $resolvedName (${metadata.mimeType})")
     } catch (e: Exception) {
         Log.e(TAG, "Failed to save image file", e)
         throw e

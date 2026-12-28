@@ -63,6 +63,125 @@ class MediaCandidateTest {
     }
 
     @Test
+    fun `legacy qualifiers preserve full titles across languages and multi word CJK names`() {
+        val landmark = MediaQuery("Eiffel Tower 地标").qualified()
+        assertEquals("Eiffel Tower", landmark.subject)
+        assertEquals("landmark", landmark.kind)
+        assertEquals("地标", landmark.context)
+
+        val rose = MediaQuery("Rosa 'Eiffel Tower' 月季").qualified()
+        assertEquals("Rosa 'Eiffel Tower'", rose.subject)
+        assertEquals("plant", rose.kind)
+        assertEquals("月季", rose.context)
+
+        val book = MediaQuery("The Little Prince 图书").qualified()
+        assertEquals("The Little Prince", book.subject)
+        assertEquals("book", book.kind)
+        assertTrue(book.book)
+
+        val timesSquare = MediaQuery("纽约 时代广场 地标").qualified()
+        assertEquals("纽约 时代广场", timesSquare.subject)
+        assertEquals("landmark", timesSquare.kind)
+
+        val forbiddenCity = MediaQuery("北京 故宫 建筑").qualified()
+        assertEquals("北京 故宫", forbiddenCity.subject)
+        assertEquals("landmark", forbiddenCity.kind)
+
+        val harryPotter = MediaQuery("哈利波特 魔法石 图书").qualified()
+        assertEquals("哈利波特 魔法石", harryPotter.subject)
+        assertEquals("book", harryPotter.kind)
+
+        // Explicit context disambiguates without truncating a multi-word Chinese title.
+        val fromContext = MediaQuery("纽约 时代广场", context = "地标").qualified()
+        assertEquals("纽约 时代广场", fromContext.subject)
+        assertEquals("landmark", fromContext.kind)
+
+        // Legacy explicit context still appends the qualifier hints.
+        val withContext = MediaQuery("Eiffel Tower 地标", context = "Paris").qualified()
+        assertEquals("Eiffel Tower", withContext.subject)
+        assertEquals("Paris 地标", withContext.context)
+    }
+
+    @Test
+    fun `entity matching accepts common occupations products and landmarks`() {
+        assertTrue(matchesEntity("person", "American actor and film producer"))
+        assertTrue(matchesEntity("person", "French emperor and military leader"))
+        assertTrue(matchesEntity("person", "film director"))
+        assertTrue(matchesEntity("product", "American multinational technology company"))
+        listOf(
+            "church building in Paris",
+            "football stadium in London",
+            "waterfall in Iceland",
+            "island in Greece",
+            "mosque in Istanbul",
+            "Buddhist monastery",
+            "lighthouse on the coast",
+        ).forEach { assertTrue(it, matchesEntity("landmark", it)) }
+        assertFalse(matchesEntity("person", "2021 film directed by Martin Bourboulon"))
+        assertFalse(matchesEntity("landmark", "2021 film directed by Martin Bourboulon"))
+        assertFalse(matchesEntity("landmark", "painting of the Eiffel Tower"))
+        assertFalse(matchesEntity("plant", "tower located in Paris"))
+        assertFalse(matchesEntity("landmark", "Foo, a disambiguation page"))
+    }
+
+    @Test
+    fun `Wikidata matching normalizes titles keeps two char CJK context and rejects ambiguous ties`() {
+        val rows = Json.parseToJsonElement("""[
+          {"id":"Q1","label":"Eiffel Tower (Paris)","match":{"text":"Eiffel Tower"},"description":"tower in Paris, France"},
+          {"id":"Q2","label":"Eiffel Tower","match":{"text":"Eiffel Tower"},"description":"tower in Tokyo, Japan"}
+        ]""").jsonArray.map { it.jsonObject }
+        val q = MediaQuery("Eiffel Tower", kind = "landmark", context = "法国")
+        assertEquals("Q1", matchWikidata(rows, "Eiffel Tower", q))
+
+        val ambiguous = Json.parseToJsonElement("""[
+          {"id":"Q3","label":"Same","description":"French tower"},
+          {"id":"Q4","label":"Same","description":"French actor"}
+        ]""").jsonArray.map { it.jsonObject }
+        assertNull(matchWikidata(ambiguous, "Same", MediaQuery("Same", context = "法国")))
+
+        val localized = Json.parseToJsonElement("""[
+          {"id":"Q5","label":"月季","description":"月季 cultivar"}
+        ]""").jsonArray.map { it.jsonObject }
+        assertEquals("Q5", matchWikidata(localized, "月季", MediaQuery("月季", kind = "plant", context = "月季")))
+
+        val fuzzy = Json.parseToJsonElement("""[
+          {"id":"Q6","label":"Eiffel Tower","description":"tower in Paris"}
+        ]""").jsonArray.map { it.jsonObject }
+        assertEquals("Q6", matchWikidata(fuzzy, "Eiffel Tower landmark", MediaQuery("Eiffel Tower landmark", kind = "landmark")))
+    }
+
+    @Test
+    fun `direct display urls allow legacy http but keep private address boundary`() {
+        assertEquals("http://example.org/photo.jpg", directImageUrl("http://example.org/photo.jpg"))
+        assertEquals("https://example.org/photo.jpg", directImageUrl("https://example.org/photo.jpg"))
+        listOf("file:///tmp/test", "javascript:alert(1)", "https://127.0.0.1", "https://[::1]",
+            "http://localhost", "http://192.168.0.1", "https://user:pass@example.org", "https://example.org/" + "a".repeat(5000)
+        ).forEach { assertNull(it, directImageUrl(it)) }
+        // Search/media candidates remain HTTPS-only.
+        assertNull(publicImageUrl("http://example.org/photo.jpg"))
+    }
+
+    @Test
+    fun `cache write failure is reported without throwing and oversized cache is rejected`() {
+        val dir = java.nio.file.Files.createTempDirectory("media-cache-test").toFile()
+        try {
+            val file = java.io.File(dir, "image-cache")
+            val data = byteArrayOf(1, 2, 3, 4)
+            assertTrue(MediaQueryResolver.writeCacheFile(file, data))
+            assertArrayEquals(data, MediaQueryResolver.readCacheFile(file))
+            assertNull(MediaQueryResolver.readCacheFile(file, maxBytes = 2))
+
+            // Writing over an existing directory must fail gracefully (models read-only/full disk).
+            val blocked = java.io.File(dir, "blocked").apply { mkdirs() }
+            java.io.File(blocked, "child").writeText("x")
+            assertFalse(MediaQueryResolver.writeCacheFile(blocked, data))
+            assertEquals(4, file.length().toInt())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `media references come only from matching search tool results`() {
         val image = MediaCandidate("https://example.org/photo.jpg", width = 960, height = 1440)
         val json = buildJsonObject { put("kind", "image"); put("items", JsonArray(listOf(image.toolItem()))) }.toString()

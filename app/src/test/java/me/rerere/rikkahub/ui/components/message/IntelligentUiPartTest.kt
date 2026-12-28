@@ -82,5 +82,13 @@ class IntelligentUiPartTest {
         assertFalse(offline.contains("[citation,domain.com](id)"))
         assertTrue(offline.contains("Never fabricate external URLs"))
         assertTrue(offline.contains("50 built-in multi-color vector icons"))
+
+        // Built-in native search exposes no search_media tool; prompt must not instruct calling it.
+        val nativeSearch = IntelligentUi.buildPrompt(webSearchEnabled = true, hasMediaSearchTool = false)
+        assertFalse(nativeSearch.contains("search_media"))
+        assertTrue(nativeSearch.contains("<SearchImage"))
+        for (tag in listOf("<Flow>", "<Tree>", "<Sequence>", "<Plot>", "<Media>")) {
+            assertTrue("$tag missing from casing list", online.contains(tag))
+        }
     }
 }

@@ -116,12 +116,15 @@ fun SearchResult.bounded(
     maxItemChars: Int = DEFAULT_SEARCH_ITEM_MAX_CHARS,
     maxAnswerChars: Int = DEFAULT_SEARCH_ANSWER_MAX_CHARS,
 ): SearchResult {
-    val sliced = if (maxItems != null && maxItems > 0) items.take(maxItems) else items
+    val cap = maxItems?.takeIf { it > 0 }
+    val sliced = if (cap != null) items.take(cap) else items
     return copy(
         answer = answer?.let { truncateSearchText(it, maxAnswerChars) },
         items = sliced.map { item ->
             item.copy(text = truncateSearchText(item.text, maxItemChars))
         },
+        // Keep positional provider thumbnails aligned with the truncated item list and bound payloads.
+        images = if (cap != null) images.take(cap) else images,
     )
 }
 

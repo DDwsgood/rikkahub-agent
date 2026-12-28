@@ -6075,7 +6075,10 @@ class ChatService(
     private data class ConversationStateTransition(
         val before: Conversation,
         val after: Conversation,
-    )
+    ) {
+        val first: Conversation get() = before
+        val second: Conversation get() = after
+    }
 
     /**
      * Atomically applies [update] to the latest in-memory state via compare-and-set.

@@ -10,6 +10,7 @@ import { useOptionalWorkbench } from "~/components/workbench/workbench-context";
 import { useSettingsStore } from "~/stores";
 import { CodeBlock } from "./code-block";
 import { getSafeMarkdownRehypePlugins } from "./markdown-security";
+import { describeMarkdownCode } from "./markdown-code";
 import { IntelligentUiPart } from "~/components/message/parts/intelligent-ui-part";
 import "katex/dist/katex.min.css";
 // mhchem 扩展: 支持 \ce{} 等化学公式语法
@@ -132,22 +133,19 @@ export default function Markdown({
           code: ({ className, children, ...props }) => {
             // remark-math still emits math nodes when KaTeX is disabled: show inline formulas
             // as inline code and display formulas as a latex code block.
-            if (className?.includes("math-inline")) {
+            const descriptor = describeMarkdownCode(className, children);
+            if (descriptor.kind === "math-inline") {
               return (
                 <code className="inline-code" {...props}>
                   {children}
                 </code>
               );
             }
-            const isMathDisplay = className?.includes("math-display") ?? false;
-            const match = isMathDisplay
-              ? ["", "latex"]
-              : /language-([A-Za-z0-9_-]+)/.exec(className || "");
-            const code = String(children).replace(/\n$/, "");
+            const code = descriptor.code;
             const isBlock = code.includes("\n");
 
-            if (match || isBlock) {
-              const language = match?.[1] || "";
+            if (descriptor.language || isBlock) {
+              const language = descriptor.language;
               if (language.toLowerCase() === "rikka-ui") {
                 return <IntelligentUiPart source={code} done={!isAnimating} />;
               }

@@ -10,6 +10,7 @@ import rehypeKatex from "rehype-katex";
 import {
   getSafeMarkdownRehypePlugins,
   SAFE_MARKDOWN_REHYPE_PLUGINS,
+  withoutKatexRehypePlugin,
 } from "../app/components/markdown/markdown-security";
 
 function renderMarkdown(content: string): string {
@@ -118,11 +119,16 @@ test("markdown component wires the safe plugin chain and no raw HTML/rehypeKatex
     new URL("../app/components/markdown/markdown-security.ts", import.meta.url),
     "utf8",
   );
+  const codeSource = readFileSync(
+    new URL("../app/components/markdown/markdown-code.ts", import.meta.url),
+    "utf8",
+  );
   const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "");
   assert.match(stripComments(source), /getSafeMarkdownRehypePlugins/);
+  assert.match(stripComments(source), /describeMarkdownCode/);
   assert.match(stripComments(source), /enableLatexRendering \?\? true/);
-  assert.match(stripComments(source), /math-inline/);
-  assert.match(stripComments(source), /math-display/);
+  assert.match(stripComments(codeSource), /math-inline/);
+  assert.match(stripComments(codeSource), /math-display/);
   assert.doesNotMatch(stripComments(source), /rehypeRaw|rehype-raw/);
   assert.doesNotMatch(stripComments(source), /trust\s*:\s*true/);
   assert.match(stripComments(securitySource), /defaultRehypePlugins\.sanitize/);
@@ -147,4 +153,17 @@ test("latex rendering toggle removes only KaTeX while keeping sanitize and harde
     assert.equal(hasPlugin(plugins, defaultRehypePlugins.harden), true);
     assert.equal(hasPlugin(plugins, rehypeKatex), false);
   }
+
+  // Both tuple and bare plugin forms are filtered defensively.
+  const synthetic = [
+    defaultRehypePlugins.sanitize,
+    rehypeKatex,
+    [rehypeKatex, { trust: false }],
+    defaultRehypePlugins.harden,
+  ] as unknown as typeof SAFE_MARKDOWN_REHYPE_PLUGINS;
+  const filtered = withoutKatexRehypePlugin(synthetic);
+  assert.equal(hasKatex(filtered), false);
+  assert.equal(hasPlugin(filtered, rehypeKatex), false);
+  assert.equal(hasPlugin(filtered, defaultRehypePlugins.sanitize), true);
+  assert.equal(hasPlugin(filtered, defaultRehypePlugins.harden), true);
 });

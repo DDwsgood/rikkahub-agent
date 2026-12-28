@@ -85,6 +85,8 @@ fun WorkspaceFileEditorPage(
 
     // rememberTextFieldState persists the whole text + undo history in saved state and can
     // trigger TransactionTooLargeException on large files. Content reloads from disk below.
+    // Intentional tradeoff: unsaved edits are discarded on rotation/process death rather than
+    // risking a crash; saving remains explicit through the Save button.
     val textState = remember(id, area, path) { TextFieldState() }
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }

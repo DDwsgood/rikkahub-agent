@@ -35,6 +35,8 @@ fun ConversationSystemPromptButton(
     var expanded by rememberSaveable { mutableStateOf(false) }
     // Large system prompts must stay out of the Activity saved-state Bundle; the prompt is
     // persisted explicitly via onSystemPromptChange, so remember() is sufficient.
+    // Intentional tradeoff: an unsaved draft is discarded on rotation/process death instead of
+    // risking TransactionTooLargeException.
     var editText by remember(customSystemPrompt) {
         mutableStateOf(customSystemPrompt ?: "")
     }

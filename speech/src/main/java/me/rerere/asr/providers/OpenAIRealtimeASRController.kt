@@ -41,6 +41,7 @@ import java.util.concurrent.ConcurrentHashMap
 private const val TAG = "OpenAIRealtimeASR"
 private const val MAX_WEBSOCKET_QUEUE_BYTES = 100_000L
 private const val FINAL_TRANSCRIPT_TIMEOUT_MS = 5_000L
+private const val RECORDER_JOIN_TIMEOUT_MS = 1_000L
 private const val COMMIT_EMPTY_ERROR = "input_audio_buffer_commit_empty"
 internal const val COMMIT_EVENT_JSON = """{"type":"input_audio_buffer.commit"}"""
 
@@ -80,32 +81,61 @@ internal interface RealtimeStopTransport {
 
 /**
  * Stops audio input, commits the remaining buffer, waits (bounded) for the server to confirm the
- * commit and finish all pending transcripts, then closes the transport. A failed send resets the
- * pending state so callers never wait on a dead socket; a missing final event is bounded by
- * [timeoutMs].
+ * commit and finish all pending transcripts, then closes the transport. A failed send or a stuck
+ * recorder resets the pending state so callers never hang; a missing final event is bounded by
+ * [timeoutMs], and the transport is always closed in [finally].
  */
 internal suspend fun finishRealtimeStop(
     transport: RealtimeStopTransport,
     pending: MutableStateFlow<PendingTranscription>,
     recorder: Job?,
     timeoutMs: Long = FINAL_TRANSCRIPT_TIMEOUT_MS,
+    recorderJoinTimeoutMs: Long = RECORDER_JOIN_TIMEOUT_MS,
     onTimeout: () -> Unit = {},
+    onRecorderJoinTimeout: () -> Unit = {},
 ) {
-    // Make sure no audio frame is appended after the final commit.
-    recorder?.join()
-    // Backends without server VAD (e.g. llama.cpp) only transcribe what the client commits; with
-    // server VAD this flushes the unfinished turn, or is answered with a commit-empty error.
-    pending.update { it.copy(awaitingCommit = true) }
-    if (!transport.send(COMMIT_EVENT_JSON)) {
-        pending.value = PendingTranscription()
-    } else {
-        val settled = withTimeoutOrNull(timeoutMs) {
-            pending.first { it.isSettled }
+    try {
+        // Make sure no audio frame is appended after the final commit. Bound the join because a
+        // stuck AudioRecord read must not leave stop() suspended forever.
+        val recorderStopped = recorder == null ||
+            withTimeoutOrNull(recorderJoinTimeoutMs) { recorder.join() } != null
+        if (!recorderStopped) {
+            onRecorderJoinTimeout()
+            pending.value = PendingTranscription()
+            return
         }
-        if (settled == null) onTimeout()
+        // Backends without server VAD (e.g. llama.cpp) only transcribe what the client commits;
+        // with server VAD this flushes the unfinished turn, or is answered with a commit-empty
+        // error.
+        pending.update { it.copy(awaitingCommit = true) }
+        if (!transport.send(COMMIT_EVENT_JSON)) {
+            pending.value = PendingTranscription()
+        } else {
+            val settled = withTimeoutOrNull(timeoutMs) {
+                pending.first { it.isSettled }
+            }
+            if (settled == null) onTimeout()
+        }
+    } finally {
+        transport.close(1000, "stop")
     }
-    transport.close(1000, "stop")
 }
+
+/** Transition after a stop handshake; an Error raised during stopping must not be overwritten. */
+internal fun ASRState.afterStopHandshake(): ASRState =
+    if (status == ASRStatus.Stopping) {
+        copy(status = ASRStatus.Idle, errorMessage = null)
+    } else {
+        this
+    }
+
+/** Socket close settles Stopping/other states to Idle but never hides an existing Error. */
+internal fun ASRState.afterSocketClosed(): ASRState =
+    if (status == ASRStatus.Error) {
+        this
+    } else {
+        copy(status = ASRStatus.Idle, errorMessage = null)
+    }
 
 class OpenAIRealtimeASRController(
     private val context: Context,
@@ -181,12 +211,7 @@ class OpenAIRealtimeASRController(
                 if (this@OpenAIRealtimeASRController.webSocket !== webSocket) return
                 pending.value = PendingTranscription()
                 releaseRecorder()
-                _state.update {
-                    it.copy(
-                        status = ASRStatus.Idle,
-                        errorMessage = null
-                    )
-                }
+                _state.update { it.afterSocketClosed() }
             }
         })
     }
@@ -200,12 +225,17 @@ class OpenAIRealtimeASRController(
         // Ignore repeated stop taps while the first final-commit handshake is in flight so we
         // never send duplicate commits or spawn overlapping close coroutines.
         if (state.value.status == ASRStatus.Stopping) return
+        val socket = webSocket
+        val currentStatus = state.value.status
+        // Enter Stopping before cancel/release so late error events during cleanup are treated as
+        // stop-phase noise instead of transitioning to Error; an existing Error is preserved.
+        if (socket != null && currentStatus != ASRStatus.Error) {
+            _state.update { it.copy(status = ASRStatus.Stopping) }
+        }
         val recorder = recorderJob
         recorder?.cancel()
         releaseRecorder()
-        val socket = webSocket
         if (socket != null) {
-            _state.update { it.copy(status = ASRStatus.Stopping) }
             scope.launch {
                 finishRealtimeStop(
                     transport = object : RealtimeStopTransport {
@@ -216,16 +246,17 @@ class OpenAIRealtimeASRController(
                     },
                     pending = pending,
                     recorder = recorder,
+                    onRecorderJoinTimeout = { Log.w(TAG, "Timed out waiting for recorder to stop") },
                     onTimeout = { Log.w(TAG, "Timed out waiting for the final transcript") },
                 )
                 if (webSocket === socket) {
                     webSocket = null
-                    _state.update { it.copy(status = ASRStatus.Idle) }
+                    _state.update { it.afterStopHandshake() }
                 }
             }
         } else {
             pending.value = PendingTranscription()
-            _state.update { it.copy(status = ASRStatus.Idle) }
+            _state.update { it.afterSocketClosed() }
         }
     }
 

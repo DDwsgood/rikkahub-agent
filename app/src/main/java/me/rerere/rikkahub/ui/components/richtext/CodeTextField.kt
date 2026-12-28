@@ -15,6 +15,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import kotlinx.coroutines.flow.drop
@@ -55,6 +56,35 @@ internal fun buildHighlightedCode(
     }
 }
 
+/** Returns only span ranges fully inside [length], guarding against malformed token offsets. */
+internal fun boundedHighlightStyles(
+    highlighted: AnnotatedString,
+    length: Int,
+): List<AnnotatedString.Range<SpanStyle>> =
+    highlighted.spanStyles.filter { range ->
+        range.start >= 0 && range.end <= length && range.start <= range.end
+    }
+
+/**
+ * Tracks the last text sent through the field so user input is not echoed back from the parent
+ * value and an external value change replaces the field exactly once.
+ */
+internal class CodeTextFieldTextSync(initialValue: String) {
+    private var lastSentValue = initialValue
+
+    fun onExternalValue(newValue: String): String? {
+        if (newValue == lastSentValue) return null
+        lastSentValue = newValue
+        return newValue
+    }
+
+    fun onUserInput(text: String): String? {
+        if (text == lastSentValue) return null
+        lastSentValue = text
+        return text
+    }
+}
+
 /**
  * Highlights the text of a text field as code. Text longer than [MAX_HIGHLIGHTED_LENGTH] is shown
  * unhighlighted.
@@ -73,8 +103,8 @@ data class HighlightCodeOutputTransformation(
             darkMode = darkMode,
         ) ?: return
         // The tokens cover the text exactly, but don't add a style past the end if they don't.
-        highlighted.spanStyles.forEach { range ->
-            if (range.end <= length) addStyle(range.item, range.start, range.end)
+        boundedHighlightStyles(highlighted, length).forEach { range ->
+            addStyle(range.item, range.start, range.end)
         }
     }
 }
@@ -104,22 +134,20 @@ fun CodeTextField(
     // state, so long scripts/JSON bodies can throw TransactionTooLargeException when the app
     // goes to the background. The text is already persisted through onValueChange.
     val state = remember { TextFieldState(value) }
-    val lastSent = remember { arrayOf(value) }
+    val textSync = remember { CodeTextFieldTextSync(value) }
     val currentOnValueChange by rememberUpdatedState(onValueChange)
 
     LaunchedEffect(value) {
-        if (value != lastSent[0]) {
-            lastSent[0] = value
-            state.setTextAndPlaceCursorAtEnd(value)
+        textSync.onExternalValue(value)?.let { external ->
+            state.setTextAndPlaceCursorAtEnd(external)
         }
     }
     LaunchedEffect(state) {
         snapshotFlow { state.text.toString() }
             .drop(1)
-            .collect {
-                if (it != lastSent[0]) {
-                    lastSent[0] = it
-                    currentOnValueChange(it)
+            .collect { text ->
+                textSync.onUserInput(text)?.let { changed ->
+                    currentOnValueChange(changed)
                 }
             }
     }

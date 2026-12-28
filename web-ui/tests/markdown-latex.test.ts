@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 
 import { getSafeMarkdownRehypePlugins } from "../app/components/markdown/markdown-security";
+import { describeMarkdownCode } from "../app/components/markdown/markdown-code";
 
 function renderWithLatexPreference(content: string, enableLatexRendering: boolean): string {
   return renderToStaticMarkup(
@@ -60,4 +61,28 @@ test("disabled LaTeX keeps raw HTML inert", () => {
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(html, /<\s*\/?\s*(?:script|img)\b/i);
   assertNoActiveHtml(html);
+});
+
+
+test("math code descriptors route inline math to inline code and display math to latex", () => {
+  assert.deepEqual(describeMarkdownCode("language-math math-inline", "E=mc^2"), {
+    kind: "math-inline",
+    language: "",
+    code: "E=mc^2",
+  });
+  assert.deepEqual(describeMarkdownCode("language-math math-display", "\\frac{a}{b}\n"), {
+    kind: "code",
+    language: "latex",
+    code: "\\frac{a}{b}",
+  });
+  assert.deepEqual(describeMarkdownCode("language-js", "const x = 1;"), {
+    kind: "code",
+    language: "js",
+    code: "const x = 1;",
+  });
+  assert.deepEqual(describeMarkdownCode(undefined, "plain"), {
+    kind: "code",
+    language: "",
+    code: "plain",
+  });
 });

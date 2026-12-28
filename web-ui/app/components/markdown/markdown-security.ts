@@ -26,9 +26,13 @@ export const SAFE_MARKDOWN_REHYPE_PLUGINS: StreamdownRehypePlugins = [
  * disables LaTeX rendering, math nodes are still parsed by remark-math and rendered as source
  * text/code by the Markdown component; sanitize/harden always stay in the pipeline.
  */
+export function withoutKatexRehypePlugin(plugins: StreamdownRehypePlugins): StreamdownRehypePlugins {
+  return plugins.filter(
+    (plugin) => plugin !== rehypeKatex && !(Array.isArray(plugin) && plugin[0] === rehypeKatex),
+  );
+}
+
 export function getSafeMarkdownRehypePlugins(enableLatexRendering: boolean): StreamdownRehypePlugins {
   if (enableLatexRendering) return SAFE_MARKDOWN_REHYPE_PLUGINS;
-  return SAFE_MARKDOWN_REHYPE_PLUGINS.filter(
-    (plugin) => !(Array.isArray(plugin) && plugin[0] === rehypeKatex),
-  );
+  return withoutKatexRehypePlugin(SAFE_MARKDOWN_REHYPE_PLUGINS);
 }

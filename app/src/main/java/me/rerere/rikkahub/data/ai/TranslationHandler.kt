@@ -49,25 +49,48 @@ class TranslationHandler(
             messages = plan.messages,
             params = plan.params,
         ).collectTranslatedText(
-            snapshotMode = plan.snapshotMode,
+            accumulationMode = plan.accumulationMode,
             onStreamUpdate = onStreamUpdate,
         ).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 }
 
+/**
+ * How a translation stream frames its text chunks:
+ * - [INCREMENTAL]: each chunk is a new fragment, concatenated losslessly.
+ * - [SNAPSHOT]: each chunk is the complete translation so far and replaces the previous text.
+ * - [AUTO]: incremental by default, but a gateway may ignore incremental streaming and send
+ *   cumulative snapshots. Cumulative mode is only switched on after repeated prefix-chain
+ *   evidence, so an ordinary delta chunk that merely shares a prefix with the previous text
+ *   (for example "的" followed by "的确") is never dropped.
+ */
+internal enum class TranslationAccumulationMode {
+    INCREMENTAL,
+    SNAPSHOT,
+    AUTO,
+}
+
 internal data class TranslationRequestPlan(
     val messages: List<UIMessage>,
     val params: TextGenerationParams,
-    val snapshotMode: Boolean,
-)
+    val accumulationMode: TranslationAccumulationMode,
+) {
+    val snapshotMode: Boolean
+        get() = accumulationMode == TranslationAccumulationMode.SNAPSHOT
+}
 
 /**
- * Qwen-MT has two streaming modes:
- * - `qwen-mt-flash` / `qwen-mt-lite` support incremental streaming only when
- *   `incremental_output=true` is sent in the request body (top-level for HTTP, `extra_body`
- *   in the OpenAI Python SDK).
- * - `qwen-mt-plus` only supports non-incremental streaming: every chunk's `delta.content` is
- *   the complete translation generated so far (a cumulative snapshot, not a delta).
+ * Qwen-MT request/streaming contract (Alibaba Cloud Model Studio / Bailian docs):
+ * - The OpenAI-compatible `/compatible-mode/v1/chat/completions` endpoint documents
+ *   `translation_options` (sent via `extra_body` in the OpenAI Python SDK) but no top-level
+ *   `incremental_output` field. That flag belongs to the native DashScope `parameters` object;
+ *   sending it at the top level of a standard chat-completions request can return HTTP 400 on
+ *   compatible gateways, so it is intentionally not injected here.
+ * - `qwen-mt-flash` / `qwen-mt-lite` support incremental streaming on the compatible endpoint,
+ *   while `qwen-mt-plus` (and other non-incremental Qwen-MT variants) only stream cumulative
+ *   snapshots: every chunk's `delta.content` is the complete translation generated so far.
+ * - Incremental-capable models use [TranslationAccumulationMode.AUTO] because a proxy/gateway
+ *   may still return cumulative snapshots despite the model's default incremental streaming.
  */
 internal fun buildTranslationRequestPlan(
     model: Model,
@@ -87,28 +110,27 @@ internal fun buildTranslationRequestPlan(
                 model = model,
                 reasoningLevel = ReasoningLevel.fromBudgetTokens(translateThinkingBudget),
             ),
-            snapshotMode = false,
+            accumulationMode = TranslationAccumulationMode.INCREMENTAL,
         )
     }
 
-    val snapshotMode = isQwenMtSnapshotModel(model.modelId)
-    val customBody = buildList {
-        add(
-            CustomBody(
-                key = "translation_options",
-                value = buildJsonObject {
-                    put("source_lang", JsonPrimitive("auto"))
-                    put(
-                        "target_lang",
-                        JsonPrimitive(targetLanguage.getDisplayLanguage(Locale.ENGLISH)),
-                    )
-                },
-            )
-        )
-        if (supportsQwenMtIncrementalOutput(model.modelId)) {
-            add(CustomBody(key = "incremental_output", value = JsonPrimitive(true)))
-        }
+    val accumulationMode = if (isQwenMtSnapshotModel(model.modelId)) {
+        TranslationAccumulationMode.SNAPSHOT
+    } else {
+        TranslationAccumulationMode.AUTO
     }
+    val customBody = listOf(
+        CustomBody(
+            key = "translation_options",
+            value = buildJsonObject {
+                put("source_lang", JsonPrimitive("auto"))
+                put(
+                    "target_lang",
+                    JsonPrimitive(targetLanguage.getDisplayLanguage(Locale.ENGLISH)),
+                )
+            },
+        )
+    )
     return TranslationRequestPlan(
         messages = listOf(UIMessage.user(sourceText)),
         params = TextGenerationParams(
@@ -117,16 +139,14 @@ internal fun buildTranslationRequestPlan(
             topP = 0.95f,
             customBody = customBody,
         ),
-        snapshotMode = snapshotMode,
+        accumulationMode = accumulationMode,
     )
 }
 
-internal fun isQwenMtSnapshotModel(modelId: String): Boolean {
-    val normalized = modelId.lowercase(Locale.ROOT)
-    return ModelRegistry.QWEN_MT.match(modelId) && "plus" in normalized
-}
+internal fun isQwenMtSnapshotModel(modelId: String): Boolean =
+    ModelRegistry.QWEN_MT.match(modelId) && !isQwenMtIncrementalModel(modelId)
 
-internal fun supportsQwenMtIncrementalOutput(modelId: String): Boolean {
+internal fun isQwenMtIncrementalModel(modelId: String): Boolean {
     val normalized = modelId.lowercase(Locale.ROOT)
     return ModelRegistry.QWEN_MT.match(modelId) &&
         ("flash" in normalized || "lite" in normalized)
@@ -135,44 +155,113 @@ internal fun supportsQwenMtIncrementalOutput(modelId: String): Boolean {
 /**
  * Accumulates translation text chunks from a provider stream.
  *
- * In [snapshotMode] every chunk is the current complete translation, so it replaces the
- * previous text. Otherwise chunks are treated as deltas, while still tolerating a gateway
- * that ignores `incremental_output` and sends cumulative snapshots: a strictly longer chunk
- * starting with the accumulated text is treated as the new snapshot instead of being appended
- * again (which would duplicate the whole prefix).
+ * In [TranslationAccumulationMode.SNAPSHOT] every chunk is the current complete translation,
+ * so it replaces the previous text (including repeated final frames). In
+ * [TranslationAccumulationMode.INCREMENTAL] every chunk is appended losslessly. In
+ * [TranslationAccumulationMode.AUTO] chunks are appended until the stream proves it is
+ * cumulative: at least two consecutive prefix-chain links between successive chunks, with at
+ * least one strict extension. From that point on chunks replace the text as snapshots.
+ *
+ * A single prefix overlap (which is all an ordinary delta stream such as "的" + "的确"
+ * produces) never switches modes, so incremental chunks are never lost.
  */
 internal class TranslationTextAccumulator(
-    private val snapshotMode: Boolean = false,
+    private val mode: TranslationAccumulationMode = TranslationAccumulationMode.AUTO,
 ) {
+    constructor(snapshotMode: Boolean) : this(
+        if (snapshotMode) TranslationAccumulationMode.SNAPSHOT
+        else TranslationAccumulationMode.AUTO
+    )
+
     var text: String = ""
         private set
 
+    /**
+     * True while an AUTO-mode prefix overlap could still turn out to be a cumulative snapshot.
+     * Collectors can defer emitting this intermediate text; direct callers still get the
+     * lossless delta text, and the stream-end flush always emits the final [text].
+     */
+    internal val isProvisional: Boolean
+        get() = mode == TranslationAccumulationMode.AUTO && !cumulativeConfirmed && prefixLinkCount > 0
+
+    private var previousIncoming: String? = null
+    private var prefixLinkCount: Int = 0
+    private var prefixChainHasStrictExtension: Boolean = false
+    private var cumulativeConfirmed: Boolean = false
+
     fun append(incoming: String): String {
         if (incoming.isEmpty()) return text
-        text = when {
-            snapshotMode -> incoming
-            text.isEmpty() -> incoming
-            incoming.length > text.length && incoming.startsWith(text) -> incoming
-            else -> text + incoming
+        text = when (mode) {
+            TranslationAccumulationMode.SNAPSHOT -> incoming
+            TranslationAccumulationMode.INCREMENTAL -> text + incoming
+            TranslationAccumulationMode.AUTO -> appendAuto(incoming)
         }
         return text
+    }
+
+    private fun appendAuto(incoming: String): String {
+        if (cumulativeConfirmed) {
+            previousIncoming = incoming
+            return incoming
+        }
+        val previous = previousIncoming
+        if (previous != null && incoming.startsWith(previous)) {
+            prefixLinkCount += 1
+            if (incoming.length > previous.length) prefixChainHasStrictExtension = true
+        } else {
+            prefixLinkCount = 0
+            prefixChainHasStrictExtension = false
+        }
+        previousIncoming = incoming
+        if (prefixLinkCount >= CUMULATIVE_CONFIRMATION_LINKS && prefixChainHasStrictExtension) {
+            cumulativeConfirmed = true
+            return incoming
+        }
+        // Never drop incoming delta content while cumulative semantics are unproven.
+        return text + incoming
+    }
+
+    private companion object {
+        const val CUMULATIVE_CONFIRMATION_LINKS = 2
     }
 }
 
 internal fun Flow<StreamChunk>.collectTranslatedText(
-    snapshotMode: Boolean,
+    accumulationMode: TranslationAccumulationMode,
     onStreamUpdate: ((String) -> Unit)? = null,
 ): Flow<String> = flow {
-    val accumulator = TranslationTextAccumulator(snapshotMode)
+    val accumulator = TranslationTextAccumulator(accumulationMode)
     var lastEmitted = ""
     collect { chunk ->
         if (chunk is StreamChunk.TextDelta) {
             val translatedText = accumulator.append(chunk.text)
-            if (translatedText.isNotBlank() && translatedText != lastEmitted) {
+            if (!accumulator.isProvisional &&
+                translatedText.isNotBlank() &&
+                translatedText != lastEmitted
+            ) {
                 lastEmitted = translatedText
                 onStreamUpdate?.invoke(translatedText)
                 emit(translatedText)
             }
         }
     }
+    // An unresolved prefix overlap at end of stream is treated as incremental (lossless),
+    // so make sure the caller still receives the final translated text.
+    val finalText = accumulator.text
+    if (finalText.isNotBlank() && finalText != lastEmitted) {
+        onStreamUpdate?.invoke(finalText)
+        emit(finalText)
+    }
 }
+
+internal fun Flow<StreamChunk>.collectTranslatedText(
+    snapshotMode: Boolean,
+    onStreamUpdate: ((String) -> Unit)? = null,
+): Flow<String> = collectTranslatedText(
+    accumulationMode = if (snapshotMode) {
+        TranslationAccumulationMode.SNAPSHOT
+    } else {
+        TranslationAccumulationMode.AUTO
+    },
+    onStreamUpdate = onStreamUpdate,
+)

@@ -202,6 +202,70 @@ class ResponseApiStreamDecoderTest {
     }
 
     @Test
+    fun `streaming terminal response preserves usage cost`() {
+        val decoder = ResponseApiStreamDecoder()
+        val result = decoder.accept(SseEvent(
+            event = "response.completed",
+            data = json.encodeToString(buildJsonObject {
+                put("type", "response.completed")
+                put("response", buildJsonObject {
+                    put("id", "resp_cost")
+                    put("model", "test-model")
+                    put("status", "completed")
+                    put("usage", buildJsonObject {
+                        put("input_tokens", 10)
+                        put("output_tokens", 2)
+                        put("total_tokens", 12)
+                        put("input_tokens_details", buildJsonObject {
+                            put("cached_tokens", 4)
+                        })
+                        put("cost", 0.012)
+                    })
+                })
+            }),
+        ))
+        val usage = result.chunks.filterIsInstance<StreamChunk.Usage>().single().usage
+        assertEquals(
+            TokenUsage(promptTokens = 10, completionTokens = 2, cachedTokens = 4, totalTokens = 12, cost = 0.012),
+            usage,
+        )
+    }
+
+    @Test
+    fun `non streaming response preserves usage cost`() {
+        val result = api.parseResponseOutput(buildJsonObject {
+            put("id", "resp_cost")
+            put("model", "test-model")
+            put("status", "completed")
+            put("output", buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "message")
+                    put("content", buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", "output_text")
+                            put("text", "ok")
+                        })
+                    })
+                })
+            })
+            put("usage", buildJsonObject {
+                put("input_tokens", 10)
+                put("output_tokens", 2)
+                put("total_tokens", 12)
+                put("input_tokens_details", buildJsonObject {
+                    put("cached_tokens", 4)
+                })
+                put("cost", 0.012)
+            })
+        })
+
+        assertEquals(
+            TokenUsage(promptTokens = 10, completionTokens = 2, cachedTokens = 4, totalTokens = 12, cost = 0.012),
+            result.usage,
+        )
+    }
+
+    @Test
     fun `web search events should produce one completed server tool`() {
         val decoder = ResponseApiStreamDecoder()
         val chunks = buildList {

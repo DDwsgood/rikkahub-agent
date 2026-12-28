@@ -3,11 +3,10 @@ package me.rerere.rikkahub.data.ai
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.StreamChunk
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -37,8 +36,40 @@ class TranslationHandlerTest {
     fun `incremental mode tolerates a gateway returning cumulative snapshots`() {
         val accumulator = TranslationTextAccumulator(snapshotMode = false)
         assertEquals("你", accumulator.append("你"))
-        assertEquals("你好", accumulator.append("你好"))
+        assertEquals("你你好", accumulator.append("你好"))
         assertEquals("你好世界", accumulator.append("你好世界"))
+    }
+
+    @Test
+    fun `incremental mode dedups repeated final cumulative frame once cumulative mode is confirmed`() {
+        val accumulator = TranslationTextAccumulator(snapshotMode = false)
+        assertEquals("你", accumulator.append("你"))
+        assertEquals("你你好", accumulator.append("你好"))
+        assertEquals("你好", accumulator.append("你好"))
+        assertEquals("你好", accumulator.append("你好"))
+    }
+
+    @Test
+    fun `ordinary incremental translation keeps a delta that starts with the accumulated prefix`() {
+        val incremental = TranslationTextAccumulator(TranslationAccumulationMode.INCREMENTAL)
+        assertEquals("的", incremental.append("的"))
+        assertEquals("的的确", incremental.append("的确"))
+
+        // AUTO mode must not treat one prefix overlap as proof of cumulative snapshots either.
+        val auto = TranslationTextAccumulator(snapshotMode = false)
+        assertEquals("的", auto.append("的"))
+        assertEquals("的的确", auto.append("的确"))
+    }
+
+    @Test
+    fun `incremental deltas repeated across chunks are never dropped`() {
+        val incremental = TranslationTextAccumulator(TranslationAccumulationMode.INCREMENTAL)
+        assertEquals("哈", incremental.append("哈"))
+        assertEquals("哈哈", incremental.append("哈"))
+        val auto = TranslationTextAccumulator(snapshotMode = false)
+        assertEquals("哈", auto.append("哈"))
+        assertEquals("哈哈", auto.append("哈"))
+        assertEquals("哈哈哈", auto.append("哈"))
     }
 
     @Test
@@ -64,6 +95,18 @@ class TranslationHandlerTest {
     }
 
     @Test
+    fun `collectTranslatedText snapshot mode suppresses repeated final cumulative frame`() = runBlocking {
+        val chunks = flowOf(
+            StreamChunk.TextDelta("t", "你"),
+            StreamChunk.TextDelta("t", "你好"),
+            StreamChunk.TextDelta("t", "你好"),
+            StreamChunk.TextDelta("t", "你好世界"),
+        )
+        val emitted = chunks.collectTranslatedText(snapshotMode = true).toList()
+        assertEquals(listOf("你", "你好", "你好世界"), emitted)
+    }
+
+    @Test
     fun `collectTranslatedText appends incremental deltas`() = runBlocking {
         val chunks = flowOf(
             StreamChunk.TextDelta("t", "你"),
@@ -77,7 +120,30 @@ class TranslationHandlerTest {
     }
 
     @Test
-    fun `qwen mt flash and lite request incremental output while plus uses snapshot mode`() {
+    fun `collectTranslatedText resolves cumulative gateway stream to latest snapshot`() = runBlocking {
+        val chunks = flowOf(
+            StreamChunk.TextDelta("t", "你"),
+            StreamChunk.TextDelta("t", "你好"),
+            StreamChunk.TextDelta("t", "你好世界"),
+            StreamChunk.TextDelta("t", "你好世界"),
+        )
+        val emitted = chunks.collectTranslatedText(snapshotMode = false).toList()
+        assertEquals("你好世界", emitted.last())
+        assertEquals(listOf("你", "你好世界"), emitted)
+    }
+
+    @Test
+    fun `collectTranslatedText flushes a lone prefix-overlap delta at stream end`() = runBlocking {
+        val chunks = flowOf(
+            StreamChunk.TextDelta("t", "的"),
+            StreamChunk.TextDelta("t", "的确"),
+        )
+        val emitted = chunks.collectTranslatedText(snapshotMode = false).toList()
+        assertEquals(listOf("的", "的的确"), emitted)
+    }
+
+    @Test
+    fun `qwen mt compatible request only sends translation options and chooses safe stream mode`() {
         for (modelId in listOf("qwen-mt-flash", "qwen-mt-lite", "qwen/qwen-mt-flash-2025-01-01")) {
             val plan = buildTranslationRequestPlan(
                 model = Model(modelId = modelId),
@@ -87,33 +153,37 @@ class TranslationHandlerTest {
                 translateThinkingBudget = 0,
             )
             assertFalse(modelId, plan.snapshotMode)
+            assertEquals(modelId, TranslationAccumulationMode.AUTO, plan.accumulationMode)
             val bodyByKey = plan.params.customBody.associateBy { it.key }
             assertTrue(modelId, "translation_options" in bodyByKey)
-            val incremental = bodyByKey["incremental_output"]
-            assertTrue(modelId, incremental != null)
-            assertEquals(true, incremental?.value?.jsonPrimitive?.booleanOrNull)
-            assertEquals(JsonPrimitive(true), incremental?.value)
+            assertNull(
+                "$modelId: incremental_output is not part of the OpenAI-compatible schema",
+                bodyByKey["incremental_output"],
+            )
             assertEquals("hello", plan.messages.single().toText())
         }
 
-        val plusPlan = buildTranslationRequestPlan(
-            model = Model(modelId = "qwen-mt-plus"),
-            sourceText = "hello",
-            targetLanguage = Locale.ENGLISH,
-            translatePrompt = "ignore",
-            translateThinkingBudget = 0,
-        )
-        assertTrue(plusPlan.snapshotMode)
-        val plusBody = plusPlan.params.customBody.associateBy { it.key }
-        assertTrue("translation_options" in plusBody)
-        assertNull("qwen-mt-plus only supports non-incremental streaming", plusBody["incremental_output"])
-        assertEquals("English", plusBody["translation_options"]?.value?.let {
-            (it as kotlinx.serialization.json.JsonObject)["target_lang"]?.jsonPrimitive?.content
-        })
+        for (modelId in listOf("qwen-mt-plus", "qwen-mt-turbo")) {
+            val snapshotPlan = buildTranslationRequestPlan(
+                model = Model(modelId = modelId),
+                sourceText = "hello",
+                targetLanguage = Locale.ENGLISH,
+                translatePrompt = "ignore",
+                translateThinkingBudget = 0,
+            )
+            assertTrue(modelId, snapshotPlan.snapshotMode)
+            assertEquals(modelId, TranslationAccumulationMode.SNAPSHOT, snapshotPlan.accumulationMode)
+            val body = snapshotPlan.params.customBody.associateBy { it.key }
+            assertTrue(modelId, "translation_options" in body)
+            assertNull(modelId, body["incremental_output"])
+            val targetLang = (body["translation_options"]?.value as? JsonObject)
+                ?.get("target_lang")?.jsonPrimitive?.content
+            assertEquals("English", targetLang)
+        }
     }
 
     @Test
-    fun `regular translation uses prompt and delta mode`() {
+    fun `regular translation uses prompt and incremental mode`() {
         val plan = buildTranslationRequestPlan(
             model = Model(modelId = "gpt-4o-mini"),
             sourceText = "hello",
@@ -122,6 +192,7 @@ class TranslationHandlerTest {
             translateThinkingBudget = 0,
         )
         assertFalse(plan.snapshotMode)
+        assertEquals(TranslationAccumulationMode.INCREMENTAL, plan.accumulationMode)
         assertTrue(plan.params.customBody.isEmpty())
         assertEquals("T:hello|en", plan.messages.single().toText())
     }

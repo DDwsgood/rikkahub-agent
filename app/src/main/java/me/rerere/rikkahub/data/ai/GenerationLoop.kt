@@ -528,7 +528,10 @@ internal suspend fun runTaskRetryableModelStep(
             // onSteerInjected also clears stale authorization evidence.
             onRollback(stepBaselineMessages, rollbackIds)
             taskRetryAttempt++
-            val remainingWindowMs = (anchor + retryWindowMs - monotonicClockMs()).coerceAtLeast(0L)
+            val deadlineMs = anchor + retryWindowMs
+            fun remainingBudgetMs(): Long = deadlineMs - monotonicClockMs()
+
+            var remainingWindowMs = remainingBudgetMs()
             if (remainingWindowMs <= 0L) throw failure
             val serverRetryAfterMs = retryAfterMsFromFailure(failure)
             // Cannot honor the server's Retry-After delay inside the bounded retry window;
@@ -536,6 +539,11 @@ internal suspend fun runTaskRetryableModelStep(
             if (serverRetryAfterMs != null && serverRetryAfterMs >= remainingWindowMs) throw failure
             onBeforeRetry(remainingWindowMs)
             currentCoroutineContext().ensureActive()
+            // onBeforeRetry can wait for network recovery (up to 15s). Recompute the remaining
+            // budget and re-check Retry-After against it before scheduling any sleep.
+            remainingWindowMs = remainingBudgetMs()
+            if (remainingWindowMs <= 0L) throw failure
+            if (serverRetryAfterMs != null && serverRetryAfterMs >= remainingWindowMs) throw failure
             val baseRetryDelayMs = computeTaskRetryDelayMs(
                 anchor,
                 monotonicClockMs(),
@@ -544,12 +552,18 @@ internal suspend fun runTaskRetryableModelStep(
                 windowMs = retryWindowMs,
             ) ?: throw failure
             val retryDelayMs = maxOf(baseRetryDelayMs, serverRetryAfterMs ?: 0L)
+            // The sleep must leave time for the next attempt inside the window. If it cannot,
+            // propagate the original failure rather than sleeping past the budget and later
+            // replacing it with a generic "retry window exhausted" error.
+            if (retryDelayMs >= remainingWindowMs) throw failure
             onRetryScheduled(taskRetryAttempt, retryDelayMs, failure)
             if (retryDelayMs > 0L) sleepMs(retryDelayMs)
+            currentCoroutineContext().ensureActive()
+            if (remainingBudgetMs() <= 0L) throw failure
             continue
         }
         currentCoroutineContext().ensureActive()
-        if (produced == null) throw IOException("Model retry window exhausted", lastFailure)
+        if (produced == null) throw lastFailure ?: IOException("Model retry window exhausted")
         onRecovered()
         return produced
     }

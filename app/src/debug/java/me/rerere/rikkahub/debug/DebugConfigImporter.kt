@@ -2,7 +2,6 @@ package me.rerere.rikkahub.debug
 
 import android.content.Context
 import android.content.Intent
-import java.io.File
 import java.net.URI
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonElement
@@ -167,32 +166,13 @@ internal object DebugConfigImporter {
         val startedAt = System.currentTimeMillis()
         val requestId = intent.getStringExtra("requestId")
         val deleteSource = intent.getBooleanExtra("deleteSource", true)
-        var sourceFile: File? = null
-        var sourceDeleted = false
-        var sourceDeleteAttempted = false
-
-        fun deleteSourceWithRetry(target: File): Boolean {
-            repeat(2) {
-                val deleted = runCatching { target.delete() }.getOrDefault(false)
-                if (deleted || !target.exists()) return true
-            }
-            return !target.exists()
-        }
-
-        fun finalizeSourceDeletion(): Boolean {
-            if (!deleteSource) return false
-            if (sourceDeleteAttempted) return sourceDeleted
-            sourceDeleteAttempted = true
-            val target = sourceFile ?: return sourceDeleted
-            val deleted = deleteSourceWithRetry(target)
-            sourceDeleted = deleted
-            if (deleted) sourceFile = null
-            return deleted
-        }
+        val cleanup = DebugSourceCleanup(deleteSource)
 
         try {
-            val file = DebugBridgeSupport.resolveReadableConfig(context, intent.getStringExtra("path"))
-            sourceFile = file
+            // Track the allowed canonical file before any size/read/JSON/persistence checks so
+            // empty/oversized/read/parse failures still honor deleteSource=true cleanup.
+            val file = DebugBridgeSupport.resolveAllowedConfigFile(context, intent.getStringExtra("path"))
+            cleanup.track(file)
             val bytes = try {
                 DebugBridgeSupport.readFileBounded(file, DebugBridgeSupport.MAX_CONFIG_BYTES.toInt())
             } catch (e: DebugBridgeException) {
@@ -343,8 +323,8 @@ internal object DebugConfigImporter {
                     errorCode = "internal_error"
                     errorDetail = t::class.java.simpleName.ifBlank { "unknown" }
                 }
-                val deleted = finalizeSourceDeletion()
-                if (deleteSource && !deleted) warnings += "source_delete_failed"
+                cleanup.finalize()
+                warnings += cleanup.sourceWarnings()
                 if (rollbackFailed) warnings += "partial_apply_rollback_failed"
                 val partialApplied = rollbackFailed && applied.isNotEmpty()
                 val appliedSnapshot = applied.toList()
@@ -362,8 +342,8 @@ internal object DebugConfigImporter {
                     putJsonArray("appliedFields") { appliedSnapshot.forEach { add(it) } }
                     putJsonArray("rolledBackFields") { rolledBackSnapshot.forEach { add(it) } }
                     putJsonArray("warnings") { warningSnapshot.forEach { add(it) } }
-                    put("sourceDeleted", deleted)
-                    put("sourceRetained", !deleteSource)
+                    put("sourceDeleted", cleanup.sourceDeleted)
+                    put("sourceRetained", cleanup.sourceRetained())
                 }
             }
 
@@ -393,8 +373,8 @@ internal object DebugConfigImporter {
             }
 
             if (deleteSource) {
-                val deleted = finalizeSourceDeletion()
-                if (!deleted) warnings += "source_delete_failed"
+                cleanup.finalize()
+                warnings += cleanup.sourceWarnings()
             }
             val finalSettings = updatedSettings ?: settingsStore.awaitLoadedSettings()
 
@@ -409,8 +389,8 @@ internal object DebugConfigImporter {
                 startedAtMs = startedAt,
             ) {
                 put("sourceFileName", file.name)
-                put("sourceDeleted", sourceDeleted)
-                put("sourceRetained", !deleteSource)
+                put("sourceDeleted", cleanup.sourceDeleted)
+                put("sourceRetained", cleanup.sourceRetained())
                 putJsonArray("appliedFields") { applied.forEach { add(it) } }
                 putJsonArray("providers") { providerSummaries.forEach { add(it) } }
                 putJsonObject("defaults") {
@@ -456,10 +436,8 @@ internal object DebugConfigImporter {
             }
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
-            val hadSource = sourceFile != null
-            val deleted = finalizeSourceDeletion()
-            val warningSnapshot = mutableListOf<String>()
-            if (hadSource && deleteSource && !deleted) warningSnapshot += "source_delete_failed"
+            cleanup.finalize()
+            val warningSnapshot = cleanup.sourceWarnings().toMutableList()
             val errorCode: String
             val errorDetail: String?
             if (t is DebugBridgeException) {
@@ -477,20 +455,12 @@ internal object DebugConfigImporter {
             ) {
                 put("error", errorCode)
                 errorDetail?.takeIf { it.isNotBlank() }?.let { put("detail", it) }
-                put("sourceDeleted", deleted)
-                put("sourceRetained", !deleteSource)
+                put("sourceDeleted", cleanup.sourceDeleted)
+                put("sourceRetained", cleanup.sourceRetained())
                 putJsonArray("warnings") { warningSnapshot.forEach { add(it) } }
             }
         } finally {
-            val pendingSource = sourceFile
-            if (deleteSource && !sourceDeleteAttempted && pendingSource != null) {
-                sourceDeleteAttempted = true
-                val deleted = deleteSourceWithRetry(pendingSource)
-                if (deleted || !pendingSource.exists()) {
-                    sourceDeleted = true
-                    sourceFile = null
-                }
-            }
+            cleanup.finalizePending()
         }
     }
 

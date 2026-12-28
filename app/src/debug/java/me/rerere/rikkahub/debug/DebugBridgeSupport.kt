@@ -71,7 +71,11 @@ internal object DebugBridgeSupport {
         return raw.mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
     }
 
-    fun resolveReadableConfig(context: Context, rawPath: String?): File {
+    /**
+     * Resolves a config path to a canonical regular file inside an allowed root (no size check).
+     * Callers must track the returned file for fail-safe deletion before size/read/JSON parsing.
+     */
+    fun resolveAllowedConfigFile(context: Context, rawPath: String?): File {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
         val candidate = when {
             rawPath.isNullOrBlank() -> defaultConfigFile(context)
@@ -89,6 +93,12 @@ internal object DebugBridgeSupport {
         }
         if (!allowed) throw DebugBridgeException("config_path_not_allowed")
         if (!canonical.isFile) throw DebugBridgeException("config_file_not_found")
+        return canonical
+    }
+
+    /** Compatibility helper: resolves and pre-checks emptiness/size before reading. */
+    fun resolveReadableConfig(context: Context, rawPath: String?): File {
+        val canonical = resolveAllowedConfigFile(context, rawPath)
         if (canonical.length() <= 0L) throw DebugBridgeException("config_file_empty")
         if (canonical.length() > MAX_CONFIG_BYTES) throw DebugBridgeException("config_file_too_large")
         return canonical
@@ -142,6 +152,49 @@ internal object DebugBridgeSupport {
         return (if (canonical.endsWith(".json")) canonical.dropLast(5) else canonical) + "-" + slug + ".json"
     }
 
+    /**
+     * Last-resort compatibility path when NIO moves are unavailable. Keeps a backup of any
+     * existing target so a failed second rename never destroys the previous report; the backup
+     * is only left in place (and logged) if restoring it also fails.
+     */
+    private fun legacyReplaceWithBackup(temp: File, file: File, dir: File): Boolean {
+        if (temp.renameTo(file)) return true
+        if (!file.exists()) return temp.renameTo(file)
+        return try {
+            val backup = File.createTempFile(".bak-${file.name}-", ".tmp", dir)
+            if (!backup.delete()) {
+                Log.w(TAG, "Failed to prepare report backup file=${file.name}")
+                return false
+            }
+            if (!file.renameTo(backup)) {
+                Log.w(TAG, "Failed to back up existing report file=${file.name}")
+                return false
+            }
+            if (temp.renameTo(file)) {
+                backup.delete()
+                true
+            } else {
+                val restored = runCatching {
+                    Files.move(
+                        backup.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }.isSuccess
+                if (restored) {
+                    backup.delete()
+                    Log.w(TAG, "Failed to replace report; restored previous file=${file.name}")
+                } else {
+                    Log.w(TAG, "Failed to restore report backup file=${file.name} backup=${backup.name}")
+                }
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Report backup replacement failed action=${file.name} type=${t::class.java.simpleName}")
+            false
+        }
+    }
+
     private fun writeReportAtomically(dir: File, file: File, text: String): Boolean {
         var tmp: File? = null
         return try {
@@ -170,7 +223,7 @@ internal object DebugBridgeSupport {
                 }.isSuccess
             }
             if (!moved) {
-                moved = temp.renameTo(file) || (file.delete() && temp.renameTo(file))
+                moved = legacyReplaceWithBackup(temp, file, dir)
             }
             if (!moved) {
                 Log.w(TAG, "Failed to atomically replace report file=${file.name}")

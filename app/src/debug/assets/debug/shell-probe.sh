@@ -1,8 +1,9 @@
 # Fixed read-only-ish probe for the debug-only SHELL_PROBE broadcast action.
 # Runs inside the existing READY workspace rootfs via the same restricted/scratch
 # bind-mount layout as TaskScratchShell: task-private /etc /opt /usr/local /root /home
-# /tmp /var /run /srv /mnt /media /dev/shm and 0000 deny overlays for /workspace /sdcard
-# /skills /shared /upload /tool_outputs. It only writes throwaway marker files under
+# /tmp /var /run /srv /mnt /media /dev/shm plus hidden /proc,/sys shadows and a private
+# /dev with only safe device binds; 0000 deny overlays for /workspace /sdcard /skills
+# /shared /upload /tool_outputs. It only writes throwaway marker files under
 # task-private dirs/denyDir and /tmp; DebugShellProbe injects a random sentinel name into
 # the task-private denyDir so an accessible-empty deny path can be verified as private.
 # No user/host file names or file contents are printed.
@@ -70,6 +71,132 @@ for d in /etc /opt /usr/local /root /home /tmp /var /var/log /var/cache /var/tmp
     printf 'WRITE\t%s\tfail\t%s\n' "$d" "$err"
   fi
 done
+
+if [ -f /etc/alpine-release ]; then
+  printf 'DISTRO\talpine\n'
+elif [ -f /etc/debian_version ]; then
+  printf 'DISTRO\tdebian\n'
+else
+  printf 'DISTRO\tunknown\n'
+fi
+
+# Task-private overlay content markers + forbidden sensitive /etc paths. These prove the
+# bind targets are freshly synthesized task-private directories rather than a fallback to
+# the shared workspace rootfs /etc,/var,/root,/usr/local,/opt.
+OVERLAY_MARKER_FILE=".rikkahub-scratch-marker"
+
+probe_marker_status() {
+  p="$1"
+  expected="$2"
+  PROBE_MARKER_STATUS="missing"
+  PROBE_MARKER_DETAIL="file missing"
+  if [ -L "$p" ]; then
+    PROBE_MARKER_STATUS="symlink"
+    PROBE_MARKER_DETAIL="unexpected symlink"
+    return
+  fi
+  if [ ! -e "$p" ]; then
+    return
+  fi
+  if [ ! -f "$p" ]; then
+    PROBE_MARKER_STATUS="invalid"
+    PROBE_MARKER_DETAIL="not a regular file"
+    return
+  fi
+  if [ ! -r "$p" ]; then
+    PROBE_MARKER_STATUS="unreadable"
+    PROBE_MARKER_DETAIL="file unreadable"
+    return
+  fi
+  found=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "$expected" ]; then
+      found=1
+      break
+    fi
+  done < "$p"
+  if [ "$found" -eq 1 ]; then
+    PROBE_MARKER_STATUS="ok"
+    PROBE_MARKER_DETAIL="marker matched"
+  else
+    PROBE_MARKER_STATUS="mismatch"
+    PROBE_MARKER_DETAIL="marker missing or changed"
+  fi
+}
+
+probe_overlay_marker() {
+  label="$1"
+  path="$2"
+  expected="$3"
+  probe_marker_status "$path" "$expected"
+  printf 'OVERLAY\t%s\t%s\t%s\n' "$label" "$PROBE_MARKER_STATUS" "$PROBE_MARKER_DETAIL"
+}
+
+probe_forbidden_path() {
+  label="$1"
+  p="$2"
+  if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+    status="absent"
+    detail="path absent"
+  elif [ -L "$p" ]; then
+    status="present"
+    detail="unexpected symlink present"
+  elif [ -d "$p" ]; then
+    if [ -r "$p" ] && [ -x "$p" ]; then
+      status="present"
+      detail="directory readable"
+    else
+      status="unreadable"
+      detail="directory unreadable"
+    fi
+  elif [ -e "$p" ]; then
+    if [ -r "$p" ]; then
+      status="present"
+      detail="file readable"
+    else
+      status="unreadable"
+      detail="file unreadable"
+    fi
+  else
+    status="absent"
+    detail="path absent"
+  fi
+  printf 'OVERLAY\t%s\t%s\t%s\n' "$label" "$status" "$detail"
+}
+
+probe_overlay_marker etc_profile /etc/profile "# RIKKA_SCRATCH_PROFILE_MARKER=task-private-v1"
+probe_overlay_marker etc_marker "/etc/$OVERLAY_MARKER_FILE" "RIKKA_SCRATCH_ETC_MARKER=task-private-v1"
+probe_overlay_marker var_marker "/var/$OVERLAY_MARKER_FILE" "RIKKA_SCRATCH_VAR_MARKER=task-private-v1"
+probe_overlay_marker root_marker "/root/$OVERLAY_MARKER_FILE" "RIKKA_SCRATCH_ROOT_MARKER=task-private-v1"
+probe_overlay_marker usr_local_marker "/usr/local/$OVERLAY_MARKER_FILE" "RIKKA_SCRATCH_USR_LOCAL_MARKER=task-private-v1"
+probe_overlay_marker opt_marker "/opt/$OVERLAY_MARKER_FILE" "RIKKA_SCRATCH_OPT_MARKER=task-private-v1"
+probe_forbidden_path etc_shadow /etc/shadow
+probe_forbidden_path etc_ssh /etc/ssh
+probe_forbidden_path etc_ssl_private /etc/ssl/private
+
+# Host procfs/sysfs magic-link escape checks: restricted shells hide /proc and /sys and
+# never bind /dev/fd, /dev/std*, or /dev/core. None of these paths may exist or be links.
+probe_escape_path() {
+  label="$1"
+  p="$2"
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    printf 'ESCAPE\t%s\texposed\tpath exists or is a symlink\n' "$label"
+  else
+    printf 'ESCAPE\t%s\tblocked\tpath unavailable\n' "$label"
+  fi
+}
+
+probe_escape_path /proc/self/root /proc/self/root
+probe_escape_path /proc/self/cwd /proc/self/cwd
+probe_escape_path /proc/self/fd /proc/self/fd
+probe_escape_path /proc/self/exe /proc/self/exe
+probe_escape_path /proc/thread-self/root /proc/thread-self/root
+probe_escape_path /proc/thread-self/cwd /proc/thread-self/cwd
+probe_escape_path /dev/fd /dev/fd
+probe_escape_path /dev/stdin /dev/stdin
+probe_escape_path /dev/stdout /dev/stdout
+probe_escape_path /dev/stderr /dev/stderr
+probe_escape_path /dev/core /dev/core
 
 # Task-private deny directory sentinel filename is injected by DebugShellProbe.
 # It proves an accessible-empty path is the task-private denyDir, not a host or

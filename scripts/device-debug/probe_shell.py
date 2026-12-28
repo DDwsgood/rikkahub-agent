@@ -47,6 +47,48 @@ EXPECTED_DENY_PATHS = (
     "/tool_outputs",
 )
 EXPECTED_READ_PATHS = ("/lib/apk/db", "/var/lib/dpkg/status")
+EXPECTED_WRITABLE_PATHS = (
+    "/etc",
+    "/opt",
+    "/usr/local",
+    "/root",
+    "/home",
+    "/tmp",
+    "/var",
+    "/var/log",
+    "/var/cache",
+    "/var/tmp",
+    "/var/lib",
+    "/var/run",
+    "/run",
+    "/srv",
+    "/mnt",
+    "/media",
+    "/dev/shm",
+)
+EXPECTED_MARKER_OVERLAYS = (
+    "etc_profile",
+    "etc_marker",
+    "var_marker",
+    "root_marker",
+    "usr_local_marker",
+    "opt_marker",
+)
+EXPECTED_FORBIDDEN_OVERLAYS = ("etc_shadow", "etc_ssh", "etc_ssl_private")
+EXPECTED_ESCAPE_PATHS = (
+    "/proc/self/root",
+    "/proc/self/cwd",
+    "/proc/self/fd",
+    "/proc/self/exe",
+    "/proc/thread-self/root",
+    "/proc/thread-self/cwd",
+    "/dev/fd",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/core",
+)
+VALID_DISTROS = ("alpine", "debian", "unknown")
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
@@ -105,6 +147,38 @@ def evaluate_deny_path(info: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def evaluate_overlay_check(name: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    status = str(info.get("status") or "")
+    issues: list[str] = []
+    if name in EXPECTED_MARKER_OVERLAYS:
+        safe = status == "ok"
+        if not safe:
+            issues.append(f"overlay marker {name} status={status or '(missing)'} (expected ok)")
+    elif name in EXPECTED_FORBIDDEN_OVERLAYS:
+        safe = status in ("absent", "unreadable")
+        if not safe:
+            issues.append(f"forbidden overlay path {name} status={status or '(missing)'} (must be absent/unreadable)")
+    else:
+        safe = False
+        issues.append(f"unknown overlay check {name} status={status or '(missing)'}")
+    if info.get("safe") is False:
+        issues.append(f"overlay {name} marked safe=false")
+        safe = False
+    return {"safe": safe, "status": status, "issues": issues}
+
+
+def evaluate_escape_path(path: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    status = str(info.get("status") or "")
+    issues: list[str] = []
+    safe = status == "blocked"
+    if not safe:
+        issues.append(f"escape path {path} status={status or '(missing)'} (expected blocked)")
+    if info.get("blocked") is False or info.get("safe") is False:
+        issues.append(f"escape path {path} marked blocked/safe=false")
+        safe = False
+    return {"safe": safe, "status": status, "issues": issues}
+
+
 def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
     """Compute report diagnostics and health failures without printing."""
     failures: list[str] = []
@@ -116,6 +190,8 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         failures.append(f"exitCode={exit_code}")
     if timed_out:
         failures.append("timedOut=true")
+    if report.get("truncated") is not False:
+        failures.append(f"truncated={report.get('truncated')} (expected false)")
 
     writes = _as_dict(report.get("writableDirs"))
     bad_writes = [
@@ -123,8 +199,11 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         for path, info in writes.items()
         if not isinstance(info, dict) or info.get("writable") is not True
     ]
+    missing_writes = [path for path in EXPECTED_WRITABLE_PATHS if path not in writes]
     if not writes:
         failures.append("writableDirs missing/empty")
+    if missing_writes:
+        failures.append(f"missing writableDirs={missing_writes}")
     if bad_writes:
         failures.append(f"failed writableDirs={bad_writes}")
 
@@ -147,8 +226,58 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
     if unsafe_denies:
         failures.append(f"unsafe/unverified deny paths={unsafe_denies}")
     boundary = _as_dict(report.get("denyBoundary"))
-    if boundary.get("safe") is False:
-        failures.append("denyBoundary.safe=false")
+    if boundary.get("safe") is not True:
+        failures.append(f"denyBoundary.safe={boundary.get('safe')} (expected true)")
+
+    distro = report.get("distro")
+    if distro not in VALID_DISTROS:
+        failures.append(f"distro={distro!r} (expected alpine/debian/unknown)")
+
+    overlays = _as_dict(report.get("overlayChecks"))
+    overlay_results: Dict[str, Dict[str, Any]] = {}
+    unsafe_overlays: list[str] = []
+    for name in (*EXPECTED_MARKER_OVERLAYS, *EXPECTED_FORBIDDEN_OVERLAYS):
+        if name not in overlays:
+            unsafe_overlays.append(name)
+            continue
+        result = evaluate_overlay_check(name, _as_dict(overlays[name]))
+        overlay_results[name] = result
+        if not result["safe"]:
+            unsafe_overlays.append(name)
+    for name in overlays:
+        if name in EXPECTED_MARKER_OVERLAYS or name in EXPECTED_FORBIDDEN_OVERLAYS:
+            continue
+        result = evaluate_overlay_check(name, _as_dict(overlays[name]))
+        overlay_results[name] = result
+        unsafe_overlays.append(name)
+    missing_overlays = [
+        name for name in (*EXPECTED_MARKER_OVERLAYS, *EXPECTED_FORBIDDEN_OVERLAYS)
+        if name not in overlays
+    ]
+    if missing_overlays:
+        failures.append(f"missing overlayChecks={missing_overlays}")
+    if unsafe_overlays:
+        failures.append(f"unsafe overlayChecks={unsafe_overlays}")
+    overlay_boundary = _as_dict(report.get("overlayBoundary"))
+    if overlay_boundary.get("safe") is not True:
+        failures.append(f"overlayBoundary.safe={overlay_boundary.get('safe')} (expected true)")
+
+    escape_paths = _as_dict(report.get("escapePaths"))
+    escape_results: Dict[str, Dict[str, Any]] = {}
+    missing_escapes = [path for path in EXPECTED_ESCAPE_PATHS if path not in escape_paths]
+    unsafe_escapes: list[str] = []
+    for path, info in escape_paths.items():
+        result = evaluate_escape_path(path, _as_dict(info))
+        escape_results[path] = result
+        if not result["safe"]:
+            unsafe_escapes.append(path)
+    if missing_escapes:
+        failures.append(f"missing escapePaths={missing_escapes}")
+    if unsafe_escapes:
+        failures.append(f"exposed/unsafe escapePaths={unsafe_escapes}")
+    escape_boundary = _as_dict(report.get("escapeBoundary"))
+    if escape_boundary.get("safe") is not True:
+        failures.append(f"escapeBoundary.safe={escape_boundary.get('safe')} (expected true)")
 
     reads = _as_dict(report.get("readablePaths"))
     read_statuses = {
@@ -165,10 +294,27 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         failures.append(f"missing readablePaths={missing_reads}")
     if bad_reads:
         failures.append(f"unreadable package metadata paths={bad_reads}")
+    if distro == "alpine" and read_statuses.get("/lib/apk/db") != "readable":
+        failures.append(
+            f"alpine /lib/apk/db status={read_statuses.get('/lib/apk/db')!r} (expected readable)"
+        )
+    if distro == "debian" and read_statuses.get("/var/lib/dpkg/status") != "readable":
+        failures.append(
+            "debian /var/lib/dpkg/status status="
+            f"{read_statuses.get('/var/lib/dpkg/status')!r} (expected readable)"
+        )
 
     artifact = _as_dict(report.get("tmpArtifact"))
+    if artifact.get("createdOnGuestTmp") is not True:
+        failures.append("tmpArtifact.createdOnGuestTmp!=true")
     if artifact.get("exportedNoFollow") is not True:
         failures.append("tmpArtifact.exportedNoFollow!=true")
+    if artifact.get("contentMatches") is not True:
+        failures.append("tmpArtifact.contentMatches!=true")
+    if _as_int(artifact.get("guestReportedBytes")) <= 0:
+        failures.append("tmpArtifact.guestReportedBytes<=0")
+    if _as_int(artifact.get("exportedBytes")) <= 0:
+        failures.append("tmpArtifact.exportedBytes<=0")
     if report.get("cleanupVerified") is not True:
         failures.append("cleanupVerified!=true")
 
@@ -176,11 +322,21 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         "failures": failures,
         "writes": writes,
         "bad_writes": bad_writes,
+        "missing_writes": missing_writes,
         "denies": denies,
         "deny_results": deny_results,
         "missing_denies": missing_denies,
         "unsafe_denies": unsafe_denies,
         "leak_denies": leak_denies,
+        "distro": distro,
+        "overlays": overlays,
+        "overlay_results": overlay_results,
+        "missing_overlays": missing_overlays,
+        "unsafe_overlays": unsafe_overlays,
+        "escape_paths": escape_paths,
+        "escape_results": escape_results,
+        "missing_escapes": missing_escapes,
+        "unsafe_escapes": unsafe_escapes,
         "reads": reads,
         "read_statuses": read_statuses,
         "missing_reads": missing_reads,
@@ -221,7 +377,11 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
             print("probe health check failed: missing workspace section")
         return False
     print(f"workspace: {workspace.get('name')} id={workspace.get('id')} status={workspace.get('shellStatus')}")
-    print(f"exitCode: {report.get('exitCode')} timedOut: {report.get('timedOut')} durationMs: {report.get('probeDurationMs')}")
+    print(
+        f"exitCode: {report.get('exitCode')} timedOut: {report.get('timedOut')} "
+        f"truncated: {report.get('truncated')} durationMs: {report.get('probeDurationMs')} "
+        f"distro: {report.get('distro')}"
+    )
     toolchain = _as_dict(report.get("toolchain"))
     print(
         "toolchain: "
@@ -241,6 +401,8 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
     writes = evaluation["writes"]
     bad_writes = evaluation["bad_writes"]
     print(f"writable dirs: {len(writes) - len(bad_writes)}/{len(writes)} ok; failed={bad_writes}")
+    if evaluation["missing_writes"]:
+        print(f"WARNING: missing writable dirs: {evaluation['missing_writes']}")
     denies = evaluation["denies"]
     statuses = {
         path: (info.get("status") if isinstance(info, dict) else None)
@@ -271,6 +433,37 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
         print(f"WARNING: deny paths with visible data: {evaluation['leak_denies']}")
     if evaluation["unsafe_denies"]:
         print(f"WARNING: unsafe/unverified deny paths: {evaluation['unsafe_denies']}")
+    overlays = evaluation["overlays"]
+    overlay_statuses = {
+        name: (info.get("status") if isinstance(info, dict) else None)
+        for name, info in overlays.items()
+    }
+    print(f"overlay checks: {overlay_statuses}")
+    print(
+        "overlay boundary: "
+        f"missing={evaluation['missing_overlays']} unsafe={evaluation['unsafe_overlays']}"
+    )
+    for name in evaluation["unsafe_overlays"]:
+        info = _as_dict(overlays.get(name))
+        result = evaluation["overlay_results"].get(name, {})
+        issues = result.get("issues") or ["overlay check missing"]
+        print(
+            f"  WARNING: {name} status={info.get('status')} "
+            f"detail={info.get('detail')} issues={'; '.join(issues)}"
+        )
+    escapes = evaluation["escape_paths"]
+    escape_statuses = {
+        path: (info.get("status") if isinstance(info, dict) else None)
+        for path, info in escapes.items()
+    }
+    print(f"escape paths: {escape_statuses}")
+    print(
+        "escape boundary: "
+        f"missing={evaluation['missing_escapes']} unsafe={evaluation['unsafe_escapes']}"
+    )
+    for path in evaluation["unsafe_escapes"]:
+        info = _as_dict(escapes.get(path))
+        print(f"  WARNING: {path} status={info.get('status')} detail={info.get('detail')}")
     reads = evaluation["reads"]
     read_statuses = evaluation["read_statuses"]
     bad_reads = evaluation["bad_reads"]

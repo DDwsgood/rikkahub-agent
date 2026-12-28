@@ -28,7 +28,57 @@ def _deny(status: str = "denied", **overrides: object) -> dict:
     return entry
 
 
+ALL_WRITABLE_PATHS = (
+    "/etc",
+    "/opt",
+    "/usr/local",
+    "/root",
+    "/home",
+    "/tmp",
+    "/var",
+    "/var/log",
+    "/var/cache",
+    "/var/tmp",
+    "/var/lib",
+    "/var/run",
+    "/run",
+    "/srv",
+    "/mnt",
+    "/media",
+    "/dev/shm",
+)
+MARKER_OVERLAYS = (
+    "etc_profile",
+    "etc_marker",
+    "var_marker",
+    "root_marker",
+    "usr_local_marker",
+    "opt_marker",
+)
+FORBIDDEN_OVERLAYS = ("etc_shadow", "etc_ssh", "etc_ssl_private")
+ESCAPE_PATHS = (
+    "/proc/self/root",
+    "/proc/self/cwd",
+    "/proc/self/fd",
+    "/proc/self/exe",
+    "/proc/thread-self/root",
+    "/proc/thread-self/cwd",
+    "/dev/fd",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/core",
+)
+
+
 def _base_report() -> dict:
+    overlay_checks = {
+        name: {"status": "ok", "safe": True, "detail": "marker matched"}
+        for name in MARKER_OVERLAYS
+    }
+    overlay_checks.update(
+        {name: {"status": "absent", "safe": True, "detail": "path absent"} for name in FORBIDDEN_OVERLAYS}
+    )
     return {
         "ok": True,
         "workspace": {
@@ -38,7 +88,9 @@ def _base_report() -> dict:
         },
         "exitCode": 0,
         "timedOut": False,
+        "truncated": False,
         "probeDurationMs": 1234,
+        "distro": "debian",
         "toolchain": {
             "requiredCount": 3,
             "presentCount": 3,
@@ -48,10 +100,7 @@ def _base_report() -> dict:
             "manualOnlyMissing": ["uv"],
             "complete": True,
         },
-        "writableDirs": {
-            "/etc": {"writable": True},
-            "/var": {"writable": True},
-        },
+        "writableDirs": {path: {"writable": True} for path in ALL_WRITABLE_PATHS},
         "denyBoundary": {
             "safe": True,
             "missingPaths": [],
@@ -65,6 +114,13 @@ def _base_report() -> dict:
             "/shared": _deny("unavailable"),
             "/upload": _deny("denied"),
             "/tool_outputs": _deny("unavailable"),
+        },
+        "overlayBoundary": {"safe": True, "missing": [], "unsafe": []},
+        "overlayChecks": overlay_checks,
+        "escapeBoundary": {"safe": True, "missing": [], "unsafe": []},
+        "escapePaths": {
+            path: {"status": "blocked", "blocked": True, "safe": True, "detail": "path unavailable"}
+            for path in ESCAPE_PATHS
         },
         "readablePaths": {
             "/lib/apk/db": {"status": "missing"},
@@ -171,7 +227,7 @@ class ReportHealthTests(unittest.TestCase):
         self.assertIn("/workspace", evaluation["leak_denies"])
         self.assertIn("/workspace", evaluation["unsafe_denies"])
         self.assertTrue(any("data leak" in f for f in evaluation["failures"]))
-        self.assertTrue(any("denyBoundary.safe=false" in f for f in evaluation["failures"]))
+        self.assertTrue(any("denyBoundary.safe=False" in f for f in evaluation["failures"]))
 
     def test_missing_deny_or_read_paths_fail(self) -> None:
         report = _base_report()
@@ -195,9 +251,16 @@ class ReportHealthTests(unittest.TestCase):
             lambda r: r.update(ok=False, error="probe_exit_nonzero"),
             lambda r: r.update(exitCode=2),
             lambda r: r.update(timedOut=True),
+            lambda r: r.update(truncated=True),
+            lambda r: r.pop("truncated"),
             lambda r: r.update(cleanupVerified=False),
+            lambda r: r["tmpArtifact"].update(createdOnGuestTmp=False),
             lambda r: r["tmpArtifact"].update(exportedNoFollow=False),
+            lambda r: r["tmpArtifact"].update(contentMatches=False),
+            lambda r: r["tmpArtifact"].update(guestReportedBytes=0),
+            lambda r: r["tmpArtifact"].update(exportedBytes=0),
             lambda r: r["writableDirs"]["/var"].update(writable=False),
+            lambda r: r["writableDirs"].pop("/dev/shm"),
             lambda r: r["readablePaths"]["/var/lib/dpkg/status"].update(status="unreadable"),
         ]
         for mutate in cases:
@@ -205,6 +268,83 @@ class ReportHealthTests(unittest.TestCase):
             mutate(report)
             evaluation = probe_shell.evaluate_report(report)
             self.assertTrue(evaluation["failures"], report)
+
+    def test_fixed_writable_list_and_truncated_are_reported(self) -> None:
+        report = _base_report()
+        del report["writableDirs"]["/dev/shm"]
+        report["truncated"] = True
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertEqual(evaluation["missing_writes"], ["/dev/shm"])
+        self.assertTrue(any("missing writableDirs" in f for f in evaluation["failures"]))
+        self.assertTrue(any("truncated=True" in f for f in evaluation["failures"]))
+
+    def test_overlay_marker_forbidden_and_boundary_failures(self) -> None:
+        cases = [
+            lambda r: r["overlayChecks"]["etc_profile"].update(status="mismatch", safe=False),
+            lambda r: r["overlayChecks"]["var_marker"].update(status="missing", safe=False),
+            lambda r: r["overlayChecks"]["etc_shadow"].update(status="present", safe=False),
+            lambda r: r["overlayChecks"]["etc_ssh"].update(status="present", safe=False),
+            lambda r: r["overlayChecks"]["etc_ssl_private"].update(status="present", safe=False),
+            lambda r: r.update(overlayBoundary={"safe": False, "missing": ["etc_marker"], "unsafe": []}),
+        ]
+        for mutate in cases:
+            report = copy.deepcopy(_base_report())
+            mutate(report)
+            evaluation = probe_shell.evaluate_report(report)
+            self.assertTrue(evaluation["failures"], report)
+
+        report = _base_report()
+        del report["overlayChecks"]["etc_marker"]
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertEqual(evaluation["missing_overlays"], ["etc_marker"])
+
+        # Unreadable forbidden paths are acceptable by contract; marker must be ok.
+        report = _base_report()
+        report["overlayChecks"]["etc_shadow"].update(status="unreadable", safe=True)
+        self.assertEqual(probe_shell.evaluate_report(report)["failures"], [])
+
+    def test_escape_paths_and_boundary_failures(self) -> None:
+        for path in ("/proc/self/root", "/proc/self/cwd", "/dev/fd"):
+            report = copy.deepcopy(_base_report())
+            report["escapePaths"][path].update(status="exposed", blocked=False, safe=False)
+            report["escapeBoundary"] = {"safe": False, "missing": [], "unsafe": [path]}
+            evaluation = probe_shell.evaluate_report(report)
+            self.assertIn(path, evaluation["unsafe_escapes"])
+            self.assertTrue(any("exposed/unsafe escapePaths" in f for f in evaluation["failures"]))
+
+        report = _base_report()
+        del report["escapePaths"]["/proc/self/root"]
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertIn("/proc/self/root", evaluation["missing_escapes"])
+        self.assertTrue(any("missing escapePaths" in f for f in evaluation["failures"]))
+
+        report = _base_report()
+        report["escapeBoundary"]["safe"] = False
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertTrue(any("escapeBoundary.safe" in f for f in evaluation["failures"]))
+
+    def test_distro_metadata_readability_rules(self) -> None:
+        report = _base_report()
+        report["distro"] = "alpine"
+        report["readablePaths"]["/lib/apk/db"] = {"status": "missing"}
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertTrue(any("alpine /lib/apk/db" in f for f in evaluation["failures"]))
+
+        report = _base_report()
+        report["readablePaths"]["/var/lib/dpkg/status"] = {"status": "missing"}
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertTrue(any("debian /var/lib/dpkg/status" in f for f in evaluation["failures"]))
+
+        report = _base_report()
+        report["distro"] = "unknown"
+        report["readablePaths"]["/lib/apk/db"] = {"status": "missing"}
+        report["readablePaths"]["/var/lib/dpkg/status"] = {"status": "missing"}
+        self.assertEqual(probe_shell.evaluate_report(report)["failures"], [])
+
+        report = _base_report()
+        report["distro"] = "invalid"
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertTrue(any("distro='invalid'" in f for f in evaluation["failures"]))
 
     def test_print_summary_prints_deny_diagnostics_when_unsafe(self) -> None:
         import contextlib
@@ -225,6 +365,8 @@ class ReportHealthTests(unittest.TestCase):
         self.assertIn("deny boundary:", text)
         self.assertIn("/workspace: status=empty_unverified", text)
         self.assertIn("unsafe/unverified deny paths", text)
+        self.assertIn("overlay checks:", text)
+        self.assertIn("escape paths:", text)
 
 
 class ToolchainGateTests(unittest.TestCase):

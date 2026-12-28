@@ -36,6 +36,40 @@ internal object DebugShellProbe {
     private val expectedDenyPaths = listOf(
         "/workspace", "/sdcard", "/skills", "/shared", "/upload", "/tool_outputs",
     )
+    private val expectedWritablePaths = listOf(
+        "/etc", "/opt", "/usr/local", "/root", "/home", "/tmp", "/var", "/var/log",
+        "/var/cache", "/var/tmp", "/var/lib", "/var/run", "/run", "/srv", "/mnt",
+        "/media", "/dev/shm",
+    )
+    private val expectedReadablePaths = listOf("/lib/apk/db", "/var/lib/dpkg/status")
+    private val expectedEscapePaths = listOf(
+        "/proc/self/root",
+        "/proc/self/cwd",
+        "/proc/self/fd",
+        "/proc/self/exe",
+        "/proc/thread-self/root",
+        "/proc/thread-self/cwd",
+        "/dev/fd",
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/core",
+    )
+    private val markerOverlayChecks = listOf(
+        "etc_profile",
+        "etc_marker",
+        "var_marker",
+        "root_marker",
+        "usr_local_marker",
+        "opt_marker",
+    )
+    private val forbiddenOverlayChecks = listOf("etc_shadow", "etc_ssh", "etc_ssl_private")
+
+    private fun overlayCheckSafe(name: String, status: String): Boolean = when (name) {
+        in markerOverlayChecks -> status == "ok"
+        in forbiddenOverlayChecks -> status == "absent" || status == "unreadable"
+        else -> false
+    }
 
     private data class DenyProbeInfo(
         val status: String,
@@ -76,10 +110,17 @@ internal object DebugShellProbe {
 
     private fun installDenySentinel(layout: ScratchDirLayout, sentinelName: String): Boolean = runCatching {
         val denyDir = layout.denyDir
+        WorkspaceSafeFiles.requireRealDirNoSymlink(denyDir)
         Files.setPosixFilePermissions(denyDir.toPath(), PosixFilePermissions.fromString("rwx------"))
         try {
             val sentinel = File(denyDir, sentinelName)
-            sentinel.writeText("rikka-probe-task-private-deny-sentinel\n", Charsets.UTF_8)
+            WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+                root = denyDir,
+                relPath = sentinelName,
+                bytes = "rikka-probe-task-private-deny-sentinel\n".toByteArray(Charsets.UTF_8),
+                overwrite = false,
+                displayPath = "task-private deny sentinel",
+            )
             runCatching {
                 Files.setPosixFilePermissions(sentinel.toPath(), PosixFilePermissions.fromString("---------"))
             }
@@ -206,6 +247,9 @@ internal object DebugShellProbe {
         val writes = linkedMapOf<String, Pair<Boolean, String?>>()
         val denies = linkedMapOf<String, DenyProbeInfo>()
         val reads = linkedMapOf<String, Pair<String, String?>>()
+        val overlayChecks = linkedMapOf<String, Pair<String, String?>>()
+        val escapeChecks = linkedMapOf<String, Pair<String, String?>>()
+        var distro: String? = null
         val resolv = mutableListOf<String>()
         var dns: Pair<Boolean, String?>? = null
         var tmpArtifact: Pair<Boolean, String?>? = null
@@ -271,6 +315,27 @@ internal object DebugShellProbe {
                     }
                 }
 
+                line.startsWith("OVERLAY\t") -> {
+                    val parts = line.split('\t', limit = 4)
+                    if (parts.size >= 3) {
+                        overlayChecks[parts[1]] = parts[2] to
+                            parts.getOrNull(3)?.takeIf { it.isNotBlank() }?.take(120)
+                    }
+                }
+
+                line.startsWith("ESCAPE\t") -> {
+                    val parts = line.split('\t', limit = 4)
+                    if (parts.size >= 3) {
+                        escapeChecks[parts[1]] = parts[2] to
+                            parts.getOrNull(3)?.takeIf { it.isNotBlank() }?.take(120)
+                    }
+                }
+
+                line.startsWith("DISTRO\t") -> {
+                    val parts = line.split('\t', limit = 2)
+                    if (parts.size >= 2) distro = parts[1].trim().take(32)
+                }
+
                 line.startsWith("DNS\t") -> {
                     val parts = line.split('\t', limit = 3)
                     if (parts.size >= 2) {
@@ -301,9 +366,42 @@ internal object DebugShellProbe {
         val unsafeDenyPaths = denies.filterValues { !it.safe }
         val dataLeakPaths = denies.filterValues { it.dataLeak }.keys.toList()
         val denyBoundaryOk = missingDenyPaths.isEmpty() && unsafeDenyPaths.isEmpty()
+
+        val distroValue = distro ?: "unknown"
+        val distroOk = distroValue == "alpine" || distroValue == "debian" || distroValue == "unknown"
+        val missingOverlayChecks =
+            (markerOverlayChecks + forbiddenOverlayChecks).filterNot { it in overlayChecks }
+        val unsafeOverlayChecks = overlayChecks.filter { (name, info) ->
+            !overlayCheckSafe(name, info.first)
+        }.keys.toList()
+        val overlayBoundaryOk = missingOverlayChecks.isEmpty() && unsafeOverlayChecks.isEmpty()
+
+        val missingEscapePaths = expectedEscapePaths.filterNot { it in escapeChecks }
+        val unsafeEscapePaths = escapeChecks.filterValues { it.first != "blocked" }.keys.toList()
+        val escapeBoundaryOk = missingEscapePaths.isEmpty() && unsafeEscapePaths.isEmpty()
+
+        val missingWritablePaths = expectedWritablePaths.filterNot { it in writes }
+        val failedWritablePaths = writes.filterValues { !it.first }.keys.toList()
+        val writableOk = missingWritablePaths.isEmpty() && failedWritablePaths.isEmpty()
+
+        val missingReadPaths = expectedReadablePaths.filterNot { it in reads }
+        val badReadPaths = reads.filterValues { it.first != "readable" && it.first != "missing" }
+            .keys.toList()
+        val distroReadableOk = when (distroValue) {
+            "alpine" -> reads["/lib/apk/db"]?.first == "readable"
+            "debian" -> reads["/var/lib/dpkg/status"]?.first == "readable"
+            else -> true
+        }
+        val readableOk = distroOk && missingReadPaths.isEmpty() && badReadPaths.isEmpty() && distroReadableOk
+
+        val guestReportedBytes = tmpArtifact?.second?.toIntOrNull() ?: 0
+        val artifactOk = tmpArtifact?.first == true && guestReportedBytes > 0 &&
+            artifactExported && artifactBytes > 0 && artifactMatches
+        val cleanupOk = cleanupVerified
         val executionOk = probeError == null && completedResult != null &&
-            completedResult.exitCode == 0 && !completedResult.timedOut
-        val ok = executionOk && denyBoundaryOk
+            completedResult.exitCode == 0 && !completedResult.timedOut && !completedResult.truncated
+        val ok = executionOk && denyBoundaryOk && overlayBoundaryOk && escapeBoundaryOk &&
+            writableOk && readableOk && artifactOk && cleanupOk
         val probeErrorDetail = probeError
         val denyFailureDetail = buildString {
             if (missingDenyPaths.isNotEmpty()) {
@@ -315,6 +413,60 @@ internal object DebugShellProbe {
                 append("unsafeDenyPaths=")
                 append(unsafeDenyPaths.entries.joinToString(",") { "${it.key}:${it.value.diagnostic}" })
             }
+        }.take(300)
+        val overlayFailureDetail = buildString {
+            if (missingOverlayChecks.isNotEmpty()) {
+                append("missingOverlay=")
+                append(missingOverlayChecks.joinToString(","))
+            }
+            if (unsafeOverlayChecks.isNotEmpty()) {
+                if (length > 0) append("; ")
+                append("unsafeOverlay=")
+                append(
+                    unsafeOverlayChecks.joinToString(",") { name ->
+                        "$name:${overlayChecks[name]?.first ?: "missing"}"
+                    },
+                )
+            }
+        }.take(300)
+        val escapeFailureDetail = buildString {
+            if (missingEscapePaths.isNotEmpty()) {
+                append("missingEscape=")
+                append(missingEscapePaths.joinToString(","))
+            }
+            if (unsafeEscapePaths.isNotEmpty()) {
+                if (length > 0) append("; ")
+                append("unsafeEscape=")
+                append(
+                    unsafeEscapePaths.joinToString(",") { path ->
+                        "$path:${escapeChecks[path]?.first ?: "missing"}"
+                    },
+                )
+            }
+        }.take(300)
+        val writableFailureDetail = buildString {
+            if (missingWritablePaths.isNotEmpty()) {
+                append("missingWritable=")
+                append(missingWritablePaths.joinToString(","))
+            }
+            if (failedWritablePaths.isNotEmpty()) {
+                if (length > 0) append("; ")
+                append("failedWritable=")
+                append(failedWritablePaths.joinToString(","))
+            }
+        }.take(300)
+        val readableFailureDetail = buildString {
+            append("distro=")
+            append(distroValue)
+            if (missingReadPaths.isNotEmpty()) {
+                append("; missingReadable=")
+                append(missingReadPaths.joinToString(","))
+            }
+            if (badReadPaths.isNotEmpty()) {
+                append("; badReadable=")
+                append(badReadPaths.joinToString(","))
+            }
+            if (!distroReadableOk) append("; distroMetadataUnreadable")
         }.take(300)
 
         return DebugBridgeSupport.report(
@@ -341,14 +493,34 @@ internal object DebugShellProbe {
                 put("detail", probeErrorDetail.take(300))
             } else if (completedResult?.timedOut == true) {
                 put("error", "probe_timed_out")
+            } else if (completedResult == null) {
+                put("error", "probe_failed")
             } else {
-                val failedExitCode = completedResult?.exitCode?.takeIf { it != 0 }
+                val failedExitCode = completedResult.exitCode.takeIf { it != 0 }
                 if (failedExitCode != null) {
                     put("error", "probe_exit_nonzero")
                     put("detail", "exitCode=$failedExitCode")
+                } else if (completedResult.truncated) {
+                    put("error", "probe_output_truncated")
                 } else if (!denyBoundaryOk) {
                     put("error", "deny_boundary_failed")
                     if (denyFailureDetail.isNotBlank()) put("detail", denyFailureDetail)
+                } else if (!overlayBoundaryOk) {
+                    put("error", "overlay_boundary_failed")
+                    if (overlayFailureDetail.isNotBlank()) put("detail", overlayFailureDetail)
+                } else if (!escapeBoundaryOk) {
+                    put("error", "escape_boundary_failed")
+                    if (escapeFailureDetail.isNotBlank()) put("detail", escapeFailureDetail)
+                } else if (!writableOk) {
+                    put("error", "writable_dirs_failed")
+                    if (writableFailureDetail.isNotBlank()) put("detail", writableFailureDetail)
+                } else if (!readableOk) {
+                    put("error", "readable_paths_failed")
+                    put("detail", readableFailureDetail)
+                } else if (!artifactOk) {
+                    put("error", "tmp_artifact_failed")
+                } else if (!cleanupOk) {
+                    put("error", "cleanup_unverified")
                 }
             }
             putJsonObject("tools") {
@@ -398,6 +570,36 @@ internal object DebugShellProbe {
                         put("writeCleanupOk", info.writeCleanupOk)
                         put("privateSentinelVisible", info.privateSentinelVisible)
                         info.detail?.let { detail -> put("detail", detail) }
+                    }
+                }
+            }
+            put("distro", distroValue)
+            putJsonObject("overlayBoundary") {
+                put("safe", overlayBoundaryOk)
+                putJsonArray("missing") { missingOverlayChecks.forEach { add(it) } }
+                putJsonArray("unsafe") { unsafeOverlayChecks.forEach { add(it) } }
+            }
+            putJsonObject("overlayChecks") {
+                overlayChecks.forEach { (name, info) ->
+                    putJsonObject(name) {
+                        put("status", info.first)
+                        put("safe", overlayCheckSafe(name, info.first))
+                        info.second?.let { detail -> put("detail", detail) }
+                    }
+                }
+            }
+            putJsonObject("escapeBoundary") {
+                put("safe", escapeBoundaryOk)
+                putJsonArray("missing") { missingEscapePaths.forEach { add(it) } }
+                putJsonArray("unsafe") { unsafeEscapePaths.forEach { add(it) } }
+            }
+            putJsonObject("escapePaths") {
+                escapeChecks.forEach { (path, info) ->
+                    putJsonObject(path) {
+                        put("status", info.first)
+                        put("blocked", info.first == "blocked")
+                        put("safe", info.first == "blocked")
+                        info.second?.let { detail -> put("detail", detail) }
                     }
                 }
             }

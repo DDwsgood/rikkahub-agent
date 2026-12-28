@@ -166,10 +166,16 @@ internal fun RikkaUiView(
     }
 
     val doc = remember(source, streaming) { RikkaUiParser.parse(source, streaming = streaming) }
-    val extractedTitle = remember(doc) { extractRikkaDocTitle(doc.children) }
+    val exportSurfaceHolder = remember { arrayOfNulls<RikkaUiSurface>(1) }
     val exportCsvFn by rememberUpdatedState<(List<Map<*, *>>, List<Pair<String, String>>?) -> Unit>({ rows, cols ->
         coroutineScope.launch {
             val csv = withContext(Dispatchers.Default) { RikkaUiDataBridge.toCsv(rows, cols) }
+            val titleSurface = exportSurfaceHolder[0]
+            val extractedTitle = if (titleSurface != null) {
+                extractRikkaDocTitle(doc.children, titleSurface, titleSurface.rootScope)
+            } else {
+                extractRikkaDocTitle(doc.children)
+            }
             val ok = rows.isNotEmpty() && exportRikkaTableCsv(context, csv, extractedTitle ?: "rikka-table")
             toastMsg = context.getString(if (ok) R.string.rikka_ui_export_success else R.string.rikka_ui_export_failed)
         }
@@ -229,6 +235,7 @@ internal fun RikkaUiView(
         )
     }
 
+    exportSurfaceHolder[0] = surface
     surface.update(doc)
     // Load on IO before allowing gestures/timers, so a late restore cannot replace an edit.
     val persistKeys = if (surfaceKey == null) emptyList() else surface.persistKeys.filter { !it.shared || viewerId != null }
@@ -362,8 +369,8 @@ internal fun RikkaUiView(
             } else {
                 val cardSource = RikkaUiDataBridge.pinSource(source, doc, card)
                 if (cardSource != null) {
-                    val title = extractRikkaDocTitle(listOf(card))
-                        ?: card.children.filterIsInstance<RikkaNode.Text>().firstOrNull()?.value?.trim()?.takeIf { it.isNotBlank() }
+                    val title = extractRikkaDocTitle(listOf(card), surface, surface.rootScope)
+                        ?: collectPlainText(card.children, surface, surface.rootScope).takeIf { it.isNotBlank() }
                     stateStore.pinWidget(PinnedRikkaWidget(
                         id = id,
                         title = title?.take(32) ?: "rikka-ui",
@@ -464,24 +471,102 @@ internal fun RikkaUiView(
     }
 }
 
-private fun extractRikkaDocTitle(nodes: List<RikkaNode>): String? {
+private fun isStaticallyHidden(node: RikkaNode.ElementNode): Boolean {
+    var present = false
+    var value: Any? = null
+    var resolved = true
+    for (attr in node.attrs) {
+        when {
+            attr.name == "show" || attr.name == "bind:show" -> when (val attrValue = attr.value) {
+                is RikkaAttrValue.Static -> {
+                    present = true
+                    value = attrValue.value
+                }
+                is RikkaAttrValue.ExprVal -> {
+                    val literal = attrValue.expr as? RikkaExpr.Literal
+                    if (literal != null) {
+                        present = true
+                        value = literal.value
+                    } else {
+                        resolved = false
+                    }
+                }
+                is RikkaAttrValue.TemplateVal -> {
+                    if (attrValue.parts.all { it is TemplatePart.Lit }) {
+                        present = true
+                        value = attrValue.parts.joinToString("") { (it as TemplatePart.Lit).text }
+                    } else {
+                        resolved = false
+                    }
+                }
+            }
+            attr.name == "..." -> resolved = false
+        }
+    }
+    return resolved && present && !RikkaUiExpr.isTruthy(value)
+}
+
+internal fun extractRikkaDocTitle(
+    nodes: List<RikkaNode>,
+    surface: RikkaUiSurface? = null,
+    scope: RikkaUiExpr.RikkaScope? = null,
+): String? {
+    var currentScope = scope
+    var scopeOwned = false
     for (n in nodes) {
         when (n) {
+            is RikkaNode.ConstNode -> {
+                val sc = currentScope
+                if (surface != null && sc != null) {
+                    if (!scopeOwned) {
+                        currentScope = sc.child()
+                        scopeOwned = true
+                    }
+                    RikkaUiExpr.declarePattern(
+                        currentScope!!,
+                        n.pattern,
+                        surface.evalExpr(n.expr, currentScope!!),
+                    )
+                }
+            }
             is RikkaNode.ElementNode -> {
+                val sc = currentScope
+                if (surface != null && sc != null) {
+                    if (!RikkaUiVisibility.isElementVisible(n, surface, sc)) continue
+                } else if (isStaticallyHidden(n)) {
+                    continue
+                }
                 if (n.name == "title") {
-                    val txt = n.children.mapNotNull {
-                        when (it) {
-                            is RikkaNode.Text -> it.value
-                            is RikkaNode.Markdown -> it.text
-                            else -> null
-                        }
-                    }.joinToString("").trim()
+                    val txt = if (surface != null && sc != null) {
+                        collectPlainText(n.children, surface, sc)
+                    } else {
+                        n.children.mapNotNull {
+                            when (it) {
+                                is RikkaNode.Text -> it.value
+                                is RikkaNode.Markdown -> it.text
+                                else -> null
+                            }
+                        }.joinToString("").trim()
+                    }
                     if (txt.isNotEmpty()) return txt
                 }
-                extractRikkaDocTitle(n.children)?.let { return it }
+                extractRikkaDocTitle(n.children, surface, sc)?.let { return it }
             }
-            is RikkaNode.Scoped -> extractRikkaDocTitle(n.children)?.let { return it }
-            is RikkaNode.IfNode -> n.branches.forEach { b -> extractRikkaDocTitle(b.children)?.let { return it } }
+            is RikkaNode.Scoped -> {
+                if (surface == null || RikkaUiVisibility.isScopedVisible(n, surface)) {
+                    extractRikkaDocTitle(n.children, surface, n.scope)?.let { return it }
+                }
+            }
+            is RikkaNode.IfNode -> if (surface != null && currentScope != null) {
+                val branch = n.branches.firstOrNull { branch ->
+                    branch.test == null || RikkaUiExpr.isTruthy(surface.evalExpr(branch.test, currentScope!!))
+                }
+                if (branch != null) {
+                    extractRikkaDocTitle(branch.children, surface, currentScope)?.let { return it }
+                }
+            } else {
+                n.branches.forEach { b -> extractRikkaDocTitle(b.children)?.let { return it } }
+            }
             else -> {}
         }
     }
@@ -1212,16 +1297,30 @@ internal fun collectPlainText(
     scope: RikkaUiExpr.RikkaScope,
 ): String {
     val sb = StringBuilder()
+    var currentScope = scope
+    var scopeOwned = false
+    fun ensureOwnScope() {
+        if (!scopeOwned) {
+            currentScope = scope.child()
+            scopeOwned = true
+        }
+    }
     for (n in nodes) {
         when (n) {
+            is RikkaNode.ConstNode -> {
+                ensureOwnScope()
+                RikkaUiExpr.declarePattern(currentScope, n.pattern, surface.evalExpr(n.expr, currentScope))
+            }
             is RikkaNode.Text -> sb.append(n.value)
             is RikkaNode.Markdown -> sb.append(n.text)
-            is RikkaNode.ExprNode -> sb.append(RikkaUiExpr.displayValue(surface.evalExpr(n.expr, scope)).orEmpty())
+            is RikkaNode.ExprNode -> sb.append(
+                RikkaUiExpr.displayValue(surface.evalExpr(n.expr, currentScope)).orEmpty()
+            )
             is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(n, surface)) {
                 sb.append(collectPlainText(n.children, surface, n.scope))
             }
-            is RikkaNode.ElementNode -> if (RikkaUiVisibility.isElementVisible(n, surface, scope)) {
-                sb.append(collectPlainText(n.children, surface, scope))
+            is RikkaNode.ElementNode -> if (RikkaUiVisibility.isElementVisible(n, surface, currentScope)) {
+                sb.append(collectPlainText(n.children, surface, currentScope))
             }
             else -> {}
         }
@@ -1620,12 +1719,17 @@ private fun RenderGrid(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
                             minWidth = cellWidth,
                             maxWidth = cellWidth,
                             minHeight = 0,
-                            maxHeight = if (constraints.hasBoundedHeight) constraints.maxHeight else Constraints.Infinity,
+                            maxHeight = Constraints.Infinity,
                         )
                         val (cellNode, cellCtx) = cells[placement.index]
                         val key = "grid_${placement.index}_${(cellNode as? RikkaNode.ElementNode)?.pos ?: -1}"
                         val placeable = subcompose(key) {
-                            RenderSingleNode(cellNode, cellCtx)
+                            // A cell can expand to multiple layout roots (unknown components,
+                            // legacy blocks, custom artifact renderers). Wrap them in one Column
+                            // so every visible root is measured and stacked instead of truncating.
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                RenderSingleNode(cellNode, cellCtx)
+                            }
                         }.firstOrNull()?.measure(childConstraints)
                         rowPlaceables += placement to placeable
                         rowHeight = maxOf(rowHeight, placeable?.height ?: 0)
@@ -1825,6 +1929,7 @@ private fun RenderList(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
     val marker = props["marker"]?.toString()?.lowercase() ?: "bullet"
     val gap = spacingDp(props["gap"], 8.dp)
     val entries = flattenFlowEntries(node.children, ctx.copy(inRow = false), mergeContiguousText = false)
+    if (entries.isEmpty()) return
     var itemIdx = 0
     Column(
         modifier = Modifier.fillBlockWidth(ctx),

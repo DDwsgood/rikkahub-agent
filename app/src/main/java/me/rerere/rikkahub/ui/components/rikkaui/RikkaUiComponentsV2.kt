@@ -272,7 +272,11 @@ internal fun RenderTabs(
         } else null
     }
 
-    val tabs = childTabs.ifEmpty {
+    val tabs = if (RikkaUiVisibility.hasDeclaredElement(node.children, "Tab")) {
+        // Explicit <Tab> declarations own the tab set. If every declared tab is hidden,
+        // render nothing instead of reviving a hidden page from the legacy options fallback.
+        childTabs
+    } else {
         (props["options"] as? List<*>)?.mapNotNull { item ->
             when (item) {
                 is String -> TabEntry(item, item, null, null, emptyList(), ctx)
@@ -291,7 +295,15 @@ internal fun RenderTabs(
     val bindExpr = findBindExpr(node, "value")
     val changeExpr = findHandlerExpr(node, "change")
     val controlledVal = props["value"]?.toString()
-    var localVal by remember(tabs.first().value) { mutableStateOf(controlledVal ?: tabs.first().value) }
+    var localVal by remember(node.pos, ctx.surface) {
+        mutableStateOf(controlledVal?.takeIf { v -> tabs.any { it.value == v } } ?: tabs.first().value)
+    }
+    val visibleValues = tabs.map { it.value }
+    LaunchedEffect(visibleValues, controlledVal) {
+        if (controlledVal == null && tabs.none { it.value == localVal }) {
+            localVal = tabs.first().value
+        }
+    }
     val currentVal = controlledVal ?: localVal
     val activeTab = tabs.firstOrNull { it.value == currentVal } ?: tabs.first()
 

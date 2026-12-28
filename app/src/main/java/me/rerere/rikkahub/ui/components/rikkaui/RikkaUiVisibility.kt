@@ -74,7 +74,33 @@ internal object RikkaUiVisibility {
     fun visibilityAttrs(node: RikkaNode.ElementNode): List<RikkaAttr> =
         node.attrs.filter { it.name == "show" || it.name == "bind:show" || it.name == "..." }
 
-    /** True when at least one rendered child remains visible under the current state. */
+    /** True when any node in the tree mentions [name], even if currently hidden by `show`. */
+    fun hasDeclaredElement(nodes: List<RikkaNode>, name: String): Boolean = nodes.any { node ->
+        when (node) {
+            is RikkaNode.ElementNode -> node.name == name || hasDeclaredElement(node.children, name)
+            is RikkaNode.Scoped -> hasDeclaredElement(node.children, name)
+            is RikkaNode.IfNode -> node.branches.any { hasDeclaredElement(it.children, name) }
+            is RikkaNode.EachNode -> hasDeclaredElement(node.children, name) ||
+                (node.empty?.let { hasDeclaredElement(it, name) } == true)
+            else -> false
+        }
+    }
+
+    private val SELF_VISIBLE_TAGS = setOf(
+        "icon", "divider", "spacer", "image", "Media", "SearchImage",
+        "card", "Collapsible", "Step", "Tab", "list-item",
+        "Slider", "Segmented", "Button", "Stepper", "Toggle", "MetricRow",
+        "Callout", "Progress", "Stat", "Flow", "Tree", "Sequence", "Plot",
+        "Chart", "DataTable", "SourceList", "TextInput", "Flashcard", "Quiz",
+        "QRCode", "Gauge", "Number", "CodeBlock", "Skeleton", "svg",
+    )
+
+    private val TEXT_ONLY_TAGS = setOf("text", "title", "link")
+
+    /**
+     * True when at least one node produces visible content under the current state.
+     * Structural containers recurse into children instead of counting an empty wrapper.
+     */
     fun hasVisibleNodes(
         nodes: List<RikkaNode>,
         surface: RikkaUiSurface,
@@ -94,16 +120,43 @@ internal object RikkaUiVisibility {
                 is RikkaNode.Scoped -> if (isScopedVisible(node, surface) &&
                     hasVisibleNodes(node.children, surface, node.scope)
                 ) return true
-                is RikkaNode.ElementNode -> if (isElementVisible(node, surface, currentScope) &&
-                    (node.svg || node.name !in RikkaUiTags.DECLARATION_TAGS)
-                ) return true
+                is RikkaNode.ElementNode -> {
+                    if (!isElementVisible(node, surface, currentScope) ||
+                        (!node.svg && node.name in RikkaUiTags.DECLARATION_TAGS)
+                    ) continue
+                    when (node.name) {
+                        in TEXT_ONLY_TAGS -> if (collectPlainText(node.children, surface, currentScope).isNotBlank()) {
+                            return true
+                        }
+                        "badge" -> {
+                            val (iconPresent, iconValue) = resolveProp(node, "icon", surface, currentScope)
+                            if ((iconPresent && iconValue?.toString()?.isNotBlank() == true) ||
+                                collectPlainText(node.children, surface, currentScope).isNotBlank()
+                            ) return true
+                        }
+                        "Tabs" -> {
+                            val hasDeclaredTabs = hasDeclaredElement(node.children, "Tab")
+                            if (!hasDeclaredTabs) {
+                                val options = resolveProp(node, "options", surface, currentScope).second as? List<*>
+                                if (!options.isNullOrEmpty()) return true
+                            }
+                            if (hasVisibleNodes(node.children, surface, currentScope)) return true
+                        }
+                        "box", "row", "grid", "grid-item", "list", "Steps" -> {
+                            if (hasVisibleNodes(node.children, surface, currentScope)) return true
+                        }
+                        in SELF_VISIBLE_TAGS -> return true
+                        else -> if (hasVisibleNodes(node.children, surface, currentScope)) return true
+                    }
+                }
                 is RikkaNode.Markdown -> if (node.text.isNotBlank()) return true
                 is RikkaNode.Text -> if (node.value.isNotBlank()) return true
-                is RikkaNode.ExprNode,
-                is RikkaNode.LegacyBlock,
-                is RikkaNode.LegacyHtmlWidget,
-                is RikkaNode.ArtifactRef,
-                -> return true
+                is RikkaNode.ExprNode -> {
+                    val displayed = RikkaUiExpr.displayValue(surface.evalExpr(node.expr, currentScope))
+                    if (!displayed.isNullOrBlank()) return true
+                }
+                is RikkaNode.LegacyBlock -> if (node.source.isNotBlank()) return true
+                is RikkaNode.LegacyHtmlWidget, is RikkaNode.ArtifactRef -> return true
                 else -> {}
             }
         }

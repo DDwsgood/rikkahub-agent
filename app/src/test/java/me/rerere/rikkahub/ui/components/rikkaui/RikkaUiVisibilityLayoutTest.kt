@@ -318,4 +318,119 @@ class RikkaUiVisibilityLayoutTest {
         val root = doc.children.single() as RikkaNode.ElementNode
         assertEquals("visibleok", collectPlainText(root.children, surface, surface.rootScope))
     }
+
+    @Test
+    fun `grid unknown component cell keeps all root children`() {
+        val doc = RikkaUiParser.parse(
+            """
+            <state n={1} />
+            <grid columns={2}>
+              <Foo><text>A</text><text>B</text></Foo>
+              <text>C</text>
+            </grid>
+            """.trimIndent()
+        )
+        val surface = RikkaUiSurface()
+        surface.update(doc)
+        val grid = element(expanded(surface, doc), "grid")
+        val cells = collectVisibleGridCells(grid.children, surface, surface.rootScope)
+        assertEquals(2, cells.size)
+        val foo = cells[0].first as RikkaNode.ElementNode
+        assertEquals("Foo", foo.name)
+        val textChildren = foo.children.filterIsInstance<RikkaNode.ElementNode>().filter { it.name == "text" }
+        assertEquals(2, textChildren.size)
+        assertEquals("A", collectPlainText(textChildren[0].children, surface, cells[0].second))
+        assertEquals("B", collectPlainText(textChildren[1].children, surface, cells[0].second))
+    }
+
+    @Test
+    fun `hidden declared tabs suppress options fallback while options only tabs still render`() {
+        val hiddenDoc = RikkaUiParser.parse(
+            """
+            <Tabs options={["fallback"]}>
+              <Tab show={false} value="a" label="A"><text>hidden page</text></Tab>
+            </Tabs>
+            """.trimIndent()
+        )
+        val hiddenSurface = RikkaUiSurface()
+        hiddenSurface.update(hiddenDoc)
+        val hiddenTabs = element(expanded(hiddenSurface, hiddenDoc), "Tabs")
+        assertTrue(RikkaUiVisibility.hasDeclaredElement(hiddenTabs.children, "Tab"))
+        assertTrue(flattenVisibleFlowEntries(hiddenTabs.children, hiddenSurface, hiddenSurface.rootScope, false).isEmpty())
+        assertFalse(RikkaUiVisibility.hasVisibleNodes(listOf(hiddenTabs), hiddenSurface, hiddenSurface.rootScope))
+
+        val optionsDoc = RikkaUiParser.parse("""<Tabs options={["fallback"]} />""")
+        val optionsSurface = RikkaUiSurface()
+        optionsSurface.update(optionsDoc)
+        val optionsTabs = element(expanded(optionsSurface, optionsDoc), "Tabs")
+        assertFalse(RikkaUiVisibility.hasDeclaredElement(optionsTabs.children, "Tab"))
+        assertTrue(RikkaUiVisibility.hasVisibleNodes(listOf(optionsTabs), optionsSurface, optionsSurface.rootScope))
+
+        val allHidden = RikkaUiParser.parse(
+            """
+            <Steps>
+              <Step show={false} title="hidden 1" />
+              <Step show={false} title="hidden 2" />
+            </Steps>
+            <list>
+              <list-item show={false}>hidden</list-item>
+            </list>
+            """.trimIndent()
+        )
+        val allHiddenSurface = RikkaUiSurface()
+        allHiddenSurface.update(allHidden)
+        val allExpanded = expanded(allHiddenSurface, allHidden)
+        val steps = element(allExpanded, "Steps")
+        val list = element(allExpanded, "list")
+        assertTrue(flattenVisibleFlowEntries(steps.children, allHiddenSurface, allHiddenSurface.rootScope, false).isEmpty())
+        assertTrue(flattenVisibleFlowEntries(list.children, allHiddenSurface, allHiddenSurface.rootScope, false).isEmpty())
+    }
+
+    @Test
+    fun `plain text and title extraction follow const scopes and visibility`() {
+        val doc = RikkaUiParser.parse(
+            """
+            <state showTitle={false} />
+            <text>{@const showIt = true}<badge show={showIt}>yes</badge>ok<badge show={!showIt}>no</badge></text>
+            <text>{@const label = "Hi"}<text>{label}</text></text>
+            <title show={showTitle}>Hidden</title>
+            <title show={!showTitle}>Shown</title>
+            """.trimIndent()
+        )
+        val surface = RikkaUiSurface()
+        surface.update(doc)
+        val texts = doc.children.filterIsInstance<RikkaNode.ElementNode>().filter { it.name == "text" }
+        assertEquals("yesok", collectPlainText(texts[0].children, surface, surface.rootScope))
+        assertEquals("Hi", collectPlainText(texts[1].children, surface, surface.rootScope))
+        assertEquals("Shown", extractRikkaDocTitle(doc.children, surface, surface.rootScope))
+        val titles = doc.children.filterIsInstance<RikkaNode.ElementNode>().filter { it.name == "title" }
+        assertNull(extractRikkaDocTitle(listOf(titles[0]), surface, surface.rootScope))
+        assertEquals("Shown", extractRikkaDocTitle(listOf(titles[1]), surface, surface.rootScope))
+
+        val staticHidden = RikkaUiParser.parse("""<title show={false}>Hidden</title>""")
+        assertNull(extractRikkaDocTitle(staticHidden.children))
+    }
+
+    @Test
+    fun `visible content check ignores empty wrappers and empty expressions`() {
+        fun childrenOf(source: String): Pair<List<RikkaNode>, RikkaUiSurface> {
+            val doc = RikkaUiParser.parse(source)
+            val surface = RikkaUiSurface()
+            surface.update(doc)
+            val root = doc.children.single() as RikkaNode.ElementNode
+            return root.children to surface
+        }
+        fun visibleChildren(source: String): Boolean {
+            val (children, surface) = childrenOf(source)
+            return RikkaUiVisibility.hasVisibleNodes(children, surface, surface.rootScope)
+        }
+
+        assertFalse(visibleChildren("""<Step title="x"><box show={true} /></Step>"""))
+        assertFalse(visibleChildren("""<Step title="x">{''}</Step>"""))
+        assertFalse(visibleChildren("""<box><text show={false}>hidden</text></box>"""))
+        assertTrue(visibleChildren("""<Step title="x"><divider /></Step>"""))
+        assertTrue(visibleChildren("""<Step title="x"><text>shown</text></Step>"""))
+        assertTrue(visibleChildren("""<Step title="x"><badge icon="sun" /></Step>"""))
+        assertTrue(visibleChildren("""<Step title="x"><box><text>shown</text></box></Step>"""))
+    }
 }

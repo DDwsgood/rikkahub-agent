@@ -137,6 +137,14 @@ internal fun ASRState.afterSocketClosed(): ASRState =
         copy(status = ASRStatus.Idle, errorMessage = null)
     }
 
+/** Error transition must not overwrite an in-progress stop handshake. */
+internal fun ASRState.afterError(message: String): ASRState =
+    if (status == ASRStatus.Stopping) {
+        this
+    } else {
+        copy(status = ASRStatus.Error, errorMessage = message)
+    }
+
 class OpenAIRealtimeASRController(
     private val context: Context,
     private val httpClient: OkHttpClient,
@@ -204,7 +212,11 @@ class OpenAIRealtimeASRController(
                 Log.e(TAG, "Realtime ASR websocket failed", t)
                 pending.value = PendingTranscription()
                 releaseRecorder()
-                setError(t.message ?: "ASR websocket failed")
+                // Stop-phase socket failures are cleanup noise; preserve Stopping so the stop
+                // handshake can settle normally to Idle instead of flashing an error.
+                if (state.value.status != ASRStatus.Stopping) {
+                    setError(t.message ?: "ASR websocket failed")
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -375,8 +387,14 @@ class OpenAIRealtimeASRController(
 
             "conversation.item.input_audio_transcription.failed" -> {
                 val itemId = event.optString("item_id", "default")
-                pending.update { it.finished(itemId) }
-                setError(event.optJSONObject("error")?.optString("message") ?: "ASR transcription failed")
+                val message = event.optJSONObject("error")?.optString("message") ?: "ASR transcription failed"
+                if (state.value.status == ASRStatus.Stopping) {
+                    Log.w(TAG, "ASR transcription failed while stopping: $message")
+                    pending.value = PendingTranscription()
+                } else {
+                    pending.update { it.finished(itemId) }
+                    setError(message)
+                }
             }
 
             "error" -> {
@@ -411,12 +429,7 @@ class OpenAIRealtimeASRController(
     }
 
     private fun setError(message: String) {
-        _state.update {
-            it.copy(
-                status = ASRStatus.Error,
-                errorMessage = message
-            )
-        }
+        _state.update { it.afterError(message) }
     }
 
     private fun releaseRecorder() {

@@ -227,4 +227,20 @@ class RealtimeStopTransportTest {
         val error = ASRState(status = ASRStatus.Error, errorMessage = "boom")
         assertEquals(error, error.afterSocketClosed())
     }
+
+    @Test
+    fun `error transition preserves Stopping and sets Error otherwise`() {
+        val stopping = ASRState(
+            status = ASRStatus.Stopping,
+            isAvailable = true,
+            transcript = "partial",
+        )
+        assertEquals(stopping, stopping.afterError("websocket failed"))
+
+        val listening = ASRState(status = ASRStatus.Listening, isAvailable = true)
+        val errored = listening.afterError("websocket failed")
+        assertEquals(ASRStatus.Error, errored.status)
+        assertEquals("websocket failed", errored.errorMessage)
+        assertTrue(errored.isAvailable)
+    }
 }

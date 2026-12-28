@@ -1448,7 +1448,21 @@ class EncryptedCredentialStoreTest {
             throw AssertionError("expected CredentialWriteException")
         } catch (e: CredentialWriteException) {
             assertEquals(expectedMessage, e.message)
-            return e
+            // kotlinx.coroutines debug stack-trace recovery may copy the exception at the
+            // withContext(NonCancellable + ioDispatcher) boundary and attach the original as its
+            // cause. Unwrap those same-message recovery copies so callers can assert the real
+            // persistence cause (IOException/SyncFailedException/null) of the production throw.
+            var original = e
+            while (true) {
+                val cause = original.cause
+                if (cause is CredentialWriteException && cause.message == original.message) {
+                    original = cause
+                } else {
+                    break
+                }
+            }
+            assertEquals(expectedMessage, original.message)
+            return original
         }
     }
 

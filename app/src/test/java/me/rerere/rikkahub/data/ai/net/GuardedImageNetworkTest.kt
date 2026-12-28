@@ -105,7 +105,9 @@ class GuardedImageNetworkTest {
             )
             assertTrue(pngFile.readBytes().contentEquals(png))
 
-            // Redirect to a private literal must fail before writing.
+            // Redirect from a public HTTP source to a private literal must fail before writing.
+            // (Use HTTP->HTTP here so this exercises the private-target check, not the
+            // HTTPS->HTTP downgrade check below.)
             val redirectPrivate = OkHttpClient.Builder().addInterceptor { chain ->
                 Response.Builder()
                     .request(chain.request())
@@ -117,7 +119,7 @@ class GuardedImageNetworkTest {
                     .build()
             }.build()
             assertDownloadRejected(
-                "https://example.com/a.png",
+                "http://example.com/a.png",
                 File(dir, "redirect.img"),
                 redirectPrivate,
                 expectedMessage = "blocked_image_redirect",

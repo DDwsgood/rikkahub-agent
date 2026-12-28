@@ -236,4 +236,73 @@ class RerunToolPolicyTest {
         assertTrue(workerPrompt.contains("<user_request_verbatim>"))
         assertFalse(workerPrompt.contains("rikka-ui", ignoreCase = true))
     }
+
+    @Test
+    fun `dynamic pack delta and scratch fallback fail closed across grant revoke and global off`() {
+        val granted = resolveDynamicTaskPackDelta(emptySet(), setOf(CapabilityPack.WORKSPACE))
+        assertEquals(setOf(CapabilityPack.WORKSPACE), granted.addedPacks)
+        assertTrue(granted.removedPacks.isEmpty())
+
+        val revoked = resolveDynamicTaskPackDelta(setOf(CapabilityPack.WORKSPACE), emptySet())
+        assertTrue(revoked.addedPacks.isEmpty())
+        assertEquals(setOf(CapabilityPack.WORKSPACE), revoked.removedPacks)
+
+        val globalWorkspace = setOf(CapabilityPack.WORKSPACE)
+        assertTrue(
+            shouldProvideScratchFallbackAfterPackChange(
+                delta = revoked,
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                currentPacks = emptySet(),
+                boundWorkspaceReady = true,
+            ),
+        )
+        assertFalse(
+            shouldProvideScratchFallbackAfterPackChange(
+                delta = revoked,
+                isActiveTask = false,
+                globalEnabledPacks = globalWorkspace,
+                currentPacks = emptySet(),
+                boundWorkspaceReady = true,
+            ),
+        )
+        assertFalse(
+            shouldProvideScratchFallbackAfterPackChange(
+                delta = revoked,
+                isActiveTask = true,
+                globalEnabledPacks = emptySet(),
+                currentPacks = emptySet(),
+                boundWorkspaceReady = true,
+            ),
+        )
+        assertFalse(
+            shouldProvideScratchFallbackAfterPackChange(
+                delta = revoked,
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                currentPacks = emptySet(),
+                boundWorkspaceReady = false,
+            ),
+        )
+        assertFalse(
+            "granting WORKSPACE must not fall back to scratch",
+            shouldProvideScratchFallbackAfterPackChange(
+                delta = granted,
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                currentPacks = setOf(CapabilityPack.WORKSPACE),
+                boundWorkspaceReady = true,
+            ),
+        )
+        assertFalse(
+            "scratch must stay unavailable while WORKSPACE is still effective",
+            shouldProvideScratchFallbackAfterPackChange(
+                delta = revoked,
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                currentPacks = setOf(CapabilityPack.WORKSPACE),
+                boundWorkspaceReady = true,
+            ),
+        )
+    }
 }

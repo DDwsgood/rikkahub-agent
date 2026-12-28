@@ -22,9 +22,11 @@ import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.ExportedDownloadResult
 import me.rerere.rikkahub.data.files.WorkspacePublicExport
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
+import me.rerere.rikkahub.data.network.activeNetworkDnsServers
 import me.rerere.rikkahub.data.preferences.WorkspaceSharedDirPreferences
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.BackgroundStatus
+import me.rerere.workspace.CoreToolchainSpec
 import me.rerere.workspace.ManagedWorkspaceProcess
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.RootfsInstaller
@@ -483,16 +485,16 @@ class WorkspaceRepository(
         val workspace = dao.getById(id) ?: return@withContext CoreToolsProbeResult(
             rootfsReady = false,
             installedTools = emptyList(),
-            missingTools = CORE_PROBE_BINARIES,
-            manualOnlyMissingTools = MANUAL_ONLY_PROBE_BINARIES,
+            missingTools = CoreToolchainSpec.PROBE_BINARIES,
+            manualOnlyMissingTools = CoreToolchainSpec.MANUAL_ONLY_BINARIES,
         )
         val hasRootfs = manager.hasRootfs(workspace.root)
         if (!hasRootfs) {
             return@withContext CoreToolsProbeResult(
                 rootfsReady = false,
                 installedTools = emptyList(),
-                missingTools = CORE_PROBE_BINARIES,
-                manualOnlyMissingTools = MANUAL_ONLY_PROBE_BINARIES,
+                missingTools = CoreToolchainSpec.PROBE_BINARIES,
+                manualOnlyMissingTools = CoreToolchainSpec.MANUAL_ONLY_BINARIES,
             )
         }
         val linuxDir = manager.linuxDir(workspace.root)
@@ -506,11 +508,11 @@ class WorkspaceRepository(
                 (java.nio.file.Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
                     java.nio.file.Files.isExecutable(p))
         }
-        for (bin in CORE_PROBE_BINARIES) {
+        for (bin in CoreToolchainSpec.PROBE_BINARIES) {
             val found = hasBinary(bin) || (bin == "fd" && hasBinary("fdfind"))
             if (found) {
                 installed += bin
-            } else if (bin in MANUAL_ONLY_PROBE_BINARIES) {
+            } else if (bin in CoreToolchainSpec.MANUAL_ONLY_BINARIES) {
                 manualMissing += bin
             } else {
                 autoMissing += bin
@@ -543,15 +545,7 @@ class WorkspaceRepository(
                 }
 
                 // Re-run patcher with current DNS before package manager network calls
-                val dnsServers = context?.let { ctx ->
-                    runCatching {
-                        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
-                        cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
-                            ?.mapNotNull { it.hostAddress?.substringBefore('%') }
-                            ?.filter { it.isNotBlank() }
-                            .orEmpty()
-                    }.getOrDefault(emptyList())
-                }.orEmpty()
+                val dnsServers = context?.let { ctx -> activeNetworkDnsServers(ctx) }.orEmpty()
                 runCatching {
                     me.rerere.workspace.RootfsPatcher().patch(
                         linuxDir,
@@ -562,7 +556,7 @@ class WorkspaceRepository(
                 val isAlpine = rootfsHas("sbin/apk") || rootfsHas("usr/bin/apk") || rootfsHas("etc/alpine-release")
                 val isDebianLike = rootfsHas("usr/bin/apt-get") || rootfsHas("bin/apt-get")
 
-                val missingAuto = probe.missingTools.filterNot { it in MANUAL_ONLY_PROBE_BINARIES }
+                val missingAuto = probe.missingTools.filterNot { it in CoreToolchainSpec.MANUAL_ONLY_BINARIES }
                 val needsUv = "uv" in probe.missingTools
                 if (missingAuto.isEmpty() && !needsUv) {
                     return@runCatching "常用工具均已就绪"
@@ -571,19 +565,7 @@ class WorkspaceRepository(
                 if (missingAuto.isNotEmpty()) {
                     val installCmd: String
                     if (isAlpine) {
-                        val apkPackages = buildList {
-                            add("ca-certificates")
-                            if ("bash" in missingAuto) add("bash")
-                            if ("rg" in missingAuto) add("ripgrep")
-                            if ("fd" in missingAuto) add("fd")
-                            if ("jq" in missingAuto) add("jq")
-                            if ("git" in missingAuto) add("git")
-                            if ("ssh" in missingAuto) add("openssh-client")
-                            if ("curl" in missingAuto) add("curl")
-                            if ("zip" in missingAuto) add("zip")
-                            if ("node" in missingAuto) add("nodejs")
-                            if ("python3" in missingAuto) add("python3")
-                        }
+                        val apkPackages = CoreToolchainSpec.alpinePackagesFor(missingAuto)
                         // Ensure community repo is uncommented before apk update, then install requested packages
                         installCmd = buildString {
                             append("if [ -f /etc/apk/repositories ]; then ")
@@ -592,19 +574,7 @@ class WorkspaceRepository(
                             append(apkPackages.joinToString(" "))
                         }
                     } else if (isDebianLike) {
-                        val aptPackages = buildList {
-                            add("ca-certificates")
-                            if ("bash" in missingAuto) add("bash")
-                            if ("rg" in missingAuto) add("ripgrep")
-                            if ("fd" in missingAuto) add("fd-find")
-                            if ("jq" in missingAuto) add("jq")
-                            if ("git" in missingAuto) add("git")
-                            if ("ssh" in missingAuto) add("openssh-client")
-                            if ("curl" in missingAuto) add("curl")
-                            if ("zip" in missingAuto) add("zip")
-                            if ("node" in missingAuto) add("nodejs")
-                            if ("python3" in missingAuto) add("python3")
-                        }
+                        val aptPackages = CoreToolchainSpec.debianPackagesFor(missingAuto)
                         installCmd = buildString {
                             append("DEBIAN_FRONTEND=noninteractive apt-get update && ")
                             append("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ")
@@ -645,7 +615,7 @@ class WorkspaceRepository(
 
                 // Verify actual command availability inside PRoot after installation (`command -v`)
                 // combined with filesystem probe, rather than trusting package-manager exit codes alone.
-                val verifyCmd = CORE_PROBE_BINARIES.joinToString("; ") { bin ->
+                val verifyCmd = CoreToolchainSpec.PROBE_BINARIES.joinToString("; ") { bin ->
                     if (bin == "fd") {
                         "(command -v fd >/dev/null 2>&1 || command -v fdfind >/dev/null 2>&1) && echo OK:fd"
                     } else {
@@ -663,11 +633,11 @@ class WorkspaceRepository(
 
                 val afterProbe = probeCoreTools(id)
                 val effectiveInstalled = if (!verifiedInShell.isNullOrEmpty()) {
-                    CORE_PROBE_BINARIES.filter { it in verifiedInShell }
+                    CoreToolchainSpec.PROBE_BINARIES.filter { it in verifiedInShell }
                 } else {
                     afterProbe.installedTools
                 }
-                val stillMissing = CORE_PROBE_BINARIES.filterNot { it in effectiveInstalled }
+                val stillMissing = CoreToolchainSpec.PROBE_BINARIES.filterNot { it in effectiveInstalled }
                 val newlyInstalled = effectiveInstalled.filterNot { it in probe.installedTools }
                 if (newlyInstalled.isEmpty() && stillMissing.isNotEmpty()) {
                     val detail = uvErrorDetail?.let { "：$it" }.orEmpty()
@@ -1144,6 +1114,112 @@ class WorkspaceRepository(
         }
     }
 
+    /**
+     * Returns the bound workspace's installed PRoot rootfs directory when the workspace is
+     * READY and its rootfs still contains a usable `/bin/sh`; otherwise null. Used by the
+     * task scratch shell to reuse the workspace toolchain rootfs without installing a second
+     * raw Alpine image.
+     */
+    suspend fun scratchWorkspaceRootfsDir(id: String): File? = withContext(Dispatchers.IO) {
+        val workspace = dao.getById(id) ?: return@withContext null
+        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return@withContext null
+        runCatching {
+            val linuxDir = manager.linuxDir(workspace.root)
+            linuxDir.takeIf { manager.hasRootfs(workspace.root) }
+        }.getOrNull()
+    }
+
+    /**
+     * Runs a foreground restricted command inside the bound workspace's installed PRoot rootfs
+     * WITHOUT mounting `<workspace>/files` (`/workspace`), default workspace bind mounts, or
+     * `/sdcard` — only the caller-supplied [bindMounts] (task-private writable dirs + deny
+     * targets) and the task-private [guestTempDir] `/tmp` are exposed. Registered through the
+     * shared manager lifecycle lock so workspace rootfs reinstall/deletion tears down running
+     * restricted commands atomically, and serialized with mount-policy changes under
+     * `mountLockFor(id)`.
+     */
+    suspend fun executeRestrictedCommand(
+        id: String,
+        command: String,
+        guestTempDir: File,
+        prootTempDir: File,
+        bindMounts: List<WorkspaceBindMount>,
+        timeoutMillis: Long = WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS,
+        shellCompatibilityMode: Boolean = false,
+    ): WorkspaceCommandResult {
+        currentCoroutineContext().ensureActive()
+        var tracked: WorkspaceManager.TrackedForegroundCommand? = null
+        return try {
+            try {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    mountLockFor(id).withLock {
+                        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
+                        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) {
+                            error("Workspace rootfs is not READY for workspace: $id")
+                        }
+                        // Keep the reused rootfs DNS aligned with the active device network
+                        // before every restricted/scratch shell launch. RootfsPatcher preserves
+                        // user-customized resolv.conf and only replaces app-generated/default DNS.
+                        val restrictedDnsServers = context?.let { activeNetworkDnsServers(it) }.orEmpty()
+                        if (context != null && restrictedDnsServers.isEmpty()) {
+                            Log.w(
+                                TAG,
+                                "No active network DNS for restricted shell; preserving custom DNS or using defaults",
+                            )
+                        }
+                        runCatching {
+                            me.rerere.workspace.RootfsPatcher().patch(
+                                manager.linuxDir(workspace.root),
+                                me.rerere.workspace.RootfsPatchOptions(nameservers = restrictedDnsServers),
+                            )
+                        }.onFailure { error ->
+                            Log.w(TAG, "Restricted shell rootfs DNS patch failed: ${error.message}")
+                        }
+                        tracked = manager.startTrackedRestrictedCommand(
+                            root = workspace.root,
+                            command = command,
+                            guestTempDir = guestTempDir,
+                            prootTempDir = prootTempDir,
+                            bindMounts = bindMounts,
+                            timeoutMillis = timeoutMillis,
+                            shellCompatibilityMode = shellCompatibilityMode,
+                        )
+                    }
+                }
+            } catch (e: IllegalStateException) {
+                val msg = e.message.orEmpty()
+                if (
+                    msg.startsWith("Rootfs is not installed") ||
+                    msg.startsWith("Workspace rootfs is not READY") ||
+                    msg.startsWith("proot executable not found") ||
+                    msg.startsWith("proot loader not found")
+                ) {
+                    return WorkspaceCommandResult(exitCode = 127, stdout = "", stderr = msg)
+                }
+                throw e
+            }
+            val launched = checkNotNull(tracked) { "Restricted command failed to initialize" }
+            runInterruptible(Dispatchers.IO) {
+                launched.process.readResult(
+                    timeoutMillis = timeoutMillis,
+                    stdin = null,
+                    maxStdoutBytes = me.rerere.rikkahub.data.preferences.TermuxRuntime.maxStdoutBytes,
+                    maxStderrBytes = me.rerere.rikkahub.data.preferences.TermuxRuntime.maxStderrBytes,
+                )
+            }
+        } finally {
+            val launched = tracked
+            if (launched != null) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    manager.finishTrackedForegroundCommand(launched)
+                    if (launched.process.isAlive) {
+                        runCatching { terminateProcessTree(launched.process) }
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun startBackground(
         id: String,
         command: String,
@@ -1303,10 +1379,6 @@ class WorkspaceRepository(
     }
 
     companion object {
-        private val CORE_PROBE_BINARIES = listOf(
-            "sh", "bash", "rg", "fd", "jq", "git", "ssh", "curl", "zip", "node", "python3", "uv",
-        )
-        private val MANUAL_ONLY_PROBE_BINARIES = listOf("uv")
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
 

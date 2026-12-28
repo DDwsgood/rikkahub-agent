@@ -730,10 +730,14 @@ class WorkspaceManager(
 
     /**
      * Starts an isolated foreground command that reuses [root]'s installed `linux/` rootfs
-     * (including `python3`, `node`, `bash`, `rg`, etc.) WITHOUT mounting `<workspace>/files`
-     * (`/workspace`) or the default workspace bind mounts (`/skills`, `/upload`, `/tool_outputs`,
-     * `/sdcard`, `/shared`). Still registers under [backgroundLifecycleLock] so rootfs reinstall
-     * or workspace deletion tears down running restricted commands atomically.
+     * toolchain (`bash`, `python3`, `node`, `git`, `rg`, `fd`, `jq`, `curl`, `ssh`, `zip`,
+     * `uv`, etc.) WITHOUT mounting `<workspace>/files` (`/workspace`) or the default workspace
+     * bind mounts (`/skills`, `/upload`, `/tool_outputs`, `/sdcard`, `/shared`). Callers such as
+     * `TaskScratchShell` must pass [bindMounts] that overlay task-private writable dirs
+     * (`/root`, `/home`, `/var`, `/run`, `/dev/shm`) and deny `/workspace` plus user-storage
+     * targets; this method itself performs no data-path filtering. Still registers under
+     * [backgroundLifecycleLock] so rootfs reinstall or workspace deletion tears down running
+     * restricted commands atomically.
      */
     fun startTrackedRestrictedCommand(
         root: String,

@@ -2,8 +2,10 @@ package me.rerere.rikkahub.data.bot
 
 import me.rerere.rikkahub.browser.BrowserToolDefaults
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -153,6 +155,71 @@ class CapabilityPackDirectoryConsistencyTest {
         )
         assertTrue(
             LocalToolOption.Files in CapabilityPackCatalog.localToolOptionsFor(setOf(CapabilityPack.PHONE_DAILY)),
+        )
+    }
+
+    @Test
+    fun `scratch shell is a conditional task tool and never owned by WORKSPACE`() {
+        assertEquals("workspace_scratch_shell", SCRATCH_SHELL)
+        assertTrue(CapabilityPackCatalog.isToolAllowedForPacks(SCRATCH_SHELL, emptySet()))
+        assertFalse(
+            "scratch must not be authorized when WORKSPACE is granted",
+            CapabilityPackCatalog.isToolAllowedForPacks(SCRATCH_SHELL, setOf(CapabilityPack.WORKSPACE)),
+        )
+        assertNull(CapabilityPackCatalog.owningPackFor(SCRATCH_SHELL))
+        assertFalse(SCRATCH_SHELL in CapabilityPackCatalog.workerToolsForPack(CapabilityPack.WORKSPACE))
+        val catalog = CapabilityPackCatalog.describeWorkerTools(emptySet())
+        assertTrue(catalog.contains("conditional task-only shell"))
+        assertTrue(catalog.contains(SCRATCH_SHELL))
+    }
+
+    @Test
+    fun `scratchShellAvailable enforces the single runtime gate matrix`() {
+        val globalWorkspace = setOf(CapabilityPack.WORKSPACE)
+        // Positive: active task, global WORKSPACE on, task lacks WORKSPACE, bound workspace READY.
+        assertTrue(
+            CapabilityPackCatalog.scratchShellAvailable(
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                effectiveTaskPacks = emptySet(),
+                boundWorkspaceReady = true,
+            ),
+        )
+        // Inactive rows (Cron LLM registrations, finished tasks) never report scratch.
+        assertFalse(
+            CapabilityPackCatalog.scratchShellAvailable(
+                isActiveTask = false,
+                globalEnabledPacks = globalWorkspace,
+                effectiveTaskPacks = emptySet(),
+                boundWorkspaceReady = true,
+            ),
+        )
+        // Global WORKSPACE off keeps fail-closed even for active tasks.
+        assertFalse(
+            CapabilityPackCatalog.scratchShellAvailable(
+                isActiveTask = true,
+                globalEnabledPacks = emptySet(),
+                effectiveTaskPacks = emptySet(),
+                boundWorkspaceReady = true,
+            ),
+        )
+        // Task granted WORKSPACE uses full workspace tools, not scratch.
+        assertFalse(
+            CapabilityPackCatalog.scratchShellAvailable(
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                effectiveTaskPacks = setOf(CapabilityPack.WORKSPACE),
+                boundWorkspaceReady = true,
+            ),
+        )
+        // Scratch depends on a bound READY workspace.
+        assertFalse(
+            CapabilityPackCatalog.scratchShellAvailable(
+                isActiveTask = true,
+                globalEnabledPacks = globalWorkspace,
+                effectiveTaskPacks = emptySet(),
+                boundWorkspaceReady = false,
+            ),
         )
     }
 

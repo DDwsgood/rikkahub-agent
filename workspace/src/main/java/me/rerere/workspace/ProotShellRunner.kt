@@ -29,6 +29,12 @@ class ProotShellRunner(
     private val patcher: RootfsPatcher = RootfsPatcher(),
     /** When false, the guest has no `/workspace` mount and [WorkspaceShellContext.cwd] resolves under `/tmp`. */
     private val mountWorkspace: Boolean = true,
+    /**
+     * Per-launch rootfs patch options. Callers can inject device DNS nameservers here; the
+     * default keeps legacy empty nameservers (RootfsPatcher then preserves custom resolv.conf
+     * or falls back to its default DNS on first patch).
+     */
+    private val rootfsPatchOptionsProvider: () -> RootfsPatchOptions = { RootfsPatchOptions() },
 ) : WorkspaceShellRunner {
     private fun effectiveMountWorkspace(context: WorkspaceShellContext): Boolean =
         mountWorkspace && context.mountWorkspace
@@ -75,7 +81,7 @@ class ProotShellRunner(
         }
 
         ensureGuestTempDir(context)
-        patcher.patch(context.linuxDir)
+        patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
         val process = newProcessBuilder(context, proot, loader).start()
 
         return process.readResult(context.timeoutMillis, context.stdin)
@@ -96,7 +102,7 @@ class ProotShellRunner(
         }
 
         ensureGuestTempDir(context)
-        patcher.patch(context.linuxDir)
+        patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
         return newProcessBuilder(context, proot, loader).start()
     }
 
@@ -119,7 +125,7 @@ class ProotShellRunner(
         }
 
         ensureGuestTempDir(context)
-        patcher.patch(context.linuxDir)
+        patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
         return newStructuredProcessBuilder(context, proot, loader, args, extraEnv).start()
     }
 

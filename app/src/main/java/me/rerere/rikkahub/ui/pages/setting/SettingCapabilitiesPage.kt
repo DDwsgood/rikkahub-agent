@@ -253,6 +253,13 @@ fun SettingCapabilitiesPage(vm: SettingVM = koinViewModel()) {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    if (pack == CapabilityPack.WORKSPACE && !enabled) {
+                                        Text(
+                                            text = stringResource(R.string.setting_cap_pack_workspace_scratch_hint),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
 
                                     FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),

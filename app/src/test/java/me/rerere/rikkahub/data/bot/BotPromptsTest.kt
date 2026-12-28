@@ -27,6 +27,11 @@ class BotPromptsTest {
         assertTrue(base1.contains("<artifact id=\"art_xxx\" />"))
         assertTrue(base1.contains("You own all visual & interactive `rikka-ui` presentation"))
         assertTrue(base1.contains("expose_to_parent"))
+        assertTrue(base1.contains("workspace_scratch_shell"))
+        assertTrue(base1.contains("full workspace toolchain"))
+        assertTrue(base1.contains("temporary shell"))
+        assertFalse(base1.contains("minimal Alpine", ignoreCase = true))
+        assertFalse(base1.contains("fresh Alpine", ignoreCase = true))
         assertFalse(base1.contains("title is forwarded", ignoreCase = true))
         assertFalse(base1.contains("title will be passed", ignoreCase = true))
         assertFalse(base1.contains("minimum", ignoreCase = true))
@@ -106,7 +111,13 @@ class BotPromptsTest {
                 assertTrue(prompt.contains("<user_request_verbatim>"))
                 assertTrue(prompt.contains("/tmp"))
                 assertTrue(prompt.contains("workspace_scratch_shell"))
+                assertTrue(prompt.contains("full workspace toolchain"))
                 assertTrue(prompt.contains("python3"))
+                assertTrue(prompt.contains("If your tools include workspace file/shell tools"))
+                assertFalse(prompt.contains("fresh Alpine", ignoreCase = true))
+                assertFalse(prompt.contains("minimal Alpine", ignoreCase = true))
+                assertFalse(prompt.contains("Keep only projects you expect to persist in `/workspace`"))
+                assertFalse(prompt.contains("check for `python3` before use", ignoreCase = true))
                 assertTrue(prompt.contains("expose_to_parent=true"))
                 assertTrue(prompt.contains("final direct assistant reply IS your task summary"))
                 assertFalse(prompt.contains("rikka-ui", ignoreCase = true))
@@ -159,6 +170,18 @@ class BotPromptsTest {
         assertFalse(cronBriefOnly.contains("sdcard_access:"))
         assertFalse(cronBriefOnly.contains("granted_pack_tools:"))
         assertFalse(cronBriefOnly.contains("baseline_tool_names:"))
+
+        // A persisted workspaceCwd must not be advertised to a task without the WORKSPACE pack
+        // (scratch shell always starts in isolated /tmp).
+        val scratchWithoutWorkspace = BotPrompts.buildTaskWorkerDynamicContext(
+            taskBrief = "Scratch task",
+            grantedPacks = emptySet(),
+            workspaceCwd = "/workspace/bench",
+            sdcardAccessMode = "read_only",
+        )
+        assertTrue(scratchWithoutWorkspace.contains("granted_packs: none"))
+        assertFalse(scratchWithoutWorkspace.contains("workspace_cwd:"))
+        assertFalse(scratchWithoutWorkspace.contains("sdcard_access:"))
     }
 
     @Test

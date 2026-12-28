@@ -112,10 +112,16 @@ val repositoryModule = module {
         // is the only raw-path API for the shared-storage root; proot binds need a real
         // filesystem path (not a content URI). ProotShellRunner guards on source.exists().
         val sdcardDir = Environment.getExternalStorageDirectory()
+        val appContext = context.applicationContext ?: context
         WorkspaceManager(
             baseDir = File(context.filesDir, "workspaces"),
             shellRunner = ProotShellRunner(
                 nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir),
+                rootfsPatchOptionsProvider = {
+                    me.rerere.workspace.RootfsPatchOptions(
+                        nameservers = me.rerere.rikkahub.data.network.activeNetworkDnsServers(appContext),
+                    )
+                },
             ),
             // 同一份挂载表既用于 PRoot 的 -b 参数, 也用于文件工具的路径解析, 避免两处漂移
             bindMounts = listOf(

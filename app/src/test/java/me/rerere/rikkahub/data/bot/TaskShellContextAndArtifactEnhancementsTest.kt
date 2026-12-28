@@ -11,6 +11,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
+import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL_DESCRIPTION
 import me.rerere.rikkahub.data.ai.tools.ScratchDirLayout
 import me.rerere.rikkahub.data.ai.tools.buildRestrictedScratchBindMounts
 import me.rerere.rikkahub.data.ai.tools.createConversationHistoryToolWithLoader
@@ -28,42 +30,49 @@ import kotlin.uuid.Uuid
 class TaskShellContextAndArtifactEnhancementsTest {
 
     @Test
-    fun `buildRestrictedScratchBindMounts isolates workspace and restricted stubs while opening logs and runtime dirs`() {
+    fun `buildRestrictedScratchBindMounts overlays private writable dirs and denies workspace and user storage`() {
         val tmpRoot = Files.createTempDirectory("scratch_mount_test").toFile()
         try {
             val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
             val linuxDir = File(tmpRoot, "linux").apply {
                 mkdirs()
-                File(this, "sdcard").mkdirs()
-                File(this, "skills").mkdirs()
-                File(this, "home").mkdirs()
-                File(this, "var").mkdirs()
-                Files.createSymbolicLink(File(this, "var/run").toPath(), File("/run").toPath())
+                listOf("sdcard", "skills", "home", "var", "shared", "upload", "tool_outputs").forEach {
+                    File(this, it).mkdirs()
+                }
                 File(this, "root/.local/bin").mkdirs()
             }
 
             val mounts = buildRestrictedScratchBindMounts(layout, linuxDir)
             val byTarget = mounts.associateBy { it.target }
 
-            // Restricted directories shadowed with inaccessible denyDir
+            // Workspace and user-storage stubs are shadowed with inaccessible denyDir.
             assertEquals(layout.denyDir, byTarget["/workspace"]?.source)
-            assertEquals(layout.denyDir, byTarget["/sdcard"]?.source)
-            assertEquals(layout.denyDir, byTarget["/skills"]?.source)
-            assertEquals(layout.denyDir, byTarget["/home"]?.source)
-            // Non-existent stub /shared not needlessly mounted
-            assertNull(byTarget["/shared"])
+            for (target in listOf("/sdcard", "/shared", "/upload", "/tool_outputs", "/skills")) {
+                assertEquals("$target must be deny-mounted", layout.denyDir, byTarget[target]?.source)
+            }
 
-            // Writable per-task overlays prevent EACCES for tools/logs/caches
+            // Task-private writable overlays isolate workspace /root, /home, /var, /run, /dev/shm
+            // and guest /tmp; tools writing logs/caches/lib state get writable dirs.
             assertEquals(layout.homeDir, byTarget["/root"]?.source)
-            assertEquals(layout.varTmpDir, byTarget["/var/tmp"]?.source)
-            assertEquals(layout.varLogDir, byTarget["/var/log"]?.source)
-            assertEquals(layout.varCacheDir, byTarget["/var/cache"]?.source)
+            assertEquals(layout.usersHomeDir, byTarget["/home"]?.source)
+            assertEquals(layout.varDir, byTarget["/var"]?.source)
             assertEquals(layout.runDir, byTarget["/run"]?.source)
             assertEquals(layout.shmDir, byTarget["/dev/shm"]?.source)
-            // /var/run is a symlink to /run so it is not double-bound
-            assertNull(byTarget["/var/run"])
-            assertNull(byTarget["/root/.local/bin"])
+            assertEquals(layout.guestTempDir, byTarget["/tmp"]?.source)
+            for (dir in listOf(
+                layout.varTmpDir,
+                layout.varLogDir,
+                layout.varCacheDir,
+                layout.varLibDir,
+                File(layout.varDir, "run"),
+            )) {
+                assertTrue("expected writable /var subdir $dir", dir.isDirectory && Files.isWritable(dir.toPath()))
+            }
+            assertTrue(File(layout.runDir, "lock").isDirectory)
+
+            // No workspace rootfs / host data directory ever becomes a bind source.
             assertTrue(mounts.all { it.source.toPath().startsWith(layout.baseDir.toPath()) })
+            assertTrue(mounts.none { it.source.toPath().startsWith(linuxDir.toPath()) })
             val sentinel = File(linuxDir, "keep").apply { writeText("unchanged") }
             Files.createSymbolicLink(File(layout.guestTempDir, "external").toPath(), linuxDir.toPath())
             layout.cleanup()
@@ -72,6 +81,19 @@ class TaskShellContextAndArtifactEnhancementsTest {
         } finally {
             tmpRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `scratch shell description contract advertises full workspace toolchain and data isolation`() {
+        assertEquals("workspace_scratch_shell", SCRATCH_SHELL)
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("full toolchain"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/workspace"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/sdcard"))
+        listOf("bash", "python3", "node", "git", "rg", "fd", "jq", "curl", "ssh", "zip", "uv").forEach { tool ->
+            assertTrue("scratch description must mention $tool", SCRATCH_SHELL_DESCRIPTION.contains(tool))
+        }
+        assertFalse(SCRATCH_SHELL_DESCRIPTION.contains("fresh Alpine", ignoreCase = true))
+        assertFalse(SCRATCH_SHELL_DESCRIPTION.contains("minimal Alpine", ignoreCase = true))
     }
 
     @Test
@@ -119,6 +141,90 @@ class TaskShellContextAndArtifactEnhancementsTest {
 
             assertEquals(1, result.rejectedReasons.size)
             assertTrue(result.rejectedReasons.single().contains("workspace_pack_not_authorized"))
+        } finally {
+            filesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `stageAndSanitizeArtifactsStrict prefers active scratch tmp after workspace grant and falls back to workspace tmp`() = runBlocking {
+        val taskId = Uuid.random()
+        val wsId = Uuid.random()
+        val filesDir = Files.createTempDirectory("scratch_dynamic_files").toFile()
+        fun artifact(id: String, path: String) = TaskArtifact(
+            id = id,
+            taskConversationId = taskId,
+            type = ArtifactType.TEXT,
+            title = "Artifact $id",
+            description = "",
+            uriOrPath = path,
+            mimeType = "text/markdown",
+            exposeToParent = true,
+        )
+        try {
+            val scratchArtifact = artifact("art_scratch", "/tmp/scratch-note.md")
+            val workspaceArtifact = artifact("art_ws", "/workspace/project.md")
+            var scratchCalls = 0
+            var rootfsCalls = 0
+            val result = stageAndSanitizeArtifactsStrict(
+                artifacts = listOf(scratchArtifact, workspaceArtifact),
+                taskConversationId = taskId,
+                taskWorkspaceId = wsId,
+                hasWorkspaceAccess = true,
+                appFilesDirOverride = filesDir,
+                scratchTmpExporter = { rootfsPath, out ->
+                    assertEquals("/tmp/scratch-note.md", rootfsPath)
+                    scratchCalls++
+                    out.write("FROM_SCRATCH".toByteArray(Charsets.UTF_8))
+                },
+                scratchTmpActive = true,
+                rootfsExporter = { _, rootfsPath, out ->
+                    rootfsCalls++
+                    if (rootfsPath == "/workspace/project.md") {
+                        out.write("FROM_WORKSPACE".toByteArray(Charsets.UTF_8))
+                    } else {
+                        error("unexpected workspace path $rootfsPath")
+                    }
+                },
+            )
+            assertEquals(2, result.staged.size)
+            assertTrue(result.rejectedReasons.isEmpty())
+            assertEquals("FROM_SCRATCH", result.staged.first { it.id == scratchArtifact.id }.content)
+            assertEquals("FROM_WORKSPACE", result.staged.first { it.id == workspaceArtifact.id }.content)
+            assertEquals(1, scratchCalls)
+            assertEquals(1, rootfsCalls)
+
+            // If the active scratch shell no longer has the file, fall back safely to the
+            // bound workspace rootfs /tmp rather than pretending success.
+            val fallbackArtifact = artifact("art_fallback", "/tmp/from-workspace.md")
+            val fallback = stageAndSanitizeArtifactsStrict(
+                artifacts = listOf(fallbackArtifact),
+                taskConversationId = taskId,
+                taskWorkspaceId = wsId,
+                hasWorkspaceAccess = true,
+                appFilesDirOverride = filesDir,
+                scratchTmpExporter = { _, _ -> error("not present in scratch tmp") },
+                scratchTmpActive = true,
+                rootfsExporter = { _, rootfsPath, out ->
+                    assertEquals("/tmp/from-workspace.md", rootfsPath)
+                    out.write("FROM_WORKSPACE_TMP".toByteArray(Charsets.UTF_8))
+                },
+            )
+            assertEquals("FROM_WORKSPACE_TMP", fallback.staged.single().content)
+            assertTrue(fallback.rejectedReasons.isEmpty())
+
+            // `/workspace` remains denied without the WORKSPACE pack even with scratch active.
+            val denied = stageAndSanitizeArtifactsStrict(
+                artifacts = listOf(workspaceArtifact),
+                taskConversationId = taskId,
+                taskWorkspaceId = wsId,
+                hasWorkspaceAccess = false,
+                appFilesDirOverride = filesDir,
+                scratchTmpExporter = { _, _ -> error("unused") },
+                scratchTmpActive = true,
+            )
+            assertTrue(denied.staged.isEmpty())
+            assertTrue(denied.rejectedReasons.single().contains("workspace_pack_not_authorized"))
         } finally {
             filesDir.deleteRecursively()
         }

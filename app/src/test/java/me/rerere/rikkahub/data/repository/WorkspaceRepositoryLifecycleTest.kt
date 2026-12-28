@@ -18,6 +18,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.workspace.RootfsInstaller
+import me.rerere.workspace.WorkspaceBindMount
 import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceSdcardMode
@@ -521,6 +522,85 @@ class WorkspaceRepositoryLifecycleTest {
             assertFalse("Spawned process must not remain alive", spawned.isAlive)
         } finally {
             spawnedRef.get()?.let { if (it.isAlive) it.destroyForcibly() }
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `scratch restricted command reuses READY workspace rootfs without workspace or host mounts`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val baseDir = tempFolder.newFolder("ws_scratch_base")
+        val entity = WorkspaceEntity(
+            id = "ws-scratch",
+            name = "ScratchRootfsSource",
+            root = "wsscratch",
+            createdAt = 1L,
+            updatedAt = 1L,
+            shellStatus = WorkspaceShellStatus.READY.name,
+        )
+        val dao = FakeWorkspaceDao(listOf(entity))
+        val captured = AtomicReference<WorkspaceShellContext?>()
+        val manager = WorkspaceManager(
+            baseDir = baseDir,
+            shellRunner = object : WorkspaceShellRunner {
+                override fun execute(context: WorkspaceShellContext): WorkspaceCommandResult = error("unused")
+                override fun start(context: WorkspaceShellContext): Process {
+                    captured.set(context)
+                    return ProcessBuilder("sh", "-c", "printf scratch-ok").start()
+                }
+            },
+        )
+        manager.ensureWorkspace(entity.root)
+        val linuxDir = manager.linuxDir(entity.root)
+        File(linuxDir, "bin").mkdirs()
+        File(linuxDir, "bin/sh").writeText("#!/bin/sh\n")
+        val repo = WorkspaceRepository(
+            dao = dao,
+            manager = manager,
+            rootfsInstaller = RootfsInstaller(manager),
+            settingsStore = newSettingsStore(scope),
+        )
+        val guestTemp = tempFolder.newFolder("scratch_guest_tmp")
+        val prootTemp = tempFolder.newFolder("scratch_proot_tmp")
+        val denyDir = tempFolder.newFolder("scratch_deny")
+        val bindMounts = listOf(
+            WorkspaceBindMount(source = denyDir, target = "/workspace"),
+            WorkspaceBindMount(source = tempFolder.newFolder("scratch_root"), target = "/root"),
+            WorkspaceBindMount(source = tempFolder.newFolder("scratch_var"), target = "/var"),
+        )
+        try {
+            assertEquals(
+                linuxDir.canonicalPath,
+                repo.scratchWorkspaceRootfsDir(entity.id)?.canonicalPath,
+            )
+            val result = repo.executeRestrictedCommand(
+                id = entity.id,
+                command = "echo ok",
+                guestTempDir = guestTemp,
+                prootTempDir = prootTemp,
+                bindMounts = bindMounts,
+                timeoutMillis = 5_000L,
+                shellCompatibilityMode = true,
+            )
+            assertEquals(0, result.exitCode)
+            assertTrue(result.stdout.contains("scratch-ok"))
+            val ctx = captured.get()
+            assertNotNull("restricted runner must receive a shell context", ctx)
+            assertEquals(entity.root, ctx!!.root)
+            assertEquals(linuxDir.canonicalPath, ctx.linuxDir.canonicalPath)
+            assertFalse("scratch must not mount /workspace files", ctx.mountWorkspace)
+            assertEquals(guestTemp.canonicalPath, ctx.guestTempDirOverride?.canonicalPath)
+            assertEquals(guestTemp.canonicalPath, ctx.filesDir.canonicalPath)
+            assertEquals(guestTemp.canonicalPath, ctx.workingDir.canonicalPath)
+            assertEquals(prootTemp.canonicalPath, ctx.tempDir.canonicalPath)
+            assertEquals(bindMounts, ctx.bindMounts)
+            assertTrue(ctx.shellCompatibilityMode)
+            assertTrue("workspace rootfs must remain intact", manager.hasRootfs(entity.root))
+
+            // Removing the usable rootfs makes the source lookup fail closed.
+            File(linuxDir, "bin/sh").delete()
+            assertNull(repo.scratchWorkspaceRootfsDir(entity.id))
+        } finally {
             scope.cancel()
         }
     }

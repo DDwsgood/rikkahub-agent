@@ -631,18 +631,41 @@ class Wave1RuntimeFixTest {
         val inspect = taskInspectTool(
             taskSessionRepo = repo,
             taskArtifactRepo = artifactRepo,
-            toolReadinessProvider = {
+            toolReadinessProvider = { _, _ ->
                 TaskToolReadiness(
                     availableTools = listOf("search_web", "workspace_shell"),
                     workspaceReady = true,
                     mcpToolCount = 0,
+                    scratchShellAvailable = false,
                 )
             },
         )
         val out = (inspect.execute(buildJsonObject { put("task_id", taskId.toString()) }).single() as UIMessagePart.Text).text
         assertFalse("max_trips dead field must be removed", out.contains("max_trips"))
         assertTrue(out.contains("\"workspace_ready\":true"))
+        assertTrue(out.contains("\"scratch_shell_available\":false"))
         assertTrue(out.contains("workspace_shell"))
+
+        val scratchTaskId = Uuid.random()
+        repo.upsert(sampleTask(scratchTaskId, grantedPacks = emptySet()))
+        val scratchInspect = taskInspectTool(
+            taskSessionRepo = repo,
+            taskArtifactRepo = artifactRepo,
+            toolReadinessProvider = { _, _ ->
+                TaskToolReadiness(
+                    availableTools = listOf("search_web", "workspace_scratch_shell"),
+                    workspaceReady = false,
+                    mcpToolCount = 0,
+                    scratchShellAvailable = true,
+                )
+            },
+        )
+        val scratchOut = (scratchInspect.execute(buildJsonObject {
+            put("task_id", scratchTaskId.toString())
+        }).single() as UIMessagePart.Text).text
+        assertTrue(scratchOut.contains("\"workspace_ready\":false"))
+        assertTrue(scratchOut.contains("\"scratch_shell_available\":true"))
+        assertTrue(scratchOut.contains("workspace_scratch_shell"))
 
         val artifact = TaskArtifact(
             id = "art_x",
@@ -1073,6 +1096,73 @@ class Wave1RuntimeFixTest {
             filesDir.deleteRecursively()
             cacheDir.deleteRecursively()
             fakeSdcard.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `task_register_artifact routes tmp to active scratch shell after dynamic workspace grant`() = runBlocking {
+        val repo = TaskSessionRepository(TestTaskSessionDao())
+        val artifactRepo = TaskArtifactRepository(TestTaskArtifactDao())
+        val engine = newEngine(repo)
+        val taskId = Uuid.random()
+        val wsId = Uuid.random()
+        val filesDir = java.nio.file.Files.createTempDirectory("dyn_grant_art_files").toFile()
+        try {
+            val taskSession = sampleTask(taskId, grantedPacks = setOf(CapabilityPack.WORKSPACE))
+            repo.upsert(taskSession)
+            engine.registerExternalSession(
+                taskSession,
+                globalEnabledPacks = setOf(CapabilityPack.WORKSPACE),
+            )
+            val scratchPaths = mutableListOf<String>()
+            val workspacePaths = mutableListOf<String>()
+            val tool = taskRegisterArtifactTool(
+                engine = engine,
+                taskArtifactRepo = artifactRepo,
+                taskConversationId = taskId,
+                taskWorkspaceId = wsId,
+                appFilesDirOverride = filesDir,
+                rootfsExporter = { _, rootfsPath, out ->
+                    workspacePaths += rootfsPath
+                    out.write("FROM_WORKSPACE".toByteArray(Charsets.UTF_8))
+                },
+                scratchTmpExporter = { rootfsPath, out ->
+                    scratchPaths += rootfsPath
+                    out.write("FROM_SCRATCH".toByteArray(Charsets.UTF_8))
+                },
+                globalPacksProvider = { setOf(CapabilityPack.WORKSPACE) },
+                activeScratchShellProvider = { true },
+            )
+
+            val tmpRes = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject {
+                    put("type", "file")
+                    put("title", "Scratch Result")
+                    put("uri_or_path", "/tmp/scratch-result.md")
+                    put("expose_to_parent", true)
+                }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("true", tmpRes["ok"]?.jsonPrimitive?.content)
+            val tmpArt = artifactRepo.getById(tmpRes["artifact_id"]!!.jsonPrimitive.content)!!
+            assertEquals("FROM_SCRATCH", tmpArt.content)
+            assertEquals(listOf("/tmp/scratch-result.md"), scratchPaths)
+            assertTrue("workspace exporter must not be used for active scratch /tmp", workspacePaths.isEmpty())
+
+            // Workspace paths remain exported from the bound workspace rootfs when granted.
+            val wsRes = Json.parseToJsonElement(
+                (tool.execute(buildJsonObject {
+                    put("type", "file")
+                    put("title", "Workspace Result")
+                    put("uri_or_path", "/workspace/result.md")
+                    put("expose_to_parent", true)
+                }).single() as UIMessagePart.Text).text
+            ).jsonObject
+            assertEquals("true", wsRes["ok"]?.jsonPrimitive?.content)
+            val wsArt = artifactRepo.getById(wsRes["artifact_id"]!!.jsonPrimitive.content)!!
+            assertEquals("FROM_WORKSPACE", wsArt.content)
+            assertEquals(listOf("/workspace/result.md"), workspacePaths)
+        } finally {
+            filesDir.deleteRecursively()
         }
     }
 

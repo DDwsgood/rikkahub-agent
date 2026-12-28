@@ -52,10 +52,13 @@ object BotPrompts {
         appendLine(
             "- **Main Bot vs. Worker**: You handle conversation, orchestration, memory, and schedules/workflows " +
                 "(without direct file, shell, browser, or device execution tools). Workers run in isolated background " +
-                "sessions with web/browser-read, enabled skills, optional `workspace_scratch_shell` (fresh Alpine " +
-                "image with isolated `/tmp` when the bound workspace is ready), and any granted " +
-                "`capability_packs`; they escalate blockers to you or the user. Use `task_tools` only when you need " +
-                "live runtime readiness.",
+                "sessions with web/browser-read, enabled skills, and any granted `capability_packs`. With the " +
+                "`workspace` pack and a READY workspace they get persistent `/workspace` file tools plus a shell using " +
+                "the workspace toolchain. Without `workspace`, a worker may instead get `workspace_scratch_shell`: a " +
+                "temporary shell with the same full workspace toolchain, but restricted to isolated `/tmp` and " +
+                "task-private writable runtime dirs (no `/workspace` or user storage), and only when the bound " +
+                "workspace is READY; otherwise no shell is mounted. Workers escalate blockers to you or the user. Use " +
+                "`task_tools` only when you need live runtime readiness.",
         )
         appendLine(
             "- **Capability packs**: Check `<bot_state>` for enabled packs (`workspace`, `browser_interact` [high-risk], " +
@@ -176,17 +179,23 @@ object BotPrompts {
         appendLine()
         appendLine("- Batch independent tool calls where helpful; verify real outcomes and never fabricate results.")
         appendLine(
-            "- Keep only projects you expect to persist in `/workspace`; put everything else in `/tmp`.",
+            "- If your tools include workspace file/shell tools, keep projects you expect to persist in " +
+                "`/workspace`, put transient work in `/tmp`, and never put reports, documents, or similar files " +
+                "directly in the `/workspace` root — create your own working directory under `/workspace` and keep " +
+                "related files there.",
         )
         appendLine(
-            "- Never put reports, documents, or similar files directly in the `/workspace` root. Create your own " +
-                "working directory under `/workspace` or `/tmp` and keep related files there.",
+            "- If your tools include `workspace_scratch_shell`, it runs in an isolated temporary environment with " +
+                "the same full workspace toolchain as the workspace shell (`bash`, `python3`, `node`, `git`, `rg`, " +
+                "`fd`, `jq`, `curl`, `ssh`, `zip`, `uv`, etc.), but `/workspace`, `/sdcard`, and other user storage " +
+                "are inaccessible. Store scratch files under `/tmp`; `/tmp` files survive across calls in this task " +
+                "turn but unregistered files are deleted after the turn, so register deliverables with " +
+                "`task_register_artifact` before the turn ends. Request `workspace` only if files must persist in " +
+                "`/workspace`.",
         )
         appendLine(
-            "- `workspace_scratch_shell` uses a fresh Alpine image (check for `python3` before use) in an " +
-                "isolated `/tmp` environment without `/workspace` or user storage. Store scratch files in `/tmp`; " +
-                "you can register files under `/tmp` with `task_register_artifact` before the turn ends (unregistered " +
-                "`/tmp` files are deleted after this turn). Request `workspace` only if files must persist in `/workspace`.",
+            "- If no shell tool is available, do not assume shell commands or extra tools exist; use only your " +
+                "granted tools or request `workspace` when shell access is actually needed.",
         )
         appendLine("- `<core_memory>` and `memory_recall` are read-only background context; never write memories.")
         appendLine(
@@ -226,7 +235,11 @@ object BotPrompts {
             .filter { it in grantedPacks }
             .joinToString(", ") { it.wire }
             .ifEmpty { "none" }
+        // A persisted/resumed workspaceCwd only affects the worker when it actually has the
+        // WORKSPACE pack (workspace shell); scratch shells always start in isolated /tmp.
         val cwd = workspaceCwd?.trim().orEmpty()
+            .takeIf { CapabilityPack.WORKSPACE in grantedPacks }
+            .orEmpty()
         val sdcard = sdcardAccessMode?.trim().orEmpty()
             .takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
         val title = taskTitle.trim()

@@ -7,7 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +34,7 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsLoadState
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.sync.RecoveryErrors
 import me.rerere.rikkahub.data.sync.SafeModeRecovery
 import me.rerere.rikkahub.ui.activity.SafeModeActivity
 import org.koin.compose.koinInject
@@ -68,21 +72,24 @@ fun SettingsLoadFailureScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
+                RecoveryErrors.logFailure("SettingsLoadFailureScreen", "export_settings", t)
                 errorMessage = context.getString(
                     R.string.safe_mode_settings_export_failed,
-                    t.message ?: t::class.java.simpleName,
+                    RecoveryErrors.publicReason(t),
                 )
             } finally {
                 exporting = false
             }
         }
     }
+    val errorScrollState = rememberScrollState()
 
     Scaffold { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -108,6 +115,10 @@ fun SettingsLoadFailureScreen(
             errorMessage?.let { message ->
                 Text(
                     text = stringResource(R.string.settings_load_recovery_failed, message),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 160.dp)
+                        .verticalScroll(errorScrollState),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -131,7 +142,8 @@ fun SettingsLoadFailureScreen(
                                 settingsStore.retryLoadingSettings()
                             }
                             result.onFailure { t ->
-                                errorMessage = "${t::class.simpleName}: ${t.message.orEmpty()}"
+                                RecoveryErrors.logFailure("SettingsLoadFailureScreen", "recover_settings", t)
+                                errorMessage = RecoveryErrors.publicReason(t)
                             }
                             working = false
                         }

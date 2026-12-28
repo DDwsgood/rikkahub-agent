@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -90,11 +91,15 @@ import me.rerere.search.SearchServiceOptions
 import me.rerere.tts.provider.TTSProviderSetting
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
+import me.rerere.rikkahub.data.sync.RecoveryCodeException
+import me.rerere.rikkahub.data.sync.RecoveryFileOps
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import kotlin.uuid.Uuid
 
 enum class AutoCompactionThresholdMode {
@@ -106,6 +111,26 @@ enum class AutoCompactionThresholdMode {
 const val DEFAULT_CONTEXT_COMPACTION_TARGET_PERCENT = 1
 
 private const val TAG = "PreferencesStore"
+
+/** Keep a few recent recovery backups per category without unbounded private-storage growth. */
+internal const val MAX_SETTINGS_RECOVERY_BACKUPS = 3
+
+private fun ensureRecoveryDirectory(root: File) {
+    if (RecoveryFileOps.existsNoFollow(root)) {
+        check(RecoveryFileOps.isDirectoryNoFollow(root)) {
+            "Settings recovery directory is not a real directory"
+        }
+    } else {
+        check(root.mkdirs() && RecoveryFileOps.isDirectoryNoFollow(root)) {
+            "Cannot create settings backup directory"
+        }
+    }
+    runCatching {
+        root.setReadable(true, true)
+        root.setWritable(true, true)
+        root.setExecutable(true, true)
+    }
+}
 
 /**
  * Per-entry tolerant decode for the persisted `providers` list.
@@ -132,7 +157,7 @@ private fun decodeProvidersTolerant(raw: String): List<ProviderSetting> {
         try {
             JsonInstant.decodeFromJsonElement<ProviderSetting>(element)
         } catch (e: SerializationException) {
-            Log.w(TAG, "Skipping unrecognised provider entry during decode: ${e.message}")
+            Log.w(TAG, "Skipping unrecognised provider entry during decode type=${e::class.java.simpleName}")
             null
         }
     }
@@ -448,21 +473,69 @@ class SettingsStore internal constructor(
          * (`{"init":true}`) and legacy serialized `Settings.dummy()` documents.
          */
         internal fun parseValidatedRestoreSettings(json: Json, settingsJson: String): Settings {
+            fun invalid(message: String): Nothing =
+                throw IllegalArgumentException(message, RecoveryCodeException("invalid_settings_json"))
             val root = runCatching { json.parseToJsonElement(settingsJson) }.getOrNull() as? JsonObject
-                ?: throw IllegalArgumentException("Backup settings.json is not a valid settings object")
+                ?: invalid("Backup settings.json is not a valid settings object")
             root["init"]?.let { initElement ->
                 val explicitFalse = initElement is JsonPrimitive &&
                     !initElement.isString &&
                     initElement.content == "false"
-                require(explicitFalse) { "Backup contains uninitialized settings" }
+                if (!explicitFalse) invalid("Backup contains uninitialized settings")
             }
             val missing = REQUIRED_BACKUP_SETTINGS_FIELDS.filterNot { it in root }
-            require(missing.isEmpty()) {
-                "Backup contains uninitialized settings (missing required fields: ${missing.joinToString()})"
+            if (missing.isNotEmpty()) {
+                invalid("Backup contains uninitialized settings (missing required fields: ${missing.joinToString()})")
             }
-            val settings = json.decodeFromString<Settings>(settingsJson)
-            require(!settings.init) { "Backup contains uninitialized settings" }
+            val settings = try {
+                json.decodeFromString<Settings>(settingsJson)
+            } catch (_: SerializationException) {
+                // kotlinx.serialization error messages embed the JSON input (which may contain
+                // API keys), so replace the message/cause with a code-only exception.
+                invalid("Backup settings.json is invalid")
+            } catch (_: IllegalArgumentException) {
+                invalid("Backup settings.json is invalid")
+            }
+            if (settings.init) invalid("Backup contains uninitialized settings")
             return settings
+        }
+
+        /** Keep only the newest [maxPerPrefix] `pre-reset-*` and `corrupted-*` dirs. */
+        internal fun pruneRecoveryBackups(
+            root: File,
+            maxPerPrefix: Int = MAX_SETTINGS_RECOVERY_BACKUPS,
+        ) {
+            if (maxPerPrefix <= 0 || !RecoveryFileOps.isDirectoryNoFollow(root)) return
+            val entries = runCatching { root.listFiles()?.toList().orEmpty() }.getOrDefault(emptyList())
+            val grouped = entries.filter { file ->
+                val name = file.name
+                name.startsWith("pre-reset-") || name.startsWith("corrupted-")
+            }.groupBy { file ->
+                if (file.name.startsWith("pre-reset-")) "pre-reset-" else "corrupted-"
+            }
+            for ((prefix, items) in grouped) {
+                val sorted = items.sortedWith(
+                    compareByDescending<File> { backupTimestamp(prefix, it.name) }
+                        .thenByDescending { it.lastModified() }
+                        .thenByDescending { it.name },
+                )
+                sorted.drop(maxPerPrefix).forEach { stale ->
+                    if (Files.isSymbolicLink(stale.toPath())) {
+                        runCatching { Files.deleteIfExists(stale.toPath()) }
+                    } else {
+                        RecoveryFileOps.deleteRecursivelyNoFollow(stale)
+                    }
+                }
+            }
+        }
+
+        private fun backupTimestamp(prefix: String, name: String): Long =
+            name.removePrefix(prefix).substringBefore('-').toLongOrNull() ?: 0L
+
+        /** Startup cleanup for stale recovery backups (keeps the most recent per category). */
+        internal fun pruneRecoveryBackupsOnStartup(context: Context) {
+            val root = File(context.noBackupFilesDir, "settings-recovery")
+            runCatching { pruneRecoveryBackups(root) }
         }
 
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
@@ -1139,7 +1212,11 @@ class SettingsStore internal constructor(
                     // to default/dummy settings silently. The original file stays untouched for
                     // explicit backup restore / recovery.
                     runCatching {
-                        Log.e(TAG, "Settings DataStore is corrupted; failing closed without retry", failure)
+                        Log.e(
+                            TAG,
+                            "Settings DataStore is corrupted; failing closed without retry " +
+                                "(type=${failure::class.java.simpleName})",
+                        )
                     }
                     markSettingsFailed(failure, retryable = false)
                     throw failure
@@ -1147,14 +1224,22 @@ class SettingsStore internal constructor(
                 is IOException -> {
                     if (consecutiveFailures >= MAX_SETTINGS_READ_RETRIES) {
                         runCatching {
-                            Log.e(TAG, "Failed to read settings DataStore after retries; failing closed", failure)
+                            Log.e(
+                                TAG,
+                                "Failed to read settings DataStore after retries; failing closed " +
+                                    "(type=${failure::class.java.simpleName})",
+                            )
                         }
                         markSettingsFailed(failure, retryable = true)
                         throw failure
                     }
                     val retryAttempt = consecutiveFailures + 1
                     runCatching {
-                        Log.w(TAG, "Failed to read settings DataStore; retry $retryAttempt", failure)
+                        Log.w(
+                            TAG,
+                            "Failed to read settings DataStore; retry $retryAttempt " +
+                                "(type=${failure::class.java.simpleName})",
+                        )
                     }
                     markSettingsRetrying(failure, retryAttempt)
                     delay(settingsReadRetryDelayMs(consecutiveFailures.toLong()))
@@ -1163,7 +1248,11 @@ class SettingsStore internal constructor(
                 else -> {
                     // Deterministic decode/serialization failure: terminal, not transient IO.
                     runCatching {
-                        Log.e(TAG, "Failed to decode settings DataStore; failing closed", failure)
+                        Log.e(
+                            TAG,
+                            "Failed to decode settings DataStore; failing closed " +
+                                "(type=${failure::class.java.simpleName})",
+                        )
                     }
                     markSettingsFailed(failure, retryable = false)
                     throw failure
@@ -1181,27 +1270,44 @@ class SettingsStore internal constructor(
      */
     fun largeStoredFieldsFlow(minChars: Int): Flow<List<Pair<String, Int>>> {
         val store = dataStore ?: return flow { emit(emptyList<Pair<String, Int>>()) }
-        return store.data
-            .map { preferences ->
-                STORED_SETTINGS_FIELDS
-                    .mapNotNull { key ->
-                        preferences[key]?.let { value -> key.name to value.length }
-                    }
-                    .filter { (_, chars) -> chars >= minChars }
-                    .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first })
-            }
-            .distinctUntilChanged()
-            .catch { exception ->
-                if (exception is CancellationException) throw exception
-                runCatching { Log.w(TAG, "Failed to inspect stored settings fields", exception) }
+        return flow {
+            // Never inspect the old preferences while a pending backup restore is installing
+            // a replacement; wait for the startup gate before reading any raw field length.
+            try {
+                AppStartupGate.awaitReady()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                runCatching {
+                    Log.w(TAG, "Settings startup gate failed before field scan (type=${t::class.java.simpleName})")
+                }
                 emit(emptyList<Pair<String, Int>>())
+                return@flow
             }
+            emitAll(
+                store.data
+                    .map { preferences ->
+                        STORED_SETTINGS_FIELDS
+                            .mapNotNull { key ->
+                                preferences[key]?.let { value -> key.name to value.length }
+                            }
+                            .filter { (_, chars) -> chars >= minChars }
+                            .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first })
+                    }
+                    .distinctUntilChanged()
+                    .catch { exception ->
+                        if (exception is CancellationException) throw exception
+                        runCatching { Log.w(TAG, "Failed to inspect stored settings fields", exception) }
+                        emit(emptyList<Pair<String, Int>>())
+                    },
+            )
+        }
     }
 
     /**
      * Resets one stored string settings field to its default by removing only its raw DataStore
      * key. Does not decode or re-encode the whole [Settings] document, avoiding the OOM loop that
-     * oversized fields cause. Before mutating, the raw settings file is copied to
+     * oversized fields cause. Before mutating, the raw settings file is copied atomically to
      * [corruptedSettingsDir] so clearing is never a silent loss. Unknown keys are a no-op.
      */
     suspend fun resetStoredField(keyName: String) {
@@ -1209,39 +1315,64 @@ class SettingsStore internal constructor(
         transformLock.withLock {
             AppStartupGate.awaitReady()
             val store = dataStore ?: error("Settings DataStore is unavailable")
-            preserveSettingsFileBeforeReset()
-            store.edit { preferences ->
-                preferences.remove(key)
+            val backupDir = preserveSettingsFileBeforeReset()
+            try {
+                store.edit { preferences ->
+                    preferences.remove(key)
+                }
+            } catch (t: Throwable) {
+                // A failed/cancelled edit must not leave an orphan pre-reset backup behind.
+                if (backupDir != null) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        RecoveryFileOps.deleteRecursivelyNoFollow(backupDir)
+                    }
+                }
+                throw t
             }
+        }
+        withContext(Dispatchers.IO) {
+            val root = corruptedSettingsDir ?: settingsFile?.parentFile?.let { File(it, "settings-recovery") }
+            if (root != null) SettingsStore.pruneRecoveryBackups(root)
         }
         if (settingsCollectorJob?.isActive != true) {
             startSettingsCollectorIfNeeded()
         }
     }
 
-    private suspend fun preserveSettingsFileBeforeReset() {
-        val file = settingsFile ?: return
-        if (!file.isFile) return
+    private suspend fun preserveSettingsFileBeforeReset(): File? {
+        val file = settingsFile ?: return null
+        if (!RecoveryFileOps.isRegularFileNoFollow(file)) return null
         val root = corruptedSettingsDir ?: File(file.parentFile, "settings-recovery")
-        withContext(NonCancellable + Dispatchers.IO) {
-            val backupDir = File(
+        return withContext(NonCancellable + Dispatchers.IO) {
+            ensureRecoveryDirectory(root)
+            val backupDir = RecoveryFileOps.createUniqueDirectory(
                 root,
-                "pre-reset-${System.currentTimeMillis()}-${Uuid.random().toString().take(8)}",
+                "pre-reset-${System.currentTimeMillis()}-",
             )
-            check(backupDir.isDirectory || backupDir.mkdirs()) {
-                "Cannot create settings backup directory"
-            }
-            val backupFile = File(backupDir, file.name)
             try {
-                FileInputStream(file).use { input ->
-                    FileOutputStream(backupFile).use { output ->
-                        input.copyTo(output)
-                        output.fd.sync()
+                val backupFile = File(backupDir, file.name)
+                val temp = RecoveryFileOps.createUniqueNonExistentFile(backupDir, ".tmp-", ".part")
+                try {
+                    RecoveryFileOps.copyFileNoFollow(file, temp, sync = true)
+                    check(
+                        !RecoveryFileOps.existsNoFollow(backupFile) &&
+                            !Files.isSymbolicLink(backupFile.toPath()),
+                    ) { "Settings backup target already exists" }
+                    try {
+                        Files.move(temp.toPath(), backupFile.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                        Files.move(temp.toPath(), backupFile.toPath())
                     }
+                    runCatching {
+                        FileChannel.open(backupDir.toPath(), StandardOpenOption.READ).use { it.force(true) }
+                    }
+                } catch (t: Throwable) {
+                    RecoveryFileOps.deleteRecursivelyNoFollow(temp)
+                    throw t
                 }
+                backupDir
             } catch (t: Throwable) {
-                backupFile.delete()
-                backupDir.delete()
+                RecoveryFileOps.deleteRecursivelyNoFollow(backupDir)
                 throw IllegalStateException("Cannot preserve settings file before reset", t)
             }
         }
@@ -1366,7 +1497,10 @@ class SettingsStore internal constructor(
                     // settingsFlowRaw/settingsLoadState already recorded the terminal error.
                     // The collector exits here and is restarted explicitly by retry/recovery.
                     runCatching {
-                        Log.e(TAG, "settingsFlow collector stopped: ${t.message}", t)
+                        Log.e(
+                            TAG,
+                            "settingsFlow collector stopped type=${t::class.java.simpleName}",
+                        )
                     }
                 }
             }
@@ -1485,6 +1619,9 @@ class SettingsStore internal constructor(
             }
             val recovered = reloadSettingsAfterFailure(requireCorrupted = true)
             if (recovered.isSuccess) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { pruneRecoveryBackups(originalsRoot) }
+                }
                 withContext(NonCancellable) {
                     runPostRecoveryBootstrap()
                 }

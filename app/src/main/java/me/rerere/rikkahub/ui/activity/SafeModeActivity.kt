@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -37,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -53,7 +53,11 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.data.datastore.SettingsLoadState
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.sync.BackupDatabaseUnavailableException
 import me.rerere.rikkahub.data.sync.BackupManager
+import me.rerere.rikkahub.data.sync.BackupZipLimits
+import me.rerere.rikkahub.data.sync.RecoveryCodeException
+import me.rerere.rikkahub.data.sync.RecoveryErrors
 import me.rerere.rikkahub.data.sync.SafeModeRecovery
 import me.rerere.rikkahub.ui.pages.backup.components.BackupDialog
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
@@ -85,7 +89,7 @@ class SafeModeActivity : ComponentActivity() {
                 }.collectAsStateWithLifecycle(initialValue = emptyList<Pair<String, Int>>())
                 val scope = rememberCoroutineScope()
                 val context = LocalContext.current
-                var statusMessage by remember { mutableStateOf<String?>(null) }
+                var statusMessage by rememberSaveable { mutableStateOf<String?>(null) }
                 var pendingClearKey by remember { mutableStateOf<String?>(null) }
                 var clearing by remember { mutableStateOf(false) }
                 var resettingSettings by remember { mutableStateOf(false) }
@@ -94,7 +98,9 @@ class SafeModeActivity : ComponentActivity() {
                 var importing by remember { mutableStateOf(false) }
                 var showImportConfirm by remember { mutableStateOf(false) }
                 var showResetSettingsConfirm by remember { mutableStateOf(false) }
-                var restoreStaged by remember { mutableStateOf(false) }
+                var restoreStaged by rememberSaveable {
+                    mutableStateOf(BackupManager.hasPendingRestore(context))
+                }
                 val busy = exporting || importing || clearing || resettingSettings || disablingPacks
                 val corruptedSettings = (loadState as? SettingsLoadState.Failed)?.corrupted == true
 
@@ -106,36 +112,50 @@ class SafeModeActivity : ComponentActivity() {
                     statusMessage = context.getString(R.string.backup_page_exporting)
                     scope.launch {
                         try {
-                            val includedSettings = withContext(Dispatchers.IO) {
+                            val (databaseIncluded, includedSettings) = withContext(Dispatchers.IO) {
                                 val loaded = settingsStore.settingsLoadState.value is SettingsLoadState.Loaded
                                 val oversized = loaded && settingsStore
                                     .largeStoredFieldsFlow(SettingsStore.LARGE_SETTINGS_FIELD_MIN_CHARS)
                                     .first()
                                     .isNotEmpty()
                                 val includeSettings = loaded && !oversized
-                                val archive = backupManager.createBackup(
-                                    includeDatabase = true,
-                                    includeFiles = true,
-                                    includeSettings = includeSettings,
-                                )
+                                var databaseIncluded = true
+                                val archive = try {
+                                    backupManager.createBackup(
+                                        includeDatabase = true,
+                                        includeFiles = true,
+                                        includeSettings = includeSettings,
+                                    )
+                                } catch (_: BackupDatabaseUnavailableException) {
+                                    databaseIncluded = false
+                                    backupManager.createBackup(
+                                        includeDatabase = false,
+                                        includeFiles = true,
+                                        includeSettings = includeSettings,
+                                    )
+                                }
                                 try {
                                     SafeModeRecovery.copyFileToUri(context, archive, uri)
                                 } finally {
                                     archive.delete()
                                 }
-                                includeSettings
+                                databaseIncluded to includeSettings
                             }
                             statusMessage = context.getString(
-                                if (includedSettings) R.string.safe_mode_export_success
-                                else R.string.safe_mode_export_without_settings
+                                when {
+                                    databaseIncluded && includedSettings -> R.string.safe_mode_export_success
+                                    databaseIncluded -> R.string.safe_mode_export_without_settings
+                                    includedSettings -> R.string.safe_mode_export_without_database
+                                    else -> R.string.safe_mode_export_without_database_and_settings
+                                }
                             )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
-                            Log.e(TAG, "Failed to export backup", t)
+                            RecoveryErrors.logFailure(TAG, "export_full_backup", t)
                             statusMessage = context.getString(
                                 R.string.safe_mode_backup_export_failed,
-                                t.message ?: t::class.java.simpleName,
+                                recoveryReasonText(context, t),
                             )
                         } finally {
                             exporting = false
@@ -151,17 +171,24 @@ class SafeModeActivity : ComponentActivity() {
                     statusMessage = context.getString(R.string.backup_page_exporting)
                     scope.launch {
                         try {
-                            withContext(Dispatchers.IO) {
+                            val restorableByApp = withContext(Dispatchers.IO) {
                                 SafeModeRecovery.exportDatabaseToUri(context, uri)
                             }
-                            statusMessage = context.getString(R.string.safe_mode_database_export_success)
+                            statusMessage = if (restorableByApp) {
+                                context.getString(R.string.safe_mode_database_export_success)
+                            } else {
+                                context.getString(
+                                    R.string.safe_mode_database_export_too_large,
+                                    (BackupZipLimits.DEFAULT_MAX_ENTRY_BYTES / (1024L * 1024L)).toInt(),
+                                )
+                            }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
-                            Log.e(TAG, "Failed to export database", t)
+                            RecoveryErrors.logFailure(TAG, "export_database", t)
                             statusMessage = context.getString(
                                 R.string.safe_mode_database_export_failed,
-                                t.message ?: t::class.java.simpleName,
+                                recoveryReasonText(context, t),
                             )
                         } finally {
                             exporting = false
@@ -182,10 +209,10 @@ class SafeModeActivity : ComponentActivity() {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
-                            Log.e(TAG, "Failed to export settings file", t)
+                            RecoveryErrors.logFailure(TAG, "export_settings", t)
                             statusMessage = context.getString(
                                 R.string.safe_mode_settings_export_failed,
-                                t.message ?: t::class.java.simpleName,
+                                recoveryReasonText(context, t),
                             )
                         } finally {
                             exporting = false
@@ -200,41 +227,36 @@ class SafeModeActivity : ComponentActivity() {
                     importing = true
                     statusMessage = context.getString(R.string.backup_page_importing)
                     scope.launch {
-                        var temp: File? = null
                         try {
-                            val importedFile = withContext(Dispatchers.IO) {
-                                val file = File.createTempFile("safe_mode_import_", ".tmp", context.cacheDir)
-                                try {
-                                    val input = context.contentResolver.openInputStream(uri)
-                                        ?: error(context.getString(R.string.safe_mode_import_open_failed))
-                                    input.use { source ->
-                                        file.outputStream().use { output ->
-                                            source.copyTo(output)
-                                            output.fd.sync()
-                                        }
-                                    }
-                                    file
-                                } catch (t: Throwable) {
-                                    file.delete()
-                                    throw t
-                                }
-                            }
-                            temp = importedFile
                             withContext(Dispatchers.IO) {
-                                SafeModeRecovery.stageImportedFile(backupManager, importedFile)
+                                val input = context.contentResolver.openInputStream(uri)
+                                    ?: throw RecoveryCodeException("import_open_failed")
+                                var importedFile: File? = null
+                                try {
+                                    input.use { source ->
+                                        importedFile = SafeModeRecovery.copyImportStreamToTempFile(
+                                            source = source,
+                                            directory = context.cacheDir,
+                                        )
+                                    }
+                                    val file = importedFile
+                                        ?: throw IllegalStateException("Import copy did not produce a file")
+                                    SafeModeRecovery.stageImportedFile(backupManager, file)
+                                } finally {
+                                    importedFile?.delete()
+                                }
                             }
                             statusMessage = context.getString(R.string.backup_page_restore_success)
                             restoreStaged = true
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
-                            Log.e(TAG, "Failed to import backup or database", t)
+                            RecoveryErrors.logFailure(TAG, "import_backup", t)
                             statusMessage = context.getString(
                                 R.string.safe_mode_import_failed,
-                                t.message ?: t::class.java.simpleName,
+                                recoveryReasonText(context, t),
                             )
                         } finally {
-                            temp?.delete()
                             importing = false
                         }
                     }
@@ -272,10 +294,10 @@ class SafeModeActivity : ComponentActivity() {
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (t: Throwable) {
-                                        Log.e(TAG, "Failed to disable capability packs", t)
+                                        RecoveryErrors.logFailure(TAG, "disable_capability_packs", t)
                                         statusMessage = context.getString(
                                             R.string.safe_mode_disable_packs_failed,
-                                            t.message ?: t::class.java.simpleName,
+                                            recoveryReasonText(context, t),
                                         )
                                     } finally {
                                         disablingPacks = false
@@ -527,10 +549,10 @@ class SafeModeActivity : ComponentActivity() {
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (t: Throwable) {
-                                            Log.e(TAG, "Failed to reset corrupted settings", t)
+                                            RecoveryErrors.logFailure(TAG, "reset_corrupted_settings", t)
                                             statusMessage = context.getString(
                                                 R.string.safe_mode_reset_settings_failed,
-                                                t.message ?: t::class.java.simpleName,
+                                                recoveryReasonText(context, t),
                                             )
                                         } finally {
                                             resettingSettings = false
@@ -577,10 +599,10 @@ class SafeModeActivity : ComponentActivity() {
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (t: Throwable) {
-                                            Log.e(TAG, "Failed to clear oversized settings field", t)
+                                            RecoveryErrors.logFailure(TAG, "clear_oversized_field", t)
                                             statusMessage = context.getString(
                                                 R.string.safe_mode_clear_failed,
-                                                t.message ?: t::class.java.simpleName,
+                                                recoveryReasonText(context, t),
                                             )
                                         } finally {
                                             clearing = false
@@ -610,9 +632,35 @@ class SafeModeActivity : ComponentActivity() {
     }
 }
 
+private fun recoveryReasonText(context: Context, t: Throwable): String =
+    when (RecoveryErrors.publicReason(t)) {
+        "import_open_failed" -> context.getString(R.string.safe_mode_import_open_failed)
+        "import_file_too_large" -> context.getString(R.string.safe_mode_import_too_large)
+        "import_insufficient_space" -> context.getString(R.string.safe_mode_import_no_space)
+        else -> RecoveryErrors.publicReason(t)
+    }
+
 private fun storedFieldLabel(context: Context, key: String): String = when (key) {
     SettingsStore.LOREBOOKS.name -> context.getString(R.string.prompt_page_lorebook_tab)
     SettingsStore.ASSISTANTS.name -> context.getString(R.string.safe_mode_field_assistants)
     SettingsStore.PROVIDERS.name -> context.getString(R.string.setting_page_providers)
+    SettingsStore.BOT_NAME.name -> context.getString(R.string.safe_mode_field_bot_name)
+    SettingsStore.BOT_SOUL_PROMPT.name -> context.getString(R.string.safe_mode_field_bot_soul_prompt)
+    SettingsStore.TITLE_PROMPT.name -> context.getString(R.string.safe_mode_field_title_prompt)
+    SettingsStore.TRANSLATION_PROMPT.name -> context.getString(R.string.safe_mode_field_translation_prompt)
+    SettingsStore.SUGGESTION_PROMPT.name -> context.getString(R.string.safe_mode_field_suggestion_prompt)
+    SettingsStore.OCR_PROMPT.name -> context.getString(R.string.safe_mode_field_ocr_prompt)
+    SettingsStore.COMPRESS_PROMPT.name -> context.getString(R.string.safe_mode_field_compress_prompt)
+    SettingsStore.CONTEXT_ARCHIVE.name -> context.getString(R.string.safe_mode_field_context_archive)
+    SettingsStore.MCP_SERVERS.name -> context.getString(R.string.safe_mode_field_mcp_servers)
+    SettingsStore.MODE_INJECTIONS.name -> context.getString(R.string.safe_mode_field_mode_injections)
+    SettingsStore.QUICK_MESSAGES.name -> context.getString(R.string.safe_mode_field_quick_messages)
+    SettingsStore.SEARCH_SERVICES.name -> context.getString(R.string.safe_mode_field_search_services)
+    SettingsStore.TTS_PROVIDERS.name -> context.getString(R.string.safe_mode_field_tts_providers)
+    SettingsStore.ASR_PROVIDERS.name -> context.getString(R.string.safe_mode_field_asr_providers)
+    SettingsStore.SUB_AGENTS.name -> context.getString(R.string.safe_mode_field_sub_agents)
+    SettingsStore.CUSTOM_THEMES.name -> context.getString(R.string.safe_mode_field_custom_themes)
+    SettingsStore.ENABLED_CAPABILITY_PACKS.name ->
+        context.getString(R.string.safe_mode_field_enabled_capability_packs)
     else -> key
 }

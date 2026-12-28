@@ -33,6 +33,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import me.rerere.workspace.WorkspaceSafeFiles
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.zip.ZipEntry
@@ -107,6 +108,15 @@ internal class BackupArchiveWriter(
         zip.closeEntry()
     }
 }
+
+/**
+ * Raised when a full backup requested the database but neither the live Room snapshot nor the
+ * read-only file snapshot could produce a consistent copy. Callers should explicitly degrade
+ * (for example export settings/files and direct the user to the separate raw database export)
+ * instead of silently dropping the database or packaging an unvalidated half-backup.
+ */
+class BackupDatabaseUnavailableException(cause: Throwable) :
+    IllegalStateException("Database could not be read safely for backup", cause)
 
 /** Shared archive format and restore lifecycle for local, WebDAV and S3 backups. */
 class BackupManager(
@@ -197,8 +207,17 @@ class BackupManager(
             // Migration failure / downgrade install can make Room unable to open the live
             // database, yet the file on disk is still the last complete data. Fall back to a
             // read-only file snapshot so Safe Mode can still export the database.
-            runCatching { Log.w(TAG, "Room snapshot failed, falling back to database file", e) }
-            check(!destination.exists() || destination.delete()) { "Cannot remove partial snapshot" }
+            runCatching {
+                Log.w(
+                    TAG,
+                    "Room snapshot failed, falling back to database file " +
+                        "(type=${e::class.java.simpleName})",
+                )
+            }
+            val destinationPath = destination.toPath()
+            if (Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+                check(destination.delete()) { "Cannot remove partial snapshot" }
+            }
             try {
                 DatabaseBackup.createFileSnapshot(
                     context,
@@ -207,7 +226,7 @@ class BackupManager(
                 )
             } catch (fallback: Exception) {
                 e.addSuppressed(fallback)
-                throw e
+                throw BackupDatabaseUnavailableException(e)
             }
         }
     }

@@ -42,6 +42,7 @@ import me.rerere.rikkahub.data.files.deleteManagedFolderContentsNoFollow
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.sync.BackupManager
+import me.rerere.rikkahub.data.sync.RecoveryErrors
 import me.rerere.rikkahub.data.sync.RestoreFailedException
 import me.rerere.rikkahub.service.WebServerService
 import me.rerere.rikkahub.utils.CrashHandler
@@ -360,13 +361,13 @@ class RikkaHubApp : Application() {
                 AppStartupGate.markReady()
             } catch (e: RestoreFailedException) {
                 failure = e
-                Log.e(TAG, "Backup restore rolled back", e)
+                RecoveryErrors.logFailure(TAG, "apply_pending_restore_rolled_back", e)
                 AppStartupGate.markReady()
             } catch (e: CancellationException) {
                 AppStartupGate.failStartup(e)
                 throw e
             } catch (t: Throwable) {
-                Log.e(TAG, "Backup restore requires recovery; blocking app startup", t)
+                RecoveryErrors.logFailure(TAG, "apply_pending_restore_failed", t)
                 AppStartupGate.failStartup(t)
                 withContext(Dispatchers.Main) {
                     Toast.makeText(
@@ -394,6 +395,8 @@ class RikkaHubApp : Application() {
         }
 
         AppStartupGate.awaitReady()
+        runCatching { SettingsStore.pruneRecoveryBackupsOnStartup(this@RikkaHubApp) }
+            .onFailure { Log.w(TAG, "pruneRecoveryBackups failed type=${it::class.java.simpleName}") }
 
         // Model catalog refresh is independent; launch only after the restore gate opens.
         startupScope.launch {

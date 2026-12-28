@@ -13,6 +13,7 @@ import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.FileFolders
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 private const val TAG = "DatabaseBackup"
 
@@ -39,7 +40,13 @@ internal object DatabaseBackup {
 
     /** VACUUM INTO includes committed WAL contents in a consistent, standalone snapshot. */
     fun createSnapshot(database: SupportSQLiteDatabase, destination: File) {
-        check(!destination.exists()) { "Backup snapshot already exists" }
+        val destinationPath = destination.toPath()
+        require(!Files.isSymbolicLink(destinationPath)) {
+            "Backup snapshot destination must not be a symbolic link"
+        }
+        check(!Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+            "Backup snapshot already exists"
+        }
         database.execSQL("VACUUM main INTO ?", arrayOf(destination.absolutePath))
     }
 
@@ -51,10 +58,31 @@ internal object DatabaseBackup {
      * vacuum the file (for example because the file is corrupt), no partial destination is left.
      */
     fun createFileSnapshot(context: Context, databaseFile: File, destination: File) {
-        check(!destination.exists()) { "Backup snapshot already exists" }
-        require(databaseFile.isFile) { "Database file not found" }
-        require(!Files.isSymbolicLink(databaseFile.toPath())) {
+        val destinationPath = destination.toPath()
+        require(!Files.isSymbolicLink(destinationPath)) {
+            "Backup snapshot destination must not be a symbolic link"
+        }
+        check(!Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+            "Backup snapshot already exists"
+        }
+        val sourcePath = databaseFile.toPath()
+        require(!Files.isSymbolicLink(sourcePath)) {
             "Database file must not be a symbolic link"
+        }
+        require(Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)) {
+            "Database file not found"
+        }
+        for (suffix in listOf("-wal", "-shm", "-journal")) {
+            val sidecar = File(databaseFile.path + suffix)
+            val sidecarPath = sidecar.toPath()
+            if (Files.exists(sidecarPath, LinkOption.NOFOLLOW_LINKS)) {
+                require(!Files.isSymbolicLink(sidecarPath)) {
+                    "Database sidecar $suffix must not be a symbolic link"
+                }
+                require(Files.isRegularFile(sidecarPath, LinkOption.NOFOLLOW_LINKS)) {
+                    "Database sidecar $suffix must be a regular file"
+                }
+            }
         }
         destination.parentFile?.let { parent ->
             check(parent.isDirectory || parent.mkdirs()) { "Cannot create snapshot directory" }
@@ -71,7 +99,16 @@ internal object DatabaseBackup {
             }
         } catch (t: Throwable) {
             // Never leave a partial file behind; callers may fall back to a raw file copy.
-            if (destination.exists()) destination.delete()
+            try {
+                if (Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.delete(destinationPath)
+                }
+                check(!Files.exists(destinationPath, LinkOption.NOFOLLOW_LINKS)) {
+                    "Could not remove partial snapshot"
+                }
+            } catch (cleanup: Throwable) {
+                t.addSuppressed(cleanup)
+            }
             throw t
         }
     }

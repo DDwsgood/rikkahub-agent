@@ -6,6 +6,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 客机临时目录约定的 argv 回归测试: proot 前缀里必须把 `<workspace>/tmp/guest` 绑定到客机
@@ -54,6 +55,11 @@ class ProotTempMountTest {
         val procDir = tempFolder.newFolder("shadow-proc-${System.nanoTime()}")
         val sysDir = tempFolder.newFolder("shadow-sys-${System.nanoTime()}")
         val devDir = tempFolder.newFolder("shadow-dev-${System.nanoTime()}")
+        val etcDir = tempFolder.newFolder("shadow-etc-${System.nanoTime()}")
+        val rootDir = tempFolder.newFolder("shadow-root-${System.nanoTime()}")
+        val homeDir = tempFolder.newFolder("shadow-home-${System.nanoTime()}")
+        val varDir = tempFolder.newFolder("shadow-var-${System.nanoTime()}")
+        val workspaceDir = tempFolder.newFolder("shadow-workspace-${System.nanoTime()}")
         // Mirror production ScratchDirLayout: allowed host device nodes are the only host
         // sources permitted in restricted mode; all other sources are task-private dirs.
         val deviceMounts = listOf("null", "zero", "random", "urandom").map { name ->
@@ -67,13 +73,26 @@ class ProotTempMountTest {
                 sourceMustBeDirectory = false,
             )
         }
+        val mountsByTarget = linkedMapOf<String, WorkspaceBindMount>()
+        fun addMount(mount: WorkspaceBindMount) {
+            mountsByTarget[mount.target] = mount
+        }
+        listOf(
+            WorkspaceBindMount(procDir, "/proc", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(sysDir, "/sys", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(devDir, "/dev", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(etcDir, "/etc", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(rootDir, "/root", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(homeDir, "/home", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(varDir, "/var", noDerefGuestTarget = true, required = true),
+            WorkspaceBindMount(workspaceDir, "/workspace", noDerefGuestTarget = true, required = true),
+        ).forEach(::addMount)
+        deviceMounts.forEach(::addMount)
+        extraMounts.forEach(::addMount)
         val restricted = context.copy(
             mountWorkspace = false,
-            bindMounts = listOf(
-                WorkspaceBindMount(procDir, "/proc", noDerefGuestTarget = true, required = true),
-                WorkspaceBindMount(sysDir, "/sys", noDerefGuestTarget = true, required = true),
-                WorkspaceBindMount(devDir, "/dev", noDerefGuestTarget = true, required = true),
-            ) + deviceMounts + extraMounts,
+            bindMounts = mountsByTarget.values.toList(),
+            allowedSourceRoot = tempFolder.root,
         )
         return RestrictedShellFixture(
             context = restricted,
@@ -169,7 +188,8 @@ class ProotTempMountTest {
         assertEquals("-b", scratch[scratch.indexOf("$guestTmp:/tmp!") - 1])
         assertEquals("/tmp", scratch[scratch.indexOf("-w") + 1])
         assertEquals("/tmp", scratch[scratch.size - 2])
-        assertTrue(scratch.none { it.contains("/workspace") || it.contains(context.filesDir.absolutePath) })
+        assertTrue(scratch.none { it.contains(context.filesDir.absolutePath) })
+        assertTrue(scratch.none { it.contains("${context.filesDir.absolutePath}:/workspace") })
         val scratchSpecs = bindSpecs(scratch)
         assertTrue("restricted shell must not bind host /proc: $scratchSpecs",
             scratchSpecs.none { it == "/proc" || it.startsWith("/proc:") })
@@ -350,5 +370,85 @@ class ProotTempMountTest {
                 runner().buildCommand(restricted, proot())
             }
         }
+    }
+
+    @Test
+    fun `restricted launch rejects malformed and normalized bind targets`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-bad-target")
+        val base = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+        val source = tempFolder.newFolder("bad-target-source")
+        for (badTarget in listOf("/tmp/../proc", "/proc//", "/proc/./self", "/dev//fd", "/dev/fd/3")) {
+            val restricted = base.copy(
+                bindMounts = base.bindMounts + WorkspaceBindMount(
+                    source = source,
+                    target = badTarget,
+                    noDerefGuestTarget = true,
+                    required = true,
+                ),
+            )
+            org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+                runner().buildCommand(restricted, proot())
+            }
+        }
+    }
+
+    @Test
+    fun `restricted launch rejects bind source with symlink ancestor or outside task root`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-src-link")
+        val base = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+        val linkToProc = File(tempFolder.root, "link-to-proc")
+        Files.createSymbolicLink(linkToProc.toPath(), File("/proc").toPath())
+        val procSymlinkedSource = File(linkToProc, "sys")
+        assertTrue("test host must provide /proc/sys", File("/proc/sys").isDirectory)
+        val symlinkAncestorContext = base.copy(
+            bindMounts = base.bindMounts + WorkspaceBindMount(
+                source = procSymlinkedSource,
+                target = "/etc",
+                noDerefGuestTarget = true,
+                required = true,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(symlinkAncestorContext, proot())
+        }
+
+        val outsideRootContext = base.copy(
+            bindMounts = base.bindMounts + WorkspaceBindMount(
+                source = File("/etc"),
+                target = "/etc",
+                noDerefGuestTarget = true,
+                required = true,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(outsideRootContext, proot())
+        }
+    }
+
+    @Test
+    fun `restricted launch refuses missing private overlays and missing guest tmp`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-missing-overlay")
+        val base = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+        val withoutEtc = base.copy(
+            bindMounts = base.bindMounts.filterNot { it.target.trimEnd('/') == "/etc" },
+        )
+        val etcError = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(withoutEtc, proot())
+        }
+        assertTrue(etcError.message.orEmpty().contains("/etc"))
+
+        val withoutTmp = context.copy(
+            mountWorkspace = false,
+            guestTempDirOverride = File(tempFolder.root, "missing-task-guest-tmp"),
+            bindMounts = base.bindMounts,
+            allowedSourceRoot = tempFolder.root,
+        )
+        val tmpError = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(withoutTmp, proot())
+        }
+        assertTrue(tmpError.message.orEmpty().contains("temp"))
     }
 }

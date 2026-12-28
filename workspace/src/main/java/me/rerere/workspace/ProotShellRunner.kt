@@ -121,9 +121,26 @@ class ProotShellRunner(
         }
     }
 
-    private fun validateRestrictedBindPolicy(mount: WorkspaceBindMount) {
+    private fun normalizeRestrictedBindTarget(rawTarget: String): String {
+        if (!rawTarget.startsWith("/") || rawTarget.contains('\u0000')) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: invalid bind target $rawTarget",
+            )
+        }
+        if (rawTarget == "/") {
+            throw WorkspaceShellSecurityException("Restricted shell refused: forbidden bind target /")
+        }
+        val parts = rawTarget.substring(1).split('/')
+        if (parts.any { it.isEmpty() || it == "." || it == ".." }) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: invalid bind target $rawTarget",
+            )
+        }
+        return "/" + parts.joinToString("/")
+    }
+
+    private fun validateRestrictedBindPolicy(mount: WorkspaceBindMount, target: String) {
         val source = mount.source.toPath().toAbsolutePath().normalize().toString()
-        val target = mount.target.trimEnd('/')
         if (source == "/proc" || source.startsWith("/proc/") ||
             source == "/sys" || source.startsWith("/sys/")
         ) {
@@ -132,28 +149,124 @@ class ProotShellRunner(
             )
         }
         if (source == "/dev" || source.startsWith("/dev/")) {
-            if (source !in SAFE_RESTRICTED_DEVICE_SOURCES) {
+            if (source !in SAFE_RESTRICTED_DEVICE_SOURCES || mount.sourceMustBeDirectory) {
                 throw WorkspaceShellSecurityException(
                     "Restricted shell refused: host /dev source is not an allowed safe device for $target",
                 )
             }
         }
-        val forbiddenTargets = setOf(
-            "/dev/fd",
-            "/dev/stdin",
-            "/dev/stdout",
-            "/dev/stderr",
-            "/dev/core",
-            "/dev/ptmx",
-            "/dev/pts",
-        )
-        if (target in forbiddenTargets ||
-            target.startsWith("/dev/pts/") ||
+        if (RESTRICTED_FORBIDDEN_BIND_TARGETS.any { target == it || target.startsWith("$it/") } ||
             target.startsWith("/proc/") ||
             target.startsWith("/sys/")
         ) {
             throw WorkspaceShellSecurityException(
                 "Restricted shell refused: forbidden bind target $target",
+            )
+        }
+    }
+
+    private fun resolveRestrictedAllowedSourceRoot(
+        context: WorkspaceShellContext,
+        guestTempDir: File,
+    ): File {
+        val root = context.allowedSourceRoot ?: guestTempDir.absoluteFile.parentFile
+            ?: throw WorkspaceShellSecurityException(
+                "Restricted shell refused: missing task-private bind source root",
+            )
+        val rootPath = root.toPath().toAbsolutePath().normalize()
+        if (rootPath.nameCount == 0) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: invalid task-private bind source root",
+            )
+        }
+        try {
+            WorkspaceSafeFiles.requireRealDirNoSymlink(rootPath.toFile())
+        } catch (e: Throwable) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: task-private bind source root is invalid",
+            )
+        }
+        return rootPath.toFile()
+    }
+
+    private fun validateRestrictedBindSource(
+        mount: WorkspaceBindMount,
+        target: String,
+        allowedSourceRoot: File,
+    ) {
+        val sourceNormalized = mount.source.toPath().toAbsolutePath().normalize()
+        val sourceStr = sourceNormalized.toString()
+        val isSafeDevice = !mount.sourceMustBeDirectory && sourceStr in SAFE_RESTRICTED_DEVICE_SOURCES
+        val allowedRootPath = allowedSourceRoot.toPath().toAbsolutePath().normalize()
+        val anchorRoot: File
+        val relPath: String
+        val explicitAnchor = mount.trustedAnchorRoot
+        if (explicitAnchor != null) {
+            val anchorPath = explicitAnchor.toPath().toAbsolutePath().normalize()
+            val relSegments = try {
+                WorkspaceSafeFiles.parseRelativeSegments(mount.anchorRelativePath)
+            } catch (e: Throwable) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: invalid bind source anchor for $target",
+                )
+            }
+            val resolved = relSegments.fold(anchorPath) { acc, seg -> acc.resolve(seg) }
+            if (resolved != sourceNormalized) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: bind source does not match trusted anchor for $target",
+                )
+            }
+            if (!isSafeDevice) {
+                if (!anchorPath.startsWith(allowedRootPath) || sourceNormalized == allowedRootPath) {
+                    throw WorkspaceShellSecurityException(
+                        "Restricted shell refused: bind source is outside the task-private root for $target",
+                    )
+                }
+            }
+            anchorRoot = anchorPath.toFile()
+            relPath = relSegments.joinToString("/")
+        } else if (isSafeDevice) {
+            anchorRoot = File("/dev")
+            relPath = sourceNormalized.fileName?.toString()
+                ?: throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: invalid device bind source for $target",
+                )
+        } else {
+            if (!sourceNormalized.startsWith(allowedRootPath) || sourceNormalized == allowedRootPath) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: bind source is outside the task-private root for $target",
+                )
+            }
+            val relative = allowedRootPath.relativize(sourceNormalized)
+            val relSegments = (0 until relative.nameCount).map { relative.getName(it).toString() }
+            if (relSegments.any { it.isEmpty() || it == "." || it == ".." }) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: invalid bind source path for $target",
+                )
+            }
+            anchorRoot = allowedRootPath.toFile()
+            relPath = relSegments.joinToString("/")
+        }
+        val attrs = try {
+            WorkspaceSafeFiles.statEntryNoFollow(anchorRoot, relPath, target)
+        } catch (e: Throwable) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: bind source missing, symlinked, or unreadable for $target",
+            )
+        }
+        if (attrs.isSymbolicLink) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: bind source is a symlink for $target",
+            )
+        }
+        if (mount.sourceMustBeDirectory && !attrs.isDirectory) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: bind source is not a directory for $target",
+            )
+        }
+        if (!mount.sourceMustBeDirectory && attrs.isDirectory) {
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: file/device bind source is a directory for $target",
             )
         }
     }
@@ -392,20 +505,34 @@ class ProotShellRunner(
 
         val explicitTargets = hashSetOf(WorkspaceTempDirs.GUEST_MOUNT_PATH)
         if (effectiveMountWorkspace(context)) explicitTargets += WORKSPACE_DIR
+        val allowedSourceRoot = if (restricted) {
+            resolveRestrictedAllowedSourceRoot(context, guestTempDir)
+        } else {
+            null
+        }
 
         context.bindMounts.forEach { mount ->
-            val target = mount.target.trimEnd('/')
-            if (restricted) {
-                validateRestrictedBindPolicy(mount)
+            val target = if (restricted) {
+                normalizeRestrictedBindTarget(mount.target)
+            } else {
+                mount.target.trimEnd('/')
             }
-            if (mount.required || restricted) {
+            if (restricted) {
+                validateRestrictedBindPolicy(mount, target)
+                validateRestrictedBindSource(mount, target, allowedSourceRoot!!)
+            } else if (mount.required) {
                 validateRequiredBindSource(mount)
             }
             if (target in explicitTargets) return@forEach
             if (mount.required || restricted || mount.source.exists()) {
+                val sourceForBind = if (restricted) {
+                    mount.source.toPath().toAbsolutePath().normalize().toString()
+                } else {
+                    mount.source.absolutePath
+                }
                 val guestTarget = if (mount.noDerefGuestTarget || restricted) "$target!" else target
                 command += "-b"
-                command += "${mount.source.absolutePath}:$guestTarget"
+                command += "$sourceForBind:$guestTarget"
                 explicitTargets += target
             } else {
                 // Optional workspace bind source missing: keep legacy skip behavior with a log.
@@ -481,7 +608,26 @@ class ProotShellRunner(
         private const val PROOT_EXEC = "libproot_exec.so"
         private const val PROOT_LOADER = "libproot_loader.so"
         private val WORKSPACE_DIR = WorkspaceManager.ROOTFS_WORKSPACE_DIR
-        private val RESTRICTED_REQUIRED_SHADOW_TARGETS = listOf("/proc", "/sys", "/dev")
+        private val RESTRICTED_REQUIRED_SHADOW_TARGETS = listOf(
+            "/proc",
+            "/sys",
+            "/dev",
+            "/etc",
+            "/root",
+            "/home",
+            "/var",
+            "/workspace",
+            "/tmp",
+        )
+        private val RESTRICTED_FORBIDDEN_BIND_TARGETS = setOf(
+            "/dev/fd",
+            "/dev/stdin",
+            "/dev/stdout",
+            "/dev/stderr",
+            "/dev/core",
+            "/dev/ptmx",
+            "/dev/pts",
+        )
         private val SAFE_RESTRICTED_DEVICE_SOURCES = setOf(
             "/dev/null",
             "/dev/zero",

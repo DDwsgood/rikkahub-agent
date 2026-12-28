@@ -63,6 +63,12 @@ data class WorkspaceShellContext(
     val skipRootfsPatch: Boolean = false,
     /** When true, bind guest `/tmp` with `!` so a symlinked rootfs `/tmp` is not dereferenced. */
     val noDerefGuestTempBind: Boolean = false,
+    /**
+     * Trusted task-private host root that must contain non-device restricted bind sources.
+     * When null, restricted launches use the parent of the validated guest temp directory
+     * (the task layout base) as the allowed source root.
+     */
+    val allowedSourceRoot: File? = null,
 )
 
 class HostShellRunner : WorkspaceShellRunner {

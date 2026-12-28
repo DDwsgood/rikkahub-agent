@@ -751,6 +751,7 @@ class WorkspaceManager(
         timeoutMillis: Long = DEFAULT_COMMAND_TIMEOUT_MS,
         stdin: ByteArray? = null,
         shellCompatibilityMode: Boolean = false,
+        allowedSourceRoot: File? = null,
     ): TrackedForegroundCommand = synchronized(backgroundLifecycleLock) {
         require(command.isNotBlank()) { "Command is required" }
         ensureRestrictedTempDir(prootTempDir, "proot temp")
@@ -777,6 +778,7 @@ class WorkspaceManager(
                 guestTempDirOverride = guestTempDir,
                 skipRootfsPatch = true,
                 noDerefGuestTempBind = true,
+                allowedSourceRoot = allowedSourceRoot,
             )
         )
         foregroundProcesses.computeIfAbsent(root) { ConcurrentHashMap.newKeySet() }.apply {

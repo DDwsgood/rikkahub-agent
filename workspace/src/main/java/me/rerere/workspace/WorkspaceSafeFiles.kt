@@ -17,6 +17,8 @@ import java.nio.file.SecureDirectoryStream
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
 import java.util.UUID
 
 /**
@@ -519,6 +521,7 @@ object WorkspaceSafeFiles {
         bytes: ByteArray,
         overwrite: Boolean,
         displayPath: String = relPath,
+        permissions: Set<PosixFilePermission>? = null,
     ): WriteResult {
         val segments = parseRelativeSegments(relPath)
         require(segments.isNotEmpty()) { "Path is not a file: $displayPath" }
@@ -561,6 +564,17 @@ object WorkspaceSafeFiles {
             } catch (e: FileAlreadyExistsException) {
                 throw IllegalArgumentException("File already exists: $displayPath", e)
             }
+            if (permissions != null) {
+                val posixView = sds.getFileAttributeView(
+                    leafName,
+                    PosixFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                posixView.setPermissions(permissions)
+                require(posixView.readAttributes().permissions() == permissions) {
+                    "Failed to apply file permissions: $displayPath"
+                }
+            }
             val lastModifiedMs = runCatching {
                 sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
                     .readAttributes()
@@ -597,6 +611,7 @@ object WorkspaceSafeFiles {
         relPath: String,
         inputStream: InputStream,
         maxBytes: Long,
+        permissions: Set<PosixFilePermission>? = null,
     ): WriteResult {
         val segments = parseRelativeSegments(relPath)
         require(segments.isNotEmpty()) { "Path is not a file: $relPath" }
@@ -641,6 +656,17 @@ object WorkspaceSafeFiles {
                             output.write(buffer, 0, read)
                         }
                         output.flush()
+                    }
+                }
+                if (permissions != null) {
+                    val posixView = sds.getFileAttributeView(
+                        claimedSeg,
+                        PosixFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                    posixView.setPermissions(permissions)
+                    require(posixView.readAttributes().permissions() == permissions) {
+                        "Failed to apply file permissions: $claimedName"
                     }
                 }
             } catch (e: Throwable) {

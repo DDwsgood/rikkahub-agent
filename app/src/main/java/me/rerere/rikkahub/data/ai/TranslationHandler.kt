@@ -105,7 +105,7 @@ internal fun buildTranslationRequestPlan(
     if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
         val prompt = translatePrompt.applyPlaceholders(
             "source_text" to sourceText,
-            "target_lang" to targetLanguage.toString(),
+            "target_lang" to targetLanguageEnglishName(targetLanguage),
         )
         return TranslationRequestPlan(
             messages = listOf(UIMessage.user(prompt)),
@@ -129,7 +129,7 @@ internal fun buildTranslationRequestPlan(
                 put("source_lang", JsonPrimitive("auto"))
                 put(
                     "target_lang",
-                    JsonPrimitive(targetLanguage.getDisplayLanguage(Locale.ENGLISH)),
+                    JsonPrimitive(targetLanguageEnglishName(targetLanguage)),
                 )
             },
         )
@@ -144,6 +144,25 @@ internal fun buildTranslationRequestPlan(
         ),
         accumulationMode = accumulationMode,
     )
+}
+
+/**
+ * 翻译目标语言在提示词和结构化参数中统一使用英文语言名，而不是 Locale 代码：
+ * 例如 `Locale.ITALIAN.toString()` 是 "it"，模型可能把它当成英文代词而翻错语言。
+ * 未知或空 Locale 回退到英文显示名/语言标签，保证占位符不为空白。
+ */
+internal fun targetLanguageEnglishName(targetLanguage: Locale): String {
+    val displayLanguage = targetLanguage.getDisplayLanguage(Locale.ENGLISH).trim()
+    if (displayLanguage.isNotEmpty() && !displayLanguage.equals(targetLanguage.language, ignoreCase = true)) {
+        return displayLanguage
+    }
+
+    val displayName = targetLanguage.getDisplayName(Locale.ENGLISH).trim()
+    if (displayName.isNotEmpty()) return displayName
+
+    return targetLanguage.toLanguageTag().trim()
+        .ifEmpty { targetLanguage.language.trim() }
+        .ifEmpty { "und" }
 }
 
 internal fun isQwenMtSnapshotModel(modelId: String): Boolean =

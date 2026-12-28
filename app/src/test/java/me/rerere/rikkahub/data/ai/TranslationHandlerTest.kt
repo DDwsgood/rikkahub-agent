@@ -241,6 +241,58 @@ class TranslationHandlerTest {
         assertFalse(plan.snapshotMode)
         assertEquals(TranslationAccumulationMode.INCREMENTAL, plan.accumulationMode)
         assertTrue(plan.params.customBody.isEmpty())
-        assertEquals("T:hello|en", plan.messages.single().toText())
+        assertEquals("T:hello|English", plan.messages.single().toText())
+    }
+
+    @Test
+    fun `regular translation uses English language names instead of locale codes`() {
+        val cases = listOf(
+            Locale.ITALIAN to "Italian",
+            Locale.FRANCE to "French",
+            Locale.SIMPLIFIED_CHINESE to "Chinese",
+            Locale.forLanguageTag("pt-BR") to "Portuguese",
+        )
+        for ((locale, expectedName) in cases) {
+            val plan = buildTranslationRequestPlan(
+                model = Model(modelId = "gpt-4o-mini"),
+                sourceText = "hello",
+                targetLanguage = locale,
+                translatePrompt = "T:{source_text}|{target_lang}",
+                translateThinkingBudget = 0,
+            )
+            val prompt = plan.messages.single().toText()
+            assertEquals(locale.toString(), "T:hello|$expectedName", prompt)
+            assertFalse(locale.toString(), prompt.endsWith("|${locale.toString()}"))
+        }
+    }
+
+    @Test
+    fun `qwen mt translation options use the same English language names`() {
+        val plan = buildTranslationRequestPlan(
+            model = Model(modelId = "qwen-mt-flash"),
+            sourceText = "ciao",
+            targetLanguage = Locale.ITALIAN,
+            translatePrompt = "ignore",
+            translateThinkingBudget = 0,
+        )
+        val body = plan.params.customBody.associateBy { it.key }
+        val targetLang = (body["translation_options"]?.value as? JsonObject)
+            ?.get("target_lang")?.jsonPrimitive?.content
+        assertEquals("Italian", targetLang)
+    }
+
+    @Test
+    fun `unknown or empty target locale still produces a non blank language name`() {
+        assertTrue(targetLanguageEnglishName(Locale.ROOT).isNotBlank())
+        assertTrue(targetLanguageEnglishName(Locale.forLanguageTag("xx")).isNotBlank())
+
+        val plan = buildTranslationRequestPlan(
+            model = Model(modelId = "gpt-4o-mini"),
+            sourceText = "hello",
+            targetLanguage = Locale.ROOT,
+            translatePrompt = "T:{source_text}|{target_lang}",
+            translateThinkingBudget = 0,
+        )
+        assertTrue(plan.messages.single().toText().substringAfter('|').isNotBlank())
     }
 }

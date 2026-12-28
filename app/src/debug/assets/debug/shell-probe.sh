@@ -59,7 +59,7 @@ print_version ssh ssh -V
 print_version zip zip -v
 print_version uv uv --version
 
-for d in /etc /opt /usr/local /root /home /tmp /var/log /var/cache /var/tmp /var/lib /run /dev/shm; do
+for d in /etc /opt /usr/local /root /home /tmp /var /var/log /var/cache /var/tmp /var/lib /var/run /run /srv /mnt /media /dev/shm; do
   f="$d/.rikka_probe_write_test"
   if err="$( ( : > "$f" ) 2>&1 )"; then
     rm -f "$f" 2>/dev/null
@@ -81,6 +81,26 @@ for d in /workspace /sdcard /skills /shared /upload /tool_outputs; do
     esac
   fi
 done
+
+# Distro package-manager metadata readability (present only on the matching distro).
+if [ -d /lib/apk/db ]; then
+  if err="$(ls /lib/apk/db >/dev/null 2>&1)"; then
+    printf 'READ\t/lib/apk/db\treadable\t\n'
+  else
+    printf 'READ\t/lib/apk/db\tunreadable\t%s\n' "$err"
+  fi
+else
+  printf 'READ\t/lib/apk/db\tmissing\t\n'
+fi
+if [ -f /var/lib/dpkg/status ]; then
+  if [ -r /var/lib/dpkg/status ]; then
+    printf 'READ\t/var/lib/dpkg/status\treadable\t\n'
+  else
+    printf 'READ\t/var/lib/dpkg/status\tunreadable\t\n'
+  fi
+else
+  printf 'READ\t/var/lib/dpkg/status\tmissing\t\n'
+fi
 
 echo 'RESOLV_BEGIN'
 cat /etc/resolv.conf 2>&1 | head -n 10

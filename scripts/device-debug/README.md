@@ -4,14 +4,15 @@ This directory is the host-side toolkit for the **debug-build-only** Android bri
 `app/src/debug/`. It is intended for a dedicated emulator or test phone connected over adb.
 
 > Nothing here is compiled into `main` or `release`. The debug manifest adds one exported
-> receiver protected by `android.permission.DUMP` (held by the adb shell UID, not grantable to
-> ordinary third-party apps). The debug APK has applicationId `excp.rikkahub.bot.debug`; the
+> receiver protected by `android.permission.DUMP` (not granted by default to ordinary
+> third-party apps; only platform/privileged callers or ADB-authorized callers explicitly
+> granted it can invoke it). The debug APK has applicationId `excp.rikkahub.bot.debug`; the
 > release package `excp.rikkahub.bot` is untouched.
 
 ## 0. Build and install (main agent)
 
-This worktree was not built here (constraint: no Gradle/compile/test commands in this task).
-The main agent should run:
+The debug harness is integrated in the main tree; the main agent has built the integrated
+baseline with `:app:assembleDebug`. Rebuild after debug/shell changes with:
 
 ```bash
 ./gradlew :app:compileDebugKotlin :app:assembleDebug
@@ -203,19 +204,38 @@ settings DataStore size). No key/token values, prompts, or message contents are 
 - Requires an existing workspace with `shellStatus == READY` and an installed rootfs. By
   default prefers the Main Bot assistant's bound READY workspace, else the first READY
   workspace; optional string extra `workspaceId` selects a specific one.
-- Uses the **same** restricted bind-mount policy as `TaskScratchShell`
-  (`buildRestrictedScratchBindMounts`): task-private `/root`, `/home`, `/tmp`, `/var`, `/run`,
-  `/dev/shm`; `0000` deny overlays for `/workspace`, `/sdcard`, `/skills`, `/shared`, `/upload`,
-  `/tool_outputs`. It does not mount or read user workspace/sdcard data.
+- Uses the **same** restricted bind-mount and scratch overlay policy as `TaskScratchShell`
+  (`ScratchDirLayout` → `prepareScratchStaticOverlay` → `applyScratchDnsPatch` →
+  `buildRestrictedScratchBindMounts` → `executeRestrictedCommand`):
+  - task-private `/etc` is a minimal safe synthesized copy (safe `/etc/profile`, minimal
+    `passwd`/`group`, `nsswitch.conf`, explicit safe allow-list such as CA bundle / ld.so cache;
+    workspace `/etc/profile`, `shadow`, `/etc/ssh` keys and `/etc/ssl/private` are never copied);
+  - task-private `/opt`, `/usr/local` (with safe `uv`/`fd` shims), `/root`, `/home`, `/tmp`,
+    `/var` (writable root + `log/cache/tmp/lib/run`), `/run`, `/srv`, `/mnt`, `/media`,
+    `/dev/shm`;
+  - Alpine `/lib/apk/db` and Debian/Ubuntu `/var/lib/dpkg/status` are copied task-private when
+    present; Alpine repositories are synthesized and shared-rootfs DNS patching is skipped;
+  - all overlay bind mounts use PRoot `noDeref` (`!`) so rootfs symlinks cannot redirect private
+    or deny mounts;
+  - `0000` deny overlays for `/workspace`, `/sdcard`, `/skills`, `/shared`, `/upload`,
+    `/tool_outputs`; `/workspace` and `/sdcard` user data are never mounted/read.
+  - **Shared system dirs**: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are still reused
+    read/write from the bound workspace rootfs to provide the full toolchain (PRoot has no
+    native read-only bind). Avoid package-manager changes in scratch; `/usr/local` and `/opt`
+    are hidden.
 - Runs the fixed asset `app/src/debug/assets/debug/shell-probe.sh` (no arbitrary command
-  input): tool presence/versions, writable-dir tests using a throwaway marker file, deny-path
-  `cd` checks without listing contents, `/etc/resolv.conf`, bounded DNS resolution of
-  `example.com`, `/tmp/rikka_probe_artifact.txt` creation, host-side no-follow export check,
-  and cleanup verification. Timeout 45s; layout under `cacheDir/debug-shell-probe/<uuid>` is
-  always cleaned in `finally`.
-- Report fields: `ok`, `workspace`, `exitCode`, `timedOut`, `tools`, `toolchain`
-  (`missing`, `manualOnlyMissing`), `versions`, `writableDirs`, `deniedPaths`, `resolvConf`,
-  `dns`, `tmpArtifact`, `cleanupVerified`. If no READY workspace exists, returns `ok:false`,
+  input): tool presence/versions, writable-dir tests using throwaway marker files, deny-path
+  `cd` checks without listing contents, distro package-metadata readability (`/lib/apk/db`,
+  `/var/lib/dpkg/status`; status `readable` or distro-appropriate `missing`), `/etc/resolv.conf`,
+  bounded DNS resolution of `example.com`, `/tmp/rikka_probe_artifact.txt` creation, host-side
+  no-follow export check, and cleanup verification. Timeout 45s; layout under
+  `cacheDir/debug-shell-probe/<uuid>` is always cleaned in `finally`.
+- Report fields: `ok` (requires probe completion with `exitCode == 0` and no timeout/error),
+  `workspace`, `exitCode`, `timedOut`, `tools`, `toolchain` (`requiredCount`/`presentCount`/
+  `missing` exclude manual-only tools, plus `manualOnlyCount`/`manualOnlyPresentCount`/
+  `manualOnlyMissing`; `complete = missing.isEmpty()`), `versions`, `writableDirs`,
+  `deniedPaths`, `readablePaths`, `resolvConf`, `dns`, `tmpArtifact`, `cleanupVerified`,
+  optional `overlayWarnings`. If no READY workspace exists, returns `ok:false`,
   `error:"no_ready_workspace"` and the workspace list instead of mutating data.
 
 ## 3. Host scripts
@@ -284,9 +304,11 @@ scripts/device-debug/probe_shell.sh --require-toolchain --workspace-id <id>
 ```
 
 Triggers `SHELL_PROBE`, waits up to 90s, saves `shell-probe.json` under the output directory
-and prints a summary. Exits non-zero if the report is not OK, cleanup is unverified, a deny
-path is accessible, or the `/tmp` artifact export fails; `--require-toolchain` also fails on
-missing required tools (`uv` may be missing if the toolchain wasn't installed).
+and prints a summary. Exits non-zero if the report is not OK, `exitCode != 0`/timed out,
+cleanup is unverified, any writable dir fails, a deny path is accessible, package metadata is
+`unreadable`, or the `/tmp` artifact export fails. `--require-toolchain` additionally requires
+toolchain `complete:true` (required tools exclude manual-only `uv`); pass
+`--require-manual-tools` to also fail when manual-only tools such as `uv` are missing.
 
 ### `smoke_test.py`
 
@@ -310,11 +332,16 @@ and cleanup.
 1. Install a READY workspace (onboarding/workspace hub). Optionally bind Main Bot:
    `push_config.py --workspace-name <name>`.
 2. `scripts/device-debug/probe_shell.sh --require-toolchain`.
-   Expected: `ok:true`, `toolchain complete:true` with `sh,bash,python3,node,git,rg,fd,jq,curl,ssh,zip,uv`;
-   all `writableDirs` (`/root,/home,/tmp,/var/log,/var/cache,/var/tmp,/var/lib,/run,/dev/shm`)
+   Expected: `ok:true` and `exitCode:0`; `toolchain complete:true` with required tools
+   `sh,bash,python3,node,git,rg,fd,jq,curl,ssh,zip` (`uv` is manual-only and appears in
+   `manualOnlyMissing` only if not installed; use `--require-manual-tools` if uv is mandatory);
+   all `writableDirs`
+   (`/etc,/opt,/usr/local,/root,/home,/tmp,/var,/var/log,/var/cache,/var/tmp,/var/lib,/var/run,/run,/srv,/mnt,/media,/dev/shm`)
    `writable:true`; all `deniedPaths` statuses `denied`/`unavailable`, `accessible` empty;
-   `resolvConf` has nameserver; `dns.ok:true` if network/DNS works; `tmpArtifact.exportedNoFollow`
-   and `contentMatches` true; `cleanupVerified:true`.
+   `readablePaths` for `/lib/apk/db` and `/var/lib/dpkg/status` are `readable` on the matching
+   distro or `missing` otherwise (never `unreadable`); `resolvConf` has nameserver;
+   `dns.ok:true` if network/DNS works; `tmpArtifact.exportedNoFollow` and `contentMatches` true;
+   `cleanupVerified:true`.
 3. Manual real-task checks (LLM + UI):
    - Ask Main Bot to run a task with scratch shell: e.g. check `command -v` for the toolchain,
      write/read `/tmp/probe.txt`, verify `/workspace` and `/sdcard` fail with EACCES, register
@@ -429,18 +456,25 @@ directory when no longer needed.
 
 ## 6. Known limitations / residual risks
 
-- **Not compiled here:** Gradle/Kotlin compile was intentionally not run in this worktree
-  (resource constraint). Main agent must run `:app:compileDebugKotlin :app:assembleDebug` and
-  fix any compile issues before device use.
-- Debug receiver requires `android.permission.DUMP`; normal third-party apps cannot invoke it,
-  but any adb-authorized host can (same trust boundary as adb itself). It only exposes the five
-  fixed actions above; there is no arbitrary shell or arbitrary file read/write action.
+- **Build baseline:** the integrated main tree has been built by the main agent
+  (`:app:assembleDebug`); debug/shell source changes in a worktree must still be compiled and
+  tested by the main agent (`:app:compileDebugKotlin :app:assembleDebug`) before device use.
+- Debug receiver requires `android.permission.DUMP`; it is not granted by default to ordinary
+  third-party apps, but platform/privileged callers or ADB-authorized callers explicitly
+  granted it can invoke it (same trust boundary as adb itself). It only exposes the five fixed
+  actions above; there is no arbitrary shell or arbitrary file read/write action.
 - Config import accepts only app-local external/internal files and Download; source config is
   deleted by default. If you pass `deleteSource=false`, you are responsible for removing the
   key-bearing file from the test device.
-- `SHELL_PROBE` needs an already-READY workspace rootfs; it runs on the shared rootfs system
-  dirs (read-only system binaries) with task-private overlays and deny mounts matching
-  `TaskScratchShell`. `uv` may be absent depending on how the toolchain was installed.
+- `SHELL_PROBE` needs an already-READY workspace rootfs; it follows the latest scratch overlay
+  contract: task-private minimal safe `/etc`, `/opt`, `/usr/local` (with `uv`/`fd` shims),
+  `/srv`, `/mnt`, `/media`, `/root`, `/home`, `/tmp`, `/var` (writable log/cache/tmp/lib/run),
+  `/run`, `/dev/shm`; task-private `/lib/apk/db` (Alpine) or dpkg status (Debian); no-deref
+  overlay binds and deny mounts. `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are still reused
+  read/write from the workspace rootfs because PRoot has no native read-only bind — avoid
+  modifying system dirs/package manager in scratch. `uv` is manual-only and may be absent
+  depending on how the toolchain was installed (`overlayWarnings`/`manualOnlyMissing` report
+  it).
 - Detached `SHELL_PROBE`/`MODEL_SEARCH_SMOKE` work assumes the app process stays alive long
   enough to finish and write its report; if the device kills the process, re-run.
 - Telegram service start from a broadcast is best-effort and may be blocked by background

@@ -28,7 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-toolchain",
         action="store_true",
-        help="exit non-zero if any required tool is missing",
+        help="exit non-zero if any required tool is missing (manual-only tools such as uv are excluded)",
+    )
+    parser.add_argument(
+        "--require-manual-tools",
+        action="store_true",
+        help="also exit non-zero if manual-only tools such as uv are missing",
     )
     return parser
 
@@ -72,6 +77,17 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
     print(f"denied paths: {statuses}")
     if accessible:
         print(f"WARNING: accessible deny paths: {accessible}")
+    reads = report.get("readablePaths", {})
+    read_statuses = {path: info.get("status") for path, info in reads.items()}
+    bad_reads = [
+        path
+        for path, info in reads.items()
+        if info.get("status") not in ("readable", "missing")
+    ]
+    if read_statuses:
+        print(f"readable paths: {read_statuses}")
+    if bad_reads:
+        print(f"WARNING: unreadable package metadata paths: {bad_reads}")
     resolv = report.get("resolvConf") or []
     print(f"resolv.conf: {' | '.join(resolv) if resolv else '(empty)'}")
     dns = report.get("dns", {})
@@ -85,7 +101,24 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
     print(f"cleanupVerified: {report.get('cleanupVerified')}")
     if report.get("stderrTail"):
         print(f"stderrTail: {report.get('stderrTail')[:500]}")
-    return not accessible and artifact.get("exportedNoFollow") is True and report.get("cleanupVerified") is True
+    exit_code = report.get("exitCode")
+    timed_out = report.get("timedOut") is True
+    healthy = (
+        not accessible
+        and not bad_writes
+        and not bad_reads
+        and exit_code == 0
+        and not timed_out
+        and artifact.get("exportedNoFollow") is True
+        and report.get("cleanupVerified") is True
+    )
+    if not healthy:
+        print(
+            "probe health check failed: "
+            f"exitCode={exit_code} timedOut={timed_out} badWrites={bad_writes} "
+            f"badReads={bad_reads} accessible={accessible}"
+        )
+    return healthy
 
 
 def main() -> int:
@@ -110,6 +143,10 @@ def main() -> int:
     if args.require_toolchain and not toolchain.get("complete"):
         missing = toolchain.get("missing")
         print(f"Required toolchain incomplete: {missing}", file=sys.stderr)
+        return 1
+    if args.require_manual_tools and toolchain.get("manualOnlyMissing"):
+        missing_manual = toolchain.get("manualOnlyMissing")
+        print(f"Manual-only tools missing: {missing_manual}", file=sys.stderr)
         return 1
     return 0
 

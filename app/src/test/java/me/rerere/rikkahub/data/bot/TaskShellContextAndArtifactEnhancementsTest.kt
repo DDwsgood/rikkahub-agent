@@ -163,7 +163,7 @@ class TaskShellContextAndArtifactEnhancementsTest {
 
             // Package metadata is task-private and copied without touching the source rootfs.
             assertEquals("APKDB", layout.apkDbDir.resolve("installed").readText())
-            assertEquals("Package: bash", layout.varLibDir.resolve("dpkg/status").readText())
+            assertEquals("Package: bash\n", layout.varLibDir.resolve("dpkg/status").readText())
             assertEquals("UV-BINARY", layout.homeDir.resolve(".local/bin/uv").readText())
             assertTrue(Files.isExecutable(layout.homeDir.resolve(".local/bin/uv").toPath()))
             assertTrue(Files.isSymbolicLink(layout.usrLocalDir.resolve("bin/uv").toPath()))

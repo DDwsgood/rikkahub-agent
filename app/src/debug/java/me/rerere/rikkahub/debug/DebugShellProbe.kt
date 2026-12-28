@@ -139,6 +139,7 @@ internal object DebugShellProbe {
         val versions = linkedMapOf<String, String>()
         val writes = linkedMapOf<String, Pair<Boolean, String?>>()
         val denies = linkedMapOf<String, Pair<String, String?>>()
+        val reads = linkedMapOf<String, Pair<String, String?>>()
         val resolv = mutableListOf<String>()
         var dns: Pair<Boolean, String?>? = null
         var tmpArtifact: Pair<Boolean, String?>? = null
@@ -181,6 +182,14 @@ internal object DebugShellProbe {
                     }
                 }
 
+                line.startsWith("READ\t") -> {
+                    val parts = line.split('\t', limit = 4)
+                    if (parts.size >= 3) {
+                        reads[parts[1]] = parts[2] to
+                            parts.getOrNull(3)?.takeIf { it.isNotBlank() }?.take(200)
+                    }
+                }
+
                 line.startsWith("DNS\t") -> {
                     val parts = line.split('\t', limit = 3)
                     if (parts.size >= 2) {
@@ -201,9 +210,14 @@ internal object DebugShellProbe {
             }
         }
 
-        val requiredMissing = CoreToolchainSpec.PROBE_BINARIES.filter { tools[it]?.first != true }
-        val manualOnlyMissing = CoreToolchainSpec.MANUAL_ONLY_BINARIES.filter { tools[it]?.first != true }
-        val ok = probeError == null && result != null && result?.timedOut != true
+        val manualOnlySet = CoreToolchainSpec.MANUAL_ONLY_BINARIES.toSet()
+        val requiredBins = CoreToolchainSpec.PROBE_BINARIES.filterNot { it in manualOnlySet }
+        val manualOnlyBins = CoreToolchainSpec.MANUAL_ONLY_BINARIES
+        val requiredMissing = requiredBins.filter { tools[it]?.first != true }
+        val manualOnlyMissing = manualOnlyBins.filter { tools[it]?.first != true }
+        val completedResult = result
+        val ok = probeError == null && completedResult != null &&
+            completedResult.exitCode == 0 && !completedResult.timedOut
         val probeErrorDetail = probeError
 
         return DebugBridgeSupport.report(
@@ -220,7 +234,7 @@ internal object DebugShellProbe {
             }
             put("probeDurationMs", probeDurationMs)
             put("timeoutMillis", PROBE_TIMEOUT_MS)
-            result?.let {
+            completedResult?.let {
                 put("exitCode", it.exitCode)
                 put("timedOut", it.timedOut)
                 put("truncated", it.truncated)
@@ -228,8 +242,14 @@ internal object DebugShellProbe {
             if (probeErrorDetail != null) {
                 put("error", "probe_failed")
                 put("detail", probeErrorDetail.take(300))
-            } else if (result?.timedOut == true) {
+            } else if (completedResult?.timedOut == true) {
                 put("error", "probe_timed_out")
+            } else {
+                val failedExitCode = completedResult?.exitCode?.takeIf { it != 0 }
+                if (failedExitCode != null) {
+                    put("error", "probe_exit_nonzero")
+                    put("detail", "exitCode=$failedExitCode")
+                }
             }
             putJsonObject("tools") {
                 tools.forEach { (name, info) ->
@@ -240,8 +260,10 @@ internal object DebugShellProbe {
                 }
             }
             putJsonObject("toolchain") {
-                put("requiredCount", CoreToolchainSpec.PROBE_BINARIES.size)
-                put("presentCount", CoreToolchainSpec.PROBE_BINARIES.count { tools[it]?.first == true })
+                put("requiredCount", requiredBins.size)
+                put("presentCount", requiredBins.count { tools[it]?.first == true })
+                put("manualOnlyCount", manualOnlyBins.size)
+                put("manualOnlyPresentCount", manualOnlyBins.count { tools[it]?.first == true })
                 putJsonArray("missing") { requiredMissing.forEach { add(it) } }
                 putJsonArray("manualOnlyMissing") { manualOnlyMissing.forEach { add(it) } }
                 put("complete", requiredMissing.isEmpty())
@@ -262,6 +284,15 @@ internal object DebugShellProbe {
                     putJsonObject(path) {
                         put("status", info.first)
                         put("blocked", info.first != "accessible")
+                        info.second?.let { detail -> put("detail", detail) }
+                    }
+                }
+            }
+            putJsonObject("readablePaths") {
+                reads.forEach { (path, info) ->
+                    putJsonObject(path) {
+                        put("status", info.first)
+                        put("readable", info.first == "readable")
                         info.second?.let { detail -> put("detail", detail) }
                     }
                 }

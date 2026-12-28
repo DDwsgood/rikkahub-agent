@@ -5,6 +5,10 @@ import android.graphics.Bitmap
 import android.util.Log
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.ai.tools.local.InteractiveToolStreamer
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyConfig
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyGuard
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyVerdict
+import me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences
 import me.rerere.rikkahub.data.repository.TelegramChatRepository
 import me.rerere.rikkahub.service.RikkaAccessibilityService
 import java.io.File
@@ -13,16 +17,6 @@ import java.io.FileOutputStream
 private const val TAG = "TelegramInteractiveStreamer"
 private const val STREAM_DIR = "interactive-stream"
 private const val MAX_CACHED_FILES = 20
-private const val MAX_CAPTION_CHARS = 1024
-
-/**
- * Settle delay before capturing the device screen. Interactive tools (launch_app, a tap that
- * opens an app, global-action back) kick off a launch/transition animation; capturing
- * immediately grabs a half-painted frame — the app switcher, a white screen, or the previous
- * app. Waiting lets the UI settle — cross-app launches animate slower than a WebView
- * repaint, so the delay is a touch longer than a typical paint-settle.
- */
-private const val SCREEN_SETTLE_MS = 900L
 
 /**
  * Per-conversation count of screenshots auto-streamed during the current turn. The Telegram
@@ -53,11 +47,15 @@ object TelegramStreamSignal {
  *  1. Guard: non-headless invocations bail immediately (no-op).
  *  2. Resolve Telegram chat id via [TelegramChatRepository.getByConversationId]. If no
  *     mapping exists (cron / sub-agent without a Telegram origin) bail silently.
- *  3. Capture the screen using the live AccessibilityService. Falls back gracefully when
- *     the service is not bound.
- *  4. Write PNG to [cacheDir]/interactive-stream/, capping the directory at
- *     [MAX_CACHED_FILES] oldest-first to prevent unbounded growth.
- *  5. POST the file to Telegram via [TelegramBotClient.sendPhoto].
+ *  3. Settle delay, then reload [ScreenSafetyPreferences] and evaluate the live active screen
+ *     through [ScreenSafetyGuard]. Protected apps, sensitive fields, keyguard, unknown
+ *     foreground, unreadable trees, missing service, or config errors all fail closed: no
+ *     capture, no cache write, no sendPhoto, no screen/node content logged.
+ *  4. Capture the screen using the live AccessibilityService.
+ *  5. Re-run the safety config read + active-screen evaluation immediately before writing the
+ *     cache/sending (closes the delay/capture race window); deny recycles the bitmap.
+ *  6. Write PNG to [cacheDir]/interactive-stream/, capping the directory at
+ *     [MAX_CACHED_FILES] oldest-first, and POST via [TelegramBotClient.sendPhoto].
  *
  * Every step is best-effort: exceptions are logged and swallowed. A missed screenshot
  * does NOT fail the originating tool.
@@ -67,52 +65,54 @@ class TelegramInteractiveToolStreamer(
     private val client: TelegramBotClient,
     private val chatRepo: TelegramChatRepository,
     private val prefs: TelegramBotPreferences,
+    private val screenSafetyPreferences: ScreenSafetyPreferences,
 ) : InteractiveToolStreamer {
+
+    private val core: TelegramScreenStreamCore<Bitmap> = TelegramScreenStreamCore(
+        streamScreenshotsEnabled = { prefs.current().streamScreenshots },
+        resolveChatId = { convId -> chatRepo.getByConversationId(convId)?.chatId },
+        loadSafetyConfig = { screenSafetyPreferences.current() },
+        evaluateActiveScreen = { config, toolName -> evaluateLiveScreenSafety(config, toolName) },
+        capture = { captureScreenOrNull() },
+        recycle = { bitmap -> bitmap.recycle() },
+        writeCache = { bitmap, label -> writeToCacheOrNull(bitmap, label) },
+        sendPhoto = { chatId, file, caption -> client.sendPhoto(chatId, file, caption) },
+        onBlocked = { verdict ->
+            ScreenSafetyGuard.recordBlock(TELEGRAM_STREAM_TOOL_NAME, verdict)
+            Log.d(TAG, "streamIfHeadless: blocked by screen safety reason=${verdict.reason}")
+        },
+        onStreamed = { convId -> TelegramStreamSignal.noteScreenshot(convId) },
+        logInfo = { message -> Log.i(TAG, message) },
+        logWarn = { message, t -> if (t != null) Log.w(TAG, message, t) else Log.w(TAG, message) },
+        logDebug = { message -> Log.d(TAG, message) },
+    )
 
     override suspend fun streamIfHeadless(
         invocationContext: ToolInvocationContext?,
         actionLabel: String,
-    ) {
-        // Gate 1: only stream for headless invocations.
-        if (invocationContext == null || !invocationContext.isHeadless) return
+    ) = core.streamIfHeadless(invocationContext, actionLabel)
 
-        // Gate 2: honour the user's `/stream off` toggle. Read every send so the new value
-        // takes effect on the next tool firing without restarting the bot.
-        val enabled = runCatching { prefs.current().streamScreenshots }.getOrDefault(true)
-        if (!enabled) return
-
-        val convId = invocationContext.callerConversationId ?: return
-
-        // Gate 3: resolve the Telegram chat id. Missing mapping = not a Telegram conversation.
-        val mapping = runCatching { chatRepo.getByConversationId(convId) }
-            .onFailure { Log.w(TAG, "streamIfHeadless: chatRepo lookup failed for $convId", it) }
-            .getOrNull() ?: return
-
-        // Settle: let the launch/transition animation finish before grabbing the screen, so we
-        // don't stream a half-painted frame (app switcher / white / previous app).
-        kotlinx.coroutines.delay(SCREEN_SETTLE_MS)
-
-        // Step 3: capture the screen.
-        val bitmap = captureScreenOrNull() ?: run {
-            Log.d(TAG, "streamIfHeadless: no screenshot available (accessibility service not bound or API < 28)")
-            return
+    private fun evaluateLiveScreenSafety(
+        config: ScreenSafetyConfig,
+        toolName: String,
+    ): ScreenStreamSafetyEvaluation {
+        val svc = RikkaAccessibilityService.instance
+            ?: return ScreenStreamSafetyEvaluation.ServiceUnavailable
+        return try {
+            when (val verdict = ScreenSafetyGuard.evaluateActiveScreen(svc, toolName, config)) {
+                ScreenSafetyVerdict.Allow -> ScreenStreamSafetyEvaluation.Safe
+                is ScreenSafetyVerdict.Deny -> ScreenStreamSafetyEvaluation.Blocked(verdict)
+            }
+        } catch (_: Throwable) {
+            ScreenStreamSafetyEvaluation.Blocked(
+                ScreenSafetyVerdict.Deny(
+                    reason = "safety_check_failed",
+                    category = "guard_error",
+                    packageName = null,
+                    toolName = toolName,
+                )
+            )
         }
-
-        // Step 4: persist to cache dir.
-        val file = writeToCacheOrNull(bitmap, actionLabel) ?: run {
-            bitmap.recycle()
-            Log.w(TAG, "streamIfHeadless: failed to write screenshot to cache")
-            return
-        }
-        bitmap.recycle()
-
-        // Step 5: send to Telegram.
-        val caption = buildCaption(actionLabel)
-        runCatching {
-            client.sendPhoto(mapping.chatId, file, caption)
-            TelegramStreamSignal.noteScreenshot(convId.toString())
-            Log.i(TAG, "streamIfHeadless: posted screenshot ($actionLabel) to chat=${mapping.chatId}")
-        }.onFailure { Log.w(TAG, "streamIfHeadless: sendPhoto failed", it) }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -169,14 +169,5 @@ class TelegramInteractiveToolStreamer(
                 .take(files.size - MAX_CACHED_FILES)
                 .forEach { it.delete() }
         }.onFailure { Log.w(TAG, "sweepCache: sweep failed", it) }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Caption
-    // -----------------------------------------------------------------------------------------
-
-    private fun buildCaption(actionLabel: String): String {
-        return if (actionLabel.length <= MAX_CAPTION_CHARS) actionLabel
-        else actionLabel.substring(0, MAX_CAPTION_CHARS - 1) + "…"
     }
 }

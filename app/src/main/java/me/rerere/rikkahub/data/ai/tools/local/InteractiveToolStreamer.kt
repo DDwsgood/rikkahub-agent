@@ -11,6 +11,10 @@ import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
  *  - Best-effort only: implementations MUST swallow all exceptions with logging.
  *  - Only fires when [invocationContext] is non-null, headless=true, and a Telegram chat
  *    mapping exists for [invocationContext.callerConversationId].
+ *  - Real implementations MUST fail closed through the screen-safety guard before capture and
+ *    again before cache-write/send: if the config cannot be read, the service is unavailable,
+ *    or the active screen is protected/sensitive/keyguard/unknown, skip without capturing,
+ *    caching, sending, or logging screen/node content.
  *  - The tool's own return value is unchanged — this is a pure side-effect.
  */
 interface InteractiveToolStreamer {

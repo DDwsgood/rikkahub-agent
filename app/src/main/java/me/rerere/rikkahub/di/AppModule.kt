@@ -71,7 +71,13 @@ val appModule = module {
     // cron / sub-agent). Resolves lazily inside each interactive tool's execute lambda so
     // there's no DI cycle through LocalTools → ChatService → ... → TelegramBotClient.
     single<InteractiveToolStreamer> {
-        me.rerere.rikkahub.data.telegram.TelegramInteractiveToolStreamer(get(), get(), get(), get())
+        me.rerere.rikkahub.data.telegram.TelegramInteractiveToolStreamer(
+            context = get(),
+            client = get(),
+            chatRepo = get(),
+            prefs = get(),
+            screenSafetyPreferences = get(),
+        )
     }
     single { me.rerere.rikkahub.data.preferences.ToolApprovalPreferences(get()) }
     single { me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences(get()) }

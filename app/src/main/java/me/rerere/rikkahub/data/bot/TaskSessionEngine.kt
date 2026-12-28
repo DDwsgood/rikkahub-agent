@@ -60,6 +60,7 @@ import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SendMessageResult
+import me.rerere.rikkahub.service.cancelPendingToolsByUser
 import me.rerere.rikkahub.subagent.SubAgentModelResolver
 import me.rerere.rikkahub.subagent.SubAgentProfileResolver
 import me.rerere.workspace.WorkspaceSdcardMode
@@ -389,19 +390,6 @@ class TaskSessionEngine internal constructor(
         },
     )
 
-    init {
-        // Startup safety net: close awaiting task rows created before this process/engine
-        // started that have no live in-memory waiter (otherwise UI/DB would stay AWAITING_*
-        // forever). Rows created after this timestamp belong to the current process.
-        val engineCreatedAtMs = System.currentTimeMillis()
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                escalationCoordinator.recoverOrphanedEscalations(
-                    createdBeforeMs = engineCreatedAtMs,
-                )
-            }
-        }
-    }
     /**
      * Resolved lazily via Koin (matching [me.rerere.rikkahub.subagent.SubAgentEngine]) to break the
      * `ChatService -> LocalTools -> TaskSessionEngine -> ChatService` construction cycle.
@@ -494,6 +482,65 @@ class TaskSessionEngine internal constructor(
      * task's cleared maps for an empty grant set and overwriting the DB with empty JSON.
      */
     private val finishedPackSnapshots = mutableMapOf<Uuid, PackGrantSnapshot>()
+    private var startupRecoveryJob: Job? = null
+
+    init {
+        // Startup safety net: close awaiting task rows created before this process/engine
+        // started that have no live in-memory waiter (otherwise UI/DB would stay AWAITING_*
+        // forever). Rows created after this timestamp belong to the current process.
+        // Runs after all fields are initialized so the callback can safely use the
+        // conversation accessors injected into this engine.
+        val engineCreatedAtMs = System.currentTimeMillis()
+        startupRecoveryJob = scope.launch(Dispatchers.IO) {
+            try {
+                escalationCoordinator.recoverOrphanedEscalations(
+                    createdBeforeMs = engineCreatedAtMs,
+                ) { orphanedConversationId ->
+                    clearOrphanedAwaitingPendingTools(orphanedConversationId)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                logSafe { Log.w(ENGINE_TAG, "Orphan escalation startup recovery failed", t) }
+            }
+        }
+    }
+
+    /** Test hook: wait for the constructor-launched orphan escalation safety net to finish. */
+    internal suspend fun awaitStartupRecoveryForTest() {
+        startupRecoveryJob?.join()
+    }
+
+    /**
+     * Clears persisted Pending tool/approval state for an awaiting row closed by startup
+     * recovery, so it cannot linger as an unanswerable approval card after restart. Uses the
+     * conversation repository accessors directly to avoid resolving ChatService during engine
+     * construction (prevents the ChatService -> TaskSessionEngine DI cycle at boot).
+     */
+    private suspend fun clearOrphanedAwaitingPendingTools(conversationId: Uuid) {
+        val conversation = try {
+            getConversationById(conversationId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        val updated = cancelPendingToolsByUser(conversation)
+        if (updated === conversation) return
+        try {
+            insertConversation(updated)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            logSafe {
+                Log.w(
+                    ENGINE_TAG,
+                    "Failed to clear pending tools for orphaned awaiting task $conversationId",
+                    t,
+                )
+            }
+        }
+    }
 
     fun observeWaitingTasks(parentConversationId: Uuid): StateFlow<WaitingTasksState?> =
         waitingStateByParent.computeIfAbsent(parentConversationId) { MutableStateFlow(null) }.asStateFlow()

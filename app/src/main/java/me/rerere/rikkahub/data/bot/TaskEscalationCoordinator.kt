@@ -292,6 +292,11 @@ class TaskEscalationCoordinator(
         reason: String = "应用重启时任务正在等待用户确认，已安全终止；请重新发起任务。",
         /** Only rows created before this process/engine timestamp are considered restart leftovers. */
         createdBeforeMs: Long = Long.MAX_VALUE,
+        /**
+         * Invoked for each row actually transitioned to FAILED, so callers can clear the
+         * conversation's persisted Pending tool/approval state and other turn-scoped residue.
+         */
+        onRecovered: suspend (Uuid) -> Unit = {},
     ): Int {
         val rows = runCatching { taskSessionRepo.listAwaitingTasks() }.getOrNull() ?: return 0
         var recovered = 0
@@ -305,14 +310,27 @@ class TaskEscalationCoordinator(
             if (latest.createdAtMs >= createdBeforeMs) continue
             if (!latest.status.isAwaiting) continue
             if (deferreds.containsKey(latest.conversationId)) continue
-            runCatching {
+            val closed = try {
                 taskSessionRepo.markFinished(
                     conversationId = latest.conversationId,
                     status = TaskSessionStatus.FAILED,
                     summary = reason,
                 )
-            }.onSuccess { recovered++ }.onFailure { err ->
+                true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 logSafe { Log.w(ESCALATION_TAG, "recoverOrphanedEscalations failed for ${latest.conversationId}", err) }
+                false
+            }
+            if (!closed) continue
+            recovered++
+            try {
+                onRecovered(latest.conversationId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                logSafe { Log.w(ESCALATION_TAG, "recoverOrphanedEscalations cleanup failed for ${latest.conversationId}", err) }
             }
         }
         return recovered

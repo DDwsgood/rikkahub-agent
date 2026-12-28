@@ -17,10 +17,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.agentrun.AgentRunKind
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
@@ -34,6 +38,7 @@ import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.preferences.ChatPermissionMode
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
@@ -817,6 +822,12 @@ class TaskCoreWave14RegressionTest {
         val harness = Harness()
         val parentId = Uuid.random()
         try {
+            val engine = harness.newEngine()
+            // Let the constructor-launched orphan-escalation startup safety net finish before
+            // seeding this restarted row; otherwise it legitimately marks the old awaiting row
+            // FAILED and races the cancellation path under test.
+            withTimeout(2_000L) { engine.awaitStartupRecoveryForTest() }
+
             val taskId = Uuid.random()
             val runId = harness.runRepo.open(AgentRunKind.SubAgent, taskId.toString())
             harness.runRepo.setStatus(runId, AgentRunStatus.running)
@@ -826,10 +837,10 @@ class TaskCoreWave14RegressionTest {
                     agentRunId = runId,
                 )
             )
-            val engine = harness.newEngine()
             val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            val closeCalls = Collections.synchronizedList(mutableListOf<Uuid>())
             engine.stopGenerationForTest = { stopCalls += it }
-            engine.closeScratchShellForTest = { _, _, _ -> }
+            engine.closeScratchShellForTest = { id, _, _ -> closeCalls += id }
 
             assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
             assertEquals(
@@ -837,8 +848,198 @@ class TaskCoreWave14RegressionTest {
                 listOf(taskId),
                 stopCalls,
             )
+            assertEquals("cancellation must still retire the scratch shell", listOf(taskId), closeCalls)
             assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
             assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(runId)?.status)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `startup orphan recovery fails old awaiting rows and clears their persisted pending tools`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        try {
+            val taskId = Uuid.random()
+            val runId = harness.runRepo.open(AgentRunKind.SubAgent, taskId.toString())
+            harness.runRepo.setStatus(runId, AgentRunStatus.running)
+            harness.taskRepo.upsert(
+                sampleTask(taskId, status = TaskSessionStatus.AWAITING_APPROVAL).copy(
+                    parentConversationId = parentId,
+                    agentRunId = runId,
+                    pendingEscalation = PendingTaskEscalation(
+                        id = "esc_restart_tool",
+                        kind = TaskEscalationCoordinator.KIND_TOOL_APPROVAL,
+                        question = "Allow workspace_shell?",
+                    ),
+                )
+            )
+            val pendingConversation = Conversation.ofId(
+                id = taskId,
+                messages = listOf(
+                    UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(
+                            UIMessagePart.Tool(
+                                toolCallId = "call-restart-pending",
+                                toolName = "workspace_shell",
+                                input = "{}",
+                                approvalState = ToolApprovalState.Pending,
+                            )
+                        ),
+                    ).toMessageNode()
+                ),
+            )
+            val savedConversations = Collections.synchronizedList(mutableListOf<Conversation>())
+            val engine = harness.newEngine(
+                insertConversation = { updated -> savedConversations += updated },
+                getConversation = { id -> pendingConversation.takeIf { id == taskId } },
+            )
+            withTimeout(2_000L) { engine.awaitStartupRecoveryForTest() }
+
+            val recovered = harness.taskRepo.getById(taskId)!!
+            assertEquals(TaskSessionStatus.FAILED, recovered.status)
+            assertNull(recovered.pendingEscalation)
+            val updatedConversation = savedConversations.single()
+            val tool = updatedConversation.currentMessages.single().parts
+                .filterIsInstance<UIMessagePart.Tool>()
+                .single()
+            assertFalse("pending tool must be resolved by orphan recovery", tool.isPending)
+            assertTrue("cancelled tool must carry a terminal output", tool.output.isNotEmpty())
+
+            val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            engine.stopGenerationForTest = { stopCalls += it }
+            engine.closeScratchShellForTest = { _, _, _ -> }
+            assertFalse(
+                "a row already closed by startup recovery must not be overwritten as CANCELLED",
+                engine.cancelTask(taskId),
+            )
+            assertTrue("terminal recovered row must not issue another generation stop", stopCalls.isEmpty())
+            assertEquals(TaskSessionStatus.FAILED, harness.taskRepo.getById(taskId)?.status)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelTask clears restarted queued and awaiting-user rows without live engine jobs`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        try {
+            val engine = harness.newEngine()
+            withTimeout(2_000L) { engine.awaitStartupRecoveryForTest() }
+
+            val queuedId = Uuid.random()
+            val queuedRunId = harness.runRepo.open(AgentRunKind.SubAgent, queuedId.toString())
+            harness.runRepo.setStatus(queuedRunId, AgentRunStatus.running)
+            harness.taskRepo.upsert(
+                sampleTask(queuedId, status = TaskSessionStatus.QUEUED).copy(
+                    parentConversationId = parentId,
+                    agentRunId = queuedRunId,
+                )
+            )
+            val awaitingUserId = Uuid.random()
+            val awaitingUserRunId = harness.runRepo.open(AgentRunKind.SubAgent, awaitingUserId.toString())
+            harness.runRepo.setStatus(awaitingUserRunId, AgentRunStatus.running)
+            harness.taskRepo.upsert(
+                sampleTask(awaitingUserId, status = TaskSessionStatus.AWAITING_USER).copy(
+                    parentConversationId = parentId,
+                    agentRunId = awaitingUserRunId,
+                )
+            )
+            val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            engine.stopGenerationForTest = { stopCalls += it }
+            engine.closeScratchShellForTest = { _, _, _ -> }
+
+            assertTrue(withTimeout(3_000L) { engine.cancelTask(queuedId) })
+            assertTrue(withTimeout(3_000L) { engine.cancelTask(awaitingUserId) })
+            assertEquals(setOf(queuedId, awaitingUserId), stopCalls.toSet())
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(queuedId)?.status)
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(awaitingUserId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(queuedRunId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(awaitingUserRunId)?.status)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelTask stops generation for externally cancelled workflow run without live engine job`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        val taskId = Uuid.random()
+        try {
+            val runId = harness.runRepo.open(AgentRunKind.Workflow, taskId.toString())
+            harness.runRepo.setStatus(runId, AgentRunStatus.running)
+            val engine = harness.newEngine()
+            withTimeout(2_000L) { engine.awaitStartupRecoveryForTest() }
+            harness.taskRepo.upsert(
+                sampleTask(taskId, status = TaskSessionStatus.RUNNING).copy(
+                    parentConversationId = parentId,
+                    triggerSource = TaskTriggerSource.WORKFLOW,
+                    agentRunId = runId,
+                )
+            )
+            val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            engine.stopGenerationForTest = { stopCalls += it }
+            engine.closeScratchShellForTest = { _, _, _ -> }
+            TaskExecutionRegistry.registerWorkflowCanceller { it == taskId }
+            try {
+                assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
+            } finally {
+                TaskExecutionRegistry.registerWorkflowCanceller { false }
+            }
+            assertEquals(listOf(taskId), stopCalls)
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(runId)?.status)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `restarted awaiting task cancelled without live job can resume as a fresh turn`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        try {
+            val engine = harness.newEngine()
+            withTimeout(2_000L) { engine.awaitStartupRecoveryForTest() }
+            val taskId = Uuid.random()
+            val oldRunId = harness.runRepo.open(AgentRunKind.SubAgent, taskId.toString())
+            harness.runRepo.setStatus(oldRunId, AgentRunStatus.running)
+            harness.taskRepo.upsert(
+                sampleTask(taskId, status = TaskSessionStatus.AWAITING_APPROVAL).copy(
+                    parentConversationId = parentId,
+                    agentRunId = oldRunId,
+                )
+            )
+            engine.stopGenerationForTest = {}
+            engine.closeScratchShellForTest = { _, _, _ -> }
+            engine.parentEventEnqueuerForTest = {}
+            assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+
+            engine.taskTurnExecutorForTest = { session ->
+                engine.recordTaskReport(
+                    session.conversationId,
+                    TaskReportPayload(status = TaskSessionStatus.SUCCEEDED, summary = "resumed after restart cancel"),
+                )
+                SendMessageResult(success = true)
+            }
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "continue"))
+            withTimeout(3_000L) { awaitInactive(engine, taskId) }
+
+            val resumed = harness.taskRepo.getById(taskId)!!
+            assertEquals(TaskSessionStatus.SUCCEEDED, resumed.status)
+            assertNotNull(resumed.agentRunId)
+            assertNotEquals(oldRunId, resumed.agentRunId)
+            assertEquals(AgentRunStatus.succeeded.name, harness.runRepo.getById(resumed.agentRunId!!)?.status)
+            assertEquals(
+                "cancelled historical run must stay immutable across resume",
+                AgentRunStatus.cancelled.name,
+                harness.runRepo.getById(oldRunId)?.status,
+            )
         } finally {
             harness.close()
         }

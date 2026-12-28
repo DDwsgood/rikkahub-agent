@@ -166,4 +166,47 @@ class TelegramChunkerMarkdownTest {
         assertTrue(chunks.all { it.length <= 1 })
         assertEquals(input, chunks.joinToString(""))
     }
+
+    @Test
+    fun `small widths two through eight preserve emoji and fenced content within cap`() {
+        val input = "```json\n" + "😀".repeat(20) + "\n{\"a\":1}\n```\n尾😀尾"
+        val emojiRegex = Regex("😀")
+        val expectedEmoji = emojiRegex.findAll(input).count()
+        for (n in 2..8) {
+            val chunks = chunkForTelegram(input, n)
+            assertTrue("n=$n produced no chunks", chunks.isNotEmpty())
+            assertTrue(
+                "n=$n exceeded cap: ${chunks.map { it.length }}",
+                chunks.all { it.isNotEmpty() && it.length <= n },
+            )
+            for (chunk in chunks) {
+                assertFalse("n=$n orphan low surrogate", chunk.first().isLowSurrogate())
+                assertFalse("n=$n orphan high surrogate", chunk.last().isHighSurrogate())
+            }
+            assertEquals(
+                "n=$n must preserve all non-newline content",
+                input.filter { it != '\n' },
+                chunks.joinToString("").filter { it != '\n' },
+            )
+            assertEquals(
+                "n=$n must preserve every emoji",
+                expectedEmoji,
+                chunks.sumOf { chunk -> emojiRegex.findAll(chunk).count() },
+            )
+        }
+    }
+
+    @Test
+    fun `small widths do not split surrogate pairs at tiny budgets`() {
+        val input = "a😀b😀c"
+        for (n in 2..4) {
+            val chunks = chunkForTelegram(input, n)
+            assertTrue(chunks.all { it.isNotEmpty() && it.length <= n })
+            for (chunk in chunks) {
+                assertFalse(chunk.first().isLowSurrogate())
+                assertFalse(chunk.last().isHighSurrogate())
+            }
+            assertEquals(input, chunks.joinToString("").filter { it != '\n' })
+        }
+    }
 }

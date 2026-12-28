@@ -185,7 +185,10 @@ class TelegramKeyboardsTest {
         assertNull(parseClarifyCallbackData("clr:0:0:" + "x".repeat(58)))
         assertNull(parseApprovalCallbackData("apv:1:" + "😀".repeat(20)))
         assertNull(parseApprovalCallbackData("apv:1"))
-        assertNull(parseClarifyCallbackData("clr:0:0:~t999999"))
+        assertNull(
+            "unknown new-format token must not parse",
+            parseClarifyCallbackData("clr:0:0:~t:unknown"),
+        )
         assertNull(parseClarifyCallbackData("clr:bad:0:call-1"))
 
         val token = TelegramCallbackTokenRegistry.register("call-long", nowMs = 1_000L)
@@ -194,7 +197,11 @@ class TelegramKeyboardsTest {
             parseApprovalCallbackData("apv:1:$token", nowMs = 1_000L + TelegramCallbackTokenRegistry.TOKEN_TTL_MS + 1L),
         )
         assertEquals("call-long", resolveCallbackToolCallRef("call-long", nowMs = 1_000L))
-        assertNull(resolveCallbackToolCallRef("~t999999", nowMs = 1_000L))
+        assertEquals(
+            "legacy raw ~t<digits> ids remain raw ids, not unknown tokens",
+            "~t999999",
+            resolveCallbackToolCallRef("~t999999", nowMs = 1_000L),
+        )
     }
 
     @Test
@@ -278,5 +285,90 @@ class TelegramKeyboardsTest {
         TelegramCallbackTokenRegistry.removeForToolCall(longId)
         assertEquals(0, TelegramCallbackTokenRegistry.count())
         assertNull(parseApprovalCallbackData("apv:1:$token"))
+        assertEquals(
+            "removed token records a bounded retired tombstone for late-tap cleanup",
+            longId,
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(token),
+        )
+    }
+
+    @Test
+    fun `tokens are not replayable across process lifetimes`() {
+        val oldId = "toolu_old_" + "a".repeat(80)
+        val newId = "toolu_new_" + "b".repeat(80)
+        val oldToken = TelegramCallbackTokenRegistry.register(oldId, protectActive = true)
+        val oldApproval = "apv:1:$oldToken"
+        val oldClarify = "clr:0:o:$oldToken"
+        assertEquals(oldId, parseApprovalCallbackData(oldApproval)?.toolCallId)
+        assertEquals(oldId, parseClarifyCallbackData(oldClarify)?.toolCallId)
+
+        // clear() models a fresh OS process: nonce/counter are regenerated and old maps are gone.
+        TelegramCallbackTokenRegistry.clear()
+        val newToken = TelegramCallbackTokenRegistry.register(newId, protectActive = true)
+        assertNotEquals("new process token must not collide with old token", oldToken, newToken)
+        assertEquals(newId, parseApprovalCallbackData("apv:1:$newToken")?.toolCallId)
+        assertNull("old approval keyboard must not resolve after restart", parseApprovalCallbackData(oldApproval))
+        assertNull("old clarify keyboard must not resolve after restart", parseClarifyCallbackData(oldClarify))
+        assertNotEquals(
+            "old keyboard must never resolve to the new toolCallId",
+            newId,
+            parseApprovalCallbackData(oldApproval)?.toolCallId,
+        )
+    }
+
+    @Test
+    fun `legacy raw tilde t numeric ids remain parseable and keyboard-compatible`() {
+        val raw = "~t123"
+        assertFalse("~t123 is a legacy raw id, not the new token format", TelegramCallbackTokenRegistry.isTokenRef(raw))
+        assertEquals(raw, parseApprovalCallbackData("apv:1:$raw")?.toolCallId)
+        assertEquals(raw, parseClarifyCallbackData("clr:0:0:$raw")?.toolCallId)
+
+        val keyboard = buildApprovalKeyboard(raw, "workspace_shell", TelegramChatType.PRIVATE)
+        val callbacks = collectCallbackData(keyboard)
+        assertTrue("short legacy raw id stays raw in the keyboard", callbacks.contains("apv:1:$raw"))
+        assertTrue(callbacks.all { callbackDataFits(it) })
+        for (cb in callbacks) {
+            val parsed = parseApprovalCallbackData(cb)
+            assertNotNull("legacy raw callback must parse: $cb", parsed)
+            assertEquals(raw, parsed!!.toolCallId)
+        }
+
+        // A long raw id that starts like legacy ~t<digits> uses a new nonce token.
+        val longRaw = "~t123" + "x".repeat(80)
+        val longKeyboard = buildApprovalKeyboard(longRaw, "workspace_shell", TelegramChatType.PRIVATE)
+        val longCallbacks = collectCallbackData(longKeyboard)
+        assertTrue(longCallbacks.any { it.contains("~t:") })
+        assertTrue(longCallbacks.all { callbackDataFits(it) })
+        for (cb in longCallbacks) {
+            assertEquals(longRaw, parseApprovalCallbackData(cb)?.toolCallId)
+        }
+    }
+
+    @Test
+    fun `generated tokens obey length charset and uniqueness constraints`() {
+        val now = 5_000L
+        val ids = (0 until 64).map { "toolu_unique_${"q".repeat(60)}_$it" }
+        val tokens = ids.map { id ->
+            TelegramCallbackTokenRegistry.register(id, nowMs = now + ids.indexOf(id), protectActive = true)
+        }
+        assertEquals(ids.size, tokens.toSet().size)
+        tokens.forEach { token ->
+            assertTrue("token must be token-shaped: $token", TelegramCallbackTokenRegistry.isTokenRef(token))
+            assertTrue("token must avoid raw id shape: $token", token.startsWith("~t:"))
+            assertTrue("token charset: $token", token.matches(Regex("""~t:[0-9a-f]{12}-[0-9a-z]+""")))
+            assertTrue("approval callback fits 64 bytes", callbackDataFits("apv:3:$token"))
+            assertTrue("clarify callback fits 64 bytes", callbackDataFits("clr:99:o:$token"))
+            assertTrue("token stays short", callbackDataByteLength(token) <= 40)
+        }
+        assertEquals(ids.size, TelegramCallbackTokenRegistry.count())
+    }
+
+    @Test
+    fun `remove by token also records retired tool id`() {
+        val id = "toolu_remove_by_token"
+        val token = TelegramCallbackTokenRegistry.register(id, protectActive = true)
+        TelegramCallbackTokenRegistry.remove(token)
+        assertNull(TelegramCallbackTokenRegistry.resolve(token))
+        assertEquals(id, TelegramCallbackTokenRegistry.resolveRetiredToolCallId(token))
     }
 }

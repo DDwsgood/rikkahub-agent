@@ -265,6 +265,42 @@ class TelegramMalformedTokenRedactionTest {
         ) ?: ""
         assertFalse(cleanFile.contains("VALID_TOKEN_SECRET"))
         assertTrue(cleanFile.contains("/documents/file.bin"))
+
+        val methodSuffix = redactTelegramSecrets(
+            "https://api.telegram.org/bot123456:VALID_TOKEN_SECRET_ABCDEF/getMe/defSECRET?x=hidden",
+            emptyList(),
+        ) ?: ""
+        assertFalse("method suffix must be dropped: $methodSuffix", methodSuffix.contains("defSECRET"))
+        assertFalse(methodSuffix.contains("hidden"))
+        assertFalse(methodSuffix.contains("VALID_TOKEN_SECRET"))
+        assertTrue(methodSuffix.contains("/getMe"))
+        assertTrue(methodSuffix.contains("***REDACTED***"))
+
+        val fileArbitraryName = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123456:VALID_TOKEN_SECRET_ABCDEF/documents/defSECRET.jpg",
+            emptyList(),
+        ) ?: ""
+        assertFalse("arbitrary file name must not survive: $fileArbitraryName", fileArbitraryName.contains("defSECRET"))
+        assertFalse(fileArbitraryName.contains("VALID_TOKEN_SECRET"))
+
+        val fileNestedPath = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123456:VALID_TOKEN_SECRET_ABCDEF/documents/extra/file_1.pdf",
+            emptyList(),
+        ) ?: ""
+        assertFalse("extra path segment must not survive: $fileNestedPath", fileNestedPath.contains("file_1.pdf"))
+
+        val fileQuery = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123456:VALID_TOKEN_SECRET_ABCDEF/documents/file_1.pdf?secret=abc",
+            emptyList(),
+        ) ?: ""
+        assertFalse("file query must not survive: $fileQuery", fileQuery.contains("secret=abc"))
+
+        val fileDocumentedShape = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123456:VALID_TOKEN_SECRET_ABCDEF/documents/file_42.pdf",
+            emptyList(),
+        ) ?: ""
+        assertTrue(fileDocumentedShape.contains("/documents/file_42.pdf"))
+        assertFalse(fileDocumentedShape.contains("VALID_TOKEN_SECRET"))
     }
 
     @Test

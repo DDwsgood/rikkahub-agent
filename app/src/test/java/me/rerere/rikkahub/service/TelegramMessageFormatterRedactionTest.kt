@@ -221,6 +221,101 @@ class TelegramMessageFormatterRedactionTest {
     }
 
     @Test
+    fun `formatArgsForDisplay keeps harmless token-count fields while redacting credential keys`() {
+        val json = """{"max_tokens":1234,"prompt_tokens":10,"completion_tokens":20,"token_count":30,"total_tokens":40,"max_output_tokens":500,"auth":"auth-secret","sig":"sig-secret","signature":"signature-secret","bearer":"bearer-secret","token":"token-secret"}"""
+        val result = redactTelegramDisplay(json)
+        assertTrue("max_tokens value should stay readable: $result", result.contains("1234"))
+        assertTrue(result.contains("\"prompt_tokens\":10"))
+        assertTrue(result.contains("\"completion_tokens\":20"))
+        assertTrue(result.contains("\"token_count\":30"))
+        assertTrue(result.contains("\"total_tokens\":40"))
+        assertTrue(result.contains("\"max_output_tokens\":500"))
+        assertFalse(result.contains("auth-secret"))
+        assertFalse(result.contains("sig-secret"))
+        assertFalse(result.contains("signature-secret"))
+        assertFalse(result.contains("bearer-secret"))
+        assertFalse(result.contains("token-secret"))
+    }
+
+    @Test
+    fun `redactTelegramDisplay handles password containing at sign`() {
+        val result = formatArgsForDisplay("https://user:p@ss@example.com/api?x=1")
+        assertFalse("password with @ must not leak: $result", result.contains("p@ss"))
+        assertFalse(result.contains("user"))
+        assertTrue(result.contains("example.com"))
+        assertTrue(result.contains("[REDACTED]"))
+    }
+
+    @Test
+    fun `redactTelegramDisplay redacts 13 digit bot ids and short bearer values`() {
+        val longBotToken = "1234567890123:" + "A".repeat(35)
+        val tokenResult = redactTelegramDisplay("failed for bot $longBotToken and more")
+        assertFalse(tokenResult.contains(longBotToken))
+        assertFalse("leading digits of 13+ digit bot id must not leak", tokenResult.contains("1234567890123"))
+        assertFalse(tokenResult.contains("A".repeat(20)))
+
+        val shortBearer = redactTelegramDisplay("header Bearer abc end")
+        assertFalse("short bearer values must be redacted: $shortBearer", shortBearer.contains("abc"))
+        assertTrue(shortBearer.contains("Bearer [REDACTED]"))
+
+        val standalone = redactTelegramDisplay("Bearer")
+        assertEquals("Bearer", standalone)
+
+        val multiline = redactTelegramDisplay("Bearer secretvalue\nnext line")
+        assertFalse(multiline.contains("secretvalue"))
+        assertTrue("bearer redaction must not swallow following lines: $multiline", multiline.contains("next line"))
+    }
+
+    @Test
+    fun `formatTelegramGenerationFailureMessage redacts before truncating`() {
+        val secret = "123456789:" + "S".repeat(30)
+        val raw = "x".repeat(580) + " Bearer supersecretbearer123 " + secret
+        val formatted = formatTelegramGenerationFailureMessage(raw)
+        assertTrue(formatted.length <= "⚠️ Generation failed: ".length + 601)
+        assertFalse("bearer secret crossing truncation boundary leaked: $formatted", formatted.contains("supersecretbearer123"))
+        assertFalse("bot token crossing truncation boundary leaked: $formatted", formatted.contains(secret))
+        assertFalse(formatted.contains("S".repeat(20)))
+    }
+
+    @Test
+    fun `formatTelegramChunkFailureNotice redacts exception detail before truncating`() {
+        val secret = "https://api.telegram.org/bot1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZ/getMe"
+        val notice = formatTelegramChunkFailureNotice(
+            IllegalStateException("x".repeat(100) + " Bearer topsecret " + secret + "\nsecond line"),
+        )
+        assertFalse(notice.contains("topsecret"))
+        assertFalse(notice.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+        assertTrue(notice.contains("IllegalStateException"))
+        assertFalse(notice.contains("second line"))
+    }
+
+    @Test
+    fun `formatTelegramEscalationPromptText redacts before truncating free text fields`() {
+        val secret = "https://api.telegram.org/bot1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZ/getMe"
+        val esc = me.rerere.rikkahub.data.bot.PendingTaskEscalation(
+            id = "esc-1",
+            kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL,
+            question = "token $secret",
+            blockingReason = "x".repeat(290) + " Bearer reason-secret",
+            toolCallId = "call-1",
+            toolName = "workspace_shell",
+            toolArgsPreview = "x".repeat(590) + " $secret",
+        )
+        val text = formatTelegramEscalationPromptText(esc)
+        assertFalse(text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+        assertFalse(text.contains("reason-secret"))
+        assertTrue(text.contains("Background task needs your action"))
+        assertTrue(text.contains("workspace_shell"))
+        val capability = formatTelegramEscalationPromptText(
+            esc.copy(
+                kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST,
+                targetScope = "scope " + secret,
+            ),
+        )
+        assertFalse(capability.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+    }
+
+    @Test
     fun `redactTelegramDisplay covers auth sig signature bearer keys and empty username userinfo`() {
         val json = """{"auth":"auth-secret","sig":"sig-secret","signature":"signature-secret","bearer":"bearer-secret","secretary":"keep-me"}"""
         val result = formatArgsForDisplay(json)

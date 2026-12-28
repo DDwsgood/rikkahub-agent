@@ -76,6 +76,32 @@ class TelegramHtmlRendererTest {
     }
 
     @Test
+    fun `user-del span renders strikethrough and unrelated span classes do not`() {
+        val deleted = TelegramHtmlRenderer.render("""<span class="user-del">gone</span>""")
+        assertTrue("user-del span must render as <s>: $deleted", deleted.contains("<s>gone</s>"))
+
+        val unrelated = TelegramHtmlRenderer.render("""<span class="del">keep</span>""")
+        assertFalse("plain span with class del must not become strikethrough: $unrelated", unrelated.contains("<s>"))
+        assertTrue(unrelated.contains("keep"))
+
+        val strikeClass = TelegramHtmlRenderer.render("""<span class="strike">keep</span>""")
+        assertFalse("plain span with class strike must not become strikethrough: $strikeClass", strikeClass.contains("<s>"))
+    }
+
+    @Test
+    fun `user-del span handles multiple classes uppercase attributes escaping and child markup`() {
+        val out = TelegramHtmlRenderer.render(
+            """<span data-x="1" class="foo USER-DEL bar">a &lt; b &amp; <b>bold</b></span>""",
+        )
+        assertTrue("multi-class/case-insensitive span should wrap children in <s>: $out", out.contains("<s>"))
+        assertTrue(out.contains("&lt;"))
+        assertTrue(out.contains("&amp;"))
+        assertTrue(out.contains("<b>bold</b>"))
+        assertFalse(out.contains("<span"))
+        assertFalse(out.contains("data-x"))
+    }
+
+    @Test
     fun `preserves blank lines inside fenced code block`() {
         val md = "```kotlin\nline1\n\n\n\nline2\n```"
         val out = TelegramHtmlRenderer.render(md)

@@ -148,6 +148,7 @@ class OwnedTurnStopDecisionTest {
     fun `approval resumed current job owned by same Telegram chat is stoppable`() {
         val initialCompletedJob = Job()
         val resumedJob = Job()
+        val ownerToken = telegramTurnOwnerToken(101L)
         assertTrue(
             "currentJob from the same Telegram chat must be stopped even if ownedJob is stale/completed",
             shouldStopOwnedConversation(
@@ -157,6 +158,7 @@ class OwnedTurnStopDecisionTest {
                 activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
                 activeTurnTelegramChatId = 101L,
                 requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = ownerToken,
             )
         )
         assertTrue(
@@ -167,8 +169,52 @@ class OwnedTurnStopDecisionTest {
                 activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
                 activeTurnTelegramChatId = 101L,
                 requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = ownerToken,
             )
         )
+        assertTrue(
+            "owner token identifies the Telegram turn even before origin is stamped",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = resumedJob,
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = ownerToken,
+            )
+        )
+    }
+
+    @Test
+    fun `stale telegram origin never stops a new phone job without a telegram owner token`() {
+        val staleOwnedJob = Job()
+        val phoneJob = Job()
+        assertFalse(
+            "stale origin/chat id from a previous Telegram turn must not stop a new phone turn",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = staleOwnedJob,
+                currentJob = phoneJob,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = null,
+            ),
+        )
+        assertFalse(
+            "a non-Telegram owner token must not be treated as Telegram-owned",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = staleOwnedJob,
+                currentJob = phoneJob,
+                activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+                activeTurnTelegramChatId = 101L,
+                requestingTelegramChatId = 101L,
+                activeTurnOwnerToken = "task:other",
+            ),
+        )
+        assertTrue(phoneJob.isActive)
     }
 
     @Test
@@ -244,13 +290,23 @@ class OwnedTurnStopDecisionTest {
     @Test
     fun `Telegram stop and auto-cancel pass the originating chat id and generic stop cleans pending tools`() {
         val commandSource = repoFile("src/main/java/me/rerere/rikkahub/service/TelegramCommandHandlers.kt").readText()
-        assertTrue(
-            Regex("""stopGenerationForOwnedTurn\(convId,\s*ownedJob,\s*requestingTelegramChatId\s*=\s*chatId\)""")
-                .containsMatchIn(commandSource),
+        val ownedStopCall = Regex(
+            """stopGenerationForOwnedTurn\(convId,\s*ownedJob,\s*requestingTelegramChatId\s*=\s*chatId\)""",
         )
-        val stopCount = Regex("""stopGenerationForOwnedTurn\(convId,\s*ownedJob,\s*requestingTelegramChatId\s*=\s*chatId\)""")
-            .findAll(commandSource).count()
-        assertTrue("Both /stop and auto-cancel must pass the chat id (found $stopCount)", stopCount >= 2)
+        val stopStart = commandSource.indexOf("internal suspend fun TelegramBotService.handleStopCommand(")
+        val stopEnd = commandSource.indexOf("internal suspend fun TelegramBotService.handleStatusCommand(", stopStart)
+        assertTrue("could not locate handleStopCommand", stopStart >= 0 && stopEnd > stopStart)
+        assertTrue(
+            "handleStopCommand must pass the originating chat id",
+            ownedStopCall.containsMatchIn(commandSource.substring(stopStart, stopEnd)),
+        )
+        val autoStart = commandSource.indexOf("internal suspend fun TelegramBotService.autoCancelStuckTurn(")
+        val autoEnd = commandSource.indexOf("internal data class TelegramRescueImageTarget", autoStart)
+        assertTrue("could not locate autoCancelStuckTurn", autoStart >= 0 && autoEnd > autoStart)
+        assertTrue(
+            "autoCancelStuckTurn must pass the originating chat id",
+            ownedStopCall.containsMatchIn(commandSource.substring(autoStart, autoEnd)),
+        )
 
         val chatServiceSource = repoFile("src/main/java/me/rerere/rikkahub/service/ChatService.kt").readText()
         val stopStart = chatServiceSource.indexOf("suspend fun stopGeneration(")
@@ -268,13 +324,17 @@ class OwnedTurnStopDecisionTest {
             ownedStopBody.contains("currentJob !== ownedJob"),
         )
         assertTrue(
-            "owned stop must delegate to stopGeneration for its own/resumed turn",
-            ownedStopBody.contains("stopGeneration(conversationId)"),
+            "owned stop must delegate to stopGeneration with an owner-scoped request",
+            ownedStopBody.contains("stopGeneration(") &&
+                ownedStopBody.contains("TelegramOwnedTurnStopRequest("),
         )
         val engineSource = repoFile("src/main/java/me/rerere/rikkahub/data/bot/TaskSessionEngine.kt").readText()
+        val steerDeliveryStart = engineSource.indexOf("private suspend fun deliverActiveTaskSteer(")
+        val steerDeliveryEnd = engineSource.indexOf("suspend fun steerTaskDetailed(", steerDeliveryStart)
+        assertTrue("could not locate deliverActiveTaskSteer", steerDeliveryStart >= 0 && steerDeliveryEnd > steerDeliveryStart)
         assertTrue(
             "TaskSessionEngine must never allow steerMessage fallback to sendMessage",
-            engineSource.contains("fallbackToSend = false"),
+            engineSource.substring(steerDeliveryStart, steerDeliveryEnd).contains("fallbackToSend = false"),
         )
         val steerStart = chatServiceSource.indexOf("fun steerMessage(")
         val steerEnd = chatServiceSource.indexOf("private fun launchSteerContinuation", steerStart)

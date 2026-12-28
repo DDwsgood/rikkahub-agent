@@ -181,9 +181,33 @@ class SanitizeAttachmentFilenameTest {
     fun `truncation never splits a surrogate pair at the filename boundary`() {
         val raw = "a" + "😀".repeat(120)
         val result = sanitizeAttachmentFilename(raw, "abc123", "bin")
-        assertEquals(199, result.length)
+        assertTrue("UTF-8 byte budget exceeded: ${result.toByteArray().size}", result.toByteArray().size <= 200)
         assertFalse("must not leave an orphan high surrogate", result.last().isHighSurrogate())
-        assertEquals("a" + "😀".repeat(99), result)
+        assertEquals("a" + "😀".repeat(49), result)
+    }
+
+    @Test
+    fun `CJK filenames are truncated by UTF-8 byte budget and preserve extension`() {
+        val withExt = "报".repeat(100) + ".pdf"
+        val result = sanitizeAttachmentFilename(withExt, "abc123", "pdf")
+        assertTrue("UTF-8 byte budget exceeded: ${result.toByteArray().size}", result.toByteArray().size <= 200)
+        assertTrue("Extension preserved", result.endsWith(".pdf"))
+        assertEquals("报".repeat(65) + ".pdf", result)
+
+        val noExt = "报".repeat(100)
+        val noExtResult = sanitizeAttachmentFilename(noExt, "abc123", "bin")
+        assertTrue(noExtResult.toByteArray().size <= 200)
+        assertEquals("报".repeat(66), noExtResult)
+    }
+
+    @Test
+    fun `emoji filenames are truncated by UTF-8 byte budget and preserve extension`() {
+        val raw = "😀".repeat(80) + ".pdf"
+        val result = sanitizeAttachmentFilename(raw, "abc123", "pdf")
+        assertTrue("UTF-8 byte budget exceeded: ${result.toByteArray().size}", result.toByteArray().size <= 200)
+        assertTrue(result.endsWith(".pdf"))
+        assertEquals("😀".repeat(49) + ".pdf", result)
+        assertFalse(result.last().isHighSurrogate())
     }
 
     @Test
@@ -229,6 +253,34 @@ class SanitizeAttachmentFilenameTest {
     }
 
     // ---- pruneInbox ----
+
+    @Test
+    fun `uniqueFile collision suffix keeps timestamped name within 255 UTF-8 bytes`() {
+        val dir = Files.createTempDirectory("telegram-unique-long-test").toFile()
+        try {
+            val preferred = sanitizeAttachmentFilename("报".repeat(100) + ".pdf", "abc123", "pdf")
+            assertTrue(preferred.toByteArray().size <= 200)
+            val existing = File(dir, preferred).apply { writeText("first") }
+            assertTrue(existing.exists())
+
+            val collision = uniqueFile(dir, preferred)
+            assertTrue(
+                "collision name exceeds 255 bytes: ${collision.name.toByteArray().size}",
+                collision.name.toByteArray().size <= 255,
+            )
+            assertTrue(collision.name.endsWith(".pdf"))
+            assertTrue(collision.name != preferred)
+            assertEquals(dir, collision.parentFile)
+
+            // Direct uniqueFile callers with a very long base are also bounded.
+            val noExtCollision = File(dir, "a".repeat(250)).apply { writeText("long") }
+            val renamed = uniqueFile(dir, noExtCollision.name)
+            assertTrue(renamed.name.toByteArray().size <= 255)
+            assertTrue(renamed.name.startsWith("a"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun `leading whitespace or control characters cannot bypass hidden-file stripping`() {

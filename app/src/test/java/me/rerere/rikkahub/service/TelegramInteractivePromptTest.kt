@@ -112,7 +112,7 @@ class TelegramInteractivePromptTest {
         val longId = "call_" + "z".repeat(90)
         val keyboard = buildApprovalKeyboard(longId, "workspace_shell")
         val callback = keyboard.toString()
-        val tokenRef = Regex("""apv:1:(~[a-z0-9]+)""").find(callback)?.groupValues?.get(1)
+        val tokenRef = Regex("""apv:1:(~t:[A-Za-z0-9_-]+)""").find(callback)?.groupValues?.get(1)
         assertNotNull("expected short token in keyboard: $callback", tokenRef)
         assertEquals(longId, TelegramCallbackTokenRegistry.resolve(tokenRef!!))
         // Simulate send failure cleanup.
@@ -132,50 +132,207 @@ class TelegramInteractivePromptTest {
     }
 
     @Test
-    fun `clarify and approval handlers clean tokens cancel expired prompts and rollback text mode`() {
-        val source = listOf(
-            java.io.File("src/main/java/me/rerere/rikkahub/service/TelegramBotService.kt"),
-            java.io.File("app/src/main/java/me/rerere/rikkahub/service/TelegramBotService.kt"),
-        ).firstOrNull { it.isFile }?.readText() ?: error("could not locate TelegramBotService.kt")
+    fun `clarify question delivery deletes orphan when revoked after send`() = runBlocking {
+        var deleted: Long? = null
+        var delivered = false
+        var revoked = false
+        var failed = false
+        val accepted = handleTelegramClarifyQuestionDelivery(
+            delivery = TelegramPromptDelivery.Delivered(55L),
+            authorized = { false },
+            deleteOrphanMessage = { deleted = it },
+            onDelivered = { delivered = true },
+            onFailed = { failed = true },
+            onRevoked = { revoked = true },
+        )
+        assertFalse(accepted)
+        assertEquals(55L, deleted)
+        assertTrue(revoked)
+        assertFalse(delivered)
+        assertFalse(failed)
+    }
 
-        val clarifyStart = source.indexOf("private suspend fun handleClarifyCallback(")
-        val clarifyEnd = source.indexOf("private fun extractApprovalCallbackRef", clarifyStart)
-        assertTrue("could not locate handleClarifyCallback", clarifyStart >= 0 && clarifyEnd > clarifyStart)
-        val clarifyBody = source.substring(clarifyStart, clarifyEnd)
-        assertTrue("expired clarify callbacks must clean pending", clarifyBody.contains("cleanupExpiredClarifyCallback(cq)"))
-        assertTrue("clarify text prompt must use delivery result", clarifyBody.contains("deliverTelegramPromptMessage"))
-        assertTrue("clarify text mode must reset awaitingText before send", clarifyBody.contains("entry.awaitingText = false"))
-        assertTrue("clarify text mode sets awaitingText only after delivery", clarifyBody.contains("entry.awaitingText = true"))
-        assertTrue("failed clarify delivery must cancel pending tool", clarifyBody.contains("cancelPendingTool ="))
+    @Test
+    fun `clarify question delivery records message only when still authorized`() = runBlocking {
+        var deleted: Long? = null
+        var deliveredId: Long? = null
+        val accepted = handleTelegramClarifyQuestionDelivery(
+            delivery = TelegramPromptDelivery.Delivered(66L),
+            authorized = { true },
+            deleteOrphanMessage = { deleted = it },
+            onDelivered = { deliveredId = it },
+            onFailed = {},
+        )
+        assertTrue(accepted)
+        assertEquals(66L, deliveredId)
+        assertNull(deleted)
+    }
 
-        val cleanupStart = source.indexOf("private suspend fun cleanupExpiredClarifyCallback(")
-        val cleanupEnd = source.indexOf("private suspend fun tryResolveClarifyText", cleanupStart)
-        assertTrue("could not locate cleanupExpiredClarifyCallback", cleanupStart >= 0 && cleanupEnd > cleanupStart)
-        val cleanupBody = source.substring(cleanupStart, cleanupEnd)
-        assertTrue(cleanupBody.contains("chatService.handleToolApproval("))
-        assertTrue(cleanupBody.contains("TelegramCallbackTokenRegistry.removeForToolCall"))
+    @Test
+    fun `clarify text prompt rolls back awaiting text and cancels pending tool on send failure`() = runBlocking {
+        var awaiting: Boolean? = null
+        var removed = false
+        var tokenCleaned = false
+        var notified = false
+        var cancelled = false
+        val awaitingResult = applyTelegramClarifyTextPromptResult(
+            delivery = TelegramPromptDelivery.Failed(IllegalStateException("send failed")),
+            authorized = { true },
+            deleteMessage = {},
+            setAwaitingText = { awaiting = it },
+            removePending = { removed = true },
+            cleanupToken = { tokenCleaned = true },
+            notifyUser = { notified = true },
+            cancelPendingTool = { cancelled = true },
+        )
+        assertFalse(awaitingResult)
+        assertEquals(false, awaiting)
+        assertTrue(removed)
+        assertTrue(tokenCleaned)
+        assertTrue(notified)
+        assertTrue(cancelled)
+    }
 
-        val sendStart = source.indexOf("private suspend fun sendClarifyQuestion(")
-        val sendEnd = source.indexOf("private suspend fun handleClarifyCallback", sendStart)
-        assertTrue("could not locate sendClarifyQuestion", sendStart >= 0 && sendEnd > sendStart)
-        val sendBody = source.substring(sendStart, sendEnd)
-        assertTrue(
-            "clarify delivery must delete orphan message if revoked",
-            sendBody.contains("client.deleteMessage(entry.chatId, delivery.messageId)"),
+    @Test
+    fun `clarify text prompt deletes orphan and drops pending when revoked after send`() = runBlocking {
+        var awaiting: Boolean? = null
+        var deleted: Long? = null
+        var removed = false
+        var tokenCleaned = false
+        var cancelled = false
+        val awaitingResult = applyTelegramClarifyTextPromptResult(
+            delivery = TelegramPromptDelivery.Delivered(77L),
+            authorized = { false },
+            deleteMessage = { deleted = it },
+            setAwaitingText = { awaiting = it },
+            removePending = { removed = true },
+            cleanupToken = { tokenCleaned = true },
+            notifyUser = {},
+            cancelPendingTool = { cancelled = true },
+        )
+        assertFalse(awaitingResult)
+        assertEquals(77L, deleted)
+        assertEquals(false, awaiting)
+        assertTrue(removed)
+        assertTrue(tokenCleaned)
+        assertFalse("revoked text prompt must not cancel/resume pending tool", cancelled)
+    }
+
+    @Test
+    fun `clarify text prompt enables text capture only for authorized delivery`() = runBlocking {
+        var awaiting: Boolean? = null
+        var removed = false
+        val awaitingResult = applyTelegramClarifyTextPromptResult(
+            delivery = TelegramPromptDelivery.Delivered(88L),
+            authorized = { true },
+            deleteMessage = {},
+            setAwaitingText = { awaiting = it },
+            removePending = { removed = true },
+            cleanupToken = {},
+            notifyUser = {},
+            cancelPendingTool = {},
+        )
+        assertTrue(awaitingResult)
+        assertEquals(true, awaiting)
+        assertFalse(removed)
+    }
+
+    @Test
+    fun `expired clarify cleanup never removes another chat token`() {
+        val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
+        val entry = ClarifyPending(
+            chatId = 101L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-other-chat",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A"))),
+        )
+        pending[entry.toolCallId] = entry
+
+        assertEquals(
+            ExpiredClarifyCleanupPlan.CrossChat,
+            planExpiredClarifyCleanup(entry.toolCallId, callbackChatId = 202L, clarifyPending = pending),
+        )
+        assertTrue("cross-chat cleanup must leave the live entry intact", pending.containsKey(entry.toolCallId))
+
+        val cancelPlan = planExpiredClarifyCleanup(entry.toolCallId, callbackChatId = 101L, clarifyPending = pending)
+        assertEquals(entry, (cancelPlan as ExpiredClarifyCleanupPlan.Cancel).entry)
+        assertEquals(
+            ExpiredClarifyCleanupPlan.MissingEntry("call-missing"),
+            planExpiredClarifyCleanup("call-missing", 101L, pending),
+        )
+        assertEquals(ExpiredClarifyCleanupPlan.UnknownToken, planExpiredClarifyCleanup(null, 101L, pending))
+    }
+
+    @Test
+    fun `abandon clarify for chat removes only chat entries and notifies cancellation hook`() = runBlocking {
+        val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
+        val entry = ClarifyPending(
+            chatId = 101L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-abandoned",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A"))),
+        )
+        entry.awaitingText = true
+        pending[entry.toolCallId] = entry
+        val other = ClarifyPending(
+            chatId = 202L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-other",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A"))),
+        )
+        other.awaitingText = true
+        pending[other.toolCallId] = other
+
+        val abandoned = mutableListOf<ClarifyPending>()
+        val removed = abandonClarifyForChat(101L, pending) { abandoned += it }
+        assertEquals(1, removed)
+        assertEquals(listOf(entry), abandoned)
+        assertFalse(entry.awaitingText)
+        assertFalse("abandoned entry must be removed", pending.containsKey(entry.toolCallId))
+        assertTrue("other chat entry must stay", pending.containsKey(other.toolCallId))
+        assertTrue("other chat awaitingText untouched", other.awaitingText)
+
+        assertEquals("second call is idempotent", 0, abandonClarifyForChat(101L, pending) { abandoned += it })
+        assertEquals(1, abandoned.size)
+    }
+
+    @Test
+    fun `clear clarify for chat cleans token cancels pending ask_user and edits keyboard`() = runBlocking {
+        val pending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
+        val entry = ClarifyPending(
+            chatId = 101L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-clarify-abandoned",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A", "B"))),
+        )
+        entry.awaitingText = true
+        entry.questionMessageId = 999L
+        pending[entry.toolCallId] = entry
+        val other = ClarifyPending(
+            chatId = 202L,
+            convId = kotlin.uuid.Uuid.random(),
+            toolCallId = "call-clarify-other",
+            questions = listOf(ClarifyQuestion("q0", "Pick", listOf("A"))),
+        )
+        pending[other.toolCallId] = other
+
+        val cleanedTokens = mutableListOf<String>()
+        val cancelledTools = mutableListOf<String>()
+        val editedMessages = mutableListOf<Long>()
+        val cleared = clearTelegramClarifyForChat(
+            chatId = 101L,
+            pending = pending,
+            cleanupToken = { cleanedTokens += it },
+            cancelPendingTool = { cancelledTools += it.toolCallId },
+            editQuestionCancelled = { it.questionMessageId?.let(editedMessages::add) },
         )
 
-        val callbackStart = source.indexOf("private suspend fun handleCallbackQuery(")
-        val callbackEnd = source.indexOf("companion object", callbackStart)
-        assertTrue("could not locate handleCallbackQuery", callbackStart >= 0 && callbackEnd > callbackStart)
-        val callbackBody = source.substring(callbackStart, callbackEnd)
-        assertTrue(callbackBody.contains("cleanupExpiredApprovalCallback(cq)"))
-        assertTrue(callbackBody.contains("TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)"))
-
-        val approvalCleanupStart = source.indexOf("private suspend fun cleanupExpiredApprovalCallback(")
-        val approvalCleanupEnd = source.indexOf("private suspend fun cleanupExpiredClarifyCallback", approvalCleanupStart)
-        assertTrue(approvalCleanupStart >= 0 && approvalCleanupEnd > approvalCleanupStart)
-        assertTrue(
-            source.substring(approvalCleanupStart, approvalCleanupEnd).contains("chatService.handleToolApproval("),
-        )
+        assertEquals(1, cleared)
+        assertEquals(listOf("call-clarify-abandoned"), cleanedTokens)
+        assertEquals(listOf("call-clarify-abandoned"), cancelledTools)
+        assertEquals(listOf(999L), editedMessages)
+        assertFalse(entry.awaitingText)
+        assertTrue(pending.containsKey(other.toolCallId))
+        assertFalse(pending.containsKey(entry.toolCallId))
     }
 }

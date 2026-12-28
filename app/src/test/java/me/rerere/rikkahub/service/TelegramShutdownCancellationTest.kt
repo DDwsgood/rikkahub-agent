@@ -215,6 +215,7 @@ class TelegramShutdownCancellationTest {
             activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
             activeTelegramChatId = chatId,
             currentJob = resumedJob,
+            activeTurnOwnerToken = telegramTurnOwnerToken(chatId),
         )
 
         val stopped = stopTelegramOwnedTurnForChat(
@@ -319,6 +320,72 @@ class TelegramShutdownCancellationTest {
     }
 
     @Test
+    fun `shutdown re-checks and stops a job that appeared after the first stop`() = runBlocking {
+        val chatId = 101L
+        val convId = MAIN_BOT_CONVERSATION_ID
+        val initialJob = Job()
+        val lateJob = Job()
+        var stopCalls = 0
+        var activeAfterFirstStop = false
+        val stopped = stopTelegramTurnShutdownEntries(
+            entries = listOf(TelegramTurnShutdownEntry(chatId, convId, initialJob)),
+            stopOwnedTurn = { _, _, _ ->
+                stopCalls++
+                if (stopCalls == 1) {
+                    initialJob.cancel()
+                    activeAfterFirstStop = true
+                    true
+                } else {
+                    lateJob.cancel()
+                    activeAfterFirstStop = false
+                    true
+                }
+            },
+            hasActiveOwnedTurn = { _, _ -> activeAfterFirstStop },
+        )
+
+        assertEquals("one chat stopped", 1, stopped)
+        assertEquals("second check must issue a second owner-scoped stop", 2, stopCalls)
+        assertTrue(initialJob.isCancelled)
+        assertTrue("late approval-resume job must be cancelled by the re-check", lateJob.isCancelled)
+    }
+
+    @Test
+    fun `shutdown second check does not stop a phone turn`() = runBlocking {
+        val chatId = 101L
+        val convId = MAIN_BOT_CONVERSATION_ID
+        val phoneJob = Job()
+        val fake = FakeChatService(
+            activeTurnOrigin = ChatService.TurnOrigin.APP,
+            activeTelegramChatId = null,
+            currentJob = phoneJob,
+            activeTurnOwnerToken = null,
+        )
+        val stopped = stopTelegramTurnShutdownEntries(
+            entries = listOf(TelegramTurnShutdownEntry(chatId, convId, null)),
+            stopOwnedTurn = { chat, conv, job ->
+                fake.stopGenerationForOwnedTurn(conv, job, chat)
+            },
+            hasActiveOwnedTurn = { _, _ -> false },
+        )
+
+        assertEquals(0, stopped)
+        assertEquals(1, fake.stopCalls.size)
+        assertTrue(phoneJob.isActive)
+    }
+
+    @Test
+    fun `callback resume guard rejects shutdown or auth epoch change`() {
+        assertTrue(isTelegramCallbackResumeAllowed(shuttingDown = false, entryEpoch = 3L, currentEpoch = 3L))
+        assertFalse(isTelegramCallbackResumeAllowed(shuttingDown = true, entryEpoch = 3L, currentEpoch = 3L))
+        assertFalse(isTelegramCallbackResumeAllowed(shuttingDown = false, entryEpoch = 3L, currentEpoch = 4L))
+        assertFalse(
+            "epoch captured before/after bump must never resume",
+            isTelegramCallbackResumeAllowed(shuttingDown = false, entryEpoch = 0L, currentEpoch = 1L),
+        )
+    }
+
+    @Test
     fun `new reset and scratchpad commands stop owned turns instead of stale active job only`() {
         val commandSource = repoFile("src/main/java/me/rerere/rikkahub/service/TelegramCommandHandlers.kt").readText()
         val resetStart = commandSource.indexOf("internal suspend fun TelegramBotService.handleResetCommand(")
@@ -341,9 +408,13 @@ class TelegramShutdownCancellationTest {
             "handleNewScratchpadCommand must not directly cancel only activeGenerationJobsByChat",
             scratchBody.contains("activeGenerationJobsByChat.remove(chatId)?.cancel()"),
         )
+        val lockedStart = serviceSource.indexOf("private suspend fun handleLlmTurnLocked(")
+        val lockedEnd = serviceSource.indexOf("private fun buildAgentContextPreamble", lockedStart)
+        assertTrue("could not locate handleLlmTurnLocked", lockedStart >= 0 && lockedEnd > lockedStart)
+        val lockedBody = serviceSource.substring(lockedStart, lockedEnd)
         assertTrue(
             "loop authorization revocation must stop owned turn",
-            serviceSource.contains("this.stopOwnedTelegramTurnForChat(m.chatId, convId)"),
+            Regex("""this\.stopOwnedTelegramTurnForChat\(m\.chatId, convId\)""").findAll(lockedBody).count() >= 2,
         )
     }
 
@@ -359,12 +430,25 @@ class TelegramShutdownCancellationTest {
         assertTrue("onDestroy must start shutdown cleanup", captureIndex >= 0)
         assertTrue("onDestroy must cancel service scope", cancelIndex >= 0)
         assertTrue("shutdown capture must run before scope cancellation", captureIndex < cancelIndex)
+        val shutdownStart = source.indexOf("internal fun beginShutdownActiveTurns(")
+        val shutdownEnd = source.indexOf("private suspend fun watchPendingEscalationsForTelegram(", shutdownStart)
+        assertTrue(shutdownStart >= 0 && shutdownEnd > shutdownStart)
+        val shutdownBody = source.substring(shutdownStart, shutdownEnd)
         assertTrue(
             "shutdown stop must run on an independent scope",
-            body.contains("telegramTurnShutdownScope.launch") ||
-                source.substring(onDestroyStart).contains("telegramTurnShutdownScope.launch {"),
+            shutdownBody.contains("telegramTurnShutdownScope.launch") ||
+                body.contains("telegramTurnShutdownScope.launch"),
         )
-        assertTrue(source.contains("ownedTurnConversationByChat[m.chatId] = convId"))
+        assertTrue(
+            "shutdown stop must pass the owned-turn second check",
+            shutdownBody.contains("hasActiveOwnedTurn") && shutdownBody.contains("hasActiveOwnedTelegramTurn"),
+        )
+        val lockedStart = source.indexOf("private suspend fun handleLlmTurnLocked(")
+        val lockedEnd = source.indexOf("private fun buildAgentContextPreamble", lockedStart)
+        val lockedBody = source.substring(lockedStart, lockedEnd)
+        assertTrue(lockedBody.contains("ownedTurnConversationByChat[m.chatId] = convId"))
+        assertTrue("headless mark must be released in finally", lockedBody.contains("finally") &&
+            lockedBody.contains("HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)"))
     }
 
     private fun repoFile(path: String) = listOf(java.io.File(path), java.io.File("app/$path"))

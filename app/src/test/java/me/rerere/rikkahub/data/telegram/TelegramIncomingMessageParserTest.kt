@@ -253,4 +253,62 @@ class TelegramIncomingMessageParserTest {
         """)
         assertNull(parseIncoming(u))
     }
+
+    @Test
+    fun `chat type is parsed for private group supergroup channel and missing type fails closed`() {
+        fun messageWithChat(chat: String) = parseIncoming(update("""
+            {
+              "message_id": 11,
+              "chat": $chat,
+              "from": {"id": 99},
+              "text": "hi"
+            }
+        """))!!
+
+        assertEquals(TelegramChatType.PRIVATE, messageWithChat("""{"id": 42, "type": "private"}""").chatType)
+        assertEquals(TelegramChatType.GROUP, messageWithChat("""{"id": -1001, "type": "group"}""").chatType)
+        assertEquals(TelegramChatType.SUPERGROUP, messageWithChat("""{"id": -1002, "type": "supergroup"}""").chatType)
+        assertEquals(TelegramChatType.CHANNEL, messageWithChat("""{"id": -1003, "type": "channel"}""").chatType)
+        assertEquals(TelegramChatType.UNKNOWN, messageWithChat("""{"id": 42}""").chatType)
+        assertEquals(TelegramChatType.UNKNOWN, messageWithChat("""{"id": 42, "type": "weird"}""").chatType)
+    }
+
+    @Test
+    fun `callback query parser captures chat type sender and data`() {
+        val u = json.parseToJsonElement("""
+            {
+              "update_id": 200,
+              "callback_query": {
+                "id": "cb-1",
+                "from": {"id": 7},
+                "data": "apv:1:call-1",
+                "message": {
+                  "message_id": 55,
+                  "chat": {"id": -100123, "type": "supergroup"}
+                }
+              }
+            }
+        """).jsonObject
+        val cq = parseCallbackQuery(u)!!
+        assertEquals("cb-1", cq.callbackQueryId)
+        assertEquals(-100123L, cq.chatId)
+        assertEquals(55L, cq.messageId)
+        assertEquals(7L, cq.senderId)
+        assertEquals("apv:1:call-1", cq.data)
+        assertEquals(TelegramChatType.SUPERGROUP, cq.chatType)
+
+        val missingType = json.parseToJsonElement("""
+            {
+              "update_id": 201,
+              "callback_query": {
+                "id": "cb-2",
+                "from": {"id": 7},
+                "data": "mdl:1",
+                "message": {"message_id": 56, "chat": {"id": 42}}
+              }
+            }
+        """).jsonObject
+        assertEquals(TelegramChatType.UNKNOWN, parseCallbackQuery(missingType)!!.chatType)
+        assertNull(parseCallbackQuery(json.parseToJsonElement("""{"update_id": 202}""").jsonObject))
+    }
 }

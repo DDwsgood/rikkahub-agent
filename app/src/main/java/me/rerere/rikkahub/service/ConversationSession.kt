@@ -59,6 +59,17 @@ class ConversationSession(
     var activeTurnAddendum: String? = null
         internal set
 
+    /**
+     * Ownership token for the task turn that started the current main generation. Stamped
+     * synchronously when a task turn launches via `startMessageTurn`, preserved across
+     * approval-resume jobs, and replaced by the next task turn. An owner-scoped stop only
+     * cancels when this token still matches, so a late cancellation of an old task turn can
+     * never kill an immediately resumed turn.
+     */
+    @Volatile
+    var activeTurnOwnerToken: String? = null
+        internal set
+
     /** Outcomes of approval resumes belonging to the active turn; null when no caller tracks it. */
     @Volatile
     internal var activeTurnResumes: TurnResumes? = null

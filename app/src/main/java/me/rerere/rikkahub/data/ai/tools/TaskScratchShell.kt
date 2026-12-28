@@ -180,13 +180,15 @@ internal class TaskScratchShell(
         }
         val relPath = normalized.removePrefix("/tmp/")
         require(relPath.isNotEmpty()) { "Empty /tmp artifact path: $rootfsPath" }
-        ensurePrepared()
-        WorkspaceSafeFiles.exportFileNoFollow(
-            root = layout.guestTempDir,
-            relPath = relPath,
-            outputStream = outputStream,
-            displayPath = rootfsPath,
-        )
+        synchronized(prepLock) {
+            ensurePrepared()
+            WorkspaceSafeFiles.exportFileNoFollow(
+                root = layout.guestTempDir,
+                relPath = relPath,
+                outputStream = outputStream,
+                displayPath = rootfsPath,
+            )
+        }
     }
 
     fun tool(authorized: suspend () -> Boolean) = Tool(
@@ -272,10 +274,14 @@ internal class TaskScratchShell(
         },
     )
 
-    fun close() = synchronized(prepLock) {
-        closed = true
-        manager.deleteWorkspace(root)
-        prepared = false
-        layout.cleanup()
+    fun close() {
+        synchronized(prepLock) {
+            // Idempotent: cancellation and the worker's own turn cleanup can both request close.
+            if (closed) return
+            closed = true
+            runCatching { manager.deleteWorkspace(root) }
+            prepared = false
+            runCatching { layout.cleanup() }
+        }
     }
 }

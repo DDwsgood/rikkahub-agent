@@ -111,6 +111,15 @@ class OwnedTurnStopDecisionTest {
     }
 
     @Test
+    fun `owner scoped generation stop never matches a newer resumed turn token`() {
+        assertTrue(shouldStopGenerationForOwner("old-turn", "old-turn"))
+        assertFalse("stale task cancel must not stop newer resumed turn", shouldStopGenerationForOwner("old-turn", "new-turn"))
+        assertFalse(shouldStopGenerationForOwner("old-turn", null))
+        assertTrue("untargeted generic stop remains wildcard", shouldStopGenerationForOwner(null, "any-turn"))
+        assertTrue(shouldStopGenerationForOwner(null, null))
+    }
+
+    @Test
     fun `non-main conversation remains stoppable regardless of turn origin`() {
         assertTrue(
             shouldStopOwnedConversation(

@@ -619,10 +619,12 @@ class TaskCoreWave14RegressionTest {
             val cancelResult = async(Dispatchers.Default) { engine.cancelTask(taskId) }
             withTimeout(2_000L) { stopEntered.await() }
 
-            // New ordering: worker was already cancelled+joined while escalation stayed paused,
-            // so before stopGeneration even returns there is no SUCCEEDED outcome/notification.
-            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
-            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(newRunId)?.status)
+            // Unified cancellation order: generation is stopped and awaited BEFORE the worker
+            // is cancelled/finalized or the scratch shell is cleaned up. While the stop hook is
+            // still blocked, the row must not yet be marked terminal and no SUCCEEDED outcome
+            // may have been emitted.
+            assertEquals(TaskSessionStatus.AWAITING_APPROVAL, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(AgentRunStatus.running.name, harness.runRepo.getById(newRunId)?.status)
             assertTrue("no success parent event may be emitted", events.isEmpty())
             assertFalse(
                 "worker must never finalize SUCCEEDED while cancelling",
@@ -643,6 +645,169 @@ class TaskCoreWave14RegressionTest {
             )
         } finally {
             releaseStop.complete(Unit)
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelTask stops generation before worker cancellation and preserves submitted artifacts`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        HeadlessConversations.markBrowserHeadless(parentId)
+        try {
+            val (taskId, oldRunId, oldRow) = harness.seedTerminalTask(parentId)
+            val engine = harness.newEngine()
+            engine.parentEventEnqueuerForTest = {}
+            val stopEntered = CompletableDeferred<Unit>()
+            val releaseStop = CompletableDeferred<Unit>()
+            val order = Collections.synchronizedList(mutableListOf<String>())
+            engine.stopGenerationForTest = {
+                order += "stop_begin"
+                stopEntered.complete(Unit)
+                releaseStop.await()
+                order += "stop_end"
+            }
+            val started = CompletableDeferred<Unit>()
+            val artifact = TaskArtifact(
+                id = "cancel-artifact",
+                taskConversationId = taskId,
+                type = ArtifactType.TEXT,
+                title = "saved before cancel",
+                description = "",
+                content = "keep me",
+                createdAtMs = 10L,
+            )
+            engine.taskTurnExecutorForTest = { session ->
+                started.complete(Unit)
+                engine.recordTaskReport(
+                    session.conversationId,
+                    TaskReportPayload(
+                        status = TaskSessionStatus.SUCCEEDED,
+                        summary = "partial",
+                        artifacts = listOf(artifact),
+                    ),
+                )
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    order += "worker_finally"
+                }
+            }
+
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "work"))
+            withTimeout(2_000L) { started.await() }
+            val newRunId = harness.taskRepo.getById(taskId)!!.agentRunId!!
+
+            val cancelResult = async(Dispatchers.Default) { engine.cancelTask(taskId) }
+            withTimeout(2_000L) { stopEntered.await() }
+
+            assertEquals("stop must run before worker cancellation", listOf("stop_begin"), order.toList())
+            assertEquals(TaskSessionStatus.RUNNING, harness.taskRepo.getById(taskId)?.status)
+            assertTrue(engine.isTaskActive(taskId))
+
+            releaseStop.complete(Unit)
+            assertTrue(withTimeout(3_000L) { cancelResult.await() })
+            withTimeout(2_000L) { awaitInactive(engine, taskId) }
+
+            assertEquals(listOf("stop_begin", "stop_end", "worker_finally"), order.toList())
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(newRunId)?.status)
+            assertEquals(oldRow, harness.runRepo.getById(oldRunId))
+            assertEquals(
+                "submitted report artifacts must be persisted even on cancellation",
+                artifact,
+                harness.artifacts.getById(artifact.id),
+            )
+        } finally {
+            HeadlessConversations.unmark(parentId)
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `resume immediately after cancel starts a fresh turn and is not stopped by the old cancel`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        HeadlessConversations.markBrowserHeadless(parentId)
+        try {
+            val (taskId, oldRunId, oldRow) = harness.seedTerminalTask(parentId)
+            val engine = harness.newEngine()
+            engine.parentEventEnqueuerForTest = {}
+            val firstStarted = CompletableDeferred<Unit>()
+            val secondStarted = CompletableDeferred<Unit>()
+            val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            engine.stopGenerationForTest = { stopCalls += it }
+            val runs = java.util.concurrent.atomic.AtomicInteger(0)
+            engine.taskTurnExecutorForTest = {
+                when (runs.incrementAndGet()) {
+                    1 -> {
+                        firstStarted.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                    else -> {
+                        secondStarted.complete(Unit)
+                        engine.recordTaskReport(
+                            it.conversationId,
+                            TaskReportPayload(status = TaskSessionStatus.SUCCEEDED, summary = "resumed ok"),
+                        )
+                        SendMessageResult(success = true)
+                    }
+                }
+            }
+
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "first"))
+            withTimeout(2_000L) { firstStarted.await() }
+            assertTrue(engine.cancelTask(taskId))
+            withTimeout(2_000L) { awaitInactive(engine, taskId) }
+            assertEquals(1, stopCalls.size)
+
+            // Immediate resume after cancellation must launch a fresh turn. The old cancel has
+            // already finished its owner-scoped stop and must not cancel this turn.
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "second"))
+            withTimeout(2_000L) { secondStarted.await() }
+            withTimeout(2_000L) { awaitInactive(engine, taskId) }
+            assertEquals(TaskSessionStatus.SUCCEEDED, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(oldRow, harness.runRepo.getById(oldRunId))
+            assertTrue("old cancel must not issue a second stop for the resumed turn", stopCalls.size == 1)
+        } finally {
+            HeadlessConversations.unmark(parentId)
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelTask bounds worker join timeout and forces runtime cleanup`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        HeadlessConversations.markBrowserHeadless(parentId)
+        val releaseStuckWorker = CompletableDeferred<Unit>()
+        try {
+            val (taskId, oldRunId, oldRow) = harness.seedTerminalTask(parentId)
+            val engine = harness.newEngine()
+            engine.parentEventEnqueuerForTest = {}
+            engine.stopGenerationForTest = {}
+            val started = CompletableDeferred<Unit>()
+            engine.taskTurnExecutorForTest = {
+                started.complete(Unit)
+                // Non-cooperative worker: ignores cancellation so join must time out.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    releaseStuckWorker.await()
+                }
+                null
+            }
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "stuck"))
+            withTimeout(2_000L) { started.await() }
+            val newRunId = harness.taskRepo.getById(taskId)!!.agentRunId!!
+
+            val cancelResult = withTimeout(6_000L) { engine.cancelTask(taskId) }
+            assertTrue(cancelResult)
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(newRunId)?.status)
+            assertEquals(oldRow, harness.runRepo.getById(oldRunId))
+            assertFalse("timed-out worker must be detached so it cannot block resume", engine.isTaskActive(taskId))
+        } finally {
+            releaseStuckWorker.complete(Unit)
+            HeadlessConversations.unmark(parentId)
             harness.close()
         }
     }

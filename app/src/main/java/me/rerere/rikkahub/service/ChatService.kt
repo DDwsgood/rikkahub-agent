@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -186,6 +187,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
+
+/** Bounded wait for cancelled generation jobs to unwind before the stop proceeds to cleanup. */
+internal const val DEFAULT_STOP_GENERATION_TIMEOUT_MS = 2_000L
 private const val COMPACTION_REQUEST_TIMEOUT_MS = 3 * 60_000L
 private const val COMPACTION_TOTAL_TIMEOUT_MS = 8 * 60_000L
 private const val COMPACTION_MAX_REQUEST_OUTPUT_TOKENS = 16_384
@@ -640,6 +644,16 @@ internal fun <K : Any, V : Any> ConcurrentHashMap<K, V>.computeIfAbsentInstalled
 }
 
 /**
+ * Owner-scoped generation stop: an untargeted stop (null expected token) stops whatever is
+ * current, while a task turn stop only matches its own token. A newer resumed turn stamps a
+ * new token, so a late cancellation from the previous turn must not cancel it.
+ */
+internal fun shouldStopGenerationForOwner(
+    expectedTurnOwnerToken: String?,
+    currentTurnOwnerToken: String?,
+): Boolean = expectedTurnOwnerToken == null || expectedTurnOwnerToken == currentTurnOwnerToken
+
+/**
  * Whether stopping [conversationId] on behalf of a Telegram chat owns the whole shared session.
  * For MAIN_BOT_CONVERSATION_ID, a foreign active job (phone or another Telegram chat) or a
  * phone-owned pending approval must be left untouched. A different current job still belongs to
@@ -1043,7 +1057,16 @@ class ChatService(
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
     private val scratchShells = ConcurrentHashMap<Uuid, TaskScratchShell>()
 
-    internal suspend fun closeTaskScratchShell(id: Uuid) {
+    internal suspend fun closeTaskScratchShell(
+        id: Uuid,
+        expectedTurnOwnerToken: String? = null,
+    ) {
+        if (expectedTurnOwnerToken != null) {
+            val session = sessions[id]
+            // An old turn that timed out and later unwinds must not delete a newly resumed
+            // turn's scratch shell; only close when the session still belongs to this turn.
+            if (session != null && session.activeTurnOwnerToken != expectedTurnOwnerToken) return
+        }
         val shell = scratchShells.remove(id) ?: return
         withContext(NonCancellable + Dispatchers.IO) {
             runCatching { shell.close() }.onFailure { Log.w(TAG, "Task shell cleanup failed", it) }
@@ -1548,6 +1571,7 @@ class ChatService(
         sourceTaskId: Uuid? = null,
         deliveredArtifactIds: Set<String> = emptySet(),
         systemAddendum: String? = null,
+        turnOwnerToken: String? = null,
     ): CompletableDeferred<SendMessageResult> = startMessageTurn(
         conversationId = conversationId,
         content = content,
@@ -1559,6 +1583,7 @@ class ChatService(
         sourceTaskId = sourceTaskId,
         deliveredArtifactIds = deliveredArtifactIds,
         systemAddendum = systemAddendum,
+        turnOwnerToken = turnOwnerToken,
     ).result
 
     /**
@@ -1618,6 +1643,7 @@ class ChatService(
         sourceTaskId: Uuid? = null,
         deliveredArtifactIds: Set<String> = emptySet(),
         systemAddendum: String? = null,
+        turnOwnerToken: String? = null,
     ): SendMessageTurn {
         val result = CompletableDeferred<SendMessageResult>()
         if (content.isEmptyInputMessage()) {
@@ -1788,8 +1814,14 @@ class ChatService(
         job.invokeOnCompletion { cause -> ensureSendMessageResultCompleted(result, cause) }
         // Atomic swap: each concurrent sendMessage gets its exact predecessor Job and cancels it
         // BEFORE starting, eliminating duplicate parallel launches.
-        previousJob = session.getJob()
-        session.setJob(job)
+        synchronized(session) {
+            previousJob = session.getJob()
+            // Stamp turn ownership under the same monitor that publishes the job, so an
+            // owner-scoped stop either observes the old owner (and refuses) or the new owner
+            // atomically with the replacing job — never a half-swapped turn.
+            session.activeTurnOwnerToken = turnOwnerToken
+            session.setJob(job)
+        }
         job.start()
         return SendMessageTurn(result, job, userNodeId = assignedUserNodeId, resumes = resumes)
     }
@@ -2329,7 +2361,11 @@ class ChatService(
         // drop any in-flight title/suggestion request for this conversation instead of
         // racing it against the regenerate.
         auxJobs.cancelAll(conversationId)
-        session.setJob(job)
+        synchronized(session) {
+            // A manual regenerate is not owned by any task turn.
+            session.activeTurnOwnerToken = null
+            session.setJob(job)
+        }
     }
 
     // ---- 处理工具调用审批 ----
@@ -6862,21 +6898,48 @@ class ChatService(
     }
 
     // 停止当前会话生成任务（不清理会话缓存）
-    suspend fun stopGeneration(conversationId: Uuid) {
+    suspend fun stopGeneration(
+        conversationId: Uuid,
+        expectedTurnOwnerToken: String? = null,
+        timeoutMillis: Long = DEFAULT_STOP_GENERATION_TIMEOUT_MS,
+    ) {
         // Cancel BEFORE the mutex so the cancelled coroutines can drain their own writes
         // (which may try to acquire the same mutex via their save path). Also pause the
         // message queue so nothing auto-dispatches into the conversation we're stopping.
         val session = getOrCreateSession(conversationId)
         val (stoppedGeneration, jobs) = synchronized(session) {
+            // Owner-scoped stop (Task Sessions): if a newer turn has already claimed the
+            // session, do not pause its queue or cancel its jobs. This makes a stale/late
+            // cancellation harmless after an immediate resume.
+            if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
+                return
+            }
             session.messageQueue.pause()
             session.generationNumber to session.cancelJobs()
         }
-        jobs.forEach { it.join() }
+        if (jobs.isNotEmpty()) {
+            val allJoined = if (timeoutMillis > 0L) {
+                withTimeoutOrNull(timeoutMillis) { jobs.joinAll() } != null
+            } else {
+                jobs.joinAll()
+                true
+            }
+            if (!allJoined) {
+                Log.w(
+                    TAG,
+                    "stopGeneration timed out after ${timeoutMillis}ms waiting for " +
+                        "${jobs.count { it.isActive }} generation job(s) in $conversationId",
+                )
+            }
+        }
 
         val convMutex = mutexFor(conversationId)
         convMutex.withLock {
             // A new send can start as soon as Stop is tapped. It owns its own tool calls.
             if (sessions[conversationId] !== session || session.generationNumber != stoppedGeneration) return
+            if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
+                return
+            }
             // Hydrate from disk so we mark Pending tools cancelled even when the user
             // hits /stop after a process restart (sessions map is empty post-restart;
             // the old code returned early on the !sessions[id]?.getJob() check, leaving

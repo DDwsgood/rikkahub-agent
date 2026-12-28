@@ -255,7 +255,7 @@ class SearchEgressGuardTest {
                 e
             }
             assertTrue("proxy must have received the initial request", requestReceived.await(5, TimeUnit.SECONDS))
-            val blocked = generateSequence(error) { it.cause }
+            val blocked = generateSequence<Throwable>(error) { it.cause }
                 .filterIsInstance<UnknownHostException>()
                 .firstOrNull()
             assertTrue(

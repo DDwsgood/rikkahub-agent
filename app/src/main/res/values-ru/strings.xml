@@ -93,6 +93,7 @@
   <string name="backup_page_backup_now">Создать резервную копию</string>
   <string name="backup_page_backup_success">Резервное копирование выполнено успешно</string>
   <string name="backup_page_chat_records">История чатов</string>
+  <string name="backup_page_chats">Чаты</string>
   <string name="backup_page_connection_failed">Не удалось подключиться: %s</string>
   <string name="backup_page_connection_success">Соединение успешно</string>
   <string name="backup_page_delete">Удалить</string>
@@ -101,6 +102,7 @@
   <string name="backup_page_export_desc">Экспортировать данные приложения в файл</string>
   <string name="backup_page_exporting">Экспорт…</string>
   <string name="backup_page_files">Файлы</string>
+  <string name="backup_page_settings_secrets">Настройки (включая API-ключи и пароли)</string>
   <string name="backup_page_import_chatbox_desc">Импортировать конфигурации поставщика ChatBox и полную историю чатов</string>
   <string name="backup_page_import_cherry_studio_desc">Импортировать конфигурации поставщика Cherry Studio</string>
   <string name="backup_page_import_desc">Импортировать локальный файл резервной копии</string>

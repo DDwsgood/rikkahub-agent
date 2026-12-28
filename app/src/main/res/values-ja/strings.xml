@@ -93,6 +93,7 @@
   <string name="backup_page_backup_now">今すぐバックアップ</string>
   <string name="backup_page_backup_success">バックアップ成功</string>
   <string name="backup_page_chat_records">チャット履歴</string>
+  <string name="backup_page_chats">チャット</string>
   <string name="backup_page_connection_failed">接続失敗: %s</string>
   <string name="backup_page_connection_success">接続成功</string>
   <string name="backup_page_delete">削除</string>
@@ -101,6 +102,7 @@
   <string name="backup_page_export_desc">アプリデータをファイルにエクスポート</string>
   <string name="backup_page_exporting">エクスポート中...</string>
   <string name="backup_page_files">ファイル</string>
+  <string name="backup_page_settings_secrets">設定（API キーとパスワードを含む）</string>
   <string name="backup_page_import_chatbox_desc">ChatBoxプロバイダー設定と完全なチャット履歴をインポート</string>
   <string name="backup_page_import_cherry_studio_desc">Cherry Studioプロバイダー設定をインポート</string>
   <string name="backup_page_import_desc">ローカルバックアップファイルをインポート</string>

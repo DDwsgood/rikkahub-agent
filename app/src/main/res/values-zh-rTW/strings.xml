@@ -93,6 +93,7 @@
   <string name="backup_page_backup_now">立即備份</string>
   <string name="backup_page_backup_success">備份成功</string>
   <string name="backup_page_chat_records">聊天記錄</string>
+  <string name="backup_page_chats">聊天</string>
   <string name="backup_page_connection_failed">連線失敗: %s</string>
   <string name="backup_page_connection_success">連線成功</string>
   <string name="backup_page_delete">刪除</string>

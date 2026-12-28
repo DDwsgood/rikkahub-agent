@@ -30,11 +30,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.MultiChoiceSegmentedButtonRow
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
@@ -190,43 +187,21 @@ fun WebDavTab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                    MultiChoiceSegmentedButtonRow(
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        WebDavConfig.BackupItem.entries.forEachIndexed { index, item ->
-                            SegmentedButton(
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = WebDavConfig.BackupItem.entries.size
-                                ),
-                                onCheckedChange = { checked ->
-                                    val newItems = if (checked) {
-                                        webDavConfig.items + item
-                                    } else {
-                                        webDavConfig.items - item
-                                    }
-                                    updateWebDavConfig { latest ->
-                                        latest.copy(
-                                            items = if (checked) {
-                                                (latest.items + item).distinct()
-                                            } else {
-                                                latest.items - item
-                                            }
-                                        )
-                                    }
-                                },
-                                checked = item in webDavConfig.items
-                            ) {
-                                Text(
-                                    when (item) {
-                                        WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                        WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
-                                        WebDavConfig.BackupItem.SETTINGS -> stringResource(R.string.backup_page_settings_secrets)
-                                    }
-                                )
-                            }
-                        }
-                    }
+                        BackupItemsSelector(
+                            selected = webDavConfig.items.map { it.toSlot() }.toSet(),
+                            onCheckedChange = { slot, checked ->
+                                val item = slot.toWebDavItem()
+                                updateWebDavConfig { latest ->
+                                    latest.copy(
+                                        items = if (checked) {
+                                            (latest.items + item).distinct()
+                                        } else {
+                                            latest.items - item
+                                        }
+                                    )
+                                }
+                            },
+                        )
                     },
                 )
             }

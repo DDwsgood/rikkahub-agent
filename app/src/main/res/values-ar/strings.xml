@@ -121,6 +121,7 @@
   <string name="backup_page_backup_now">نسخ احتياطي الآن</string>
   <string name="backup_page_backup_success">نجح النسخ الاحتياطي</string>
   <string name="backup_page_chat_records">سجلات الدردشة</string>
+  <string name="backup_page_chats">الدردشة</string>
   <string name="backup_page_connection_failed">فشل الاتصال: %s</string>
   <string name="backup_page_connection_success">نجح الاتصال</string>
   <string name="backup_page_delete">حذف</string>
@@ -129,6 +130,7 @@
   <string name="backup_page_export_desc">تصدير بيانات التطبيق إلى ملف</string>
   <string name="backup_page_exporting">جارٍ التصدير...</string>
   <string name="backup_page_files">الملفات</string>
+  <string name="backup_page_settings_secrets">الإعدادات (تشمل مفاتيح API وكلمات المرور)</string>
   <string name="backup_page_import_chatbox_desc">استيراد تكوينات مزوّدي ChatBox</string>
   <string name="backup_page_import_cherry_studio_desc">استيراد تكوينات مزوّدي Cherry Studio</string>
   <string name="backup_page_import_desc">استيراد ملف نسخ احتياطي محلي</string>

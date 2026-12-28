@@ -93,6 +93,7 @@
   <string name="backup_page_backup_now">지금 백업</string>
   <string name="backup_page_backup_success">백업 성공</string>
   <string name="backup_page_chat_records">채팅 기록</string>
+  <string name="backup_page_chats">채팅</string>
   <string name="backup_page_connection_failed">연결 실패: %s</string>
   <string name="backup_page_connection_success">연결 성공</string>
   <string name="backup_page_delete">삭제</string>
@@ -101,6 +102,7 @@
   <string name="backup_page_export_desc">앱 데이터를 파일로 내보내기</string>
   <string name="backup_page_exporting">내보내는 중...</string>
   <string name="backup_page_files">파일</string>
+  <string name="backup_page_settings_secrets">설정 (API 키 및 비밀번호 포함)</string>
   <string name="backup_page_import_chatbox_desc">ChatBox 공급자 구성과 전체 채팅 기록 가져오기</string>
   <string name="backup_page_import_cherry_studio_desc">Cherry Studio 공급자 설정 가져오기</string>
   <string name="backup_page_import_desc">로컬 백업 파일 가져오기</string>

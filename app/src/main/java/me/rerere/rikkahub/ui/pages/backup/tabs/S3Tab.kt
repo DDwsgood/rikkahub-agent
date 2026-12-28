@@ -30,11 +30,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.MultiChoiceSegmentedButtonRow
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
@@ -249,43 +246,21 @@ fun S3Tab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                        MultiChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            S3Config.BackupItem.entries.forEachIndexed { index, item ->
-                                SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index,
-                                        count = S3Config.BackupItem.entries.size
-                                    ),
-                                    onCheckedChange = { checked ->
-                                        val newItems = if (checked) {
-                                            s3Config.items + item
+                        BackupItemsSelector(
+                            selected = s3Config.items.map { it.toSlot() }.toSet(),
+                            onCheckedChange = { slot, checked ->
+                                val item = slot.toS3Item()
+                                updateS3Config { latest ->
+                                    latest.copy(
+                                        items = if (checked) {
+                                            (latest.items + item).distinct()
                                         } else {
-                                            s3Config.items - item
-                                        }
-                                        updateS3Config { latest ->
-                                            latest.copy(
-                                                items = if (checked) {
-                                                    (latest.items + item).distinct()
-                                                } else {
-                                                    latest.items - item
-                                                }
-                                            )
-                                        }
-                                    },
-                                    checked = item in s3Config.items
-                                ) {
-                                    Text(
-                                        when (item) {
-                                            S3Config.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            S3Config.BackupItem.FILES -> stringResource(R.string.backup_page_files)
-                                            S3Config.BackupItem.SETTINGS -> stringResource(R.string.backup_page_settings_secrets)
+                                            latest.items - item
                                         }
                                     )
                                 }
-                            }
-                        }
+                            },
+                        )
                     },
                 )
             }

@@ -575,6 +575,7 @@ internal fun RenderStepItem(
     val status = props["status"]?.toString()?.lowercase() ?: "pending"
     val time = props["time"]?.toString()?.takeIf { it.isNotBlank() }
     val iconName = props["icon"]?.toString()?.takeIf { it.isNotBlank() }
+    val hasVisibleContent = RikkaUiVisibility.hasVisibleNodes(node.children, ctx.surface, ctx.scope)
 
     val nodeColor = when (status) {
         "done", "success" -> ctx.palette.success
@@ -633,7 +634,7 @@ internal fun RenderStepItem(
                 Box(
                     modifier = Modifier
                         .width(1.5.dp)
-                        .height(if (node.children.isNotEmpty()) 36.dp else 20.dp)
+                        .height(if (hasVisibleContent) 36.dp else 20.dp)
                         .background(
                             if (status == "done" || status == "success") nodeColor.copy(alpha = 0.45f)
                             else acrylicDividerColor()
@@ -676,7 +677,7 @@ internal fun RenderStepItem(
                     }
                 },
             )
-            if (node.children.isNotEmpty()) {
+            if (hasVisibleContent) {
                 RenderBlockSequence(node.children, ctx)
             }
         }

@@ -204,9 +204,10 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     val isPending = pending
     val showAction = ready && !isPending && displayModel.isEmpty() &&
         (search != null || refCandidate != null || directUrl != null)
+    val hasVisibleChildren = RikkaUiVisibility.hasVisibleNodes(node.children, ctx.surface, ctx.scope)
     BoxWithConstraints(Modifier.fillBlockWidth(ctx)) {
         val width = if (constraints.hasBoundedWidth) maxWidth else 320.dp
-        val side = node.children.isNotEmpty() && mediaSideBySide(width.value, scale, aspect, field("layout"))
+        val side = hasVisibleChildren && mediaSideBySide(width.value, scale, aspect, field("layout"))
         val imageWidth = if (side) width * .38f else width
         FlowRow(Modifier.width(width), horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -251,7 +252,7 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
                 if (caption.isNotEmpty()) InlineMathText(text = caption, fontSize = 12.sp, color = palette.mutedForeground)
                 if (!isPending) (loadedNow?.item ?: source)?.let { MediaCredit(it) }
             }
-            if (node.children.isNotEmpty()) {
+            if (hasVisibleChildren) {
                 Column(Modifier.width(if (side) width - imageWidth - 13.dp else width),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     RenderBlockSequence(node.children, ctx.copy(inRow = false))

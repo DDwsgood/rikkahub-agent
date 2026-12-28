@@ -516,42 +516,66 @@ internal fun Modifier.fillBlockWidth(ctx: RenderCtx): Modifier =
     if (ctx.inRow) this else this.fillMaxWidth()
 
 /**
- * Unwraps [RikkaNode.Scoped] and evaluates [RikkaNode.ConstNode] bindings so horizontal rows and
- * lists inspect the real expanded child elements produced by `{#if}`, `{#each}`, and `<define>`.
+ * Pure visibility-aware flow flattening shared by rows, lists, tabs, steps, and tests.
+ * Hidden elements (and hidden template/slot scoped wrappers) never enter layout budgets or
+ * composite child selection; `show` is evaluated live against [surface]/[scope].
  */
-internal fun flattenFlowEntries(
+internal fun flattenVisibleFlowEntries(
     nodes: List<RikkaNode>,
-    ctx: RenderCtx,
+    surface: RikkaUiSurface,
+    scope: RikkaUiExpr.RikkaScope,
     mergeContiguousText: Boolean,
-): List<Pair<RikkaNode, RenderCtx>> {
-    val out = mutableListOf<Pair<RikkaNode, RenderCtx>>()
-    var currentCtx = ctx
+): List<Pair<RikkaNode, RikkaUiExpr.RikkaScope>> {
+    val out = mutableListOf<Pair<RikkaNode, RikkaUiExpr.RikkaScope>>()
+    var currentScope = scope
+    var scopeOwned = false
+    fun ensureOwnScope() {
+        if (!scopeOwned) {
+            currentScope = scope.child()
+            scopeOwned = true
+        }
+    }
     var i = 0
     while (i < nodes.size) {
         val node = nodes[i]
         if (node is RikkaNode.ConstNode) {
-            if (currentCtx === ctx) currentCtx = ctx.copy(scope = ctx.scope.child())
+            ensureOwnScope()
             RikkaUiExpr.declarePattern(
-                currentCtx.scope,
+                currentScope,
                 node.pattern,
-                currentCtx.surface.evalExpr(node.expr, currentCtx.scope),
+                surface.evalExpr(node.expr, currentScope),
             )
             i++
             continue
         }
         if (node is RikkaNode.Scoped) {
-            out.addAll(flattenFlowEntries(node.children, currentCtx.copy(scope = node.scope), mergeContiguousText))
+            if (RikkaUiVisibility.isScopedVisible(node, surface)) {
+                out.addAll(flattenVisibleFlowEntries(node.children, surface, node.scope, mergeContiguousText))
+            }
+            i++
+            continue
+        }
+        if (node is RikkaNode.ElementNode && !RikkaUiVisibility.isElementVisible(node, surface, currentScope)) {
             i++
             continue
         }
         if (mergeContiguousText && isTextualFlowNode(node)) {
             val sb = StringBuilder()
-            while (i < nodes.size && isTextualFlowNode(nodes[i])) {
-                when (val cur = nodes[i]) {
+            while (i < nodes.size) {
+                val cur = nodes[i]
+                if (cur is RikkaNode.ElementNode) {
+                    if (!RikkaUiVisibility.isElementVisible(cur, surface, currentScope)) {
+                        i++
+                        continue
+                    }
+                    break
+                }
+                if (!isTextualFlowNode(cur)) break
+                when (cur) {
                     is RikkaNode.Markdown -> sb.append(cur.text)
                     is RikkaNode.Text -> sb.append(cur.value)
                     is RikkaNode.ExprNode -> sb.append(
-                        RikkaUiExpr.displayValue(currentCtx.surface.evalExpr(cur.expr, currentCtx.scope)).orEmpty()
+                        RikkaUiExpr.displayValue(surface.evalExpr(cur.expr, currentScope)).orEmpty()
                     )
                     else -> {}
                 }
@@ -559,7 +583,7 @@ internal fun flattenFlowEntries(
             }
             val merged = sb.toString().trim()
             if (merged.isNotEmpty()) {
-                out.add(RikkaNode.Markdown(merged) to currentCtx)
+                out.add(RikkaNode.Markdown(merged) to currentScope)
             }
             continue
         }
@@ -575,11 +599,23 @@ internal fun flattenFlowEntries(
             i++
             continue
         }
-        out.add(node to currentCtx)
+        out.add(node to currentScope)
         i++
     }
     return out
 }
+
+/**
+ * Unwraps [RikkaNode.Scoped] and evaluates [RikkaNode.ConstNode] bindings so horizontal rows and
+ * lists inspect the real expanded child elements produced by `{#if}`, `{#each}`, and `<define>`.
+ */
+internal fun flattenFlowEntries(
+    nodes: List<RikkaNode>,
+    ctx: RenderCtx,
+    mergeContiguousText: Boolean,
+): List<Pair<RikkaNode, RenderCtx>> =
+    flattenVisibleFlowEntries(nodes, ctx.surface, ctx.scope, mergeContiguousText)
+        .map { (node, scope) -> node to ctx.copy(scope = scope) }
 
 /**
  * Two-phase adaptive horizontal row layout that guarantees no sibling text or card/box container
@@ -886,6 +922,9 @@ private fun isInlineTagNode(node: RikkaNode): Boolean =
 private fun isInlineCompatibleNode(node: RikkaNode): Boolean =
     isTextualFlowNode(node) || isInlineTagNode(node)
 
+private fun isVisibleInlineTagNode(node: RikkaNode, ctx: RenderCtx): Boolean =
+    isInlineTagNode(node) && RikkaUiVisibility.isElementVisible(node as RikkaNode.ElementNode, ctx.surface, ctx.scope)
+
 private val BLOCK_MARKDOWN_LINE_REGEX = Regex("""^(?:\s*#{1,6}\s|\s*[-*+]\s|\s*\d+\.\s|\s*>\s|\s*```|\s*~~~|\s*\|)""")
 
 internal fun hasBlockMarkdownStructure(text: String): Boolean {
@@ -908,7 +947,14 @@ private fun RenderMixedInlineRun(nodes: List<RikkaNode>, ctx: RenderCtx) {
     ) {
         var idx = 0
         while (idx < nodes.size) {
-            if (isTextualFlowNode(nodes[idx])) {
+            val current = nodes[idx]
+            if (current is RikkaNode.ElementNode &&
+                !RikkaUiVisibility.isElementVisible(current, ctx.surface, ctx.scope)
+            ) {
+                idx++
+                continue
+            }
+            if (isTextualFlowNode(current)) {
                 val sb = StringBuilder()
                 while (idx < nodes.size && isTextualFlowNode(nodes[idx])) {
                     when (val cur = nodes[idx]) {
@@ -926,7 +972,7 @@ private fun RenderMixedInlineRun(nodes: List<RikkaNode>, ctx: RenderCtx) {
                     ctx.renderMarkdown(chunk)
                 }
             } else {
-                RenderSingleNode(nodes[idx], inlineCtx)
+                RenderSingleNode(current, inlineCtx)
                 idx++
             }
         }
@@ -949,6 +995,12 @@ internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
             i++
             continue
         }
+        if (node is RikkaNode.ElementNode &&
+            !RikkaUiVisibility.isElementVisible(node, currentCtx.surface, currentCtx.scope)
+        ) {
+            i++
+            continue
+        }
 
         // Check if this starts a mixed inline paragraph containing both text and INLINE_TAGS
         // (e.g. "Status: <badge>OK</badge> · <Number value={12} unit=\"ms\" />").
@@ -958,7 +1010,7 @@ internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
             var hasText = false
             while (endIdx < nodes.size && isInlineCompatibleNode(nodes[endIdx])) {
                 val cur = nodes[endIdx]
-                if (isInlineTagNode(cur)) hasInlineTag = true
+                if (isVisibleInlineTagNode(cur, currentCtx)) hasInlineTag = true
                 if (cur is RikkaNode.Markdown) {
                     if (hasBlockMarkdownStructure(cur.text)) {
                         if (endIdx == i) break
@@ -974,7 +1026,9 @@ internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
                 endIdx++
             }
             // Also check trailing paragraph split: Markdown("Heading\n\nPrefix ") followed immediately by <badge>
-            if (endIdx == i && node is RikkaNode.Markdown && i + 1 < nodes.size && isInlineTagNode(nodes[i + 1])) {
+            if (endIdx == i && node is RikkaNode.Markdown && i + 1 < nodes.size &&
+                isVisibleInlineTagNode(nodes[i + 1], currentCtx)
+            ) {
                 val sep = node.text.lastIndexOf("\n\n")
                 if (sep >= 0) {
                     val before = node.text.substring(0, sep).trim()
@@ -985,6 +1039,12 @@ internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
                     var j = i + 1
                     while (j < nodes.size && isInlineCompatibleNode(nodes[j])) {
                         val c = nodes[j]
+                        if (c is RikkaNode.ElementNode &&
+                            !RikkaUiVisibility.isElementVisible(c, currentCtx.surface, currentCtx.scope)
+                        ) {
+                            j++
+                            continue
+                        }
                         if (c is RikkaNode.Markdown && hasBlockMarkdownStructure(c.text)) {
                             val nextSep = c.text.indexOf("\n\n")
                             if (nextSep > 0) {
@@ -1020,8 +1080,17 @@ internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
         // Merge contiguous Markdown / Text / ExprNode runs so inline `{var}` interpolates right inside Markdown!
         if (isTextualFlowNode(node)) {
             val sb = StringBuilder()
-            while (i < nodes.size && isTextualFlowNode(nodes[i])) {
-                when (val cur = nodes[i]) {
+            while (i < nodes.size) {
+                val cur = nodes[i]
+                if (cur is RikkaNode.ElementNode) {
+                    if (!RikkaUiVisibility.isElementVisible(cur, currentCtx.surface, currentCtx.scope)) {
+                        i++
+                        continue
+                    }
+                    break
+                }
+                if (!isTextualFlowNode(cur)) break
+                when (cur) {
                     is RikkaNode.Markdown -> sb.append(cur.text)
                     is RikkaNode.Text -> sb.append(cur.value)
                     is RikkaNode.ExprNode -> sb.append(
@@ -1048,10 +1117,14 @@ internal fun RenderBlockSequence(nodes: List<RikkaNode>, ctx: RenderCtx) {
 private fun RenderInlineFlow(nodes: List<RikkaNode>, ctx: RenderCtx) {
     @Suppress("UNUSED_VARIABLE")
     val tick = ctx.surface.version.intValue
+    val visible = nodes.filterNot {
+        (it is RikkaNode.ElementNode && !RikkaUiVisibility.isElementVisible(it, ctx.surface, ctx.scope)) ||
+            (it is RikkaNode.Scoped && !RikkaUiVisibility.isScopedVisible(it, ctx.surface))
+    }
     // If purely textual, render via Markdown directly for crisp inline bold/code/wrap.
-    if (nodes.all { isTextualFlowNode(it) }) {
+    if (visible.all { isTextualFlowNode(it) }) {
         val sb = StringBuilder()
-        nodes.forEach { n ->
+        visible.forEach { n ->
             when (n) {
                 is RikkaNode.Markdown -> sb.append(n.text)
                 is RikkaNode.Text -> sb.append(n.value)
@@ -1063,12 +1136,12 @@ private fun RenderInlineFlow(nodes: List<RikkaNode>, ctx: RenderCtx) {
         if (txt.isNotEmpty()) ctx.renderMarkdown(txt)
         return
     }
-    if (nodes.all { isInlineCompatibleNode(it) && (it !is RikkaNode.Markdown || !hasBlockMarkdownStructure(it.text)) }) {
-        RenderMixedInlineRun(nodes, ctx)
+    if (visible.all { isInlineCompatibleNode(it) && (it !is RikkaNode.Markdown || !hasBlockMarkdownStructure(it.text)) }) {
+        RenderMixedInlineRun(visible, ctx)
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        RenderBlockSequence(nodes, ctx)
+        RenderBlockSequence(visible, ctx)
     }
 }
 
@@ -1093,7 +1166,9 @@ private fun RenderSingleNode(node: RikkaNode, ctx: RenderCtx) {
             renderMarkdown = ctx.renderMarkdown,
         )
         is RikkaNode.ArtifactRef -> ctx.renderArtifact(node.id)
-        is RikkaNode.Scoped -> RenderBlockSequence(node.children, ctx.copy(scope = node.scope))
+        is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(node, ctx.surface)) {
+            RenderBlockSequence(node.children, ctx.copy(scope = node.scope))
+        }
         is RikkaNode.IfNode, is RikkaNode.EachNode -> Unit // resolved by RikkaUiExpansion
         is RikkaNode.ElementNode -> RenderElement(node, ctx)
     }
@@ -1128,15 +1203,26 @@ internal fun findHandlerExpr(node: RikkaNode.ElementNode, event: String): RikkaE
     return (node.attrs.firstOrNull { it.name == "on:$event" || it.name == camel }?.value as? RikkaAttrValue.ExprVal)?.expr
 }
 
-internal fun collectPlainText(nodes: List<RikkaNode>, ctx: RenderCtx): String {
+internal fun collectPlainText(nodes: List<RikkaNode>, ctx: RenderCtx): String =
+    collectPlainText(nodes, ctx.surface, ctx.scope)
+
+internal fun collectPlainText(
+    nodes: List<RikkaNode>,
+    surface: RikkaUiSurface,
+    scope: RikkaUiExpr.RikkaScope,
+): String {
     val sb = StringBuilder()
     for (n in nodes) {
         when (n) {
             is RikkaNode.Text -> sb.append(n.value)
             is RikkaNode.Markdown -> sb.append(n.text)
-            is RikkaNode.ExprNode -> sb.append(RikkaUiExpr.displayValue(ctx.surface.evalExpr(n.expr, ctx.scope)).orEmpty())
-            is RikkaNode.Scoped -> sb.append(collectPlainText(n.children, ctx.copy(scope = n.scope)))
-            is RikkaNode.ElementNode -> sb.append(collectPlainText(n.children, ctx))
+            is RikkaNode.ExprNode -> sb.append(RikkaUiExpr.displayValue(surface.evalExpr(n.expr, scope)).orEmpty())
+            is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(n, surface)) {
+                sb.append(collectPlainText(n.children, surface, n.scope))
+            }
+            is RikkaNode.ElementNode -> if (RikkaUiVisibility.isElementVisible(n, surface, scope)) {
+                sb.append(collectPlainText(n.children, surface, scope))
+            }
             else -> {}
         }
     }
@@ -1152,7 +1238,7 @@ internal fun spacingDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.
     "lg", "4" -> 16.dp
     "xl", "5" -> 20.dp
     "2xl", "6" -> 24.dp
-    else -> v.toString().toFloatOrNull()?.let { (it * 4f).coerceIn(0f, 36f).dp } ?: default
+    else -> parseFiniteStyleFloat(v)?.let { (it * 4f).coerceIn(0f, 36f).dp } ?: default
 }
 
 internal fun radiusDp(v: Any?, default: Dp): Dp = when (v?.toString()?.trim()?.lowercase()) {
@@ -1185,7 +1271,7 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
     if (!node.svg && name in RikkaUiTags.DECLARATION_TAGS) return
     if (name == "svg") {
         val svgProps = evalPropsMap(node, ctx)
-        if (svgProps.containsKey("show") && !RikkaUiExpr.isTruthy(svgProps["show"])) return
+        if (!RikkaUiVisibility.isVisibleProps(svgProps)) return
         RikkaSvgCanvas(
             node = node,
             surface = ctx.surface,
@@ -1199,7 +1285,7 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
     }
 
     val props = evalPropsMap(node, ctx)
-    if (props.containsKey("show") && !RikkaUiExpr.isTruthy(props["show"])) return
+    if (!RikkaUiVisibility.isVisibleProps(props)) return
 
     when (name) {
         // ==================== Primitives ====================
@@ -1468,6 +1554,12 @@ private fun RenderRow(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx
     )
 }
 
+private data class GridMeasuredCell(
+    val placeable: Placeable?,
+    val x: Int,
+    val y: Int,
+)
+
 @Composable
 private fun RenderGrid(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
     val gap = spacingDp(props["gap"], 10.dp)
@@ -1480,12 +1572,15 @@ private fun RenderGrid(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
         if (it.isFinite() && it >= 80.0) max(it.toFloat(), safeFloorDp).dp else max(152f, safeFloorDp).dp
     }
 
-    // Flatten immediate {#if} / {#each} into concrete renderable grid cells
-    val cells = collectGridCells(node.children, ctx)
+    // Flatten immediate {#if} / {#each} into concrete renderable, visible grid cells
+    val cells = collectVisibleGridCells(node.children, ctx.surface, ctx.scope)
+        .map { (cellNode, cellScope) -> cellNode to ctx.copy(scope = cellScope, inRow = false) }
     if (cells.isEmpty()) return
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val maxFitCols = ((maxWidth + gap) / (minColW + gap)).toInt().coerceIn(1, 4)
+        val maxFitCols = if (maxWidth.value.isFinite()) {
+            ((maxWidth + gap) / (minColW + gap)).toInt().coerceIn(1, 4)
+        } else 4
         val cols = minOf(requestedCols, maxFitCols).coerceAtLeast(1)
 
         if (cols == 1) {
@@ -1498,71 +1593,111 @@ private fun RenderGrid(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
                 }
             }
         } else {
-            // Respect `<grid-item span={2}>` by placing spanning cells on their own full-width row.
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(gap),
-            ) {
-                val buffer = mutableListOf<Pair<RikkaNode, RenderCtx>>()
-                @Composable
-                fun flushRow() {
-                    if (buffer.isEmpty()) return
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(gap),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        buffer.forEach { (cn, cc) ->
-                            Box(modifier = Modifier.weight(1f)) {
-                                RenderSingleNode(cn, cc)
-                            }
-                        }
-                        repeat(cols - buffer.size) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                    buffer.clear()
+            val spans = cells.map { (cellNode, cellCtx) ->
+                resolveGridCellSpan(cellNode, cellCtx.surface, cellCtx.scope, cols)
+            }
+            val rowPlan = RikkaUiLayoutPlanner.planGridRows(spans, cols)
+            val fallbackWidthDp = (minColW.value * cols + gap.value * (cols - 1))
+                .takeIf { it.isFinite() && it > 0f } ?: 320f
+            SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
+                val gapPx = gap.roundToPx().coerceAtLeast(0)
+                val totalWidth = if (constraints.hasBoundedWidth && constraints.maxWidth < Constraints.Infinity) {
+                    constraints.maxWidth
+                } else {
+                    fallbackWidthDp.dp.roundToPx().coerceAtLeast(0)
                 }
-
-                for (entry in cells) {
-                    val span = if (entry.first is RikkaNode.ElementNode && (entry.first as RikkaNode.ElementNode).name == "grid-item") {
-                        val sp = entry.second.surface.evalAttr(
-                            (entry.first as RikkaNode.ElementNode).attrs.firstOrNull { it.name == "span" }?.value,
-                            entry.second.scope,
+                val columnWidths = RikkaUiLayoutPlanner.gridColumnWidthsPx(totalWidth, gapPx, cols)
+                val measuredCells = mutableListOf<GridMeasuredCell>()
+                var y = 0
+                for ((rowIdx, row) in rowPlan.withIndex()) {
+                    val rowPlaceables = mutableListOf<Pair<GridCellPlacement, Placeable?>>()
+                    var rowHeight = 0
+                    for (placement in row.placements) {
+                        val cellWidth = RikkaUiLayoutPlanner.gridSpanWidthPx(
+                            columnWidths, gapPx, placement.startColumn, placement.span,
                         )
-                        RikkaUiExpr.toDouble(sp).let { if (it.isFinite()) it.roundToInt() else 1 }
-                    } else 1
-                    if (span >= cols) {
-                        flushRow()
-                        RenderSingleNode(entry.first, entry.second)
-                    } else {
-                        buffer.add(entry)
-                        if (buffer.size >= cols) flushRow()
+                        val childConstraints = Constraints(
+                            minWidth = cellWidth,
+                            maxWidth = cellWidth,
+                            minHeight = 0,
+                            maxHeight = if (constraints.hasBoundedHeight) constraints.maxHeight else Constraints.Infinity,
+                        )
+                        val (cellNode, cellCtx) = cells[placement.index]
+                        val key = "grid_${placement.index}_${(cellNode as? RikkaNode.ElementNode)?.pos ?: -1}"
+                        val placeable = subcompose(key) {
+                            RenderSingleNode(cellNode, cellCtx)
+                        }.firstOrNull()?.measure(childConstraints)
+                        rowPlaceables += placement to placeable
+                        rowHeight = maxOf(rowHeight, placeable?.height ?: 0)
+                    }
+                    for ((placement, placeable) in rowPlaceables) {
+                        var x = 0
+                        for (col in 0 until placement.startColumn.coerceIn(0, columnWidths.size)) {
+                            x += columnWidths[col] + gapPx
+                        }
+                        measuredCells += GridMeasuredCell(placeable = placeable, x = x, y = y)
+                    }
+                    y += rowHeight
+                    if (rowIdx < rowPlan.lastIndex) y += gapPx
+                }
+                val layoutWidth = totalWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+                val layoutHeight = y.coerceIn(constraints.minHeight, constraints.maxHeight)
+                layout(layoutWidth, layoutHeight) {
+                    for (cell in measuredCells) {
+                        cell.placeable?.placeRelative(cell.x, cell.y)
                     }
                 }
-                flushRow()
             }
         }
     }
 }
 
-private fun collectGridCells(nodes: List<RikkaNode>, ctx: RenderCtx): List<Pair<RikkaNode, RenderCtx>> {
-    val out = mutableListOf<Pair<RikkaNode, RenderCtx>>()
-    var cur = ctx
+internal fun collectVisibleGridCells(
+    nodes: List<RikkaNode>,
+    surface: RikkaUiSurface,
+    scope: RikkaUiExpr.RikkaScope,
+): List<Pair<RikkaNode, RikkaUiExpr.RikkaScope>> {
+    val out = mutableListOf<Pair<RikkaNode, RikkaUiExpr.RikkaScope>>()
+    var currentScope = scope
+    var scopeOwned = false
+    fun ensureOwnScope() {
+        if (!scopeOwned) {
+            currentScope = scope.child()
+            scopeOwned = true
+        }
+    }
     for (n in nodes) {
         when (n) {
             is RikkaNode.ConstNode -> {
-                if (cur === ctx) cur = ctx.copy(scope = ctx.scope.child())
-                RikkaUiExpr.declarePattern(cur.scope, n.pattern, cur.surface.evalExpr(n.expr, cur.scope))
+                ensureOwnScope()
+                RikkaUiExpr.declarePattern(currentScope, n.pattern, surface.evalExpr(n.expr, currentScope))
             }
-            is RikkaNode.Scoped -> out.addAll(collectGridCells(n.children, cur.copy(scope = n.scope)))
-            is RikkaNode.LegacyBlock, is RikkaNode.LegacyHtmlWidget, is RikkaNode.ArtifactRef -> out.add(n to cur)
-            is RikkaNode.Markdown -> if (n.text.isNotBlank()) out.add(n to cur)
-            is RikkaNode.ElementNode -> if (n.name !in RikkaUiTags.DECLARATION_TAGS) out.add(n to cur)
+            is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(n, surface)) {
+                out.addAll(collectVisibleGridCells(n.children, surface, n.scope))
+            }
+            is RikkaNode.LegacyBlock, is RikkaNode.LegacyHtmlWidget, is RikkaNode.ArtifactRef ->
+                out.add(n to currentScope)
+            is RikkaNode.Markdown -> if (n.text.isNotBlank()) out.add(n to currentScope)
+            is RikkaNode.ElementNode ->
+                if (n.name !in RikkaUiTags.DECLARATION_TAGS &&
+                    RikkaUiVisibility.isElementVisible(n, surface, currentScope)
+                ) out.add(n to currentScope)
             else -> {}
         }
     }
     return out
+}
+
+internal fun resolveGridCellSpan(
+    node: RikkaNode,
+    surface: RikkaUiSurface,
+    scope: RikkaUiExpr.RikkaScope,
+    cols: Int,
+): Int {
+    if (node !is RikkaNode.ElementNode || node.name != "grid-item") return 1
+    val (present, raw) = RikkaUiVisibility.resolveProp(node, "span", surface, scope)
+    if (!present) return 1
+    return RikkaUiLayoutPlanner.normalizeGridSpan(RikkaUiExpr.toDouble(raw), cols)
 }
 
 @Composable

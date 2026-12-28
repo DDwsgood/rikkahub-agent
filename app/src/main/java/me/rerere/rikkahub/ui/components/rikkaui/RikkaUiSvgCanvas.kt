@@ -82,7 +82,7 @@ private data class SvgStyleState(
     val dashArray: FloatArray? = null,
 )
 
-private data class SvgHitRegion(
+internal data class SvgHitRegion(
     val rect: Rect,
     val onClick: () -> Unit,
 )
@@ -109,8 +109,11 @@ private fun collectNumericAttrSnapshot(
                 if (curScope === scope) curScope = scope.child()
                 RikkaUiExpr.declarePattern(curScope, n.pattern, surface.evalExpr(n.expr, curScope))
             }
-            is RikkaNode.Scoped -> collectNumericAttrSnapshot(n.children, surface, n.scope, path, outNums, outTransforms)
+            is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(n, surface)) {
+                collectNumericAttrSnapshot(n.children, surface, n.scope, path, outNums, outTransforms)
+            }
             is RikkaNode.ElementNode -> {
+                if (!RikkaUiVisibility.isElementVisible(n, surface, curScope)) return@forEachIndexed
                 val keyBase = "$path:${n.name}"
                 for (a in n.attrs) {
                     if (a.name in ANIMATABLE_SVG_NUM_ATTRS) {
@@ -263,33 +266,38 @@ private fun collectGradients(
     palette: SvgPalette,
 ): Map<String, SvgGradDef> {
     val map = LinkedHashMap<String, SvgGradDef>()
-    fun walk(list: List<RikkaNode>) {
+    fun walk(list: List<RikkaNode>, currentScope: RikkaUiExpr.RikkaScope) {
         for (n in list) {
+            if (n is RikkaNode.Scoped) {
+                if (RikkaUiVisibility.isScopedVisible(n, surface)) walk(n.children, n.scope)
+                continue
+            }
             if (n !is RikkaNode.ElementNode) continue
+            if (!RikkaUiVisibility.isElementVisible(n, surface, currentScope)) continue
             when (n.name) {
-                "defs", "g" -> walk(n.children)
+                "defs", "g" -> walk(n.children, currentScope)
                 "linearGradient", "radialGradient" -> {
-                    val id = surface.evalAttr(n.attrs.firstOrNull { it.name == "id" }?.value, scope)?.toString()
+                    val id = surface.evalAttr(n.attrs.firstOrNull { it.name == "id" }?.value, currentScope)?.toString()
                         ?.takeIf { it.isNotBlank() } ?: continue
-                    val x1 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "x1" }?.value, scope), 0f)
-                    val y1 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "y1" }?.value, scope), 0f)
-                    val x2 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "x2" }?.value, scope), 1f)
-                    val y2 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "y2" }?.value, scope), 0f)
+                    val x1 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "x1" }?.value, currentScope), 0f)
+                    val y1 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "y1" }?.value, currentScope), 0f)
+                    val x2 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "x2" }?.value, currentScope), 1f)
+                    val y2 = parsePercentOrFloat(surface.evalAttr(n.attrs.firstOrNull { it.name == "y2" }?.value, currentScope), 0f)
                     val stops = n.children.filterIsInstance<RikkaNode.ElementNode>()
-                        .filter { it.name == "stop" }
+                        .filter { it.name == "stop" && RikkaUiVisibility.isElementVisible(it, surface, currentScope) }
                         .map { stop ->
                             val off = parsePercentOrFloat(
-                                surface.evalAttr(stop.attrs.firstOrNull { it.name == "offset" }?.value, scope),
+                                surface.evalAttr(stop.attrs.firstOrNull { it.name == "offset" }?.value, currentScope),
                                 0f,
                             ).coerceIn(0f, 1f)
                             val colStr = surface.evalAttr(
                                 stop.attrs.firstOrNull { it.name.equals("stop-color", ignoreCase = true) || it.name == "stopColor" }?.value,
-                                scope,
+                                currentScope,
                             )?.toString()
                             val op = parseFloat(
                                 surface.evalAttr(
                                     stop.attrs.firstOrNull { it.name.equals("stop-opacity", ignoreCase = true) || it.name == "stopOpacity" }?.value,
-                                    scope,
+                                    currentScope,
                                 ),
                                 1f,
                             ).coerceIn(0f, 1f)
@@ -305,11 +313,11 @@ private fun collectGradients(
             }
         }
     }
-    walk(nodes)
+    walk(nodes, scope)
     return map
 }
 
-private fun collectHitRegions(
+internal fun collectHitRegions(
     nodes: List<RikkaNode>,
     surface: RikkaUiSurface,
     scope: RikkaUiExpr.RikkaScope,
@@ -324,8 +332,11 @@ private fun collectHitRegions(
                 if (curScope === scope) curScope = scope.child()
                 RikkaUiExpr.declarePattern(curScope, n.pattern, surface.evalExpr(n.expr, curScope))
             }
-            is RikkaNode.Scoped -> collectHitRegions(n.children, surface, n.scope, ox, oy, out)
+            is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(n, surface)) {
+                collectHitRegions(n.children, surface, n.scope, ox, oy, out)
+            }
             is RikkaNode.ElementNode -> {
+                if (!RikkaUiVisibility.isElementVisible(n, surface, curScope)) continue
                 val clickAttr = n.attrs.firstOrNull { it.name == "on:click" || it.name == "onClick" }?.value as? RikkaAttrValue.ExprVal
                 val tRaw = surface.evalAttr(n.attrs.firstOrNull { it.name == "transform" }?.value, curScope)?.toString()
                 val (tx, ty) = extractTranslate(tRaw)
@@ -439,8 +450,11 @@ private fun computeApproxBounds(
                             if (curScope === childScope) curScope = childScope.child()
                             RikkaUiExpr.declarePattern(curScope, c.pattern, surface.evalExpr(c.expr, curScope))
                         }
-                        is RikkaNode.Scoped -> collectGroupBounds(c.children, c.scope, gx, gy)
+                        is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(c, surface)) {
+                            collectGroupBounds(c.children, c.scope, gx, gy)
+                        }
                         is RikkaNode.ElementNode -> {
+                            if (!RikkaUiVisibility.isElementVisible(c, surface, curScope)) continue
                             val tRaw = surface.evalAttr(c.attrs.firstOrNull { it.name == "transform" }?.value, curScope)?.toString()
                             val (tx, ty) = extractTranslate(tRaw)
                             mergeRect(computeApproxBounds(c, surface, curScope, gx + tx, gy + ty))
@@ -474,8 +488,11 @@ private fun DrawScope.drawSvgChildren(
                 if (curScope === scope) curScope = scope.child()
                 RikkaUiExpr.declarePattern(curScope, node.pattern, surface.evalExpr(node.expr, curScope))
             }
-            is RikkaNode.Scoped -> drawSvgChildren(node.children, surface, node.scope, palette, defs, parentStyle, path, animState)
+            is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(node, surface)) {
+                drawSvgChildren(node.children, surface, node.scope, palette, defs, parentStyle, path, animState)
+            }
             is RikkaNode.ElementNode -> {
+                if (!RikkaUiVisibility.isElementVisible(node, surface, curScope)) return@forEachIndexed
                 if (node.name == "defs" || node.name == "style" || node.name == "desc" || node.name == "title") return@forEachIndexed
                 drawSvgElement(node, surface, curScope, palette, defs, parentStyle, "$path:${node.name}", animState)
             }
@@ -494,6 +511,7 @@ private fun DrawScope.drawSvgElement(
     elemKey: String = "",
     animState: SvgAnimState? = null,
 ) {
+    if (!RikkaUiVisibility.isElementVisible(node, surface, scope)) return
     val attrs = HashMap<String, Any?>()
     for (a in node.attrs) {
         if (a.name.startsWith("on:") || a.name == "onClick" || a.name == "class" || a.name == "style") continue
@@ -708,7 +726,7 @@ private fun extractTranslate(transformRaw: String?): Pair<Float, Float> {
     return (nums.getOrNull(0) ?: 0f) to (nums.getOrNull(1) ?: 0f)
 }
 
-private fun collectSvgText(
+internal fun collectSvgText(
     nodes: List<RikkaNode>,
     surface: RikkaUiSurface,
     scope: RikkaUiExpr.RikkaScope,
@@ -724,8 +742,12 @@ private fun collectSvgText(
                 if (curScope === scope) curScope = scope.child()
                 RikkaUiExpr.declarePattern(curScope, n.pattern, surface.evalExpr(n.expr, curScope))
             }
-            is RikkaNode.Scoped -> sb.append(collectSvgText(n.children, surface, n.scope))
-            is RikkaNode.ElementNode -> sb.append(collectSvgText(n.children, surface, curScope))
+            is RikkaNode.Scoped -> if (RikkaUiVisibility.isScopedVisible(n, surface)) {
+                sb.append(collectSvgText(n.children, surface, n.scope))
+            }
+            is RikkaNode.ElementNode -> if (RikkaUiVisibility.isElementVisible(n, surface, curScope)) {
+                sb.append(collectSvgText(n.children, surface, curScope))
+            }
             else -> {}
         }
     }

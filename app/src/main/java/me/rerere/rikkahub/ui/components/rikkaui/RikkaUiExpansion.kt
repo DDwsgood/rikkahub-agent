@@ -71,7 +71,14 @@ internal class RikkaUiExpansion(private val surface: RikkaUiSurface) {
                     if (!node.svg && node.name == "slot") {
                         if (slot != null) {
                             val children = visit(slot.nodes, slot.scope, slot.outer, depth + 1, "$instance/${node.pos}")
-                            out.add(RikkaNode.Scoped(children, slot.scope))
+                            out.add(
+                                RikkaNode.Scoped(
+                                    children = children,
+                                    scope = slot.scope,
+                                    showAttrs = RikkaUiVisibility.visibilityAttrs(node),
+                                    showScope = scope,
+                                )
+                            )
                         }
                         continue
                     }
@@ -89,7 +96,14 @@ internal class RikkaUiExpansion(private val surface: RikkaUiSurface) {
                         val path = "$instance/${node.pos}"
                         val local = surface.localScope(template, inner, path)
                         val children = visit(template.children, local, Slot(node.children, scope, slot), depth + 1, path)
-                        out.add(RikkaNode.Scoped(children, local))
+                        out.add(
+                            RikkaNode.Scoped(
+                                children = children,
+                                scope = local,
+                                showAttrs = RikkaUiVisibility.visibilityAttrs(node),
+                                showScope = scope,
+                            )
+                        )
                     } else if (!node.svg && node.name == "card") {
                         val local = surface.localScope(node, scope, "$instance/${node.pos}")
                         val card = node.copy(children = visit(node.children, local, slot, depth + 1, instance))

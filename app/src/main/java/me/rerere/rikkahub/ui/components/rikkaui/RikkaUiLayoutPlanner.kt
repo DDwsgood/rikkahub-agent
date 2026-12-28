@@ -44,6 +44,17 @@ internal data class KeyValueRowPlan(
     val remeasureTrail: Boolean,
 )
 
+internal data class GridCellPlacement(
+    val index: Int,
+    val startColumn: Int,
+    val span: Int,
+)
+
+internal data class GridRowPlan(
+    val placements: List<GridCellPlacement>,
+    val occupiedColumns: Int,
+)
+
 internal object RikkaUiLayoutPlanner {
     private const val UNBOUNDED_THRESHOLD = Int.MAX_VALUE / 4
 
@@ -415,5 +426,67 @@ internal object RikkaUiLayoutPlanner {
             remeasureLead = leadNaturalPx != availWidthPx,
             remeasureTrail = trailNaturalPx > availWidthPx,
         )
+    }
+
+    fun normalizeGridSpan(rawSpan: Double, cols: Int): Int {
+        val safeCols = cols.coerceAtLeast(1)
+        if (!rawSpan.isFinite() || rawSpan <= 0.0) return 1
+        return rawSpan.roundToInt().coerceIn(1, safeCols)
+    }
+
+    /**
+     * Packs grid cells onto rows by column slots. A cell whose span exceeds the remaining
+     * columns on the current row wraps to the next row; spans larger than [cols] clamp to a
+     * full row. Placements always stay within `0 until cols`.
+     */
+    fun planGridRows(spans: List<Int>, cols: Int): List<GridRowPlan> {
+        val safeCols = cols.coerceAtLeast(1)
+        val rows = mutableListOf<GridRowPlan>()
+        val current = mutableListOf<GridCellPlacement>()
+        var used = 0
+
+        fun flush() {
+            if (current.isEmpty()) return
+            rows += GridRowPlan(current.toList(), used)
+            current.clear()
+            used = 0
+        }
+
+        spans.forEachIndexed { index, raw ->
+            val span = raw.coerceIn(1, safeCols)
+            if (span >= safeCols) {
+                flush()
+                rows += GridRowPlan(listOf(GridCellPlacement(index, 0, safeCols)), safeCols)
+                return@forEachIndexed
+            }
+            if (used + span > safeCols) flush()
+            current += GridCellPlacement(index, used, span)
+            used += span
+            if (used == safeCols) flush()
+        }
+        flush()
+        return rows
+    }
+
+    /** Exact pixel column widths for a grid of [cols] columns including [gapPx] between columns. */
+    fun gridColumnWidthsPx(totalWidthPx: Int, gapPx: Int, cols: Int): IntArray {
+        val safeCols = cols.coerceAtLeast(1)
+        val gap = gapPx.coerceAtLeast(0)
+        val total = totalWidthPx.coerceAtLeast(0)
+        val available = (total - gap * (safeCols - 1)).coerceAtLeast(0)
+        val base = available / safeCols
+        val remainder = available - base * safeCols
+        return IntArray(safeCols) { base + if (it < remainder) 1 else 0 }
+    }
+
+    fun gridSpanWidthPx(columnWidths: IntArray, gapPx: Int, startColumn: Int, span: Int): Int {
+        if (columnWidths.isEmpty()) return 0
+        val start = startColumn.coerceIn(0, columnWidths.lastIndex)
+        val end = (start + span.coerceAtLeast(1)).coerceAtMost(columnWidths.size)
+        var width = 0
+        for (i in start until end) width += columnWidths[i]
+        val gap = gapPx.coerceAtLeast(0)
+        width += gap * (end - start - 1).coerceAtLeast(0)
+        return width
     }
 }

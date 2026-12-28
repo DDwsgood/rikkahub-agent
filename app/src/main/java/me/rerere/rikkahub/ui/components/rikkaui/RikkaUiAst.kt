@@ -23,8 +23,17 @@ internal data class RikkaDiagnostic(
 internal enum class NodeOrigin { TAG, MARKDOWN }
 
 internal sealed interface RikkaNode {
-    /** A bounded expansion of a loop iteration, template, or slot with its lexical scope. */
-    data class Scoped(val children: List<RikkaNode>, val scope: RikkaUiExpr.RikkaScope) : RikkaNode
+    /**
+     * A bounded expansion of a loop iteration, template, or slot with its lexical scope.
+     * [showAttrs]/[showScope] preserve `show` on a template instance or `<slot>` wrapper after
+     * expansion, since those synthetic nodes no longer carry the original element attrs.
+     */
+    data class Scoped(
+        val children: List<RikkaNode>,
+        val scope: RikkaUiExpr.RikkaScope,
+        val showAttrs: List<RikkaAttr> = emptyList(),
+        val showScope: RikkaUiExpr.RikkaScope? = null,
+    ) : RikkaNode
 
     data class Markdown(val text: String, val pos: Int = 0) : RikkaNode
     data class Text(val value: String) : RikkaNode

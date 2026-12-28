@@ -116,7 +116,7 @@ internal object RikkaUiIcons {
         "xl" -> 26.dp
         "2xl" -> 34.dp
         "3xl" -> 42.dp
-        else -> sizeProp.toString().toFloatOrNull()?.coerceIn(10f, 64f)?.dp ?: 16.dp
+        else -> parseFiniteStyleFloat(sizeProp)?.coerceIn(10f, 64f)?.dp ?: 16.dp
     }
 
     /** Direct R8-safe static lookup for ~180 high-frequency Lucide icons. */

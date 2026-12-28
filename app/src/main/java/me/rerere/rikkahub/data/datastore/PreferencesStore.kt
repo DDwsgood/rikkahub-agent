@@ -1488,7 +1488,9 @@ class SettingsStore internal constructor(
                 val base = decodeNormalizedSettings(preferences)
                 val updated = fn(base)
                 if (updated.init) {
-                    Log.w(TAG, "Cannot update dummy settings via transform")
+                    // android.util.Log is not available in plain JVM unit tests; keep the
+                    // production diagnostic best-effort without failing the refusal path.
+                    runCatching { Log.w(TAG, "Cannot update dummy settings via transform") }
                     return@edit
                 }
                 writeAllSettings(preferences, updated)

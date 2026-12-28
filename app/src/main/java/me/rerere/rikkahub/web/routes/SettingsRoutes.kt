@@ -216,8 +216,9 @@ fun Route.settingsRoutes(
 
 /**
  * Persists a Web favorite-models update and returns the canonical list actually written by the
- * transaction. Validation happens both against the awaited loaded snapshot (fail-closed before
- * touching disk) and again inside the serialized transaction against the latest disk state.
+ * transaction. The awaited snapshot is an availability/fail-closed gate only: model validation
+ * runs inside the serialized transaction against the latest persisted settings, because the
+ * cached settingsFlow snapshot can lag a just-completed settings write.
  */
 internal suspend fun updateWebFavoriteModels(
     settingsStore: SettingsStore,
@@ -227,7 +228,6 @@ internal suspend fun updateWebFavoriteModels(
     if (loadedSettings.init) {
         throw ConflictException("Settings are not loaded yet")
     }
-    resolveFavoriteModelIds(requestedFavoriteIds, loadedSettings)
     val persisted = settingsStore.updateAndGet { settings ->
         if (settings.init) {
             throw ConflictException("Settings are not loaded yet")

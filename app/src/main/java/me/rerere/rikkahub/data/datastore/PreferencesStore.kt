@@ -25,7 +25,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,6 +94,7 @@ import me.rerere.tts.provider.TTSProviderSetting
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import me.rerere.rikkahub.data.sync.RecoveryCodeException
+import me.rerere.rikkahub.data.sync.RecoveryErrors
 import me.rerere.rikkahub.data.sync.RecoveryFileOps
 import java.io.File
 import java.io.FileInputStream
@@ -100,6 +103,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 
 enum class AutoCompactionThresholdMode {
@@ -148,6 +152,12 @@ private fun ensureRecoveryDirectory(root: File) {
  * Keep this even though `local_llamacpp` now ships: it's good hygiene for any future
  * polymorphic schema change (renamed types, removed types, etc).
  */
+private fun logSettingsFieldDecodeFailure(field: String, error: Throwable) {
+    // SerializationException messages embed the raw JSON input (which may contain API keys or
+    // credentials), so only the field name plus safe code/type summary is logged.
+    RecoveryErrors.logWarning(TAG, "decode_$field", error)
+}
+
 private fun decodeProvidersTolerant(raw: String): List<ProviderSetting> {
     if (raw.isBlank()) return emptyList()
     val array = runCatching {
@@ -157,7 +167,7 @@ private fun decodeProvidersTolerant(raw: String): List<ProviderSetting> {
         try {
             JsonInstant.decodeFromJsonElement<ProviderSetting>(element)
         } catch (e: SerializationException) {
-            Log.w(TAG, "Skipping unrecognised provider entry during decode type=${e::class.java.simpleName}")
+            RecoveryErrors.logWarning(TAG, "decode_provider_entry", e)
             null
         }
     }
@@ -299,6 +309,13 @@ class SettingsStore internal constructor(
         // the eagerly started flow can emit before that replacement while Koin is not started.
         runCatching { get<PebbleEngine>().templateCache.invalidateAll() }
     }
+
+    /**
+     * Test seam invoked inside the non-cancellable preservation block right after the pre-reset
+     * backup directory is created/registered and before the block returns to its caller context.
+     */
+    @Volatile
+    internal var beforeResetPreserveReturnHook: (suspend () -> Unit)? = null
 
     companion object {
         // 版本号
@@ -657,7 +674,7 @@ class SettingsStore internal constructor(
                     persistSettings(dataStore, settings)
                     return@withContext
                 } catch (e: CorruptionException) {
-                    runCatching { Log.w(TAG, "Settings file is corrupted; replacing it with the restored backup", e) }
+                    runCatching { RecoveryErrors.logWarning(TAG, "restore_corrupted_settings", e) }
                 }
                 check(corruptedOriginalsDir.isDirectory || corruptedOriginalsDir.mkdirs()) {
                     "Cannot keep the corrupted settings file"
@@ -818,7 +835,7 @@ class SettingsStore internal constructor(
         val raw = Settings(
                 favoriteModels = preferences[FAVORITE_MODELS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<Uuid>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode favoriteModels, using default", it)
+                        logSettingsFieldDecodeFailure("favoriteModels", it)
                         emptyList()
                     }
                 } ?: emptyList(),
@@ -877,7 +894,7 @@ class SettingsStore internal constructor(
                     .coerceIn(0, 10),
                 assistantTags = preferences[ASSISTANT_TAGS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<Tag>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode assistantTags, using default", it)
+                        logSettingsFieldDecodeFailure("assistantTags", it)
                         emptyList()
                     }
                 } ?: emptyList(),
@@ -892,27 +909,27 @@ class SettingsStore internal constructor(
                     } ?: emptySet(),
                 deletedBundledSkills = preferences[DELETED_BUNDLED_SKILLS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode deletedBundledSkills, using default", it)
+                        logSettingsFieldDecodeFailure("deletedBundledSkills", it)
                         emptySet()
                     }
                 } ?: emptySet(),
                 autoEnabledDefaultSkills = preferences[AUTO_ENABLED_DEFAULT_SKILLS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }.getOrElse { error ->
-                        runCatching { Log.w(TAG, "Failed to decode autoEnabledDefaultSkills, using default", error) }
+                        runCatching { logSettingsFieldDecodeFailure("autoEnabledDefaultSkills", error) }
                         emptySet()
                     }
                 } ?: emptySet(),
                 assistants = runCatching {
                     JsonInstant.decodeFromString<List<Assistant>>(preferences[ASSISTANTS] ?: "[]")
                 }.getOrElse {
-                    Log.w(TAG, "Failed to decode assistants, using default", it)
+                    logSettingsFieldDecodeFailure("assistants", it)
                     emptyList()
                 },
                 dynamicColor = preferences[DYNAMIC_COLOR] != false,
                 themeId = preferences[THEME_ID] ?: PresetThemes[0].id,
                 customThemes = preferences[CUSTOM_THEMES]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<CustomTheme>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode customThemes, using default", it)
+                        logSettingsFieldDecodeFailure("customThemes", it)
                         emptyList()
                     }
                 } ?: emptyList(),
@@ -920,24 +937,24 @@ class SettingsStore internal constructor(
                 displaySetting = runCatching {
                     JsonInstant.decodeFromString<DisplaySetting>(preferences[DISPLAY_SETTING] ?: "{}")
                 }.getOrElse {
-                    Log.w(TAG, "Failed to decode displaySetting, using default", it)
+                    logSettingsFieldDecodeFailure("displaySetting", it)
                     DisplaySetting()
                 },
                 networkSetting = runCatching {
                     JsonInstant.decodeFromString<NetworkSetting>(preferences[NETWORK_SETTING] ?: "{}")
                 }.getOrElse {
-                    Log.w(TAG, "Failed to decode networkSetting, using default", it)
+                    logSettingsFieldDecodeFailure("networkSetting", it)
                     NetworkSetting()
                 },
                 searchServices = preferences[SEARCH_SERVICES]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<SearchServiceOptions>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode searchServices, using default", it)
+                        logSettingsFieldDecodeFailure("searchServices", it)
                         listOf(SearchServiceOptions.DEFAULT)
                     }
                 } ?: listOf(SearchServiceOptions.DEFAULT),
                 searchCommonOptions = preferences[SEARCH_COMMON]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<SearchCommonOptions>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode searchCommonOptions, using default", it)
+                        logSettingsFieldDecodeFailure("searchCommonOptions", it)
                         SearchCommonOptions()
                     }
                 } ?: SearchCommonOptions(),
@@ -945,7 +962,7 @@ class SettingsStore internal constructor(
                 enableWebFetchTools = preferences[ENABLE_WEB_FETCH_TOOLS] != false,
                 mcpServers = preferences[MCP_SERVERS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<McpServerConfig>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode mcpServers, using default", it)
+                        logSettingsFieldDecodeFailure("mcpServers", it)
                         emptyList()
                     }
                 } ?: emptyList(),
@@ -953,25 +970,25 @@ class SettingsStore internal constructor(
                 // whole migration for an existing install that predates this field.
                 subAgents = preferences[SUB_AGENTS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<SubAgentProfile>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode subAgents, using default", it)
+                        logSettingsFieldDecodeFailure("subAgents", it)
                         emptyList()
                     }
                 } ?: emptyList(),
                 webDavConfig = preferences[WEBDAV_CONFIG]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<WebDavConfig>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode webDavConfig, using default", it)
+                        logSettingsFieldDecodeFailure("webDavConfig", it)
                         WebDavConfig()
                     }
                 } ?: WebDavConfig(),
                 s3Config = preferences[S3_CONFIG]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<S3Config>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode s3Config, using default", it)
+                        logSettingsFieldDecodeFailure("s3Config", it)
                         S3Config()
                     }
                 } ?: S3Config(),
                 ttsProviders = preferences[TTS_PROVIDERS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<TTSProviderSetting>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode ttsProviders, using default", it)
+                        logSettingsFieldDecodeFailure("ttsProviders", it)
                         emptyList()
                     }
                 } ?: emptyList(),
@@ -980,26 +997,26 @@ class SettingsStore internal constructor(
                 defaultTTSPlaybackSpeed = preferences[DEFAULT_TTS_PLAYBACK_SPEED]?.coerceIn(0.5f, 2.0f) ?: 1.0f,
                 asrProviders = preferences[ASR_PROVIDERS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<ASRProviderSetting>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode asrProviders, using default", it)
+                        logSettingsFieldDecodeFailure("asrProviders", it)
                         emptyList()
                     }
                 } ?: emptyList(),
                 selectedASRProviderId = preferences[SELECTED_ASR_PROVIDER]?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                 modeInjections = preferences[MODE_INJECTIONS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<PromptInjection.ModeInjection>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode modeInjections, using default", it)
+                        logSettingsFieldDecodeFailure("modeInjections", it)
                         emptyList()
                     }
                 } ?: emptyList(),
                 lorebooks = preferences[LOREBOOKS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<Lorebook>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode lorebooks, using default", it)
+                        logSettingsFieldDecodeFailure("lorebooks", it)
                         emptyList()
                     }
                 } ?: emptyList(),
                 quickMessages = preferences[QUICK_MESSAGES]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<QuickMessage>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode quickMessages, using default", it)
+                        logSettingsFieldDecodeFailure("quickMessages", it)
                         emptyList()
                     }
                 } ?: emptyList(),
@@ -1013,7 +1030,7 @@ class SettingsStore internal constructor(
                 scheduledJobWakeOnLockScreen = preferences[SCHEDULED_JOB_WAKE_ON_LOCK_SCREEN] == true,
                 backupReminderConfig = preferences[BACKUP_REMINDER_CONFIG]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<BackupReminderConfig>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode backupReminderConfig, using default", it)
+                        logSettingsFieldDecodeFailure("backupReminderConfig", it)
                         BackupReminderConfig()
                     }
                 } ?: BackupReminderConfig(),
@@ -1023,7 +1040,7 @@ class SettingsStore internal constructor(
                     runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }
                         .onFailure { error ->
                             runCatching {
-                                Log.w(TAG, "Failed to decode initialExposedTools, using default", error)
+                                logSettingsFieldDecodeFailure("initialExposedTools", error)
                             }
                         }
                         .getOrNull()
@@ -1297,7 +1314,7 @@ class SettingsStore internal constructor(
                     .distinctUntilChanged()
                     .catch { exception ->
                         if (exception is CancellationException) throw exception
-                        runCatching { Log.w(TAG, "Failed to inspect stored settings fields", exception) }
+                        runCatching { RecoveryErrors.logWarning(TAG, "inspect_stored_fields", exception) }
                         emit(emptyList<Pair<String, Int>>())
                     },
             )
@@ -1315,31 +1332,43 @@ class SettingsStore internal constructor(
         transformLock.withLock {
             AppStartupGate.awaitReady()
             val store = dataStore ?: error("Settings DataStore is unavailable")
-            val backupDir = preserveSettingsFileBeforeReset()
+            val backupRef = AtomicReference<File?>(null)
             try {
+                currentCoroutineContext().ensureActive()
+                preserveSettingsFileBeforeReset { backupDir ->
+                    // Register inside the non-cancellable block before it returns: if the caller's
+                    // job is cancelled at the withContext return boundary (prompt cancellation), the
+                    // result is discarded, so only this reference lets us remove the new backup.
+                    backupRef.set(backupDir)
+                }
                 store.edit { preferences ->
                     preferences.remove(key)
                 }
             } catch (t: Throwable) {
-                // A failed/cancelled edit must not leave an orphan pre-reset backup behind.
-                if (backupDir != null) {
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        RecoveryFileOps.deleteRecursivelyNoFollow(backupDir)
+                // A failed/cancelled preserve or edit must not leave an orphan pre-reset backup.
+                backupRef.getAndSet(null)?.let { backupDir ->
+                    withContext(NonCancellable) {
+                        withContext(Dispatchers.IO) {
+                            RecoveryFileOps.deleteRecursivelyNoFollow(backupDir)
+                        }
                     }
                 }
                 throw t
             }
-        }
-        withContext(Dispatchers.IO) {
-            val root = corruptedSettingsDir ?: settingsFile?.parentFile?.let { File(it, "settings-recovery") }
-            if (root != null) SettingsStore.pruneRecoveryBackups(root)
-        }
-        if (settingsCollectorJob?.isActive != true) {
-            startSettingsCollectorIfNeeded()
+            // The edit succeeded; finish pruning/collector restart even across a cancellation edge.
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) {
+                    val root = corruptedSettingsDir ?: settingsFile?.parentFile?.let { File(it, "settings-recovery") }
+                    if (root != null) SettingsStore.pruneRecoveryBackups(root)
+                }
+                if (settingsCollectorJob?.isActive != true) {
+                    startSettingsCollectorIfNeeded()
+                }
+            }
         }
     }
 
-    private suspend fun preserveSettingsFileBeforeReset(): File? {
+    private suspend fun preserveSettingsFileBeforeReset(onBackupCreated: (File) -> Unit): File? {
         val file = settingsFile ?: return null
         if (!RecoveryFileOps.isRegularFileNoFollow(file)) return null
         val root = corruptedSettingsDir ?: File(file.parentFile, "settings-recovery")
@@ -1370,6 +1399,8 @@ class SettingsStore internal constructor(
                     RecoveryFileOps.deleteRecursivelyNoFollow(temp)
                     throw t
                 }
+                onBackupCreated(backupDir)
+                beforeResetPreserveReturnHook?.invoke()
                 backupDir
             } catch (t: Throwable) {
                 RecoveryFileOps.deleteRecursivelyNoFollow(backupDir)
@@ -1647,7 +1678,7 @@ class SettingsStore internal constructor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            runCatching { Log.w(TAG, "Post-recovery bot bootstrap failed", t) }
+            runCatching { RecoveryErrors.logWarning(TAG, "post_recovery_bootstrap", t) }
         }
     }
 

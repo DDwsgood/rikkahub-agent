@@ -633,12 +633,7 @@ class SafeModeActivity : ComponentActivity() {
 }
 
 private fun recoveryReasonText(context: Context, t: Throwable): String =
-    when (RecoveryErrors.publicReason(t)) {
-        "import_open_failed" -> context.getString(R.string.safe_mode_import_open_failed)
-        "import_file_too_large" -> context.getString(R.string.safe_mode_import_too_large)
-        "import_insufficient_space" -> context.getString(R.string.safe_mode_import_no_space)
-        else -> RecoveryErrors.publicReason(t)
-    }
+    RecoveryErrors.localizedReason(context, t)
 
 private fun storedFieldLabel(context: Context, key: String): String = when (key) {
     SettingsStore.LOREBOOKS.name -> context.getString(R.string.prompt_page_lorebook_tab)
@@ -662,5 +657,53 @@ private fun storedFieldLabel(context: Context, key: String): String = when (key)
     SettingsStore.CUSTOM_THEMES.name -> context.getString(R.string.safe_mode_field_custom_themes)
     SettingsStore.ENABLED_CAPABILITY_PACKS.name ->
         context.getString(R.string.safe_mode_field_enabled_capability_packs)
+    SettingsStore.THEME_ID.name -> context.getString(R.string.safe_mode_field_theme_id)
+    SettingsStore.DISPLAY_SETTING.name -> context.getString(R.string.safe_mode_field_display_setting)
+    SettingsStore.NETWORK_SETTING.name -> context.getString(R.string.safe_mode_field_network_setting)
+    SettingsStore.FAVORITE_MODELS.name -> context.getString(R.string.safe_mode_field_favorite_models)
+    SettingsStore.SELECT_MODEL.name -> context.getString(R.string.safe_mode_field_chat_model)
+    SettingsStore.FAST_MODEL.name -> context.getString(R.string.safe_mode_field_fast_model)
+    SettingsStore.DEEP_MODEL.name -> context.getString(R.string.safe_mode_field_deep_model)
+    SettingsStore.FAST_MODEL_REASONING_LEVEL.name ->
+        context.getString(R.string.safe_mode_field_fast_model_reasoning_level)
+    SettingsStore.DEEP_MODEL_REASONING_LEVEL.name ->
+        context.getString(R.string.safe_mode_field_deep_model_reasoning_level)
+    SettingsStore.DEFAULT_CHAT_REASONING.name ->
+        context.getString(R.string.safe_mode_field_default_chat_reasoning)
+    SettingsStore.MODEL_REASONING_LEVELS.name ->
+        context.getString(R.string.safe_mode_field_model_reasoning_levels)
+    SettingsStore.RECENT_CHAT_MODELS.name -> context.getString(R.string.safe_mode_field_recent_chat_models)
+    SettingsStore.TRANSLATE_MODEL.name -> context.getString(R.string.safe_mode_field_translate_model)
+    SettingsStore.SUGGESTION_MODEL.name -> context.getString(R.string.safe_mode_field_suggestion_model)
+    SettingsStore.LEGACY_APPROVAL_DECISION_MODEL.name ->
+        context.getString(R.string.safe_mode_field_approval_decision_model)
+    SettingsStore.IMAGE_GENERATION_MODEL.name ->
+        context.getString(R.string.safe_mode_field_image_generation_model)
+    SettingsStore.OCR_MODEL.name -> context.getString(R.string.safe_mode_field_ocr_model)
+    SettingsStore.COMPRESS_MODEL.name -> context.getString(R.string.safe_mode_field_compress_model)
+    SettingsStore.AUTO_COMPACTION_THRESHOLD_MODE.name ->
+        context.getString(R.string.safe_mode_field_auto_compaction_threshold_mode)
+    SettingsStore.DELETED_BUILTIN_PROVIDER_IDS.name ->
+        context.getString(R.string.safe_mode_field_deleted_builtin_provider_ids)
+    SettingsStore.DELETED_BUNDLED_SKILLS.name ->
+        context.getString(R.string.safe_mode_field_deleted_bundled_skills)
+    SettingsStore.AUTO_ENABLED_DEFAULT_SKILLS.name ->
+        context.getString(R.string.safe_mode_field_auto_enabled_default_skills)
+    SettingsStore.SELECT_ASSISTANT.name -> context.getString(R.string.safe_mode_field_select_assistant)
+    SettingsStore.ASSISTANT_TAGS.name -> context.getString(R.string.safe_mode_field_assistant_tags)
+    SettingsStore.SEARCH_COMMON.name -> context.getString(R.string.safe_mode_field_search_common)
+    SettingsStore.WEBDAV_CONFIG.name -> context.getString(R.string.safe_mode_field_webdav_config)
+    SettingsStore.S3_CONFIG.name -> context.getString(R.string.safe_mode_field_s3_config)
+    SettingsStore.SELECTED_TTS_PROVIDER.name ->
+        context.getString(R.string.safe_mode_field_selected_tts_provider)
+    SettingsStore.SELECTED_ASR_PROVIDER.name ->
+        context.getString(R.string.safe_mode_field_selected_asr_provider)
+    SettingsStore.WEB_SERVER_ACCESS_PASSWORD.name ->
+        context.getString(R.string.safe_mode_field_web_server_access_password)
+    SettingsStore.AI_LOG_LEVEL.name -> context.getString(R.string.safe_mode_field_ai_log_level)
+    SettingsStore.BACKUP_REMINDER_CONFIG.name ->
+        context.getString(R.string.safe_mode_field_backup_reminder_config)
+    SettingsStore.INITIAL_EXPOSED_TOOLS.name ->
+        context.getString(R.string.safe_mode_field_initial_exposed_tools)
     else -> key
 }

@@ -75,7 +75,7 @@ fun SettingsLoadFailureScreen(
                 RecoveryErrors.logFailure("SettingsLoadFailureScreen", "export_settings", t)
                 errorMessage = context.getString(
                     R.string.safe_mode_settings_export_failed,
-                    RecoveryErrors.publicReason(t),
+                    RecoveryErrors.localizedReason(context, t),
                 )
             } finally {
                 exporting = false
@@ -143,7 +143,7 @@ fun SettingsLoadFailureScreen(
                             }
                             result.onFailure { t ->
                                 RecoveryErrors.logFailure("SettingsLoadFailureScreen", "recover_settings", t)
-                                errorMessage = RecoveryErrors.publicReason(t)
+                                errorMessage = RecoveryErrors.localizedReason(context, t)
                             }
                             working = false
                         }

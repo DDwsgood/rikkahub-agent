@@ -5,19 +5,24 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
@@ -87,31 +92,34 @@ class SettingsOversizedFieldsTest {
     private fun manualScope(): CoroutineScope =
         CoroutineScope(SupervisorJob() + ManualExecutor().asCoroutineDispatcher())
 
+    private fun repoFile(path: String): File {
+        val candidates = listOf(File(path), File("app/$path"))
+        return candidates.firstOrNull { it.isFile }
+            ?: error("could not find $path, tried $candidates")
+    }
+
     @Test
     fun `oversized fields allow-list exactly matches every stringPreferencesKey`() {
         assertEquals(5_000_000, SettingsStore.LARGE_SETTINGS_FIELD_MIN_CHARS)
         val names = SettingsStore.STORED_SETTINGS_FIELDS.map { it.name }
         assertEquals("allow-list must not contain duplicate keys", names.size, names.toSet().size)
-        // Explicit full set of every stringPreferencesKey in PreferencesStore. A future new
-        // string key must be added here (and to STORED_SETTINGS_FIELDS) or this test fails.
-        val allStringKeys = setOf(
-            "theme_id", "custom_themes", "display_setting", "network_setting", "favorite_models",
-            "chat_model", "fast_model", "deep_model", "fast_model_reasoning_level",
-            "deep_model_reasoning_level", "default_chat_reasoning", "model_reasoning_levels",
-            "recent_chat_models", "translate_model", "suggestion_model",
-            "approval_decision_model", "image_generation_model", "title_prompt",
-            "translation_prompt", "suggestion_prompt", "ocr_model", "ocr_prompt",
-            "compress_model", "compress_prompt", "context_archive",
-            "auto_compaction_threshold_mode", "providers", "deleted_builtin_provider_ids",
-            "deleted_bundled_skills", "auto_enabled_default_skills", "select_assistant",
-            "assistants", "assistant_tags", "search_services", "search_common", "mcp_servers",
-            "sub_agents", "webdav_config", "s3_config", "tts_providers",
-            "selected_tts_provider", "asr_providers", "selected_asr_provider",
-            "web_server_access_password", "ai_log_level", "mode_injections", "lorebooks",
-            "quick_messages", "backup_reminder_config", "initial_exposed_tools", "bot_name",
-            "bot_soul_prompt", "enabled_capability_packs",
+        // Scan the real PreferencesStore source so any future new stringPreferencesKey fails
+        // unless it is also added to STORED_SETTINGS_FIELDS.
+        val source = repoFile(
+            "src/main/java/me/rerere/rikkahub/data/datastore/PreferencesStore.kt"
+        ).readText()
+        val occurrences = Regex("""stringPreferencesKey\("([^"]+)"\)""")
+            .findAll(source)
+            .map { it.groupValues[1] }
+            .toList()
+        assertTrue("source scan must find stringPreferencesKey definitions", occurrences.isNotEmpty())
+        assertTrue("source scan must include providers", "providers" in occurrences)
+        assertEquals(
+            "PreferencesStore must not define duplicate stringPreferencesKey names",
+            occurrences.size,
+            occurrences.toSet().size,
         )
-        assertEquals(53, allStringKeys.size)
+        val allStringKeys = occurrences.toSet()
         assertEquals(
             "STORED_SETTINGS_FIELDS must cover every stringPreferencesKey",
             allStringKeys,
@@ -471,6 +479,152 @@ class SettingsOversizedFieldsTest {
         } finally {
             dataStoreScope.cancelAndAwait()
             storeScope.cancelAndAwait()
+        }
+    }
+
+    @Test
+    fun `resetStoredField cancelled at preserve return boundary removes new backup`() = runBlocking {
+        val root = temp.newFolder("reset-cancel-boundary")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        seedOversizedSettings(file, recovery, "Before")
+        val before = file.readBytes()
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+        try {
+            val jobDeferred = CompletableDeferred<Job>()
+            store.beforeResetPreserveReturnHook = {
+                jobDeferred.await().cancel()
+            }
+            val errorDeferred = CompletableDeferred<Throwable?>()
+            val job = storeScope.launch {
+                val error = runCatching {
+                    store.resetStoredField(SettingsStore.LOREBOOKS.name)
+                }.exceptionOrNull()
+                errorDeferred.complete(error)
+            }
+            jobDeferred.complete(job)
+            job.join()
+            val error = errorDeferred.await()
+            assertTrue("expected CancellationException, got $error", error is CancellationException)
+            assertArrayEquals("cancelled reset must leave raw settings unchanged", before, file.readBytes())
+            val orphanDirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
+            assertTrue("cancelled reset must delete its new pre-reset backup: $orphanDirs", orphanDirs.isEmpty())
+        } finally {
+            store.beforeResetPreserveReturnHook = null
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
+        }
+    }
+
+    @Test
+    fun `resetStoredField cancelled before preserve creates no backup`() = runBlocking {
+        val root = temp.newFolder("reset-cancel-before")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        seedOversizedSettings(file, recovery, "Before")
+        val before = file.readBytes()
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        AppStartupGate.resetForTest()
+        try {
+            AppStartupGate.armStartup()
+            AppStartupGate.preparePendingRestore()
+            val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+            val errorDeferred = CompletableDeferred<Throwable?>()
+            val job = storeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                val error = runCatching {
+                    store.resetStoredField(SettingsStore.LOREBOOKS.name)
+                }.exceptionOrNull()
+                errorDeferred.complete(error)
+            }
+            // The coroutine is suspended on AppStartupGate.awaitReady() before preservation.
+            job.cancel()
+            job.join()
+            val error = errorDeferred.await()
+            assertTrue("expected CancellationException, got $error", error is CancellationException)
+            assertArrayEquals("cancelled reset must leave raw settings unchanged", before, file.readBytes())
+            val orphanDirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
+            assertTrue("pre-cancelled reset must not create a backup: $orphanDirs", orphanDirs.isEmpty())
+        } finally {
+            runCatching { AppStartupGate.markReady() }
+            AppStartupGate.resetForTest()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
+        }
+    }
+
+    @Test
+    fun `largeStoredFieldsFlow emits empty when startup gate fails`() = runBlocking {
+        val root = temp.newFolder("gate-fail")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        AppStartupGate.resetForTest()
+        try {
+            AppStartupGate.armStartup()
+            AppStartupGate.preparePendingRestore()
+            val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+            AppStartupGate.failStartup(IOException("restore failed"))
+            val fields = withTimeout(5_000L) { store.largeStoredFieldsFlow(minChars = 1).first() }
+            assertTrue("gate failure must emit empty fields: $fields", fields.isEmpty())
+        } finally {
+            AppStartupGate.resetForTest()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
+        }
+    }
+
+    @Test
+    fun `largeStoredFieldsFlow cancellation propagates instead of emitting empty`() = runBlocking {
+        val root = temp.newFolder("gate-cancel")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        AppStartupGate.resetForTest()
+        try {
+            AppStartupGate.armStartup()
+            AppStartupGate.preparePendingRestore()
+            val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+            val emissions = mutableListOf<List<Pair<String, Int>>>()
+            val job = async(start = CoroutineStart.UNDISPATCHED) {
+                store.largeStoredFieldsFlow(minChars = 1).collect { emissions += it }
+            }
+            assertFalse("flow must be suspended on the startup gate", job.isCompleted)
+            job.cancel()
+            val error = runCatching { job.await() }.exceptionOrNull()
+            assertTrue("expected CancellationException, got $error", error is CancellationException)
+            assertTrue("cancelled flow must not emit empty fallback: $emissions", emissions.isEmpty())
+        } finally {
+            withContext(NonCancellable) { runCatching { AppStartupGate.markReady() } }
+            AppStartupGate.resetForTest()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
+        }
+    }
+
+    @Test
+    fun `largeStoredFieldsFlow propagates cancellation from datastore stream`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val cancellingStore = newStore(
+            object : DataStore<Preferences> {
+                override val data: Flow<Preferences> = flow { throw CancellationException("stopped") }
+                override suspend fun updateData(
+                    transform: suspend (t: Preferences) -> Preferences,
+                ): Preferences = throw IOException("unused")
+            },
+            scope,
+        )
+        try {
+            val error = runCatching {
+                withTimeout(5_000L) { cancellingStore.largeStoredFieldsFlow(minChars = 1).first() }
+            }.exceptionOrNull()
+            assertTrue("expected CancellationException, got $error", error is CancellationException)
+        } finally {
+            scope.cancelAndAwait()
         }
     }
 

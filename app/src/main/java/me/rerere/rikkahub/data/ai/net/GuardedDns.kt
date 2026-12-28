@@ -1,10 +1,16 @@
 package me.rerere.rikkahub.data.ai.net
 
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
@@ -261,41 +267,76 @@ internal fun hostIsBlockedLiteral(host: String, allowLoopback: Boolean = false):
 }
 
 /**
- * Wrap [this] client so tool-driven requests cannot reach a private target by either name or
+ * Dedicated connection pool for egress-guarded clients. Never shared with the user's main
+ * OkHttpClient: pooled connections are keyed by Address (including the Dns instance), and
+ * isolating the pool makes that boundary explicit even if a caller wraps a private-LAN
+ * endpoint client or a custom proxy configuration. This also prevents reusing a connection
+ * established without DNS validation (e.g. a user LAN endpoint) for an untrusted image URL.
+ */
+private val guardedConnectionPool = ConnectionPool()
+
+private class EgressSchemeTag(val originHttps: Boolean)
+
+private object NoProxySelector : ProxySelector() {
+    override fun select(uri: URI?): List<Proxy> = listOf(Proxy.NO_PROXY)
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+}
+
+/**
+ * Wrap [this] client so untrusted requests cannot reach a private target by either name or
  * literal. The [GuardedDns] wrapper covers hostname resolution on every hop; the network
- * interceptor covers literal-IP hosts, which OkHttp routes without consulting [Dns]. A
- * caller-side [hostIsBlockedLiteral] pre-check on the initial URL makes that case
- * deterministic, while this interceptor still guards literal-IP redirect hops.
+ * interceptor covers literal-IP hosts, which OkHttp routes without consulting [Dns], and
+ * blocks HTTPS->HTTP redirect downgrade. A caller-side [hostIsBlockedLiteral] pre-check on the
+ * initial URL makes that case deterministic, while this interceptor still guards redirect hops.
  *
  * Also sets a 30 s [OkHttpClient.Builder.callTimeout] bounding the entire call, including
  * trickling reads: a coroutine `withTimeoutOrNull` around a blocking `execute()` has no
  * suspension point to interrupt, so it cannot enforce a caller-side timeout on its own.
+ * [useProxy] can be disabled for untrusted media so the target host cannot be resolved by a
+ * user HTTP proxy outside [GuardedDns].
  */
 internal fun OkHttpClient.withEgressGuard(
     allowPrivate: Boolean = false,
     allowLoopback: Boolean = false,
     dns: Dns = Dns.SYSTEM,
-): OkHttpClient =
-    newBuilder()
+    useProxy: Boolean = true,
+): OkHttpClient {
+    val builder = newBuilder()
         .dns(GuardedDns(dns, allowPrivate, allowLoopback))
+        .connectionPool(guardedConnectionPool)
         .callTimeout(30, TimeUnit.SECONDS)
-        // Application interceptor rejects a literal-IP first hop before any socket is dialed;
-        // the network interceptor repeats the check on every redirect hop.
+    if (!useProxy) {
+        builder.proxy(Proxy.NO_PROXY)
+        builder.proxySelector(NoProxySelector)
+    }
+    return builder
+        // Application interceptor rejects a literal-IP first hop before any socket is dialed,
+        // tags the original scheme, and the network interceptor repeats validation on every
+        // redirect hop.
         .addInterceptor { chain ->
-            val host = chain.request().url.host
+            val request = chain.request()
+            val host = request.url.host
             if (!allowPrivate && hostIsBlockedLiteral(host, allowLoopback)) {
                 throw UnknownHostException("blocked_private_address: $host")
             }
-            chain.proceed(chain.request())
+            val tagged = request.newBuilder()
+                .tag(EgressSchemeTag::class.java, EgressSchemeTag(request.url.isHttps))
+                .build()
+            chain.proceed(tagged)
         }
         .addNetworkInterceptor { chain ->
-            val host = chain.request().url.host
+            val request = chain.request()
+            val host = request.url.host
             if (!allowPrivate && hostIsBlockedLiteral(host, allowLoopback)) {
                 throw UnknownHostException("blocked_private_address: $host")
             }
-            chain.proceed(chain.request())
+            if (request.tag(EgressSchemeTag::class.java)?.originHttps == true && !request.url.isHttps) {
+                throw IOException("blocked_protocol_downgrade: ${request.url}")
+            }
+            chain.proceed(request)
         }
         .build()
+}
 
 /**
  * Guard an MCP HTTP client without imposing the 30 s egress call timeout (SSE/streamable

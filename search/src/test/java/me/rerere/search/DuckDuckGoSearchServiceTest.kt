@@ -1,6 +1,15 @@
 package me.rerere.search
 
+import java.net.ServerSocket
+import kotlin.concurrent.thread
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.search.extract.ExtractMode
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -60,5 +69,46 @@ class DuckDuckGoSearchServiceTest {
         assertNotNull(
             DuckDuckGoSearchService.scrapingParameters(SearchServiceOptions.DuckDuckGoOptions()),
         )
+    }
+
+    @Test
+    fun `search transport uses cancellable okhttp and classifies response`() = runBlocking {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(sampleHtml.toResponseBody("text/html".toMediaType()))
+                .build()
+        }.build()
+        val outcome = executeDuckDuckGoSearch(client, "https://example.test/html/?q=test", "en-US,en", 10)
+        val results = outcome as DdgOutcome.Results
+        assertEquals(2, results.items.size)
+        assertEquals("First Result", results.items.first().title)
+    }
+
+    @Test
+    fun `search transport is cancelled promptly while reading a stalled response`() {
+        runBlocking {
+        val server = ServerSocket(0)
+        thread(isDaemon = true) {
+            runCatching {
+                server.accept().use {
+                    Thread.sleep(5_000)
+                }
+            }
+        }
+        val client = OkHttpClient.Builder().readTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
+        val url = "http://127.0.0.1:${server.localPort}/stall"
+        val started = System.nanoTime()
+        val outcome = withTimeoutOrNull(250) {
+            executeDuckDuckGoSearch(client, url, "en-US,en", 10)
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(null, outcome)
+        assertTrue("cancellation took ${elapsedMs}ms", elapsedMs < 2_000)
+        runCatching { server.close() }
+        }
     }
 }

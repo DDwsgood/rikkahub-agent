@@ -19,6 +19,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import coil3.compose.rememberAsyncImagePainter
+import coil3.request.ImageRequest
 import com.dokar.sonner.ToastType
 import com.jvziyaoyao.scale.image.pager.ImagePager
 import com.jvziyaoyao.scale.zoomable.pager.rememberZoomablePagerState
@@ -26,6 +27,7 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Download01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.net.guardUntrustedImage
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.context.LocalToaster
 import org.koin.compose.koinInject
@@ -34,6 +36,7 @@ import org.koin.compose.koinInject
 fun ImagePreviewDialog(
     images: List<String>,
     initialPage: Int = 0,
+    guarded: Boolean = false,
     onDismissRequest: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -53,7 +56,15 @@ fun ImagePreviewDialog(
                 modifier = Modifier.fillMaxSize(),
                 pagerState = state,
                 imageLoader = { index ->
-                    val painter = rememberAsyncImagePainter(images[index])
+                    val model = if (guarded) {
+                        ImageRequest.Builder(context)
+                            .data(images[index])
+                            .guardUntrustedImage(images[index])
+                            .build()
+                    } else {
+                        images[index]
+                    }
+                    val painter = rememberAsyncImagePainter(model)
                     return@ImagePager Pair(painter, painter.intrinsicSize)
                 },
             )

@@ -1,7 +1,9 @@
 package me.rerere.search
 
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -17,11 +19,13 @@ import me.rerere.search.net.SearchCircuitBreaker
 import me.rerere.search.net.hostIsBlockedLiteral
 import me.rerere.search.net.withEgressGuard
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * Thrown for a keyless-search failure that the model should treat as retryable: the engine's
@@ -107,6 +111,50 @@ private fun blocked(reason: String): SearchRateLimitedException =
             "This usually clears in a few seconds; wait before retrying and avoid rapid repeated searches."
     )
 
+private const val DDG_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private const val DDG_BODY_CAP = 512 * 1024
+
+private fun duckDuckGoRequest(url: String, acceptLanguage: String): Request = Request.Builder()
+    .url(url)
+    .header("User-Agent", DDG_USER_AGENT)
+    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
+    .header("Accept-Language", acceptLanguage)
+    .header("Accept-Charset", "utf-8")
+    .header("Sec-Fetch-Dest", "document")
+    .header("Sec-Fetch-Mode", "navigate")
+    .header("Sec-Fetch-Site", "none")
+    .header("Sec-Fetch-User", "?1")
+    .header("Upgrade-Insecure-Requests", "1")
+    .header("Referer", "https://duckduckgo.com/")
+    .get()
+    .build()
+
+private suspend fun fetchDdgPage(client: OkHttpClient, request: Request): Pair<Int, String> =
+    withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            val result = runCatching {
+                call.execute().use { response ->
+                    response.code to boundedBody(response, DDG_BODY_CAP)
+                }
+            }
+            continuation.resumeWith(result)
+        }
+    }
+
+/** Cooperative OkHttp transport used by the built-in search; cancellable through body read. */
+internal suspend fun executeDuckDuckGoSearch(
+    client: OkHttpClient,
+    url: String,
+    acceptLanguage: String,
+    resultSize: Int,
+): DdgOutcome {
+    val (status, html) = fetchDdgPage(client, duckDuckGoRequest(url, acceptLanguage))
+    return classifyDdgResponse(status, html, resultSize)
+}
+
 object DuckDuckGoSearchService : SearchService<SearchServiceOptions.DuckDuckGoOptions> {
 
     override val name: String = "Built-in"
@@ -162,55 +210,37 @@ object DuckDuckGoSearchService : SearchService<SearchServiceOptions.DuckDuckGoOp
         val url = ENDPOINT + URLEncoder.encode(query, "UTF-8")
         val locale = Locale.getDefault()
         val acceptLanguage = "${locale.language}-${locale.country},${locale.language}"
+        val guarded = httpClient.withEgressGuard().newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
 
-        runCatching {
-            val resp = Jsoup.connect(url)
-                .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
-                )
-                .header("Accept-Language", acceptLanguage)
-                .header("Accept-Encoding", "gzip, deflate, sdch")
-                .header("Accept-Charset", "utf-8")
-                .header("Connection", "keep-alive")
-                .header("Sec-Fetch-Dest", "document")
-                .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-Site", "none")
-                .header("Sec-Fetch-User", "?1")
-                .header("Upgrade-Insecure-Requests", "1")
-                .referrer("https://duckduckgo.com/")
-                .ignoreHttpErrors(true) // otherwise jsoup throws on 403/429 and we can't read the body to classify it
-                .timeout(12_000)
-                .execute()
+        val outcome = try {
+            executeDuckDuckGoSearch(guarded, url, acceptLanguage, commonOptions.resultSize)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            breaker.recordFailure()
+            return@withContext Result.failure(e)
+        }
 
-            classifyDdgResponse(resp.statusCode(), resp.body(), commonOptions.resultSize)
-        }.fold(
-            onSuccess = { outcome ->
-                when (outcome) {
-                    is DdgOutcome.Results -> {
-                        breaker.recordSuccess()
-                        Result.success(SearchResult(items = outcome.items))
-                    }
+        when (outcome) {
+            is DdgOutcome.Results -> {
+                breaker.recordSuccess()
+                Result.success(SearchResult(items = outcome.items))
+            }
 
-                    DdgOutcome.Empty -> {
-                        // A genuine empty SERP is a valid answer, not a failure: we reached DDG
-                        // and it answered, so it does not invite a retry storm.
-                        breaker.recordSuccess()
-                        Result.success(SearchResult(items = emptyList()))
-                    }
+            DdgOutcome.Empty -> {
+                // A genuine empty SERP is a valid answer, not a failure: we reached DDG
+                // and it answered, so it does not invite a retry storm.
+                breaker.recordSuccess()
+                Result.success(SearchResult(items = emptyList()))
+            }
 
-                    is DdgOutcome.Blocked -> {
-                        breaker.recordFailure()
-                        Result.failure(blocked(outcome.reason))
-                    }
-                }
-            },
-            onFailure = { e ->
+            is DdgOutcome.Blocked -> {
                 breaker.recordFailure()
-                Result.failure(e)
-            },
-        )
+                Result.failure(blocked(outcome.reason))
+            }
+        }
     }
 
     override suspend fun scrape(

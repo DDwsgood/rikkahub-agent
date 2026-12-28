@@ -33,6 +33,28 @@ class DoubaoSearchServiceTest {
         assertEquals("Global result", response.items.single().title)
         assertEquals("First paragraph\nSecond paragraph", response.items.single().text)
         assertEquals(listOf("https://example.com/image.jpg"), response.images)
+        assertEquals("https://example.com/image.jpg", response.items.single().image)
+    }
+
+    @Test
+    fun parseGlobalResponseKeepsMissingImageNull() {
+        val response = DoubaoSearchService.parseResponse(
+            DoubaoSearchMode.GLOBAL,
+            """
+            {
+              "Result": {
+                "Documents": [
+                  {"Url": "https://example.com/a", "Title": "A", "Snippet": [{"Type": "text", "Text": "no image"}]},
+                  {"Url": "https://example.com/b", "Title": "B", "Snippet": [{"Type": "image", "Image": {"ImageUrl": "https://example.com/b.jpg"}}]}
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        assertEquals(2, response.items.size)
+        assertEquals(null, response.items[0].image)
+        assertEquals("https://example.com/b.jpg", response.items[1].image)
+        assertEquals(listOf("https://example.com/b.jpg"), response.images)
     }
 
     @Test

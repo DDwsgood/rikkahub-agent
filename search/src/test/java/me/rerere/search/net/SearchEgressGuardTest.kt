@@ -79,4 +79,12 @@ class SearchEgressGuardTest {
         assertFalse(hostIsBlockedLiteral(""))
         assertFalse(hostIsBlockedLiteral("  "))
     }
+
+    @Test
+    fun `hostIsBlockedLiteral rejects legacy numeric private forms`() {
+        listOf("127.1", "2130706433", "0x7f000001", "0177.0.0.1", "10.1").forEach { host ->
+            assertTrue("$host should be blocked", hostIsBlockedLiteral(host))
+        }
+        assertFalse(hostIsBlockedLiteral("134744072"))
+    }
 }

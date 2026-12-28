@@ -64,7 +64,6 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.DEFAULT_CODEX_PROVIDER_ID
 import me.rerere.rikkahub.data.datastore.DEFAULT_GEMINI_OAUTH_PROVIDER_ID
-import me.rerere.rikkahub.data.ai.net.withEgressGuard
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
 import me.rerere.rikkahub.data.event.AppEvent
@@ -153,10 +152,11 @@ class RouteActivity : ComponentActivity() {
     }
 
     private val okHttpClient by inject<OkHttpClient>()
-    // Direct image URLs (legacy Markdown/HTML/RikkaUI <image src>) stream through Coil. Guard the
-    // fetcher against private/literal targets and redirect hops while keeping long image timeouts.
+    // Default Coil fetcher for user-configured images (avatars/backgrounds): use the shared
+    // application client so explicitly configured LAN/loopback URLs keep working. Model-facing
+    // image requests attach GuardedImageNetwork's isolated egress-guarded fetcher per request.
     private val imageHttpClient: OkHttpClient by lazy {
-        okHttpClient.withEgressGuard().newBuilder()
+        okHttpClient.newBuilder()
             .callTimeout(2, java.util.concurrent.TimeUnit.MINUTES)
             .build()
     }

@@ -103,6 +103,41 @@ class MediaCandidateTest {
     }
 
     @Test
+    fun `legacy qualifier parsing never truncates lowercase titles internal qualifiers or digit titles`() {
+        for (raw in listOf("eiffel tower", "empire state building", "the rose",
+            "中国 电影 博物馆", "北京 电影 学院", "上海 摄影 博物馆")) {
+            val q = MediaQuery(raw).qualified()
+            assertEquals(raw, "auto", q.kind)
+            assertEquals(raw, "", q.canonical)
+            assertEquals(raw, "", q.context)
+            assertEquals(raw, raw, q.subject)
+        }
+        val art = MediaQuery("北京 798 艺术区 地标").qualified()
+        assertEquals("landmark", art.kind)
+        assertEquals("北京 798 艺术区", art.subject)
+        assertEquals("地标", art.context)
+
+        val memorial = MediaQuery("纽约 9/11 纪念馆 地标").qualified()
+        assertEquals("landmark", memorial.kind)
+        assertEquals("纽约 9/11 纪念馆", memorial.subject)
+
+        val explicitEnglish = MediaQuery("Eiffel Tower landmark").qualified()
+        assertEquals("landmark", explicitEnglish.kind)
+        assertEquals("Eiffel Tower", explicitEnglish.subject)
+        assertEquals("landmark", explicitEnglish.context)
+    }
+
+    @Test
+    fun `Wikidata parenthetical labels match without match text helper`() {
+        val rows = Json.parseToJsonElement("""[
+          {"id":"Q1","label":"Eiffel Tower (Paris)","description":"tower in Paris, France"},
+          {"id":"Q2","label":"Rosa 'Eiffel Tower' (cultivar)","description":"rose cultivar"}
+        ]""").jsonArray.map { it.jsonObject }
+        assertEquals("Q1", matchWikidata(rows, "Eiffel Tower", MediaQuery("Eiffel Tower", kind = "landmark")))
+        assertEquals("Q2", matchWikidata(rows, "Rosa 'Eiffel Tower'", MediaQuery("Rosa 'Eiffel Tower'", kind = "plant")))
+    }
+
+    @Test
     fun `entity matching accepts common occupations products and landmarks`() {
         assertTrue(matchesEntity("person", "American actor and film producer"))
         assertTrue(matchesEntity("person", "French emperor and military leader"))

@@ -76,6 +76,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.File02
+import me.rerere.rikkahub.data.ai.net.guardedImageModel
 import me.rerere.rikkahub.data.bot.ArtifactType
 import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
@@ -317,10 +318,11 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
     var queryResult by remember(src, query, ratio) { mutableStateOf<LoadedMedia?>(null) }
     var queryFinished by remember(src, query, ratio) { mutableStateOf(false) }
     var queryImageFailed by remember(src, query, ratio, attempt) { mutableStateOf(false) }
+    var rejected by remember(src, query, ratio) { mutableStateOf(emptySet<String>()) }
     var loading by remember(src, query, ratio) { mutableStateOf(false) }
     val canNetwork = allowNetwork || attempt > 0
     val shouldResolveQuery = directUrl == null || directFailed
-    LaunchedEffect(src, query, ratio, allowNetwork, attempt, directFailed) {
+    LaunchedEffect(src, query, ratio, allowNetwork, attempt, directFailed, rejected) {
         if (!shouldResolveQuery) {
             queryResult = null
             queryFinished = false
@@ -337,7 +339,7 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
         queryFinished = false
         queryImageFailed = false
         queryResult = null
-        val result = MediaQueryResolver.resolve(context, MediaQuery(query, ratio = ratio), canNetwork)
+        val result = MediaQueryResolver.resolve(context, MediaQuery(query, ratio = ratio), canNetwork, rejected)
         queryResult = result
         loading = false
         queryFinished = true
@@ -348,6 +350,7 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
         ?.let { it.localUri.ifBlank { publicImageUrl(it.item.url).orEmpty() } }
         ?.takeIf { it.isNotBlank() }
     val model = directModel ?: queryModel
+    val queryItemUrl = queryResult?.item?.url
     val item = if (directModel == null) queryResult?.item else null
     val canRequest = model == null && !loading && (directUrl != null || query.isNotBlank())
     val retrying = attempt > 0 || (directFailed && query.isBlank()) ||
@@ -363,7 +366,13 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
             attempt++
         },
         onError = {
-            if (directModel != null) directFailed = true else if (queryModel != null) queryImageFailed = true
+            if (directModel != null) {
+                directFailed = true
+            } else if (queryModel != null) {
+                queryImageFailed = true
+                queryResult = null
+                queryItemUrl?.let { rejected = rejected + it }
+            }
         },
     )
 }
@@ -485,7 +494,7 @@ private fun GlassMediaCard(
                                 .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
                         ) {
                             AsyncImage(
-                                model = resolvedImg,
+                                model = guardedImageModel(context, resolvedImg),
                                 contentDescription = card.title.takeIf { it.isNotEmpty() },
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -524,7 +533,7 @@ private fun GlassMediaCard(
                                     .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
                             ) {
                                 AsyncImage(
-                                    model = resolvedImg,
+                                    model = guardedImageModel(context, resolvedImg),
                                     contentDescription = card.title.takeIf { it.isNotEmpty() },
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -627,6 +636,7 @@ private fun GlassGallery(
         items(photos) { photo ->
             val image = rememberLegacyImage(photo.src, photo.query, "4:3", allowNetwork)
             val resolvedSrc = image.model.orEmpty()
+            if (resolvedSrc.isEmpty() && !image.loading && !image.canRequest) return@items
             Column(
                 modifier = Modifier
                     .width(210.dp)
@@ -744,7 +754,7 @@ private fun GlassLinkCard(card: RichBlock.LinkCard) {
         }
         if (card.img.isNotEmpty() && !thumbFailed) {
             AsyncImage(
-                model = card.img,
+                model = guardedImageModel(context, card.img),
                 contentDescription = card.title,
                 modifier = Modifier
                     .size(64.dp)
@@ -787,7 +797,7 @@ private fun GlassVideoCard(card: RichBlock.VideoCard) {
         ) {
             if (card.thumb.isNotEmpty() && !thumbFailed) {
                 AsyncImage(
-                    model = card.thumb,
+                    model = guardedImageModel(context, card.thumb),
                     contentDescription = card.title,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
@@ -1076,7 +1086,7 @@ private fun GlassImageArtifactCard(
     ) {
         if (model != null && !imageFailed) {
             AsyncImage(
-                model = model,
+                model = guardedImageModel(context, model),
                 contentDescription = artifact.title.ifBlank { artifact.id },
                 modifier = Modifier
                     .fillMaxWidth()

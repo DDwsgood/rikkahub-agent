@@ -73,6 +73,7 @@ import me.rerere.rikkahub.ui.components.ui.acrylicSubSurfaceTint
 import me.rerere.hugeicons.stroke.Time02
 import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.net.guardedImageModel
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
@@ -789,7 +790,7 @@ private fun SearchWebPreview(
                 ) {
                     items(images) { imageUrl ->
                         AsyncImage(
-                            model = imageUrl,
+                            model = guardedImageModel(context, imageUrl),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier

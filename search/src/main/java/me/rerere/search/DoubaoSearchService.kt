@@ -108,17 +108,19 @@ object DoubaoSearchService : SearchService<SearchServiceOptions.DoubaoOptions> {
                 if (result.errorCode != null && result.errorCode != 0) {
                     error(result.errorMsg ?: "Doubao API error #${result.errorCode}")
                 }
+                val documentImages = result.documents.map { document ->
+                    document.snippet.mapNotNull { it.image?.imageUrl?.takeIf(String::isNotBlank) }
+                }
                 SearchResult(
-                    items = result.documents.map { document ->
+                    items = result.documents.mapIndexed { index, document ->
                         SearchResultItem(
                             title = document.title,
                             url = document.url,
-                            text = document.snippet.mapNotNull { it.text }.joinToString("\n")
+                            text = document.snippet.mapNotNull { it.text }.joinToString("\n"),
+                            image = documentImages.getOrNull(index)?.firstOrNull(),
                         )
                     },
-                    images = result.documents.flatMap { document ->
-                        document.snippet.mapNotNull { it.image?.imageUrl }
-                    }.distinct()
+                    images = documentImages.flatten().distinct()
                 )
             }
 

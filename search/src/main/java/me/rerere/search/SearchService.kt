@@ -2,6 +2,7 @@ package me.rerere.search
 
 import android.content.Context
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -134,6 +135,12 @@ fun ScrapedResult.bounded(maxContentChars: Int = DEFAULT_SCRAPE_MAX_CHARS): Scra
     }
 )
 
+private fun <T> Result<T>.rethrowCancellation(): Result<T> {
+    val error = exceptionOrNull()
+    if (error is CancellationException) throw error
+    return this
+}
+
 private class BoundedSearchService<T : SearchServiceOptions>(
     private val delegate: SearchService<T>,
 ) : SearchService<T> by delegate {
@@ -141,16 +148,26 @@ private class BoundedSearchService<T : SearchServiceOptions>(
         params: JsonObject,
         commonOptions: SearchCommonOptions,
         serviceOptions: T,
-    ): Result<SearchResult> = delegate.search(params, commonOptions, serviceOptions).map { result ->
-        result.bounded(maxItems = commonOptions.resultSize)
+    ): Result<SearchResult> {
+        val result = try {
+            delegate.search(params, commonOptions, serviceOptions)
+        } catch (e: CancellationException) {
+            throw e
+        }
+        return result.rethrowCancellation().map { it.bounded(maxItems = commonOptions.resultSize) }
     }
 
     override suspend fun scrape(
         params: JsonObject,
         commonOptions: SearchCommonOptions,
         serviceOptions: T,
-    ): Result<ScrapedResult> = delegate.scrape(params, commonOptions, serviceOptions).map { result ->
-        result.bounded()
+    ): Result<ScrapedResult> {
+        val result = try {
+            delegate.scrape(params, commonOptions, serviceOptions)
+        } catch (e: CancellationException) {
+            throw e
+        }
+        return result.rethrowCancellation().map { it.bounded() }
     }
 }
 
@@ -188,6 +205,8 @@ data class SearchResult(
     val images: List<String> = emptyList(),
     /** Local time at which this result was retrieved; not a publication date. */
     val retrievedAt: String? = null,
+    /** Provider guarantees [images] is one-to-one and positionally aligned with [items]. */
+    @kotlinx.serialization.Transient val imagesAlignedWithItems: Boolean = false,
 ) {
     @Serializable
     data class SearchResultItem(

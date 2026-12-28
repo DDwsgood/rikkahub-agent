@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit
 
 internal data class LoadedMedia(val item: MediaCandidate, val localUri: String)
 
+internal class MediaQueryTimeoutException : Exception("media query timed out")
+
 /** Shared by the tool, declarative cards and legacy galleries. No provider credentials in the UI. */
 internal object MediaQueryResolver {
     private const val COMMONS = "https://commons.wikimedia.org/w/api.php"
@@ -27,6 +29,7 @@ internal object MediaQueryResolver {
     private const val USER_AGENT = "RikkaHub/2.6 (Android; https://github.com/DDwsgood/rikkahub-agent)"
     private const val MAX_IMAGE = 6L * 1024 * 1024
     private const val MAX_QUERY_CACHE = 512L * 1024
+    private val QID_REGEX = Regex("""Q[1-9][0-9]{0,11}""")
     private val client by lazy {
         OkHttpClient().withEgressGuard().newBuilder()
             .followSslRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
@@ -123,7 +126,7 @@ internal object MediaQueryResolver {
         if (q.book) return bookCovers(q)
         if (q.kind == "scene") return commons("", "generator" to "search", "gsrnamespace" to "6",
             "gsrsearch" to "${q.subject} ${q.context} filetype:bitmap", "gsrlimit" to "6")
-        var id = q.entity
+        var id = q.entity.takeIf { QID_REGEX.matches(it) }.orEmpty()
         var file = ""
         if (id.isEmpty() && q.kind in setOf("auto", "photo") && q.context.isBlank()) {
             val result = api("https://${q.lang}.wikipedia.org/w/api.php", "action" to "query",
@@ -140,7 +143,7 @@ internal object MediaQueryResolver {
             if (exact.isNotEmpty()) return exact
         }
         if (id.isEmpty()) id = entityId(q) ?: return emptyList()
-        if (!id.matches(Regex("Q[1-9][0-9]{0,11}"))) return emptyList()
+        if (!QID_REGEX.matches(id)) return emptyList()
         val entity = api(WIKIDATA, "action" to "wbgetentities", "ids" to id,
             "props" to "claims|descriptions", "languages" to "en").child("entities").child(id)
         val desc = entity.child("descriptions").child("en").string("value")
@@ -208,6 +211,7 @@ internal object MediaQueryResolver {
 
     suspend fun candidates(
         context: Context?, q: MediaQuery, allowNetwork: Boolean, alternatives: Boolean = false,
+        failOnTimeout: Boolean = false,
     ): List<MediaCandidate> = withContext(Dispatchers.IO) {
         val key = RikkaUiDataBridge.storageKey("query", q.key)
         lock(key).withLock {
@@ -215,14 +219,21 @@ internal object MediaQueryResolver {
             if (!alternatives && cache != null && cache.isFile &&
                 (!allowNetwork || System.currentTimeMillis() - cache.lastModified() < 86_400_000)
             ) {
-                runCatching {
+                val cached = runCatching {
                     if (cache.length() !in 1..MAX_QUERY_CACHE) null else cache.readText()
                 }.getOrNull()?.let { raw ->
                     runCatching { json.decodeFromString<List<MediaCandidate>>(raw) }.getOrNull()
-                }?.let { return@withLock it }
+                }
+                if (cached != null) return@withLock cached
+                // Drop oversized/corrupt cache files so a retry can recover.
+                runCatching { cache.delete() }
             }
             if (!allowNetwork) return@withLock emptyList()
-            val items = withTimeoutOrNull(10_000) { discover(q.qualified(), alternatives) }.orEmpty()
+            val items = if (failOnTimeout) {
+                discover(q.qualified(), alternatives)
+            } else {
+                withTimeoutOrNull(10_000) { discover(q.qualified(), alternatives) }.orEmpty()
+            }
             // Alternatives are only a retry hint; never overwrite the primary query cache.
             if (!alternatives && cache != null && items.isNotEmpty()) {
                 writeCacheFile(cache, json.encodeToString(items).encodeToByteArray())
@@ -312,7 +323,10 @@ internal object MediaQueryResolver {
         val selected = if (key == null) null else withContext(Dispatchers.IO) {
             runCatching {
                 val file = File(folder(context), "$key.json")
-                if (file.length() !in 1..MAX_QUERY_CACHE) return@runCatching null
+                if (file.length() !in 1..MAX_QUERY_CACHE) {
+                    runCatching { file.delete() }
+                    return@runCatching null
+                }
                 json.decodeFromString<MediaCandidate>(file.readText())
             }.getOrNull()
         }

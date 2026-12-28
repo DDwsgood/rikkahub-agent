@@ -7,8 +7,6 @@ import android.util.Log
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
@@ -17,14 +15,17 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.ai.net.GuardedImageNetwork
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.repository.FilesRepository
-import me.rerere.rikkahub.utils.exportImage
+import me.rerere.rikkahub.utils.detectImageFileFormat
 import me.rerere.rikkahub.utils.exportImageFile
+import me.rerere.rikkahub.utils.readFileHeader
 import me.rerere.rikkahub.utils.getActivity
 import me.rerere.workspace.WorkspaceSafeFiles
 import kotlin.io.encoding.Base64
@@ -286,38 +287,52 @@ class FilesManager(
     @OptIn(ExperimentalEncodingApi::class)
     suspend fun saveMessageImage(activityContext: Context, image: String) = withContext(Dispatchers.IO) {
         val activity = requireNotNull(activityContext.getActivity()) { "Activity not found" }
+        val source = image.trim()
+        suspend fun saveTempFile(write: suspend (File) -> Unit) {
+            val temp = File.createTempFile("rikka_save_", ".img", activityContext.cacheDir)
+            try {
+                write(temp)
+                activityContext.exportImageFile(activity, temp)
+            } finally {
+                runCatching { temp.delete() }
+            }
+        }
         when {
-            image.startsWith("data:image") -> {
-                val byteArray = Base64.decode(image.substringAfter("base64,").toByteArray())
-                val bitmap = BitmapFactory.decodeByteArray(byteArray, 0, byteArray.size)
-                activityContext.exportImage(activity, bitmap)
+            source.startsWith("data:image", ignoreCase = true) -> {
+                val header = source.substringBefore(',').lowercase()
+                require(header.contains(";base64")) { "Unsupported data URI" }
+                val payload = source.substringAfter(",", "")
+                require(payload.length.toLong() <= (GuardedImageNetwork.MAX_SAVE_BYTES * 4 / 3 + 4)) {
+                    "Image too large"
+                }
+                val bytes = Base64.decode(payload)
+                require(bytes.isNotEmpty() && bytes.size.toLong() <= GuardedImageNetwork.MAX_SAVE_BYTES) {
+                    "Image too large"
+                }
+                saveTempFile { temp ->
+                    temp.writeBytes(bytes)
+                    if (detectImageFileFormat(readFileHeader(temp, 1024)) == null) {
+                        error("Unsupported image data")
+                    }
+                }
             }
 
-            image.startsWith("file:") -> {
-                val file = image.toUri().toFile()
+            source.startsWith("file:") -> {
+                val file = source.toUri().toFile()
                 activityContext.exportImageFile(activity, file)
             }
 
-            image.startsWith("/") -> {
-                activityContext.exportImageFile(activity, File(image))
+            source.startsWith("/") -> {
+                activityContext.exportImageFile(activity, File(source))
             }
 
-            image.startsWith("http") -> {
-                runCatching {
-                    val url = URL(image)
-                    val connection = url.openConnection() as HttpURLConnection
-                    connection.connect()
-
-                    if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                        val bitmap = BitmapFactory.decodeStream(connection.inputStream)
-                        activityContext.exportImage(activity, bitmap)
-                    } else {
-                        Log.e(
-                            TAG,
-                            "saveMessageImage: Failed to download image from $image, response code: ${connection.responseCode}"
-                        )
+            source.startsWith("http://", ignoreCase = true) ||
+                source.startsWith("https://", ignoreCase = true) -> {
+                saveTempFile { temp ->
+                    withTimeout(60_000) {
+                        GuardedImageNetwork.downloadToFile(source, temp)
                     }
-                }.getOrNull()
+                }
             }
 
             else -> error("Invalid image format")

@@ -27,6 +27,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.ui.components.richtext.MediaQueryResolver
 import me.rerere.rikkahub.ui.components.richtext.MediaCandidate
 import me.rerere.rikkahub.ui.components.richtext.MediaQuery
+import me.rerere.rikkahub.ui.components.richtext.MediaQueryTimeoutException
 import me.rerere.rikkahub.ui.components.richtext.mediaKinds
 import me.rerere.rikkahub.ui.components.richtext.publicImageUrl
 import me.rerere.rikkahub.ui.components.richtext.rankMedia
@@ -34,6 +35,7 @@ import me.rerere.rikkahub.ui.components.richtext.RichContentParser
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.search.SearchCommonOptions
+import me.rerere.search.SearchResult
 import me.rerere.search.SearchService
 import me.rerere.search.SearchServiceOptions
 import java.time.LocalDate
@@ -89,20 +91,52 @@ internal fun safeStringArg(obj: JsonObject, name: String, maxChars: Int = 160): 
     return primitive.contentOrNull?.trim()?.take(maxChars).orEmpty()
 }
 
+private sealed interface StageOutcome<out T> {
+    data class Ok<T>(val value: T) : StageOutcome<T>
+    data object Timeout : StageOutcome<Nothing>
+    data object Failed : StageOutcome<Nothing>
+}
+
+private data class VerifyBox(val item: MediaCandidate?)
+
 /**
- * Exa populates [SearchResult.SearchResultItem.image] per item; its global images list omits
- * missing entries and must not be used positionally. Older providers only expose the global
- * images list, where the legacy positional fallback remains valid.
+ * Exa/Doubao populate [SearchResult.SearchResultItem.image] per item. A global images list
+ * without a provider-level one-to-one alignment guarantee must never be matched by index:
+ * missing entries shift the list and misattribute pages/thumbnails.
  */
 internal fun selectVideoThumbnail(
     itemImage: String?,
     providerImages: List<String>,
     index: Int,
-    providerHasItemImages: Boolean,
+    providerImagesAlignedWithItems: Boolean,
 ): String? {
     itemImage?.takeIf { it.isNotBlank() }?.let { return it }
-    if (providerHasItemImages) return null
+    if (!providerImagesAlignedWithItems) return null
     return providerImages.getOrNull(index)?.takeIf { it.isNotBlank() }
+}
+
+/**
+ * Build web image candidates from provider results without positional guesses. Images attached
+ * to an item keep that item's page/title; remaining global images are kept as unassociated
+ * thumbnails (empty page/title) instead of borrowing another result's metadata.
+ */
+internal fun webImageCandidates(provider: SearchResult?, allowBookCovers: Boolean = false): List<MediaCandidate> {
+    if (provider == null) return emptyList()
+    val used = mutableSetOf<String>()
+    val candidates = mutableListOf<MediaCandidate>()
+    fun add(imageUrl: String?, title: String = "", page: String = "") {
+        val safe = publicImageUrl(imageUrl) ?: return
+        if (!allowBookCovers && safe.toHttpUrlOrNull()?.host == "covers.openlibrary.org") return
+        if (!used.add(safe)) return
+        candidates.add(MediaCandidate(safe, title.trim().take(200), publicImageUrl(page).orEmpty()))
+    }
+    provider.items.forEach { item ->
+        add(item.image, item.title, item.url)
+    }
+    provider.images.forEach { url ->
+        add(url)
+    }
+    return candidates
 }
 
 /** Leave room for the envelope under the generation loop's 32 KiB tool-output limit.
@@ -160,7 +194,25 @@ fun createSearchTools(
     settings: Settings,
     today: LocalDate = LocalDate.now(),
     mediaContext: android.content.Context? = null,
+): Set<Tool> = createSearchToolsInternal(
+    settings = settings,
+    today = today,
+    mediaContext = mediaContext,
+)
+
+internal fun createSearchToolsInternal(
+    settings: Settings,
+    today: LocalDate = LocalDate.now(),
+    mediaContext: android.content.Context? = null,
+    searchServiceOverride: SearchService<SearchServiceOptions>? = null,
+    mediaBudgetMs: Long = MEDIA_SEARCH_BUDGET_MS,
+    mediaStageTimeoutMs: Long = MEDIA_STAGE_TIMEOUT_MS,
+    mediaVerifyTimeoutMs: Long = MEDIA_VERIFY_TIMEOUT_MS,
 ): Set<Tool> {
+    val defaultOptions = settings.searchServices.getOrElse(
+        index = settings.searchServiceSelected,
+        defaultValue = { SearchServiceOptions.DEFAULT })
+    val defaultService = searchServiceOverride ?: SearchService.getService(defaultOptions)
     return buildSet {
         add(
             Tool(
@@ -193,10 +245,8 @@ fun createSearchTools(
                     Example: The capital of France is Paris. [citation,example.com](abc123)
                     """.trimIndent(),
                 parameters = {
-                    val options = settings.searchServices.getOrElse(
-                        index = settings.searchServiceSelected,
-                        defaultValue = { SearchServiceOptions.DEFAULT })
-                    val service = SearchService.getService(options)
+                    val options = defaultOptions
+                    val service = defaultService
                     val base = service.parameters(options)
                     if (base is InputSchema.Obj) {
                         InputSchema.Obj(
@@ -215,10 +265,8 @@ fun createSearchTools(
                     }
                 },
                 execute = { input ->
-                    val options = settings.searchServices.getOrElse(
-                        index = settings.searchServiceSelected,
-                        defaultValue = { SearchServiceOptions.DEFAULT })
-                    val service = SearchService.getService(options)
+                    val options = defaultOptions
+                    val service = defaultService
                     val obj = input.jsonObject
                     val queries = (obj["queries"] as? JsonArray)
                         ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { q -> q.isNotEmpty() } }
@@ -352,11 +400,8 @@ fun createSearchTools(
                     val obj = input.jsonObject
                     val query = safeStringArg(obj, "query", 512)
                     val kind = normalizeMediaKind(safeStringArg(obj, "kind", 16))
-                    val options = settings.searchServices.getOrElse(
-                        index = settings.searchServiceSelected,
-                        defaultValue = { SearchServiceOptions.DEFAULT },
-                    )
-                    val service = SearchService.getService(options)
+                    val options = defaultOptions
+                    val service = defaultService
                     val items = mutableListOf<JsonObject>()
                     val seen = mutableSetOf<String>()
                     var status: String? = null
@@ -371,40 +416,67 @@ fun createSearchTools(
                         return@execute listOf(UIMessagePart.Text(payload.toString()))
                     }
 
+                    val deadlineNanos = System.nanoTime() + mediaBudgetMs * 1_000_000L
+                    fun remainingMs(): Long = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+                    suspend fun <T> withinStage(block: suspend () -> T): StageOutcome<T> {
+                        val remaining = remainingMs()
+                        if (remaining <= 0L) return StageOutcome.Timeout
+                        return try {
+                            val value = withTimeoutOrNull(minOf(mediaStageTimeoutMs, remaining)) { block() }
+                            if (value == null) StageOutcome.Timeout else StageOutcome.Ok(value)
+                        } catch (e: MediaQueryTimeoutException) {
+                            StageOutcome.Timeout
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            StageOutcome.Failed
+                        }
+                    }
+
                     if (kind == "video") {
                         val searchQuery = if (query.contains("youtube", true) || query.contains("bilibili", true)) {
                             query
                         } else {
                             "$query youtube OR bilibili"
                         }
-                        val res = runCatching {
+                        when (val outcome = withinStage {
                             service.search(
                                 params = buildJsonObject { put("query", JsonPrimitive(searchQuery)) },
                                 commonOptions = SearchCommonOptions(resultSize = 6),
                                 serviceOptions = options,
-                            ).getOrNull()
-                        }.getOrNull()
-                        val providerHasItemImages = res?.items.orEmpty().any { !it.image.isNullOrBlank() }
-                        res?.items?.forEachIndexed { idx, item ->
-                            val url = RichContentParser.normalizeExternalUrl(item.url)
-                            val lower = url.lowercase()
-                            val isVideo = lower.contains("youtube.com/watch") ||
-                                lower.contains("youtu.be/") ||
-                                lower.contains("bilibili.com/video/")
-                            if (isVideo && seen.add(url)) {
-                                val rawThumb = selectVideoThumbnail(item.image, res.images, idx, providerHasItemImages)
-                                val thumb = RichContentParser.resolveVideoThumb(url, rawThumb)
-                                val source = when {
-                                    lower.contains("bilibili.com") -> "Bilibili"
-                                    lower.contains("youtu") -> "YouTube"
-                                    else -> RichContentParser.extractDomain(url)
+                            ).getOrThrow()
+                        }) {
+                            is StageOutcome.Timeout -> status = "timeout"
+                            is StageOutcome.Failed -> status = "provider_unavailable"
+                            is StageOutcome.Ok -> {
+                                val res = outcome.value
+                                res.items.forEachIndexed { idx, item ->
+                                    val url = RichContentParser.normalizeExternalUrl(item.url)
+                                    val lower = url.lowercase()
+                                    val isVideo = lower.contains("youtube.com/watch") ||
+                                        lower.contains("youtu.be/") ||
+                                        lower.contains("bilibili.com/video/")
+                                    if (isVideo && seen.add(url)) {
+                                        val rawThumb = selectVideoThumbnail(
+                                            item.image,
+                                            res.images,
+                                            idx,
+                                            res.imagesAlignedWithItems,
+                                        )
+                                        val thumb = RichContentParser.resolveVideoThumb(url, rawThumb)
+                                        val source = when {
+                                            lower.contains("bilibili.com") -> "Bilibili"
+                                            lower.contains("youtu") -> "YouTube"
+                                            else -> RichContentParser.extractDomain(url)
+                                        }
+                                        items.add(buildJsonObject {
+                                            put("title", JsonPrimitive(item.title))
+                                            put("url", JsonPrimitive(url))
+                                            put("source", JsonPrimitive(source))
+                                            if (thumb.isNotEmpty()) put("thumb", JsonPrimitive(thumb))
+                                        })
+                                    }
                                 }
-                                items.add(buildJsonObject {
-                                    put("title", JsonPrimitive(item.title))
-                                    put("url", JsonPrimitive(url))
-                                    put("source", JsonPrimitive(source))
-                                    if (thumb.isNotEmpty()) put("thumb", JsonPrimitive(thumb))
-                                })
                             }
                         }
                     } else {
@@ -418,66 +490,81 @@ fun createSearchTools(
                             safeStringArg(obj, "language"),
                         ).qualified()
                         val source = normalizeMediaSource(safeStringArg(obj, "source"))
-                        val deadlineNanos = System.nanoTime() + MEDIA_SEARCH_BUDGET_MS * 1_000_000L
-                        fun remainingMs(): Long = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
-                        suspend fun <T> withinStage(block: suspend () -> T?): T? {
-                            val remaining = remainingMs()
-                            if (remaining <= 0L) return null
-                            return withTimeoutOrNull(minOf(MEDIA_STAGE_TIMEOUT_MS, remaining)) { block() }
-                        }
-                        suspend fun verify(candidates: List<MediaCandidate>) = coroutineScope {
-                            candidates.distinctBy { it.url }.take(6).map { candidate -> async {
-                                val remaining = remainingMs()
-                                if (remaining <= 0L) return@async null
-                                withTimeoutOrNull(minOf(MEDIA_VERIFY_TIMEOUT_MS, remaining)) {
-                                    MediaQueryResolver.load(mediaContext, candidate, true)?.item
+
+                        suspend fun verify(candidates: List<MediaCandidate>): Pair<List<MediaCandidate>, Boolean> = coroutineScope {
+                            val outcomes = candidates.distinctBy { it.url }.take(6).map { candidate ->
+                                async {
+                                    val remaining = remainingMs()
+                                    if (remaining <= 0L) return@async StageOutcome.Timeout
+                                    try {
+                                        val box = withTimeoutOrNull(minOf(mediaVerifyTimeoutMs, remaining)) {
+                                            VerifyBox(MediaQueryResolver.load(mediaContext, candidate, true)?.item)
+                                        }
+                                        if (box == null) StageOutcome.Timeout else StageOutcome.Ok(box.item)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        StageOutcome.Failed
+                                    }
                                 }
-                            } }.awaitAll().filterNotNull()
+                            }.awaitAll()
+                            val loaded = outcomes.mapNotNull { (it as? StageOutcome.Ok)?.value }
+                            val timedOut = outcomes.any { it is StageOutcome.Timeout }
+                            loaded to timedOut
                         }
-                        val public = if (source == "web") emptyList() else withinStage {
-                            MediaQueryResolver.candidates(mediaContext, request, true)
-                        }.orEmpty()
-                        var checked = verify(public)
+
+                        var stageStatus: String? = null
+                        var publicTimedOut = false
+                        var verifyTimedOut = false
+                        val publicOutcome = if (source == "web") {
+                            StageOutcome.Ok(emptyList<MediaCandidate>())
+                        } else {
+                            withinStage {
+                                MediaQueryResolver.candidates(
+                                    mediaContext, request, true, failOnTimeout = true,
+                                )
+                            }
+                        }
+                        if (publicOutcome is StageOutcome.Timeout) publicTimedOut = true
+                        val public = (publicOutcome as? StageOutcome.Ok)?.value.orEmpty()
+                        val publicVerify = verify(public)
+                        var checked = publicVerify.first
+                        if (publicVerify.second) verifyTimedOut = true
                         var hasCandidates = public.isNotEmpty()
                         if (checked.isEmpty() && source != "public") {
                             if (remainingMs() <= 0L) {
-                                status = "timeout"
+                                stageStatus = "timeout"
                             } else {
-                                val provider = withinStage {
-                                    try {
-                                        val terms = listOf(request.query, request.canonical, request.context,
-                                            request.kind.takeUnless { it == "auto" }.orEmpty()).filter(String::isNotBlank).distinct()
-                                        service.search(
-                                            params = buildJsonObject { put("query", JsonPrimitive(terms.joinToString(" "))) },
-                                            commonOptions = SearchCommonOptions(resultSize = 6), serviceOptions = options,
-                                        ).getOrNull()
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (_: Exception) { null }
+                                val providerOutcome = withinStage {
+                                    val terms = listOf(
+                                        request.query, request.canonical, request.context,
+                                        request.kind.takeUnless { it == "auto" }.orEmpty(),
+                                    ).filter(String::isNotBlank).distinct()
+                                    service.search(
+                                        params = buildJsonObject { put("query", JsonPrimitive(terms.joinToString(" "))) },
+                                        commonOptions = SearchCommonOptions(resultSize = 6),
+                                        serviceOptions = options,
+                                    ).getOrThrow()
                                 }
-                                if (provider == null) status = if (remainingMs() <= 0L) "timeout" else "provider_unavailable"
-                                val providerItems = provider?.items.orEmpty()
-                                val providerImages = provider?.images.orEmpty()
-                                val pages = providerItems.mapNotNull { item ->
-                                    item.image?.takeIf { it.isNotBlank() }?.let { it to item }
-                                }.toMap()
-                                val alignedPages = if (provider != null && providerImages.size == providerItems.size) {
-                                    providerItems
-                                } else emptyList()
-                                val web = providerImages.take(6).mapIndexedNotNull { idx, url ->
-                                    val safe = publicImageUrl(url) ?: return@mapIndexedNotNull null
-                                    val page = pages[url] ?: alignedPages.getOrNull(idx)?.takeIf { it.image == null }
-                                    if (!request.book && safe.toHttpUrlOrNull()?.host == "covers.openlibrary.org") return@mapIndexedNotNull null
-                                    MediaCandidate(safe, page?.title?.take(200).orEmpty(), publicImageUrl(page?.url).orEmpty())
+                                when (providerOutcome) {
+                                    is StageOutcome.Timeout -> stageStatus = "timeout"
+                                    is StageOutcome.Failed -> stageStatus = "provider_unavailable"
+                                    is StageOutcome.Ok -> {
+                                        val web = webImageCandidates(providerOutcome.value, allowBookCovers = request.book)
+                                        hasCandidates = hasCandidates || web.isNotEmpty()
+                                        val webVerify = verify(web)
+                                        checked = webVerify.first
+                                        if (webVerify.second) verifyTimedOut = true
+                                    }
                                 }
-                                hasCandidates = hasCandidates || web.isNotEmpty()
-                                checked = verify(web)
                             }
                         }
                         status = when {
                             checked.isNotEmpty() -> "ok"
-                            hasCandidates -> "unreadable"
-                            else -> status ?: if (remainingMs() <= 0L) "timeout" else "no_verified_match"
+                            hasCandidates -> if (verifyTimedOut) "timeout" else "unreadable"
+                            stageStatus != null -> stageStatus
+                            publicTimedOut || verifyTimedOut || remainingMs() <= 0L -> "timeout"
+                            else -> "no_verified_match"
                         }
                         rankMedia(checked, request.ratio).take(6).forEach { items.add(it.toolItem()) }
                     }
@@ -493,10 +580,8 @@ fun createSearchTools(
             )
         )
 
-        val options = settings.searchServices.getOrElse(
-            index = settings.searchServiceSelected,
-            defaultValue = { SearchServiceOptions.DEFAULT })
-        val service = SearchService.getService(options)
+        val options = defaultOptions
+        val service = defaultService
         if (settings.searchCommonOptions.enableProviderScrape && service.scrapingParameters(options) != null) {
             add(
                 Tool(
@@ -508,17 +593,11 @@ fun createSearchTools(
                         Avoid using it for common questions unless the user asks.
                         """.trimIndent(),
                     parameters = {
-                        val options = settings.searchServices.getOrElse(
-                            index = settings.searchServiceSelected,
-                            defaultValue = { SearchServiceOptions.DEFAULT })
-                        val service = SearchService.getService(options)
-                        service.scrapingParameters(options)
+                        defaultService.scrapingParameters(defaultOptions)
                     },
                     execute = {
-                        val options = settings.searchServices.getOrElse(
-                            index = settings.searchServiceSelected,
-                            defaultValue = { SearchServiceOptions.DEFAULT })
-                        val service = SearchService.getService(options)
+                        val options = defaultOptions
+                        val service = defaultService
                         val result = service.scrape(
                             params = it.jsonObject,
                             commonOptions = settings.searchCommonOptions,

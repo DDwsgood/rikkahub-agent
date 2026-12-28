@@ -43,17 +43,18 @@ internal fun detectImageFileFormat(bytes: ByteArray): ImageFileFormat? {
             return ImageFileFormat("image/heif", "heif")
         }
     }
-    val prefix = String(bytes, 0, minOf(bytes.size, 512), Charsets.UTF_8)
+    val prefix = String(bytes, 0, minOf(bytes.size, 1024), Charsets.UTF_8)
         .removePrefix("\uFEFF").trimStart().lowercase()
     if (prefix.startsWith("<svg") ||
-        (prefix.startsWith("<?xml") && Regex("""<svg[\s>]""").containsMatchIn(prefix))
+        ((prefix.startsWith("<?xml") || prefix.startsWith("<!--") || prefix.startsWith("<!doctype svg")) &&
+            Regex("""<svg[\s>]""").containsMatchIn(prefix))
     ) {
         return ImageFileFormat("image/svg+xml", "svg")
     }
     return null
 }
 
-internal fun readFileHeader(file: java.io.File, limit: Int = 512): ByteArray =
+internal fun readFileHeader(file: java.io.File, limit: Int = 1024): ByteArray =
     runCatching {
         file.inputStream().use { input ->
             val buffer = ByteArray(limit)

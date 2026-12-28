@@ -17,6 +17,7 @@ import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.request.placeholder
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.net.guardUntrustedImage
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.components.ui.LocalExportContext
 import me.rerere.rikkahub.ui.modifier.shimmer
@@ -38,6 +39,7 @@ fun ZoomableAsyncImage(
     val export = LocalExportContext.current
     val coilModel = ImageRequest.Builder(context)
         .data(model)
+        .guardUntrustedImage(model)
         .placeholder(placeholder)
         .crossfade(false)
         .allowHardware(!export)
@@ -66,7 +68,10 @@ fun ZoomableAsyncImage(
         },
     )
     if (showImageViewer) {
-        ImagePreviewDialog(images = listOf(model ?: "")) {
+        ImagePreviewDialog(
+            images = listOf(model ?: ""),
+            guarded = model?.trim()?.startsWith("http", ignoreCase = true) == true,
+        ) {
             showImageViewer = false
         }
     }

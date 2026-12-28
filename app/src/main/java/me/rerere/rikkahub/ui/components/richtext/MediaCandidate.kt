@@ -17,6 +17,20 @@ private fun Char.isCjk(): Boolean =
 
 private fun String.hasCjk(): Boolean = any { it.isCjk() }
 
+private fun String.cjkCount(): Int = count { it.isCjk() }
+
+private fun String.hasTitleCaseLatin(): Boolean = any { it in 'A'..'Z' }
+
+private val queryWhitespace = Regex("""[\s\u00A0\u3000]+""")
+private val yearTokenRegex = Regex("""^(?:18|19|20)\d{2}年?$""")
+
+/** Normalize legacy query whitespace before tokenizing; title spelling is preserved through matching. */
+internal fun tokenizeMediaQuery(raw: String): List<String> =
+    raw.trim().split(queryWhitespace).filter { it.isNotEmpty() }
+
+private fun normalizeQualifierToken(token: String): String =
+    java.text.Normalizer.normalize(token, java.text.Normalizer.Form.NFKC).lowercase()
+
 /** Recognized legacy qualifier tokens. Keep these anchored so ordinary titles containing 植物园 etc. stay intact. */
 private val chineseQualifierRules = listOf(
     "plant" to Regex("""^(?:蔷薇|薔薇|月季|玫瑰|植物|花卉)(?:属|屬|品种|品種|科|类|類|栽培种|栽培種)?$"""),
@@ -45,13 +59,81 @@ private val englishQualifierTokens = mapOf(
     "scene" to "scene", "landscape" to "scene",
 )
 
-private fun chineseQualifierKind(token: String): String? =
-    chineseQualifierRules.firstOrNull { (_, regex) -> regex.matches(token) }?.first
+/** Common title words that are only treated as qualifiers when there is clear surrounding evidence. */
+private val ambiguousEnglishQualifierTokens = setOf("building", "tower", "book", "plant", "rose")
 
-private fun englishQualifierKind(token: String): String? {
-    // Only lowercase English tokens are treated as legacy qualifiers ("The Book" keeps its title).
+private val englishQualifierPhrases = listOf(
+    listOf("book", "cover") to "book",
+    listOf("film", "poster") to "poster",
+    listOf("movie", "poster") to "poster",
+)
+
+private fun chineseQualifierKind(token: String): String? {
+    val normalized = normalizeQualifierToken(token)
+    return chineseQualifierRules.firstOrNull { (_, regex) -> regex.matches(normalized) }?.first
+}
+
+private fun allQualifierTokens(tokens: List<String>): Boolean = tokens.isNotEmpty() && tokens.all { token ->
+    chineseQualifierKind(token) != null || normalizeQualifierToken(token) in englishQualifierTokens
+}
+
+private fun hasTitleSignal(tokens: List<String>): Boolean =
+    tokens.any { it.hasCjk() || it.hasTitleCaseLatin() }
+
+/**
+ * A lowercase English qualifier is only accepted after a title with clear casing/CJK evidence.
+ * "Eiffel Tower landmark" strips the qualifier, while "eiffel tower", "empire state building"
+ * and "the rose" stay intact as titles. Ambiguous noun qualifiers ("tower", "building", "rose",
+ * "book", "plant") additionally require a multi-token or CJK title.
+ */
+private fun englishQualifierKind(token: String, titleTokens: List<String>): String? {
     if (token.any { it in 'A'..'Z' } || token.none { it in 'a'..'z' }) return null
-    return englishQualifierTokens[token]
+    val normalized = normalizeQualifierToken(token)
+    val kind = englishQualifierTokens[normalized] ?: return null
+    if (!hasTitleSignal(titleTokens)) return null
+    if (normalized in ambiguousEnglishQualifierTokens &&
+        titleTokens.size < 2 && !titleTokens.any { it.hasCjk() }) return null
+    return kind
+}
+
+private data class QualifierSuffix(
+    val titleTokens: List<String>,
+    val suffixTokens: List<String>,
+    val kinds: List<String>,
+)
+
+/** Only trailing qualifier tokens can be stripped; qualifiers inside a title are untouched. */
+private fun splitSuffixQualifiers(tokens: List<String>): QualifierSuffix? {
+    if (tokens.size < 2) return null
+    val normalized = tokens.map(::normalizeQualifierToken)
+
+    for ((phrase, kind) in englishQualifierPhrases) {
+        if (tokens.size <= phrase.size) continue
+        val start = tokens.size - phrase.size
+        val matches = phrase.indices.all { i ->
+            val original = tokens[start + i]
+            original.none { it in 'A'..'Z' } && normalized[start + i] == phrase[i]
+        }
+        if (!matches) continue
+        val title = tokens.subList(0, start)
+        if (title.isEmpty() || allQualifierTokens(title) || !hasTitleSignal(title)) continue
+        return QualifierSuffix(title, tokens.subList(start, tokens.size), listOf(kind))
+    }
+
+    var start = tokens.size
+    val kinds = mutableListOf<String>()
+    while (start > 1) {
+        val idx = start - 1
+        val title = tokens.subList(0, idx)
+        val kind = chineseQualifierKind(tokens[idx]) ?: englishQualifierKind(tokens[idx], title)
+        if (kind == null) break
+        kinds.add(0, kind)
+        start = idx
+    }
+    if (start == tokens.size) return null
+    val title = tokens.subList(0, start)
+    if (title.isEmpty() || allQualifierTokens(title)) return null
+    return QualifierSuffix(title, tokens.subList(start, tokens.size), kinds)
 }
 
 private fun inferKindFromText(text: String): String? {
@@ -75,7 +157,6 @@ private fun inferKindFromText(text: String): String? {
  * Legacy queries append qualifiers to the exact title after a space. Never blindly treat the
  * first whitespace token as the title: Chinese titles can be multi-word ("纽约 时代广场 地标")
  * and Latin titles can be followed by a Chinese qualifier ("Eiffel Tower 地标").
- * Only tokens that are actually known qualifier words are stripped from the title.
  */
 private fun splitLegacyTitle(tokens: List<String>, inferredKind: String): Pair<List<String>, List<String>> {
     if (tokens.size <= 1) return tokens to emptyList()
@@ -87,18 +168,17 @@ private fun splitLegacyTitle(tokens: List<String>, inferredKind: String): Pair<L
         return tokens to emptyList()
     }
     val first = tokens.first()
+    // A short CJK prefix such as 纽约/北京 belongs to the multi-word title itself, even when
+    // the title also contains digits, slashes or Latin words (北京 798 艺术区, 纽约 9/11 纪念馆).
+    if (first.hasCjk() && first.cjkCount() <= 2) return tokens to emptyList()
     val rest = tokens.drop(1)
-    // A short CJK prefix such as 纽约/北京 belongs to the multi-word title itself.
-    if (first.hasCjk() && first.count { it.isCjk() } <= 2 && rest.all { it.hasCjk() }) {
-        return tokens to emptyList()
-    }
     val strongCue = rest.any { token ->
-        token.any { it.isDigit() } ||
-            token.contains('·') || token.contains('/') || token.contains('(') || token.contains('（') ||
+        yearTokenRegex.matches(token) ||
+            token.contains('·') ||
             Regex("""属|屬|科|种|種|品种|品種""").containsMatchIn(token) ||
             (!token.hasCjk() && token.any { it.isLetter() })
     }
-    val weakCue = rest.size == 1 && rest[0].hasCjk() && rest[0].count { it.isCjk() } <= 2
+    val weakCue = rest.size == 1 && rest[0].hasCjk() && rest[0].cjkCount() <= 2
     return if (strongCue || weakCue) listOf(first) to rest else tokens to emptyList()
 }
 
@@ -125,37 +205,19 @@ internal data class MediaQuery(
 
     fun qualified(): MediaQuery {
         if (canonical.isNotBlank() || entity.isNotBlank()) return this
-        val tokens = query.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
-        val tokenKinds = arrayOfNulls<String>(tokens.size)
-        var i = 0
-        while (i < tokens.size) {
-            val lower = tokens[i].lowercase()
-            val next = tokens.getOrNull(i + 1)?.lowercase()
-            if (lower == "book" && next == "cover" && i + 1 == tokens.lastIndex) {
-                tokenKinds[i] = "book"; tokenKinds[i + 1] = "book"; i += 2; continue
-            }
-            if ((lower == "film" || lower == "movie") && next == "poster" && i + 1 == tokens.lastIndex) {
-                tokenKinds[i] = "poster"; tokenKinds[i + 1] = "poster"; i += 2; continue
-            }
-            tokenKinds[i] = chineseQualifierKind(tokens[i]) ?:
-                if (i == tokens.lastIndex) englishQualifierKind(tokens[i]) else null
-            i++
-        }
-        val matchedKinds = tokenKinds.filterNotNull().distinct()
-        val suffixTokens = tokens.filterIndexed { idx, _ -> tokenKinds[idx] != null }
-        val titleTokens = tokens.filterIndexed { idx, _ -> tokenKinds[idx] == null }
+        val tokens = tokenizeMediaQuery(query)
+        val suffix = splitSuffixQualifiers(tokens)
         val contextKind = inferKindFromText(context)
-        if (suffixTokens.isEmpty()) {
+        if (suffix == null) {
             if (contextKind == null) return this
             if (kind != "auto" && kind != contextKind) return this
             return copy(kind = contextKind)
         }
-        if (titleTokens.isEmpty()) return this
-        val inferred = qualifierPriority.firstOrNull { it in matchedKinds } ?: contextKind ?: return this
+        val inferred = qualifierPriority.firstOrNull { it in suffix.kinds } ?: contextKind ?: return this
         if (kind != "auto" && kind != inferred) return this
-        val (title, extraContext) = splitLegacyTitle(titleTokens, inferred)
-        val suffix = (extraContext + suffixTokens).joinToString(" ").trim()
-        val hints = listOf(context.trim(), suffix).filter { it.isNotEmpty() }.joinToString(" ").trim()
+        val (title, extraContext) = splitLegacyTitle(suffix.titleTokens, inferred)
+        val suffixHints = (extraContext + suffix.suffixTokens).joinToString(" ").trim()
+        val hints = listOf(context.trim(), suffixHints).filter { it.isNotEmpty() }.joinToString(" ").trim()
         return copy(
             kind = inferred,
             canonical = title.joinToString(" ").trim(),
@@ -290,7 +352,14 @@ internal fun parseCommons(response: JsonObject, entity: String = ""): List<Media
 internal fun matchesEntity(kind: String, description: String): Boolean {
     val normalized = description.trim().lowercase()
     if (normalized.contains("disambiguation", true)) return false
-    if (kind in setOf("auto", "photo", "scene", "book") || kind !in mediaKinds) return true
+    if (kind in setOf("auto", "photo", "scene", "book") || kind !in mediaKinds) {
+        // Broad categories still reject obvious artwork/replica descriptions that are not the
+        // concrete subject even though they are not constrained to a single entity type.
+        if (kind != "book" && Regex("""\b(?:painting|drawing|illustration|artwork|replica)\b""").containsMatchIn(normalized)) {
+            return false
+        }
+        return true
+    }
     // Reject paintings, replicas and other works when looking for a concrete entity. Person
     // descriptions legitimately mention film/novel occupations, so skip this exclusion for people.
     if (kind != "person" && kind != "film" && kind != "poster") {
@@ -321,25 +390,29 @@ private fun normalizeEntityText(value: String): String = value
     .trim()
 
 private fun stripParentheticals(value: String): String =
-    value.replace(Regex("""\s*\([^)]*\)"""), " ").replace(Regex("""\s+"""), " ").trim()
+    value.replace(Regex("""\s*(?:\([^)]*\)|（[^）]*）)"""), " ").replace(Regex("""\s+"""), " ").trim()
+
+private fun entityNameVariants(raw: String): List<String> {
+    val stripped = stripParentheticals(raw)
+    return listOf(normalizeEntityText(raw), normalizeEntityText(stripped))
+        .filter { it.isNotEmpty() }
+        .distinct()
+}
 
 private fun entityNameMatchesExact(row: JsonObject, subject: String): Boolean {
-    val target = normalizeEntityText(subject)
-    if (target.isEmpty()) return false
+    val targets = entityNameVariants(subject)
+    if (targets.isEmpty()) return false
     val candidates = listOf(
         row.child("match").string("text"),
         row.string("label"),
         row.child("display").string("label"),
     ).filter { it.isNotBlank() }
-    return candidates.any { raw ->
-        val normalized = normalizeEntityText(raw)
-        normalized == target || stripParentheticals(normalized) == target
-    }
+    return candidates.any { raw -> entityNameVariants(raw).any { it in targets } }
 }
 
-private fun entityNameMatchesFuzzy(row: JsonObject, subject: String): Boolean {
-    val targetNormalized = normalizeEntityText(subject)
-    val targetTokens = targetNormalized.split(' ').filter { it.isNotEmpty() }
+private fun entityNameMatchesFuzzy(row: JsonObject, subject: String, kind: String): Boolean {
+    val targetVariants = entityNameVariants(subject)
+    val targetTokens = targetVariants.firstOrNull()?.split(' ')?.filter { it.isNotEmpty() }.orEmpty()
     if (targetTokens.isEmpty()) return false
     val names = listOf(
         row.child("match").string("text"),
@@ -347,13 +420,15 @@ private fun entityNameMatchesFuzzy(row: JsonObject, subject: String): Boolean {
         row.child("display").string("label"),
     ).filter { it.isNotBlank() }
     return names.any { raw ->
-        val normalized = normalizeEntityText(raw)
-        if (normalized == targetNormalized) return@any true
-        val tokens = normalized.split(' ').filter { it.isNotEmpty() }
-        when {
-            tokens.size >= 2 && tokens.all { it in targetTokens } -> true
-            tokens.size == 1 && tokens[0].hasCjk() && tokens[0].length >= 2 && normalized in targetNormalized -> true
-            else -> false
+        entityNameVariants(raw).any { normalized ->
+            if (normalized in targetVariants) return@any true
+            val tokens = normalized.split(' ').filter { it.isNotEmpty() }
+            when {
+                tokens.size >= 2 && tokens.all { it in targetTokens } -> true
+                tokens.size == 1 && kind != "auto" && tokens[0].hasCjk() && tokens[0].length >= 2 &&
+                    normalized in targetVariants.first() -> true
+                else -> false
+            }
         }
     }
 }
@@ -371,6 +446,15 @@ private val contextGlossary = mapOf(
     "建筑" to listOf("building", "landmark", "architecture", "tower"),
     "地标" to listOf("landmark", "monument", "tower"),
     "电影" to listOf("film", "movie"), "图书" to listOf("book", "novel"),
+    "印度" to listOf("india", "indian"), "韩国" to listOf("south korea", "korean", "korea"),
+    "博物馆" to listOf("museum"), "美术馆" to listOf("museum", "art museum"),
+    "大学" to listOf("university", "college"), "学院" to listOf("college", "academy", "institute"),
+    "公园" to listOf("park"), "岛" to listOf("island"), "山" to listOf("mountain"),
+    "河" to listOf("river"), "湖" to listOf("lake"), "城市" to listOf("city"),
+    "公司" to listOf("company", "corporation"), "品牌" to listOf("brand"),
+    "汽车" to listOf("car", "automobile", "vehicle"), "手机" to listOf("smartphone", "phone"),
+    "动画" to listOf("animation", "animated"), "电视剧" to listOf("television series", "tv series"),
+    "乐队" to listOf("band"), "专辑" to listOf("album"), "歌曲" to listOf("song"),
 )
 
 private fun contextTermGroups(raw: String): List<List<String>> {
@@ -390,7 +474,7 @@ private fun contextTermGroups(raw: String): List<List<String>> {
 internal fun matchWikidata(rows: List<JsonObject>, subject: String, q: MediaQuery): String? {
     fun eligible(row: JsonObject, fuzzy: Boolean): Boolean {
         val description = row.string("description")
-        val nameOk = if (fuzzy) entityNameMatchesFuzzy(row, subject) else entityNameMatchesExact(row, subject)
+        val nameOk = if (fuzzy) entityNameMatchesFuzzy(row, subject, q.kind) else entityNameMatchesExact(row, subject)
         return nameOk &&
             matchesEntity(q.kind, description) &&
             q.year?.let { description.contains(it) } != false

@@ -19,6 +19,8 @@ class ImageFileFormatTest {
         assertEquals(ImageFileFormat("image/svg+xml", "svg"),
             detectImageFileFormat("  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".toByteArray()))
         assertNull(detectImageFileFormat(byteArrayOf(1, 2, 3, 4)))
+        val longCommentSvg = ("<!-- " + "x".repeat(700) + " -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").toByteArray()
+        assertEquals(ImageFileFormat("image/svg+xml", "svg"), detectImageFileFormat(longCommentSvg))
     }
 
     @Test

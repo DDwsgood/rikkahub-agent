@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -139,6 +141,10 @@ internal class EncryptedCredentialStore<T>(
         var committed = false
         try {
             storeMutex.withLock {
+                // Cancellation before the non-cancellable write section begins must abort without
+                // touching disk. Once the write starts it runs to completion and is reported as
+                // committed so the repository can keep the matching in-memory state.
+                currentCoroutineContext().ensureActive()
                 withContext(NonCancellable + ioDispatcher) {
                     saveLocked(state, quarantineUnreadablePrimary = true)
                     committed = true
@@ -160,6 +166,7 @@ internal class EncryptedCredentialStore<T>(
         var committed = false
         try {
             storeMutex.withLock {
+                currentCoroutineContext().ensureActive()
                 withContext(NonCancellable + ioDispatcher) {
                     replaceAfterUnreadableLocked(state)
                     committed = true
@@ -279,6 +286,23 @@ internal class EncryptedCredentialStore<T>(
                 }
 
                 is CandidateRead.Failed -> {
+                    // Only deterministic ciphertext corruption may be skipped in favor of an
+                    // older candidate. Transient I/O/keystore failures and newer/unsupported
+                    // formats must stop recovery and leave every artifact untouched; falling back
+                    // past them could roll back newer credentials or overwrite a future-version
+                    // backup with stale data.
+                    if (read.failure != CredentialFailure.CORRUPT) {
+                        CredentialLog.warn(
+                            tag,
+                            "Refusing to recover past ${candidate.source}: failure=${read.failure}",
+                            read.cause,
+                        )
+                        return CredentialLoadResult.Unreadable(
+                            failure = read.failure,
+                            cause = read.cause,
+                            quarantinedPath = quarantinedPath,
+                        )
+                    }
                     if (lastFailure == null) {
                         lastFailure = CandidateFailure(read.failure, read.cause)
                     }
@@ -466,14 +490,25 @@ internal class EncryptedCredentialStore<T>(
 
     /**
      * Ensures `.bak` is the best available valid backup before stale backup artifacts are deleted.
-     * If a fallback backup replacement crashed after moving `.bak` aside, promote the newest valid
-     * `.bak.new`/`.bak.old-*` copy back to `.bak` instead of deleting the only good backup.
+     *
+     * A transient I/O/keystore failure or an unsupported (newer) format on `.bak` leaves `.bak` and
+     * every variant untouched: overwriting them could destroy the only readable copy. Variants that
+     * could not be classified deterministically are likewise never deleted. When `.bak` is valid
+     * but a newer valid `.bak.new`/`.bak.old-*` exists (for example after a crash mid backup
+     * rotation), the newer copy is promoted before stale variants are cleaned up.
      */
     private fun normalizeBackup() {
-        if (fileOps.exists(backupFile) && readCandidate(backupFile) is CandidateRead.Success) {
-            deleteBackupVariants()
+        val backupRead = if (fileOps.exists(backupFile)) readCandidate(backupFile) else null
+        if (backupRead is CandidateRead.Failed && backupRead.failure != CredentialFailure.CORRUPT) {
+            CredentialLog.warn(
+                tag,
+                "Leaving backup credential files untouched after backup read failed: " +
+                    "failure=${backupRead.failure}",
+                backupRead.cause,
+            )
             return
         }
+
         val variants = buildList {
             if (fileOps.exists(backupStagingFile)) {
                 add(RecoveryCandidate(backupStagingFile, CredentialRecoverySource.BACKUP_STAGING, 0))
@@ -486,33 +521,65 @@ internal class EncryptedCredentialStore<T>(
                 .thenBy { it.priority }
                 .thenBy { it.file.name }
         )
+
+        var hadIndeterminateFailure = false
+        val validVariants = ArrayList<Pair<RecoveryCandidate, CandidateRead.Success<T>>>()
         for (candidate in variants) {
-            val read = readCandidate(candidate.file)
-            if (read !is CandidateRead.Success) continue
+            when (val read = readCandidate(candidate.file)) {
+                is CandidateRead.Success -> validVariants += candidate to read
+                is CandidateRead.Failed -> {
+                    if (read.failure != CredentialFailure.CORRUPT) {
+                        hadIndeterminateFailure = true
+                        CredentialLog.warn(
+                            tag,
+                            "Keeping backup variant ${candidate.file.name} after read failed: " +
+                                "failure=${read.failure}",
+                            read.cause,
+                        )
+                    }
+                }
+            }
+        }
+
+        val currentBackup = backupRead as? CandidateRead.Success<T>
+        val replacement = if (currentBackup == null) {
+            // `.bak` is missing or deterministically corrupt: promote the newest valid variant.
+            validVariants.firstOrNull()?.second
+        } else {
+            // `.bak` is valid: only promote a variant that is at least as new as `.bak` and has
+            // different bytes, so a stale `.bak.old-*` copy can never downgrade a valid backup.
+            val backupMtime = backupFile.lastModified()
+            validVariants.firstOrNull { (candidate, read) ->
+                !read.rawBytes.contentEquals(currentBackup.rawBytes) && (
+                    (candidate.source == CredentialRecoverySource.BACKUP_STAGING &&
+                        candidate.file.lastModified() >= backupMtime) ||
+                        candidate.file.lastModified() > backupMtime
+                    )
+            }?.second
+        }
+
+        if (replacement != null) {
             val repaired = try {
-                fileOps.writeAndSync(backupRepairFile, read.rawBytes)
+                fileOps.writeAndSync(backupRepairFile, replacement.rawBytes)
                 fileOps.atomicReplace(backupRepairFile, backupFile)
                 fileOps.syncDirectory(directory)
                 true
             } catch (e: Exception) {
                 runCatching { fileOps.delete(backupRepairFile) }
-                CredentialLog.warn(
-                    tag,
-                    "Could not repair backup credential file from ${candidate.file.name}",
-                    e,
-                )
+                CredentialLog.warn(tag, "Could not repair backup credential file", e)
                 false
             }
-            if (repaired) {
-                CredentialLog.warn(
-                    tag,
-                    "Repaired backup credential file from ${candidate.file.name}",
-                )
-                deleteBackupVariants()
+            if (!repaired) {
+                // Never delete variants when promoting the best candidate failed; the variant may
+                // be the only complete copy left.
+                return
             }
-            return
+            CredentialLog.warn(tag, "Repaired backup credential file")
         }
-        deleteBackupVariants()
+
+        if (!hadIndeterminateFailure) {
+            deleteBackupVariants()
+        }
     }
 
     private fun deleteBackupVariants() {

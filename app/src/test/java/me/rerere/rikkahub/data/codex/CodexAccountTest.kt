@@ -785,6 +785,62 @@ class CodexAccountTest {
         assertEquals(1, calls.get())
     }
 
+    @Test
+    fun `rotation cancellation keeps refreshed token in memory and retries saving on next acquire`() = runBlocking {
+        val storage = InMemoryCodexStorage(
+            CodexAccountState(
+                accounts = listOf(
+                    account("acc-a").copy(
+                        accessToken = "old-access",
+                        refreshToken = "old-refresh",
+                        expiresAt = 0L,
+                    )
+                )
+            )
+        )
+        val calls = AtomicInteger(0)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+        val repo = CodexAccountRepository(storage, client, json)
+        storage.throwCancellationOnWrite = true
+
+        val error = runCatching { repo.acquireAccount() }.exceptionOrNull()
+
+        assertTrue(error is CancellationException)
+        assertEquals("new-access", repo.accounts.value.single().accessToken)
+        assertEquals("new-refresh", repo.accounts.value.single().refreshToken)
+        assertEquals(CredentialStatus.Degraded, repo.credentialStatus.value)
+        assertEquals(
+            "old-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+
+        storage.throwCancellationOnWrite = false
+        val next = repo.acquireAccount()
+
+        assertEquals("new-access", next.accessToken)
+        assertEquals("new-refresh", next.refreshToken)
+        assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+        assertEquals(
+            "new-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+        assertEquals(1, calls.get())
+    }
+
     private class InMemoryCodexStorage(
         private var state: CodexAccountState = CodexAccountState(),
     ) : CodexStateStorage {
@@ -794,17 +850,20 @@ class CodexAccountTest {
             private set
         var loadResult: CredentialLoadResult<CodexAccountState>? = null
         var failWrites: Boolean = false
+        var throwCancellationOnWrite: Boolean = false
 
         override suspend fun load(): CredentialLoadResult<CodexAccountState> =
             loadResult ?: CredentialLoadResult.Loaded(state)
 
         override suspend fun save(state: CodexAccountState) {
+            if (throwCancellationOnWrite) throw CancellationException("injected write cancellation")
             if (failWrites) throw CredentialWriteException("injected write failure")
             this.state = state
             writeCount++
         }
 
         override suspend fun replaceAfterUnreadable(state: CodexAccountState) {
+            if (throwCancellationOnWrite) throw CancellationException("injected write cancellation")
             if (failWrites) throw CredentialWriteException("injected write failure")
             this.state = state
             replaceCount++

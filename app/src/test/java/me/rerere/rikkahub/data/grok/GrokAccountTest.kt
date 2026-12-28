@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.grok
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -151,6 +152,62 @@ class GrokAccountTest {
     }
 
     @Test
+    fun `rotation cancellation keeps refreshed token in memory and retries saving on next acquire`() = runBlocking {
+        val storage = InMemoryGrokStorage(
+            GrokAccountState(
+                accounts = listOf(
+                    account("a").copy(
+                        accessToken = "old-access",
+                        refreshToken = "old-refresh",
+                        expiresAt = 0L,
+                    )
+                )
+            )
+        )
+        val calls = AtomicInteger(0)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+        val repo = GrokAccountRepository(storage, client, json)
+        storage.throwCancellationOnWrite = true
+
+        val error = runCatching { repo.acquireAccount() }.exceptionOrNull()
+
+        assertTrue(error is CancellationException)
+        assertEquals("new-access", repo.accounts.value.single().accessToken)
+        assertEquals("new-refresh", repo.accounts.value.single().refreshToken)
+        assertEquals(CredentialStatus.Degraded, repo.credentialStatus.value)
+        assertEquals(
+            "old-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+
+        storage.throwCancellationOnWrite = false
+        val next = repo.acquireAccount()
+
+        assertEquals("new-access", next.accessToken)
+        assertEquals("new-refresh", next.refreshToken)
+        assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+        assertEquals(
+            "new-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+        assertEquals(1, calls.get())
+    }
+
+    @Test
     fun `credential status stays Loading until initial async load completes`() = runBlocking {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -202,17 +259,20 @@ class GrokAccountTest {
             private set
         var loadResult: CredentialLoadResult<GrokAccountState>? = null
         var failWrites: Boolean = false
+        var throwCancellationOnWrite: Boolean = false
 
         override suspend fun load(): CredentialLoadResult<GrokAccountState> =
             loadResult ?: CredentialLoadResult.Loaded(state)
 
         override suspend fun save(state: GrokAccountState) {
+            if (throwCancellationOnWrite) throw CancellationException("injected write cancellation")
             if (failWrites) throw CredentialWriteException("injected write failure")
             this.state = state
             writeCount++
         }
 
         override suspend fun replaceAfterUnreadable(state: GrokAccountState) {
+            if (throwCancellationOnWrite) throw CancellationException("injected write cancellation")
             if (failWrites) throw CredentialWriteException("injected write failure")
             this.state = state
             replaceCount++

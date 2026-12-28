@@ -1,9 +1,11 @@
 package me.rerere.rikkahub.data.credential
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -28,10 +30,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 class EncryptedCredentialStoreTest {
     private val tempDirs = mutableListOf<File>()
@@ -49,11 +55,15 @@ class EncryptedCredentialStoreTest {
         var createCount: Int = 0
         var existingCalls: Int = 0
         var failExistingOnce: Boolean = false
+        var failExistingOnCall: Int? = null
 
         override fun existingKeyOrNull(): SecretKey? {
             existingCalls++
             if (failExistingOnce) {
                 failExistingOnce = false
+                throw KeyStoreException("injected transient key failure")
+            }
+            if (existingCalls == failExistingOnCall) {
                 throw KeyStoreException("injected transient key failure")
             }
             return key
@@ -378,6 +388,112 @@ class EncryptedCredentialStoreTest {
     }
 
     @Test
+    fun `corrupt primary does not fall back past a newer backup that fails with io`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        store.save("v2")
+        val backupBefore = backup(dir).readBytes()
+        val tmp = File(dir, "creds.enc.tmp").apply {
+            writeBytes(crypto.encrypt("older-tmp".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        val corrupt = primary(dir).readBytes().copyOf(10)
+        primary(dir).writeBytes(corrupt)
+        ops.failReadsWhen = { it.name == "creds.enc.bak" }
+
+        val result = store.load() as CredentialLoadResult.Unreadable
+
+        assertEquals(CredentialFailure.IO, result.failure)
+        assertNotNull(result.quarantinedPath)
+        assertArrayEquals(corrupt, primary(dir).readBytes())
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
+        assertTrue(tmp.exists())
+        assertEquals("older-tmp", crypto.decrypt(tmp.readBytes()).plaintext.decodeToString())
+    }
+
+    @Test
+    fun `corrupt primary does not fall back past a newer backup on transient key failure`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        val backupBefore = backup(dir).readBytes()
+        val tmp = File(dir, "creds.enc.tmp").apply {
+            writeBytes(crypto.encrypt("older-tmp".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        val corrupt = primary(dir).readBytes().copyOf(10)
+        primary(dir).writeBytes(corrupt)
+        keys.createCount = 0
+        keys.failExistingOnce = true
+
+        val result = store.load() as CredentialLoadResult.Unreadable
+
+        assertEquals(CredentialFailure.KEY_UNAVAILABLE, result.failure)
+        assertNotNull(result.quarantinedPath)
+        assertArrayEquals(corrupt, primary(dir).readBytes())
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
+        assertTrue(tmp.exists())
+        assertEquals(0, keys.createCount)
+    }
+
+    @Test
+    fun `corrupt primary does not fall back past a newer backup in unsupported format`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        val unsupported = backup(dir).readBytes().copyOf().also {
+            it[CredentialEnvelope.MAGIC_SIZE] = 99
+        }
+        backup(dir).writeBytes(unsupported)
+        val tmp = File(dir, "creds.enc.tmp").apply {
+            writeBytes(crypto.encrypt("older-tmp".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        val corrupt = primary(dir).readBytes().copyOf(10)
+        primary(dir).writeBytes(corrupt)
+
+        val result = store.load() as CredentialLoadResult.Unreadable
+
+        assertEquals(CredentialFailure.UNSUPPORTED_FORMAT, result.failure)
+        assertNotNull(result.quarantinedPath)
+        assertArrayEquals(corrupt, primary(dir).readBytes())
+        assertArrayEquals(unsupported, backup(dir).readBytes())
+        assertTrue(tmp.exists())
+    }
+
+    @Test
+    fun `corrupt newer backup candidate is skipped in favor of older valid tmp`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        backup(dir).writeBytes(byteArrayOf(1, 2, 3))
+        val tmp = File(dir, "creds.enc.tmp").apply {
+            writeBytes(crypto.encrypt("from-older-tmp".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        primary(dir).writeBytes(primary(dir).readBytes().copyOf(10))
+
+        val recovered = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("from-older-tmp", recovered.state)
+        assertEquals(CredentialRecoverySource.LEGACY_TMP, recovered.recoveredFrom)
+        assertFalse(tmp.exists())
+    }
+
+    @Test
     fun `newer staging wins over rotated backup and is consumed after recovery`() = runBlocking {
         val dir = newDir()
         val keys = TestKeyProvider()
@@ -526,6 +642,229 @@ class EncryptedCredentialStoreTest {
     }
 
     @Test
+    fun `valid backup staging recovers missing primary and is promoted to backup`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        val candidate = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("from-bak-new".toByteArray()))
+        }
+
+        val recovered = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("from-bak-new", recovered.state)
+        assertEquals(CredentialRecoverySource.BACKUP_STAGING, recovered.recoveredFrom)
+        assertTrue(primary(dir).exists())
+        assertTrue(backup(dir).exists())
+        assertEquals(
+            "from-bak-new",
+            crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString(),
+        )
+        assertFalse(candidate.exists())
+        assertEquals("from-bak-new", (store.load() as CredentialLoadResult.Loaded).state)
+    }
+
+    @Test
+    fun `valid backup is not overwritten by an older backup variant`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val backupBefore = backup(dir).readBytes()
+        val old = File(dir, "creds.enc.bak.old-1111").apply {
+            writeBytes(crypto.encrypt("v1".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v3", loaded.state)
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
+        assertEquals("v2", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertFalse(old.exists())
+    }
+
+    @Test
+    fun `backup io failure leaves backup and variants untouched`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val backupBefore = backup(dir).readBytes()
+        val old = File(dir, "creds.enc.bak.old-2222").apply {
+            writeBytes(crypto.encrypt("v1".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        val oldBefore = old.readBytes()
+        val staging = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("v4".toByteArray()))
+            setLastModified(backup(dir).lastModified() + 10_000)
+        }
+        val stagingBefore = staging.readBytes()
+        ops.failReadsWhen = { it.name == "creds.enc.bak" }
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v3", loaded.state)
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
+        assertTrue(old.exists())
+        assertArrayEquals(oldBefore, old.readBytes())
+        assertTrue(staging.exists())
+        assertArrayEquals(stagingBefore, staging.readBytes())
+    }
+
+    @Test
+    fun `backup transient key failure leaves backup and variants untouched`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val backupBefore = backup(dir).readBytes()
+        val old = File(dir, "creds.enc.bak.old-3333").apply {
+            writeBytes(crypto.encrypt("v1".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        val oldBefore = old.readBytes()
+        // The valid primary read consumes key lookup #1; the backup read fails transiently on #2.
+        keys.existingCalls = 0
+        keys.failExistingOnCall = 2
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v3", loaded.state)
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
+        assertTrue(old.exists())
+        assertArrayEquals(oldBefore, old.readBytes())
+    }
+
+    @Test
+    fun `unsupported backup format is preserved with its variants`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val unsupported = backup(dir).readBytes().copyOf().also {
+            it[CredentialEnvelope.MAGIC_SIZE] = 99
+        }
+        backup(dir).writeBytes(unsupported)
+        val old = File(dir, "creds.enc.bak.old-4444").apply {
+            writeBytes(crypto.encrypt("v1".toByteArray()))
+            setLastModified(backup(dir).lastModified() - 10_000)
+        }
+        val oldBefore = old.readBytes()
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v3", loaded.state)
+        assertArrayEquals(unsupported, backup(dir).readBytes())
+        assertTrue(old.exists())
+        assertArrayEquals(oldBefore, old.readBytes())
+    }
+
+    @Test
+    fun `variant read failure preserves the only backup candidate`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        val candidate = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("v2".toByteArray()))
+        }
+        val candidateBefore = candidate.readBytes()
+        ops.failReadsWhen = { it.name == "creds.enc.bak.new" }
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v1", loaded.state)
+        assertTrue(candidate.exists())
+        assertArrayEquals(candidateBefore, candidate.readBytes())
+        assertFalse(backup(dir).exists())
+    }
+
+    @Test
+    fun `newer valid backup staging is promoted over backup and then cleaned`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val staging = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("v3".toByteArray()))
+            setLastModified(backup(dir).lastModified() + 10_000)
+        }
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v3", loaded.state)
+        assertEquals("v3", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertFalse(staging.exists())
+    }
+
+    @Test
+    fun `missing backup is repaired from valid backup staging and cleaned`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        val candidate = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("v1".toByteArray()))
+        }
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v1", loaded.state)
+        assertTrue(backup(dir).exists())
+        assertEquals("v1", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertFalse(candidate.exists())
+    }
+
+    @Test
+    fun `failed backup promotion keeps the valid variant and previous backup`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val backupBefore = backup(dir).readBytes()
+        val staging = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("v3".toByteArray()))
+            setLastModified(backup(dir).lastModified() + 10_000)
+        }
+        val stagingBefore = staging.readBytes()
+        ops.failAtomicReplaceWhen = { _, target -> target.name == "creds.enc.bak" }
+
+        val loaded = store.load() as CredentialLoadResult.Loaded
+
+        assertEquals("v3", loaded.state)
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
+        assertTrue(staging.exists())
+        assertArrayEquals(stagingBefore, staging.readBytes())
+        assertFalse(File(dir, "creds.enc.bak.repair").exists())
+    }
+
+    @Test
     fun `replaceAfterUnreadable with missing primary writes new state and preserves backup`() = runBlocking {
         val dir = newDir()
         val keys = TestKeyProvider()
@@ -557,6 +896,28 @@ class EncryptedCredentialStoreTest {
 
         assertArrayEquals(corrupt, primary(dir).readBytes())
         assertFalse(File(dir, "creds.enc.new").exists())
+        assertTrue(dir.listFiles().orEmpty().none { it.name.contains(".corrupt-") })
+    }
+
+    @Test
+    fun `load refuses to restore when corrupt primary cannot be quarantined`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        store.save("v2")
+        val backupBefore = backup(dir).readBytes()
+        val corrupt = primary(dir).readBytes().copyOf(10)
+        primary(dir).writeBytes(corrupt)
+        ops.failWritesWhen = { it.name.contains(".corrupt-") }
+
+        val result = store.load() as CredentialLoadResult.Unreadable
+
+        assertEquals(CredentialFailure.CORRUPT, result.failure)
+        assertNull(result.quarantinedPath)
+        assertArrayEquals(corrupt, primary(dir).readBytes())
+        assertArrayEquals(backupBefore, backup(dir).readBytes())
         assertTrue(dir.listFiles().orEmpty().none { it.name.contains(".corrupt-") })
     }
 
@@ -599,7 +960,7 @@ class EncryptedCredentialStoreTest {
             store.load() as CredentialLoadResult.Unreadable
         }
         val quarantines = dir.listFiles().orEmpty().filter { it.name.startsWith("creds.enc.corrupt-") }
-        assertTrue("quarantines=${quarantines.size}", quarantines.size in 1..3)
+        assertEquals("quarantines=${quarantines.map { it.name }}", 3, quarantines.size)
     }
 
     @Test
@@ -649,6 +1010,80 @@ class EncryptedCredentialStoreTest {
 
         assertTrue(completedNormally.get())
         assertEquals("v2", (store.load() as CredentialLoadResult.Loaded).state)
+        assertFalse(File(dir, "creds.enc.new").exists())
+    }
+
+    @Test
+    fun `cancelled save does not write and propagates cancellation`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        val primaryBefore = primary(dir).readBytes()
+
+        val error = runPreCancelled { store.save("v2") }
+
+        assertTrue("error=$error", error is CancellationException)
+        assertArrayEquals(primaryBefore, primary(dir).readBytes())
+        assertFalse(File(dir, "creds.enc.new").exists())
+    }
+
+    @Test
+    fun `cancelled replaceAfterUnreadable does not quarantine or write`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val store = newStore(primary(dir), keys)
+        store.save("v1")
+        val corrupt = primary(dir).readBytes().copyOf(10)
+        primary(dir).writeBytes(corrupt)
+
+        val error = runPreCancelled { store.replaceAfterUnreadable("v2") }
+
+        assertTrue("error=$error", error is CancellationException)
+        assertArrayEquals(corrupt, primary(dir).readBytes())
+        assertFalse(File(dir, "creds.enc.new").exists())
+        assertTrue(dir.listFiles().orEmpty().none { it.name.contains(".corrupt-") })
+    }
+
+    @Test
+    fun `cancellation while waiting for store lock does not write`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val ops = FaultyFileOps()
+        val storeA = newStore(primary(dir), keys, fileOps = ops)
+        val storeB = newStore(primary(dir), keys, fileOps = ops)
+        storeA.save("v1")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        ops.afterWrite = { file ->
+            if (file.name == "creds.enc.new") {
+                entered.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        val first = launch(Dispatchers.Default) { storeA.save("v2") }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+        val ready = CountDownLatch(1)
+        val caught = AtomicReference<Throwable?>(null)
+        val second = launch(Dispatchers.Default) {
+            ready.countDown()
+            try {
+                storeB.save("v3")
+            } catch (t: Throwable) {
+                caught.set(t)
+            }
+        }
+        assertTrue(ready.await(5, TimeUnit.SECONDS))
+        // Let the second caller reach (or approach) the per-file mutex wait before cancelling it.
+        kotlinx.coroutines.yield()
+        second.cancel()
+        second.join()
+        release.countDown()
+        first.join()
+
+        assertTrue("caught=${caught.get()}", caught.get() is CancellationException)
+        assertEquals("v2", (storeA.load() as CredentialLoadResult.Loaded).state)
         assertFalse(File(dir, "creds.enc.new").exists())
     }
 
@@ -889,6 +1324,28 @@ class EncryptedCredentialStoreTest {
         } catch (e: CredentialWriteException) {
             assertNotNull(e)
         }
+    }
+
+    private suspend fun runPreCancelled(block: suspend () -> Unit): Throwable? = coroutineScope {
+        val suspended = CountDownLatch(1)
+        val continuationRef = AtomicReference<Continuation<Unit>?>(null)
+        val caught = AtomicReference<Throwable?>(null)
+        val job = launch(Dispatchers.Default) {
+            suspendCoroutine<Unit> { continuation ->
+                continuationRef.set(continuation)
+                suspended.countDown()
+            }
+            try {
+                block()
+            } catch (t: Throwable) {
+                caught.set(t)
+            }
+        }
+        assertTrue(suspended.await(5, TimeUnit.SECONDS))
+        job.cancel()
+        continuationRef.get()!!.resume(Unit)
+        job.join()
+        caught.get()
     }
 
     private class FaultyFileOps(

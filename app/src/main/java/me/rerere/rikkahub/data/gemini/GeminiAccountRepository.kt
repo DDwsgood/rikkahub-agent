@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.atomic.AtomicReference
 
 class GeminiAccountRepository internal constructor(
     private val store: AccountStateStorage<GeminiAccountState>,
@@ -260,29 +262,59 @@ class GeminiAccountRepository internal constructor(
         if (!force && account.expiresAt > System.currentTimeMillis() + REFRESH_MARGIN_MS) {
             return account
         }
-        val response = withContext(Dispatchers.IO) {
-            client.newCall(
-                Request.Builder()
-                    .url(GeminiOAuthManager.TOKEN_URL)
-                    .post(
-                        FormBody.Builder()
-                            .add("client_id", GeminiOAuthManager.CLIENT_ID)
-                            .add("client_secret", GeminiOAuthManager.CLIENT_SECRET)
-                            .add("refresh_token", account.refreshToken)
-                            .add("grant_type", "refresh_token")
-                            .build()
+        val receivedResponse = AtomicReference<GeminiRefreshResponse?>(null)
+        val response = try {
+            withContext(Dispatchers.IO) {
+                val response = client.newCall(
+                    Request.Builder()
+                        .url(GeminiOAuthManager.TOKEN_URL)
+                        .post(
+                            FormBody.Builder()
+                                .add("client_id", GeminiOAuthManager.CLIENT_ID)
+                                .add("client_secret", GeminiOAuthManager.CLIENT_SECRET)
+                                .add("refresh_token", account.refreshToken)
+                                .add("grant_type", "refresh_token")
+                                .build()
+                        )
+                        .build()
+                ).await()
+                GeminiRefreshResponse(response.code, response.body.string()).also {
+                    receivedResponse.set(it)
+                }
+            }
+        } catch (e: CancellationException) {
+            // A refresh response that was already received may contain a rotated refresh token
+            // the server has consumed. Applying it in a non-cancellable section keeps the new
+            // token in memory (or persisted) before cancellation is propagated.
+            receivedResponse.get()?.let { received ->
+                try {
+                    withContext(NonCancellable) {
+                        applyRefreshResponse(account, received)
+                    }
+                } catch (applyError: Exception) {
+                    CredentialLog.warn(
+                        TAG,
+                        "Failed to apply received Gemini refresh response after cancellation",
+                        applyError,
                     )
-                    .build()
-            ).await()
+                }
+            }
+            throw e
         }
-        val responseBody = response.body.string()
-        if (!response.isSuccessful) {
-            if (isGeminiRefreshAuthenticationFailure(response.code, responseBody, json)) {
+        return applyRefreshResponse(account, response)
+    }
+
+    private suspend fun applyRefreshResponse(
+        account: GeminiAccount,
+        response: GeminiRefreshResponse,
+    ): GeminiAccount {
+        if (response.code !in 200..299) {
+            if (isGeminiRefreshAuthenticationFailure(response.code, response.body, json)) {
                 replaceAccount(account.id) { it.copy(tokenStatus = GeminiTokenStatus.INVALID) }
             }
             error("Token refresh failed: ${response.code}")
         }
-        val token = json.parseToJsonElement(responseBody).jsonObject
+        val token = json.parseToJsonElement(response.body).jsonObject
         val updated = account.copy(
             accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull
                 ?: error("Missing refreshed access token"),
@@ -476,6 +508,19 @@ class GeminiAccountRepository internal constructor(
                 store.save(newState)
             }
         } catch (e: CancellationException) {
+            if (allowDegradedCommitOnWriteFailure) {
+                // Cancellation before the write commits must not discard a rotated refresh token
+                // that has already been consumed server-side. Keep the new token in memory and
+                // retry persisting it on later calls, then propagate cancellation.
+                commitState(newState)
+                pendingPersistence = true
+                _credentialStatus.value = CredentialStatus.Degraded
+                CredentialLog.warn(
+                    TAG,
+                    "Refreshed Gemini credentials kept in memory after cancelled persistence; retry pending",
+                    e,
+                )
+            }
             throw e
         } catch (e: Exception) {
             if (allowDegradedCommitOnWriteFailure) {
@@ -513,6 +558,8 @@ class GeminiAccountRepository internal constructor(
         private val JSON_MEDIA_TYPE = "application/json".toMediaType()
     }
 }
+
+private data class GeminiRefreshResponse(val code: Int, val body: String)
 
 private data class GeminiIdentity(
     val email: String = "",

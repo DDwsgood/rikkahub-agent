@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.codex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,7 @@ import me.rerere.rikkahub.data.credential.CredentialWriteException
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.util.concurrent.atomic.AtomicReference
 
 class CodexAccountRepository internal constructor(
     private val store: CodexStateStorage,
@@ -293,28 +295,58 @@ class CodexAccountRepository internal constructor(
         if (!force && account.expiresAt > System.currentTimeMillis() + REFRESH_MARGIN_MS) {
             return account
         }
-        val response = withContext(Dispatchers.IO) {
-            val body = FormBody.Builder()
-                .add("grant_type", "refresh_token")
-                .add("client_id", CodexOAuthManager.CLIENT_ID)
-                .add("refresh_token", account.refreshToken)
-                .add("scope", CodexOAuthManager.REFRESH_SCOPES)
-                .build()
-            client.newCall(
-                Request.Builder()
-                    .url(CodexOAuthManager.TOKEN_URL)
-                    .post(body)
+        val receivedResponse = AtomicReference<CodexRefreshResponse?>(null)
+        val response = try {
+            withContext(Dispatchers.IO) {
+                val body = FormBody.Builder()
+                    .add("grant_type", "refresh_token")
+                    .add("client_id", CodexOAuthManager.CLIENT_ID)
+                    .add("refresh_token", account.refreshToken)
+                    .add("scope", CodexOAuthManager.REFRESH_SCOPES)
                     .build()
-            ).await()
+                val response = client.newCall(
+                    Request.Builder()
+                        .url(CodexOAuthManager.TOKEN_URL)
+                        .post(body)
+                        .build()
+                ).await()
+                CodexRefreshResponse(response.code, response.body.string()).also {
+                    receivedResponse.set(it)
+                }
+            }
+        } catch (e: CancellationException) {
+            // A refresh response that was already received may contain a rotated refresh token
+            // the server has consumed. Applying it in a non-cancellable section keeps the new
+            // token in memory (or persisted) before cancellation is propagated.
+            receivedResponse.get()?.let { received ->
+                try {
+                    withContext(NonCancellable) {
+                        applyRefreshResponse(account, received)
+                    }
+                } catch (applyError: Exception) {
+                    CredentialLog.warn(
+                        TAG,
+                        "Failed to apply received Codex refresh response after cancellation",
+                        applyError,
+                    )
+                }
+            }
+            throw e
         }
-        val responseBody = response.body.string()
-        if (!response.isSuccessful) {
-            if (isCodexRefreshAuthenticationFailure(response.code, responseBody, json)) {
+        return applyRefreshResponse(account, response)
+    }
+
+    private suspend fun applyRefreshResponse(
+        account: CodexAccount,
+        response: CodexRefreshResponse,
+    ): CodexAccount {
+        if (response.code !in 200..299) {
+            if (isCodexRefreshAuthenticationFailure(response.code, response.body, json)) {
                 markInvalidLocked(account.id)
             }
             error("Token refresh failed: ${response.code}")
         }
-        val token = json.parseToJsonElement(responseBody).jsonObject
+        val token = json.parseToJsonElement(response.body).jsonObject
         val updated = account.copy(
             accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull
                 ?: error("Missing refreshed access token"),
@@ -425,6 +457,19 @@ class CodexAccountRepository internal constructor(
                 store.save(newState)
             }
         } catch (e: CancellationException) {
+            if (allowDegradedCommitOnWriteFailure) {
+                // Cancellation before the write commits must not discard a rotated refresh token
+                // that has already been consumed server-side. Keep the new token in memory and
+                // retry persisting it on later calls, then propagate cancellation.
+                commitState(newState)
+                pendingPersistence = true
+                _credentialStatus.value = CredentialStatus.Degraded
+                CredentialLog.warn(
+                    TAG,
+                    "Refreshed Codex credentials kept in memory after cancelled persistence; retry pending",
+                    e,
+                )
+            }
             throw e
         } catch (e: Exception) {
             if (allowDegradedCommitOnWriteFailure) {
@@ -458,6 +503,8 @@ class CodexAccountRepository internal constructor(
         private const val TAG = "CodexAccountRepository"
     }
 }
+
+private data class CodexRefreshResponse(val code: Int, val body: String)
 
 internal fun isCodexRefreshAuthenticationFailure(
     statusCode: Int,

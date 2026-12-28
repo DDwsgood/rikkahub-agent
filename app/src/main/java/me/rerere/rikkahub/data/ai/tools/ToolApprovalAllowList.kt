@@ -54,6 +54,7 @@ object ToolApprovalAllowList {
         return perChat.asSequence()
             .filter { it.startsWith(prefix) }
             .map { it.removePrefix(prefix) }
+            .filter(ToolApprovalDefaults::allowsAlwaysAllow)
             .sorted()
             .toList()
     }

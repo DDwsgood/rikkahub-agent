@@ -20,10 +20,24 @@ class CodeModeApprovalUnifiedTest {
                 isInnerToolAutoApproved = { false },
             ),
         )
+        // Fail-closed default: an unclassified tool is gated even when the stale tool
+        // declaration reports needsApproval=false. No explicit user/allow-list grant is present.
         assertFalse(
             isCodeModeInnerToolAllowed(
                 toolName = "unclassified_tool",
                 needsApproval = false,
+                approvedByUser = false,
+                allowCodeModeInnerTools = false,
+                isHeadless = false,
+                isInnerToolAutoApproved = { false },
+            ),
+        )
+        // An explicit user allow-list grant remains an intentional exception for non-critical
+        // gated tools (and is still blocked for NO_ALWAYS_ALLOW tools below).
+        assertTrue(
+            isCodeModeInnerToolAllowed(
+                toolName = "send_sms",
+                needsApproval = true,
                 approvedByUser = false,
                 allowCodeModeInnerTools = false,
                 isHeadless = false,

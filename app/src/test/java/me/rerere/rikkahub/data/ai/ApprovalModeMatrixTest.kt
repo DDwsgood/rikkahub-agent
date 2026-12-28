@@ -185,5 +185,26 @@ class ApprovalModeMatrixTest {
             review = review,
         )
         assertEquals(ToolReviewAction.ALLOW, fullAccess.action)
+
+        val manualAlwaysAllowed = ToolApprovalDecision.evaluateNonInteractive(
+            mode = ChatPermissionMode.MANUAL,
+            toolName = "clipboard_tool",
+            args = JsonObject(emptyMap()),
+            toolNeedsApproval = false,
+            autoApproved = true,
+            review = review,
+        )
+        assertEquals(ToolReviewAction.ALLOW, manualAlwaysAllowed.action)
+
+        val manualCriticalAlwaysAllowed = ToolApprovalDecision.evaluateNonInteractive(
+            mode = ChatPermissionMode.MANUAL,
+            toolName = "mcp_add",
+            args = JsonObject(emptyMap()),
+            toolNeedsApproval = false,
+            autoApproved = true,
+            review = review,
+        )
+        assertEquals(ToolReviewAction.ASK_USER, manualCriticalAlwaysAllowed.action)
+        assertEquals("reviews must still only have run once", 1, reviewerCalls)
     }
 }

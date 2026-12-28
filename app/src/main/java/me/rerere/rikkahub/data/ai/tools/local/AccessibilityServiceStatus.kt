@@ -62,7 +62,7 @@ internal fun evaluateAccessibilityServiceStatus(
         !facts.enabledInSettings && !facts.systemBound && !facts.instancePresent -> "accessibility_disabled"
         facts.instancePresent && !facts.lifecycleConnected -> "accessibility_connection_stale"
         connected && responsive == false -> "accessibility_unresponsive"
-        facts.enabledInSettings && !facts.systemBound && !connected -> "accessibility_not_bound"
+        facts.enabledInSettings && !facts.systemBound -> "accessibility_not_bound"
         facts.enabledInSettings && facts.systemBound && !connected -> "accessibility_not_connected"
         !facts.enabledInSettings -> "accessibility_disabled"
         else -> "accessibility_not_active"

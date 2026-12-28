@@ -267,11 +267,16 @@ class MessageFtsManager(private val database: AppDatabase) {
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: String? = null,
+        visibleMainBotOnly: Boolean = false,
     ): List<MessageSearchResult> = withContext(Dispatchers.IO) {
+        require(!visibleMainBotOnly || assistantId != null) {
+            "visibleMainBotOnly search requires an assistantId"
+        }
         val results = mutableListOf<MessageSearchResult>()
         val assistantFilter = buildAssistantFilter(assistantId)
         val memoryOwnerFilter = buildMemoryOwnerFilter(assistantId)
-        val sql = buildSearchQuerySql(sort, assistantFilter, memoryOwnerFilter)
+        val visibilityFilter = if (visibleMainBotOnly) buildVisibleMainBotFilter() else ""
+        val sql = buildSearchQuerySql(sort, assistantFilter, memoryOwnerFilter, visibilityFilter)
         val params = buildSearchQueryParams(keyword, assistantId)
         val cursor = db.query(sql, params)
         cursor.use {
@@ -431,6 +436,20 @@ class MessageFtsManager(private val database: AppDatabase) {
             ""
         }
 
+        /**
+         * Whitelist visibility for Web/Main-Bot-scoped message search: excludes Task,
+         * Scratchpad and any unknown/future session kind at the SQL layer (before LIMIT), not
+         * by post-filtering already-truncated results. Requires no bound parameters.
+         */
+        internal fun buildVisibleMainBotFilter(): String =
+            """
+            AND NOT EXISTS (
+                SELECT 1 FROM task_sessions AS ts_visible
+                WHERE ts_visible.conversation_id = c.id
+                  AND COALESCE(ts_visible.session_kind, '') != 'main_bot'
+            )
+            """.trimIndent()
+
         internal fun buildSearchQueryParams(keyword: String, assistantId: String?): Array<String> = buildList {
             add(keyword)
             if (assistantId != null) add(assistantId)
@@ -444,6 +463,7 @@ class MessageFtsManager(private val database: AppDatabase) {
             sort: MessageSearchSort,
             assistantFilter: String = "",
             memoryOwnerFilter: String = "",
+            visibilityFilter: String = "",
         ): String = """
             SELECT message_fts.node_id, message_fts.message_id, message_fts.conversation_id,
                    message_fts.title, message_fts.update_at, message_fts.snippet, message_fts.source
@@ -466,6 +486,7 @@ class MessageFtsManager(private val database: AppDatabase) {
                 WHERE message_fts.text MATCH jieba_query(?)
                   AND NOT EXISTS (SELECT 1 FROM task_sessions ts
                                   WHERE ts.conversation_id = c.id AND ts.session_kind = 'scratchpad')
+                $visibilityFilter
                 $assistantFilter
                 UNION ALL
                 SELECT ? AS node_id,

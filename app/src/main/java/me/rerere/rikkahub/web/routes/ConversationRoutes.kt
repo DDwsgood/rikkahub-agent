@@ -207,13 +207,7 @@ internal fun Route.conversationRoutes(
     webAuth: WebAuth,
     taskSessionRepository: TaskSessionRepository? = null,
 ) {
-    suspend fun visibleId(raw: String?): Uuid {
-        val id = raw.toUuid("conversation id")
-        if (!conversationRepo.existsConversationById(id) || conversationRepo.isPrivateSession(id)) {
-            throw NotFoundException("Conversation not found")
-        }
-        return id
-    }
+    val webAccess = WebConversationAccess(conversationRepo.asWebConversationStore())
     suspend fun privateIds() = conversationRepo.historyKinds().first().filterValues {
         it == SessionKind.SCRATCHPAD || it == SessionKind.TASK
     }.keys
@@ -311,6 +305,7 @@ internal fun Route.conversationRoutes(
                     }
                     conversationRepo.getConversationsOfFolderPage(
                         folderId = folderId,
+                        assistantId = WEB_MAIN_BOT_ASSISTANT_ID,
                         offset = offset,
                         limit = limit
                     )
@@ -336,9 +331,8 @@ internal fun Route.conversationRoutes(
                 call.respond(emptyList<MessageSearchResultDto>())
                 return@get
             }
-            val results = conversationRepo.searchMessages(query)
-            val hidden = privateIds().mapTo(hashSetOf()) { it.toString() }
-            call.respond(results.filterNot { it.conversationId in hidden }.map { result ->
+            val results = webAccess.searchVisibleMessages(query)
+            call.respond(results.map { result ->
                 MessageSearchResultDto(
                     nodeId = result.nodeId,
                     messageId = result.messageId,
@@ -352,20 +346,15 @@ internal fun Route.conversationRoutes(
 
         // GET /api/conversations/{id} - Get single conversation
         get("/{id}") {
-            val uuid = visibleId(call.parameters["id"])
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-
-            val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
+            val conversation = webAccess.requireVisibleConversation(call.parameters["id"])
+            val isGenerating = chatService.getGenerationJobStateFlow(conversation.id).first() != null
             call.respond(conversation.toDto(isGenerating))
         }
 
         // DELETE /api/conversations/{id} - Delete conversation
         delete("/{id}") {
-            val uuid = visibleId(call.parameters["id"])
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-
+            val conversation = webAccess.requireVisibleConversation(call.parameters["id"])
+            val uuid = conversation.id
             if (uuid == MAIN_BOT_CONVERSATION_ID) throw ForbiddenException("Cannot delete the main bot")
             chatService.deleteHistoryConversation(conversation)
             call.respond(HttpStatusCode.NoContent)
@@ -373,27 +362,24 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/pin - Toggle pinned status
         post("/{id}/pin") {
-            val uuid = visibleId(call.parameters["id"])
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-
-            chatService.saveConversation(uuid, conversation.copy(isPinned = !conversation.isPinned))
+            val conversation = webAccess.requireVisibleConversation(call.parameters["id"])
+            chatService.saveConversation(
+                conversation.id,
+                conversation.copy(isPinned = !conversation.isPinned),
+            )
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
         // POST /api/conversations/{id}/regenerate-title - Regenerate conversation title
         post("/{id}/regenerate-title") {
-            val uuid = visibleId(call.parameters["id"])
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-
-            chatService.generateTitle(uuid, conversation, force = true)
+            val conversation = webAccess.requireVisibleConversation(call.parameters["id"])
+            chatService.generateTitle(conversation.id, conversation, force = true)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
         // POST /api/conversations/{id}/title - Update conversation title
         post("/{id}/title") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<UpdateConversationTitleRequest>()
             val title = request.title.trim()
 
@@ -409,10 +395,8 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/injections - Update conversation-scoped prompt injections
         post("/{id}/injections") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<UpdateConversationInjectionsRequest>()
-            conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
 
             chatService.initializeConversation(uuid)
             val conversation = chatService.getConversationFlow(uuid).first()
@@ -439,50 +423,31 @@ internal fun Route.conversationRoutes(
         }
 
         // POST /api/conversations/{id}/move - Move conversation to the Main Bot (single-bot mode)
+        // Strict policy: Web only exposes Main Bot conversations, so legacy-assistant
+        // conversations never reach this route (they resolve as 404 in requireVisibleId and
+        // remain local History data). Moving an already-Main-Bot conversation to the Main Bot
+        // is a no-op kept for client compatibility.
         post("/{id}/move") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             if (uuid == MAIN_BOT_CONVERSATION_ID) throw ForbiddenException("Cannot move the main bot")
             val request = call.receive<MoveConversationRequest>()
             val targetAssistantId = request.assistantId.toUuid("assistant id")
 
             val settings = settingsStore.settingsFlow.first()
             requireWebMainBotMoveTarget(settings, targetAssistantId)
-
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-            if (conversation.assistantId == WEB_MAIN_BOT_ASSISTANT_ID) {
-                // Already owned by the Main Bot; avoid clearing folder/grants on a no-op move.
-                call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
-                return@post
-            }
-
-            // Same rationale as ChatVM.moveConversationToAssistant — drop ChatScope grants
-            // because they were authorised under the previous assistant's behaviour.
-            me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(uuid)
-            chatService.saveConversation(uuid, conversation.copy(assistantId = targetAssistantId, folderId = null))
-            if (taskSessionRepository?.getById(uuid) == null) {
-                webConversationSessionRow(settings, uuid, conversation.title)?.let { session ->
-                    taskSessionRepository?.upsert(session)
-                }
-            }
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
         // POST /api/conversations/{id}/folder - Move conversation to a folder (null = unfiled)
         post("/{id}/folder") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<MoveConversationToFolderRequest>()
-
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
 
             val targetFolderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
             if (targetFolderId != null) {
                 val folder = folderRepo.getFolderById(targetFolderId)
                     ?: throw NotFoundException("Folder not found")
-                if (folder.assistantId != conversation.assistantId ||
-                    folder.assistantId != WEB_MAIN_BOT_ASSISTANT_ID
-                ) {
+                if (folder.assistantId != WEB_MAIN_BOT_ASSISTANT_ID) {
                     throw BadRequestException("Folder belongs to another assistant")
                 }
             }
@@ -493,7 +458,7 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/messages - Send a message
         post("/{id}/messages") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<SendMessageRequest>()
 
             chatService.initializeConversation(uuid)
@@ -511,7 +476,7 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/messages/{messageId}/edit - Edit a message as a new branch version
         post("/{id}/messages/{messageId}/edit") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val messageId = call.parameters["messageId"].toUuid("message id")
             val request = call.receive<EditMessageRequest>()
 
@@ -523,7 +488,7 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/fork - Create a forked conversation up to message
         post("/{id}/fork") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<ForkConversationRequest>()
             val messageId = request.messageId.toUuid("message id")
 
@@ -539,7 +504,7 @@ internal fun Route.conversationRoutes(
 
         // DELETE /api/conversations/{id}/messages/{messageId} - Delete a message
         delete("/{id}/messages/{messageId}") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val messageId = call.parameters["messageId"].toUuid("message id")
 
             chatService.initializeConversation(uuid)
@@ -550,7 +515,7 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/nodes/{nodeId}/select - Switch branch selection for a message node
         post("/{id}/nodes/{nodeId}/select") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val nodeId = call.parameters["nodeId"].toUuid("node id")
             val request = call.receive<SelectMessageNodeRequest>()
 
@@ -562,7 +527,7 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/regenerate - Regenerate message
         post("/{id}/regenerate") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<RegenerateRequest>()
             val messageId = request.messageId.toUuid("message id")
 
@@ -578,14 +543,14 @@ internal fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/stop - Stop generation
         post("/{id}/stop") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             chatService.stopGeneration(uuid)
             call.respond(HttpStatusCode.OK, mapOf("status" to "stopped"))
         }
 
         // POST /api/conversations/{id}/tool-approval - Handle tool approval
         post("/{id}/tool-approval") {
-            val uuid = visibleId(call.parameters["id"])
+            val uuid = webAccess.requireVisibleId(call.parameters["id"])
             val request = call.receive<ToolApprovalRequest>()
             dispatchWebToolApproval(uuid, request) { conversationId, toolCallId, approved, reason, answer, scope, toolName ->
                 chatService.handleToolApproval(
@@ -603,11 +568,8 @@ internal fun Route.conversationRoutes(
 
         // SSE /api/conversations/{id}/stream - Stream conversation updates
         sse("/{id}/stream") {
-            val id = call.parameters["id"] ?: return@sse
-            val uuid = runCatching { Uuid.parse(id) }.getOrNull() ?: return@sse
-            if (!conversationRepo.existsConversationById(uuid) || conversationRepo.isPrivateSession(uuid)) {
-                return@sse
-            }
+            val uuid = runCatching { webAccess.requireVisibleId(call.parameters["id"]) }.getOrNull()
+                ?: return@sse
 
             chatService.initializeConversation(uuid)
             chatService.addConversationReference(uuid)

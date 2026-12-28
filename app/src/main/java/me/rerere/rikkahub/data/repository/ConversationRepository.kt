@@ -226,10 +226,11 @@ class ConversationRepository(
 
     suspend fun getConversationsOfFolderPage(
         folderId: Uuid,
+        assistantId: Uuid,
         offset: Int,
         limit: Int,
     ): ConversationPageResult = loadConversationPage(
-        conversationDAO.getConversationsOfFolderPaging(folderId.toString()),
+        conversationDAO.getConversationsOfFolderPaging(folderId.toString(), assistantId.toString()),
         offset,
         limit,
     )
@@ -323,6 +324,26 @@ class ConversationRepository(
             conversationEntityToConversation(entity, nodes)
         } else null
     }
+
+    /**
+     * Ownership-checked read for Web-scoped callers: returns null unless the conversation
+     * belongs to [assistantId] and is not private (Task/Scratchpad/unknown session kind).
+     * Generic [getConversationById] stays unfiltered for local History/internal callers.
+     */
+    suspend fun getVisibleConversationForAssistant(uuid: Uuid, assistantId: Uuid): Conversation? {
+        val entity = conversationDAO.getVisibleConversationOfAssistant(
+            id = uuid.toString(),
+            assistantId = assistantId.toString(),
+        ) ?: return null
+        val nodes = loadMessageNodes(entity.id)
+        return conversationEntityToConversation(entity, nodes)
+    }
+
+    suspend fun existsVisibleConversationForAssistant(uuid: Uuid, assistantId: Uuid): Boolean =
+        conversationDAO.existsVisibleConversationOfAssistant(
+            id = uuid.toString(),
+            assistantId = assistantId.toString(),
+        )
 
     suspend fun existsConversationById(uuid: Uuid): Boolean {
         return conversationDAO.existsById(uuid.toString())
@@ -450,11 +471,33 @@ class ConversationRepository(
         cleanupFailures.firstOrNull()?.let { throw it }
     }
 
+    /**
+     * Assistant-scoped message search. [assistantId] is required so callers cannot fall back
+     * to an all-assistant search accidentally; Task/Scratchpad filtering follows the generic
+     * search semantics (Scratchpad excluded, Task metadata included).
+     */
     suspend fun searchMessages(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
-        assistantId: Uuid? = null,
-    ) = messageFtsManager.search(keyword, sort, assistantId?.toString())
+        assistantId: Uuid,
+    ) = messageFtsManager.search(keyword, sort, assistantId.toString())
+
+    /**
+     * Web-scoped message search: only messages belonging to [assistantId] and visible Main Bot
+     * sessions (no task_sessions row or explicit MAIN_BOT) plus shared/owned memories. Both
+     * ownership and private-session exclusions are evaluated in SQL before LIMIT so hidden
+     * rows cannot appear or crowd out visible results.
+     */
+    suspend fun searchVisibleMessagesForAssistant(
+        keyword: String,
+        assistantId: Uuid,
+        sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
+    ) = messageFtsManager.search(
+        keyword = keyword,
+        sort = sort,
+        assistantId = assistantId.toString(),
+        visibleMainBotOnly = true,
+    )
 
     suspend fun searchMessagesScoped(
         keyword: String,

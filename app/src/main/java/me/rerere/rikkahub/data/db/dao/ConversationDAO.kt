@@ -21,6 +21,16 @@ private const val VISIBLE_CONVERSATION_FILTER =
     "NOT EXISTS (SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = conversationentity.id " +
         "AND ts.session_kind IN ('scratchpad', 'task'))"
 
+/**
+ * Strict whitelist visibility used by assistant-scoped (Web) queries: a row is visible only
+ * when it has no `task_sessions` row or its row is explicitly `main_bot`. Task, Scratchpad and
+ * any unknown/future session kind stay private by default, matching `SessionKind.fromWire`'s
+ * fallback-to-private semantics.
+ */
+private const val STRICT_VISIBLE_CONVERSATION_FILTER =
+    "NOT EXISTS (SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = conversationentity.id " +
+        "AND COALESCE(ts.session_kind, '') != 'main_bot')"
+
 @Dao
 interface ConversationDAO {
     @Query("SELECT EXISTS(SELECT 1 FROM task_sessions WHERE conversation_id = :id AND session_kind IN ('scratchpad', 'task'))")
@@ -42,21 +52,21 @@ interface ConversationDAO {
     @Query("SELECT * FROM conversationentity WHERE " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getAllPaging(): PagingSource<Int, ConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND " + STRICT_VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistant(assistantId: String): Flow<List<ConversationEntity>>
 
     /** Unfiltered assistant listing used only by bulk assistant deletion. */
     @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
     suspend fun getAllConversationsOfAssistant(assistantId: String): List<ConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND " + STRICT_VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND folder_id = '' AND " + STRICT_VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun getUnfiledConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE folder_id = :folderId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
-    fun getConversationsOfFolderPaging(folderId: String): PagingSource<Int, LightConversationEntity>
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE folder_id = :folderId AND assistant_id = :assistantId AND " + STRICT_VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
+    fun getConversationsOfFolderPaging(folderId: String, assistantId: String): PagingSource<Int, LightConversationEntity>
 
     @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
     suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>
@@ -87,14 +97,24 @@ interface ConversationDAO {
     @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsPaging(searchText: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND " + STRICT_VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistant(assistantId: String, searchText: String): Flow<List<ConversationEntity>>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND " + VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND " + STRICT_VISIBLE_CONVERSATION_FILTER + " ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistantPaging(assistantId: String, searchText: String): PagingSource<Int, LightConversationEntity>
 
     @Query("SELECT * FROM conversationentity WHERE id = :id")
     fun getConversationFlowById(id: String): Flow<ConversationEntity?>
+
+    /**
+     * Single-query ownership + visibility gate for Web conversation routes: returns the row
+     * only when it belongs to [assistantId] and is not a private/unknown task session.
+     */
+    @Query("SELECT * FROM conversationentity WHERE id = :id AND assistant_id = :assistantId AND " + STRICT_VISIBLE_CONVERSATION_FILTER)
+    suspend fun getVisibleConversationOfAssistant(id: String, assistantId: String): ConversationEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE id = :id AND assistant_id = :assistantId AND " + STRICT_VISIBLE_CONVERSATION_FILTER + ")")
+    suspend fun existsVisibleConversationOfAssistant(id: String, assistantId: String): Boolean
 
     @Query("SELECT id FROM conversationentity")
     suspend fun getAllIds(): List<String>

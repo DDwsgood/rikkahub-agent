@@ -163,9 +163,55 @@ class MessageFtsExtractionTest {
                 filteredSql.count { it == '?' },
                 filteredParams.size,
             )
+
+            val visibilityFilter = MessageFtsManager.buildVisibleMainBotFilter()
+            assertTrue("visibility filter must exclude private/unknown sessions", visibilityFilter.contains("NOT EXISTS"))
+            assertTrue(visibilityFilter.contains("ts_visible.session_kind"))
+            assertTrue(visibilityFilter.contains("!= 'main_bot'"))
+            val visibleSql = MessageFtsManager.buildSearchQuerySql(
+                sort = sort,
+                assistantFilter = assistantFilter,
+                memoryOwnerFilter = memoryOwnerFilter,
+                visibilityFilter = visibilityFilter,
+            )
+            assertTrue(
+                "Web-scoped search SQL must include the strict session visibility predicate",
+                visibleSql.contains(visibilityFilter),
+            )
+            assertTrue(
+                "Web-scoped search SQL must include the assistant ownership predicate",
+                visibleSql.contains(assistantFilter),
+            )
+            assertTrue(
+                "Web-scoped search SQL must include the memory owner predicate",
+                visibleSql.contains(memoryOwnerFilter),
+            )
+            assertEquals(
+                "visibility filter must not add bound placeholders",
+                6,
+                visibleSql.count { it == '?' },
+            )
         }
         assertEquals("", MessageFtsManager.buildAssistantFilter(null))
         assertEquals("", MessageFtsManager.buildMemoryOwnerFilter(null))
+    }
+
+    @Test
+    fun `web visible search filters assistant ownership and private sessions before limit`() {
+        for (sort in MessageSearchSort.entries) {
+            val sql = MessageFtsManager.buildSearchQuerySql(
+                sort = sort,
+                assistantFilter = MessageFtsManager.buildAssistantFilter("assistant-1"),
+                memoryOwnerFilter = MessageFtsManager.buildMemoryOwnerFilter("assistant-1"),
+                visibilityFilter = MessageFtsManager.buildVisibleMainBotFilter(),
+            )
+            assertTrue(sql.contains("conversation.assistant_id = ?"))
+            assertTrue(sql.contains("ts_visible.conversation_id = c.id"))
+            assertTrue(sql.contains("!= 'main_bot'"))
+            assertTrue(sql.contains("memory_fts.owner = ? OR memory_fts.owner = '__global__'"))
+            assertTrue("visibility predicate must run inside the message branch", sql.indexOf("ts_visible") < sql.indexOf("UNION ALL"))
+            assertTrue("visibility predicate must run before LIMIT", sql.indexOf("ts_visible") < sql.lastIndexOf("LIMIT 50"))
+        }
     }
 
     @Test

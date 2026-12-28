@@ -65,7 +65,8 @@ class WebMainBotPinningTest {
         }
         assertEquals("Conversations can only belong to the main bot", legacyError.message)
 
-        // Moving to the pinned Main Bot is accepted (legacy conversation migration path).
+        // Moving to the pinned Main Bot target is valid; the Web source gate itself only
+        // accepts existing Main Bot conversations (no legacy adoption).
         requireWebMainBotMoveTarget(settings, DEFAULT_ASSISTANT_ID)
     }
 

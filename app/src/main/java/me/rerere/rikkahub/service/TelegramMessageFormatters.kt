@@ -33,12 +33,14 @@ import me.rerere.rikkahub.data.bot.ConversationRedactor
  */
 
 private val UNTERMINATED_PEM_REGEX = Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*""")
-private val TELEGRAM_BOT_TOKEN_REGEX = Regex("""\d{5,12}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])""")
-private val URL_USERINFO_REGEX = Regex("""(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^@/\s]+)@""")
+private val TELEGRAM_BOT_TOKEN_REGEX = Regex("""\d+:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])""")
+// Password may itself contain '@' (malformed URL): greedy password group backtracks to the
+// last '@' before the host segment (lookahead requires a non-@/non-slash host character).
+private val URL_USERINFO_REGEX = Regex("""(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^/\s?#]+)@(?=[^@/\s?#])""")
 private val URL_QUERY_SECRET_REGEX = Regex(
     """(?i)([?&](?:token|access_token|refresh_token|id_token|key|api_key|apikey|secret|signature|sig|password|auth)=)([^&#\s"']+)""",
 )
-private val BEARER_TOKEN_REGEX = Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}""")
+private val BEARER_TOKEN_REGEX = Regex("""(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+""")
 private val CLI_SECRET_FLAG_REGEX = Regex(
     """(?i)(--[a-z0-9-]*(?:token|password|passwd|passphrase|secret|api-?key|private-?key)[a-z0-9-]*\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)""",
 )
@@ -65,6 +67,16 @@ private val SENSITIVE_KEY_WORDS = setOf(
     "secret", "secrets", "token", "tokens", "password", "passwd", "passphrase",
     "auth", "authorization", "sig", "signature", "bearer", "cookie", "apikey",
     "credential", "credentials", "privatekey",
+)
+// Common token-accounting/limit metadata keys are harmless numbers, not credentials. Keep the
+// exact/word/suffix sensitive rules for real token keys (token, auth, bearer, ...).
+private val NON_SENSITIVE_TOKEN_METADATA_KEYS = setOf(
+    "maxtokens", "maxoutputtokens", "maxcompletiontokens", "maxnewtokens", "maxtokencount",
+    "prompttokens", "completiontokens", "totaltokens", "inputtokens", "outputtokens",
+    "cachedtokens", "reasoningtokens", "contexttokens", "usedtokens", "remainingtokens",
+    "tokencount", "tokencounts", "tokenusage", "tokenbudget", "tokenlimit", "tokensused",
+    "prompttokencount", "completiontokencount", "totaltokencount", "inputtokencount",
+    "outputtokencount", "maxcontexttokens",
 )
 private val CAMEL_CASE_BOUNDARY_REGEX = Regex("""([a-z0-9])([A-Z])""")
 
@@ -117,6 +129,7 @@ private fun redactJsonElement(element: JsonElement, parentKeySensitive: Boolean)
 private fun isSensitiveTelegramKey(key: String): Boolean {
     val normalized = key.lowercase().filter { it.isLetterOrDigit() }
     if (normalized.isEmpty()) return false
+    if (normalized in NON_SENSITIVE_TOKEN_METADATA_KEYS) return false
     if (normalized in SENSITIVE_KEY_EXACT) return true
     if (SENSITIVE_KEY_SUFFIXES.any { normalized.endsWith(it) }) return true
     if (SENSITIVE_KEY_CONTAINS.any { normalized.contains(it) }) return true

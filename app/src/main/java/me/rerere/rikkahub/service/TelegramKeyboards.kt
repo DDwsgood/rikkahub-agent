@@ -12,6 +12,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.telegram.TelegramChatType
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import me.rerere.rikkahub.data.telegram.isTelegramToolApprovalAllowed
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -64,8 +65,14 @@ internal object TelegramCallbackTokenRegistry {
     const val TOKEN_TTL_MS: Long = 24L * 60 * 60 * 1000
     const val MAX_ENTRIES: Int = 256
     private const val RETIRED_MAX_ENTRIES: Int = 256
-    private const val TOKEN_PREFIX = "~t"
-    private val TOKEN_REF_REGEX = Regex("""^~t\d+$""")
+    // New tokens are "~t:<process nonce>-<counter in base36>". The colon deliberately keeps
+    // them disjoint from legacy raw toolCallIds shaped "~t<digits>" (which must keep working
+    // as raw ids after the upgrade). Callback parsers use split(limit=...) that preserves the
+    // rest of the reference verbatim, so the colons inside the token are safe.
+    private const val TOKEN_PREFIX = "~t:"
+    private const val TOKEN_NONCE_BYTES = 6
+    private val TOKEN_REF_REGEX = Regex("""^~t:[A-Za-z0-9_-]+$""")
+    private val random = SecureRandom()
 
     private data class Entry(
         val token: String,
@@ -76,12 +83,27 @@ internal object TelegramCallbackTokenRegistry {
 
     private val byToolCallId = ConcurrentHashMap<String, Entry>()
     private val byToken = ConcurrentHashMap<String, Entry>()
-    // Recently expired/evicted token -> toolCallId, bounded. Lets callback handlers cancel a
-    // pending prompt instead of only showing "expired" while leaving the turn parked forever.
+    // Recently expired/evicted/removed token -> toolCallId, bounded. Lets callback handlers
+    // cancel a pending prompt instead of only showing "expired" while leaving the turn parked
+    // forever, and lets stale-but-known buttons report accurately after normal resolution.
     private val retiredByToken = LinkedHashMap<String, String>()
     private val nextToken = AtomicLong(0)
+    private var processNonce: String = generateNonce()
 
-    /** Generated short tokens are `~t<digits>`; raw toolCallIds starting with `~` stay raw. */
+    private fun generateNonce(): String {
+        val bytes = ByteArray(TOKEN_NONCE_BYTES)
+        random.nextBytes(bytes)
+        return bytes.joinToString("") { byte ->
+            (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
+        }
+    }
+
+    /**
+     * Generated short tokens are `~t:<nonce>-<base36 counter>`; legacy raw ids such as
+     * `~t123` and plain raw ids stay raw. The per-process random nonce prevents a token minted
+     * by a previous OS process (e.g. "~t1") from ever resolving to a new pending tool after
+     * restart.
+     */
     fun isTokenRef(ref: String): Boolean = TOKEN_REF_REGEX.matches(ref)
 
     @Synchronized
@@ -110,7 +132,10 @@ internal object TelegramCallbackTokenRegistry {
             ) ?: break
             evictEntryLocked(oldestEvictable)
         }
-        val token = "$TOKEN_PREFIX${nextToken.incrementAndGet()}"
+        var token = "$TOKEN_PREFIX$processNonce-${nextToken.incrementAndGet().toString(36)}"
+        while (byToken.containsKey(token)) {
+            token = "$TOKEN_PREFIX$processNonce-${nextToken.incrementAndGet().toString(36)}"
+        }
         val entry = Entry(
             token = token,
             toolCallId = toolCallId,
@@ -141,12 +166,20 @@ internal object TelegramCallbackTokenRegistry {
     fun remove(token: String) {
         val entry = byToken.remove(token) ?: return
         byToolCallId.remove(entry.toolCallId, entry)
+        recordRetiredLocked(entry)
     }
 
+    /**
+     * Removes the active token for [toolCallId] (resolved/cancelled/failed prompt) and records
+     * a bounded retired tombstone so a late tap can still be traced to the tool call for
+     * cleanup/diagnostics. The token itself no longer resolves via [resolve], so the main
+     * callback path treats it as expired instead of re-applying the decision.
+     */
     @Synchronized
     fun removeForToolCall(toolCallId: String) {
         val entry = byToolCallId.remove(toolCallId) ?: return
         byToken.remove(entry.token, entry)
+        recordRetiredLocked(entry)
     }
 
     @Synchronized
@@ -163,6 +196,10 @@ internal object TelegramCallbackTokenRegistry {
 
     private fun evictEntryLocked(entry: Entry) {
         removeEntryLocked(entry)
+        recordRetiredLocked(entry)
+    }
+
+    private fun recordRetiredLocked(entry: Entry) {
         retiredByToken.remove(entry.token)
         retiredByToken[entry.token] = entry.toolCallId
         while (retiredByToken.size > RETIRED_MAX_ENTRIES) {
@@ -184,6 +221,10 @@ internal object TelegramCallbackTokenRegistry {
         byToolCallId.clear()
         byToken.clear()
         retiredByToken.clear()
+        nextToken.set(0)
+        // A cleared registry behaves like a fresh process lifetime: old keyboards must never
+        // collide with tokens minted afterwards.
+        processNonce = generateNonce()
     }
 }
 

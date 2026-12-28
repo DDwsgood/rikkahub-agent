@@ -100,10 +100,11 @@ object TelegramHtmlRenderer {
             "u", "ins" -> wrap(el, out, "u")
             "s", "del", "strike" -> wrap(el, out, "s")
             // intellij-markdown's GFM HTML generator emits strikethrough as
-            // <span class="user-del">…</span>; Telegram only accepts <s>.
+            // <span class="user-del">…</span>; Telegram only accepts <s>. Do not treat
+            // arbitrary "del"/"strike" classes as deletion markup.
             "span" -> {
                 val classes = el.classNames().map { it.lowercase() }
-                if ("user-del" in classes || "del" in classes || "strike" in classes) {
+                if ("user-del" in classes) {
                     wrap(el, out, "s")
                 } else {
                     for (c in el.childNodes()) renderNode(c, out)

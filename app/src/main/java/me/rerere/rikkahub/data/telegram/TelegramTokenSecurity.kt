@@ -40,14 +40,20 @@ private val TELEGRAM_FILE_PATH_CATEGORIES: Set<String> = setOf(
     "stickers", "profile_photos", "thumbnails", "files", "passport", "certificates", "temp",
 )
 
+// Keep only the documented Bot API getFile shape: <category>/file_<digits>.<ext> (the
+// legacy test fixture also allows the extensionless base `file.<ext>`); anything else
+// (arbitrary filenames / extra path segments / query) is redacted entirely.
+private val TELEGRAM_SAFE_FILE_NAME_REGEX = Regex("""^file(?:_\d+)?(?:\.[A-Za-z0-9]{1,16})?$""")
+
 private fun isSafeTelegramFilePath(afterLeadingSlash: String): Boolean {
-    if (afterLeadingSlash.isEmpty() || afterLeadingSlash.length > 1024) return false
+    if (afterLeadingSlash.isEmpty() || afterLeadingSlash.length > 128) return false
     if (afterLeadingSlash.any { it.isWhitespace() }) return false
-    val firstSegment = afterLeadingSlash
-        .substringBefore('/')
-        .substringBefore('?')
-        .substringBefore('#')
-    return firstSegment in TELEGRAM_FILE_PATH_CATEGORIES
+    if ('?' in afterLeadingSlash || '#' in afterLeadingSlash) return false
+    val segments = afterLeadingSlash.split('/')
+    if (segments.size != 2) return false
+    val category = segments[0]
+    if (category !in TELEGRAM_FILE_PATH_CATEGORIES) return false
+    return TELEGRAM_SAFE_FILE_NAME_REGEX.matches(segments[1])
 }
 
 // Methods called by TelegramBotClient (plus common Bot API methods). Used only to locate the
@@ -144,7 +150,9 @@ private fun redactTelegramBotUrls(input: String): String {
         if (methodSlash >= 0) {
             out.append(TELEGRAM_REDACTED)
             out.append(region, methodSlash, methodEndRel)
-            cursor = secretStart + methodEndRel
+            // Discard everything after the recognized /method (extra path segments, query,
+            // fragment) so a malformed token tail cannot leak through the preserved endpoint.
+            cursor = hardEnd
             continue
         }
 

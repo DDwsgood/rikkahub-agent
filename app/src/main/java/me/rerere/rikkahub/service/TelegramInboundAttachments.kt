@@ -230,14 +230,19 @@ internal fun buildPhotoNote(paths: List<String>): String {
     return sb.toString()
 }
 
+private const val TELEGRAM_FILENAME_MAX_BYTES = 200
+
+private fun utf8ByteLength(s: String): Int = s.toByteArray(Charsets.UTF_8).size
+
 /**
  * Sanitize a Telegram-provided filename before using it as the on-disk filename in the
  * per-chat inbox. Cleans:
  * 1. Strip directory separators (use last path component only).
  * 2. Remove ASCII control characters (0x00–0x1F) and DEL (0x7F).
  * 3. Repeatedly trim whitespace and strip leading dots to avoid hidden-file names.
- * 4. Truncate to 200 chars preserving the file extension when the extension itself fits;
- *    never produce a negative length or split a UTF-16 surrogate pair.
+ * 4. Truncate to at most 200 UTF-8 bytes (leaving room for uniqueFile's `-<timestamp>`
+ *    suffix under the 255-byte filesystem limit), preserving the file extension when it
+ *    fits and never splitting a UTF-16 surrogate pair / UTF-8 code point.
  * 5. If the result is empty after sanitization, fall back to
  *    `tg-<timestamp>-<sanitizedFileIdSuffix>.<sanitizedExt>` (ext alphanumeric, <=16 chars).
  */
@@ -258,26 +263,26 @@ internal fun sanitizeAttachmentFilename(
             if (next == name) break
             name = next
         }
-        // 4. Truncate to 200 chars, preserving extension when there is a reasonable one.
-        val maxLength = 200
-        if (name.length > maxLength) {
+        // 4. Truncate to the UTF-8 byte budget, preserving extension when it fits.
+        if (name.isNotEmpty() && utf8ByteLength(name) > TELEGRAM_FILENAME_MAX_BYTES) {
             val lastDot = name.lastIndexOf('.')
             val canPreserveExt = lastDot > 0 && lastDot < name.length - 1 &&
-                (name.length - lastDot) < maxLength
+                utf8ByteLength(name.substring(lastDot)) < TELEGRAM_FILENAME_MAX_BYTES
             if (canPreserveExt) {
                 val ext = name.substring(lastDot)
-                val baseBudget = maxLength - ext.length
-                val base = truncateFilenamePreservingSurrogates(name.substring(0, lastDot), baseBudget)
+                val extBytes = utf8ByteLength(ext)
+                val baseBudget = TELEGRAM_FILENAME_MAX_BYTES - extBytes
+                val base = truncateFilenameToUtf8Bytes(name.substring(0, lastDot), baseBudget)
                 name = if (base.isNotEmpty()) {
                     base + ext
                 } else {
-                    // e.g. base starts with an emoji that would not fit in 1 code unit:
-                    // fall back to truncating the whole name rather than returning ".ext".
-                    truncateFilenamePreservingSurrogates(name, maxLength)
+                    // e.g. base starts with a 4-byte emoji that does not fit in the remaining
+                    // budget: fall back to truncating the whole name rather than ".ext".
+                    truncateFilenameToUtf8Bytes(name, TELEGRAM_FILENAME_MAX_BYTES)
                 }
             } else {
-                // Extension itself is >= 200 chars (or absent): truncate the whole name.
-                name = truncateFilenamePreservingSurrogates(name, maxLength)
+                // Extension itself is >= 200 bytes (or absent): truncate the whole name.
+                name = truncateFilenameToUtf8Bytes(name, TELEGRAM_FILENAME_MAX_BYTES)
             }
         }
         if (name.isNotEmpty()) return name
@@ -309,14 +314,27 @@ private fun sanitizeFileIdSuffix(raw: String): String {
     return cleaned.ifEmpty { "file" }
 }
 
-private fun truncateFilenamePreservingSurrogates(s: String, maxLength: Int): String {
-    if (maxLength <= 0 || s.isEmpty()) return ""
-    if (s.length <= maxLength) return s
-    var end = maxLength
-    if (end > 0 && s[end - 1].isHighSurrogate() && end < s.length && s[end].isLowSurrogate()) {
-        end -= 1
+private fun truncateFilenameToUtf8Bytes(s: String, maxBytes: Int): String {
+    if (maxBytes <= 0 || s.isEmpty()) return ""
+    if (utf8ByteLength(s) <= maxBytes) return s
+    var bytes = 0
+    var index = 0
+    val out = StringBuilder()
+    while (index < s.length) {
+        val codePoint = s.codePointAt(index)
+        if (codePoint in 0xD800..0xDFFF) break // lone surrogate; never emit invalid UTF-8
+        val byteCount = when {
+            codePoint <= 0x7F -> 1
+            codePoint <= 0x7FF -> 2
+            codePoint <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (bytes + byteCount > maxBytes) break
+        out.append(String(Character.toChars(codePoint)))
+        bytes += byteCount
+        index += Character.charCount(codePoint)
     }
-    return s.substring(0, end)
+    return out.toString()
 }
 
 /**
@@ -329,5 +347,9 @@ internal fun uniqueFile(dir: File, preferredName: String): File {
     val ts = System.currentTimeMillis()
     val ext = if (preferredName.contains('.')) ".${preferredName.substringAfterLast('.')}" else ""
     val base = if (ext.isNotEmpty()) preferredName.substringBeforeLast('.') else preferredName
-    return File(dir, "$base-$ts$ext")
+    val suffix = "-$ts"
+    // ext4/shared-storage NAME_MAX is 255 bytes; keep the timestamped name within that cap.
+    val maxBaseBytes = (255 - utf8ByteLength(suffix) - utf8ByteLength(ext)).coerceAtLeast(1)
+    val safeBase = truncateFilenameToUtf8Bytes(base, maxBaseBytes)
+    return File(dir, "$safeBase$suffix$ext")
 }

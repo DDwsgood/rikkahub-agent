@@ -23,6 +23,10 @@ internal object DatabaseBackup {
     const val SHM = "rikka_hub-shm"
     const val JOURNAL = "rikka_hub-journal"
 
+    /** Test seam to simulate a VACUUM INTO failure after the destination has been created. */
+    @Volatile
+    internal var beforeVacuumIntoForTest: ((File) -> Unit)? = null
+
     /**
      * Log only: never throw from the error handler (requery's open cleanup only catches
      * SQLiteException) and never let the framework delete the staged copy's main database file.
@@ -95,6 +99,7 @@ internal object DatabaseBackup {
             SQLiteDatabase.openDatabase(configuration, null) {
                 error("Database is corrupt")
             }.use { database ->
+                beforeVacuumIntoForTest?.invoke(destination)
                 database.execSQL("VACUUM main INTO ?", arrayOf(destination.absolutePath))
             }
         } catch (t: Throwable) {

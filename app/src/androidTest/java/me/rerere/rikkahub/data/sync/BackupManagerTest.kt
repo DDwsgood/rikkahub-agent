@@ -293,6 +293,7 @@ class BackupManagerTest {
             override fun getDatabasePath(name: String): File =
                 if (File(name).isAbsolute) File(name) else File(corruptDir, name)
         }
+        val corruptBytes = corruptDb.readBytes()
         val brokenRoom = AppDatabaseFactory.create(corruptContext, corruptDb.path)
         try {
             val corruptManager = BackupManager(
@@ -317,6 +318,15 @@ class BackupManagerTest {
                 "failed full backup must not leave temp archives/staging",
                 cacheBefore,
                 corruptContext.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
+            )
+            assertTrue("corrupt source database must be preserved", corruptDb.isFile)
+            assertTrue(
+                "corrupt source database bytes must be unchanged",
+                corruptDb.readBytes().contentEquals(corruptBytes),
+            )
+            assertFalse(
+                "failed backup must not publish a pending restore",
+                File(corruptContext.noBackupFilesDir, "backup-restore/pending").exists(),
             )
         } finally {
             runCatching { brokenRoom.close() }

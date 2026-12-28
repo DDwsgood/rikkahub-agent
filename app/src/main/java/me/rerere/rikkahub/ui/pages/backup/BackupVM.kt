@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
@@ -137,13 +138,14 @@ class BackupVM(
         webDavSync.deleteBackupFile(settings.value.webDavConfig, item)
     }
 
-    suspend fun exportToFile(): File {
-        val file = webDavSync.prepareBackupFile(
-            settings.value.webDavConfig.copy(items = localBackupItems.value)
-        )
-        recordBackupTime()
-        return file
-    }
+    suspend fun exportToFile(): File = exportBackupFileWithCleanup(
+        prepare = {
+            webDavSync.prepareBackupFile(
+                settings.value.webDavConfig.copy(items = localBackupItems.value)
+            )
+        },
+        recordBackupTime = { recordBackupTime() },
+    )
 
     suspend fun restoreFromLocalFile(file: File) {
         webDavSync.restoreFromLocalFile(
@@ -278,6 +280,28 @@ class BackupVM(
     }
 
     companion object {
+        /**
+         * Creates the export archive, updates the reminder timestamp, and removes the archive if
+         * timestamp recording fails or is cancelled before the caller can take ownership.
+         */
+        internal suspend fun exportBackupFileWithCleanup(
+            prepare: suspend () -> File,
+            recordBackupTime: suspend () -> Unit,
+        ): File {
+            val file = prepare()
+            try {
+                recordBackupTime()
+            } catch (t: Throwable) {
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { file.delete() }
+                    }
+                }
+                throw t
+            }
+            return file
+        }
+
         internal suspend fun applyWebDavConfig(
             settingsStore: SettingsStore,
             newConfig: WebDavConfig,

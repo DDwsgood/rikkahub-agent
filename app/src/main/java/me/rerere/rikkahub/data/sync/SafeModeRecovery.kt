@@ -103,6 +103,8 @@ internal object SafeModeRecovery {
     /**
      * Writes the raw database and any sidecars into an archive with the same entry names the
      * backup restore pipeline understands (`rikka_hub.db`, `rikka_hub-wal`, `rikka_hub-shm`).
+     * A hot rollback journal (`rikka_hub-journal`) is included for external SQLite recovery;
+     * in-app import rejects archives containing it rather than silently dropping rollback state.
      * The caller supplies already-validated regular files; streams are read-only.
      */
     fun writeRawDatabaseArchive(files: RawDatabaseFiles, output: OutputStream) {

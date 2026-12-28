@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.sync
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -36,6 +37,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -75,7 +77,17 @@ internal class BackupArchiveWriter(
         ByteArrayInputStream(bytes).use { writeStream(name, it, maxEntryBytes) }
     }
 
+    private fun tooLarge(message: String): Nothing =
+        throw RecoveryCodeException("backup_too_large", message)
+
     fun writeFile(name: String, file: File, maxEntryBytes: Long = limits.maxEntryBytes) {
+        val size = file.length()
+        if (size > maxEntryBytes) {
+            tooLarge("Backup entry '$name' exceeds size limit ($maxEntryBytes bytes)")
+        }
+        if (size >= 0L && totalBytes + size > limits.maxTotalBytes) {
+            tooLarge("Backup exceeds total size limit (${limits.maxTotalBytes} bytes)")
+        }
         file.inputStream().use { writeStream(name, it, maxEntryBytes) }
     }
 
@@ -83,11 +95,11 @@ internal class BackupArchiveWriter(
         BackupManager.validateZipEntryName(name)
         require(seenNames.add(name)) { "Duplicate backup entry: $name" }
         entriesWritten++
-        require(entriesWritten <= limits.maxEntries) {
-            "Backup contains too many entries (limit ${limits.maxEntries})"
+        if (entriesWritten > limits.maxEntries) {
+            tooLarge("Backup contains too many entries (limit ${limits.maxEntries})")
         }
-        require(limits.maxTotalBytes - totalBytes > 0L) {
-            "Backup exceeds total size limit (${limits.maxTotalBytes} bytes)"
+        if (limits.maxTotalBytes - totalBytes <= 0L) {
+            tooLarge("Backup exceeds total size limit (${limits.maxTotalBytes} bytes)")
         }
         zip.putNextEntry(ZipEntry(name))
         val buffer = ByteArray(16 * 1024)
@@ -96,11 +108,11 @@ internal class BackupArchiveWriter(
             val read = input.read(buffer)
             if (read < 0) break
             entryBytes += read
-            require(entryBytes <= maxEntryBytes) {
-                "Backup entry '$name' exceeds size limit ($maxEntryBytes bytes)"
+            if (entryBytes > maxEntryBytes) {
+                tooLarge("Backup entry '$name' exceeds size limit ($maxEntryBytes bytes)")
             }
-            require(totalBytes + entryBytes <= limits.maxTotalBytes) {
-                "Backup exceeds total size limit (${limits.maxTotalBytes} bytes)"
+            if (totalBytes + entryBytes > limits.maxTotalBytes) {
+                tooLarge("Backup exceeds total size limit (${limits.maxTotalBytes} bytes)")
             }
             zip.write(buffer, 0, read)
         }
@@ -128,6 +140,12 @@ class BackupManager(
 ) {
     private val restoreMutex = Mutex()
 
+    @Volatile
+    internal var beforeCreateBackupReturnHook: (suspend () -> Unit)? = null
+
+    @Volatile
+    internal var createStagingDirectoryHook: ((File) -> File)? = null
+
     private fun ownershipStoreOrNull(): WebFileOwnershipStore? =
         webFileOwnershipStore ?: runCatching { SharedPrefsWebFileOwnershipStore(context) }.getOrNull()
 
@@ -136,67 +154,99 @@ class BackupManager(
         includeFiles: Boolean,
         includeSettings: Boolean,
         limits: BackupZipLimits = BackupZipLimits.DEFAULT,
-    ): File = withContext(Dispatchers.IO) {
-        val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-        val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
-        val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
-        try {
-            require(includeDatabase || includeFiles || includeSettings) { "Select data to back up" }
-            ZipOutputStream(FileOutputStream(archive)).use { zip ->
-                val writer = BackupArchiveWriter(zip, limits)
-                if (includeSettings) {
-                    val settings = try {
-                        settingsStore.awaitLoadedSettings()
-                    } catch (ce: kotlinx.coroutines.CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        throw IllegalArgumentException(
-                            "Settings are unavailable (DataStore read failed); cannot create a settings backup",
-                            t,
-                        )
+    ): File {
+        val archiveRef = AtomicReference<File?>(null)
+        val stagingRef = AtomicReference<File?>(null)
+        suspend fun cleanupTempFiles() {
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) {
+                    archiveRef.getAndSet(null)?.let { archive ->
+                        runCatching { Files.deleteIfExists(archive.toPath()) }
                     }
-                    require(!settings.init) {
-                        "Settings are unavailable (DataStore read failed); cannot create a settings backup"
-                    }
-                    val encoded = json.encodeToString(settings).toByteArray(Charsets.UTF_8)
-                    writer.writeBytes("settings.json", encoded, limits.maxSettingsBytes)
-                }
-                if (includeDatabase) {
-                    requireNotNull(database) { "Database is unavailable for backup" }
-                    val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
-                    createDatabaseSnapshot(snapshot)
-                    writer.writeFile(DatabaseBackup.ARCHIVE_DATABASE, snapshot)
-                }
-                if (includeFiles) {
-                    val ownershipSnapshot = ownershipStoreOrNull()?.snapshot().orEmpty()
-                    val backedUpOwnership = linkedMapOf<String, Uuid>()
-                    for (name in backupAttachmentPaths(context.filesDir)) {
-                        currentCoroutineContext().ensureActive()
-                        WorkspaceSafeFiles.openInputStreamNoFollow(context.filesDir, name).use { input ->
-                            writer.writeStream(name, input)
-                        }
-                        if (name in ownershipSnapshot) {
-                            backedUpOwnership[name] = ownershipSnapshot.getValue(name)
-                        }
-                    }
-                    if (backedUpOwnership.isNotEmpty()) {
-                        val ownershipJson = WebFileOwnershipCodec.encode(json, backedUpOwnership)
-                        writer.writeBytes(
-                            WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY,
-                            ownershipJson.toByteArray(Charsets.UTF_8),
-                            limits.maxSettingsBytes,
-                        )
+                    stagingRef.getAndSet(null)?.let { staging ->
+                        WorkspaceSafeFiles.deleteRecursivelyNoFollow(staging)
                     }
                 }
-                require(writer.entryCount > 0) { "No selected data found to back up" }
             }
-            archive
-        } catch (e: Throwable) {
-            archive.delete()
-            throw e
-        } finally {
-            WorkspaceSafeFiles.deleteRecursivelyNoFollow(staging)
         }
+        val archive = try {
+            withContext(Dispatchers.IO) {
+                val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
+                archiveRef.set(archive)
+                var staging: File? = null
+                try {
+                    val createdStaging = (createStagingDirectoryHook ?: { dir: File ->
+                        Files.createTempDirectory(dir.toPath(), "backup-").toFile()
+                    })(context.cacheDir)
+                    staging = createdStaging
+                    stagingRef.set(createdStaging)
+                    require(includeDatabase || includeFiles || includeSettings) { "Select data to back up" }
+                    ZipOutputStream(FileOutputStream(archive)).use { zip ->
+                        val writer = BackupArchiveWriter(zip, limits)
+                        if (includeSettings) {
+                            val settings = try {
+                                settingsStore.awaitLoadedSettings()
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                throw IllegalArgumentException(
+                                    "Settings are unavailable (DataStore read failed); cannot create a settings backup",
+                                    t,
+                                )
+                            }
+                            require(!settings.init) {
+                                "Settings are unavailable (DataStore read failed); cannot create a settings backup"
+                            }
+                            val encoded = json.encodeToString(settings).toByteArray(Charsets.UTF_8)
+                            writer.writeBytes("settings.json", encoded, limits.maxSettingsBytes)
+                        }
+                        if (includeDatabase) {
+                            requireNotNull(database) { "Database is unavailable for backup" }
+                            val snapshot = File(createdStaging, SQLiteConfiguration.DATABASE_NAME)
+                            createDatabaseSnapshot(snapshot)
+                            writer.writeFile(DatabaseBackup.ARCHIVE_DATABASE, snapshot)
+                        }
+                        if (includeFiles) {
+                            val ownershipSnapshot = ownershipStoreOrNull()?.snapshot().orEmpty()
+                            val backedUpOwnership = linkedMapOf<String, Uuid>()
+                            for (name in backupAttachmentPaths(context.filesDir)) {
+                                currentCoroutineContext().ensureActive()
+                                WorkspaceSafeFiles.openInputStreamNoFollow(context.filesDir, name).use { input ->
+                                    writer.writeStream(name, input)
+                                }
+                                if (name in ownershipSnapshot) {
+                                    backedUpOwnership[name] = ownershipSnapshot.getValue(name)
+                                }
+                            }
+                            if (backedUpOwnership.isNotEmpty()) {
+                                val ownershipJson = WebFileOwnershipCodec.encode(json, backedUpOwnership)
+                                writer.writeBytes(
+                                    WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY,
+                                    ownershipJson.toByteArray(Charsets.UTF_8),
+                                    limits.maxSettingsBytes,
+                                )
+                            }
+                        }
+                        require(writer.entryCount > 0) { "No selected data found to back up" }
+                    }
+                    beforeCreateBackupReturnHook?.invoke()
+                    archive
+                } finally {
+                    staging?.let { stagingDir ->
+                        val deleted = WorkspaceSafeFiles.deleteRecursivelyNoFollow(stagingDir)
+                        if (deleted && stagingRef.get() === stagingDir) stagingRef.set(null)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            // Covers staging creation failure and prompt cancellation when withContext returns.
+            cleanupTempFiles()
+            throw t
+        }
+        archiveRef.set(null)
+        stagingRef.set(null)
+        return archive
     }
 
     private fun createDatabaseSnapshot(destination: File) {
@@ -328,8 +378,11 @@ class BackupManager(
             limits: BackupZipLimits,
         ) {
             if (!settingsFile.exists()) return
-            require(settingsFile.length() <= limits.maxSettingsBytes) {
-                "Backup settings.json exceeds size limit"
+            if (settingsFile.length() > limits.maxSettingsBytes) {
+                throw RecoveryCodeException(
+                    "backup_too_large",
+                    "Backup settings.json exceeds size limit",
+                )
             }
             val settings = SettingsStore.parseValidatedRestoreSettings(
                 json = json,
@@ -346,8 +399,11 @@ class BackupManager(
             limits: BackupZipLimits,
         ) {
             if (!ownershipFile.exists()) return
-            require(ownershipFile.length() <= limits.maxSettingsBytes) {
-                "Backup web_file_ownership.json exceeds size limit"
+            if (ownershipFile.length() > limits.maxSettingsBytes) {
+                throw RecoveryCodeException(
+                    "backup_too_large",
+                    "Backup web_file_ownership.json exceeds size limit",
+                )
             }
             val owners = WebFileOwnershipCodec.decode(json, ownershipFile.readText())
             PendingRestore.writeDurably(ownershipFile, WebFileOwnershipCodec.encode(json, owners))
@@ -384,10 +440,21 @@ class BackupManager(
                     for (entry in zip.entries()) {
                         currentCoroutineContext().ensureActive()
                         entryCount++
-                        require(entryCount <= limits.maxEntries) {
-                            "Backup archive contains too many entries (limit ${limits.maxEntries})"
+                        if (entryCount > limits.maxEntries) {
+                            throw RecoveryCodeException(
+                                "backup_too_large",
+                                "Backup archive contains too many entries (limit ${limits.maxEntries})",
+                            )
                         }
                         validateZipEntryName(entry.name)
+                        if (entry.name == DatabaseBackup.JOURNAL) {
+                            // A hot rollback journal is not restored by the in-app pipeline; silently
+                            // dropping it could import uncommitted/inconsistent pages, so fail closed.
+                            throw RecoveryCodeException(
+                                "backup_contains_journal",
+                                "Backup contains a SQLite rollback journal (${entry.name}); use external SQLite recovery",
+                            )
+                        }
                         if (entry.isDirectory) continue
                         val target = when (entry.name) {
                             "settings.json" -> if (includeSettings) settingsFile else null
@@ -406,12 +473,18 @@ class BackupManager(
                             limits.maxEntryBytes
                         }
                         val remainingTotal = limits.maxTotalBytes - totalBytes
-                        require(remainingTotal > 0L) {
-                            "Backup archive exceeds total extracted size limit (${limits.maxTotalBytes} bytes)"
+                        if (remainingTotal <= 0L) {
+                            throw RecoveryCodeException(
+                                "backup_too_large",
+                                "Backup archive exceeds total extracted size limit (${limits.maxTotalBytes} bytes)",
+                            )
                         }
                         val maxForEntry = minOf(entryLimit, remainingTotal)
-                        require(entry.size < 0L || entry.size <= maxForEntry) {
-                            "Backup entry '${entry.name}' exceeds size limit ($maxForEntry bytes)"
+                        if (entry.size >= 0L && entry.size > maxForEntry) {
+                            throw RecoveryCodeException(
+                                "backup_too_large",
+                                "Backup entry '${entry.name}' exceeds size limit ($maxForEntry bytes)",
+                            )
                         }
                         check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
                             "Cannot create backup staging directory"
@@ -424,8 +497,11 @@ class BackupManager(
                             }
                         }
                         totalBytes += copied
-                        require(totalBytes <= limits.maxTotalBytes) {
-                            "Backup archive exceeds total extracted size limit (${limits.maxTotalBytes} bytes)"
+                        if (totalBytes > limits.maxTotalBytes) {
+                            throw RecoveryCodeException(
+                                "backup_too_large",
+                                "Backup archive exceeds total extracted size limit (${limits.maxTotalBytes} bytes)",
+                            )
                         }
                         restoredEntries++
                     }
@@ -477,8 +553,11 @@ class BackupManager(
                 val read = input.read(buffer)
                 if (read < 0) break
                 total += read
-                require(total <= maxBytes) {
-                    "Backup entry '$entryName' exceeds size limit ($maxBytes bytes)"
+                if (total > maxBytes) {
+                    throw RecoveryCodeException(
+                        "backup_too_large",
+                        "Backup entry '$entryName' exceeds size limit ($maxBytes bytes)",
+                    )
                 }
                 output.write(buffer, 0, read)
             }

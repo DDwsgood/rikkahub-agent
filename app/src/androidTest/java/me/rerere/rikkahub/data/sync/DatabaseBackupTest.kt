@@ -269,6 +269,52 @@ class DatabaseBackupTest {
         }.exceptionOrNull()
         assertTrue("sidecar symlink must be rejected, got $sidecarError", sidecarError is IllegalArgumentException)
         assertEquals("outside sidecar target must stay unchanged", "outside", outside.readText())
+
+        // A dangling -wal symlink next to the source is also present under NOFOLLOW and rejected.
+        java.nio.file.Files.delete(sourceWal.toPath())
+        java.nio.file.Files.createSymbolicLink(
+            sourceWal.toPath(),
+            File(directory, "missing-wal-target").toPath(),
+        )
+        val danglingWalError = runCatching {
+            DatabaseBackup.createFileSnapshot(context, source, File(directory, "dangling-wal-snapshot"))
+        }.exceptionOrNull()
+        assertTrue(
+            "dangling sidecar symlink must be rejected, got $danglingWalError",
+            danglingWalError is IllegalArgumentException,
+        )
+        assertFalse(
+            "dangling sidecar symlink must not create destination",
+            File(directory, "dangling-wal-snapshot").exists(),
+        )
+        assertFalse(
+            "dangling symlink target must not be created",
+            File(directory, "missing-wal-target").exists(),
+        )
+    }
+
+    @Test fun fileSnapshotCleansPartialDestinationAfterVacuumFailure() {
+        val source = File(directory, "partial-source")
+        open(source).use { db ->
+            db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
+        }
+        val destination = File(directory, "partial-destination")
+        DatabaseBackup.beforeVacuumIntoForTest = { target ->
+            target.writeText("partial snapshot bytes")
+            throw java.io.IOException("injected vacuum failure")
+        }
+        try {
+            val error = runCatching {
+                DatabaseBackup.createFileSnapshot(context, source, destination)
+            }.exceptionOrNull()
+            assertTrue("expected IOException, got $error", error is java.io.IOException)
+            assertFalse(
+                "failed VACUUM INTO must remove the partial destination",
+                destination.exists(),
+            )
+        } finally {
+            DatabaseBackup.beforeVacuumIntoForTest = null
+        }
     }
 
     @Test fun fileSnapshotRejectsMissingAndCorruptDatabaseWithoutLeavingPartialFile() {

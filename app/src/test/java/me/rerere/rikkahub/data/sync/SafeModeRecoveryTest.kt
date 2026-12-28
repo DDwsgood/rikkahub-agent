@@ -75,6 +75,42 @@ class SafeModeRecoveryTest {
     }
 
     @Test
+    fun `raw archive containing rollback journal is rejected on import without publishing`() = runBlocking {
+        val main = write(File(temp.root, "journal-raw/rikka_hub"), "main-bytes")
+        val journal = write(File(main.path + "-journal"), "journal-bytes")
+        assertTrue(journal.isFile)
+        val archive = File(temp.root, "journal-raw.zip")
+        archive.outputStream().use { output ->
+            SafeModeRecovery.writeRawDatabaseArchive(
+                SafeModeRecovery.collectRawDatabaseFiles(main),
+                output,
+            )
+        }
+        val restore = restore()
+        val error = runCatching {
+            BackupManager.stageBackupArchive(
+                restore = restore,
+                archive = archive,
+                includeDatabase = true,
+                includeFiles = false,
+                includeSettings = false,
+                databaseName = "rikka_hub",
+            )
+        }.exceptionOrNull()
+        assertTrue("expected RecoveryCodeException, got $error", error is RecoveryCodeException)
+        assertEquals("backup_contains_journal", RecoveryErrors.codeOf(error!!))
+        assertTrue(
+            "journal rejection must explain external recovery: ${error.message}",
+            error.message?.contains("journal") == true,
+        )
+        assertFalse(
+            "rejected journal archive must not publish a pending restore",
+            File(temp.root, "restore/pending").exists(),
+        )
+        assertTrue("source journal must remain untouched", journal.isFile)
+    }
+
+    @Test
     fun `raw database archive works without optional sidecars`() {
         val main = write(File(temp.root, "only/rikka_hub"), "main")
         val files = SafeModeRecovery.collectRawDatabaseFiles(main)

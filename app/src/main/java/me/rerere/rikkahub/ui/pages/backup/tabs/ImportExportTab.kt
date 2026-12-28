@@ -32,7 +32,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.WebDavConfig
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -68,35 +70,40 @@ fun ImportExportTab(
         uri?.let { targetUri ->
             scope.launch {
                 isExporting = true
-                runCatching {
-                    // 导出文件
-                    val exportFile = vm.exportToFile()
-                    try {
-                        // 复制到用户选择的位置
-                        val outputStream = context.contentResolver.openOutputStream(targetUri)
-                            ?: error(context.getString(R.string.backup_page_export_failed, "open stream failed"))
-                        outputStream.use { output ->
-                            FileInputStream(exportFile).use { inputStream ->
-                                inputStream.copyTo(output)
+                try {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            // 导出文件
+                            val exportFile = vm.exportToFile()
+                            try {
+                                // 复制到用户选择的位置
+                                val outputStream = context.contentResolver.openOutputStream(targetUri)
+                                    ?: error(context.getString(R.string.backup_page_export_failed, "open stream failed"))
+                                outputStream.use { output ->
+                                    FileInputStream(exportFile).use { inputStream ->
+                                        inputStream.copyTo(output)
+                                    }
+                                }
+                            } finally {
+                                // 清理临时文件 (including on failure/cancellation)
+                                exportFile.delete()
                             }
                         }
                         toaster.show(
                             context.getString(R.string.backup_page_backup_success),
                             type = ToastType.Success
                         )
-                    } finally {
-                        // 清理临时文件 (including on failure/cancellation)
-                        exportFile.delete()
+                    }.onFailure { e ->
+                        if (e is CancellationException) throw e
+                        e.printStackTrace()
+                        toaster.show(
+                            context.getString(R.string.backup_page_export_failed, e.message ?: ""),
+                            type = ToastType.Error
+                        )
                     }
-                }.onFailure { e ->
-                    if (e is CancellationException) throw e
-                    e.printStackTrace()
-                    toaster.show(
-                        context.getString(R.string.backup_page_export_failed, e.message ?: ""),
-                        type = ToastType.Error
-                    )
+                } finally {
+                    isExporting = false
                 }
-                isExporting = false
             }
         }
     }
@@ -108,39 +115,42 @@ fun ImportExportTab(
         uri?.let { sourceUri ->
             scope.launch {
                 isRestoring = true
-                runCatching {
-                    val selectedType = importType
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        val temp = File.createTempFile("restore-", ".zip", context.cacheDir)
-                        try {
-                            checkNotNull(context.contentResolver.openInputStream(sourceUri)).use { input ->
-                                FileOutputStream(temp).use { input.copyTo(it) }
+                try {
+                    runCatching {
+                        val selectedType = importType
+                        withContext(Dispatchers.IO) {
+                            val temp = File.createTempFile("restore-", ".zip", context.cacheDir)
+                            try {
+                                checkNotNull(context.contentResolver.openInputStream(sourceUri)).use { input ->
+                                    FileOutputStream(temp).use { input.copyTo(it) }
+                                }
+                                when (selectedType) {
+                                    "local" -> vm.restoreFromLocalFile(temp)
+                                    "chatbox" -> vm.restoreFromChatBox(temp)
+                                    "cherry" -> vm.restoreFromCherryStudio(temp)
+                                    else -> error("Unsupported backup type")
+                                }
+                            } finally {
+                                temp.delete()
                             }
-                            when (selectedType) {
-                                "local" -> vm.restoreFromLocalFile(temp)
-                                "chatbox" -> vm.restoreFromChatBox(temp)
-                                "cherry" -> vm.restoreFromCherryStudio(temp)
-                                else -> error("Unsupported backup type")
-                            }
-                        } finally {
-                            temp.delete()
                         }
-                    }
 
-                    toaster.show(
-                        context.getString(R.string.backup_page_restore_success),
-                        type = ToastType.Success
-                    )
-                    if (selectedType == "local") onShowRestartDialog()
-                }.onFailure { e ->
-                    if (e is CancellationException) throw e
-                    e.printStackTrace()
-                    toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
-                        type = ToastType.Error
-                    )
+                        toaster.show(
+                            context.getString(R.string.backup_page_restore_success),
+                            type = ToastType.Success
+                        )
+                        if (selectedType == "local") onShowRestartDialog()
+                    }.onFailure { e ->
+                        if (e is CancellationException) throw e
+                        e.printStackTrace()
+                        toaster.show(
+                            context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
+                            type = ToastType.Error
+                        )
+                    }
+                } finally {
+                    isRestoring = false
                 }
-                isRestoring = false
             }
         }
     }

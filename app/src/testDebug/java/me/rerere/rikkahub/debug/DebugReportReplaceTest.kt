@@ -21,6 +21,59 @@ class DebugReportReplaceTest {
         dir.listFiles().orEmpty().filter { it.name.startsWith(".bak-") }
 
     @Test
+    fun `initial direct rename succeeds without creating backup`() {
+        val dir = newTempDir()
+        try {
+            val target = File(dir, "result.json")
+            val temp = File(dir, "new.tmp").apply { writeText("new") }
+            var backupPrepared = false
+            val ops = LegacyReportReplaceOps(
+                rename = { from, to -> from.renameTo(to) },
+                createBackupFile = { _, _ ->
+                    backupPrepared = true
+                    error("backup must not be created when first rename succeeds")
+                },
+            )
+            assertTrue(DebugBridgeSupport.legacyReplaceWithBackup(temp, target, dir, ops))
+            assertEquals("new", target.readText())
+            assertFalse(temp.exists())
+            assertFalse("first rename should avoid backup creation", backupPrepared)
+            assertTrue(reportFiles(dir).isEmpty())
+        } finally {
+            deleteTree(dir)
+        }
+    }
+
+    @Test
+    fun `backup preparation exception is caught logged and preserves files`() {
+        val dir = newTempDir()
+        try {
+            val target = File(dir, "result.json").apply { writeText("old") }
+            val temp = File(dir, "new.tmp").apply { writeText("new") }
+            val logs = mutableListOf<String>()
+            val ops = LegacyReportReplaceOps(
+                rename = { from, to -> if (from == temp) false else from.renameTo(to) },
+                createBackupFile = { _, _ -> throw IOException("injected backup creation failure") },
+                log = { logs += it },
+            )
+            assertFalse(DebugBridgeSupport.legacyReplaceWithBackup(temp, target, dir, ops))
+            assertEquals("old", target.readText())
+            assertEquals("new", temp.readText())
+            assertTrue(
+                "unexpected exception must be logged without message content: $logs",
+                logs.any {
+                    it.contains("Report backup replacement failed") &&
+                        it.contains("type=IOException") &&
+                        !it.contains("injected backup")
+                },
+            )
+            assertTrue(reportFiles(dir).isEmpty())
+        } finally {
+            deleteTree(dir)
+        }
+    }
+
+    @Test
     fun `successful replacement logs backup cleanup failure and leaves backup`() {
         val dir = newTempDir()
         try {

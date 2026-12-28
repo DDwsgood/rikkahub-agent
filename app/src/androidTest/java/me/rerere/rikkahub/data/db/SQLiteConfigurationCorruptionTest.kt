@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.db
 
+import android.database.sqlite.SQLiteException
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -8,6 +9,7 @@ import me.rerere.rikkahub.AppStartupGate
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -72,11 +74,18 @@ class SQLiteConfigurationCorruptionTest {
                     })
                     .build()
             )
-        try {
-            runCatching { helper.writableDatabase }
+        val failure = try {
+            helper.writableDatabase
+            fail("corrupt database open must fail closed instead of succeeding")
+        } catch (e: SQLiteException) {
+            e
         } finally {
             runCatching { helper.close() }
         }
+        assertTrue(
+            "corrupt open must report a SQLite database failure, got: ${failure.message}",
+            failure.message.orEmpty().contains("not a database", ignoreCase = true),
+        )
         assertTrue("corrupt database main file must be preserved", dbFile.isFile)
         assertEquals("not a sqlite database", dbFile.readText())
     }

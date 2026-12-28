@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.sync
 
+import android.database.sqlite.SQLiteException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.requery.android.database.sqlite.SQLiteDatabase
@@ -10,6 +11,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -82,16 +84,15 @@ class DatabaseBackupTest {
         val file = File(directory, "invalid")
         file.writeText("not a SQLite database")
         File(file.path + "-wal").writeText("dummy wal")
-        var failure: Throwable? = null
-        try {
+        val failure = try {
             DatabaseBackup.normalize(context, file)
-        } catch (e: Throwable) {
-            failure = e
+            fail("Corrupt backup must not be published")
+        } catch (e: SQLiteException) {
+            e
         }
-        assertTrue("Corrupt backup must not be published", failure != null)
-        assertFalse(
-            "Corruption handler must not throw IllegalStateException through requery cleanup",
-            failure?.message == "Backup database is corrupt",
+        assertTrue(
+            "Corrupt backup must be rejected as not a database, got: ${failure.message}",
+            failure.message.orEmpty().contains("not a database", ignoreCase = true),
         )
         // The main file is the preserved diagnostic evidence. SQLite may remove adjacent
         // stale -wal/-shm sidecars when the failed open closes its pager, so those are not
@@ -129,14 +130,27 @@ class DatabaseBackupTest {
         bytes[pageStart + inPage + needle.length - 1] = 'b'.code.toByte()
         file.writeBytes(bytes)
 
-        var failure: Throwable? = null
-        try {
+        val failure = try {
             DatabaseBackup.normalize(context, file)
-        } catch (e: Throwable) {
-            failure = e
+            fail("Mixed FTS + index corruption backup must be rejected")
+        } catch (e: IllegalStateException) {
+            e
         }
-        assertTrue("Mixed FTS + index corruption backup must be rejected", failure != null)
+        val failureMessage = failure.message.orEmpty()
+        assertTrue(
+            "Expected integrity-check rejection, got: $failureMessage",
+            failureMessage.startsWith("Backup database failed its integrity check:"),
+        )
+        assertTrue(
+            "Expected FTS corruption in rejection reason: $failureMessage",
+            failureMessage.contains("malformed inverted index for FTS5 table main.message_fts"),
+        )
+        assertTrue(
+            "Expected ordinary index corruption in rejection reason: $failureMessage",
+            failureMessage.contains("missing from index idx_probe_value"),
+        )
         assertTrue("Rejected backup file must be preserved", file.isFile)
+        assertTrue("Rejected backup bytes must be preserved", file.readBytes().contentEquals(bytes))
     }
 
     @Test fun ftsOnlyCorruptBackupWithWalIsAcceptedAndReset() {

@@ -137,6 +137,53 @@ internal fun buildRestrictedScratchBindMounts(
 }
 
 /**
+ * Tracks in-flight scratch-shell operations so [TaskScratchShell.close] never deletes the
+ * workspace/rootfs while a command or artifact export is still using it. When close is
+ * requested during an active operation the deletion is deferred until the last operation
+ * finishes; new operations are rejected immediately once closing starts.
+ */
+internal class ScratchShellCloseGate {
+    enum class CloseResult { ALREADY_CLOSED, CLOSED_NOW, DEFERRED }
+
+    private val lock = Any()
+    private var closing = false
+    private var closed = false
+    private var activeOperations = 0
+
+    val isClosed: Boolean get() = synchronized(lock) { closed }
+
+    fun beginOperation() {
+        synchronized(lock) {
+            check(!closed && !closing) { "Temporary shell closed" }
+            activeOperations++
+        }
+    }
+
+    /** @return true when this was the last active operation and a deferred close must run now. */
+    fun endOperation(): Boolean {
+        synchronized(lock) {
+            check(activeOperations > 0) { "No active scratch shell operation" }
+            activeOperations--
+            if (activeOperations == 0 && closing && !closed) {
+                closed = true
+                return true
+            }
+            return false
+        }
+    }
+
+    fun requestClose(): CloseResult {
+        synchronized(lock) {
+            if (closed) return CloseResult.ALREADY_CLOSED
+            closing = true
+            if (activeOperations > 0) return CloseResult.DEFERRED
+            closed = true
+            return CloseResult.CLOSED_NOW
+        }
+    }
+}
+
+/**
  * Extract the verified base image into a disposable root. No directory from a user's
  * workspace is used, even when a task modifies system files outside the temporary mounts.
  * All mutable temp/home/log/cache/runtime directories live inside this task's cache folder and
@@ -156,16 +203,23 @@ internal class TaskScratchShell(
         shellRunner = ProotShellRunner(File(context.applicationInfo.nativeLibraryDir), mountWorkspace = false),
     )
     private val root = Uuid.random().toString()
-    @Volatile
+    private val closeGate = ScratchShellCloseGate()
     private var prepared = false
-    private var closed = false
 
     private fun ensurePrepared() {
         synchronized(prepLock) {
-            check(!closed) { "Temporary shell closed" }
+            check(!closeGate.isClosed) { "Temporary shell closed" }
             if (prepared) return
             layout.ensurePrepared()
             prepared = true
+        }
+    }
+
+    private fun cleanupResources() {
+        synchronized(prepLock) {
+            runCatching { manager.deleteWorkspace(root) }
+            prepared = false
+            runCatching { layout.cleanup() }
         }
     }
 
@@ -180,14 +234,19 @@ internal class TaskScratchShell(
         }
         val relPath = normalized.removePrefix("/tmp/")
         require(relPath.isNotEmpty()) { "Empty /tmp artifact path: $rootfsPath" }
-        synchronized(prepLock) {
-            ensurePrepared()
-            WorkspaceSafeFiles.exportFileNoFollow(
-                root = layout.guestTempDir,
-                relPath = relPath,
-                outputStream = outputStream,
-                displayPath = rootfsPath,
-            )
+        closeGate.beginOperation()
+        try {
+            synchronized(prepLock) {
+                ensurePrepared()
+                WorkspaceSafeFiles.exportFileNoFollow(
+                    root = layout.guestTempDir,
+                    relPath = relPath,
+                    outputStream = outputStream,
+                    displayPath = rootfsPath,
+                )
+            }
+        } finally {
+            if (closeGate.endOperation()) cleanupResources()
         }
     }
 
@@ -217,71 +276,75 @@ internal class TaskScratchShell(
             val command = obj["command"]?.jsonPrimitive?.contentOrNull ?: error("command is required")
             WorkspacePathGuard.checkShellCommand(command)?.let { error(it) }
             check(authorized()) { "Temporary shell unavailable" }
-            runInterruptible(Dispatchers.IO) {
-                synchronized(prepLock) {
-                    ensurePrepared()
-                    if (!manager.hasRootfs(root)) {
-                        val x86 = Build.SUPPORTED_ABIS.firstOrNull() == "x86_64"
-                        val arch = if (x86) "x86_64" else "aarch64"
-                        RootfsInstaller(manager).installFromAssetOrUrl(
-                            root = root,
-                            assetName = "task-shell/$arch.tar.gz",
-                            openBundledAsset = { context.assets.open("task-shell/$arch.bin") },
-                            url = if (x86) BuildConfig.CORE_ROOTFS_X86_64_URL else BuildConfig.CORE_ROOTFS_AARCH64_URL,
-                            expectedSha256 = if (x86) BuildConfig.CORE_ROOTFS_X86_64_SHA256 else BuildConfig.CORE_ROOTFS_AARCH64_SHA256,
-                        )
+            closeGate.beginOperation()
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    synchronized(prepLock) {
+                        ensurePrepared()
+                        if (!manager.hasRootfs(root)) {
+                            val x86 = Build.SUPPORTED_ABIS.firstOrNull() == "x86_64"
+                            val arch = if (x86) "x86_64" else "aarch64"
+                            RootfsInstaller(manager).installFromAssetOrUrl(
+                                root = root,
+                                assetName = "task-shell/$arch.tar.gz",
+                                openBundledAsset = { context.assets.open("task-shell/$arch.bin") },
+                                url = if (x86) BuildConfig.CORE_ROOTFS_X86_64_URL else BuildConfig.CORE_ROOTFS_AARCH64_URL,
+                                expectedSha256 = if (x86) BuildConfig.CORE_ROOTFS_X86_64_SHA256 else BuildConfig.CORE_ROOTFS_AARCH64_SHA256,
+                            )
+                        }
                     }
                 }
-            }
-            val configuredDefaultMs = TermuxRuntime.commandTimeoutMs.coerceAtLeast(1_000L)
-            val timeoutMillis = obj["timeout"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                ?.takeIf { it > 0L }
-                ?.let { sec ->
-                    val clamped = sec.coerceIn(1L, TermuxDefaults.MAX_COMMAND_TIMEOUT_SECONDS.toLong())
-                    TermuxDefaults.clampCommandTimeoutMs(clamped * 1_000L)
-                }
-                ?: configuredDefaultMs
-            check(authorized()) { "Temporary shell authorization changed" }
-            val result = runInterruptible(Dispatchers.IO) {
-                val tracked = manager.startTrackedRestrictedCommand(
-                    root = root,
-                    command = command,
-                    guestTempDir = layout.guestTempDir,
-                    prootTempDir = layout.prootTempDir,
-                    bindMounts = buildRestrictedScratchBindMounts(layout, manager.linuxDir(root)),
-                    timeoutMillis = timeoutMillis,
-                    shellCompatibilityMode = compatibilityMode,
-                )
-                try {
-                    tracked.process.readResult(
+                val configuredDefaultMs = TermuxRuntime.commandTimeoutMs.coerceAtLeast(1_000L)
+                val timeoutMillis = obj["timeout"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                    ?.let { sec ->
+                        val clamped = sec.coerceIn(1L, TermuxDefaults.MAX_COMMAND_TIMEOUT_SECONDS.toLong())
+                        TermuxDefaults.clampCommandTimeoutMs(clamped * 1_000L)
+                    }
+                    ?: configuredDefaultMs
+                check(authorized()) { "Temporary shell authorization changed" }
+                val result = runInterruptible(Dispatchers.IO) {
+                    val tracked = manager.startTrackedRestrictedCommand(
+                        root = root,
+                        command = command,
+                        guestTempDir = layout.guestTempDir,
+                        prootTempDir = layout.prootTempDir,
+                        bindMounts = buildRestrictedScratchBindMounts(layout, manager.linuxDir(root)),
                         timeoutMillis = timeoutMillis,
-                        stdin = null,
-                        maxStdoutBytes = TermuxRuntime.maxStdoutBytes,
-                        maxStderrBytes = TermuxRuntime.maxStderrBytes,
+                        shellCompatibilityMode = compatibilityMode,
                     )
-                } finally {
-                    if (tracked.process.isAlive) runCatching { terminateProcessTree(tracked.process) }
-                    manager.finishTrackedForegroundCommand(tracked)
+                    try {
+                        tracked.process.readResult(
+                            timeoutMillis = timeoutMillis,
+                            stdin = null,
+                            maxStdoutBytes = TermuxRuntime.maxStdoutBytes,
+                            maxStderrBytes = TermuxRuntime.maxStderrBytes,
+                        )
+                    } finally {
+                        if (tracked.process.isAlive) runCatching { terminateProcessTree(tracked.process) }
+                        manager.finishTrackedForegroundCommand(tracked)
+                    }
                 }
+                listOf(UIMessagePart.Text(buildJsonObject {
+                    put("exitCode", result.exitCode)
+                    put("stdout", result.stdout)
+                    put("stderr", result.stderr)
+                    put("timedOut", result.timedOut)
+                    if (result.truncated) put("truncated", true)
+                }.toString()))
+            } finally {
+                if (closeGate.endOperation()) cleanupResources()
             }
-            listOf(UIMessagePart.Text(buildJsonObject {
-                put("exitCode", result.exitCode)
-                put("stdout", result.stdout)
-                put("stderr", result.stderr)
-                put("timedOut", result.timedOut)
-                if (result.truncated) put("truncated", true)
-            }.toString()))
         },
     )
 
-    fun close() {
-        synchronized(prepLock) {
-            // Idempotent: cancellation and the worker's own turn cleanup can both request close.
-            if (closed) return
-            closed = true
-            runCatching { manager.deleteWorkspace(root) }
-            prepared = false
-            runCatching { layout.cleanup() }
+    /** @return true when resources are closed now; false when close is deferred until active commands finish. */
+    fun close(): Boolean = when (closeGate.requestClose()) {
+        ScratchShellCloseGate.CloseResult.ALREADY_CLOSED -> true
+        ScratchShellCloseGate.CloseResult.CLOSED_NOW -> {
+            cleanupResources()
+            true
         }
+        ScratchShellCloseGate.CloseResult.DEFERRED -> false
     }
 }

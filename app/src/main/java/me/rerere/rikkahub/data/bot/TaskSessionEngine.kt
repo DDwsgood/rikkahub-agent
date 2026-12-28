@@ -437,9 +437,14 @@ class TaskSessionEngine internal constructor(
     internal var taskTurnExecutorForTest: (suspend (TaskSession) -> SendMessageResult?)? = null
     internal var activeTaskSteerForTest: (suspend (Uuid, String) -> SendMessageResult)? = null
     internal var stopGenerationForTest: (suspend (Uuid) -> Unit)? = null
+    /** Optional boolean-returning stop seam for cancellation-timeout tests (false = timed out). */
+    internal var stopGenerationResultForTest: (suspend (Uuid) -> Boolean)? = null
+    internal var closeScratchShellForTest: (suspend (Uuid, String?, List<Job>) -> Unit)? = null
     internal var parentEventEnqueuerForTest: ((TaskParentEventEnqueueRequest) -> Unit)? = null
 
     private val activeJobs = ConcurrentHashMap<Uuid, ActiveTaskTurn>()
+    /** Last turnToken whose generation stop was confirmed by ChatService for each task. */
+    private val confirmedGenerationStops = ConcurrentHashMap<Uuid, String>()
     /** Serialises cancel vs resume/steer-transition so a stale stop cannot race a new turn. */
     private val taskLifecycleMutexes = ConcurrentHashMap<Uuid, Mutex>()
     private fun taskLifecycleMutexFor(id: Uuid): Mutex =
@@ -989,6 +994,7 @@ class TaskSessionEngine internal constructor(
     // per-turn cleanup, so a fast completion cannot re-register or erase a resumed job.
     private fun launchTask(id: Uuid, run: suspend (String) -> Unit) {
         val turnToken = "task-turn:${Uuid.random()}"
+        confirmedGenerationStops.remove(id)
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) { run(turnToken) }
         val active = ActiveTaskTurn(job = job, turnToken = turnToken)
         activeJobs[id] = active
@@ -998,6 +1004,7 @@ class TaskSessionEngine internal constructor(
             // resumed turn's state. Cleanup stays before removal so a new launch cannot start
             // until it finishes.
             if (activeJobs[id] === active) {
+                confirmedGenerationStops.remove(id, active.turnToken)
                 releaseTaskHeadlessToken(id)
                 TaskExecutionRegistry.unregisterTaskLimits(id)
                 finishPackGrantsTracking(id)
@@ -1017,6 +1024,9 @@ class TaskSessionEngine internal constructor(
     /** Cleans per-turn runtime state after a worker exited or cancellation timed it out. */
     private fun cleanupActiveTaskState(id: Uuid, active: ActiveTaskTurn) {
         if (activeJobs.remove(id, active)) {
+            if (active.job.isCompleted) {
+                confirmedGenerationStops.remove(id, active.turnToken)
+            }
             releaseTaskHeadlessToken(id)
             TaskExecutionRegistry.unregisterTaskLimits(id)
             finishPackGrantsTracking(id)
@@ -1312,17 +1322,25 @@ class TaskSessionEngine internal constructor(
         if (cleaned.isEmpty()) {
             return SteerTaskOutcome.Rejected("invalid_message", "message must not be blank")
         }
-        val session = runCatching { taskSessionRepo.getById(taskConversationId) }
-            .getOrElse { t ->
-                return SteerTaskOutcome.Rejected(
-                    "task_lookup_failed",
-                    "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
-                )
-            }
-            ?: return SteerTaskOutcome.Rejected("unknown_task_id", "No task session found with id $taskConversationId")
+        val session = try {
+            taskSessionRepo.getById(taskConversationId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return SteerTaskOutcome.Rejected(
+                "task_lookup_failed",
+                "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
+            )
+        } ?: return SteerTaskOutcome.Rejected("unknown_task_id", "No task session found with id $taskConversationId")
         // Read once up front: the conversation only matters for sessions this engine is not running.
         val backingConversation = if (isTaskActive(taskConversationId)) null else {
-            runCatching { getConversationById(taskConversationId) }.getOrNull()
+            try {
+                getConversationById(taskConversationId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
         }
         val interaction = interactionFor(session, backingConversation?.messageNodes?.isNotEmpty() == true)
         if (interaction is TaskInteraction.Unavailable) {
@@ -1364,7 +1382,11 @@ class TaskSessionEngine internal constructor(
             )
         }
 
-        val settings = runCatching { readSettings().takeIf { !it.init } }.getOrElse { t ->
+        val settings = try {
+            readSettings().takeIf { !it.init }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
             return SteerTaskOutcome.Rejected(
                 "settings_unavailable",
                 "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
@@ -1547,27 +1569,40 @@ class TaskSessionEngine internal constructor(
     private suspend fun stopTaskGeneration(
         taskConversationId: Uuid,
         turnToken: String? = null,
-    ) {
-        val testHook = stopGenerationForTest
-        if (testHook != null) {
-            testHook(taskConversationId)
-            return
+    ): Boolean {
+        if (turnToken != null && confirmedGenerationStops[taskConversationId] == turnToken) return true
+        val resultHook = stopGenerationResultForTest
+        val stopped = when {
+            resultHook != null -> resultHook(taskConversationId)
+            stopGenerationForTest != null -> {
+                stopGenerationForTest!!.invoke(taskConversationId)
+                true
+            }
+            // JVM engine tests use taskTurnExecutorForTest without constructing a real ChatService;
+            // their generation stop is simulated through stopGenerationForTest when needed.
+            taskTurnExecutorForTest != null -> true
+            else -> try {
+                if (turnToken != null) {
+                    chatService.stopGeneration(
+                        conversationId = taskConversationId,
+                        expectedTurnOwnerToken = turnToken,
+                        timeoutMillis = TASK_GENERATION_STOP_TIMEOUT_MS,
+                    )
+                } else {
+                    chatService.stopGeneration(
+                        conversationId = taskConversationId,
+                        timeoutMillis = TASK_GENERATION_STOP_TIMEOUT_MS,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                logSafe { Log.w(ENGINE_TAG, "stopGeneration failed for task $taskConversationId", t) }
+                false
+            }
         }
-        // JVM engine tests use taskTurnExecutorForTest without constructing a real ChatService;
-        // their generation stop is simulated through stopGenerationForTest when needed.
-        if (taskTurnExecutorForTest != null) return
-        if (turnToken != null) {
-            chatService.stopGeneration(
-                conversationId = taskConversationId,
-                expectedTurnOwnerToken = turnToken,
-                timeoutMillis = TASK_GENERATION_STOP_TIMEOUT_MS,
-            )
-        } else {
-            chatService.stopGeneration(
-                conversationId = taskConversationId,
-                timeoutMillis = TASK_GENERATION_STOP_TIMEOUT_MS,
-            )
-        }
+        if (stopped && turnToken != null) confirmedGenerationStops[taskConversationId] = turnToken
+        return stopped
     }
 
     suspend fun cancelTask(taskConversationId: Uuid): Boolean = withContext(NonCancellable) {
@@ -1579,7 +1614,9 @@ class TaskSessionEngine internal constructor(
             val job = activeTurn?.job
             val turnToken = activeTurn?.turnToken
             val cancelledExternal = TaskExecutionRegistry.cancelExternalRun(taskConversationId)
-            val hasLiveEngineJob = job?.isActive == true
+            // LAZY-start workers are non-completed before job.start(); treat them as live so a
+            // cancel in that window cancels the job instead of returning false / racing start.
+            val hasLiveEngineJob = job != null && !job.isCompleted
             val hasPendingEscalation = escalationCoordinator.getPending(taskConversationId) != null
             val isAwaitingOrQueued = session?.status == TaskSessionStatus.QUEUED ||
                 session?.status == TaskSessionStatus.AWAITING_USER ||
@@ -1610,9 +1647,28 @@ class TaskSessionEngine internal constructor(
                 // 1. Unified cancellation order: stop and await the independent ChatService
                 // generation FIRST, while the worker remains alive (so it cannot close the
                 // scratch shell yet) and cancelRequested blocks any success finalization.
-                if (hasLiveEngineJob) {
-                    runCatching { stopTaskGeneration(taskConversationId, turnToken) }
-                        .onFailure { logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", it) } }
+                // Restart awaiting/queued sessions and externally-driven runs have no live
+                // engine job but can still own pending tools/generation, so stop them too.
+                val shouldStopGeneration =
+                    hasLiveEngineJob || cancelledExternal || hasPendingEscalation || isAwaitingOrQueued
+                if (shouldStopGeneration) {
+                    val generationStopped = try {
+                        stopTaskGeneration(taskConversationId, turnToken)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        logSafe { Log.w(ENGINE_TAG, "stopGeneration failed during cancel for $taskConversationId", t) }
+                        false
+                    }
+                    if (!generationStopped) {
+                        logSafe {
+                            Log.w(
+                                ENGINE_TAG,
+                                "Generation stop not confirmed within ${TASK_GENERATION_STOP_TIMEOUT_MS}ms " +
+                                    "for task $taskConversationId; scratch cleanup will be deferred",
+                            )
+                        }
+                    }
                 }
 
                 // 2. Wake/cancel any escalation waiters, then cancel and join the engine worker.
@@ -1623,7 +1679,7 @@ class TaskSessionEngine internal constructor(
                 if (hasLiveEngineJob && job != null) {
                     job.cancel(CancellationException("Task cancelled"))
                     val joined = withTimeoutOrNull(TASK_JOB_JOIN_TIMEOUT_MS) { job.join() }
-                    workerExited = joined != null && !job.isActive
+                    workerExited = joined != null && job.isCompleted
                     if (!workerExited) {
                         logSafe {
                             Log.w(
@@ -1636,7 +1692,8 @@ class TaskSessionEngine internal constructor(
                 }
 
                 // 3. Finalize the terminal row/ledger only after generation and worker have
-                // been stopped (or the bounded wait expired).
+                // been stopped (or the bounded wait expired). A timed-out worker is detached
+                // by token checks: it can no longer finalize this row/ledger.
                 var cancelled = true
                 finalizeMutex.withLock {
                     val latest = runCatching { taskSessionRepo.getById(taskConversationId) }.getOrNull()
@@ -1652,8 +1709,11 @@ class TaskSessionEngine internal constructor(
                                 summary = latest?.summary?.takeIf { it.isNotBlank() } ?: "任务已取消。",
                             )
                         }
-                        ledgerIds.remove(taskConversationId)?.let { ledgerId ->
-                            agentRunRepo.markTerminal(ledgerId, AgentRunStatus.cancelled, "cancelled")
+                        val ledgerId = ledgerIds.remove(taskConversationId)
+                            ?: latest?.agentRunId
+                            ?: session?.agentRunId
+                        ledgerId?.takeIf { it.isNotBlank() }?.let {
+                            agentRunRepo.markTerminal(it, AgentRunStatus.cancelled, "cancelled")
                         }
                     }
                 }
@@ -1676,14 +1736,20 @@ class TaskSessionEngine internal constructor(
                         ConversationSystemAddendum.clear(taskConversationId)
                         TaskExecutionRegistry.unregisterTaskLimits(taskConversationId)
                     }
-                    // 4. Scratch shell/workspace cleanup happens only after generation stop
-                    // completed above; close is idempotent and safe if the worker's finally
-                    // already ran it.
-                    if (taskTurnExecutorForTest == null) {
+                    // 4. Detach the scratch shell now so a resume gets a fresh one, but let
+                    // ChatService defer actual deletion until generation jobs and any timed-out
+                    // worker have really exited (never delete dirs under a live command/export).
+                    val waitForJobs = if (!workerExited && job != null) listOf(job) else emptyList()
+                    val closeHook = closeScratchShellForTest
+                    if (closeHook != null) {
+                        runCatching { closeHook(taskConversationId, turnToken, waitForJobs) }
+                            .onFailure { logSafe { Log.w(ENGINE_TAG, "scratch shell test cleanup failed for $taskConversationId", it) } }
+                    } else if (taskTurnExecutorForTest == null) {
                         runCatching {
                             chatService.closeTaskScratchShell(
                                 id = taskConversationId,
                                 expectedTurnOwnerToken = turnToken,
+                                waitForJobs = waitForJobs,
                             )
                         }.onFailure { logSafe { Log.w(ENGINE_TAG, "scratch shell cleanup failed during cancel for $taskConversationId", it) } }
                     }
@@ -1803,9 +1869,13 @@ class TaskSessionEngine internal constructor(
                 // grantedPacks and stays governed by the global switch — recording it as a
                 // persisted one-time exception would resurrect it after global ON -> OFF via
                 // resume/restart.
-                val globallyEnabledAtGrant = runCatching { readSettings() }
-                    .getOrElse { settings }
-                    .enabledCapabilityPacks
+                val globallyEnabledAtGrant = try {
+                    readSettings()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    settings
+                }.enabledCapabilityPacks
                 if (requestedPack !in globallyEnabledAtGrant) {
                     oneTimeExceptionPacksByTask
                         .computeIfAbsent(taskConversationId) { ConcurrentHashMap.newKeySet() }
@@ -1907,8 +1977,20 @@ class TaskSessionEngine internal constructor(
 
         val effectivePacks = effectivePacksFor(convId)
         val sdcardAccessMode = if (CapabilityPack.WORKSPACE in effectivePacks) {
-            val wsId = runCatching { mainBotAssistant(readSettings()).workspaceId }.getOrNull()
-            runCatching { workspaceSdcardModeProvider(wsId) }.getOrNull()
+            val wsId = try {
+                mainBotAssistant(readSettings()).workspaceId
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+            try {
+                workspaceSdcardModeProvider(wsId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
         } else {
             null
         }
@@ -1970,19 +2052,19 @@ class TaskSessionEngine internal constructor(
                 convId = convId,
                 attachments = attachments,
                 turnToken = turnToken,
-                stopGeneration = {},
+                stopGeneration = { true },
             )
             return
         }
         var settled = false
-        var stopIssued = false
-        val stopGeneration: suspend () -> Unit = {
-            if (!stopIssued) {
-                stopIssued = true
-                runCatching { stopTaskGeneration(convId, turnToken) }
-                    .onFailure { err ->
-                        logSafe { Log.w(ENGINE_TAG, "stopGeneration failed for task $convId", err) }
-                    }
+        val stopGeneration: suspend () -> Boolean = {
+            try {
+                stopTaskGeneration(convId, turnToken)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                logSafe { Log.w(ENGINE_TAG, "stopGeneration failed for task $convId", err) }
+                false
             }
         }
         // Pin the session for the entire turn, including approval pauses and resumed
@@ -2005,7 +2087,8 @@ class TaskSessionEngine internal constructor(
                 // Never close/delete the scratch shell while a generation/job could still be
                 // executing tools or exporting artifacts from it. Normal completion already
                 // waited for generation+approvals idle; cancellation/exceptions force a bounded
-                // owner-scoped stop here before cleanup.
+                // owner-scoped stop here before cleanup. ChatService detaches the shell now and
+                // defers deletion if any generation job is still active after a stop timeout.
                 if (!settled) stopGeneration()
                 runCatching {
                     chatService.closeTaskScratchShell(
@@ -2026,7 +2109,7 @@ class TaskSessionEngine internal constructor(
         convId: Uuid,
         attachments: List<UIMessagePart>,
         turnToken: String,
-        stopGeneration: suspend () -> Unit,
+        stopGeneration: suspend () -> Boolean,
     ) {
         val turnExecutor = taskTurnExecutorForTest
         if (turnExecutor == null) {
@@ -2222,7 +2305,10 @@ class TaskSessionEngine internal constructor(
                         if (existing?.status != TaskSessionStatus.CANCELLED) {
                             taskSessionRepo.markFinished(convId, TaskSessionStatus.CANCELLED, "Task cancelled.")
                         }
-                        ledgerIds.remove(convId)?.let {
+                        val ledgerId = ledgerIds.remove(convId)
+                            ?: existing?.agentRunId
+                            ?: session.agentRunId
+                        ledgerId?.takeIf { it.isNotBlank() }?.let {
                             agentRunRepo.markTerminal(it, AgentRunStatus.cancelled, "cancelled")
                         }
                     }

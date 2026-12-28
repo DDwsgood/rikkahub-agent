@@ -1056,21 +1056,31 @@ class ChatService(
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
     private val scratchShells = ConcurrentHashMap<Uuid, TaskScratchShell>()
+    private val scratchShellCloser = DeferredJobCloser<TaskScratchShell>(appScope) { shell ->
+        withContext(Dispatchers.IO) {
+            runCatching { shell.close() }.onFailure { Log.w(TAG, "Task shell cleanup failed", it) }
+        }
+    }
 
     internal suspend fun closeTaskScratchShell(
         id: Uuid,
         expectedTurnOwnerToken: String? = null,
+        waitForJobs: List<Job> = emptyList(),
     ) {
+        val session = sessions[id]
         if (expectedTurnOwnerToken != null) {
-            val session = sessions[id]
             // An old turn that timed out and later unwinds must not delete a newly resumed
             // turn's scratch shell; only close when the session still belongs to this turn.
             if (session != null && session.activeTurnOwnerToken != expectedTurnOwnerToken) return
         }
+        // Detach from the per-conversation map immediately so an immediate resume creates a
+        // fresh shell instead of racing tools against the retiring one.
         val shell = scratchShells.remove(id) ?: return
-        withContext(NonCancellable + Dispatchers.IO) {
-            runCatching { shell.close() }.onFailure { Log.w(TAG, "Task shell cleanup failed", it) }
+        val activeJobs = buildList {
+            session?.activeGenerationJobs()?.filterTo(this) { !it.isCompleted }
+            waitForJobs.filterTo(this) { !it.isCompleted && it !in this }
         }
+        scratchShellCloser.closeNowOrAfter(shell, activeJobs)
     }
 
     private fun scratchTmpExporterFor(conversationId: Uuid): suspend (String, java.io.OutputStream) -> Unit =
@@ -2039,7 +2049,7 @@ class ChatService(
         }
 
         appScope.launch {
-            runCatching {
+            me.rerere.rikkahub.utils.runSuspendCatching {
                 val settings = settingsStore.awaitLoadedSettings()
                 val conversation = getConversationFlow(conversationId).value
                 val assistant = resolveConversationAssistant(
@@ -2151,7 +2161,7 @@ class ChatService(
         // common no-match path stays at a single regex scan + an early return.
         // Fast-path is gated on !isHeadless above; pass the caller context so any tools the
         // router fires inherit the right assistant id (workflows / sub-agents / etc).
-        val fastPathSettings = runCatching { settingsStore.awaitLoadedSettings() }
+        val fastPathSettings = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
             .getOrNull()
             ?.takeIf { !it.init }
             ?: return false
@@ -3085,7 +3095,7 @@ class ChatService(
     }
 
     private suspend fun workerBaselineTools(owner: Assistant, packs: Set<CapabilityPack>): List<String> {
-        val live = runCatching { settingsStore.awaitLoadedSettings() }
+        val live = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
             .getOrNull()
             ?.takeIf { !it.init }
             ?: return CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.toList()
@@ -3104,7 +3114,7 @@ class ChatService(
         baseCtx: ToolInvocationContext,
         packs: Set<CapabilityPack>,
     ): me.rerere.rikkahub.data.bot.TaskToolReadiness {
-        val owner = runCatching { settingsStore.awaitLoadedSettings() }
+        val owner = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
             .getOrNull()
             ?.takeIf { !it.init }
             ?.let { live -> live.getAssistantById(assistant.id) ?: assistant }
@@ -4844,17 +4854,17 @@ class ChatService(
             updateConversationTitle(conversationId, title, onlyIfBlank = !force)
         }
 
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             val settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
-                ?: run { applyTitle(fallback); return@runCatching }
+                ?: run { applyTitle(fallback); return@runSuspendCatching }
             val model = settings.findModelById(settings.fastModelId)
-                ?: run { applyTitle(fallback); return@runCatching }
+                ?: run { applyTitle(fallback); return@runSuspendCatching }
             val provider = model.findProvider(settings.providers)
-                ?: run { applyTitle(fallback); return@runCatching }
+                ?: run { applyTitle(fallback); return@runSuspendCatching }
             // Same defence as handleLlmTurn: don't burn tokens on a disabled provider.
             if (!provider.enabled) {
                 applyTitle(fallback)
-                return@runCatching
+                return@runSuspendCatching
             }
 
             val providerHandler = providerManager.getProviderByType(provider)
@@ -5001,15 +5011,15 @@ class ChatService(
         conversationId: Uuid,
         conversation: Conversation,
     ) = withContext(Dispatchers.IO) {
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             val settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
-                ?: return@runCatching
-            if (!settings.enableSuggestion) return@runCatching
+                ?: return@runSuspendCatching
+            if (!settings.enableSuggestion) return@runSuspendCatching
             val model = settings.findModelById(settings.fastModelId)
-                ?: return@runCatching
-            val provider = model.findProvider(settings.providers) ?: return@runCatching
+                ?: return@runSuspendCatching
+            val provider = model.findProvider(settings.providers) ?: return@runSuspendCatching
             // Same defence as handleLlmTurn: don't burn tokens on a disabled provider.
-            if (!provider.enabled) return@runCatching
+            if (!provider.enabled) return@runSuspendCatching
 
             // Field-level clear/apply: suggestions are auxiliary metadata and must never
             // persist an older Conversation snapshot over newer messages.
@@ -5996,7 +6006,7 @@ class ChatService(
                     Log.i(TAG, "Discarding stale Tier 2 shadow checkpoint for $conversationId (source mutated)")
                     return@launch
                 }
-                val latestSettings = runCatching { settingsStore.awaitLoadedSettings() }
+                val latestSettings = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
                     .getOrNull()
                     ?.takeIf { !it.init }
                     ?: return@launch
@@ -6928,27 +6938,40 @@ class ChatService(
     }
 
     // 停止当前会话生成任务（不清理会话缓存）
+    // @return true when every tracked generation job finished within the bounded wait (or
+    // the owner was already superseded / there was nothing to stop); false on join timeout.
     suspend fun stopGeneration(
         conversationId: Uuid,
         expectedTurnOwnerToken: String? = null,
         timeoutMillis: Long = DEFAULT_STOP_GENERATION_TIMEOUT_MS,
-    ) {
+    ): Boolean {
         // Cancel BEFORE the mutex so the cancelled coroutines can drain their own writes
         // (which may try to acquire the same mutex via their save path). Also pause the
         // message queue so nothing auto-dispatches into the conversation we're stopping.
-        val session = getOrCreateSession(conversationId)
+        val existingSession = sessions[conversationId]
+        if (expectedTurnOwnerToken != null) {
+            // Owner-scoped stop (Task Sessions): resolve ownership before creating a session
+            // so a stale cancellation for a newer/superseded turn cannot leak an unreferenced
+            // idle session.
+            if (existingSession == null) return true
+            if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, existingSession.activeTurnOwnerToken)) {
+                return true
+            }
+        }
+        val session = existingSession ?: getOrCreateSession(conversationId)
+        val createdSession = existingSession == null
         val (stoppedGeneration, jobs) = synchronized(session) {
-            // Owner-scoped stop (Task Sessions): if a newer turn has already claimed the
-            // session, do not pause its queue or cancel its jobs. This makes a stale/late
-            // cancellation harmless after an immediate resume.
+            // Re-check owner under the session monitor: a newer turn may have claimed the
+            // session between the pre-check and here.
             if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
-                return
+                return true
             }
             session.messageQueue.pause()
             session.generationNumber to session.cancelJobs()
         }
+        var allJoined = true
         if (jobs.isNotEmpty()) {
-            val allJoined = if (timeoutMillis > 0L) {
+            allJoined = if (timeoutMillis > 0L) {
                 withTimeoutOrNull(timeoutMillis) { jobs.joinAll() } != null
             } else {
                 jobs.joinAll()
@@ -6958,7 +6981,7 @@ class ChatService(
                 Log.w(
                     TAG,
                     "stopGeneration timed out after ${timeoutMillis}ms waiting for " +
-                        "${jobs.count { it.isActive }} generation job(s) in $conversationId",
+                        "${jobs.count { !it.isCompleted }} generation job(s) in $conversationId",
                 )
             }
         }
@@ -6966,9 +6989,9 @@ class ChatService(
         val convMutex = mutexFor(conversationId)
         convMutex.withLock {
             // A new send can start as soon as Stop is tapped. It owns its own tool calls.
-            if (sessions[conversationId] !== session || session.generationNumber != stoppedGeneration) return
+            if (sessions[conversationId] !== session || session.generationNumber != stoppedGeneration) return@withLock
             if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
-                return
+                return@withLock
             }
             // Hydrate from disk so we mark Pending tools cancelled even when the user
             // hits /stop after a process restart (sessions map is empty post-restart;
@@ -6992,6 +7015,13 @@ class ChatService(
             saveConversation(conversationId, getConversationFlow(conversationId).value)
         }
         me.rerere.rikkahub.data.ai.config.AppConfigSession.clearSetupTurn(conversationId)
+        if (createdSession && sessions[conversationId] === session && !session.isInUse) {
+            // Restart cancellation (e.g. persisted AWAITING_APPROVAL) may have briefly created
+            // a session only to clear pending tools; drop it again so it cannot linger until
+            // the next idle sweep that was never scheduled.
+            removeSession(conversationId)
+        }
+        return allJoined
     }
 
     /**

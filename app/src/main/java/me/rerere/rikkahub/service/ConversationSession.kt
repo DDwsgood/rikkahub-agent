@@ -221,6 +221,9 @@ class ConversationSession(
 
     fun getJob(): Job? = _generationJob.value
 
+    /** Snapshot of all tracked generation/approval-resume jobs for this conversation. */
+    fun activeGenerationJobs(): List<Job> = synchronized(this) { activeJobs.toList() }
+
     @Synchronized
     fun cancelJobs(): List<Job> = activeJobs.toList().also { jobs ->
         _visibleJob.value = null

@@ -812,6 +812,118 @@ class TaskCoreWave14RegressionTest {
         }
     }
 
+    @Test
+    fun `cancelTask stops generation for restarted awaiting-approval session without live engine job`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        try {
+            val taskId = Uuid.random()
+            val runId = harness.runRepo.open(AgentRunKind.SubAgent, taskId.toString())
+            harness.runRepo.setStatus(runId, AgentRunStatus.running)
+            harness.taskRepo.upsert(
+                sampleTask(taskId, status = TaskSessionStatus.AWAITING_APPROVAL).copy(
+                    parentConversationId = parentId,
+                    agentRunId = runId,
+                )
+            )
+            val engine = harness.newEngine()
+            val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            engine.stopGenerationForTest = { stopCalls += it }
+            engine.closeScratchShellForTest = { _, _, _ -> }
+
+            assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
+            assertEquals(
+                "restart cancellation must still ask ChatService to clear pending tools",
+                listOf(taskId),
+                stopCalls,
+            )
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(runId)?.status)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelTask stops generation for externally cancelled cron run without live engine job`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        val taskId = Uuid.random()
+        try {
+            val runId = harness.runRepo.open(AgentRunKind.Cron, taskId.toString())
+            harness.runRepo.setStatus(runId, AgentRunStatus.running)
+            harness.taskRepo.upsert(
+                sampleTask(taskId, status = TaskSessionStatus.RUNNING).copy(
+                    parentConversationId = parentId,
+                    triggerSource = TaskTriggerSource.CRON,
+                    agentRunId = runId,
+                )
+            )
+            val engine = harness.newEngine()
+            val stopCalls = Collections.synchronizedList(mutableListOf<Uuid>())
+            engine.stopGenerationForTest = { stopCalls += it }
+            engine.closeScratchShellForTest = { _, _, _ -> }
+            engine.registerExternalSession(harness.taskRepo.getById(taskId)!!)
+            TaskExecutionRegistry.registerCronCanceller { it == taskId }
+            try {
+                assertTrue(withTimeout(3_000L) { engine.cancelTask(taskId) })
+            } finally {
+                TaskExecutionRegistry.registerCronCanceller { false }
+            }
+            assertEquals(
+                "externally-driven cancellation must also stop any live ChatService generation",
+                listOf(taskId),
+                stopCalls,
+            )
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+            assertEquals(AgentRunStatus.cancelled.name, harness.runRepo.getById(runId)?.status)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelTask passes timed-out worker as deferred scratch cleanup dependency`() = runBlocking {
+        val harness = Harness()
+        val parentId = Uuid.random()
+        val releaseStuckWorker = CompletableDeferred<Unit>()
+        try {
+            val (taskId, _, _) = harness.seedTerminalTask(parentId)
+            val engine = harness.newEngine()
+            engine.parentEventEnqueuerForTest = {}
+            engine.stopGenerationForTest = {}
+            val started = CompletableDeferred<Unit>()
+            engine.taskTurnExecutorForTest = {
+                started.complete(Unit)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    releaseStuckWorker.await()
+                }
+                null
+            }
+            val closedCalls = Collections.synchronizedList(mutableListOf<Pair<String?, List<Job>>>())
+            engine.closeScratchShellForTest = { _, token, waitJobs ->
+                closedCalls += token to waitJobs
+            }
+
+            assertEquals(SteerTaskOutcome.Steered, engine.steerTaskDetailed(taskId, "stuck"))
+            withTimeout(2_000L) { started.await() }
+
+            val cancelResult = withTimeout(6_000L) { engine.cancelTask(taskId) }
+            assertTrue(cancelResult)
+            assertEquals(TaskSessionStatus.CANCELLED, harness.taskRepo.getById(taskId)?.status)
+            val (token, waitJobs) = closedCalls.single()
+            assertTrue("cleanup must remain owner-scoped", !token.isNullOrBlank())
+            assertTrue(
+                "timed-out worker must be handed to ChatService as a deferred-cleanup dependency",
+                waitJobs.any { !it.isCompleted },
+            )
+            assertFalse(engine.isTaskActive(taskId))
+        } finally {
+            releaseStuckWorker.complete(Unit)
+            harness.close()
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Harness / fakes
     // ---------------------------------------------------------------------

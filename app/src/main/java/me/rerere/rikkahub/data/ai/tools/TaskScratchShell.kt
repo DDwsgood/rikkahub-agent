@@ -198,19 +198,14 @@ internal data class ScratchDirLayout(
         val leaf = segments.last()
         try {
             WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
-                val leafName = dirPath.fileSystem.getPath(leaf)
-                val attrs = runCatching {
-                    sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                        .readAttributes()
-                }.getOrNull() ?: return@withPinnedDir
-                if (attrs.isSymbolicLink || !attrs.isDirectory) return@withPinnedDir
-                runCatching {
-                    sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                        .setPermissions(PosixFilePermissions.fromString("rwx------"))
+                val parentPath = dirPath.toAbsolutePath()
+                val leafName = parentPath.fileSystem.getPath(leaf)
+                if (!restoreDirectoryPermissionsNoFollow(sds, parentPath, leafName)) {
+                    return@withPinnedDir
                 }
                 runCatching {
                     sds.newDirectoryStream(leafName, LinkOption.NOFOLLOW_LINKS).use { child ->
-                        makeEntriesRemovableNoFollow(child)
+                        makeEntriesRemovableNoFollow(child, parentPath.resolve(leafName))
                     }
                 }
                 Unit
@@ -220,25 +215,81 @@ internal data class ScratchDirLayout(
         }
     }
 
-    private fun makeEntriesRemovableNoFollow(sds: SecureDirectoryStream<Path>) {
+    private fun makeEntriesRemovableNoFollow(sds: SecureDirectoryStream<Path>, dirPath: Path) {
         val names = mutableListOf<Path>()
         runCatching { for (entry in sds) names.add(entry.fileName) }
+        val parentPath = dirPath.toAbsolutePath()
         for (name in names) {
-            val attrs = runCatching {
-                sds.getFileAttributeView(name, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                    .readAttributes()
-            }.getOrNull() ?: continue
-            if (attrs.isSymbolicLink || !attrs.isDirectory) continue
-            runCatching {
-                sds.getFileAttributeView(name, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                    .setPermissions(PosixFilePermissions.fromString("rwx------"))
-            }
+            if (!restoreDirectoryPermissionsNoFollow(sds, parentPath, name)) continue
             runCatching {
                 sds.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS).use { child ->
-                    makeEntriesRemovableNoFollow(child)
+                    makeEntriesRemovableNoFollow(child, parentPath.resolve(name))
                 }
             }
         }
+    }
+
+    /**
+     * Restores owner rwx on a verified real directory before repair/deletion, without ever
+     * chmodding through a symlink. Prefers the FD-relative SecureDirectoryStream view, but older
+     * OpenJDK/Android implementations implement setPermissions via openat(O_RDONLY)+fchmod
+     * (JDK-8357425), which fails EACCES on 000 directories. In that case, after re-verifying the
+     * leaf via pinned NOFOLLOW attributes, leaf inode identity, and parent directory inode
+     * identity, fall back to path-based chmod on the verified real directory.
+     */
+    private fun restoreDirectoryPermissionsNoFollow(
+        sds: SecureDirectoryStream<Path>,
+        dirPath: Path,
+        leafName: Path,
+    ): Boolean {
+        val before = runCatching {
+            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: return false
+        if (before.isSymbolicLink || !before.isDirectory) return false
+
+        val perms = PosixFilePermissions.fromString("rwx------")
+        val secureUpdated = runCatching {
+            sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .setPermissions(perms)
+            true
+        }.getOrDefault(false)
+        if (secureUpdated) return true
+
+        val recheck = runCatching {
+            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: return false
+        if (recheck.isSymbolicLink || !recheck.isDirectory) return false
+        val beforeKey = before.fileKey()
+        val recheckKey = recheck.fileKey()
+        if (beforeKey != null && recheckKey != null && beforeKey != recheckKey) return false
+
+        val parentStreamKey = runCatching {
+            sds.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes().fileKey()
+        }.getOrNull()
+        val parentPathKey = runCatching {
+            Files.readAttributes(
+                dirPath,
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            ).fileKey()
+        }.getOrNull()
+        if (parentStreamKey != null && parentPathKey != null && parentStreamKey != parentPathKey) {
+            return false
+        }
+
+        runCatching {
+            Files.setPosixFilePermissions(dirPath.resolve(leafName), perms)
+        }
+        val after = runCatching {
+            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: return false
+        if (after.isSymbolicLink || !after.isDirectory) return false
+        val afterKey = after.fileKey()
+        if (beforeKey != null && afterKey != null && afterKey != beforeKey) return false
+        return true
     }
 
     private fun ensureBaseDirStrict() {

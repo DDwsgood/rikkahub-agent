@@ -805,7 +805,8 @@
                   clockDecls.set(into, node.pos);
                 }
               } else if (node.attrs.some((a) => a.name === 'artifact')) {
-                const artifactAttr = node.attrs.find((a) => a.name === 'artifact') ? a.value : null;
+                const artifactAttrNode = node.attrs.find((a) => a.name === 'artifact');
+                const artifactAttr = artifactAttrNode ? artifactAttrNode.value : null;
                 const artifactStatic = staticAttrValue(artifactAttr);
                 const artifactText = artifactStatic == null ? '' : String(artifactStatic == null ? '' : artifactStatic).trim();
                 const artifactUsable = artifactStatic === DYNAMIC_STATIC || artifactText !== '';

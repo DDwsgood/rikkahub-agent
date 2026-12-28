@@ -805,7 +805,7 @@
       id: 'S50', name: 'SVG 渐变、变换与点击事件', category: '图表与可视化',
       description: 'linearGradient/radialGradient/stop、transform translate/rotate、on:click 更新状态。',
       expected: '通过：渐变与变换渲染，点击矩形翻转 active。',
-      intentionalError: false, tags: ['state', 'svg', 'linearGradient', 'radialGradient', 'stop', 'svg-transform', 'svg-event', 'svg-text'],
+      intentionalError: false, tags: ['state', 'svg', 'svg-gradient', 'linearGradient', 'radialGradient', 'stop', 'svg-transform', 'svg-event', 'svg-text'],
       expect: { checkOk: true },
       source: raw`<state active={true} x={40} />
 <svg viewBox="0 0 320 140">
@@ -1075,10 +1075,10 @@
     },
     {
       id: 'S71', name: '故意错误：未知组件与未知标签', category: '诊断与稳定性',
-      description: '未知 PascalCase 组件 FooBar 与未知小写标签 unknown-widget。',
-      expected: '预期错误：unknown-component、unknown-tag。',
+      description: '未知 PascalCase 组件 FooBar（错误）与未知小写标签 unknown-widget（解析器警告，按当前 Checker 语义保持 warning）。',
+      expected: '预期错误：unknown-component；警告 unknown-tag。',
       intentionalError: true, tags: ['unknown-component', 'unknown-tag', 'checker'],
-      expect: { checkOk: false, errorCodes: ['unknown-component', 'unknown-tag'] },
+      expect: { checkOk: false, errorCodes: ['unknown-component'], warningCodes: ['unknown-tag'] },
       source: raw`<card><FooBar label="x" /><unknown-widget>hi</unknown-widget></card>`,
     },
     {

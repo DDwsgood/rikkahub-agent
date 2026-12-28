@@ -1347,9 +1347,17 @@ internal object RikkaUiExpr {
                     }
                     "sort", "toSorted" -> {
                         val cmp = args.getOrNull(0) as? SafeCallable
-                        target.sortedWith { a, b ->
-                            if (cmp != null) toDouble(cmp.call(listOf(a, b))).sign.toInt()
-                            else compareValuesDefault(a, b)
+                        if (cmp != null) {
+                            RikkaUiOrdering.sortedWithSafely(target) { a, b ->
+                                val result = toDouble(cmp.call(listOf(a, b)))
+                                when {
+                                    result.isNaN() || result == 0.0 -> 0
+                                    result > 0.0 -> 1
+                                    else -> -1
+                                }
+                            }
+                        } else {
+                            RikkaUiOrdering.sortedByKey(target) { it }
                         }
                     }
                     "reverse", "toReversed" -> target.reversed()
@@ -1470,13 +1478,6 @@ internal object RikkaUiExpr {
             return !da.isNaN() && !db.isNaN() && da == db
         }
         return false
-    }
-
-    private fun compareValuesDefault(a: Any?, b: Any?): Int {
-        if (a is Number && b is Number) return a.toDouble().compareTo(b.toDouble())
-        if (a == null) return if (b == null) 0 else 1
-        if (b == null) return -1
-        return jsToString(a).compareTo(jsToString(b))
     }
 
     private fun evalBinary(op: String, left: Any?, right: Any?): Any? = when (op) {
@@ -1724,10 +1725,7 @@ internal object RikkaUiExpr {
                 val list = args.getOrNull(0) as? List<*> ?: return@SafeCallable emptyList<Any?>()
                 val sel = args.getOrNull(1)
                 val desc = args.getOrNull(2)?.let { jsToString(it).equals("desc", ignoreCase = true) } == true
-                list.sortedWith { a, b ->
-                    val c = compareValuesDefault(pickBy(a, sel), pickBy(b, sel))
-                    if (desc) -c else c
-                }
+                RikkaUiOrdering.sortedByKey(list, descending = desc) { pickBy(it, sel) }
             },
             "sumBy" to SafeCallable { args ->
                 val list = args.getOrNull(0) as? List<*> ?: return@SafeCallable 0.0

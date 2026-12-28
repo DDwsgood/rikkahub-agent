@@ -2564,16 +2564,7 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
 
     val sortedRows = remember(rawRows, sortKey, sortDesc) {
         val k = sortKey ?: return@remember rawRows
-        rawRows.sortedWith { a, b ->
-            val av = a[k]
-            val bv = b[k]
-            val cmp = if (av is Number && bv is Number) {
-                av.toDouble().compareTo(bv.toDouble())
-            } else {
-                (av?.toString().orEmpty()).compareTo(bv?.toString().orEmpty())
-            }
-            if (sortDesc) -cmp else cmp
-        }
+        RikkaUiOrdering.sortedByKey(rawRows, descending = sortDesc) { it[k] }
     }
 
     val headers: List<@Composable () -> Unit> = rawCols.map { (key, label) ->

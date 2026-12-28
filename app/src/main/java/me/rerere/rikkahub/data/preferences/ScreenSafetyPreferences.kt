@@ -31,10 +31,20 @@ data class ScreenSafetyConfigState(
  * protected-app list; no database migration is needed. The task/model cannot mutate these
  * settings through a tool; only the user can toggle protection or manage custom packages.
  */
-class ScreenSafetyPreferences internal constructor(
+class ScreenSafetyPreferences private constructor(
     private val store: DataStore<Preferences>,
 ) {
     constructor(context: Context) : this(context.screenSafetyDataStore)
+
+    companion object {
+        /**
+         * Test/JVM seam for constructing from a caller-owned DataStore. Kept as a factory
+         * (not a constructor) so DI sees only the public Context constructor and cannot
+         * accidentally inject a DataStore<Preferences>.
+         */
+        internal fun fromDataStore(store: DataStore<Preferences>): ScreenSafetyPreferences =
+            ScreenSafetyPreferences(store)
+    }
 
     /**
      * Emits the persisted config, or a fail-closed default (enabled=true) marked

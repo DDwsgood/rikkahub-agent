@@ -26,7 +26,7 @@ class AppLauncherSafetyTest {
         override fun openUrl(url: String, pkg: String?) { openUrlCalls++ }
         override fun keyguardState(): AppLaunchKeyguardState =
             AppLaunchKeyguardState(false, false, false, false)
-        override fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState =
+        override suspend fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState =
             AppLaunchForegroundState(accessibilityRunning = false, currentPackage = null)
     }
 

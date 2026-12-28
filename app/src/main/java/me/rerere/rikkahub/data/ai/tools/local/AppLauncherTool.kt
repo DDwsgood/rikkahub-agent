@@ -60,7 +60,7 @@ interface AppLauncherPlatform {
     fun resolveUrlHandler(url: String, pkg: String?): String?
     fun openUrl(url: String, pkg: String?)
     fun keyguardState(): AppLaunchKeyguardState
-    fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState
+    suspend fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState
 }
 
 class ContextAppLauncherPlatform(private val context: Context) : AppLauncherPlatform {
@@ -108,7 +108,7 @@ class ContextAppLauncherPlatform(private val context: Context) : AppLauncherPlat
         )
     }
 
-    override fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState {
+    override suspend fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState {
         val accessibilityRunning = RikkaAccessibilityService.instance != null
         val finalForeground = if (accessibilityRunning && !keyguardLocked) {
             waitForForegroundPackage(expectedPkg)

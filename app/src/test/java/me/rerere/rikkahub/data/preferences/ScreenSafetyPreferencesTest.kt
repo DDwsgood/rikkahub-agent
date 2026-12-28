@@ -40,7 +40,7 @@ class ScreenSafetyPreferencesTest {
         val file = File(temp.newFolder(), "screen_safety.preferences_pb")
         val store = PreferenceDataStoreFactory.create(scope = scope) { file }
         try {
-            block(ScreenSafetyPreferences(store), scope)
+            block(ScreenSafetyPreferences.fromDataStore(store), scope)
         } finally {
             scope.cancel()
         }
@@ -78,7 +78,7 @@ class ScreenSafetyPreferencesTest {
 
     @Test
     fun `failing DataStore emits fail-closed fallback and write failures return false without throwing`() = runBlocking {
-        val prefs = ScreenSafetyPreferences(FailingDataStore())
+        val prefs = ScreenSafetyPreferences.fromDataStore(FailingDataStore())
 
         val state = prefs.configStateFlow.first()
         assertTrue("fallback must keep protection enabled", state.config.enabled)
@@ -102,7 +102,7 @@ class ScreenSafetyPreferencesTest {
         file.writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x7f, 0x55))
         val store = PreferenceDataStoreFactory.create(scope = scope) { file }
         try {
-            val prefs = ScreenSafetyPreferences(store)
+            val prefs = ScreenSafetyPreferences.fromDataStore(store)
             val state = prefs.configStateFlow.first()
             assertTrue(state.config.enabled)
             assertTrue(state.loadFailed)

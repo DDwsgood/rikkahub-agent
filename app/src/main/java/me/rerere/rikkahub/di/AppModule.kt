@@ -80,7 +80,11 @@ val appModule = module {
         )
     }
     single { me.rerere.rikkahub.data.preferences.ToolApprovalPreferences(get()) }
-    single { me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences(get()) }
+    single<me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences> {
+        me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences(
+            context = get<android.content.Context>(),
+        )
+    }
     single {
         val preferences = get<me.rerere.rikkahub.data.preferences.ToolApprovalPreferences>()
         me.rerere.rikkahub.data.ai.approval.DecisionModelClient(loadConfiguration = preferences::currentDecisionModel)

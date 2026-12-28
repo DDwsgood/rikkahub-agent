@@ -111,7 +111,7 @@ class ScreenStateTest {
         )
         val root = TestSafetyNode(
             pkg = "com.example.app",
-            className = "android.widget.FrameLayout",
+            facts = ScreenFieldFacts(className = "android.widget.FrameLayout"),
             nodeText = "root",
             bounds = intArrayOf(0, 0, 10, 10),
             children = listOf(child),
@@ -147,7 +147,7 @@ class ScreenStateTest {
         val fieldDeny = fieldResult.verdict as ScreenSafetyVerdict.Deny
         assertEquals("protected_field", fieldDeny.reason)
         assertEquals("sensitive_hint", fieldDeny.category)
-        assertEquals(null, fieldResult.hash)
+        assertNull(fieldResult.hash)
         assertEquals(1, sensitiveChild.recycleCount)
 
         val keyguard = inspectActiveTree(
@@ -336,7 +336,7 @@ class ScreenStateTest {
             awaitQuietAfter = { true },
             screenState = { changed, timedOut ->
                 buildJsonObject {
-                    put("changed", changed)
+                    put("changed", changed == true)
                     put("timed_out", timedOut)
                 }
             },
@@ -377,7 +377,7 @@ class ScreenStateTest {
             },
             screenState = { changed, timedOut ->
                 buildJsonObject {
-                    put("changed", changed)
+                    put("changed", changed == true)
                     put("timed_out", timedOut)
                 }
             },

@@ -212,17 +212,113 @@ read_state_value() {
 
 appops_mode_from_raw() {
   local raw="$1"
-  local mode
-  mode="$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*[A-Za-z_]*: *\([a-z][a-z]*\).*/\1/p' | head -n 1)"
-  case "$mode" in
-    allow|deny|ignore|foreground|default) printf '%s' "$mode" ;;
-    *) printf '' ;;
-  esac
+  local line stripped lower
+  while IFS= read -r line; do
+    line="${line//$'\r'/}"
+    stripped="$line"
+    stripped="${stripped#"${stripped%%[![:space:]]*}"}"
+    stripped="${stripped%"${stripped##*[![:space:]]}"}"
+    # Android 15/16 may prefix lines with "Uid mode:" or "Default mode:" and print both
+    # Uid mode and package mode lines. Strip those prefixes and take the first valid mode.
+    lower="${stripped,,}"
+    while [[ "$lower" =~ ^(uid|default)[[:space:]]+mode:[[:space:]]* ]]; do
+      stripped="${stripped#*:}"
+      stripped="${stripped#"${stripped%%[![:space:]]*}"}"
+      lower="${stripped,,}"
+    done
+    if [[ "$lower" =~ (^|[^a-z])(allow|deny|ignore|foreground|default)([^a-z]|$) ]]; then
+      printf '%s' "${BASH_REMATCH[2]}"
+      return 0
+    fi
+  done <<< "$raw"
+  return 0
 }
 
 appops_get_raw() {
   local op="$1"
   "${ADB[@]}" shell appops get "$PKG" "$op" 2>/dev/null | tr -d '\r' || true
+}
+
+appops_get_raw_snapshot() {
+  local op="$1" out
+  if ! out="$("${ADB[@]}" shell appops get "$PKG" "$op" 2>/dev/null)"; then
+    echo "Failed to read appops $op from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  out="${out//$'\r'/}"
+  if [[ -z "${out//[[:space:]]/}" ]]; then
+    echo "Empty appops output for $op from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+get_secure_setting_snapshot() {
+  local key="$1" value
+  if ! value="$("${ADB[@]}" shell settings get secure "$key" 2>/dev/null)"; then
+    echo "Failed to read secure setting $key from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  value="${value//$'\r'/}"
+  if [[ -z "$value" ]]; then
+    echo "Empty secure setting output for $key from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
+
+permission_state_snapshot() {
+  local perm="$1" out
+  if ! out="$("${ADB[@]}" shell dumpsys package "$PKG" 2>/dev/null)"; then
+    echo "Failed to read package permissions for $PKG from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  out="${out//$'\r'/}"
+  if [[ -z "${out//[[:space:]]/}" || "$out" == *"Unable to find package"* ]]; then
+    printf '0'
+    return 0
+  fi
+  if printf '%s\n' "$out" | grep -qF "android.permission.${perm}: granted=true"; then
+    printf '1'
+  else
+    printf '0'
+  fi
+}
+
+deviceidle_whitelisted_snapshot() {
+  local out pkg_re
+  if ! out="$("${ADB[@]}" shell dumpsys deviceidle whitelist 2>/dev/null)"; then
+    echo "Failed to read deviceidle whitelist from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  out="${out//$'\r'/}"
+  pkg_re="${PKG//./\\.}"
+  if printf '%s\n' "$out" | grep -Eq "(^|[^A-Za-z0-9_.])${pkg_re}([^A-Za-z0-9_.]|$)"; then
+    printf '1'
+  else
+    printf '0'
+  fi
+}
+
+validate_state_file_path() {
+  if [[ -L "$STATE_FILE" ]]; then
+    echo "Refusing --state-file path that is a symlink: $STATE_FILE" >&2
+    exit 1
+  fi
+  if [[ -d "$STATE_FILE" ]]; then
+    echo "Refusing --state-file path that is a directory: $STATE_FILE" >&2
+    exit 1
+  fi
+  if [[ -e "$STATE_FILE" && ! -f "$STATE_FILE" ]]; then
+    echo "Refusing --state-file path that is not a regular file: $STATE_FILE" >&2
+    exit 1
+  fi
+  local parent
+  parent="$(dirname "$STATE_FILE")"
+  if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
+    echo "Refusing --state-file parent that is a symlink or not a directory: $parent" >&2
+    exit 1
+  fi
 }
 
 state_file_serial() {
@@ -271,9 +367,35 @@ save_state() {
     say "Keeping existing pre-setup state file: $STATE_FILE"
     return 0
   fi
+  # Read every critical value strictly before creating the temp/state file. A transient adb
+  # failure must abort instead of writing an incomplete snapshot that later reverts wrong state.
+  local secure_accessibility secure_notification secure_enabled
+  secure_accessibility="$(get_secure_setting_snapshot enabled_accessibility_services)" || return 1
+  secure_notification="$(get_secure_setting_snapshot enabled_notification_listeners)" || return 1
+  secure_enabled="$(get_secure_setting_snapshot accessibility_enabled)" || return 1
+  local manage_raw alert_raw manage_mode alert_mode manage_present alert_present
+  manage_raw="$(appops_get_raw_snapshot MANAGE_EXTERNAL_STORAGE)" || return 1
+  alert_raw="$(appops_get_raw_snapshot SYSTEM_ALERT_WINDOW)" || return 1
+  manage_mode="$(appops_mode_from_raw "$manage_raw")"
+  if [[ -n "$manage_mode" ]]; then manage_present=1; else manage_present=0; fi
+  alert_mode="$(appops_mode_from_raw "$alert_raw")"
+  if [[ -n "$alert_mode" ]]; then alert_present=1; else alert_present=0; fi
+  local perm_post perm_manage whitelisted listener_present accessibility_present
+  perm_post="$(permission_state_snapshot POST_NOTIFICATIONS)" || return 1
+  perm_manage="$(permission_state_snapshot MANAGE_EXTERNAL_STORAGE)" || return 1
+  whitelisted="$(deviceidle_whitelisted_snapshot)" || return 1
+  case ":${secure_notification}:" in
+    *":${NOTIFICATION_COMP}:"*) listener_present=1 ;;
+    *) listener_present=0 ;;
+  esac
+  case ":${secure_accessibility}:" in
+    *":${ACCESSIBILITY_COMP}:"*) accessibility_present=1 ;;
+    *) accessibility_present=0 ;;
+  esac
+
   mkdir -p "$STATE_DIR" "$(dirname "$STATE_FILE")"
   chmod 700 "$STATE_ROOT" "$STATE_DIR" 2>/dev/null || true
-  local old_umask tmp op op_raw op_mode op_present
+  local old_umask tmp
   old_umask="$(umask)"
   umask 077
   tmp="${STATE_FILE}.tmp.$$"
@@ -281,22 +403,20 @@ save_state() {
     state_write "version" "1"
     state_write "serial" "$DEVICE_SERIAL"
     state_write "package" "$PKG"
-    state_write "secure.enabled_accessibility_services" "$(get_secure_setting_raw enabled_accessibility_services)"
-    state_write "secure.enabled_notification_listeners" "$(get_secure_setting_raw enabled_notification_listeners)"
-    state_write "secure.accessibility_enabled" "$(get_secure_setting_raw accessibility_enabled)"
-    for op in MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW; do
-      op_raw="$(appops_get_raw "$op")"
-      op_mode="$(appops_mode_from_raw "$op_raw")"
-      if [[ -n "$op_mode" ]]; then op_present=1; else op_present=0; fi
-      state_write "appops.$op" "$op_raw"
-      state_write "appops.$op.present" "$op_present"
-      state_write "appops.$op.mode" "$op_mode"
-    done
-    state_write "permission.POST_NOTIFICATIONS" "$(permission_granted POST_NOTIFICATIONS && echo 1 || echo 0)"
-    state_write "permission.MANAGE_EXTERNAL_STORAGE" "$(permission_granted MANAGE_EXTERNAL_STORAGE && echo 1 || echo 0)"
-    state_write "deviceidle_whitelisted" "$(deviceidle_whitelisted && echo 1 || echo 0)"
-    state_write "notification_listener_component_present" "$(component_present enabled_notification_listeners "$NOTIFICATION_COMP" && echo 1 || echo 0)"
-    state_write "accessibility_component_present" "$(component_present enabled_accessibility_services "$ACCESSIBILITY_COMP" && echo 1 || echo 0)"
+    state_write "secure.enabled_accessibility_services" "$secure_accessibility"
+    state_write "secure.enabled_notification_listeners" "$secure_notification"
+    state_write "secure.accessibility_enabled" "$secure_enabled"
+    state_write "appops.MANAGE_EXTERNAL_STORAGE" "$manage_raw"
+    state_write "appops.MANAGE_EXTERNAL_STORAGE.present" "$manage_present"
+    state_write "appops.MANAGE_EXTERNAL_STORAGE.mode" "$manage_mode"
+    state_write "appops.SYSTEM_ALERT_WINDOW" "$alert_raw"
+    state_write "appops.SYSTEM_ALERT_WINDOW.present" "$alert_present"
+    state_write "appops.SYSTEM_ALERT_WINDOW.mode" "$alert_mode"
+    state_write "permission.POST_NOTIFICATIONS" "$perm_post"
+    state_write "permission.MANAGE_EXTERNAL_STORAGE" "$perm_manage"
+    state_write "deviceidle_whitelisted" "$whitelisted"
+    state_write "notification_listener_component_present" "$listener_present"
+    state_write "accessibility_component_present" "$accessibility_present"
   } > "$tmp"
   chmod 600 "$tmp"
   mv "$tmp" "$STATE_FILE"
@@ -549,6 +669,10 @@ revert_grants() {
   say "Restored service/appop/battery/permission state where recorded. If a toggle remains in OEM Settings, turn it off manually."
 }
 
+if [[ "${SETUP_DEVICE_TEST_SOURCE_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 check_adb_device
 
 if [[ -n "$STATE_FILE_OVERRIDE" ]]; then
@@ -557,6 +681,7 @@ else
   SERIAL_SAFE="$(printf '%s' "${DEVICE_SERIAL:-${SERIAL:-default}}" | tr -c 'A-Za-z0-9._-' '_')"
   STATE_FILE="$STATE_DIR/setup-${SERIAL_SAFE}.state"
 fi
+validate_state_file_path
 
 if [[ "$REVERT" -eq 1 ]]; then
   STATE_FILE_USABLE=0
@@ -578,7 +703,7 @@ fi
 validate_state_file_serial setup || exit 1
 
 if [[ "$NO_GRANTS" -eq 0 ]]; then
-  save_state
+  save_state || exit 1
 fi
 
 if [[ "$SKIP_INSTALL" -eq 0 ]]; then

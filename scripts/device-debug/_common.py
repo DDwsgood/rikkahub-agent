@@ -487,10 +487,16 @@ def build_redaction_variants(secrets: Iterable[str]) -> List[str]:
 
 BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
-URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/?#\s@]+)@")
+# Matches scheme URLs (with normal or JSON-escaped slashes), protocol-relative URLs, and
+# greedily consumes userinfo up to the last unencoded "@" before path/query/fragment.
+URL_USERINFO_RE = re.compile(
+    r"(?i)((?<![A-Za-z0-9])(?:(?:[a-z][a-z0-9+.-]*:)?(?:\\?/){2}))([^/?#\s]+@)"
+)
+# Query value stops before &/#/whitespace and the closing JSON quote so redacting even
+# serialized JSON keeps it valid while still consuming punctuation inside the value.
 URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|auth|credential)"
-    r"[A-Za-z0-9_.-]*)=)([^&#\s]+)"
+    r"[A-Za-z0-9_.-]*)=)([^&#\s\"]+)"
 )
 
 
@@ -532,7 +538,10 @@ def redact_json(value: Any) -> Any:
 
 def write_private_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), flags, mode)
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:

@@ -7,6 +7,8 @@ Uses only synthetic placeholder values (never real credentials). Run from anywhe
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import os
 import sys
@@ -18,11 +20,13 @@ from _common import (
     build_redaction_variants,
     extract_json_secrets,
     load_redaction_secrets,
+    parse_env_file,
     redact_json,
     redact_text,
     request_id_slug,
     write_private_bytes,
 )
+import push_config as push_config_module
 from push_config import redact_dry_run_json, safe_config_summary
 
 
@@ -92,13 +96,25 @@ def run() -> None:
     redacted, _ = redact_text(f"u={unicode_upper}", [unicode_secret])
     check(unicode_upper not in redacted, "unicode-escaped JSON secret leaked")
 
-    # Base64 encoding variant for sufficiently long secrets.
-    b64_secret = "LongSyntheticSecretValue987654"
+    # Base64 / urlsafe-Base64 / unpadded encoding variants for sufficiently long secrets.
+    b64_secret = "synthetic-secret-?>-12345"
     b64_form = base64.b64encode(b64_secret.encode("utf-8")).decode("ascii")
-    check(b64_form in build_redaction_variants([b64_secret]), "Base64 variant missing")
-    redacted, count = redact_text(f"encoded={b64_form}", [b64_secret])
-    check(count >= 1 and b64_form not in redacted and b64_secret not in redacted,
-          "Base64-encoded secret leaked")
+    b64_urlsafe = base64.urlsafe_b64encode(b64_secret.encode("utf-8")).decode("ascii")
+    b64_unpadded = b64_form.rstrip("=")
+    b64_urlsafe_unpadded = b64_urlsafe.rstrip("=")
+    check(b64_form != b64_urlsafe, "test setup: expected urlsafe Base64 to differ")
+    check(b64_unpadded != b64_form and b64_urlsafe_unpadded != b64_urlsafe,
+          "test setup: expected padded Base64")
+    b64_variants = build_redaction_variants([b64_secret])
+    for form in (b64_form, b64_urlsafe, b64_unpadded, b64_urlsafe_unpadded):
+        check(form in b64_variants, "Base64/urlsafe/unpadded variant missing")
+    redacted, count = redact_text(
+        f"std={b64_form} url={b64_urlsafe} unpad={b64_unpadded} url_unpad={b64_urlsafe_unpadded}",
+        [b64_secret],
+    )
+    check(count >= 4, f"expected Base64 variant redactions, got {count}")
+    for form in (b64_form, b64_urlsafe, b64_unpadded, b64_urlsafe_unpadded, b64_secret):
+        check(form not in redacted, "Base64/urlsafe/unpadded secret leaked")
 
     # Case variants for letter-containing secrets (including shorter than 8 chars).
     mixed = "MixedCaseToken12345"
@@ -156,6 +172,33 @@ def run() -> None:
         lower_percent,
     ):
         check(leaked not in redacted, "URL/JSON mixed secret leaked")
+    parsed_mixed = json.loads(redacted)
+    check(parsed_mixed["token"] == "***", "JSON serialized redaction corrupted structure")
+    # Punctuation inside a secret query value is fully consumed without eating JSON quotes.
+    punct_json = json.dumps({"url": "https://example.test/v1?token=part1,part2}"})
+    redacted_punct, _ = redact_text(punct_json, [])
+    parsed_punct = json.loads(redacted_punct)
+    check("part1" not in redacted_punct and "part2" not in redacted_punct,
+          "query secret punctuation suffixes leaked")
+    check(parsed_punct["url"].endswith("token=***"), "query secret redaction corrupted JSON")
+
+    # Escaped-slash JSON URLs, scheme-less // userinfo, and unencoded multi-@ userinfo.
+    escaped_url = "https:\\/\\/escaped-user:escaped-pass@example.test\\/v1?token=escaped-query"
+    redacted_url, _ = redact_text(f'{{"url": "{escaped_url}"}}', [])
+    parsed_escaped = json.loads(redacted_url)
+    for leaked in ("escaped-user", "escaped-pass", "escaped-query"):
+        check(leaked not in redacted_url, "escaped-slash URL credential leaked")
+    check("https:" in parsed_escaped["url"] and "example.test" in parsed_escaped["url"],
+          "escaped-slash URL host should stay visible")
+    protorel = "//proto-user:proto-pass@example.test/v1"
+    redacted_proto, _ = redact_text(f"url={protorel}", [])
+    check("proto-user" not in redacted_proto and "proto-pass" not in redacted_proto,
+          "protocol-relative URL userinfo leaked")
+    multi_at = "https://multi-user@example.test:multi-pass@target.test/v1"
+    redacted_multi, _ = redact_text(multi_at, [])
+    for leaked in ("multi-user", "multi-pass", "example.test"):
+        check(leaked not in redacted_multi, "multi-@ URL userinfo leaked")
+    check("target.test" in redacted_multi, "multi-@ URL host should remain visible")
 
     # JSON redaction masks known/pattern secret keys, preserves presence booleans, and leaves
     # non-secret fields intact.
@@ -195,6 +238,56 @@ def run() -> None:
     ):
         check(expected in extracted, "extract_json_secrets missed a secret key")
     check("not under a secret key" not in extracted, "extract_json_secrets collected a non-secret field")
+
+    # Env-file comment handling (full-line + inline comments) and secret loading.
+    with tempfile.TemporaryDirectory(prefix="rikkahub-env-selftest-") as env_tmp:
+        env_path = Path(env_tmp) / ".env"
+        env_path.write_text(
+            "# comment line\n"
+            "SYNTHETIC_ENV_FILE_API_KEY=envfile-secret-123 # trailing comment\n"
+            "export SYNTHETIC_QUOTED_TOKEN=\"quoted-env-secret-456\"\n"
+            "PLAIN_VAR=plain-value\n",
+            encoding="utf-8",
+        )
+        parsed_env = parse_env_file(env_path)
+        check(parsed_env.get("SYNTHETIC_ENV_FILE_API_KEY") == "envfile-secret-123",
+              "env-file inline comment parsing failed")
+        check(parsed_env.get("SYNTHETIC_QUOTED_TOKEN") == "quoted-env-secret-456",
+              "env-file quoted/export parsing failed")
+        loaded_env_file = load_redaction_secrets(env_path)
+        check("envfile-secret-123" in loaded_env_file, "env-file secret not loaded")
+        check("quoted-env-secret-456" in loaded_env_file, "env-file quoted secret not loaded")
+
+        # Generated-config dry-run passes loaded env secrets and stays valid JSON.
+        dry_env_path = Path(env_tmp) / "dry.env"
+        dry_env_path.write_text(
+            "# synthetic dry-run env\n"
+            "OLLAMA_CLOUD_API_KEY=dry-run-env-secret-789 # comment\n",
+            encoding="utf-8",
+        )
+        saved_argv = sys.argv[:]
+        out = io.StringIO()
+        try:
+            sys.argv = [
+                "push_config.py",
+                "--dry-run",
+                "--env-file", str(dry_env_path),
+                "--search", "none",
+                "--base-url",
+                "https://demo-user:demo-pass@example.test/v1?q=dry-run-env-secret-789&token=url-only-secret",
+            ]
+            with contextlib.redirect_stdout(out):
+                rc = push_config_module.main()
+        finally:
+            sys.argv = saved_argv
+        check(rc == 0, "push_config dry-run returned nonzero")
+        lines = out.getvalue().splitlines()
+        check(len(lines) >= 3, "push_config dry-run output missing JSON block")
+        dry_stdout_json = "\n".join(lines[1:-1])
+        parsed_dry = json.loads(dry_stdout_json)
+        check(parsed_dry["providers"][0]["apiKey"] == "<set>", "dry-run apiKey not masked")
+        for leaked in ("dry-run-env-secret-789", "demo-pass", "demo-user", "url-only-secret"):
+            check(leaked not in out.getvalue(), "push_config dry-run leaked synthetic secret/URL credential")
 
     # Environment-variable secret sources: default regex match across all env vars, explicit
     # names compatibility, and stoplist/common values not over-redacted.
@@ -261,6 +354,8 @@ def run() -> None:
         "telegram": {"token": "synthetic-dry-telegram"},
     }
     dry_text = redact_dry_run_json(redact_json(dry_config))
+    parsed_dry_config = json.loads(dry_text)
+    check(parsed_dry_config["providers"][0]["name"] == "P", "dry-run JSON structure changed")
     for secret in (
         "synthetic-dry-key",
         "synthetic-dry-telegram",
@@ -269,6 +364,20 @@ def run() -> None:
         "dry-query-secret",
     ):
         check(secret not in dry_text, "generated-config dry-run leaked a secret or URL credential")
+    # Non-secret-named fields are still scrubbed when the value matches a loaded secret.
+    non_secret_field_config = {
+        "version": 1,
+        "providers": [{
+            "type": "openai", "name": "provider with loaded-secret-value",
+            "baseUrl": "https://example.test/v1?q=loaded-secret-value",
+        }],
+    }
+    dry_with_secrets = redact_dry_run_json(
+        redact_json(non_secret_field_config), ["loaded-secret-value"],
+    )
+    json.loads(dry_with_secrets)
+    check("loaded-secret-value" not in dry_with_secrets,
+          "dry-run did not redact loaded secrets from non-secret fields")
 
     # Request ID file-slug helper stays filesystem-safe.
     simple_uuid = "0123456789abcdef0123456789abcdef"
@@ -279,12 +388,24 @@ def run() -> None:
           f"unsafe request slug: {slug!r}")
     check(request_id_slug("   ") is None, "blank request id should have no slug")
 
-    # Private file writer creates 0600 files atomically enough for screenshot output.
+    # Private file writer creates 0600 files and refuses pre-existing symlink targets.
     with tempfile.TemporaryDirectory(prefix="rikkahub-redact-selftest-") as tmp:
         target = Path(tmp) / "screencap.png"
         write_private_bytes(target, b"synthetic-png-bytes")
         check((target.stat().st_mode & 0o777) == 0o600, "write_private_bytes did not create 0600 file")
         check(target.read_bytes() == b"synthetic-png-bytes", "write_private_bytes content mismatch")
+        victim = Path(tmp) / "victim.txt"
+        victim.write_text("unchanged", encoding="utf-8")
+        link = Path(tmp) / "link.png"
+        link.symlink_to(victim)
+        try:
+            write_private_bytes(link, b"overwritten")
+            raise AssertionError("write_private_bytes followed a symlink")
+        except OSError:
+            pass
+        check(victim.read_text(encoding="utf-8") == "unchanged",
+              "write_private_bytes modified symlink target")
+        check(link.is_symlink(), "write_private_bytes replaced symlink unexpectedly")
 
     print("redaction selftest OK")
 

@@ -28,6 +28,7 @@ from _common import (
     external_files_dir,
     internal_config_path,
     load_env_value,
+    load_redaction_secrets,
     redact_json,
     redact_text,
     require_device,
@@ -511,11 +512,25 @@ def safe_config_summary(config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[st
     return summary, sorted(set(unknown_keys))
 
 
-def redact_dry_run_json(value: Any) -> str:
-    """Serialize a dry-run summary through redact_text to strip URL credentials/query secrets."""
-    text = json.dumps(value, indent=2, ensure_ascii=False)
-    redacted, _ = redact_text(text, [])
-    return redacted
+def _redact_json_strings(value: Any, secrets: Any) -> Any:
+    if isinstance(value, str):
+        redacted, _ = redact_text(value, secrets)
+        return redacted
+    if isinstance(value, dict):
+        return {key: _redact_json_strings(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_json_strings(item, secrets) for item in value]
+    return value
+
+
+def redact_dry_run_json(value: Any, secrets: Any = ()) -> str:
+    """Redact string values (including URL credentials) before JSON serialization.
+
+    Sanitizing string values before json.dumps keeps the output valid JSON; raw URL/query
+    fallback redaction on serialized text alone could otherwise consume JSON punctuation.
+    """
+    sanitized = _redact_json_strings(value, secrets)
+    return json.dumps(sanitized, indent=2, ensure_ascii=False)
 
 
 class StagingCleanup:
@@ -731,10 +746,11 @@ def main() -> int:
         "Note: COMMAND_CODE_API_KEY is not mapped (endpoint/format unconfirmed)."
     )
     if args.dry_run:
+        dry_run_secrets = load_redaction_secrets(env_file)
         print("Dry run: config summary (secrets redacted, nothing pushed):")
         if args.config_json:
             summary, unknown_keys = safe_config_summary(config)
-            print(redact_dry_run_json(summary))
+            print(redact_dry_run_json(summary, dry_run_secrets))
             if unknown_keys:
                 print(
                     "Warning: --config-json contains keys outside the known schema; unknown field values "
@@ -743,7 +759,7 @@ def main() -> int:
                     file=sys.stderr,
                 )
         else:
-            print(redact_dry_run_json(redact_json(config)))
+            print(redact_dry_run_json(redact_json(config), dry_run_secrets))
         print(command_code_note)
         return 0
 

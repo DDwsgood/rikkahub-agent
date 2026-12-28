@@ -264,24 +264,55 @@ settings DataStore size). No key/token values, prompts, or message contents are 
   - all overlay bind mounts use PRoot `noDeref` (`!`) so rootfs symlinks cannot redirect private
     or deny mounts;
   - `0000` deny overlays for `/workspace`, `/sdcard`, `/skills`, `/shared`, `/upload`,
-    `/tool_outputs`; `/workspace` and `/sdcard` user data are never mounted/read.
+    `/tool_outputs`; `/workspace` and `/sdcard` user data are never mounted/read. Targets
+    absent from the rootfs are not mounted and report `unavailable` (for example `/shared`
+    when the workspace rootfs has no such path).
   - **Shared system dirs**: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` are still reused
     read/write from the bound workspace rootfs to provide the full toolchain (PRoot has no
     native read-only bind). Avoid package-manager changes in scratch; `/usr/local` and `/opt`
     are hidden.
 - Runs the fixed asset `app/src/debug/assets/debug/shell-probe.sh` (no arbitrary command
   input): tool presence/versions, writable-dir tests using throwaway marker files, deny-path
-  `cd` checks without listing contents, distro package-metadata readability (`/lib/apk/db`,
-  `/var/lib/dpkg/status`; status `readable` or distro-appropriate `missing`), `/etc/resolv.conf`,
-  bounded DNS resolution of `example.com`, `/tmp/rikka_probe_artifact.txt` creation, host-side
-  no-follow export check, and cleanup verification. Timeout 45s; layout under
+  boundary checks, distro package-metadata readability (`/lib/apk/db`, `/var/lib/dpkg/status`;
+  status `readable` or distro-appropriate `missing`), `/etc/resolv.conf`, bounded DNS
+  resolution of `example.com`, `/tmp/rikka_probe_artifact.txt` creation, host-side no-follow
+  export check, and cleanup verification. Timeout 45s; layout under
   `cacheDir/debug-shell-probe/<uuid>` is always cleaned in `finally`.
-- Report fields: `ok` (requires probe completion with `exitCode == 0` and no timeout/error),
-  `workspace`, `exitCode`, `timedOut`, `tools`, `toolchain` (`requiredCount`/`presentCount`/
-  `missing` exclude manual-only tools, plus `manualOnlyCount`/`manualOnlyPresentCount`/
-  `manualOnlyMissing`; `complete = missing.isEmpty()`), `versions`, `writableDirs`,
-  `deniedPaths`, `readablePaths`, `resolvConf`, `dns`, `tmpArtifact`, `cleanupVerified`,
-  optional `overlayWarnings`. If no READY workspace exists, returns `ok:false`,
+- **Deny-path checks (`DENY` records)** — a successful `cd` alone is not trusted because
+  PRoot fake-root/busybox behavior can report 0000 directories as accessible. Before launch,
+  `DebugShellProbe` writes a random per-probe sentinel file inside the task-private
+  `layout.denyDir`, chmods it and `denyDir` to `0000`, and rewrites the script's placeholder
+  with that sentinel name (the sentinel is deleted by `layout.cleanup()` in `finally`).
+  The script then, per path, counts visible entries with shell globbing and runs `ls -A` via
+  fixed absolute paths (`/bin/ls`, `/usr/bin/ls`, `/bin/busybox`, `/usr/bin/busybox`, PATH
+  fallback) without ever printing file names or file contents, and may test writes only after
+  the sentinel proves the path is the task-private `denyDir`:
+  - `unavailable`: path missing / not mounted (`/shared` absent stays `unavailable`);
+  - `denied`: path exists but listing/access fails (safe);
+  - `empty_deny`: only the injected sentinel is visible, zero non-sentinel entries; this is
+    the task-private `denyDir`, so host/user data is blocked even when fake-root can list it.
+    The script may write and delete a throwaway marker `.rikka_probe_deny_write_test_<pid>` in
+    this private directory and reports `writeAllowed`/`writeCleanupOk`; it never writes to the
+    real `/workspace`. Safe only if sentinel is visible and any write marker was removed;
+  - `empty_unverified`: directory is listable/empty but the private sentinel is not visible,
+    so it cannot be proven to be the private `denyDir` (fails closed, not a pass);
+  - `leak`: one or more non-sentinel entries are visible (`entriesCount > 0`,
+    `contentLeak=true`); names/content are suppressed and this is a hard security failure.
+    `DENY` rows emit `DENY<TAB>path<TAB>status<TAB>entries<TAB>contentLeak<TAB>writeAllowed<TAB>writeCleanupOk<TAB>sentinelVisible<TAB>detail`.
+- Report fields: `ok` (requires probe completion with `exitCode == 0`, no timeout/error, and
+  a safe deny boundary: all six expected deny paths reported safe with no missing paths or
+  visible data), `workspace`, `exitCode`, `timedOut`, `tools`, `toolchain`
+  (`requiredCount`/`presentCount`/`missing` exclude manual-only tools, plus
+  `manualOnlyCount`/`manualOnlyPresentCount`/`manualOnlyMissing`;
+  `complete = missing.isEmpty()`), `versions`, `writableDirs`, `denyBoundary`
+  (`safe`, `missingPaths`, `dataLeakPaths`, `unsafePaths`), `deniedPaths` (per path:
+  `status`, `blocked`, `safe`, `entriesCount`, `contentLeak`, `writeTested`, `writeAllowed`,
+  `writeCleanupOk`, `privateSentinelVisible`, optional `detail`), `readablePaths`,
+  `resolvConf`, `dns`, `tmpArtifact`, `cleanupVerified`, optional `overlayWarnings`.
+  `blocked`/`safe` mean no host/user data is visible at that path (verified `empty_deny`
+  still counts as blocked/user-data-safe while preserving its `status`). If a deny path fails,
+  `ok:false` with `error:"deny_boundary_failed"` and a diagnostic `detail` listing path
+  statuses/counts only. If no READY workspace exists, returns `ok:false`,
   `error:"no_ready_workspace"` and the workspace list instead of mutating data.
 
 ## 3. Host scripts
@@ -368,11 +399,21 @@ scripts/device-debug/probe_shell.sh --require-toolchain --workspace-id <id>
 ```
 
 Triggers `SHELL_PROBE`, waits up to 90s, saves `shell-probe.json` under the output directory
-and prints a summary. Exits non-zero if the report is not OK, `exitCode != 0`/timed out,
-cleanup is unverified, any writable dir fails, a deny path is accessible, package metadata is
-`unreadable`, or the `/tmp` artifact export fails. `--require-toolchain` additionally requires
-toolchain `complete:true` (required tools exclude manual-only `uv`); pass
-`--require-manual-tools` to also fail when manual-only tools such as `uv` are missing.
+and prints a full summary plus per-path deny diagnostics even when the report is not OK. Exits
+non-zero if the report is not OK, `exitCode != 0`/timed out, cleanup is unverified, any
+writable dir fails, any expected deny path is missing or not safe (`leak`/`empty_unverified`/
+old `accessible`/missing `privateSentinelVisible`/failed write-marker cleanup all fail;
+`denied`/`unavailable` and verified `empty_deny` with `safe:true` pass), `denyBoundary.safe`
+is false, package metadata paths are missing or `unreadable`, or the `/tmp` artifact export
+fails. `--require-toolchain` additionally requires toolchain `complete:true` (required tools
+exclude manual-only `uv`); pass `--require-manual-tools` to also fail when manual-only tools
+such as `uv` are missing.
+
+Host-only parser/health self-test (no adb/device; optional lightweight check):
+
+```bash
+python3 -B scripts/device-debug/test_probe_shell.py
+```
 
 ### `smoke_test.py`
 
@@ -401,16 +442,22 @@ and cleanup.
    `manualOnlyMissing` only if not installed; use `--require-manual-tools` if uv is mandatory);
    all `writableDirs`
    (`/etc,/opt,/usr/local,/root,/home,/tmp,/var,/var/log,/var/cache,/var/tmp,/var/lib,/var/run,/run,/srv,/mnt,/media,/dev/shm`)
-   `writable:true`; all `deniedPaths` statuses `denied`/`unavailable`, `accessible` empty;
-   `readablePaths` for `/lib/apk/db` and `/var/lib/dpkg/status` are `readable` on the matching
-   distro or `missing` otherwise (never `unreadable`); `resolvConf` has nameserver;
-   `dns.ok:true` if network/DNS works; `tmpArtifact.exportedNoFollow` and `contentMatches` true;
-   `cleanupVerified:true`.
+   `writable:true`; `denyBoundary.safe:true` with no `missingPaths`/`dataLeakPaths`/
+   `unsafePaths`; all six `deniedPaths` (`/workspace,/sdcard,/skills,/shared,/upload,/tool_outputs`)
+   present with `safe:true` and `blocked:true`: status `denied` or `unavailable`, or
+   `empty_deny` with `privateSentinelVisible:true`, `entriesCount:0`, `contentLeak:false`,
+   and (if `writeTested`) `writeCleanupOk:true`; `/shared` is `unavailable` when not present
+   in the rootfs; no `leak`/`empty_unverified`/`accessible` status; `readablePaths` for
+   `/lib/apk/db` and `/var/lib/dpkg/status` are `readable` on the matching distro or `missing`
+   otherwise (never `unreadable`); `resolvConf` has nameserver; `dns.ok:true` if network/DNS
+   works; `tmpArtifact.exportedNoFollow` and `contentMatches` true; `cleanupVerified:true`.
 3. Manual real-task checks (LLM + UI):
    - Ask Main Bot to run a task with scratch shell: e.g. check `command -v` for the toolchain,
-     write/read `/tmp/probe.txt`, verify `/workspace` and `/sdcard` fail with EACCES, register
-     `/tmp/probe.txt` as an artifact via `task_register_artifact`. Confirm artifact appears in
-     task detail; confirm temporary shell files are gone after the task/turn ends.
+     write/read `/tmp/probe.txt`, verify `/workspace` and `/sdcard` expose no host/user entries
+     (they may fail with EACCES or appear as an empty task-private deny dir under PRoot
+     fake-root; never list/read real workspace files), register `/tmp/probe.txt` as an artifact
+     via `task_register_artifact`. Confirm artifact appears in task detail; confirm temporary
+     shell files are gone after the task/turn ends.
    - Dynamic grant/revoke: ask a task to request `workspace` capability via
      `task_request_capability`; in the escalation UI approve only for this task (or reject),
      then confirm `/workspace` becomes available only after grant and is denied again after
@@ -554,7 +601,12 @@ test-device data; delete the output directory when no longer needed.
   read/write from the workspace rootfs because PRoot has no native read-only bind — avoid
   modifying system dirs/package manager in scratch. `uv` is manual-only and may be absent
   depending on how the toolchain was installed (`overlayWarnings`/`manualOnlyMissing` report
-  it).
+  it). Deny-path probing relies on a per-probe random sentinel in task-private `denyDir`;
+  PRoot fake-root may make `cd`/permission checks appear to succeed on 0000 dirs, so the probe
+  only treats a path as safe when it is `denied`/`unavailable` or a verified sentinel-only
+  `empty_deny`, and flags any visible non-sentinel entry as a leak. If the rootfs lacks both
+  `ls`/`busybox` and shell-visible sentinel metadata, an existing empty path fails closed as
+  `empty_unverified`.
 - Detached `SHELL_PROBE`/`MODEL_SEARCH_SMOKE` work assumes the app process stays alive long
   enough to finish and write its report; if the device kills the process, re-run.
 - Telegram service start from a broadcast is best-effort and may be blocked by background

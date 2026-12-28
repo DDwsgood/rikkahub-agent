@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -29,9 +31,63 @@ import org.koin.core.context.GlobalContext
 
 internal object DebugShellProbe {
     private const val PROBE_TIMEOUT_MS = 45_000L
+    private const val DENY_SENTINEL_PLACEHOLDER = "__RIKKA_DENY_SENTINEL__"
+
+    private val expectedDenyPaths = listOf(
+        "/workspace", "/sdcard", "/skills", "/shared", "/upload", "/tool_outputs",
+    )
+
+    private data class DenyProbeInfo(
+        val status: String,
+        val entriesCount: Int = 0,
+        val contentLeak: Boolean = false,
+        val writeTested: Boolean = false,
+        val writeAllowed: Boolean = false,
+        val writeCleanupOk: Boolean = false,
+        val privateSentinelVisible: Boolean = false,
+        val detail: String? = null,
+    ) {
+        val dataLeak: Boolean
+            get() = contentLeak || entriesCount > 0 || status == "leak" || status == "accessible"
+
+        val safe: Boolean
+            get() = when (status) {
+                "denied", "unavailable" -> !dataLeak
+                // PRoot fake-root/busybox may report an empty 0000 deny mount as listable. It is
+                // safe only when the injected task-private sentinel proves the mount is denyDir,
+                // no user entries are visible, and any write marker was removed.
+                "empty_deny" -> !dataLeak && privateSentinelVisible &&
+                    (!writeTested || !writeAllowed || writeCleanupOk)
+                else -> false
+            }
+
+        val diagnostic: String
+            get() = buildString {
+                append(status)
+                if (entriesCount > 0) append("(entries=$entriesCount)")
+                if (contentLeak) append("(contentLeak)")
+                if (status == "empty_deny" && !privateSentinelVisible) append("(noSentinel)")
+                if (writeTested && writeAllowed && !writeCleanupOk) append("(writeCleanupFailed)")
+            }
+    }
 
     private inline fun <reified T : Any> koinGet(): T? =
         runCatching { GlobalContext.get().get<T>() }.getOrNull()
+
+    private fun installDenySentinel(layout: ScratchDirLayout, sentinelName: String): Boolean = runCatching {
+        val denyDir = layout.denyDir
+        Files.setPosixFilePermissions(denyDir.toPath(), PosixFilePermissions.fromString("rwx------"))
+        try {
+            val sentinel = File(denyDir, sentinelName)
+            sentinel.writeText("rikka-probe-task-private-deny-sentinel\n", Charsets.UTF_8)
+            runCatching {
+                Files.setPosixFilePermissions(sentinel.toPath(), PosixFilePermissions.fromString("---------"))
+            }
+        } finally {
+            Files.setPosixFilePermissions(denyDir.toPath(), PosixFilePermissions.fromString("---------"))
+        }
+        true
+    }.getOrDefault(false)
 
     suspend fun run(context: Context, intent: Intent): JsonObject {
         val startedAt = System.currentTimeMillis()
@@ -85,9 +141,14 @@ internal object DebugShellProbe {
         val workspace = target
         val linuxDir = workspaceRepository.scratchWorkspaceRootfsDir(workspace.id)
             ?: return failure("workspace_rootfs_unavailable")
-        val script = runCatching {
+        val scriptTemplate = runCatching {
             context.assets.open("debug/shell-probe.sh").bufferedReader(Charsets.UTF_8).use { it.readText() }
         }.getOrNull() ?: throw DebugBridgeException("probe_script_missing")
+        if (!scriptTemplate.contains(DENY_SENTINEL_PLACEHOLDER)) {
+            throw DebugBridgeException("probe_script_invalid", "deny sentinel placeholder missing")
+        }
+        val denySentinelName = ".rikka_probe_private_deny_${Uuid.random().toString().replace("-", "").take(12)}"
+        val script = scriptTemplate.replace(DENY_SENTINEL_PLACEHOLDER, denySentinelName)
 
         val layout = ScratchDirLayout.under(File(context.cacheDir, "debug-shell-probe/${Uuid.random()}"))
         val probeStartedAt = System.currentTimeMillis()
@@ -97,9 +158,14 @@ internal object DebugShellProbe {
         var artifactBytes = 0
         var artifactMatches = false
         var overlayWarnings: List<String> = emptyList()
+        var denySentinelPrepared = false
         try {
             layout.ensurePrepared()
             overlayWarnings = prepareScratchStaticOverlay(linuxDir, layout)
+            denySentinelPrepared = installDenySentinel(layout, denySentinelName)
+            if (!denySentinelPrepared) {
+                overlayWarnings = overlayWarnings + "task-private deny sentinel install failed"
+            }
             applyScratchDnsPatch(layout, activeNetworkDnsServers(context))
             val bindMounts = buildRestrictedScratchBindMounts(layout, linuxDir)
             result = workspaceRepository.executeRestrictedCommand(
@@ -138,7 +204,7 @@ internal object DebugShellProbe {
         val tools = linkedMapOf<String, Pair<Boolean, String?>>()
         val versions = linkedMapOf<String, String>()
         val writes = linkedMapOf<String, Pair<Boolean, String?>>()
-        val denies = linkedMapOf<String, Pair<String, String?>>()
+        val denies = linkedMapOf<String, DenyProbeInfo>()
         val reads = linkedMapOf<String, Pair<String, String?>>()
         val resolv = mutableListOf<String>()
         var dns: Pair<Boolean, String?>? = null
@@ -175,10 +241,25 @@ internal object DebugShellProbe {
                 }
 
                 line.startsWith("DENY\t") -> {
-                    val parts = line.split('\t', limit = 4)
+                    // New schema: DENY<TAB>path<TAB>status<TAB>entries<TAB>contentLeak<TAB>
+                    // writeAllowed<TAB>writeCleanupOk<TAB>sentinelVisible<TAB>detail
+                    val parts = line.split('\t', limit = 9)
                     if (parts.size >= 3) {
-                        denies[parts[1]] = parts[2] to
-                            parts.getOrNull(3)?.takeIf { it.isNotBlank() }?.take(200)
+                        val rawWriteAllowed = parts.getOrNull(5)?.trim()
+                        val rawWriteCleanup = parts.getOrNull(6)?.trim()
+                        denies[parts[1]] = DenyProbeInfo(
+                            status = parts[2],
+                            entriesCount = parts.getOrNull(3)?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                            contentLeak = parts.getOrNull(4)?.trim() == "1",
+                            writeTested = rawWriteAllowed == "0" || rawWriteAllowed == "1",
+                            writeAllowed = rawWriteAllowed == "1",
+                            writeCleanupOk = rawWriteCleanup == "1",
+                            privateSentinelVisible = parts.getOrNull(7)?.trim() == "1",
+                            detail = parts.getOrNull(8)
+                                ?.replace('\t', ' ')
+                                ?.takeIf { it.isNotBlank() }
+                                ?.take(240),
+                        )
                     }
                 }
 
@@ -216,9 +297,25 @@ internal object DebugShellProbe {
         val requiredMissing = requiredBins.filter { tools[it]?.first != true }
         val manualOnlyMissing = manualOnlyBins.filter { tools[it]?.first != true }
         val completedResult = result
-        val ok = probeError == null && completedResult != null &&
+        val missingDenyPaths = expectedDenyPaths.filterNot { it in denies }
+        val unsafeDenyPaths = denies.filterValues { !it.safe }
+        val dataLeakPaths = denies.filterValues { it.dataLeak }.keys.toList()
+        val denyBoundaryOk = missingDenyPaths.isEmpty() && unsafeDenyPaths.isEmpty()
+        val executionOk = probeError == null && completedResult != null &&
             completedResult.exitCode == 0 && !completedResult.timedOut
+        val ok = executionOk && denyBoundaryOk
         val probeErrorDetail = probeError
+        val denyFailureDetail = buildString {
+            if (missingDenyPaths.isNotEmpty()) {
+                append("missingDenyPaths=")
+                append(missingDenyPaths.joinToString(","))
+            }
+            if (unsafeDenyPaths.isNotEmpty()) {
+                if (length > 0) append("; ")
+                append("unsafeDenyPaths=")
+                append(unsafeDenyPaths.entries.joinToString(",") { "${it.key}:${it.value.diagnostic}" })
+            }
+        }.take(300)
 
         return DebugBridgeSupport.report(
             action = DebugBridgeReceiver.ACTION_SHELL_PROBE,
@@ -249,6 +346,9 @@ internal object DebugShellProbe {
                 if (failedExitCode != null) {
                     put("error", "probe_exit_nonzero")
                     put("detail", "exitCode=$failedExitCode")
+                } else if (!denyBoundaryOk) {
+                    put("error", "deny_boundary_failed")
+                    if (denyFailureDetail.isNotBlank()) put("detail", denyFailureDetail)
                 }
             }
             putJsonObject("tools") {
@@ -279,12 +379,25 @@ internal object DebugShellProbe {
                     }
                 }
             }
+            putJsonObject("denyBoundary") {
+                put("safe", denyBoundaryOk)
+                putJsonArray("missingPaths") { missingDenyPaths.forEach { add(it) } }
+                putJsonArray("dataLeakPaths") { dataLeakPaths.forEach { add(it) } }
+                putJsonArray("unsafePaths") { unsafeDenyPaths.keys.forEach { add(it) } }
+            }
             putJsonObject("deniedPaths") {
                 denies.forEach { (path, info) ->
                     putJsonObject(path) {
-                        put("status", info.first)
-                        put("blocked", info.first != "accessible")
-                        info.second?.let { detail -> put("detail", detail) }
+                        put("status", info.status)
+                        put("blocked", info.safe)
+                        put("safe", info.safe)
+                        put("entriesCount", info.entriesCount)
+                        put("contentLeak", info.dataLeak)
+                        put("writeTested", info.writeTested)
+                        put("writeAllowed", info.writeAllowed)
+                        put("writeCleanupOk", info.writeCleanupOk)
+                        put("privateSentinelVisible", info.privateSentinelVisible)
+                        info.detail?.let { detail -> put("detail", detail) }
                     }
                 }
             }

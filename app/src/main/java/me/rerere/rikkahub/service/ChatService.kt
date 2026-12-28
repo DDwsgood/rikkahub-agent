@@ -276,6 +276,8 @@ private const val MAX_MCP_TOOL_DESC_CHARS = 500
 data class SendMessageResult(
     val success: Boolean,
     val errorMessage: String? = null,
+    /** True when the turn was stopped/cancelled rather than failing on its own. */
+    val cancelled: Boolean = false,
 )
 
 internal data class SendMessageTurn(
@@ -294,6 +296,7 @@ internal data class SendMessageTurn(
 internal fun sendFailureResult(t: Throwable): SendMessageResult = SendMessageResult(
     success = false,
     errorMessage = "${t::class.simpleName}: ${t.message.orEmpty()}",
+    cancelled = t is CancellationException,
 )
 
 /**
@@ -312,7 +315,13 @@ internal fun ensureSendMessageResultCompleted(
         cause == null -> "generation ended without a result"
         else -> "generation cancelled: ${cause::class.simpleName}: ${cause.message}"
     }
-    handle.complete(SendMessageResult(success = false, errorMessage = detail))
+    handle.complete(
+        SendMessageResult(
+            success = false,
+            errorMessage = detail,
+            cancelled = cause is CancellationException,
+        )
+    )
 }
 
 internal fun selectDirectLocalToolNames(
@@ -1751,7 +1760,13 @@ class ChatService(
                     // UI already treats cancellation as a non-error (addError ignores it);
                     // surface it on the handle so cron awaiters observe a failure instead
                     // of hanging on a handle that would otherwise never complete.
-                    result.complete(SendMessageResult(success = false, errorMessage = "cancelled: ${e.message}"))
+                    result.complete(
+                        SendMessageResult(
+                            success = false,
+                            errorMessage = "cancelled: ${e.message}",
+                            cancelled = true,
+                        )
+                    )
                 } else {
                     addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
                     result.complete(sendFailureResult(e))
@@ -2018,7 +2033,7 @@ class ChatService(
                 }
             }.onFailure {
                 if (it is CancellationException) {
-                    result.complete(SendMessageResult(false, "cancelled: ${it.message}"))
+                    result.complete(SendMessageResult(false, "cancelled: ${it.message}", cancelled = true))
                 } else {
                     addError(it, conversationId, title = context.getString(R.string.error_title_send_message))
                     result.complete(sendFailureResult(it))

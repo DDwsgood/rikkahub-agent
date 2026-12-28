@@ -27,6 +27,7 @@ import me.rerere.rikkahub.data.db.entity.ConversationCompactionEntity
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.files.uploadFileReferenceNeedles
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
@@ -79,6 +80,37 @@ class ConversationRepository(
             JsonInstant.encodeToString(fileUrl),
             conversationId.toString(),
         )
+
+    /**
+     * True only when [relativePath] (an `upload/<leaf>` path) is referenced by a message in a
+     * visible Main Bot conversation for [assistantId]. Private Task/Scratchpad/unknown-kind and
+     * legacy-assistant conversations are excluded inside the SQL predicate.
+     */
+    suspend fun hasVisibleFileReferenceForAssistant(relativePath: String, assistantId: Uuid): Boolean {
+        val (rawNeedle, encodedNeedle) = uploadReferenceJsonNeedles(relativePath)
+        return messageNodeDAO.hasVisibleFileReference(
+            assistantId = assistantId.toString(),
+            rawNeedle = rawNeedle,
+            encodedNeedle = encodedNeedle,
+        )
+    }
+
+    /** True when any conversation outside the Web-visible Main Bot scope references the file. */
+    suspend fun hasNonVisibleFileReferenceForAssistant(relativePath: String, assistantId: Uuid): Boolean {
+        val (rawNeedle, encodedNeedle) = uploadReferenceJsonNeedles(relativePath)
+        return messageNodeDAO.hasNonVisibleFileReference(
+            assistantId = assistantId.toString(),
+            rawNeedle = rawNeedle,
+            encodedNeedle = encodedNeedle,
+        )
+    }
+
+    private fun uploadReferenceJsonNeedles(relativePath: String): Pair<String, String> {
+        val forms = uploadFileReferenceNeedles(relativePath)
+        fun jsonFragment(value: String): String =
+            JsonInstant.encodeToString(value).removeSurrounding("\"")
+        return jsonFragment(forms.raw) to jsonFragment(forms.urlEncoded)
+    }
 
     suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
         return conversationDAO.getRecentConversationsOfAssistant(

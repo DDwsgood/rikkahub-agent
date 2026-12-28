@@ -678,3 +678,20 @@ suspend fun FilesManager.saveUploadText(
     displayName = displayName,
     mimeType = mimeType,
 )
+
+/**
+ * Path forms that may identify an upload in serialized message JSON. Both the literal
+ * relative path (`upload/uuid.ext`) and its per-segment URL-encoded form are needed because
+ * Android `file://` URLs may percent-encode spaces/non-ASCII characters.
+ */
+internal data class UploadFileReferenceNeedles(
+    val raw: String,
+    val urlEncoded: String,
+)
+
+internal fun uploadFileReferenceNeedles(relativePath: String): UploadFileReferenceNeedles {
+    val encoded = relativePath.split('/').joinToString("/") { segment ->
+        java.net.URLEncoder.encode(segment, Charsets.UTF_8.name()).replace("+", "%20")
+    }
+    return UploadFileReferenceNeedles(raw = relativePath, urlEncoded = encoded)
+}

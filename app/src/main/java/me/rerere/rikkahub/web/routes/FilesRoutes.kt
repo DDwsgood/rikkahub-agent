@@ -5,11 +5,10 @@ import androidx.core.net.toUri
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
-import io.ktor.server.application.ApplicationCall
-import me.rerere.workspace.WorkspaceSafeFiles
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -17,129 +16,164 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkahub.web.dto.UploadedFileDto
+import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.ByteArrayOutputStream
 import java.io.File
 
-private const val MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
-
 fun Route.filesRoutes(
     filesManager: FilesManager,
-    context: Context
+    context: Context,
+    conversationRepo: ConversationRepository,
+    settingsStore: SettingsStore,
 ) {
+    val webFilesAccess = WebFilesAccess(
+        ownershipStore = SharedPrefsWebFileOwnershipStore(context),
+        referenceStore = conversationRepo.asWebFileReferenceStore {
+            settingsStore.awaitLoadedSettings()
+        },
+    )
+    // Serializes quota check + write within this Web server process so concurrent uploads
+    // cannot both pass the cumulative cap before either file lands on disk.
+    val uploadMutex = Mutex()
+
     route("/files") {
-        // POST /api/files/upload - Upload files
+        // POST /api/files/upload - Upload files owned by the pinned Main Bot principal
         post("/upload") {
-            val multipart = call.receiveMultipart()
-            val uploadedFiles = mutableListOf<UploadedFileDto>()
-            var remaining = MAX_UPLOAD_FILE_SIZE_BYTES
+            uploadMutex.withLock {
+                val multipart = call.receiveMultipart()
+                val uploadedFiles = mutableListOf<UploadedFileDto>()
+                val savedEntities = mutableListOf<ManagedFileEntity>()
+                var fileCount = 0
+                var savedBytes = 0L
+                var remaining = WebUploadLimits.MAX_BYTES_PER_REQUEST
+                val existingUploadBytes = filesManager.countChatFiles().second
 
-            while (true) {
-                val part = multipart.readPart() ?: break
                 try {
-                    when (part) {
-                        is PartData.FileItem -> {
-                            val originalFileName = part.originalFileName
-                                ?.takeIf { it.isNotBlank() }
-                                ?: "file"
-                            val displayName = sanitizeDisplayName(originalFileName)
-                            val mimeType = part.contentType?.toString() ?: "application/octet-stream"
-                            val bytes = readPartBytes(part, remaining)
-                            remaining -= bytes.size
-                            if (bytes.isEmpty()) {
-                                throw BadRequestException("Uploaded file is empty")
+                    while (true) {
+                        val part = multipart.readPart() ?: break
+                        try {
+                            when (part) {
+                                is PartData.FileItem -> {
+                                    fileCount += 1
+                                    WebUploadLimits.requireFileCount(fileCount)
+                                    val originalFileName = part.originalFileName
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: "file"
+                                    val displayName = sanitizeDisplayName(originalFileName)
+                                    val mimeType = part.contentType?.toString() ?: "application/octet-stream"
+                                    val bytes = readPartBytes(part, remaining)
+                                    if (bytes.isEmpty()) {
+                                        throw BadRequestException("Uploaded file is empty")
+                                    }
+                                    WebUploadLimits.requireStorageCapacity(
+                                        existingBytes = existingUploadBytes + savedBytes,
+                                        incomingBytes = bytes.size.toLong(),
+                                        usableBytes = context.filesDir.usableSpace,
+                                    )
+
+                                    val entity = filesManager.saveUploadFromBytes(
+                                        bytes = bytes,
+                                        displayName = displayName,
+                                        mimeType = mimeType,
+                                    )
+                                    savedEntities += entity
+                                    webFilesAccess.claimUpload(entity.relativePath)
+                                    remaining -= bytes.size
+                                    savedBytes += bytes.size
+                                    uploadedFiles.add(entity.toUploadedFileDto(filesManager))
+                                }
+
+                                else -> {
+                                    // Ignore non-file fields.
+                                }
                             }
-
-                            val entity = filesManager.saveUploadFromBytes(
-                                bytes = bytes,
-                                displayName = displayName,
-                                mimeType = mimeType,
-                            )
-                            uploadedFiles.add(entity.toUploadedFileDto(filesManager))
-                        }
-
-                        else -> {
-                            // Ignore non-file fields.
+                        } finally {
+                            part.dispose()
                         }
                     }
-                } finally {
-                    part.dispose()
+                } catch (error: Throwable) {
+                    // Never leave a partially accepted multipart batch behind on failure.
+                    savedEntities.forEach { entity ->
+                        runCatching { filesManager.delete(entity.id, deleteFromDisk = true) }
+                        runCatching { webFilesAccess.releaseUpload(entity.relativePath) }
+                    }
+                    throw error
                 }
-            }
 
-            if (uploadedFiles.isEmpty()) {
-                throw BadRequestException("No files uploaded")
-            }
+                if (uploadedFiles.isEmpty()) {
+                    throw BadRequestException("No files uploaded")
+                }
 
-            call.respond(
-                status = HttpStatusCode.Created,
-                message = UploadFilesResponseDto(files = uploadedFiles)
-            )
+                call.respond(
+                    status = HttpStatusCode.Created,
+                    message = UploadFilesResponseDto(files = uploadedFiles)
+                )
+            }
         }
 
-        // DELETE /api/files/{id} - Delete uploaded file
+        // DELETE /api/files/{id} - Delete a visible upload owned/referenced by the Main Bot
         delete("/{id}") {
-            val idParam = call.pathParameters["id"]
-                ?: throw BadRequestException("Missing file id")
-            val id = idParam.toLongOrNull()
-                ?: throw BadRequestException("Invalid file id")
+            val id = parseFileId(call)
+            val entity = filesManager.get(id) ?: throw NotFoundException(WEB_FILE_NOT_FOUND)
+            val relativePath = webFilesAccess.requireDeletableEntity(entity)
 
-            val entity = filesManager.get(id) ?: throw NotFoundException("File not found")
-            requireUploadPath(entity.relativePath)
-            val deleted = WorkspaceSafeFiles.deleteChildInRootNoFollow(context.filesDir, entity.relativePath, recursive = false) &&
-                filesManager.delete(id, deleteFromDisk = false)
+            val deleted = filesManager.delete(id, deleteFromDisk = true)
             if (!deleted) {
-                throw NotFoundException("File not found")
+                throw NotFoundException(WEB_FILE_NOT_FOUND)
             }
+            runCatching { webFilesAccess.releaseUpload(relativePath) }
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
         }
 
-        // GET /api/files/id/{id} - Get file by ID
+        // GET /api/files/id/{id} - Get upload file by ID
         get("/id/{id}") {
-            val idParam = call.pathParameters["id"]
-                ?: throw BadRequestException("Missing file id")
-            val id = idParam.toLongOrNull()
-                ?: throw BadRequestException("Invalid file id")
+            val id = parseFileId(call)
+            val entity = filesManager.get(id) ?: throw NotFoundException(WEB_FILE_NOT_FOUND)
+            val relativePath = webFilesAccess.requireVisibleEntity(entity)
 
-            val entity = filesManager.get(id)
-                ?: throw NotFoundException("File not found")
-
-            call.sendUpload(context.filesDir, entity.relativePath, entity.mimeType)
+            call.sendUpload(context.filesDir, relativePath, entity.mimeType)
         }
 
-        // GET /api/files/path/{...} - Get file by relative path
+        // GET /api/files/path/{...} - Get upload file by canonical relative path
         get("/path/{path...}") {
             val relativePath = call.pathParameters.getAll("path")?.joinToString("/")
+                ?.takeIf { it.isNotEmpty() }
                 ?: throw BadRequestException("Missing file path")
+            val canonicalPath = webFilesAccess.requireVisiblePath(relativePath)
+            val mime = filesManager.getByRelativePath(canonicalPath)?.mimeType
 
-            requireUploadPath(relativePath)
-            call.sendUpload(context.filesDir, relativePath, filesManager.getByRelativePath(relativePath)?.mimeType)
+            call.sendUpload(context.filesDir, canonicalPath, mime)
         }
     }
 }
 
-internal fun requireUploadPath(path: String) {
-    val leaf = path.removePrefix("upload/")
-    if (leaf == path || leaf.isBlank() || leaf != leaf.trim() || leaf == "." || leaf == ".." ||
-        leaf.any { it == '/' || it == '\\' || it.isISOControl() }
-    ) throw BadRequestException("Invalid upload path")
+private fun parseFileId(call: ApplicationCall): Long {
+    val idParam = call.pathParameters["id"]
+        ?: throw BadRequestException("Missing file id")
+    return idParam.toLongOrNull()
+        ?: throw BadRequestException("Invalid file id")
 }
 
 private suspend fun ApplicationCall.sendUpload(root: File, path: String, mime: String?) {
-    requireUploadPath(path)
+    val canonicalPath = normalizeUploadPath(path)
     val input = try {
-        WorkspaceSafeFiles.openInputStreamNoFollow(root, path)
+        WorkspaceSafeFiles.openInputStreamNoFollow(root, canonicalPath)
     } catch (_: java.io.IOException) {
-        throw NotFoundException("File not found")
+        throw NotFoundException(WEB_FILE_NOT_FOUND)
     } catch (_: IllegalArgumentException) {
-        throw NotFoundException("File not found")
+        throw NotFoundException(WEB_FILE_NOT_FOUND)
     }
     input.use { stream ->
         response.header("X-Content-Type-Options", "nosniff")
@@ -155,18 +189,16 @@ private suspend fun ApplicationCall.sendUpload(root: File, path: String, mime: S
     }
 }
 
-// GET /api/assets/{...} - Get file from app assets
+// GET /api/assets/{...} - Get file from app assets (static assets only, never filesDir)
 fun Route.assetsRoutes(context: Context) {
     route("/assets") {
         get("/{path...}") {
             val relativePath = call.pathParameters.getAll("path")?.joinToString("/")
+                ?.takeIf { it.isNotEmpty() }
                 ?: throw BadRequestException("Missing asset path")
+            val canonicalPath = normalizeAssetPath(relativePath)
 
-            if (relativePath.contains("..") || relativePath.startsWith("/")) {
-                throw BadRequestException("Invalid asset path")
-            }
-
-            val contentType = when (relativePath.substringAfterLast('.').lowercase()) {
+            val contentType = when (canonicalPath.substringAfterLast('.').lowercase()) {
                 "jpg", "jpeg" -> ContentType.Image.JPEG
                 "png" -> ContentType.Image.PNG
                 "gif" -> ContentType.Image.GIF
@@ -179,13 +211,13 @@ fun Route.assetsRoutes(context: Context) {
             }
 
             try {
-                val inputStream = context.assets.open(relativePath)
+                val inputStream = context.assets.open(canonicalPath)
                 call.response.header("Content-Type", contentType.toString())
                 call.respondOutputStream {
                     inputStream.use { it.copyTo(this) }
                 }
             } catch (_: Exception) {
-                throw NotFoundException("Asset not found: $relativePath")
+                throw NotFoundException("Asset not found")
             }
         }
     }

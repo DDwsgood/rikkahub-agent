@@ -20,6 +20,50 @@ interface MessageNodeDAO {
     @Query("SELECT EXISTS(SELECT 1 FROM message_node WHERE instr(messages, :encodedFileUrl) > 0 AND conversation_id != :excludeConversationId)")
     suspend fun hasFileReferenceExcludingConversation(encodedFileUrl: String, excludeConversationId: String): Boolean
 
+    /**
+     * Web-scoped file reference check: only conversations owned by [assistantId] with the
+     * strict non-private session whitelist (no task_sessions row or explicit main_bot) count.
+     * Task/Scratchpad/unknown-kind/legacy-assistant references never make a file visible.
+     */
+    @Query(
+        "SELECT EXISTS(" +
+            "SELECT 1 FROM message_node mn " +
+            "JOIN conversationentity c ON c.id = mn.conversation_id " +
+            "WHERE c.assistant_id = :assistantId " +
+            "AND NOT EXISTS (" +
+            "SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = c.id " +
+            "AND COALESCE(ts.session_kind, '') != 'main_bot'" +
+            ") " +
+            "AND (instr(mn.messages, :rawNeedle) > 0 OR instr(mn.messages, :encodedNeedle) > 0)" +
+            ")"
+    )
+    suspend fun hasVisibleFileReference(
+        assistantId: String,
+        rawNeedle: String,
+        encodedNeedle: String,
+    ): Boolean
+
+    /**
+     * Conservative counterpart for destructive operations: checks whether any conversation
+     * outside the Web-visible Main Bot scope references the file.
+     */
+    @Query(
+        "SELECT EXISTS(" +
+            "SELECT 1 FROM message_node mn " +
+            "JOIN conversationentity c ON c.id = mn.conversation_id " +
+            "WHERE (c.assistant_id != :assistantId OR EXISTS (" +
+            "SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = c.id " +
+            "AND COALESCE(ts.session_kind, '') != 'main_bot'" +
+            ")) " +
+            "AND (instr(mn.messages, :rawNeedle) > 0 OR instr(mn.messages, :encodedNeedle) > 0)" +
+            ")"
+    )
+    suspend fun hasNonVisibleFileReference(
+        assistantId: String,
+        rawNeedle: String,
+        encodedNeedle: String,
+    ): Boolean
+
     @Query("SELECT * FROM message_node WHERE conversation_id = :conversationId ORDER BY node_index ASC")
     suspend fun getNodesOfConversation(conversationId: String): List<MessageNodeEntity>
 

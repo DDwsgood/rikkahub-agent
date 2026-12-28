@@ -168,13 +168,19 @@ fun Application.configureWebApi(
                 folderRoutes(chatService, folderRepo, settingsStore)
                 eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, webAuth)
                 settingsRoutes(settingsStore)
-                filesRoutes(filesManager, context)
+                filesRoutes(
+                    filesManager = filesManager,
+                    context = context,
+                    conversationRepo = conversationRepo,
+                    settingsStore = settingsStore,
+                )
                 assetsRoutes(context)
                 botRoutes(
                     settingsStore = settingsStore,
                     taskSessionRepository = taskSessionRepository,
                     taskArtifactRepository = taskArtifactRepository,
                     coreMemoryStore = coreMemoryStore,
+                    conversationRepo = conversationRepo,
                 )
             }
         }

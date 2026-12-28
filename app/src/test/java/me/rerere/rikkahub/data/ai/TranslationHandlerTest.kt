@@ -100,7 +100,7 @@ class TranslationHandlerTest {
         // cumulative snapshot stream, so AUTO converges to the latest snapshot and drops prefixes.
         val accumulator = TranslationTextAccumulator(snapshotMode = false)
         assertEquals("的", accumulator.append("的"))
-        assertEquals("的的的确", accumulator.append("的确"))
+        assertEquals("的" + "的确", accumulator.append("的确"))
         assertEquals("的确好", accumulator.append("的确好"))
         assertFalse(accumulator.isProvisional)
 

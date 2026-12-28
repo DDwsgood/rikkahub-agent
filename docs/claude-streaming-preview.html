@@ -3,24 +3,26 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Claude 式流式浮现 · 官方参数复现</title>
+<title>Claude 流式「浮现」演示 · 官方观感复现（拟合参数）</title>
 <style>
   :root {
     --bg: #f4f1ea;
     --panel: #fffdf8;
     --panel-soft: #f8f4ec;
     --ink: #2b2a26;
-    --muted: #756e63;
+    --muted: #665f55;
     --line: #ded7ca;
     --line-soft: #ebe4d8;
     --accent: #c96442;
     --accent-deep: #a94e31;
+    --accent-strong: #a94e31;
+    --accent-strong-hover: #8f3f26;
     --accent-soft: #f5e4da;
-    --ok: #2f7a55;
+    --ok: #256645;
     --ok-soft: #e4f2e9;
-    --warn: #a66a1f;
+    --warn: #7a4a12;
     --warn-soft: #f8ecd9;
-    --blue: #406a8b;
+    --blue: #355d7d;
     --blue-soft: #e7eff6;
     --code-bg: #272521;
     --code-ink: #f5efe3;
@@ -55,6 +57,13 @@
     line-height: 1.25; font-weight: 650; letter-spacing: 0.2px;
   }
   header p { margin: 0; color: var(--muted); font-size: 13px; max-width: 960px; overflow-wrap: anywhere; }
+  .subtitle-short { display: none; }
+  .sr-only {
+    position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+  ::selection { background: var(--accent-soft); color: var(--ink); }
   .version-chip {
     flex: none; border: 1px solid var(--line); background: var(--panel); color: var(--muted);
     border-radius: 999px; padding: 4px 11px; font-size: 12px; white-space: nowrap;
@@ -66,61 +75,65 @@
   .controls {
     position: sticky; top: 8px; z-index: 20; display: flex; flex-wrap: wrap; align-items: center;
     gap: 10px 12px; padding: 11px 13px; margin-bottom: 12px;
-    background: rgba(255, 253, 248, 0.97);
+    background: var(--panel);
   }
   .control-group { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
   .control-label { color: var(--muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
   .btn {
     appearance: none; border: 1px solid var(--line); background: #fff; color: var(--ink);
-    border-radius: 10px; padding: 7px 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    border-radius: 10px; padding: 7px 13px; min-height: 44px; font-weight: 600; cursor: pointer;
+    white-space: nowrap; display: inline-flex; align-items: center; justify-content: center;
     transition: background 0.15s ease, border-color 0.15s ease;
   }
   .btn:hover:not(:disabled) { background: var(--panel-soft); border-color: #c9c0b0; }
-  .btn:focus-visible, .speed-btn:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover:not(:disabled) { background: var(--accent-deep); border-color: var(--accent-deep); }
-  .btn.danger { color: #9a3e24; border-color: #e7c8bc; background: #fff8f5; }
+  .btn:focus-visible, .speed-btn:focus-visible, input:focus-visible, .chat-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn.primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-strong-hover); border-color: var(--accent-strong-hover); }
+  .btn.danger { color: #8f3f26; border-color: #e7c8bc; background: #fff8f5; }
   .btn.danger:hover:not(:disabled) { background: #fbece4; }
   .btn:disabled { opacity: 0.42; cursor: not-allowed; }
   .speed-group {
-    display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 4px;
+    display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 4px; padding: 4px;
     border: 1px solid var(--line); border-radius: 12px; background: var(--panel-soft);
   }
   .speed-btn {
-    appearance: none; border: 1px solid transparent; background: transparent; color: #625b50;
-    border-radius: 8px; padding: 4px 9px; min-height: 30px; font-size: 12.5px; font-weight: 700;
+    appearance: none; border: 1px solid transparent; background: transparent; color: #544e45;
+    border-radius: 8px; padding: 4px 9px; min-height: 44px; min-width: 44px; font-size: 12.5px; font-weight: 700;
     font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap;
     transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   }
   .speed-btn:hover { background: #fff; border-color: var(--line); }
   .speed-btn.active {
-    background: var(--accent); border-color: var(--accent); color: #fff;
-    box-shadow: 0 2px 8px rgba(201, 100, 66, 0.25);
+    background: var(--accent-strong); border-color: var(--accent-strong); color: #fff;
+    box-shadow: 0 2px 8px rgba(169, 78, 49, 0.22);
   }
   .speed-pill {
-    display: inline-flex; align-items: center; gap: 5px; border-radius: 999px;
-    background: var(--accent-soft); color: var(--accent-deep); padding: 3px 9px;
-    font-size: 12px; font-weight: 700; white-space: nowrap;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px; border-radius: 999px;
+    background: var(--accent-soft); color: #8f3f26; padding: 3px 9px; min-width: 78px;
+    min-height: 44px; font-size: 12px; font-weight: 700; white-space: nowrap; flex: none;
   }
   .follow-toggle {
     display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px;
-    user-select: none; margin-left: auto; white-space: nowrap;
+    user-select: none; margin-left: auto; white-space: nowrap; min-height: 44px; cursor: pointer;
   }
-  .follow-toggle input { accent-color: var(--accent); }
+  .follow-inline {
+    display: none; align-items: center; gap: 6px; min-height: 44px; color: var(--muted);
+    font-size: 12.5px; cursor: pointer; white-space: nowrap;
+  }
   .stats {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
     gap: 9px; margin-bottom: 12px;
   }
   .stat {
     background: var(--panel); border: 1px solid var(--line); border-radius: 13px;
     padding: 9px 11px; min-width: 0;
   }
-  .stat .k { color: var(--muted); font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
+  .stat .k { color: var(--muted); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
   .stat .v {
     margin-top: 2px; font-size: clamp(15px, 2.1vw, 19px); line-height: 1.25; font-weight: 750;
     font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
   }
-  .stat .sub { margin-top: 1px; color: var(--muted); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }
+  .stat .sub { margin-top: 1px; color: var(--muted); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
   .layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 14px; align-items: start; }
   .chat-wrap {
     min-width: 0; background: var(--panel); border: 1px solid var(--line);
@@ -140,8 +153,14 @@
   .chat-topbar #chatTopStatus { white-space: nowrap; flex: none; }
   .chat-scroll {
     height: clamp(420px, 68vh, 780px); overflow-y: auto; padding: 16px 16px 26px;
-    scroll-behavior: auto; overscroll-behavior: contain;
+    scroll-behavior: auto; overscroll-behavior: contain; scrollbar-width: thin;
+    scrollbar-color: #c9c0b0 transparent;
   }
+  .chat-scroll::-webkit-scrollbar, .frame-log::-webkit-scrollbar, .final-body pre::-webkit-scrollbar { width: 8px; height: 8px; }
+  .chat-scroll::-webkit-scrollbar-thumb, .frame-log::-webkit-scrollbar-thumb, .final-body pre::-webkit-scrollbar-thumb {
+    background: #c9c0b0; border-radius: 999px;
+  }
+  .chat-scroll::-webkit-scrollbar-track, .frame-log::-webkit-scrollbar-track, .final-body pre::-webkit-scrollbar-track { background: transparent; }
   .transcript { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
   .empty-hint {
     color: var(--muted); text-align: center; padding: 68px 18px; font-size: 13px; line-height: 1.8;
@@ -181,13 +200,13 @@
   .step-head .label { font-weight: 650; overflow-wrap: anywhere; }
   .step-head .meta { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
   .shimmer-text {
-    background: linear-gradient(90deg, #6f6a60 0%, #b5ad9f 42%, #6f6a60 88%);
+    background: linear-gradient(90deg, #443f38 0%, #6f675b 42%, #443f38 88%);
     background-size: 200% 100%; -webkit-background-clip: text; background-clip: text;
     color: transparent; animation: shimmer 1.5s linear infinite;
   }
   @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
   .reasoning-text {
-    padding: 0 10px 10px; color: #46423a; font-size: 12.5px; line-height: 1.62;
+    padding: 0 10px 10px; color: #46423a; font-size: 13px; line-height: 1.65;
     white-space: pre-wrap; overflow-wrap: anywhere;
   }
   .tool-row {
@@ -204,13 +223,13 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .tool-icon { width: 14px; flex: none; text-align: center; font-size: 12px; line-height: 1; }
   .tool-detail {
-    font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: pre-wrap;
-    overflow-wrap: anywhere; word-break: break-word; max-height: 74px; overflow: hidden;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.55; color: #5f584e; white-space: pre-wrap;
+    overflow-wrap: anywhere; word-break: break-word;
   }
   .summary-pill {
     display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--line);
-    background: var(--panel-soft); border-radius: 999px; padding: 6px 12px; font-size: 12.5px;
-    color: #5b554b; cursor: pointer; user-select: none; max-width: 100%; min-width: 0;
+    background: var(--panel-soft); border-radius: 999px; padding: 6px 12px; min-height: 44px;
+    font-size: 12.5px; color: #4f4a42; cursor: pointer; user-select: none; max-width: 100%; min-width: 0;
   }
   .summary-pill:hover { background: #f2ece0; }
   .summary-pill .chev { display: inline-block; font-weight: 700; }
@@ -220,7 +239,7 @@
     padding: 12px 14px 10px; position: relative; min-width: 0;
   }
   .final-body {
-    font-size: 14px; line-height: 1.72; overflow-wrap: anywhere; min-width: 0;
+    font-size: 15px; line-height: 1.75; overflow-wrap: anywhere; min-width: 0; max-width: 44em;
   }
   .final-body > :first-child { margin-top: 0; }
   .final-body > :last-child { margin-bottom: 0; }
@@ -245,12 +264,13 @@
     border: 1px solid #3a3630;
   }
   .final-body .code-lang {
-    padding: 4px 10px; font-family: var(--mono); font-size: 10.5px; color: #bfb6a5;
+    padding: 5px 10px; font-family: var(--mono); font-size: 11px; color: #d3c9b8;
     background: #302d28; border-bottom: 1px solid #3a3630;
   }
   .final-body .code-block pre {
     margin: 0; padding: 10px 12px; overflow-x: auto; color: var(--code-ink);
-    font-family: var(--mono); font-size: 12px; line-height: 1.6; max-width: 100%;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.6; max-width: 100%;
+    scrollbar-width: thin; scrollbar-color: #6b645a transparent;
   }
   .final-body .code-block code { display: block; font-family: var(--mono); white-space: pre; }
   .final-body .table-wrap {
@@ -259,7 +279,7 @@
   }
   .final-body table {
     border-collapse: collapse; table-layout: fixed; width: 100%; min-width: 460px;
-    font-size: 12.5px;
+    font-size: 13px;
   }
   .final-body th, .final-body td {
     height: 38px; padding: 6px 9px; border-bottom: 1px solid var(--line-soft);
@@ -267,15 +287,16 @@
   }
   .final-body th { background: #f8f3ea; font-weight: 700; color: #4a453d; }
   .final-body tr:last-child td { border-bottom: 0; }
+  .final-body th.cell-pending, .final-body td.cell-pending { visibility: hidden; }
   .final-meta {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 9px;
     padding-top: 7px; border-top: 1px dashed #e6dfd3; color: var(--muted);
-    font-size: 11px; line-height: 1.5;
+    font-size: 11.5px; line-height: 1.5; max-width: 44em;
   }
   .badge {
-    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
-    border: 1px solid var(--line); background: var(--panel-soft); font-size: 10.5px;
-    color: #6a645a; max-width: 100%; overflow-wrap: anywhere;
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--panel-soft); font-size: 11px;
+    color: #5f584e; max-width: 100%; overflow-wrap: anywhere;
   }
   .badge.ok { background: var(--ok-soft); border-color: #c4e0cf; color: var(--ok); }
   .badge.warn { background: var(--warn-soft); border-color: #ead2ad; color: var(--warn); }
@@ -285,38 +306,45 @@
     border-top: 1px solid var(--line); background: var(--panel-soft); color: var(--muted);
     font-size: 11.5px;
   }
-  .scroll-state .state-text { font-weight: 650; color: #5b554b; }
+  .scroll-state .state-text { font-weight: 650; color: #4f4a42; }
   .scroll-state .hint { margin-left: auto; }
-  .btn.mini { padding: 3px 9px; font-size: 11.5px; border-radius: 8px; }
+  .btn.mini { padding: 3px 10px; font-size: 12px; border-radius: 8px; min-height: 44px; }
   .aside { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .aside .panel { padding: 12px 13px; min-width: 0; }
-  .aside h2 { margin: 0 0 8px; font-size: 14px; font-family: var(--serif); }
-  .aside p { margin: 0 0 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .aside h2 { margin: 0 0 8px; font-size: 15px; font-family: var(--serif); }
+  .aside p { margin: 0 0 8px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
   .aside p:last-child { margin-bottom: 0; }
   .pipeline, .source-list, .boundary-list {
-    margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 7px;
+    margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px;
   }
-  .pipeline li, .source-list li, .boundary-list li {
-    display: flex; gap: 8px; font-size: 12px; color: #575148; overflow-wrap: anywhere; line-height: 1.56;
+  .pipeline li {
+    display: flex; gap: 8px; font-size: 12.5px; color: #4f4a42; overflow-wrap: anywhere; line-height: 1.6;
+  }
+  .source-list li, .boundary-list li {
+    display: block; position: relative; padding-left: 16px;
+    font-size: 12.5px; color: #4f4a42; overflow-wrap: anywhere; line-height: 1.65;
   }
   .pipeline .n {
     width: 18px; height: 18px; flex: none; border-radius: 50%; background: var(--accent-soft);
-    color: var(--accent-deep); display: inline-flex; align-items: center; justify-content: center;
-    font-size: 10.5px; font-weight: 700;
+    color: #8f3f26; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700;
   }
-  .source-list li::before { content: "§"; color: var(--accent-deep); font-weight: 700; flex: none; }
-  .boundary-list li::before { content: "×"; color: #a66a1f; font-weight: 700; flex: none; }
+  .source-list li::before, .boundary-list li::before {
+    content: ""; position: absolute; left: 1px; top: 0.62em; width: 6px; height: 6px; border-radius: 2px;
+    background: var(--accent-deep);
+  }
+  .boundary-list li::before { border-radius: 50%; background: var(--warn); }
   code.inline-doc {
-    font-family: var(--mono); font-size: 10.5px; background: #f1ece2; border-radius: 4px;
-    padding: 1px 4px; overflow-wrap: anywhere;
+    font-family: var(--mono); font-size: 11px; background: #f1ece2; border-radius: 4px;
+    padding: 1px 4px; white-space: nowrap;
   }
-  .aside a { color: var(--accent-deep); text-decoration-thickness: 1px; text-underline-offset: 2px; overflow-wrap: anywhere; }
+  .aside a { color: #8f3f26; text-decoration-thickness: 1px; text-underline-offset: 2px; overflow-wrap: anywhere; }
   .frame-log {
     margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px;
-    max-height: 190px; overflow-y: auto;
+    max-height: 190px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #c9c0b0 transparent;
   }
   .frame-log li {
-    font-family: var(--mono); font-size: 10.5px; line-height: 1.45; color: #625b50;
+    font-family: var(--mono); font-size: 11px; line-height: 1.5; color: #575148;
     background: var(--panel-soft); border: 1px solid var(--line-soft); border-radius: 8px;
     padding: 5px 7px; overflow-wrap: anywhere;
   }
@@ -324,25 +352,72 @@
   @media (max-width: 1020px) {
     .layout { grid-template-columns: minmax(0, 1fr); }
     .aside { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); align-items: start; }
+    .controls { position: static; }
   }
   @media (max-width: 700px) {
-    .page { padding: 14px 10px 26px; }
-    header { margin-bottom: 10px; }
+    .page { display: flex; flex-direction: column; padding: 12px 10px 26px; }
+    header { order: 1; margin-bottom: 10px; }
+    header h1 { font-size: 21px; }
+    header p { font-size: 12.5px; line-height: 1.55; }
+    .subtitle-long { display: none; }
+    .subtitle-short { display: block; }
     .version-chip { display: none; }
-    .controls { top: 4px; padding: 10px; gap: 8px; }
-    .follow-toggle { margin-left: 0; width: 100%; white-space: normal; }
-    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .controls {
+      order: 2; position: static; top: auto; padding: 10px; gap: 8px; margin-bottom: 10px;
+      box-shadow: 0 4px 14px rgba(43, 42, 38, 0.05);
+    }
+    .actions-group {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%;
+    }
+    .actions-group .btn { width: 100%; min-height: 44px; padding: 6px 8px; font-size: 13px; }
+    .speed-controls { width: 100%; flex-wrap: nowrap; gap: 6px; }
+    .speed-controls .control-label { display: none; }
+    .speed-controls .speed-group { flex: 1 1 auto; min-width: 0; justify-content: space-between; gap: 3px; }
+    .speed-controls .speed-btn { flex: 1 1 0; min-width: 0; padding: 4px 2px; font-size: 12px; }
+    .speed-controls .speed-pill { min-width: 72px; padding: 3px 6px; font-size: 12px; }
+    .follow-toggle { display: none; }
+    .layout { order: 3; }
+    .stats { order: 4; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
     .stat { padding: 8px 9px; }
     .chat-scroll { height: min(64vh, 640px); min-height: 360px; padding: 12px 10px 18px; }
     .final-card { padding: 10px 10px 9px; }
+    .final-body { font-size: 15px; line-height: 1.78; }
+    .scroll-state { gap: 6px 8px; padding: 8px 10px; }
     .scroll-state .hint { display: none; }
+    .scroll-state .btn.mini { margin-left: auto; }
+    .follow-inline { display: inline-flex; }
     .aside { grid-template-columns: minmax(0, 1fr); }
     .chat-topbar .topbar-spec { display: none; }
+    .user-bubble { font-size: 14.5px; }
+  }
+  @media (max-width: 560px) {
+    .final-body .table-wrap { border: 0; border-radius: 0; overflow: visible; margin: 10px 0 12px; }
+    .final-body table { display: block; min-width: 0; width: 100%; table-layout: auto; font-size: 13px; }
+    .final-body colgroup, .final-body thead { display: none; }
+    .final-body tbody { display: block; }
+    .final-body tbody tr {
+      display: block; border: 1px solid var(--line-soft); border-radius: 10px;
+      background: #fcfaf5; padding: 6px 10px; margin: 8px 0;
+    }
+    .final-body tbody td {
+      display: flex; gap: 8px; height: auto; padding: 4px 0; border: 0; font-size: 13px;
+      line-height: 1.55; visibility: visible;
+    }
+    .final-body tbody td.cell-pending { display: none; }
+    .final-body tbody td::before {
+      content: attr(data-label); flex: 0 0 76px; font-weight: 700; color: #4a453d;
+      font-size: 12.5px; line-height: 1.55;
+    }
+    .final-body .code-block pre { overflow-x: visible; padding: 10px; }
+    .final-body .code-block code {
+      white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+      font-size: 11.5px; line-height: 1.58;
+    }
+    .final-body .code-lang::after { content: " · 自动换行"; color: #c2b8a7; }
   }
   @media (max-width: 420px) {
-    .speed-btn { padding: 4px 7px; }
-    .btn { padding: 6px 10px; }
     .chat-topbar { gap: 6px; padding: 8px 10px; }
+    .stat .v { font-size: 17px; }
   }
   @media (prefers-reduced-motion: reduce) {
     .shimmer-text, .spinner { animation: none; }
@@ -354,14 +429,15 @@
 <div class="page">
   <header>
     <div class="title-wrap">
-      <h1>Claude 式流式「浮现」· 官方参数复现</h1>
-      <p>依据 2026-08-24 @ClaudeDevs 公告、2026-09-23 claude.dev 官博与官方对比视频逐帧测量：词级纯透明度淡入（约 170ms、ease-out、约 20–30ms 错峰、多词重叠），代码整行、表格逐格；只更新仍在变化的块，已完成块冻结。单文件离线演示，不是 Anthropic 官方源码。</p>
+      <h1>Claude 流式「浮现」演示 · 官方观感复现</h1>
+      <p class="subtitle-long">基于 2026-08-24 @ClaudeDevs 公告、2026-09-23 claude.dev 工程文章，以及对官方对比视频的逐帧测量：词级纯透明度淡入（170ms、ease-out、25ms 逻辑错峰、多词重叠），代码整行、表格逐格；只更新仍在变化的尾部并受队列背压。单文件离线演示，拟合参数并非 Anthropic 官方公布值。</p>
+      <p class="subtitle-short">官方视频逐帧拟合：词级纯透明度 170ms ease-out · 25ms 错峰 · 代码整行/表格逐格；单文件离线演示。</p>
     </div>
     <span class="version-chip">单文件 · 离线 · 无依赖</span>
   </header>
 
   <section class="panel controls" aria-label="演示控制">
-    <div class="control-group">
+    <div class="control-group actions-group">
       <button id="btnStart" class="btn primary" type="button">开始演示</button>
       <button id="btnStop" class="btn danger" type="button" disabled>停止</button>
       <button id="btnContinue" class="btn" type="button" disabled>继续</button>
@@ -369,7 +445,7 @@
       <button id="btnSkip" class="btn" type="button" disabled title="跳过剩余等待，立即查看最终长文">跳到结尾</button>
       <button id="btnReset" class="btn" type="button">重置</button>
     </div>
-    <div class="control-group" role="group" aria-label="播放速度">
+    <div class="control-group speed-controls" role="group" aria-label="播放速度">
       <span class="control-label">播放速度</span>
       <div class="speed-group" id="speedGroup">
         <button class="speed-btn" type="button" data-speed="0.1" aria-pressed="false">0.1x</button>
@@ -385,13 +461,14 @@
 
   <section class="stats" id="stats" aria-label="流式指标">
     <div class="stat"><div class="k">播放速度</div><div class="v" id="statSpeed">0.25x</div><div class="sub" id="statSpeedSub">词淡入 680ms 实时 · 错峰 100ms</div></div>
-    <div class="stat"><div class="k">待揭示队列</div><div class="v" id="statQueue">0</div><div class="sub" id="statQueueSub">词 / 行 / 格等待入场</div></div>
+    <div class="stat"><div class="k">待揭示队列</div><div class="v" id="statQueue">0</div><div class="sub" id="statQueueSub">峰值 0 · 高水位背压</div></div>
     <div class="stat"><div class="k">活跃淡入 span</div><div class="v" id="statActive">0</div><div class="sub" id="statActiveSub">峰值 0（多词重叠）</div></div>
-    <div class="stat"><div class="k">已定稿 / 活跃块</div><div class="v" id="statBlocks">0 / 0</div><div class="sub">完成块冻结，不重解析</div></div>
+    <div class="stat"><div class="k">已揭示 / 解析块</div><div class="v" id="statBlocks">0 / 0</div><div class="sub" id="statBlocksSub">活跃块 0 · 不重解析/重建</div></div>
     <div class="stat"><div class="k">已揭示单元</div><div class="v" id="statUnits">0</div><div class="sub" id="statUnitsSub">词 0 · 行 0 · 格 0</div></div>
-    <div class="stat"><div class="k">最终块 DOM 挂载</div><div class="v" id="statMount">0</div><div class="sub">完成折叠不重建</div></div>
+    <div class="stat"><div class="k">最终块 DOM 复用</div><div class="v" id="statMount">0</div><div class="sub">完成折叠不重建</div></div>
     <div class="stat"><div class="k">当前状态</div><div class="v" id="statState" style="font-size:15px">空闲</div><div class="sub" id="statStateSub">等待开始</div></div>
-    <div class="stat"><div class="k">最近帧间隔</div><div class="v" id="statFrame">—</div><div class="sub">rAF 实测；目标 ≤16.7ms</div></div>
+    <div class="stat"><div class="k">预计剩余</div><div class="v" id="statEta">—</div><div class="sub" id="statEtaSub">按当前速度与队列估算</div></div>
+    <div class="stat"><div class="k">流式帧间隔</div><div class="v" id="statFrame">—</div><div class="sub" id="statFrameSub">仅在流式/收尾阶段采样</div></div>
   </section>
 
   <div class="layout">
@@ -400,14 +477,14 @@
         <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
         <strong>Claude · 流式浮现预览</strong>
         <span class="spacer"></span>
-        <span class="topbar-spec">170ms ease-out · opacity only · 25ms stagger</span>
+        <span class="topbar-spec">170ms ease-out · 纯透明度 · 25ms 错峰</span>
         <span id="chatTopStatus">就绪</span>
       </div>
-      <div class="chat-scroll" id="chatScroll">
+      <div class="chat-scroll" id="chatScroll" role="log" aria-label="对话流演示" aria-live="off" tabindex="0">
         <div class="transcript" id="transcript">
           <div class="empty-hint">
             点击「开始演示」回放一条长回答。<br>
-            默认 <strong>0.25x</strong> 便于观察词的浮现；切换 <strong>0.1x</strong> 可看清重叠渐变，<strong>2x</strong> 可快速看完。<br>
+            当前速度 <strong id="emptySpeed">0.25x</strong>（默认 0.25x 便于观察；0.1x 可看清重叠渐变，2x 可快速看完，长文可点「跳到结尾」）。<br>
             上滑聊天区可暂停自动跟随；停止后可用「继续」从断点恢复。
           </div>
         </div>
@@ -415,6 +492,7 @@
       <div class="scroll-state">
         <span class="state-text" id="scrollStateText">滚动跟随：空闲</span>
         <button id="btnBottom" class="btn mini" type="button">回到底部并恢复跟随</button>
+        <label class="follow-inline"><input type="checkbox" id="autoFollowSmall" checked> 自动跟随</label>
         <span class="hint">只有贴底且近期无用户滚动时才自动跟随</span>
       </div>
     </section>
@@ -425,8 +503,8 @@
         <ul class="source-list">
           <li><a href="https://x.com/ClaudeDevs/status/2092006814804214163" target="_blank" rel="noopener">@ClaudeDevs 推文（2026-08-24）</a>：重建流式渲染器，只更新仍在变化的部分；长回答顺滑约 4 倍、卡顿少 9 倍、最坏冻结缩短 4.5 倍、120Hz MacBook 全程 120fps。</li>
           <li><a href="https://claude.dev/blog/how-we-made-claude-ai-faster/" target="_blank" rel="noopener">claude.dev 工程文章（2026-09-23）</a>：8.33ms 帧预算逐帧排查；memoize 完成块；增长中代码围栏分词移入 Worker；表格逐格揭示；主线程阻塞约 200ms（原约 750ms）、CPU 约 1/3；逐词淡入约占 1/5 帧预算。</li>
-          <li>官方对比视频逐帧测量（30fps，标注 “Recreated from measured data”）：词级纯透明度淡入约 160–180ms、ease-out 拟合 cubic-bezier(0,0,0.58,1)、相邻词起点约 20–30ms、约 4–6 词重叠；未测得模糊或位移；代码整行、表格逐格。</li>
-          <li>公开 API 文档：SSE 的 <code class="inline-doc">content_block_delta</code>/<code class="inline-doc">text_delta</code> 是任意文本碎片，不按词对齐；因此词级切分与平滑属于客户端渲染器。</li>
+          <li>对官方对比视频的逐帧测量（本调研整理，30fps，视频标注 “Recreated from measured data”）：词级纯透明度淡入约 160–180ms、ease-out 拟合 cubic-bezier(0,0,0.58,1)、相邻词起点约 20–30ms、约 4–6 词重叠；未测得模糊或位移；代码整行、表格逐格。</li>
+          <li>公开 API 文档：SSE 的 <code class="inline-doc">content_block_delta</code> / <code class="inline-doc">text_delta</code> 是任意文本碎片，不按词对齐；因此词级切分与平滑属于客户端渲染器。</li>
         </ul>
       </section>
 
@@ -434,9 +512,9 @@
         <h2>本演示已实现</h2>
         <ul class="pipeline">
           <li><span class="n">1</span><span>词级纯透明度淡入：<code class="inline-doc">opacity 0→1</code>，170ms，ease-out；不使用 blur、位移或缩放。</span></li>
-          <li><span class="n">2</span><span>队列节奏：逻辑错峰 25ms，突发文本先入队再放行；170ms / 25ms 形成多词重叠与幽灵前缘。</span></li>
-          <li><span class="n">3</span><span>块级流式解析：完成块立即冻结，只更新活跃尾块；代码按整行、表格按单元格揭示；最终块挂载始终为 1。</span></li>
-          <li><span class="n">4</span><span>统一时间倍率：0.1x / 0.25x / 0.5x / 1x / 2x 同时作用于事件到达、队列错峰与活跃动画（WAAPI playbackRate），切换立即生效。</span></li>
+          <li><span class="n">2</span><span>队列节奏：逻辑错峰 25ms；队列高水位背压使解析不超前揭示，170ms / 25ms 形成多词重叠与幽灵前缘。</span></li>
+          <li><span class="n">3</span><span>块级流式解析：已解析块不再重解析或重建，只更新活跃尾块；块在首个揭示单元入场时才挂载，代码按整行、表格按单元格揭示，避免空壳先行；最终块 DOM 复用 1 次。</span></li>
+          <li><span class="n">4</span><span>统一时间倍率：0.1x / 0.25x / 0.5x / 1x / 2x 同时作用于事件到达、队列错峰与活跃动画（WAAPI playbackRate），切换在下一帧生效并作用于当前及后续流。</span></li>
           <li><span class="n">5</span><span>长文与交互：多章节 Markdown、列表、引用、代码、表格、思考与工具；停止后保留片段，继续从断点恢复；支持重播、重置、跳到结尾、滚动跟随与 reduced-motion。</span></li>
         </ul>
       </section>
@@ -447,7 +525,8 @@
           <li>视频是按实测数据再创作的演示，不是原始录屏；生产环境的精确 duration、easing、并发与收尾策略未公开，本页取 170ms / 25ms / cubic-bezier(0,0,0.58,1) 作为可复现近似。</li>
           <li>官方没有披露 Thinking、Tool use 与 Artifacts 的流式揭示方式；本页约定思考文本复用词级淡入、工具卡片作为稳定块更新，不代表官方实现。</li>
           <li>社区逆向提到的 120ms + blur(6px) 桌面关键帧仅单源且自相矛盾，未采用；本页不包含模糊揭示。</li>
-          <li>单文件演示不包含真实 SSE 网络、Web Worker 分词、RikkaHub 持久化或 claude.ai 内部协议；中文按短语分组（约 3–5 字）以近似英文词级粒度。</li>
+          <li>单文件演示不包含真实 SSE 网络、Web Worker 分词、RikkaHub 持久化或 claude.ai 内部协议；中文按约 2–5 字切块近似短语（数字 / 日期 / 连字符词保持完整）；代码块为单色等宽文本，不含语法高亮。</li>
+          <li>已解析块不再重解析或重建，但已入队单元仍会在随后的 25ms 错峰中继续揭示；常规文本流队列高水位为 4 个单元，标题/列表/引用等整行事件一次入队整行单元（峰值队列 ≤24），并通过懒挂载保证空壳不先行。</li>
           <li>prefers-reduced-motion 按社区通行做法直接显示文本；官方是否支持未确认。官方预告的 Electron/Chromium/Node.js 续篇截至 2026-12-28 尚未发布。</li>
         </ul>
       </section>
@@ -459,6 +538,7 @@
     </aside>
   </div>
 </div>
+<div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
 
 <script>
 'use strict';
@@ -466,15 +546,16 @@
 // ===== 官方视频拟合参数（2026-08-24 @ClaudeDevs 视频逐帧测量） =====
 const FADE_MS = 170;
 const STAGGER_MS = 25;
+const QUEUE_HIGH_WATER = 4; // 逻辑约 100ms：解析最多领先揭示约 4 个单元
 const EASE = 'cubic-bezier(0, 0, 0.58, 1)';
 const DEFAULT_SPEED = 0.25;
 const SPEEDS = [0.1, 0.25, 0.5, 1, 2];
 
 // ===== 示例内容：长回答（数千字、多章节、列表、引用、代码、表格） =====
-const USER_PROMPT = '请按官方参数演示 Claude 的浮现式流式渲染，并说明依据与实现边界。';
+const USER_PROMPT = '请按官方视频拟合参数演示 Claude 的浮现式流式渲染，并说明依据与实现边界。';
 
-const REASONING_1 = '先核对官方来源：2026-08-24 的 ClaudeDevs 推文、2026-09-23 的 claude.dev 工程文章，以及官方对比视频的逐帧测量。重点确认渲染器改动、逐词淡入参数与代码、表格的揭示方式。';
-const REASONING_2 = '再检查复现约束：只使用词级透明度淡入与 ease-out，不加入模糊、位移或缩放；中文按短语分组，代码整行、表格逐格，并确保完成块冻结、活跃块尾部增量更新。';
+const REASONING_1 = '先核对来源：2026-08-24 推文、2026-09-23 claude.dev 文章与官方视频逐帧测量，确认渲染器改动、淡入参数与代码/表格揭示。';
+const REASONING_2 = '再检查约束：只用词级透明度与 ease-out，不加模糊/位移/缩放；中文按约 2–5 字切块，代码整行、表格逐格，已完成块不重解析，队列受背压。';
 
 const TOOL1_INPUT = '{"query":"Claude streaming renderer 2026-08-24 word-by-word fade","recency":"2026-08-24..2026-09-23"}';
 const TOOL1_OUTPUT = '命中官方推文与 claude.dev 工程文章：only touch what is still changing；memoize finished blocks；revealed tables cell by cell。';
@@ -483,19 +564,20 @@ const TOOL2_OUTPUT = '词级纯透明度淡入约 160–180ms、ease-out(0,0,0.5
 
 const LONG_ANSWER = `# 让流式回答「浮现」出来：Claude 渲染器重构拆解
 
-2026 年 8 月 24 日，Anthropic 的 ClaudeDevs 账号宣布：Claude 网页版与桌面版重建了流式渲染器，长回答的流式显示顺滑约 4 倍；在较慢的笔记本上卡顿减少 9 倍，最坏冻结时间缩短 4.5 倍，在 120Hz 的 MacBook 上全程保持 120fps。推文只有一句话，但它背后是一套围绕只更新仍在变化的部分的渲染管线。
+2026-08-24，Anthropic 的 ClaudeDevs 账号宣布：Claude 网页版与桌面版重建了流式渲染器，长回答的流式显示顺滑约 4 倍；在较慢的笔记本上卡顿减少 9 倍，最坏冻结时间缩短 4.5 倍，在 120Hz 的 MacBook 上全程保持 120fps。推文只有一句话，但它背后是一套围绕只更新仍在变化的部分的渲染管线。
 
 ## 一、官方到底改了什么
 
-2026 年 9 月 23 日，claude.dev 发布工程文章 How we made claude.ai 3x faster in two weeks，把这次重构放进两周性能冲刺的上下文里。文章给出的关键细节包括：每帧 8.33ms 的预算下逐帧检查长回答；对已经完成的块做 memoize，消除每个 chunk 的 O(message length) 工作；把增长中代码围栏的分词逻辑移入 Worker；表格改为逐格揭示。
+2026-09-23，claude.dev 发布工程文章 How we made claude.ai 3x faster in two weeks，把这次重构放进两周性能冲刺的上下文里。文章给出的关键细节包括：每帧 8.33ms 的预算下逐帧检查长回答；对已经完成的块做 memoize，消除每个 chunk 的 O(message length) 工作；把增长中代码围栏的分词逻辑移入 Worker；表格改为逐格揭示。
 
-> 官方原文：We rebuilt the streaming renderer to only touch what is still changing. 以及 Is a word-by-word fade on streamed text worth the fifth of the frame budget it costs?
+> 官方原文：We rebuilt the streaming renderer to only touch what is still changing.
+> 以及：Is a word-by-word fade on streamed text worth the fifth of the frame budget it costs?
 
 同一篇文章报告：长回答在主线程上的总阻塞从约 750ms 降到约 200ms，CPU 占用约为原来的三分之一，在 120Hz 的 MacBook 上从开始到结束保持 120fps；仅这一条流式渲染线程就合并了近 60 个 PR。文章还透露，逐词淡入本身约占 1/5 帧预算，是否保留是审美与性能的权衡，而不是免费的装饰。
 
 ## 二、官方视频逐帧测量：浮现式是什么
 
-官方推文附有一段 16.2 秒的左右对比视频。视频底部标注 Recreated from measured data，说明它是按实测数据再创作的演示，而不是原始录屏；但画面与文章互相印证，足以还原观感。
+官方推文附有一段 16.2 秒的左右对比视频。视频底部标注 Recreated from measured data，说明它是按实测数据再创作的演示，而非原始录屏；画面与文章可互相印证。
 
 - 粒度：按空白分隔的词或短语淡入，不是逐字打字机；连字符词作为一个整体。
 - 属性：只有透明度从 0 到 1，没有可测量的模糊、位移或缩放；字形边缘在淡入过程中保持锐利。
@@ -508,7 +590,7 @@ const LONG_ANSWER = `# 让流式回答「浮现」出来：Claude 渲染器重�
 
 ## 三、把参数落到工程里
 
-本演示把官方视频拟合参数与文章原则合并成一条可观察的管线：SSE 风格的不均匀文本块先进入块级流式解析器；已完成块立即定稿并冻结，只有活跃尾块继续变化；解析器把词、代码行、表格单元格分别切分为揭示单元；统一队列按约 25ms 的逻辑错峰放行；每个单元用 WAAPI 做 170ms 的纯透明度淡入，结束后并回普通文本节点，保持 DOM 轻量。
+本演示把官方视频拟合参数与文章原则合并成一条可观察的管线：SSE 风格的不均匀文本块先进入块级流式解析器；已完成的块不再重解析或重建，只有活跃尾块继续变化；队列采用高水位背压，解析不会跑在揭示前面，结构块在首个揭示单元入场时才挂载；解析器把词、代码行、表格单元格分别切分为揭示单元；统一队列按约 25ms 的逻辑错峰放行；每个单元用 WAAPI 做 170ms 的纯透明度淡入，结束后并回普通文本节点，保持 DOM 轻量。
 
 \`\`\`js
 const FADE_MS = 170;
@@ -539,11 +621,11 @@ function reveal(host, text, speed) {
 | 错峰与重叠 | 视频相邻词约 20–30ms，4–6 词同屏 | 逻辑错峰 25ms，队列平滑突发，统计显示活跃 span | 并发数随速度与队列变化 |
 | 代码围栏 | 文章 Worker 分词；视频整行淡入 | 整行 span 淡入，结构不重排 | 单文件未使用 Worker |
 | 表格 | 文章逐格揭示；视频表头后逐格 | 表头与单元格逐格淡入，固定列宽 | 生产表格策略细节未知 |
-| 块级稳定 | 文章只更新变化部分并 memoize 完成块 | 完成块冻结，不重建 DOM，最终块挂载始终为 1 | 未还原官方具体数据结构 |
+| 块级稳定 | 文章只更新变化部分并 memoize 完成块 | 已完成块不重解析/重建；懒挂载；最终块 DOM 复用 1 次 | 未还原官方具体数据结构 |
 
 ## 四、思考、工具与收尾
 
-官方没有说明思考块、工具调用与 Artifacts 的流式表现。本演示采取保守约定：思考文本复用同一套词级淡入；工具卡片作为稳定块出现，输入与结果在原节点更新；完成后只折叠过程区，最终回答块保持同一个 DOM 节点。流结束也不等于屏幕放完：只有队列清空、最后一个词淡完，才把过程区折叠成摘要并显示完成状态。
+官方未说明思考、工具与 Artifacts 的流式表现；本演示约定：思考文本复用同一套词级淡入，工具卡片作为稳定块出现，输入与结果在原节点更新；完成后只折叠过程区，最终回答块保持同一个 DOM 节点。流结束也不等于屏幕放完：只有队列清空、最后一个词淡完，才把过程区折叠成摘要并显示完成状态。
 
 - 停止：停止接收新片段并暂停队列放行，已经开始的淡入立即落定，避免留下半透明文字；继续可以从断点恢复。
 - 继续：恢复事件流与揭示队列，最终块仍然不重建。
@@ -551,13 +633,13 @@ function reveal(host, text, speed) {
 
 ## 五、边界与未解问题
 
-这份演示忠实实现了官方视频可测量的词级纯透明度淡入、ease-out 时长比例、错峰重叠、代码整行与表格逐格，以及文章强调的完成块冻结和只更新活跃尾部。它没有实现也无法确认的内容包括：claude.ai 生产环境的精确 duration 与 easing、模糊或其他微效果、Thinking 与 Tool use 的官方揭示策略、可访问性细节，以及真实网络和 Worker 分词；社区逆向出现的 120ms 加 blur(6px) 关键帧只有单一来源且前后矛盾，因此本演示没有采用。
+这份演示忠实实现了官方视频可测量的词级纯透明度淡入、ease-out 时长比例、错峰重叠、代码整行与表格逐格，以及文章强调的完成块 memoize 与只更新活跃尾部。它没有实现也无法确认的内容包括：claude.ai 生产环境的精确 duration 与 easing、模糊或其他微效果、Thinking 与 Tool use 的官方揭示策略、可访问性细节，以及真实网络、Worker 分词和代码语法高亮；社区逆向出现的 120ms 加 blur(6px) 关键帧只有单一来源且前后矛盾，因此本演示没有采用。
 
-截至 2026 年 12 月 28 日，官方文章中预告的 Electron、Chromium 与 Node.js 上游续篇尚未发布。对浮现式的最终评价也应保持克制：它是一种被官方视频和文章共同描述的效果，但精确实现仍属于未公开细节。
+截至 2026-12-28，官方文章中预告的 Electron、Chromium 与 Node.js 上游续篇尚未发布。对浮现式的评价应保持克制：它由官方视频与文章共同描述，但精确实现仍未公开。
 
 ## 六、结论
 
-Claude 的浮现式并不是打字机，也不是给整段文字加一个淡入。它由三层组成：块级稳定的增量结构，把突发文本切成词、行、单元格的调度队列，以及让多个词以约 160 到 180ms 的透明度渐变彼此重叠的合成器动画。只要保持这三层比例关系，无论用 React、原生 DOM 还是本页的单文件演示，都能复现同样的视觉节奏。
+Claude 的浮现式并不是打字机，也不是给整段文字加一个淡入。它由三层组成：块级稳定的增量结构，把突发文本切成词、行、单元格的调度队列，以及让多个词以约 160 到 180ms 的透明度渐变彼此重叠的合成器动画。保持这三层比例，用 React 或原生 DOM 都能复现同样的视觉节奏。
 `;
 
 // ===== DOM 引用 =====
@@ -573,6 +655,7 @@ const els = {
   btnReset: document.getElementById('btnReset'),
   btnBottom: document.getElementById('btnBottom'),
   autoFollow: document.getElementById('autoFollow'),
+  autoFollowSmall: document.getElementById('autoFollowSmall'),
   speedGroup: document.getElementById('speedGroup'),
   speedBadge: document.getElementById('speedBadge'),
   frameLog: document.getElementById('frameLog'),
@@ -580,15 +663,22 @@ const els = {
   statSpeed: document.getElementById('statSpeed'),
   statSpeedSub: document.getElementById('statSpeedSub'),
   statQueue: document.getElementById('statQueue'),
+  statQueueSub: document.getElementById('statQueueSub'),
   statActive: document.getElementById('statActive'),
   statActiveSub: document.getElementById('statActiveSub'),
   statBlocks: document.getElementById('statBlocks'),
+  statBlocksSub: document.getElementById('statBlocksSub'),
   statUnits: document.getElementById('statUnits'),
   statUnitsSub: document.getElementById('statUnitsSub'),
   statMount: document.getElementById('statMount'),
   statState: document.getElementById('statState'),
   statStateSub: document.getElementById('statStateSub'),
+  statEta: document.getElementById('statEta'),
+  statEtaSub: document.getElementById('statEtaSub'),
   statFrame: document.getElementById('statFrame'),
+  statFrameSub: document.getElementById('statFrameSub'),
+  srStatus: document.getElementById('srStatus'),
+  emptySpeed: document.getElementById('emptySpeed'),
 };
 
 // ===== 运行时状态 =====
@@ -607,9 +697,12 @@ const runtime = {
   blockAnims: new Set(),
   activeMsg: null,
   messageCount: 0,
+  totalUnits: 0,
+  backpressure: false,
+  frameStats: { samples: 0, sum: 0, max: 0, last: 0 },
   stats: {
     wire: 0, admitted: 0, words: 0, lines: 0, cells: 0,
-    peakActive: 0, finalMounts: 0, finishedBlocks: 0, activeBlocks: 0,
+    peakActive: 0, peakQueue: 0, finalMounts: 0, finishedBlocks: 0, activeBlocks: 0, revealedBlocks: 0,
   },
   follow: { following: true, autoScrolling: false },
 };
@@ -643,6 +736,17 @@ function setStateText(main, sub) {
   setText(els.statState, main);
   setText(els.statStateSub, sub);
   setText(els.chatTopStatus, main);
+  if (els.srStatus) setText(els.srStatus, main + (sub ? '，' + sub : ''));
+}
+
+function renderEmptyHint() {
+  if (runtime.phase !== 'idle') return;
+  const speed = formatSpeed(runtime.speed);
+  els.transcript.innerHTML =
+    '<div class="empty-hint">点击「开始演示」回放一条长回答。<br>' +
+    '当前速度 <strong>' + speed + '</strong>（默认 0.25x 便于观察；0.1x 可看清重叠渐变，2x 可快速看完，长文可点「跳到结尾」）。<br>' +
+    '上滑聊天区可暂停自动跟随；停止后可用「继续」从断点恢复。</div>';
+  els.emptySpeed = document.getElementById('emptySpeed');
 }
 
 function updateScrollStateText(text) {
@@ -672,15 +776,17 @@ function setSpeed(value) {
   setText(els.statSpeedSub, '词淡入 ' + formatMs(FADE_MS / speed) + ' 实时 · 错峰 ' + formatMs(STAGGER_MS / speed));
   for (const entry of runtime.activeAnims.values()) applyAnimRate(entry.anim);
   for (const anim of runtime.blockAnims) applyAnimRate(anim);
-  addLog('速度 → ' + label + '（词淡入 ' + formatMs(FADE_MS / speed) + '，错峰 ' + formatMs(STAGGER_MS / speed) + '）');
+  if (runtime.phase === 'idle') renderEmptyHint();
+  addLog('速度 → ' + label + '（词淡入 ' + formatMs(FADE_MS / speed) + '，错峰 ' + formatMs(STAGGER_MS / speed) + '；下一帧作用于活跃动画）');
 }
 
-// ===== 中文/英文词级切分：保持文本完整，按约 2–4 字的短语分组 =====
+// ===== 词/短语切分：保护日期/数字/连字符词，中文按约 2–5 字切块近似短语 =====
 const wordSegmenter = (typeof Intl !== 'undefined' && Intl.Segmenter)
   ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
   : null;
 const CJK_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/;
 const STRONG_PUNCT_RE = /[，。！？；：、,.!?;:]/;
+const PROTECTED_RE = /\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|[A-Za-z]+(?:['’][A-Za-z]+)*(?:-[A-Za-z0-9]+)+|\d+(?:\.\d+)?(?:\/\d+)?(?:[–-]\d+(?:\.\d+)?)?(?:%|ms|s|Hz|hz|fps|px|x)?|[A-Za-z]+(?:['’][A-Za-z]+)*/gu;
 
 function isWhitespace(seg) {
   return /^\s+$/.test(seg);
@@ -690,20 +796,45 @@ function isPunctuation(seg) {
   return /^[\p{P}\p{S}]+$/u.test(seg);
 }
 
+function segmentRun(text, raw) {
+  if (!text) return;
+  if (wordSegmenter) {
+    for (const part of wordSegmenter.segment(text)) raw.push({ seg: part.segment, protected: false });
+  } else {
+    const parts = text.match(/\s+|[^\s]/gu) || [];
+    for (const part of parts) raw.push({ seg: part, protected: false });
+  }
+}
+
+function splitProtectedSegments(text) {
+  const raw = [];
+  let last = 0;
+  PROTECTED_RE.lastIndex = 0;
+  let match;
+  while ((match = PROTECTED_RE.exec(text))) {
+    if (match.index > last) segmentRun(text.slice(last, match.index), raw);
+    raw.push({ seg: match[0], protected: true });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) segmentRun(text.slice(last), raw);
+  return raw;
+}
+
 function tokenizeUnits(text) {
   if (!text) return [];
-  let raw;
-  if (wordSegmenter) {
-    raw = [];
-    for (const part of wordSegmenter.segment(text)) raw.push(part.segment);
-  } else {
-    raw = text.match(/\s+|[A-Za-z0-9_./–—-]+|[^\s]/gu) || [];
-  }
+  const raw = splitProtectedSegments(text);
   const units = [];
   let buf = '';
   const flush = () => { if (buf) { units.push(buf); buf = ''; } };
-  for (const seg of raw) {
+  for (const item of raw) {
+    const seg = item.seg;
     if (!seg) continue;
+    if (item.protected) {
+      flush();
+      if (isWhitespace(seg) && units.length) units[units.length - 1] += seg;
+      else units.push(seg);
+      continue;
+    }
     if (isWhitespace(seg) || isPunctuation(seg)) {
       if (buf) buf += seg;
       else if (units.length) units[units.length - 1] += seg;
@@ -730,32 +861,57 @@ function splitForStream(text, size) {
   return out;
 }
 
-// ===== 队列与揭示 =====
-function enqueueUnit(msg, unit) {
-  if (!unit || typeof unit.text !== 'string') return;
-  if (reducedMotion) {
-    admitUnit({ kind: unit.kind || 'word', text: unit.text, host: unit.host });
-    return;
-  }
-  runtime.queue.push({ kind: unit.kind || 'word', text: unit.text, host: unit.host });
+// ===== 队列与揭示（高水位背压 + 结构懒挂载） =====
+function ensureFinalVisible(msg) {
+  if (!msg || !msg.finalCard) return;
+  if (msg.finalCard.style.display === 'none') msg.finalCard.style.display = '';
 }
 
-function enqueueLineUnits(msg, host, text, kind, suffix) {
+function markBlockRevealed(block) {
+  if (!block || block.revealedComplete) return;
+  if (block.finished && block.settledUnits >= block.totalUnits) {
+    block.revealedComplete = true;
+    runtime.stats.revealedBlocks++;
+  }
+}
+
+function enqueueUnit(msg, unit) {
+  if (!unit || typeof unit.text !== 'string') return;
+  const normalized = {
+    kind: unit.kind || 'word',
+    text: unit.text,
+    host: unit.host,
+    block: unit.block || null,
+    itemEl: unit.itemEl || null,
+    rowEl: unit.rowEl || null,
+    rowParent: unit.rowParent || null,
+  };
+  if (normalized.block) normalized.block.totalUnits++;
+  if (reducedMotion) {
+    admitUnit(normalized);
+    return;
+  }
+  runtime.queue.push(normalized);
+  if (runtime.queue.length > runtime.stats.peakQueue) runtime.stats.peakQueue = runtime.queue.length;
+}
+
+function enqueueLineUnits(msg, host, text, kind, suffix, block, extra) {
   const units = tokenizeUnits(text);
+  const base = Object.assign({ kind, host, block: block || null }, extra || {});
   if (!units.length) {
-    if (suffix) enqueueUnit(msg, { kind, text: suffix, host });
+    if (suffix) enqueueUnit(msg, Object.assign({}, base, { text: suffix }));
     return;
   }
   if (suffix) units[units.length - 1] += suffix;
-  for (const piece of units) enqueueUnit(msg, { kind, text: piece, host });
+  for (const piece of units) enqueueUnit(msg, Object.assign({}, base, { text: piece }));
 }
 
-function flushTextBuffer(msg, state, host, final) {
+function flushTextBuffer(msg, state, host, final, block) {
   let buf = state.buffer;
   if (!buf) return;
   if (final) {
     state.buffer = '';
-    enqueueLineUnits(msg, host, buf, 'word', '');
+    enqueueLineUnits(msg, host, buf, 'word', '', block || null);
     return;
   }
   let cut = -1;
@@ -768,7 +924,38 @@ function flushTextBuffer(msg, state, host, final) {
   while (cut < buf.length && /\s/.test(buf[cut])) cut++;
   const prefix = buf.slice(0, cut);
   state.buffer = buf.slice(cut);
-  enqueueLineUnits(msg, host, prefix, 'word', '');
+  enqueueLineUnits(msg, host, prefix, 'word', '', block || null);
+}
+
+function prepareUnitMount(unit) {
+  const block = unit.block;
+  if (block && !block.mounted) {
+    block.mounted = true;
+    if (block.msg) {
+      block.msg.finalBody.appendChild(block.el);
+      ensureFinalVisible(block.msg);
+    }
+  }
+  if (unit.itemEl && block && !unit.itemEl._mounted) {
+    block.el.appendChild(unit.itemEl);
+    unit.itemEl._mounted = true;
+  }
+  if (unit.rowEl && unit.rowParent && !unit.rowEl._mounted) {
+    unit.rowParent.appendChild(unit.rowEl);
+    unit.rowEl._mounted = true;
+  }
+  if (unit.kind === 'cell' && unit.host && unit.host.classList) {
+    unit.host.classList.remove('cell-pending');
+  }
+}
+
+function markUnitSettled(unit) {
+  if (!unit || !unit.block) return;
+  const block = unit.block;
+  block.settledUnits = (block.settledUnits || 0) + 1;
+  if (block.finished && !block.revealedComplete && block.settledUnits >= block.totalUnits) {
+    markBlockRevealed(block);
+  }
 }
 
 function appendPlainUnit(unit) {
@@ -786,12 +973,16 @@ function admitUnit(unit) {
   else if (unit.kind === 'cell') runtime.stats.cells++;
   else runtime.stats.words++;
 
+  prepareUnitMount(unit);
+
   if (reducedMotion) {
     appendPlainUnit(unit);
+    markUnitSettled(unit);
     return;
   }
   if (unit.kind === 'line' && unit.text === '') {
     unit.host.appendChild(document.createTextNode('\n'));
+    markUnitSettled(unit);
     return;
   }
   const span = document.createElement('span');
@@ -822,6 +1013,7 @@ function settleSpan(span) {
     parent.replaceChild(document.createTextNode(span.textContent), span);
     parent.normalize();
   }
+  markUnitSettled(entry.unit);
 }
 
 function finishActiveAnimsInstant() {
@@ -834,6 +1026,7 @@ function finishActiveAnimsInstant() {
       parent.replaceChild(document.createTextNode(span.textContent), span);
       parent.normalize();
     }
+    markUnitSettled(entry.unit);
   }
 }
 
@@ -856,7 +1049,9 @@ function drainQueueInstant() {
     if (unit.kind === 'line') runtime.stats.lines++;
     else if (unit.kind === 'cell') runtime.stats.cells++;
     else runtime.stats.words++;
+    prepareUnitMount(unit);
     appendPlainUnit(unit);
+    markUnitSettled(unit);
   }
 }
 
@@ -900,7 +1095,12 @@ function createParser(msg) {
 
 function registerBlock(msg, parser, block) {
   block.id = msg.id + '-b' + (++parser.blockSeq);
+  block.msg = msg;
   block.finished = false;
+  block.mounted = false;
+  block.totalUnits = 0;
+  block.settledUnits = 0;
+  block.revealedComplete = false;
   parser.activeBlock = block;
   msg.blocks.push(block);
   runtime.stats.activeBlocks = parser.activeBlock ? 1 : 0;
@@ -919,11 +1119,16 @@ function finishActiveBlock(msg, parser) {
   parser.fenceBlock = null;
   runtime.stats.finishedBlocks = parser.finishedCount;
   runtime.stats.activeBlocks = 0;
+  if (block.totalUnits === 0) {
+    block.revealedComplete = true;
+    runtime.stats.revealedBlocks++;
+  } else if (block.settledUnits >= block.totalUnits) {
+    markBlockRevealed(block);
+  }
 }
 
 function newParagraph(msg, parser) {
   const el = document.createElement('p');
-  msg.finalBody.appendChild(el);
   const block = registerBlock(msg, parser, { type: 'p', el, host: el, buffer: '' });
   parser.state = 'paragraph';
   return block;
@@ -932,16 +1137,14 @@ function newParagraph(msg, parser) {
 function newHeading(msg, parser, level, text) {
   const tag = 'h' + Math.max(1, Math.min(4, level));
   const el = document.createElement(tag);
-  msg.finalBody.appendChild(el);
   const block = registerBlock(msg, parser, { type: tag, el, host: el, buffer: '' });
-  enqueueLineUnits(msg, el, text.trim(), 'word', '');
+  enqueueLineUnits(msg, el, text.trim(), 'word', '', block);
   finishActiveBlock(msg, parser);
   return block;
 }
 
 function newListBlock(msg, parser, ordered) {
   const el = document.createElement(ordered ? 'ol' : 'ul');
-  msg.finalBody.appendChild(el);
   const block = registerBlock(msg, parser, { type: ordered ? 'ol' : 'ul', el, host: el });
   parser.listBlock = block;
   return block;
@@ -949,13 +1152,11 @@ function newListBlock(msg, parser, ordered) {
 
 function addListItem(msg, block, text) {
   const li = document.createElement('li');
-  block.el.appendChild(li);
-  enqueueLineUnits(msg, li, text.trim(), 'word', '');
+  enqueueLineUnits(msg, li, text.trim(), 'word', '', block, { itemEl: li });
 }
 
 function newQuoteBlock(msg, parser) {
   const el = document.createElement('blockquote');
-  msg.finalBody.appendChild(el);
   const block = registerBlock(msg, parser, { type: 'quote', el, host: el });
   parser.quoteBlock = block;
   return block;
@@ -971,7 +1172,6 @@ function newCodeBlock(msg, parser, lang) {
   const code = document.createElement('code');
   pre.appendChild(code);
   wrap.append(langEl, pre);
-  msg.finalBody.appendChild(wrap);
   const block = registerBlock(msg, parser, { type: 'pre', el: wrap, host: code, buffer: '' });
   parser.fenceBlock = block;
   return block;
@@ -998,22 +1198,24 @@ function newTableBlock(msg, parser, headerLine, separatorLine) {
   const headRow = document.createElement('tr');
   header.forEach((cell, idx) => {
     const th = document.createElement('th');
+    th.className = 'cell-pending';
     th.style.textAlign = aligns[idx] || 'left';
     headRow.appendChild(th);
   });
-  thead.appendChild(headRow);
   const tbody = document.createElement('tbody');
   table.append(colgroup, thead, tbody);
   wrap.appendChild(table);
-  msg.finalBody.appendChild(wrap);
   const block = registerBlock(msg, parser, {
-    type: 'table', el: wrap, host: null, table, tbody,
+    type: 'table', el: wrap, host: null, table, tbody, thead, headRow,
     header, aligns, headerCount: header.length,
   });
   parser.tableBlock = block;
   const ths = headRow.children;
   header.forEach((cell, idx) => {
-    enqueueUnit(msg, { kind: 'cell', text: cell, host: ths[idx] });
+    enqueueUnit(msg, {
+      kind: 'cell', text: cell, host: ths[idx], block,
+      rowEl: headRow, rowParent: thead,
+    });
   });
   return block;
 }
@@ -1023,11 +1225,15 @@ function addTableRow(msg, block, line) {
   const tr = document.createElement('tr');
   for (let idx = 0; idx < block.headerCount; idx++) {
     const td = document.createElement('td');
+    td.className = 'cell-pending';
     td.style.textAlign = block.aligns[idx] || 'left';
+    td.dataset.label = block.header[idx] || '';
     tr.appendChild(td);
-    enqueueUnit(msg, { kind: 'cell', text: cells[idx] || '', host: td });
+    enqueueUnit(msg, {
+      kind: 'cell', text: cells[idx] || '', host: td, block,
+      rowEl: tr, rowParent: block.tbody,
+    });
   }
-  block.tbody.appendChild(tr);
 }
 
 function processParser(msg) {
@@ -1041,12 +1247,12 @@ function processParser(msg) {
       if (nl === -1) {
         block.buffer += parser.pending;
         parser.pending = '';
-        flushTextBuffer(msg, block, block.host, false);
+        flushTextBuffer(msg, block, block.host, false, block);
         break;
       }
       block.buffer += parser.pending.slice(0, nl);
       parser.pending = parser.pending.slice(nl + 1);
-      flushTextBuffer(msg, block, block.host, true);
+      flushTextBuffer(msg, block, block.host, true, block);
       finishActiveBlock(msg, parser);
       parser.state = 'line_start';
       continue;
@@ -1060,7 +1266,7 @@ function processParser(msg) {
         finishActiveBlock(msg, parser);
         parser.state = 'line_start';
       } else if (parser.fenceBlock) {
-        enqueueUnit(msg, { kind: 'line', text: line, host: parser.fenceBlock.host });
+        enqueueUnit(msg, { kind: 'line', text: line, host: parser.fenceBlock.host, block: parser.fenceBlock });
       }
       continue;
     }
@@ -1089,7 +1295,7 @@ function processParser(msg) {
       const line = parser.pending.slice(0, nl);
       parser.pending = parser.pending.slice(nl + 1);
       if (/^>\s?/.test(line) && parser.quoteBlock) {
-        enqueueLineUnits(msg, parser.quoteBlock.host, line.replace(/^>\s?/, ''), 'word', '\n');
+        enqueueLineUnits(msg, parser.quoteBlock.host, line.replace(/^>\s?/, ''), 'word', '\n', parser.quoteBlock);
         continue;
       }
       finishActiveBlock(msg, parser);
@@ -1156,7 +1362,7 @@ function processParser(msg) {
       const line = p.slice(0, nl);
       parser.pending = p.slice(nl + 1);
       newQuoteBlock(msg, parser);
-      enqueueLineUnits(msg, parser.quoteBlock.host, line.replace(/^>\s?/, ''), 'word', '\n');
+      enqueueLineUnits(msg, parser.quoteBlock.host, line.replace(/^>\s?/, ''), 'word', '\n', parser.quoteBlock);
       parser.state = 'quote';
       continue;
     }
@@ -1227,7 +1433,7 @@ function endParser(msg) {
   if (parser.state === 'paragraph') parser.pending += '\n';
   processParser(msg);
   if (parser.state === 'paragraph' && parser.activeBlock) {
-    flushTextBuffer(msg, parser.activeBlock, parser.activeBlock.host, true);
+    flushTextBuffer(msg, parser.activeBlock, parser.activeBlock.host, true, parser.activeBlock);
     finishActiveBlock(msg, parser);
     parser.state = 'line_start';
   }
@@ -1237,7 +1443,7 @@ function endParser(msg) {
   }
   if (parser.state === 'fence' && parser.fenceBlock) {
     if (parser.pending) {
-      enqueueUnit(msg, { kind: 'line', text: parser.pending, host: parser.fenceBlock.host });
+      enqueueUnit(msg, { kind: 'line', text: parser.pending, host: parser.fenceBlock.host, block: parser.fenceBlock });
       parser.pending = '';
     }
     finishActiveBlock(msg, parser);
@@ -1248,7 +1454,7 @@ function endParser(msg) {
     parser.state = 'line_start';
   }
   if (parser.state === 'paragraph' && parser.activeBlock) {
-    flushTextBuffer(msg, parser.activeBlock, parser.activeBlock.host, true);
+    flushTextBuffer(msg, parser.activeBlock, parser.activeBlock.host, true, parser.activeBlock);
     finishActiveBlock(msg, parser);
   }
   parser.pending = '';
@@ -1319,7 +1525,7 @@ function buildFirstTurnEvents() {
     push(6, { type: 'tool_delta', id: 'call-1', inputDelta: piece });
   }
   push(8, { type: 'tool_end', id: 'call-1' });
-  push(140, { type: 'tool_result', id: 'call-1', output: TOOL1_OUTPUT });
+  push(55, { type: 'tool_result', id: 'call-1', output: TOOL1_OUTPUT });
 
   push(12, { type: 'reasoning_start', id: 'r2' });
   for (const piece of splitForStream(REASONING_2, 5)) {
@@ -1332,7 +1538,7 @@ function buildFirstTurnEvents() {
     push(6, { type: 'tool_delta', id: 'call-2', inputDelta: piece });
   }
   push(8, { type: 'tool_end', id: 'call-2' });
-  push(130, { type: 'tool_result', id: 'call-2', output: TOOL2_OUTPUT });
+  push(50, { type: 'tool_result', id: 'call-2', output: TOOL2_OUTPUT });
 
   push(10, { type: 'text_delta', id: 't1', text: '' });
   buildMarkdownEvents(LONG_ANSWER.split('\n'), push);
@@ -1358,6 +1564,7 @@ function createAssistantMessage() {
     processSummary: null,
     finalBody: null,
     finalMeta: null,
+    finalCard: null,
     statusLine: null,
     parser: null,
   };
@@ -1400,6 +1607,7 @@ function createAssistantMessage() {
   const finalCard = document.createElement('div');
   finalCard.className = 'final-card';
   finalCard.dataset.key = msg.id + ':final';
+  finalCard.style.display = 'none'; // 首个最终回答揭示单元入场时才显示，避免空最终卡
   const finalBody = document.createElement('div');
   finalBody.className = 'final-body';
   const finalMeta = document.createElement('div');
@@ -1415,6 +1623,7 @@ function createAssistantMessage() {
   msg.processSummary = processSummary;
   msg.finalBody = finalBody;
   msg.finalMeta = finalMeta;
+  msg.finalCard = finalCard;
   msg.statusLine = status;
   msg.parser = createParser(msg);
   runtime.activeMsg = msg;
@@ -1492,15 +1701,15 @@ function applyChunk(msg, chunk) {
     case 'reasoning_delta': {
       const step = ensureReasoningStep(msg, chunk.id);
       step.buffer += chunk.text || '';
-      flushTextBuffer(msg, step, step.textEl, false);
+      flushTextBuffer(msg, step, step.textEl, false, null);
       break;
     }
     case 'reasoning_end': {
       const step = ensureReasoningStep(msg, chunk.id);
-      flushTextBuffer(msg, step, step.textEl, true);
+      flushTextBuffer(msg, step, step.textEl, true, null);
       step.finished = true;
       step.labelEl.classList.remove('shimmer-text');
-      step.labelEl.textContent = '深度思考 · 完成';
+      step.labelEl.textContent = '深度思考';
       step.metaEl.textContent = '完成';
       break;
     }
@@ -1539,6 +1748,39 @@ function applyChunk(msg, chunk) {
 }
 
 // ===== 元信息与完成态 =====
+function formatEta(ms) {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  if (sec < 120) return sec + 's';
+  const m = Math.floor(sec / 60);
+  const r = sec % 60;
+  return m + 'm ' + String(r).padStart(2, '0') + 's';
+}
+
+function countAnswerUnits(markdown) {
+  let count = tokenizeUnits(REASONING_1).length + tokenizeUnits(REASONING_2).length;
+  const lines = markdown.split('\n');
+  let inFence = false;
+  for (const line of lines) {
+    if (inFence) {
+      if (line.trim().startsWith('```')) { inFence = false; continue; }
+      count += 1;
+      continue;
+    }
+    if (line.startsWith('```')) { inFence = true; continue; }
+    if (line === '') continue;
+    if (line.startsWith('|')) {
+      if (isTableSeparator(line)) continue;
+      count += splitTableRow(line).length;
+      continue;
+    }
+    if (/^#{1,6}\s/.test(line)) { count += tokenizeUnits(line.replace(/^#{1,6}\s+/, '')).length; continue; }
+    if (/^>\s?/.test(line)) { count += tokenizeUnits(line.replace(/^>\s?/, '')).length; continue; }
+    if (/^\s*(?:[-*]|\d+\.)\s+/.test(line)) { count += tokenizeUnits(line.replace(/^\s*(?:[-*]|\d+\.)\s+/, '')).length; continue; }
+    count += tokenizeUnits(line).length;
+  }
+  return count;
+}
+
 function updateFinalMeta(msg) {
   if (!msg) return;
   const parser = msg.parser;
@@ -1550,9 +1792,9 @@ function updateFinalMeta(msg) {
   else statusBadge = '<span class="badge warn">流式中 · 词级浮现</span>';
   const badges = [
     statusBadge,
-    '<span class="badge">170ms ease-out · opacity only</span>',
-    '<span class="badge">final DOM #1</span>',
-    '<span class="badge blue">块 ' + parser.finishedCount + ' 完成' + (parser.activeBlock ? ' / 1 活跃' : '') + '</span>',
+    '<span class="badge">170ms ease-out · 纯透明度</span>',
+    '<span class="badge">最终块 DOM 复用 ×1</span>',
+    '<span class="badge blue">已揭示块 ' + runtime.stats.revealedBlocks + ' / 已解析 ' + parser.finishedCount + (parser.activeBlock ? ' / 活跃 1' : '') + '</span>',
     '<span class="badge">单元 ' + runtime.stats.admitted + '</span>',
   ];
   const html = badges.join('');
@@ -1580,7 +1822,9 @@ function updateFinalMeta(msg) {
 function completeTurn() {
   const msg = runtime.activeMsg;
   if (!msg) return;
+  ensureFinalVisible(msg);
   runtime.phase = 'done';
+  runtime.backpressure = false;
   msg.status = 'done';
   for (const step of msg.toolSteps) {
     step.running = false;
@@ -1594,7 +1838,7 @@ function completeTurn() {
   updateFinalMeta(msg);
   addLog('完成：队列与淡入已收敛；过程折叠，最终块未重建');
   setStateText('完成', '队列与淡入已收敛');
-  updateScrollStateText('滚动跟随：生成完成');
+  updateScrollStateText('滚动跟随：已生成完成');
   updateButtons();
   updateStats();
   followBottomIfNeeded();
@@ -1604,7 +1848,7 @@ function completeTurn() {
 function resetRuntimeStats() {
   runtime.stats = {
     wire: 0, admitted: 0, words: 0, lines: 0, cells: 0,
-    peakActive: 0, finalMounts: 0, finishedBlocks: 0, activeBlocks: 0,
+    peakActive: 0, peakQueue: 0, finalMounts: 0, finishedBlocks: 0, activeBlocks: 0, revealedBlocks: 0,
   };
 }
 
@@ -1624,22 +1868,23 @@ function resetDemo() {
   runtime.phase = 'idle';
   runtime.lastFrameReal = null;
   runtime.lastFrameMs = 0;
+  runtime.frameStats = { samples: 0, sum: 0, max: 0, last: 0 };
   runtime.streamElapsed = 0;
   runtime.events = [];
   runtime.eventIndex = 0;
   runtime.eventsDone = false;
   runtime.admitAcc = 0;
+  runtime.backpressure = false;
   runtime.queue = [];
   runtime.activeMsg = null;
   runtime.messageCount = 0;
+  runtime.totalUnits = Math.ceil(countAnswerUnits(LONG_ANSWER) * 1.03);
   runtime.follow = { following: true, autoScrolling: false };
   resetRuntimeStats();
-  els.transcript.innerHTML =
-    '<div class="empty-hint">点击「开始演示」回放一条长回答。<br>' +
-    '默认 <strong>0.25x</strong> 便于观察词的浮现；切换 <strong>0.1x</strong> 可看清重叠渐变，<strong>2x</strong> 可快速看完。<br>' +
-    '上滑聊天区可暂停自动跟随；停止后可用「继续」从断点恢复。</div>';
+  renderEmptyHint();
   els.frameLog.innerHTML = '<li>等待开始…</li>';
   els.autoFollow.checked = true;
+  if (els.autoFollowSmall) els.autoFollowSmall.checked = true;
   els.chatScroll.scrollTop = 0;
   updateScrollStateText('滚动跟随：空闲');
   setStateText('空闲', '等待开始');
@@ -1668,13 +1913,18 @@ function startTurn() {
   runtime.eventsDone = false;
   runtime.streamElapsed = 0;
   runtime.admitAcc = 0;
+  runtime.backpressure = false;
   runtime.queue = [];
+  runtime.totalUnits = Math.ceil(countAnswerUnits(LONG_ANSWER) * 1.03);
+  runtime.frameStats = { samples: 0, sum: 0, max: 0, last: 0 };
+  runtime.lastFrameMs = 0;
   runtime.phase = 'streaming';
   createAssistantMessage();
   updateButtons();
   setStateText('流式生成中', '块级解析 + 队列浮现');
   updateScrollStateText('滚动跟随：跟随中');
-  addLog('开始：默认 ' + formatSpeed(runtime.speed) + '，词淡入 ' + formatMs(FADE_MS / runtime.speed) + ' / 错峰 ' + formatMs(STAGGER_MS / runtime.speed));
+  addLog('开始：当前 ' + formatSpeed(runtime.speed) + '，词淡入 ' + formatMs(FADE_MS / runtime.speed) + ' / 错峰 ' + formatMs(STAGGER_MS / runtime.speed));
+  try { els.chatScroll.focus({ preventScroll: true }); } catch (_) { try { els.chatScroll.focus(); } catch (__) {} }
   followBottomIfNeeded();
 }
 
@@ -1704,11 +1954,13 @@ function stopTurn() {
 function continueTurn() {
   if (runtime.phase !== 'paused') return;
   runtime.phase = runtime.eventsDone ? 'draining' : 'streaming';
+  runtime.admitAcc = 0;
+  if (reducedMotion) drainQueueInstant();
   const msg = runtime.activeMsg;
   if (msg) updateFinalMeta(msg);
   addLog('继续：恢复事件流与揭示队列');
   setStateText(runtime.phase === 'draining' ? '收尾中' : '流式生成中', '从断点继续');
-  if (runtime.follow.following) updateScrollStateText('滚动跟随：跟随中');
+  if (runtime.follow.following) updateScrollStateText(runtime.phase === 'draining' ? '滚动跟随：收尾中' : '滚动跟随：跟随中');
   updateButtons();
 }
 
@@ -1728,7 +1980,9 @@ function skipToEnd() {
   finishActiveAnimsInstant();
   finishBlockAnimsInstant();
   drainQueueInstant();
+  ensureFinalVisible(msg);
   runtime.phase = 'draining';
+  runtime.backpressure = false;
   addLog('跳到结尾：剩余事件与队列立即落定');
   maybeFinishTurn(true);
   updateStats();
@@ -1747,20 +2001,24 @@ function advanceEvents(dtLogical) {
     runtime.eventsDone = true;
     endParser(msg);
     if (runtime.phase === 'streaming') runtime.phase = 'draining';
+    runtime.backpressure = false;
     addLog('事件流结束：进入收尾，等待队列与淡入收敛');
+    setStateText('收尾中', '等待队列与淡入收敛');
+    updateScrollStateText(runtime.follow.following ? '滚动跟随：收尾中' : '滚动跟随：已暂停（用户上滑）');
     updateButtons();
+    updateFinalMeta(msg);
   }
 }
 
 function admitUnits(dtLogical) {
-  if (!runtime.queue.length) { runtime.admitAcc = 0; return; }
   runtime.admitAcc += dtLogical / STAGGER_MS;
+  if (runtime.admitAcc > 2) runtime.admitAcc = 2;
   let budget = 8;
   while (runtime.admitAcc >= 1 && runtime.queue.length && budget-- > 0) {
     runtime.admitAcc -= 1;
     admitUnit(runtime.queue.shift());
   }
-  if (!runtime.queue.length) runtime.admitAcc = 0;
+  if (runtime.admitAcc >= 1) runtime.admitAcc = 1; // 队列空时不囤积超过 1 个就绪单元
 }
 
 function maybeFinishTurn(force) {
@@ -1779,9 +2037,24 @@ function frame(now) {
   const dtReal = Math.min(50, rawDelta);
   runtime.lastFrameMs = dtReal;
   const dtLogical = dtReal * runtime.speed;
+  const activePhase = runtime.phase === 'streaming' || runtime.phase === 'draining';
+  if (activePhase && rawDelta > 0 && rawDelta < 100) {
+    const fs = runtime.frameStats;
+    fs.samples++;
+    fs.sum += rawDelta;
+    fs.last = rawDelta;
+    if (rawDelta > fs.max) fs.max = rawDelta;
+  }
 
-  if (runtime.phase === 'streaming' || runtime.phase === 'draining') {
-    if (runtime.phase === 'streaming') advanceEvents(dtLogical);
+  if (activePhase) {
+    if (runtime.phase === 'streaming') {
+      if (runtime.queue.length < QUEUE_HIGH_WATER) {
+        runtime.backpressure = false;
+        advanceEvents(dtLogical);
+      } else {
+        runtime.backpressure = true;
+      }
+    }
     admitUnits(dtLogical);
     maybeFinishTurn(false);
   }
@@ -1795,15 +2068,42 @@ function updateStats() {
   const s = runtime.stats;
   const parser = runtime.activeMsg ? runtime.activeMsg.parser : null;
   setText(els.statQueue, String(runtime.queue.length));
+  setText(els.statQueueSub, '峰值 ' + s.peakQueue + ' · 高水位背压');
   setText(els.statActive, String(runtime.activeAnims.size));
   setText(els.statActiveSub, '峰值 ' + s.peakActive + '（多词重叠）');
-  const finished = parser ? parser.finishedCount : s.finishedBlocks;
+  const finished = parser ? parser.finishedCount : 0;
   const active = parser && parser.activeBlock ? 1 : 0;
-  setText(els.statBlocks, finished + ' / ' + active);
+  setText(els.statBlocks, s.revealedBlocks + ' / ' + finished);
+  setText(els.statBlocksSub, '活跃块 ' + active + ' · 不重解析/重建');
   setText(els.statUnits, String(s.admitted));
   setText(els.statUnitsSub, '词 ' + s.words + ' · 行 ' + s.lines + ' · 格 ' + s.cells);
   setText(els.statMount, String(s.finalMounts));
-  setText(els.statFrame, runtime.lastFrameMs ? runtime.lastFrameMs.toFixed(1) + 'ms' : '—');
+
+  if (runtime.phase === 'idle') {
+    setText(els.statEta, '—');
+    setText(els.statEtaSub, '按当前速度与队列估算');
+  } else if (runtime.phase === 'paused') {
+    setText(els.statEta, '已暂停');
+    setText(els.statEtaSub, '继续后按当前速度完成');
+  } else if (runtime.phase === 'done') {
+    setText(els.statEta, '0s');
+    setText(els.statEtaSub, '已完成');
+  } else {
+    const remaining = Math.max(1, runtime.totalUnits - s.admitted);
+    const overheadMs = Math.min(900, remaining * 1.4);
+    const logicalMs = remaining * STAGGER_MS + (runtime.queue.length || runtime.activeAnims.size ? FADE_MS : 0) + overheadMs;
+    setText(els.statEta, '约 ' + formatEta(logicalMs / runtime.speed));
+    setText(els.statEtaSub, '剩余约 ' + remaining + ' 单元（按当前速度）');
+  }
+
+  const fs = runtime.frameStats;
+  if (fs.samples > 0) {
+    setText(els.statFrame, fs.last.toFixed(1) + 'ms');
+    setText(els.statFrameSub, '流式均值 ' + (fs.sum / fs.samples).toFixed(1) + 'ms · 最大 ' + fs.max.toFixed(1) + 'ms');
+  } else {
+    setText(els.statFrame, '—');
+    setText(els.statFrameSub, '仅在流式/收尾阶段采样');
+  }
   if (runtime.activeMsg) updateFinalMeta(runtime.activeMsg);
 }
 
@@ -1818,6 +2118,22 @@ function updateButtons() {
 }
 
 // ===== 滚动跟随 =====
+function scrollActiveLabel() {
+  if (runtime.phase === 'streaming') return '滚动跟随：跟随中';
+  if (runtime.phase === 'draining') return '滚动跟随：收尾中';
+  if (runtime.phase === 'done') return '滚动跟随：已生成完成';
+  if (runtime.phase === 'paused') return '滚动跟随：已停止（可继续）';
+  return '滚动跟随：空闲';
+}
+
+function scrollAwayLabel() {
+  if (runtime.phase === 'done') return '滚动跟随：已生成完成（可回到底部）';
+  if (runtime.phase === 'paused') return '滚动跟随：已停止（可继续）';
+  if (runtime.phase === 'idle') return '滚动跟随：空闲';
+  if (runtime.phase === 'draining') return '滚动跟随：收尾中（用户上滑）';
+  return '滚动跟随：已暂停（用户上滑）';
+}
+
 function followBottomIfNeeded() {
   if (!els.autoFollow.checked) return;
   if (!runtime.follow.following) return;
@@ -1826,7 +2142,21 @@ function followBottomIfNeeded() {
   runtime.follow.autoScrolling = true;
   els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
   requestAnimationFrame(() => { runtime.follow.autoScrolling = false; });
-  if (runtime.phase === 'streaming' || runtime.phase === 'draining') updateScrollStateText('滚动跟随：跟随中');
+  if (runtime.phase === 'streaming' || runtime.phase === 'draining') updateScrollStateText(scrollActiveLabel());
+}
+
+function applyAutoFollow(checked) {
+  els.autoFollow.checked = checked;
+  if (els.autoFollowSmall) els.autoFollowSmall.checked = checked;
+  if (checked) {
+    const distance = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight;
+    runtime.follow.following = distance <= 24;
+    updateScrollStateText(runtime.follow.following ? scrollActiveLabel() : scrollAwayLabel());
+    if (runtime.follow.following) followBottomIfNeeded();
+  } else {
+    runtime.follow.following = false;
+    updateScrollStateText('滚动跟随：已关闭（自动跟随开关关闭）');
+  }
 }
 
 els.chatScroll.addEventListener('scroll', () => {
@@ -1840,14 +2170,14 @@ els.chatScroll.addEventListener('scroll', () => {
   if (distance > 24) {
     if (runtime.follow.following) {
       runtime.follow.following = false;
-      updateScrollStateText('滚动跟随：已暂停（用户上滑）');
-      addLog('滚动跟随暂停：用户上滑离开底部');
+      updateScrollStateText(scrollAwayLabel());
+      if (runtime.phase === 'streaming' || runtime.phase === 'draining') addLog('滚动跟随暂停：用户上滑离开底部');
     }
   } else if (distance <= 8) {
     if (!runtime.follow.following) {
       runtime.follow.following = true;
-      updateScrollStateText(runtime.phase === 'streaming' || runtime.phase === 'draining' ? '滚动跟随：跟随中' : '滚动跟随：空闲');
-      addLog('滚动跟随恢复：用户回到底部');
+      updateScrollStateText(scrollActiveLabel());
+      if (runtime.phase === 'streaming' || runtime.phase === 'draining') addLog('滚动跟随恢复：用户回到底部');
     }
   }
 }, { passive: true });
@@ -1857,22 +2187,15 @@ els.btnBottom.addEventListener('click', () => {
   runtime.follow.autoScrolling = true;
   els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
   requestAnimationFrame(() => { runtime.follow.autoScrolling = false; });
-  updateScrollStateText(runtime.phase === 'streaming' || runtime.phase === 'draining' ? '滚动跟随：跟随中' : '滚动跟随：空闲（已回到底部）');
+  updateScrollStateText(runtime.phase === 'streaming' || runtime.phase === 'draining'
+    ? scrollActiveLabel()
+    : runtime.phase === 'done' ? '滚动跟随：已生成完成（已回到底部）' : '滚动跟随：空闲（已回到底部）');
 });
 
-els.autoFollow.addEventListener('change', () => {
-  if (els.autoFollow.checked) {
-    const distance = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight;
-    runtime.follow.following = distance <= 24;
-    updateScrollStateText(runtime.follow.following
-      ? (runtime.phase === 'streaming' || runtime.phase === 'draining' ? '滚动跟随：跟随中' : '滚动跟随：空闲')
-      : '滚动跟随：已暂停（用户上滑）');
-    if (runtime.follow.following) followBottomIfNeeded();
-  } else {
-    runtime.follow.following = false;
-    updateScrollStateText('滚动跟随：已关闭（自动跟随开关关闭）');
-  }
-});
+els.autoFollow.addEventListener('change', () => applyAutoFollow(els.autoFollow.checked));
+if (els.autoFollowSmall) {
+  els.autoFollowSmall.addEventListener('change', () => applyAutoFollow(els.autoFollowSmall.checked));
+}
 
 // ===== 控件事件 =====
 els.speedGroup.addEventListener('click', event => {
@@ -1886,15 +2209,18 @@ els.btnReplay.addEventListener('click', replayDemo);
 els.btnStop.addEventListener('click', stopTurn);
 els.btnContinue.addEventListener('click', continueTurn);
 els.btnSkip.addEventListener('click', skipToEnd);
-els.btnReset.addEventListener('click', resetDemo);
+els.btnReset.addEventListener('click', () => { resetDemo(); try { els.btnStart.focus(); } catch (_) {} });
 
 if (reduceMotionQuery) {
   const onReduceChange = event => {
     reducedMotion = !!event.matches;
     if (reducedMotion) {
-      finishActiveAnimsInstant();
-      finishBlockAnimsInstant();
-      drainQueueInstant();
+      if (runtime.phase !== 'paused') {
+        finishActiveAnimsInstant();
+        finishBlockAnimsInstant();
+        drainQueueInstant();
+        maybeFinishTurn(false);
+      }
       addLog('系统启用 prefers-reduced-motion：后续单元立即显示，不再淡入');
     } else {
       addLog('系统关闭 prefers-reduced-motion：恢复词级淡入');

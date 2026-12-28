@@ -336,6 +336,7 @@ class TaskShellContextAndArtifactEnhancementsTest {
             assertTrue(scratchOverlayMarkersValid(layout))
 
             // Missing /dev placeholder rebuilds the private /dev shadow tree.
+            Files.setPosixFilePermissions(layout.devDir.toPath(), PosixFilePermissions.fromString("rwx------"))
             assertTrue(File(layout.devDir, "null").delete())
             val devRepair = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
             assertTrue(devRepair.repaired.contains("dev"))

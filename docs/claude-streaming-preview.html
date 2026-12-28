@@ -1997,6 +1997,11 @@ function skipToEnd() {
   if (runtime.phase === 'idle' || runtime.phase === 'done') return;
   const msg = runtime.activeMsg;
   if (!msg) return;
+  // 先按 FIFO 落定已经入队的旧单元与进行中的淡入，再直写跳过阶段的后续内容，
+  // 避免旧队列最后排空导致文本/块/行顺序颠倒。
+  finishActiveAnimsInstant();
+  drainQueueInstant();
+  finishBlockAnimsInstant();
   runtime.skipping = true;
   try {
     while (runtime.eventIndex < runtime.events.length) {
@@ -2008,16 +2013,14 @@ function skipToEnd() {
       endParser(msg);
     }
     if (runtime.events.length) runtime.streamElapsed = runtime.events[runtime.events.length - 1].at;
-    finishActiveAnimsInstant();
     finishBlockAnimsInstant();
-    drainQueueInstant();
   } finally {
     runtime.skipping = false;
   }
   ensureFinalVisible(msg);
   runtime.phase = 'draining';
   runtime.backpressure = false;
-  addLog('跳到结尾：剩余事件与队列立即落定（跳过阶段不计入峰值队列）');
+  addLog('跳到结尾：先按顺序落定旧队列，再立即落定剩余事件（跳过阶段不计入峰值队列）');
   maybeFinishTurn(true);
   updateStats();
 }
@@ -2038,7 +2041,7 @@ function advanceEvents(dtLogical) {
     runtime.backpressure = false;
     addLog('事件流结束：进入收尾，等待队列与淡入收敛');
     setStateText('收尾中', '等待队列与淡入收敛');
-    updateScrollStateText(runtime.follow.following ? '滚动跟随：收尾中' : '滚动跟随：已暂停（用户上滑）');
+    updateScrollStateText(runtime.follow.following ? scrollActiveLabel() : scrollAwayLabel());
     updateButtons();
     updateFinalMeta(msg);
   }
@@ -2178,8 +2181,7 @@ function scrollAwayLabel() {
   if (runtime.phase === 'done') return '滚动跟随：已完成';
   if (runtime.phase === 'paused') return '滚动跟随：已停止';
   if (runtime.phase === 'idle') return '滚动跟随：空闲';
-  if (runtime.phase === 'draining') return '滚动跟随：收尾中';
-  return '滚动跟随：已暂停';
+  return '滚动跟随：已暂停'; // streaming / draining：收尾态上滑同样给出暂停反馈
 }
 
 function followBottomIfNeeded() {
@@ -2231,11 +2233,10 @@ els.chatScroll.addEventListener('scroll', () => {
 }, { passive: true });
 
 els.btnBottom.addEventListener('click', () => {
-  runtime.follow.following = true;
   runtime.follow.autoScrolling = true;
   els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
   requestAnimationFrame(() => { runtime.follow.autoScrolling = false; });
-  updateScrollStateText(scrollActiveLabel());
+  applyAutoFollow(true); // 同步 #autoFollow / #autoFollowSmall 并恢复跟随
 });
 
 els.autoFollow.addEventListener('change', () => applyAutoFollow(els.autoFollow.checked));

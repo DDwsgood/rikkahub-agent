@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.files.SharedPrefsWebFileOwnershipStore
 import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
 import me.rerere.rikkahub.data.files.WebFileOwnershipCodec
 import me.rerere.rikkahub.data.files.WebFileOwnershipStore
+import me.rerere.rikkahub.data.files.restoreExactSnapshot
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -495,18 +496,49 @@ class BackupManager(
             context: Context,
             json: Json,
             webFileOwnershipStore: WebFileOwnershipStore?,
+            beforeCommitHook: (() -> Unit)? = null,
         ): Boolean = withContext(Dispatchers.IO) {
+            val restore = pendingRestore(context)
+            if (!restore.hasPending()) {
+                restore.cleanupAbandoned()
+                return@withContext false
+            }
             val ownershipStore = webFileOwnershipStore
                 ?: runCatching { SharedPrefsWebFileOwnershipStore(context) }.getOrNull()
-            val applied = pendingRestore(context).applyWithOwnership(
-                beforeCommit = {
+            val stagedSettings = restore.hasPendingSettings()
+            val stagedOwnership = restore.hasPendingOwnership()
+            val settingsSnapshot = if (stagedSettings) {
+                try {
+                    SettingsStore.captureRestoreSnapshot(context)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    // Nothing live has been touched yet; leave pending intact for a later retry.
+                    throw RestoreFailedException(e)
+                }
+            } else {
+                null
+            }
+            val ownershipSnapshot = if (stagedOwnership) {
+                try {
+                    ownershipStore?.snapshot()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    throw RestoreFailedException(e)
+                }
+            } else {
+                null
+            }
+            val applied = restore.applyWithOwnership(
+                beforeCommit = beforeCommitHook ?: {
                     // Any restored database may lack FTS tables (upstream backups) or need
                     // their derived indexes rebuilt from authoritative rows. Refuse to commit
-                    // the restore without a durable marker; the pending journal remains on disk
-                    // so the next launch retries the installation deterministically.
+                    // without a durable marker; PendingRestore rolls back all subsystems when
+                    // this hook fails and blocks startup if rollback cannot complete.
                     if (!FtsRecoveryMarker.write(context, FtsRecoveryPhase.REBUILD)) {
-                        throw RestoreRecoveryRequiredException(
-                            "Backup restore could not persist the FTS recovery marker; the next launch will retry recovery",
+                        throw IllegalStateException(
+                            "Backup restore could not persist the FTS recovery marker",
                         )
                     }
                 },
@@ -515,6 +547,21 @@ class BackupManager(
                         ?: throw IllegalStateException("Web file ownership store unavailable")
                     val owners = WebFileOwnershipCodec.decode(json, ownershipJson)
                     store.restoreFromBackup(owners, context.filesDir)
+                },
+                rollbackOwnership = {
+                    val store = ownershipStore
+                    if (store != null) {
+                        store.restoreExactSnapshot(
+                            entries = ownershipSnapshot ?: emptyMap(),
+                            filesDir = context.filesDir,
+                        )
+                    }
+                },
+                rollbackSettings = {
+                    val snapshot = settingsSnapshot
+                    if (snapshot != null) {
+                        SettingsStore.rollbackRestore(context, snapshot)
+                    }
                 },
                 restoreSettings = { settingsJson ->
                     SettingsStore.restoreBeforeInitialization(

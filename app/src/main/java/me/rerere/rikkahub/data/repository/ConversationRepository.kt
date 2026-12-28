@@ -30,6 +30,7 @@ import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.messageJsonReferencesUploadPath
+import me.rerere.rikkahub.data.files.messageJsonReferencesUploadPathOutsideSelectedBranch
 import me.rerere.rikkahub.data.files.normalizeUploadPathOrNull
 import me.rerere.rikkahub.data.files.textOrJsonReferencesUploadPath
 import me.rerere.rikkahub.data.files.uploadReferencePrefilterText
@@ -106,6 +107,33 @@ class ConversationRepository(
         )
         return nodes.any { node ->
             messageJsonReferencesUploadPath(
+                messagesJson = node.messages,
+                relativePath = canonical,
+                filesDir = filesDir,
+                selectedIndex = node.selectIndex,
+            )
+        }
+    }
+
+    /**
+     * True when [relativePath] is referenced outside the selected branch of a node in a
+     * visible Main Bot conversation for [assistantId]. Conservative for destructive operations:
+     * an unselected branch can be selected again, so deleting the file would break history.
+     */
+    suspend fun hasVisibleConversationFileReferenceOutsideSelectedBranchForAssistant(
+        relativePath: String,
+        assistantId: Uuid,
+    ): Boolean {
+        val canonical = normalizeUploadPathOrNull(relativePath) ?: return false
+        val filesDir = filesManager.filesDir()
+        val prefilter = uploadReferencePrefilterText(canonical)
+        val nodes = messageNodeDAO.listVisibleMessageNodesForAssistant(
+            assistantId = assistantId.toString(),
+            prefilter = prefilter,
+            scanAll = prefilter.isEmpty(),
+        )
+        return nodes.any { node ->
+            messageJsonReferencesUploadPathOutsideSelectedBranch(
                 messagesJson = node.messages,
                 relativePath = canonical,
                 filesDir = filesDir,

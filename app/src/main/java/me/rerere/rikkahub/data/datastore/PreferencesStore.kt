@@ -91,6 +91,7 @@ import me.rerere.tts.provider.TTSProviderSetting
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.uuid.Uuid
@@ -390,6 +391,93 @@ class SettingsStore internal constructor(
                 settings = settings.normalizeForRestore(),
             )
         }
+
+        /**
+         * Captures the pre-restore settings state so a failed backup restore can put settings back
+         * after later steps (ownership or the FTS marker) fail. Healthy preferences roll back via
+         * the live DataStore so its cache and file stay consistent; a corrupt/unreadable original
+         * file keeps its exact bytes for raw restoration. Transient IO errors propagate so the
+         * restore fails before changing any live state.
+         */
+        internal suspend fun captureRestoreSnapshot(
+            context: Context,
+        ): SettingsRestoreSnapshot = captureRestoreSnapshot(
+            dataStore = context.settingsStore,
+            settingsFile = context.preferencesDataStoreFile(SETTINGS_STORE_NAME),
+        )
+
+        internal suspend fun captureRestoreSnapshot(
+            dataStore: DataStore<Preferences>,
+            settingsFile: File,
+        ): SettingsRestoreSnapshot = withContext(Dispatchers.IO) {
+            val fileExisted = settingsFile.isFile
+            val originalBytes = if (fileExisted) settingsFile.readBytes() else null
+            val preferences = try {
+                dataStore.data.first()
+            } catch (e: CorruptionException) {
+                null
+            }
+            SettingsRestoreSnapshot(
+                preferences = preferences,
+                originalFileBytes = originalBytes,
+                originalFileExisted = fileExisted,
+            )
+        }
+
+        internal suspend fun rollbackRestore(
+            context: Context,
+            snapshot: SettingsRestoreSnapshot,
+        ) = rollbackRestore(
+            dataStore = context.settingsStore,
+            settingsFile = context.preferencesDataStoreFile(SETTINGS_STORE_NAME),
+            snapshot = snapshot,
+        )
+
+        internal suspend fun rollbackRestore(
+            dataStore: DataStore<Preferences>,
+            settingsFile: File,
+            snapshot: SettingsRestoreSnapshot,
+        ) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                val oldPreferences = snapshot.preferences
+                if (oldPreferences != null) {
+                    dataStore.edit { mutablePreferences ->
+                        mutablePreferences.clear()
+                        mutablePreferences += oldPreferences
+                    }
+                    return@withContext
+                }
+                // The original file was unreadable (for example corrupt), so restore its
+                // exact bytes without interpreting them through DataStore.
+                if (snapshot.originalFileExisted && snapshot.originalFileBytes != null) {
+                    val parent = settingsFile.parentFile
+                    check(parent == null || parent.isDirectory || parent.mkdirs()) {
+                        "Cannot roll back settings file"
+                    }
+                    val temporary = File(parent, "rollback-${Uuid.random()}.preferences_pb")
+                    try {
+                        FileOutputStream(temporary).use { output ->
+                            output.write(snapshot.originalFileBytes)
+                            output.fd.sync()
+                        }
+                        Files.move(
+                            temporary.toPath(), settingsFile.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    } finally {
+                        temporary.delete()
+                    }
+                } else {
+                    Files.deleteIfExists(settingsFile.toPath())
+                }
+            }
+        }
+
+        internal class SettingsRestoreSnapshot(
+            internal val preferences: Preferences?,
+            internal val originalFileBytes: ByteArray?,
+            internal val originalFileExisted: Boolean,
+        )
 
         /**
          * A normal write reads the old file first, which a corrupted one can never pass. The new

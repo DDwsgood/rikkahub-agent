@@ -15,8 +15,12 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
@@ -62,53 +66,28 @@ internal fun Route.filesRoutes(
         referenceStore = referenceStore,
     )
     // Serializes quota check + writes within this Web server process. Reading multipart bodies
-    // and writing the response happen outside the lock so a slow client cannot stall all uploads.
+    // happens under a bounded permit so concurrent requests cannot multiply the 20 MiB buffer,
+    // while writing the response stays outside the quota lock so a slow client cannot stall all uploads.
     val uploadMutex = Mutex()
+    val uploadSemaphore = Semaphore(WebUploadLimits.MAX_CONCURRENT_UPLOAD_REQUESTS)
 
     route("/files") {
         // POST /api/files/upload - Upload files owned by the pinned Main Bot principal
         post("/upload") {
-            val parts = readUploadParts(call)
-            val uploadedFiles = mutableListOf<UploadedFileDto>()
-            val savedEntities = mutableListOf<ManagedFileEntity>()
-            try {
-                uploadMutex.withLock {
-                    var reservedBytes = filesManager.countChatFiles().second
-                    for (part in parts) {
-                        WebUploadLimits.requireStorageCapacity(
-                            existingBytes = reservedBytes,
-                            incomingBytes = part.bytes.size.toLong(),
-                            usableBytes = context.filesDir.usableSpace,
-                        )
-                        val entity = filesManager.saveUploadFromBytes(
-                            bytes = part.bytes,
-                            displayName = part.displayName,
-                            mimeType = part.mimeType,
-                        )
-                        savedEntities += entity
-                        webFilesAccess.claimUpload(entity.relativePath)
-                        reservedBytes += part.bytes.size.toLong()
-                        uploadedFiles.add(entity.toUploadedFileDto(filesManager))
-                    }
-                }
-                call.respond(
-                    status = HttpStatusCode.Created,
-                    message = UploadFilesResponseDto(files = uploadedFiles)
-                )
-            } catch (error: Throwable) {
-                val cleanupFailures = rollbackUploadedFiles(savedEntities, filesManager, webFilesAccess)
-                cleanupFailures.forEach(error::addSuppressed)
-                if (cleanupFailures.isNotEmpty()) {
-                    Logging.log(
-                        FILES_ROUTES_TAG,
-                        "upload rollback left ${cleanupFailures.size} cleanup failure(s): " +
-                            cleanupFailures.joinToString { failure ->
-                                failure.message ?: failure::class.simpleName.orEmpty().ifBlank { "unknown" }
-                            },
+            handleUploadRequest(
+                uploadPermits = uploadSemaphore,
+                uploadMutex = uploadMutex,
+                readParts = { readUploadParts(call) },
+                filesManager = filesManager,
+                context = context,
+                webFilesAccess = webFilesAccess,
+                respond = { uploadedFiles ->
+                    call.respond(
+                        status = HttpStatusCode.Created,
+                        message = UploadFilesResponseDto(files = uploadedFiles),
                     )
-                }
-                throw error
-            }
+                },
+            )
         }
 
         // DELETE /api/files/{id} - Delete a visible upload owned/referenced by the Main Bot
@@ -121,15 +100,17 @@ internal fun Route.filesRoutes(
             if (!deleted) {
                 throw NotFoundException(WEB_FILE_NOT_FOUND)
             }
-            try {
-                webFilesAccess.releaseUpload(relativePath)
-            } catch (error: Exception) {
-                // The file and DB row are already gone; a stale ownership entry cannot serve
-                // the missing file, but record the failed cleanup instead of hiding it.
-                Logging.log(
-                    FILES_ROUTES_TAG,
-                    "delete released file but ownership cleanup failed for $relativePath: ${error.message}",
-                )
+            if (!filesManager.managesUploadOwnership()) {
+                try {
+                    webFilesAccess.releaseUpload(relativePath)
+                } catch (error: Exception) {
+                    // The file and DB row are already gone; a stale ownership entry cannot serve
+                    // the missing file, but record the failed cleanup instead of hiding it.
+                    Logging.log(
+                        FILES_ROUTES_TAG,
+                        "delete released file but ownership cleanup failed for $relativePath: ${error.message}",
+                    )
+                }
             }
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
@@ -157,11 +138,68 @@ internal fun Route.filesRoutes(
     }
 }
 
-private data class StagedUploadPart(
+internal data class StagedUploadPart(
     val displayName: String,
     val mimeType: String,
     val bytes: ByteArray,
 )
+
+/**
+ * Bounded-concurrency upload pipeline shared by the HTTP route and JVM tests: read multipart
+ * bodies under [uploadPermits] to cap transient memory, then save/claim under [uploadMutex] so
+ * the quota check and writes stay serialized. Any failure (including cancellation or response
+ * failure) rolls back saved files, DB rows and ownership under [NonCancellable].
+ */
+internal suspend fun handleUploadRequest(
+    uploadPermits: Semaphore,
+    uploadMutex: Mutex,
+    readParts: suspend () -> List<StagedUploadPart>,
+    filesManager: FilesManager,
+    context: Context,
+    webFilesAccess: WebFilesAccess,
+    respond: suspend (List<UploadedFileDto>) -> Unit,
+) {
+    val uploadedFiles = mutableListOf<UploadedFileDto>()
+    val savedEntities = mutableListOf<ManagedFileEntity>()
+    try {
+        uploadPermits.withPermit {
+            val parts = readParts()
+            uploadMutex.withLock {
+                var reservedBytes = filesManager.countChatFiles().second
+                for (part in parts) {
+                    WebUploadLimits.requireStorageCapacity(
+                        existingBytes = reservedBytes,
+                        incomingBytes = part.bytes.size.toLong(),
+                        usableBytes = context.filesDir.usableSpace,
+                    )
+                    val entity = filesManager.saveUploadFromBytes(
+                        bytes = part.bytes,
+                        displayName = part.displayName,
+                        mimeType = part.mimeType,
+                    )
+                    savedEntities += entity
+                    webFilesAccess.claimUpload(entity.relativePath)
+                    reservedBytes += part.bytes.size.toLong()
+                    uploadedFiles.add(entity.toUploadedFileDto(filesManager))
+                }
+            }
+        }
+        respond(uploadedFiles)
+    } catch (error: Throwable) {
+        val cleanupFailures = rollbackUploadedFiles(savedEntities, filesManager, webFilesAccess)
+        cleanupFailures.forEach(error::addSuppressed)
+        if (cleanupFailures.isNotEmpty()) {
+            Logging.log(
+                FILES_ROUTES_TAG,
+                "upload rollback left ${cleanupFailures.size} cleanup failure(s): " +
+                    cleanupFailures.joinToString { failure ->
+                        failure.message ?: failure::class.simpleName.orEmpty().ifBlank { "unknown" }
+                    },
+            )
+        }
+        throw error
+    }
+}
 
 private suspend fun readUploadParts(call: ApplicationCall): List<StagedUploadPart> {
     val multipart = call.receiveMultipart()
@@ -206,23 +244,30 @@ private suspend fun rollbackUploadedFiles(
     savedEntities: List<ManagedFileEntity>,
     filesManager: FilesManager,
     webFilesAccess: WebFilesAccess,
-): List<Throwable> {
+): List<Throwable> = withContext(NonCancellable) {
     val failures = mutableListOf<Throwable>()
+    val managerReleasesOwnership = filesManager.managesUploadOwnership()
     for (entity in savedEntities.asReversed()) {
+        var deleted = false
         try {
-            if (!filesManager.delete(entity.id, deleteFromDisk = true)) {
+            deleted = filesManager.delete(entity.id, deleteFromDisk = true)
+            if (!deleted) {
                 failures += IllegalStateException("Failed to roll back uploaded file ${entity.relativePath}")
             }
         } catch (t: Throwable) {
             failures += t
         }
-        try {
-            webFilesAccess.releaseUpload(entity.relativePath)
-        } catch (t: Throwable) {
-            failures += t
+        // FilesManager.delete already releases ownership when configured; still release from
+        // the route when it is not, or when delete failed before reaching its release step.
+        if (!managerReleasesOwnership || !deleted) {
+            try {
+                webFilesAccess.releaseUpload(entity.relativePath)
+            } catch (t: Throwable) {
+                failures += t
+            }
         }
     }
-    return failures
+    failures
 }
 
 internal fun parseFileId(rawId: String?): Long {

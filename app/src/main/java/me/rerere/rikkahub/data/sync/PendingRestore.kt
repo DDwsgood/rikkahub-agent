@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.sync
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
@@ -25,6 +27,11 @@ internal class PendingRestore(
     private val pending get() = File(root, "pending")
 
     fun hasPending(): Boolean = pending.isDirectory
+
+    fun hasPendingSettings(): Boolean = pending.isDirectory && File(pending, "settings.json").isFile
+
+    fun hasPendingOwnership(): Boolean =
+        pending.isDirectory && File(pending, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY).isFile
 
     fun createStagingDirectory(): File {
         check(!pending.exists()) { "A backup restore is already pending. Restart the app first." }
@@ -61,12 +68,18 @@ internal class PendingRestore(
     ): Boolean = applyWithOwnership(
         beforeCommit = beforeCommit,
         restoreOwnership = {},
+        rollbackOwnership = {},
+        rollbackSettings = {},
+        rollbackOnCommitFailure = false,
         restoreSettings = restoreSettings,
     )
 
     suspend fun applyWithOwnership(
         beforeCommit: () -> Unit = {},
         restoreOwnership: suspend (String) -> Unit = {},
+        rollbackOwnership: suspend () -> Unit = {},
+        rollbackSettings: suspend () -> Unit = {},
+        rollbackOnCommitFailure: Boolean = true,
         restoreSettings: suspend (String) -> Unit,
     ): Boolean {
         // Completed/failed remnants must never be replayed; stale failed isolation dirs are purged.
@@ -103,6 +116,15 @@ internal class PendingRestore(
                 throw RestoreFailedException(e)
             }
         }
+        var ownershipAttempted = false
+        var settingsAttempted = false
+        val hasInstalledDatabase = entries.any { it.install && it.path == "database/${databaseFile.name}" }
+        // A missing payload source means an earlier process already installed some entries.
+        // In-flight snapshots of settings/ownership would describe the new state, so rolling
+        // back with them could mix new settings with old files; fail closed for recovery instead.
+        val resumedInstall = entries.any { entry ->
+            entry.install && !File(pending, "payload/${entry.path}").exists()
+        }
         try {
             entries.forEach { entry ->
                 val target = targetFile(entry.path)
@@ -116,19 +138,58 @@ internal class PendingRestore(
                     if (entry.install) move(source, target)
                 }
             }
-            val settings = File(pending, "settings.json")
-            if (settings.isFile) restoreSettings(settings.readText())
             // Ownership is applied after files are installed so it can prune entries whose
-            // files are missing, and before the journal is committed away. Legacy backups
-            // without ownership metadata simply skip this step (fail-closed on old files).
+            // files are missing, and BEFORE settings so an ownership failure leaves settings
+            // untouched. Legacy backups without ownership metadata simply skip this step
+            // (fail-closed on old files).
             val ownership = File(pending, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY)
-            if (ownership.isFile) restoreOwnership(ownership.readText())
+            if (ownership.isFile) {
+                ownershipAttempted = true
+                restoreOwnership(ownership.readText())
+            }
+            val settings = File(pending, "settings.json")
+            if (settings.isFile) {
+                settingsAttempted = true
+                restoreSettings(settings.readText())
+            }
+            // In transactional mode the pre-commit hook (e.g. durable FTS marker) is part of
+            // the rollback boundary so a failure restores every subsystem together.
+            if (rollbackOnCommitFailure && hasInstalledDatabase) {
+                beforeCommit()
+            }
         } catch (e: Exception) {
-            try {
-                rollback(entries)
-            } catch (rollbackError: Exception) {
-                e.addSuppressed(rollbackError)
-                // Do not start the app with a partially restored database. Keep the journal for retry.
+            if (rollbackOnCommitFailure && resumedInstall) {
+                throw RestoreRecoveryRequiredException(
+                    "Backup restore failed while resuming an interrupted installation; live data may be inconsistent",
+                    e,
+                )
+            }
+            val rollbackErrors = mutableListOf<Throwable>()
+            withContext(NonCancellable) {
+                if (settingsAttempted) {
+                    try {
+                        rollbackSettings()
+                    } catch (t: Throwable) {
+                        rollbackErrors += t
+                    }
+                }
+                try {
+                    rollback(entries)
+                } catch (t: Throwable) {
+                    rollbackErrors += t
+                }
+                if (ownershipAttempted) {
+                    try {
+                        rollbackOwnership()
+                    } catch (t: Throwable) {
+                        rollbackErrors += t
+                    }
+                }
+            }
+            if (rollbackErrors.isNotEmpty()) {
+                rollbackErrors.forEach(e::addSuppressed)
+                // Do not start the app with a partially restored database/settings/ownership.
+                // Keep the journal for explicit recovery.
                 throw RestoreRecoveryRequiredException(
                     "Backup restore failed and rollback did not complete; live data may be inconsistent",
                     e,
@@ -146,10 +207,9 @@ internal class PendingRestore(
             throw RestoreFailedException(e)
         }
 
-        // Persist any post-database-restore recovery state before the pending journal is
-        // committed away. If the process dies after this hook or the commit move fails, the
-        // next launch retries the restore deterministically and the pending marker remains set.
-        if (entries.any { it.install && it.path == "database/${databaseFile.name}" }) {
+        // Legacy apply() keeps pre-commit failures outside rollback for retry semantics; the
+        // transactional applyWithOwnership path already ran the hook inside the try above.
+        if (!rollbackOnCommitFailure && hasInstalledDatabase) {
             beforeCommit()
         }
         // Commit by removing the pending name atomically before any live connection can be opened.

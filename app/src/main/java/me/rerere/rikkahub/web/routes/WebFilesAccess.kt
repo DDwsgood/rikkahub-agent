@@ -24,6 +24,10 @@ internal const val WEB_FILE_NOT_FOUND = "File not found"
  */
 internal interface WebFileReferenceStore {
     suspend fun isReferencedByVisibleConversation(relativePath: String, assistantId: Uuid): Boolean
+    suspend fun isReferencedByVisibleConversationOutsideSelectedBranch(
+        relativePath: String,
+        assistantId: Uuid,
+    ): Boolean = false
     suspend fun isReferencedByNonVisibleConversation(relativePath: String, assistantId: Uuid): Boolean
     suspend fun isReferencedByVisibleSettings(relativePath: String, assistantId: Uuid): Boolean
     suspend fun isReferencedByOtherSettings(relativePath: String, assistantId: Uuid): Boolean = false
@@ -40,6 +44,11 @@ internal fun ConversationRepository.asWebFileReferenceStore(
             relativePath: String,
             assistantId: Uuid,
         ): Boolean = hasVisibleFileReferenceForAssistant(relativePath, assistantId)
+
+        override suspend fun isReferencedByVisibleConversationOutsideSelectedBranch(
+            relativePath: String,
+            assistantId: Uuid,
+        ): Boolean = hasVisibleConversationFileReferenceOutsideSelectedBranchForAssistant(relativePath, assistantId)
 
         override suspend fun isReferencedByNonVisibleConversation(
             relativePath: String,
@@ -83,10 +92,10 @@ internal fun ConversationRepository.asWebFileReferenceStore(
  * other-assistant, legacy-assistant, private-session and non-upload targets all resolve to the
  * same `404 File not found`, so callers cannot probe file existence or ownership.
  *
- * Deletion is stricter: an otherwise visible file is still rejected when any non-visible
- * conversation, any assistant's visible settings (including the Main Bot's own avatar/background
- * and the user avatar), a chat draft, or a task artifact references it, so a Web delete cannot
- * break private/other-assistant data or settings.
+ * Deletion is stricter: an otherwise visible file is still rejected when any unselected branch
+ * of a visible conversation, any non-visible conversation, any assistant's visible settings
+ * (including the Main Bot's own avatar/background and the user avatar), a chat draft, or a task
+ * artifact references it, so a Web delete cannot break private/other-assistant data or settings.
  */
 internal class WebFilesAccess(
     private val ownershipStore: WebFileOwnershipStore,
@@ -150,6 +159,11 @@ internal class WebFilesAccess(
     }
 
     private suspend fun isProtectedFromDeletion(canonical: String): Boolean {
+        // Delete protection conservatively covers unselected branches of visible
+        // conversations, while read visibility above stays limited to the selected branch.
+        if (referenceStore.isReferencedByVisibleConversationOutsideSelectedBranch(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) {
+            return true
+        }
         if (referenceStore.isReferencedByNonVisibleConversation(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
         if (referenceStore.isReferencedByVisibleSettings(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
         if (referenceStore.isReferencedByOtherSettings(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
@@ -251,6 +265,9 @@ internal object WebUploadLimits {
     const val MAX_BYTES_PER_REQUEST = 20 * 1024 * 1024
     const val MAX_STORED_BYTES: Long = 1024L * 1024 * 1024
     const val MIN_FREE_SPACE_BYTES: Long = 32L * 1024 * 1024
+
+    /** Caps concurrent multipart buffers held in memory (2 × 20 MiB worst case). */
+    const val MAX_CONCURRENT_UPLOAD_REQUESTS = 2
 
     fun requireFileCount(count: Int) {
         if (count > MAX_FILES_PER_REQUEST) {

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.core.net.toFile
 import androidx.core.net.toUri
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -44,6 +45,9 @@ class FilesManager(
     /** App-private files root, used by Web file reference matching. */
     internal fun filesDir(): File = context.filesDir
 
+    /** True when delete() already releases Web upload ownership itself. */
+    internal fun managesUploadOwnership(): Boolean = webFileOwnershipStore != null
+
     suspend fun saveManagedFromUri(
         folder: String,
         uri: Uri,
@@ -52,23 +56,22 @@ class FilesManager(
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val resolvedName = displayName ?: getFileNameFromUri(uri) ?: "file"
         val resolvedMime = mimeType ?: getFileMimeType(uri) ?: "application/octet-stream"
-        val target = createTargetFile(folder, resolvedName, resolvedMime)
-        try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            }
-            createManagedFileEntity(
-                folder = folder,
-                file = target,
-                displayName = resolvedName,
-                mimeType = resolvedMime,
+        val leafName = buildUuidFileName(resolvedName, resolvedMime)
+        val input = context.contentResolver.openInputStream(uri) ?: ByteArrayInputStream(ByteArray(0))
+        val written = input.use { stream ->
+            WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+                root = context.filesDir,
+                relPath = "$folder/$leafName",
+                inputStream = stream,
+                maxBytes = Long.MAX_VALUE,
             )
-        } catch (e: Throwable) {
-            runCatching { target.delete() }
-            throw e
         }
+        saveWrittenManagedFile(
+            folder = folder,
+            written = written,
+            displayName = resolvedName,
+            mimeType = resolvedMime,
+        )
     }
 
     suspend fun saveManagedFromBytes(
@@ -77,19 +80,19 @@ class FilesManager(
         displayName: String,
         mimeType: String = "application/octet-stream",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
-        val target = createTargetFile(folder, displayName, mimeType)
-        try {
-            target.writeBytes(bytes)
-            createManagedFileEntity(
-                folder = folder,
-                file = target,
-                displayName = displayName,
-                mimeType = mimeType,
-            )
-        } catch (e: Throwable) {
-            runCatching { target.delete() }
-            throw e
-        }
+        val leafName = buildUuidFileName(displayName, mimeType)
+        val written = WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+            root = context.filesDir,
+            relPath = "$folder/$leafName",
+            inputStream = ByteArrayInputStream(bytes),
+            maxBytes = bytes.size.toLong(),
+        )
+        saveWrittenManagedFile(
+            folder = folder,
+            written = written,
+            displayName = displayName,
+            mimeType = mimeType,
+        )
     }
 
     suspend fun saveManagedText(
@@ -98,18 +101,48 @@ class FilesManager(
         displayName: String = "pasted_text.txt",
         mimeType: String = "text/plain",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
-        val target = createTargetFile(folder, displayName, mimeType)
-        try {
-            target.writeText(text)
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val leafName = buildUuidFileName(displayName, mimeType)
+        val written = WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+            root = context.filesDir,
+            relPath = "$folder/$leafName",
+            inputStream = ByteArrayInputStream(bytes),
+            maxBytes = bytes.size.toLong(),
+        )
+        saveWrittenManagedFile(
+            folder = folder,
+            written = written,
+            displayName = displayName,
+            mimeType = mimeType,
+        )
+    }
+
+    private suspend fun saveWrittenManagedFile(
+        folder: String,
+        written: WorkspaceSafeFiles.WriteResult,
+        displayName: String,
+        mimeType: String,
+    ): ManagedFileEntity {
+        return try {
             createManagedFileEntity(
                 folder = folder,
-                file = target,
+                file = written.file,
                 displayName = displayName,
                 mimeType = mimeType,
             )
         } catch (e: Throwable) {
-            runCatching { target.delete() }
+            deleteWrittenNoFollow(folder, written.leafName)
             throw e
+        }
+    }
+
+    private fun deleteWrittenNoFollow(folder: String, leafName: String) {
+        runCatching {
+            WorkspaceSafeFiles.deleteChildInRootNoFollow(
+                root = context.filesDir,
+                relPath = "$folder/$leafName",
+                recursive = false,
+            )
         }
     }
 
@@ -128,26 +161,22 @@ class FilesManager(
 
     fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
         val newUris = mutableListOf<Uri>()
-        val dir = context.filesDir.resolve(FileFolders.UPLOAD)
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
         uris.forEach { uri ->
             runCatching {
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
-                val file = dir.resolve(fileName)
-                if (!file.exists()) {
-                    file.createNewFile()
-                }
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Failed to open input stream for $uri")
-                inputStream.use { input ->
-                    file.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
+                val written = inputStream.use { stream ->
+                    WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+                        root = context.filesDir,
+                        relPath = "${FileFolders.UPLOAD}/$fileName",
+                        inputStream = stream,
+                        maxBytes = Long.MAX_VALUE,
+                    )
                 }
+                val file = written.file
                 val guessedMime = sourceMime ?: guessMimeType(file, sourceName)
                 trackManagedFile(
                     folder = FileFolders.UPLOAD,
@@ -170,27 +199,22 @@ class FilesManager(
 
     fun createChatFilesByByteArrays(byteArrays: List<ByteArray>): List<Uri> {
         val newUris = mutableListOf<Uri>()
-        val dir = context.filesDir.resolve(FileFolders.UPLOAD)
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
         byteArrays.forEach { byteArray ->
             val fileName = buildUuidFileName(displayName = "image.png", mimeType = "image/png")
-            val file = dir.resolve(fileName)
-            if (!file.exists()) {
-                file.createNewFile()
-            }
-            val newUri = file.toUri()
-            file.outputStream().use { outputStream ->
-                outputStream.write(byteArray)
-            }
+            val written = WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+                root = context.filesDir,
+                relPath = "${FileFolders.UPLOAD}/$fileName",
+                inputStream = ByteArrayInputStream(byteArray),
+                maxBytes = byteArray.size.toLong(),
+            )
+            val file = written.file
             trackManagedFile(
                 folder = FileFolders.UPLOAD,
                 file = file,
                 displayName = "image.png",
                 mimeType = "image/png"
             )
-            newUris.add(newUri)
+            newUris.add(file.toUri())
         }
         return newUris
     }
@@ -270,13 +294,15 @@ class FilesManager(
     }
 
     fun createChatTextFile(text: String): UIMessagePart.Document {
-        val dir = context.filesDir.resolve(FileFolders.UPLOAD)
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
         val fileName = buildUuidFileName(displayName = "pasted_text.txt", mimeType = "text/plain")
-        val file = dir.resolve(fileName)
-        file.writeText(text)
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val written = WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+            root = context.filesDir,
+            relPath = "${FileFolders.UPLOAD}/$fileName",
+            inputStream = ByteArrayInputStream(bytes),
+            maxBytes = bytes.size.toLong(),
+        )
+        val file = written.file
         trackManagedFile(
             folder = FileFolders.UPLOAD,
             file = file,
@@ -521,14 +547,6 @@ class FilesManager(
                 "pruneUploadOwnership: failed: ${error.shortDiagnostic()}",
             )
         }
-    }
-
-    private fun createTargetFile(folder: String, displayName: String, mimeType: String?): File {
-        val dir = File(context.filesDir, folder)
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
-        return File(dir, FileUtils.buildUuidFileName(displayName = displayName, mimeType = mimeType))
     }
 
     private fun buildUuidFileName(displayName: String?, mimeType: String?): String =

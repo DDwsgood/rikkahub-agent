@@ -3,6 +3,8 @@ package me.rerere.rikkahub.data.files
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -66,83 +68,130 @@ interface WebFileOwnershipStore {
     suspend fun pruneMissing(filesDir: File) = Unit
 }
 
+/**
+ * Serializes every read/modify/write across all store instances in the process so restore,
+ * prune, claim, release and exact rollback snapshots cannot interleave and lose updates or
+ * resurrect released entries.
+ */
+private val webFileOwnershipMutex = Mutex()
+
 internal class SharedPrefsWebFileOwnershipStore(context: Context) : WebFileOwnershipStore {
     private val prefs: SharedPreferences =
         (context.applicationContext ?: context)
             .getSharedPreferences(WEB_FILE_OWNERSHIP_PREFS, Context.MODE_PRIVATE)
 
     override suspend fun ownerOf(relativePath: String): Uuid? = withContext(Dispatchers.IO) {
-        val raw = runCatching { prefs.getString(relativePath, null) }.getOrNull() ?: return@withContext null
-        runCatching { Uuid.parse(raw) }.getOrNull()
+        webFileOwnershipMutex.withLock {
+            val raw = runCatching { prefs.getString(relativePath, null) }.getOrNull()
+                ?: return@withLock null
+            runCatching { Uuid.parse(raw) }.getOrNull()
+        }
     }
 
     override suspend fun claim(relativePath: String, assistantId: Uuid) {
         withContext(Dispatchers.IO) {
-            val previous = runCatching { prefs.getString(relativePath, null) }.getOrNull()
-            val committed = runCatching {
-                prefs.edit().putString(relativePath, assistantId.toString()).commit()
-            }.getOrDefault(false)
-            if (!committed) {
-                // Android applies commit() changes to the in-memory map before reporting disk
-                // failure; restore the old value so a failed claim cannot leave a phantom owner.
-                restoreSingleValue(relativePath, previous)
-                throw IllegalStateException("Failed to persist Web file ownership for $relativePath")
+            webFileOwnershipMutex.withLock {
+                val previous = runCatching { prefs.getString(relativePath, null) }.getOrNull()
+                val committed = runCatching {
+                    prefs.edit().putString(relativePath, assistantId.toString()).commit()
+                }.getOrDefault(false)
+                if (!committed) {
+                    // Android applies commit() changes to the in-memory map before reporting disk
+                    // failure; restore the old value so a failed claim cannot leave a phantom owner.
+                    restoreSingleValue(relativePath, previous)
+                    throw IllegalStateException("Failed to persist Web file ownership for $relativePath")
+                }
             }
         }
     }
 
     override suspend fun release(relativePath: String) {
         withContext(Dispatchers.IO) {
-            val previous = runCatching { prefs.getString(relativePath, null) }.getOrNull() ?: return@withContext
-            val committed = runCatching {
-                prefs.edit().remove(relativePath).commit()
-            }.getOrDefault(false)
-            if (!committed) {
-                restoreSingleValue(relativePath, previous)
-                throw IllegalStateException("Failed to release Web file ownership for $relativePath")
+            webFileOwnershipMutex.withLock {
+                val previous = runCatching { prefs.getString(relativePath, null) }.getOrNull()
+                    ?: return@withLock
+                val committed = runCatching {
+                    prefs.edit().remove(relativePath).commit()
+                }.getOrDefault(false)
+                if (!committed) {
+                    restoreSingleValue(relativePath, previous)
+                    throw IllegalStateException("Failed to release Web file ownership for $relativePath")
+                }
             }
         }
     }
 
     override suspend fun snapshot(): Map<String, Uuid> = withContext(Dispatchers.IO) {
-        val all = runCatching { prefs.all }.getOrNull().orEmpty()
-        buildMap {
-            for ((rawPath, rawOwner) in all) {
-                if (rawPath == null) continue
-                val canonical = normalizeUploadPathOrNull(rawPath) ?: continue
-                val ownerText = rawOwner as? String ?: continue
-                val owner = runCatching { Uuid.parse(ownerText) }.getOrNull() ?: continue
-                put(canonical, owner)
-            }
+        webFileOwnershipMutex.withLock {
+            snapshotLocked()
         }
     }
 
     override suspend fun restoreFromBackup(entries: Map<String, Uuid>, filesDir: File) {
         withContext(Dispatchers.IO) {
-            val current = snapshot()
-            val merged = LinkedHashMap<String, Uuid>()
-            for ((path, owner) in current) {
-                if (isExistingUploadFile(filesDir, path)) merged[path] = owner
-            }
-            for ((rawPath, owner) in entries) {
-                val canonical = normalizeUploadPathOrNull(rawPath) ?: continue
-                if (isExistingUploadFile(filesDir, canonical)) merged[canonical] = owner
-            }
-            if (merged != current) {
-                replaceAll(merged)
+            webFileOwnershipMutex.withLock {
+                val rawAll = runCatching { prefs.all }.getOrNull().orEmpty()
+                val current = parseOwners(rawAll)
+                val merged = LinkedHashMap<String, Uuid>()
+                for ((path, owner) in current) {
+                    if (isExistingUploadFile(filesDir, path)) merged[path] = owner
+                }
+                for ((rawPath, owner) in entries) {
+                    val canonical = normalizeUploadPathOrNull(rawPath) ?: continue
+                    if (isExistingUploadFile(filesDir, canonical)) merged[canonical] = owner
+                }
+                if (hasInvalidEntries(rawAll) || merged != current) {
+                    replaceAllLocked(merged)
+                }
             }
         }
     }
 
     override suspend fun pruneMissing(filesDir: File) {
         withContext(Dispatchers.IO) {
-            val current = snapshot()
-            val kept = current.filterKeys { isExistingUploadFile(filesDir, it) }
-            if (kept.size != current.size || kept != current) {
-                replaceAll(kept)
+            webFileOwnershipMutex.withLock {
+                val rawAll = runCatching { prefs.all }.getOrNull().orEmpty()
+                val current = parseOwners(rawAll)
+                val kept = current.filterKeys { isExistingUploadFile(filesDir, it) }
+                if (hasInvalidEntries(rawAll) || kept != current) {
+                    replaceAllLocked(kept)
+                }
             }
         }
     }
+
+    /** Exact replacement used when rolling back a failed restore; never resurrects old keys. */
+    internal suspend fun replaceAllExact(entries: Map<String, Uuid>) {
+        val sanitized = buildMap {
+            for ((rawPath, owner) in entries) {
+                normalizeUploadPathOrNull(rawPath)?.let { put(it, owner) }
+            }
+        }
+        withContext(Dispatchers.IO) {
+            webFileOwnershipMutex.withLock {
+                replaceAllLocked(sanitized)
+            }
+        }
+    }
+
+    private fun snapshotLocked(): Map<String, Uuid> =
+        parseOwners(runCatching { prefs.all }.getOrNull().orEmpty())
+
+    private fun parseOwners(all: Map<String, *>): Map<String, Uuid> = buildMap {
+        for ((rawPath, rawOwner) in all) {
+            val canonical = normalizeUploadPathOrNull(rawPath) ?: continue
+            val ownerText = rawOwner as? String ?: continue
+            val owner = runCatching { Uuid.parse(ownerText) }.getOrNull() ?: continue
+            put(canonical, owner)
+        }
+    }
+
+    private fun hasInvalidEntries(all: Map<String, *>): Boolean =
+        all.any { (rawPath, rawOwner) ->
+            normalizeUploadPathOrNull(rawPath) != rawPath ||
+                rawOwner !is String ||
+                runCatching { Uuid.parse(rawOwner) }.getOrNull() == null
+        }
 
     private fun restoreSingleValue(key: String, previous: String?) {
         runCatching {
@@ -152,12 +201,25 @@ internal class SharedPrefsWebFileOwnershipStore(context: Context) : WebFileOwner
         }
     }
 
-    private fun replaceAll(owners: Map<String, Uuid>) {
+    private fun replaceAllLocked(owners: Map<String, Uuid>) {
         val previous = runCatching { prefs.all }.getOrNull().orEmpty()
+        val needsChange = previous.keys.any { it !in owners } ||
+            owners.any { (path, owner) -> previous[path] != owner.toString() }
+        if (!needsChange) return
         val committed = runCatching {
-            val editor = prefs.edit().clear()
+            val editor = prefs.edit()
+            // Remove stale/malformed keys while keeping unchanged entries untouched so the
+            // whole update is one atomic Editor transaction (no clear + full rewrite).
+            for (rawKey in previous.keys) {
+                if (rawKey !in owners) {
+                    editor.remove(rawKey)
+                }
+            }
             owners.entries.sortedBy { it.key }.forEach { (path, owner) ->
-                editor.putString(path, owner.toString())
+                val ownerText = owner.toString()
+                if (previous[path] != ownerText) {
+                    editor.putString(path, ownerText)
+                }
             }
             editor.commit()
         }.getOrDefault(false)
@@ -165,7 +227,6 @@ internal class SharedPrefsWebFileOwnershipStore(context: Context) : WebFileOwner
             runCatching {
                 val restore = prefs.edit().clear()
                 for ((key, value) in previous) {
-                    if (key == null) continue
                     when (value) {
                         is String -> restore.putString(key, value)
                         is Int -> restore.putInt(key, value)
@@ -183,6 +244,33 @@ internal class SharedPrefsWebFileOwnershipStore(context: Context) : WebFileOwner
             throw IllegalStateException("Failed to persist Web file ownership")
         }
     }
+}
+
+/**
+ * Restores the ownership map to the exact pre-restore snapshot. The production store replaces
+ * the map in one locked Editor transaction; other implementations release entries added after
+ * the snapshot and then merge the snapshot owners back on top.
+ */
+internal suspend fun WebFileOwnershipStore.restoreExactSnapshot(
+    entries: Map<String, Uuid>,
+    filesDir: File,
+) {
+    if (this is SharedPrefsWebFileOwnershipStore) {
+        replaceAllExact(entries)
+        return
+    }
+    val target = buildMap {
+        for ((rawPath, owner) in entries) {
+            normalizeUploadPathOrNull(rawPath)?.let { put(it, owner) }
+        }
+    }
+    val current = snapshot()
+    for (path in current.keys) {
+        if (path !in target) {
+            release(path)
+        }
+    }
+    restoreFromBackup(target, filesDir)
 }
 
 private fun isExistingUploadFile(filesDir: File, relativePath: String): Boolean {
@@ -360,20 +448,42 @@ internal fun messageJsonReferencesUploadPath(
     selectedIndex: Int?,
 ): Boolean {
     val canonical = normalizeUploadPathOrNull(relativePath) ?: return false
+    if (selectedIndex != null && selectedIndex < 0) return false
     val parsed = runCatching { Json.parseToJsonElement(messagesJson) }.getOrNull()
     if (parsed != null) {
         if (selectedIndex != null) {
-            val array = parsed as? JsonArray
-            val target = if (array != null) {
-                array.getOrNull(selectedIndex.takeIf { it in array.indices } ?: 0)
-            } else {
-                parsed
-            }
-            return target != null && jsonElementReferencesUploadPath(target, canonical, filesDir)
+            // Malformed/out-of-range selectIndex must fail closed rather than falling back to
+            // branch 0, which may be a different (unselected) message branch.
+            val array = parsed as? JsonArray ?: return false
+            if (selectedIndex !in array.indices) return false
+            return jsonElementReferencesUploadPath(array[selectedIndex], canonical, filesDir)
         }
         return jsonElementReferencesUploadPath(parsed, canonical, filesDir)
     }
     return textReferencesUploadPath(messagesJson, canonical, filesDir)
+}
+
+/**
+ * Conservative delete-protection counterpart of [messageJsonReferencesUploadPath]: true when
+ * any message branch other than the selected [selectedIndex] references the upload. Invalid or
+ * missing selected indexes scan every branch rather than dropping potential references.
+ */
+internal fun messageJsonReferencesUploadPathOutsideSelectedBranch(
+    messagesJson: String,
+    relativePath: String,
+    filesDir: File,
+    selectedIndex: Int?,
+): Boolean {
+    val canonical = normalizeUploadPathOrNull(relativePath) ?: return false
+    val parsed = runCatching { Json.parseToJsonElement(messagesJson) }.getOrNull()
+    if (parsed == null) return textReferencesUploadPath(messagesJson, canonical, filesDir)
+    if (parsed !is JsonArray) {
+        return jsonElementReferencesUploadPath(parsed, canonical, filesDir)
+    }
+    val selected = selectedIndex?.takeIf { it in parsed.indices }
+    return parsed.indices.any { index ->
+        index != selected && jsonElementReferencesUploadPath(parsed[index], canonical, filesDir)
+    }
 }
 
 /**

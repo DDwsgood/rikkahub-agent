@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -16,14 +17,35 @@ class HttpException(
     val statusCode: Int? = null,
     val retryAfterMs: Long? = null,
     cause: Throwable? = null,
+    /** OpenRouter's `error.metadata.limit_source`, e.g. `openrouter_admission_control`. */
+    val limitSource: String? = null,
 ) : RuntimeException(message, cause)
+
+private fun JsonObject.findLimitSource(): String? {
+    val metadata = this["metadata"] as? JsonObject
+    val direct = (metadata?.get("limit_source") as? JsonPrimitive)?.contentOrNull
+    if (direct != null) return direct
+    return values.asSequence()
+        .mapNotNull { child ->
+            when (child) {
+                is JsonObject -> child.findLimitSource()
+                is JsonArray -> child.asSequence()
+                    .mapNotNull { (it as? JsonObject)?.findLimitSource() }
+                    .firstOrNull()
+                else -> null
+            }
+        }
+        .firstOrNull()
+}
 
 fun JsonElement.parseErrorDetail(
     statusCode: Int? = null,
     retryAfterMs: Long? = null,
+    limitSource: String? = null,
 ): HttpException {
     return when (this) {
         is JsonObject -> {
+            val resolvedLimitSource = limitSource ?: findLimitSource()
             // 尝试获取常见的错误字段
             val errorFields = listOf("error", "detail", "message", "description")
 
@@ -32,13 +54,18 @@ fun JsonElement.parseErrorDetail(
 
             if (foundField != null) {
                 // 递归解析找到的字段值
-                this[foundField]!!.parseErrorDetail(statusCode = statusCode, retryAfterMs = retryAfterMs)
+                this[foundField]!!.parseErrorDetail(
+                    statusCode = statusCode,
+                    retryAfterMs = retryAfterMs,
+                    limitSource = resolvedLimitSource,
+                )
             } else {
                 // 如果没有找到任何错误字段，序列化整个对象
                 HttpException(
                     Json.encodeToString(JsonElement.serializer(), this),
                     statusCode = statusCode,
                     retryAfterMs = retryAfterMs,
+                    limitSource = resolvedLimitSource,
                 )
             }
         }
@@ -49,10 +76,15 @@ fun JsonElement.parseErrorDetail(
                     "Unknown error: Empty JSON array",
                     statusCode = statusCode,
                     retryAfterMs = retryAfterMs,
+                    limitSource = limitSource,
                 )
             } else {
                 // 递归解析数组的第一个元素
-                this.first().parseErrorDetail(statusCode = statusCode, retryAfterMs = retryAfterMs)
+                this.first().parseErrorDetail(
+                    statusCode = statusCode,
+                    retryAfterMs = retryAfterMs,
+                    limitSource = limitSource,
+                )
             }
         }
 
@@ -62,6 +94,7 @@ fun JsonElement.parseErrorDetail(
                 this.jsonPrimitive.content,
                 statusCode = statusCode,
                 retryAfterMs = retryAfterMs,
+                limitSource = limitSource,
             )
         }
     }
@@ -101,16 +134,19 @@ fun buildStreamFailureException(
     statusCode: Int?,
     responseBody: String?,
     retryAfterMs: Long? = null,
+    limitSource: String? = null,
 ): Throwable {
     val existingHttp = transportFailure as? HttpException
     val httpStatus = statusCode?.takeIf { it > 0 } ?: existingHttp?.statusCode
     val retryAfter = retryAfterMs ?: existingHttp?.retryAfterMs
+    val effectiveLimitSource = limitSource ?: existingHttp?.limitSource
 
     if (!responseBody.isNullOrBlank()) {
         val parsed = runCatching {
             Json.parseToJsonElement(responseBody).parseErrorDetail(
                 statusCode = httpStatus,
                 retryAfterMs = retryAfter,
+                limitSource = effectiveLimitSource,
             )
         }.getOrNull()
         if (parsed != null) {
@@ -120,6 +156,7 @@ fun buildStreamFailureException(
                     statusCode = parsed.statusCode ?: httpStatus,
                     retryAfterMs = parsed.retryAfterMs ?: retryAfter,
                     cause = transportFailure,
+                    limitSource = parsed.limitSource ?: effectiveLimitSource,
                 )
             } else {
                 parsed
@@ -146,5 +183,6 @@ fun buildStreamFailureException(
         statusCode = httpStatus,
         retryAfterMs = retryAfter,
         cause = transportFailure,
+        limitSource = effectiveLimitSource,
     )
 }

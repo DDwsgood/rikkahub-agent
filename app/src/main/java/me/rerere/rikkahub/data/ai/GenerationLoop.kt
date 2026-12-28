@@ -149,6 +149,45 @@ internal fun retryAfterMsFromFailure(failure: Throwable): Long? =
         .mapNotNull { it.retryAfterMs }
         .firstOrNull()
 
+internal const val OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE = "openrouter_admission_control"
+internal val ADMISSION_RETRY_DELAYS_MS = listOf(5_000L, 15_000L, 30_000L)
+internal const val MAX_ADMISSION_RETRY_AFTER_MS = 60_000L
+internal const val OPENROUTER_ADMISSION_MAX_RETRIES = 3
+
+private fun failureHttpException(failure: Throwable): HttpException? =
+    generateSequence(failure) { it.cause }
+        .take(8)
+        .filterIsInstance<HttpException>()
+        .firstOrNull()
+
+/** OpenRouter could not verify balance before forwarding the request; retry is safe. */
+internal fun isOpenRouterAdmissionTimeout(failure: Throwable): Boolean =
+    failureHttpException(failure)?.let {
+        it.statusCode == 429 && it.limitSource == OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE
+    } == true
+
+/** Other 429 limit sources (rate limit, quota, etc.) are deterministic and fail fast. */
+private fun isNonAdmissionLimitSourceRateLimit(failure: Throwable): Boolean =
+    failureHttpException(failure)?.let {
+        it.statusCode == 429 &&
+            it.limitSource != null &&
+            it.limitSource != OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE
+    } == true
+
+/**
+ * Delay before admission retry [retryNumber] (1-based): honor Retry-After (capped at 60s), else
+ * 5s / 15s / 30s. Returns null for non-admission failures.
+ */
+internal fun admissionRetryDelayMs(failure: Throwable, retryNumber: Int): Long? {
+    if (!isOpenRouterAdmissionTimeout(failure)) return null
+    val retryAfter = failureHttpException(failure)?.retryAfterMs
+        ?.takeIf { it >= 0L }
+        ?.coerceAtMost(MAX_ADMISSION_RETRY_AFTER_MS)
+    return retryAfter ?: ADMISSION_RETRY_DELAYS_MS[
+        (retryNumber - 1).coerceIn(0, ADMISSION_RETRY_DELAYS_MS.lastIndex)
+    ]
+}
+
 /**
  * Remaining server-mandated Retry-After delay after time already spent waiting (rollback,
  * network-recovery wait). [HttpException.retryAfterMs] is relative to when the failed response
@@ -222,6 +261,12 @@ internal fun shouldRetryTaskGenerationFailure(
         .take(8)
         .firstOrNull { it is CancellationException }
     if (cancellation != null) return cancellation is TimeoutCancellationException
+    if (isOpenRouterAdmissionTimeout(failure)) {
+        return retryAttempt < OPENROUTER_ADMISSION_MAX_RETRIES
+    }
+    if (isNonAdmissionLimitSourceRateLimit(failure)) return false
+    if (isNonRetryableClientError(failure)) return false
+    if (isQuotaExhaustedFailure(failure)) return false
     return !isCancellationFailure(failure)
 }
 
@@ -557,7 +602,14 @@ internal suspend fun runTaskRetryableModelStep(
             val deadlineMs = anchor + retryWindowMs
             fun remainingBudgetMs(): Long = deadlineMs - monotonicClockMs()
 
-            val serverRetryAfterMs = retryAfterMsFromFailure(failure)
+            val admissionTimeout = isOpenRouterAdmissionTimeout(failure)
+            val serverRetryAfterMs = retryAfterMsFromFailure(failure)?.let { retryAfter ->
+                if (admissionTimeout) {
+                    retryAfter.coerceAtMost(MAX_ADMISSION_RETRY_AFTER_MS)
+                } else {
+                    retryAfter
+                }
+            }
             val initialNowMs = monotonicClockMs()
             val initialRemainingWindowMs = deadlineMs - initialNowMs
             if (initialRemainingWindowMs <= 0L) throw failure
@@ -590,7 +642,20 @@ internal suspend fun runTaskRetryableModelStep(
                 maxRetries = maxRetries,
                 windowMs = retryWindowMs,
             ) ?: throw failure
-            val retryDelayMs = maxOf(baseRetryDelayMs, retryAfterRemainingMs ?: 0L)
+            val admissionFallbackMs = if (admissionTimeout) {
+                ADMISSION_RETRY_DELAYS_MS[
+                    (taskRetryAttempt - 1).coerceIn(0, ADMISSION_RETRY_DELAYS_MS.lastIndex)
+                ]
+            } else {
+                0L
+            }
+            val retryDelayMs = when {
+                retryAfterRemainingMs != null ->
+                    if (admissionTimeout) retryAfterRemainingMs
+                    else maxOf(baseRetryDelayMs, retryAfterRemainingMs)
+                admissionTimeout -> maxOf(baseRetryDelayMs, admissionFallbackMs)
+                else -> baseRetryDelayMs
+            }
             // The sleep must leave time for the next attempt inside the window. If it cannot,
             // propagate the original failure rather than sleeping past the budget and later
             // replacing it with a generic "retry window exhausted" error.
@@ -644,6 +709,12 @@ internal fun shouldRetryGenerationStreamFailure(
     if (isQuotaExhaustedFailure(failure)) {
         return false
     }
+    if (isOpenRouterAdmissionTimeout(failure)) {
+        return retryAttempt < OPENROUTER_ADMISSION_MAX_RETRIES
+    }
+    if (isNonAdmissionLimitSourceRateLimit(failure)) {
+        return false
+    }
     // Retry provider, parsing, and local processing failures alike. Cancellation is kept
     // out of the retry loop so stop-generation and parent-scope cancellation propagate.
     return !isCancellationFailure(failure)
@@ -672,6 +743,10 @@ internal fun shouldRetryInteractiveGenerationFailure(
     if (chain.any { it is ResponseStreamErrorException } || isContextLimitFailure(failure)) return false
     if (isNonRetryableClientError(failure)) return false
     if (isQuotaExhaustedFailure(failure)) return false
+    if (isOpenRouterAdmissionTimeout(failure)) {
+        return retryAttempt < OPENROUTER_ADMISSION_MAX_RETRIES
+    }
+    if (isNonAdmissionLimitSourceRateLimit(failure)) return false
     return isRetryableInteractiveTransportFailure(failure, chain)
 }
 
@@ -794,9 +869,13 @@ private fun isContextLimitFailure(failure: Throwable): Boolean =
                 "maximum context window" in text
         }
 
-private fun generationStreamRetryDelayMs(retryAttempt: Long): Long =
-    ((retryAttempt + 1) * GENERATION_STREAM_RETRY_INITIAL_DELAY_MS)
+private fun generationStreamRetryDelayMs(retryAttempt: Long, failure: Throwable? = null): Long {
+    if (failure != null) {
+        admissionRetryDelayMs(failure, (retryAttempt + 1).toInt())?.let { return it }
+    }
+    return ((retryAttempt + 1) * GENERATION_STREAM_RETRY_INITIAL_DELAY_MS)
         .coerceAtMost(GENERATION_STREAM_RETRY_MAX_DELAY_MS)
+}
 
 private fun retryFailureReason(failure: Throwable): String =
     generateSequence(failure) { it.cause }
@@ -876,7 +955,7 @@ private suspend fun <T> retryGenerationTransportRequest(
                 )) {
                 throw failure
             }
-            val delayMs = generationStreamRetryDelayMs(retryAttempt)
+            val delayMs = generationStreamRetryDelayMs(retryAttempt, failure)
             Log.w(
                 TAG,
                 "buffered stream generation: retrying after failure " +
@@ -2471,7 +2550,7 @@ class GenerationLoop(
                         streamChunkHandler = StreamChunkHandler(model)
                         messages = streamAttemptBaseline
                         onMerged(messages)
-                        val delayMs = generationStreamRetryDelayMs(retryAttempt)
+                        val delayMs = generationStreamRetryDelayMs(retryAttempt, cause)
                         processingStatus.value = retryStatusText(
                             context = context,
                             retryNumber = retryAttempt + 1,

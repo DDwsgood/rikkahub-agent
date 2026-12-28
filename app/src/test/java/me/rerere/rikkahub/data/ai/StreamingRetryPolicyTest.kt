@@ -536,6 +536,175 @@ class StreamingRetryPolicyTest {
     }
 
     @Test
+    fun `openrouter admission 429 classification and delays`() {
+        val admission = HttpException(
+            "busy",
+            statusCode = 429,
+            retryAfterMs = 12_000L,
+            limitSource = "openrouter_admission_control",
+        )
+        assertTrue(isOpenRouterAdmissionTimeout(admission))
+        assertTrue(isOpenRouterAdmissionTimeout(IOException("wrapped", admission)))
+        assertFalse(isOpenRouterAdmissionTimeout(HttpException("rate", statusCode = 429)))
+        assertFalse(
+            isOpenRouterAdmissionTimeout(
+                HttpException("rate", statusCode = 429, limitSource = "openrouter_rate_limit"),
+            )
+        )
+        assertEquals(12_000L, admissionRetryDelayMs(admission, 1))
+        assertEquals(
+            60_000L,
+            admissionRetryDelayMs(
+                HttpException(
+                    "busy",
+                    statusCode = 429,
+                    retryAfterMs = 600_000L,
+                    limitSource = "openrouter_admission_control",
+                ),
+                1,
+            ),
+        )
+        val noRetryAfter = HttpException(
+            "busy",
+            statusCode = 429,
+            limitSource = "openrouter_admission_control",
+        )
+        assertEquals(
+            listOf(5_000L, 15_000L, 30_000L, 30_000L),
+            (1..4).map { admissionRetryDelayMs(noRetryAfter, it) },
+        )
+        assertEquals(null, admissionRetryDelayMs(HttpException("plain", statusCode = 429), 1))
+    }
+
+    @Test
+    fun `interactive admission retries use 5 15 30 seconds and preserve final failure`() = runBlocking {
+        val baseline = listOf(UIMessage.user("go"))
+        val failure = HttpException(
+            "could not verify available credits",
+            statusCode = 429,
+            limitSource = "openrouter_admission_control",
+        )
+        var nowMs = 0L
+        var attempts = 0
+        val scheduledDelays = mutableListOf<Long>()
+        val sleeps = mutableListOf<Long>()
+        val thrown = runCatching {
+            runTaskRetryableModelStep(
+                initialMessages = baseline,
+                isTaskSession = false,
+                drainSteer = { emptyList() },
+                onSteerInjected = {},
+                onRollback = { _, _ -> },
+                onRetryScheduled = { _, delayMs, _ -> scheduledDelays += delayMs },
+                onRecovered = {},
+                monotonicClockMs = { nowMs },
+                sleepMs = {
+                    sleeps += it
+                    nowMs += it
+                },
+                attemptExecution = { _, _ ->
+                    attempts++
+                    throw failure
+                },
+                currentAttemptMessages = { baseline },
+                maxRetries = 12,
+                retryWindowMs = 60_000L,
+            )
+        }.exceptionOrNull()
+
+        assertSame(failure, thrown)
+        assertEquals(4, attempts)
+        assertEquals(listOf(5_000L, 15_000L, 30_000L), scheduledDelays)
+        assertEquals(scheduledDelays, sleeps)
+    }
+
+    @Test
+    fun `interactive admission retry honors capped retry after and can succeed`() = runBlocking {
+        val baseline = listOf(UIMessage.user("go"))
+        val failure = HttpException(
+            "busy",
+            statusCode = 429,
+            retryAfterMs = 90_000L,
+            limitSource = "openrouter_admission_control",
+        )
+        var nowMs = 0L
+        var attempts = 0
+        val scheduledDelays = mutableListOf<Long>()
+        val result = runTaskRetryableModelStep(
+            initialMessages = baseline,
+            isTaskSession = false,
+            drainSteer = { emptyList() },
+            onSteerInjected = {},
+            onRollback = { _, _ -> },
+            onRetryScheduled = { _, delayMs, _ -> scheduledDelays += delayMs },
+            onRecovered = {},
+            monotonicClockMs = { nowMs },
+            sleepMs = {
+                nowMs += it
+            },
+            attemptExecution = { _, _ ->
+                attempts++
+                if (attempts == 1) throw failure
+                assertEquals(60_000L, nowMs)
+                baseline
+            },
+            currentAttemptMessages = { baseline },
+            maxRetries = 12,
+            retryWindowMs = 120_000L,
+        )
+
+        assertEquals(baseline, result)
+        assertEquals(2, attempts)
+        assertEquals(listOf(60_000L), scheduledDelays)
+    }
+
+    @Test
+    fun `known non admission 429 limit source fails fast while plain 429 remains compatible`() {
+        val knownLimit = HttpException(
+            "rate limited",
+            statusCode = 429,
+            limitSource = "openrouter_rate_limit",
+        )
+        assertFalse(shouldRetryInteractiveGenerationFailure(knownLimit, 0))
+        assertFalse(
+            shouldRetryGenerationStreamFailure(knownLimit, 0, maxRetries = 5, receivedMeaningfulOutput = false),
+        )
+        assertFalse(shouldRetryTaskGenerationFailure(knownLimit, 0))
+
+        val plainRateLimit = HttpException("rate limited", statusCode = 429)
+        assertTrue(shouldRetryInteractiveGenerationFailure(plainRateLimit, 0))
+        assertTrue(
+            shouldRetryGenerationStreamFailure(plainRateLimit, 0, maxRetries = 5, receivedMeaningfulOutput = false),
+        )
+        assertTrue(shouldRetryTaskGenerationFailure(plainRateLimit, 0))
+        assertFalse(
+            shouldRetryTaskGenerationFailure(
+                HttpException("RESOURCE_EXHAUSTED: quota", statusCode = 429),
+                0,
+            ),
+        )
+    }
+
+    @Test
+    fun `admission 429 retries are capped at three attempts in all paths`() {
+        val admission = HttpException(
+            "busy",
+            statusCode = 429,
+            limitSource = "openrouter_admission_control",
+        )
+        for (retryAttempt in 0..2) {
+            assertTrue(shouldRetryInteractiveGenerationFailure(admission, retryAttempt))
+            assertTrue(
+                shouldRetryGenerationStreamFailure(admission, retryAttempt.toLong(), 5, false),
+            )
+            assertTrue(shouldRetryTaskGenerationFailure(admission, retryAttempt))
+        }
+        assertFalse(shouldRetryInteractiveGenerationFailure(admission, 3))
+        assertFalse(shouldRetryGenerationStreamFailure(admission, 3L, 5, false))
+        assertFalse(shouldRetryTaskGenerationFailure(admission, 3))
+    }
+
+    @Test
     fun `retryAfterMsFromFailure finds HttpException through cause chain`() {
         val http = HttpException("rate limited", statusCode = 429, retryAfterMs = 1_500L)
         assertEquals(1_500L, retryAfterMsFromFailure(RuntimeException("wrap", http)))

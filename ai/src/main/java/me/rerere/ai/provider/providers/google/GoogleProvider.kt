@@ -231,9 +231,14 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .build()
         )
 
-        val response = client.newCall(request).await()
         if (!response.isSuccessful) {
-            throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
+            val body = runCatching { response.body.string() }.getOrNull()
+            throw buildStreamFailureException(
+                transportFailure = null,
+                statusCode = response.code,
+                responseBody = body,
+                retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
+            )
         }
 
         val bodyStr = response.body.string()
@@ -1093,7 +1098,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
             val response = client.newCall(request).await()
             if (!response.isSuccessful) {
-                error("Failed to generate image: ${response.code} ${response.body.string()}")
+                val body = runCatching { response.body.string() }.getOrNull()
+                throw buildStreamFailureException(
+                    transportFailure = null,
+                    statusCode = response.code,
+                    responseBody = body,
+                    retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
+                )
             }
 
             val bodyStr = response.body.string()

@@ -83,6 +83,22 @@ class ChatCompletionsStreamingTest {
     }
 
     @Test
+    fun `openrouter admission 429 preserves limit source`() {
+        val failure = collectFailure(
+            okHttpClientReturning(
+                code = 429,
+                body = """{"error":{"message":"Retry shortly.","metadata":{"limit_source":"openrouter_admission_control"}}}""",
+                headers = mapOf("Retry-After" to "7"),
+            )
+        )
+        assertTrue("expected HttpException, got $failure", failure is HttpException)
+        failure as HttpException
+        assertEquals(429, failure.statusCode)
+        assertEquals("openrouter_admission_control", failure.limitSource)
+        assertEquals(7_000L, failure.retryAfterMs)
+    }
+
+    @Test
     fun `connection failure propagates non null exception`() {
         val failure = collectFailure(okHttpClientThrowing(IOException("connection reset")))
         assertTrue("expected IOException, got $failure", failure is IOException)

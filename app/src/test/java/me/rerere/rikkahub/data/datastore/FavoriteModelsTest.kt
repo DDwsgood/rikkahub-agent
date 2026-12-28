@@ -97,6 +97,64 @@ class FavoriteModelsTest {
     }
 
     @Test
+    fun `reorder moves visible favorite by id while preserving invisible slots and deduplicating`() {
+        val chatA = Uuid.parse("11111111-1111-1111-1111-111111111111")
+        val imageB = Uuid.parse("22222222-2222-2222-2222-222222222222")
+        val chatC = Uuid.parse("33333333-3333-3333-3333-333333333333")
+        val chatD = Uuid.parse("44444444-4444-4444-4444-444444444444")
+        val missing = Uuid.parse("99999999-9999-9999-9999-999999999999")
+
+        assertEquals(
+            listOf(chatC, imageB, chatA),
+            reorderFavoriteModels(
+                favoriteModels = listOf(chatA, imageB, chatC),
+                visibleIds = listOf(chatA, chatC),
+                fromId = chatA,
+                toId = chatC,
+            ),
+        )
+        assertEquals(
+            listOf(chatC, imageB, chatA),
+            reorderFavoriteModels(
+                favoriteModels = listOf(chatA, imageB, chatC),
+                visibleIds = listOf(chatA, chatC),
+                fromId = chatC,
+                toId = chatA,
+            ),
+        )
+        // Duplicate defenses: duplicates collapse, invisible entries stay at their original slots.
+        assertEquals(
+            listOf(chatD, imageB, chatA, missing),
+            reorderFavoriteModels(
+                favoriteModels = listOf(chatA, imageB, chatA, chatD, missing),
+                visibleIds = listOf(chatA, chatD),
+                fromId = chatA,
+                toId = chatD,
+            ),
+        )
+        // Stale drag after a concurrent removal is a no-op on normalized data.
+        assertEquals(
+            listOf(chatD, imageB),
+            reorderFavoriteModels(
+                favoriteModels = listOf(chatD, imageB),
+                visibleIds = listOf(chatA, chatD),
+                fromId = chatA,
+                toId = chatD,
+            ),
+        )
+        // Unknown target keeps the normalized list without moving anything.
+        assertEquals(
+            listOf(chatA, imageB, chatC),
+            reorderFavoriteModels(
+                favoriteModels = listOf(chatA, imageB, chatC),
+                visibleIds = listOf(chatA, chatC),
+                fromId = chatA,
+                toId = missing,
+            ),
+        )
+    }
+
+    @Test
     fun `rapid toggle transactions consult latest settings and stay deduplicated`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {

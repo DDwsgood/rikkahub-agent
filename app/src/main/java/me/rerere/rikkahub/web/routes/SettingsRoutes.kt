@@ -24,6 +24,7 @@ import me.rerere.rikkahub.web.dto.UpdateAssistantMcpServersRequest
 import me.rerere.rikkahub.web.dto.UpdateAssistantInjectionsRequest
 import me.rerere.rikkahub.web.dto.UpdateBuiltInToolRequest
 import me.rerere.rikkahub.web.dto.UpdateFavoriteModelsRequest
+import me.rerere.rikkahub.web.dto.UpdateFavoriteModelsResponse
 import me.rerere.rikkahub.web.dto.UpdateSearchEnabledRequest
 import me.rerere.rikkahub.web.dto.UpdateSearchServiceRequest
 import java.util.Locale
@@ -222,7 +223,12 @@ fun Route.settingsRoutes(
                     favoriteModels = resolveFavoriteModelIds(favoriteModelIds, settings),
                 )
             }
-            call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+            call.respond(
+                HttpStatusCode.OK,
+                UpdateFavoriteModelsResponse(
+                    favoriteModels = favoriteModelIds.map { it.toString() },
+                ),
+            )
         }
     }
 }

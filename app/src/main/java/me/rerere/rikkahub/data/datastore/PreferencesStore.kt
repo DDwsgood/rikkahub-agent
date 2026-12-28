@@ -163,6 +163,33 @@ internal fun Settings.toggleFavoriteModel(modelId: Uuid): Settings = copy(
 )
 
 /**
+ * Reorders the visible subset [visibleIds] inside the full [favoriteModels] list by moving
+ * [fromId] to [toId]'s position. Non-visible favorites (other picker model types, or removed
+ * models still awaiting normalization) keep their original slots, and duplicates are removed
+ * preserving first-seen order. IDs avoid stale UI indices moving the wrong model after a
+ * concurrent settings update.
+ */
+internal fun reorderFavoriteModels(
+    favoriteModels: List<Uuid>,
+    visibleIds: Collection<Uuid>,
+    fromId: Uuid,
+    toId: Uuid,
+): List<Uuid> {
+    val normalized = favoriteModels.distinct()
+    if (fromId == toId) return normalized
+    val visibleSet = visibleIds.toSet()
+    val visible = normalized.filter { it in visibleSet }
+    val fromIndex = visible.indexOf(fromId)
+    val toIndex = visible.indexOf(toId)
+    if (fromIndex < 0 || toIndex < 0) return normalized
+    val reorderedVisible = visible.toMutableList().apply {
+        add(toIndex, removeAt(fromIndex))
+    }
+    val iterator = reorderedVisible.iterator()
+    return normalized.map { id -> if (id in visibleSet) iterator.next() else id }
+}
+
+/**
  * `models` transform for the GeminiOAuth normalization branch below: de-duplicate by id, then
  * drop any entry whose modelId is in [DENIED_MODEL_IDS].
  *

@@ -5,6 +5,11 @@ import { useTranslation } from "react-i18next";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { getModelDisplayName } from "~/lib/display";
+import {
+  applyFavoriteModelIds,
+  normalizeFavoriteModelIds,
+  toggleFavoriteModelId,
+} from "~/lib/favorites";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import type { ProviderModel } from "~/types";
@@ -18,6 +23,7 @@ import {
 } from "~/components/ui/popover";
 import { Input } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
+import { useSettingsStore } from "~/stores";
 
 export interface ModelListProps {
   disabled?: boolean;
@@ -120,6 +126,7 @@ function ModelOptionRow({
 export function ModelList({ disabled = false, className, onChanged }: ModelListProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant } = useCurrentAssistant();
+  const setSettings = useSettingsStore((state) => state.setSettings);
 
   const [open, setOpen] = React.useState(false);
   const [searchKeywords, setSearchKeywords] = React.useState("");
@@ -129,7 +136,7 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
 
   const currentModelId = currentAssistant?.chatModelId ?? settings?.chatModelId ?? null;
   const favoriteModelIds = React.useMemo(
-    () => Array.from(new Set(settings?.favoriteModels ?? [])),
+    () => normalizeFavoriteModelIds(settings?.favoriteModels),
     [settings?.favoriteModels],
   );
   const favoriteModelIdSet = React.useMemo(() => new Set(favoriteModelIds), [favoriteModelIds]);
@@ -282,18 +289,26 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
         return;
       }
 
-      const isFavorite = favoriteModelIds.includes(model.id);
-      const newFavoriteModels = isFavorite
-        ? favoriteModelIds.filter((id) => id !== model.id)
-        : Array.from(new Set([...favoriteModelIds, model.id]));
+      const newFavoriteModels = toggleFavoriteModelId(favoriteModelIds, model.id);
 
       setUpdatingModelId(model.id);
       setError(null);
 
       try {
-        await api.post<{ status: string }>("settings/favorite-models", {
-          modelIds: newFavoriteModels,
-        });
+        const response = await api.post<{ status: string; favoriteModels?: string[] }>(
+          "settings/favorite-models",
+          {
+            modelIds: newFavoriteModels,
+          },
+        );
+        // Apply the server-acknowledged list (or the optimistic result for older servers)
+        // immediately so the next toggle never builds on a stale pre-SSE snapshot.
+        const latestSettings = useSettingsStore.getState().settings;
+        if (latestSettings) {
+          setSettings(
+            applyFavoriteModelIds(latestSettings, response.favoriteModels ?? newFavoriteModels),
+          );
+        }
       } catch (changeError) {
         const message =
           changeError instanceof Error
@@ -304,7 +319,7 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
         setUpdatingModelId(null);
       }
     },
-    [disabled, favoriteModelIds, settings, t],
+    [disabled, favoriteModelIds, setSettings, settings, t],
   );
 
   return (

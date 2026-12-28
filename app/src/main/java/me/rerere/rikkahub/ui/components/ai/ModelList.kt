@@ -81,6 +81,7 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.reorderFavoriteModels
 import me.rerere.rikkahub.data.datastore.toggleFavoriteModel
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
@@ -424,14 +425,22 @@ private fun ColumnScope.ModelList(
         if (fromIndex >= 0 && toIndex >= 0 &&
             fromIndex < favoriteModels.size && toIndex < favoriteModels.size
         ) {
+            val fromId = favoriteModels[fromIndex].first.id
+            val toId = favoriteModels[toIndex].first.id
+            val visibleIds = favoriteModels.map { it.first.id }
             coroutineScope.launch {
                 settingsStore.update { oldSettings ->
-                    val updated = oldSettings.favoriteModels.toMutableList()
-                    if (fromIndex !in updated.indices || toIndex !in updated.indices) {
-                        return@update oldSettings
+                    val reordered = reorderFavoriteModels(
+                        favoriteModels = oldSettings.favoriteModels,
+                        visibleIds = visibleIds,
+                        fromId = fromId,
+                        toId = toId,
+                    )
+                    if (reordered == oldSettings.favoriteModels) {
+                        oldSettings
+                    } else {
+                        oldSettings.copy(favoriteModels = reordered)
                     }
-                    updated.add(toIndex, updated.removeAt(fromIndex))
-                    oldSettings.copy(favoriteModels = updated.distinct())
                 }
             }
         }

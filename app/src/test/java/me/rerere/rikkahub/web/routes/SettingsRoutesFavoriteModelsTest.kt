@@ -3,10 +3,13 @@ package me.rerere.rikkahub.web.routes
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.ConflictException
+import me.rerere.rikkahub.web.dto.UpdateFavoriteModelsResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
 
@@ -47,5 +50,14 @@ class SettingsRoutesFavoriteModelsTest {
         assertThrows(ConflictException::class.java) {
             resolveFavoriteModelIds(listOf(m1.id), Settings.dummy())
         }
+    }
+
+    @Test
+    fun `favorite response returns the canonical saved list`() {
+        val encoded = JsonInstant.encodeToString(
+            UpdateFavoriteModelsResponse(favoriteModels = listOf(m1.id.toString(), m2.id.toString())),
+        )
+        assertTrue(encoded.contains("\"status\":\"ok\""))
+        assertTrue(encoded.contains("\"favoriteModels\":[\"${m1.id}\",\"${m2.id}\"]"))
     }
 }

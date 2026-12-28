@@ -147,6 +147,12 @@ data class UpdateFavoriteModelsRequest(
 )
 
 @Serializable
+data class UpdateFavoriteModelsResponse(
+    val status: String = "ok",
+    val favoriteModels: List<String>,
+)
+
+@Serializable
 data class WebAuthTokenRequest(
     val password: String,
 )

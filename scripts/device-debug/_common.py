@@ -325,6 +325,7 @@ def _parse_env_value(raw: str) -> str:
                 elif ch == "\\":
                     chars.append("\\")
                 else:
+                    chars.append("\\")
                     chars.append(ch)
                 escaped = False
             elif quote_char == '"' and ch == "\\":

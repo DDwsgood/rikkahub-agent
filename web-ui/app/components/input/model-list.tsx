@@ -6,7 +6,8 @@ import { useTranslation } from "react-i18next";
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { getModelDisplayName } from "~/lib/display";
 import {
-  applyFavoriteModelIds,
+  FavoriteRequestGuard,
+  mergeFavoriteResponse,
   normalizeFavoriteModelIds,
   toggleFavoriteModelId,
 } from "~/lib/favorites";
@@ -133,6 +134,7 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
   const [selectedProviderId, setSelectedProviderId] = React.useState<string | null>(null);
   const [updatingModelId, setUpdatingModelId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const favoriteRequestGuardRef = React.useRef<FavoriteRequestGuard | null>(null);
 
   const currentModelId = currentAssistant?.chatModelId ?? settings?.chatModelId ?? null;
   const favoriteModelIds = React.useMemo(
@@ -290,6 +292,11 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
       }
 
       const newFavoriteModels = toggleFavoriteModelId(favoriteModelIds, model.id);
+      if (!favoriteRequestGuardRef.current) {
+        favoriteRequestGuardRef.current = new FavoriteRequestGuard();
+      }
+      const guard = favoriteRequestGuardRef.current;
+      const requestId = guard.begin();
 
       setUpdatingModelId(model.id);
       setError(null);
@@ -301,22 +308,36 @@ export function ModelList({ disabled = false, className, onChanged }: ModelListP
             modelIds: newFavoriteModels,
           },
         );
+        if (!guard.isLatest(requestId)) {
+          // A newer favorite request started; ignore this stale response.
+          return;
+        }
         // Apply the server-acknowledged list (or the optimistic result for older servers)
-        // immediately so the next toggle never builds on a stale pre-SSE snapshot.
+        // immediately so the next toggle never builds on a stale pre-SSE snapshot; preserve
+        // unrelated fields from the latest store snapshot.
         const latestSettings = useSettingsStore.getState().settings;
         if (latestSettings) {
           setSettings(
-            applyFavoriteModelIds(latestSettings, response.favoriteModels ?? newFavoriteModels),
+            mergeFavoriteResponse(
+              latestSettings,
+              response.favoriteModels,
+              newFavoriteModels,
+            ),
           );
         }
       } catch (changeError) {
+        if (!guard.isLatest(requestId)) {
+          return;
+        }
         const message =
           changeError instanceof Error
             ? changeError.message
             : t("model_list.update_favorites_failed");
         setError(message);
       } finally {
-        setUpdatingModelId(null);
+        if (guard.isLatest(requestId)) {
+          setUpdatingModelId(null);
+        }
       }
     },
     [disabled, favoriteModelIds, setSettings, settings, t],

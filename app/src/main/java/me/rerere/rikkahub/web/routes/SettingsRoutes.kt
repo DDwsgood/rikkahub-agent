@@ -209,28 +209,36 @@ fun Route.settingsRoutes(
         post("/favorite-models") {
             val request = call.receive<UpdateFavoriteModelsRequest>()
             val requestedFavoriteIds = request.modelIds.map { it.toUuid("modelId") }
-            val loadedSettings = settingsStore.awaitLoadedSettings()
-            if (loadedSettings.init) {
-                throw ConflictException("Settings are not loaded yet")
-            }
-            val favoriteModelIds = resolveFavoriteModelIds(requestedFavoriteIds, loadedSettings)
-
-            settingsStore.update { settings ->
-                if (settings.init) {
-                    throw ConflictException("Settings are not loaded yet")
-                }
-                settings.copy(
-                    favoriteModels = resolveFavoriteModelIds(favoriteModelIds, settings),
-                )
-            }
-            call.respond(
-                HttpStatusCode.OK,
-                UpdateFavoriteModelsResponse(
-                    favoriteModels = favoriteModelIds.map { it.toString() },
-                ),
-            )
+            call.respond(HttpStatusCode.OK, updateWebFavoriteModels(settingsStore, requestedFavoriteIds))
         }
     }
+}
+
+/**
+ * Persists a Web favorite-models update and returns the canonical list actually written by the
+ * transaction. Validation happens both against the awaited loaded snapshot (fail-closed before
+ * touching disk) and again inside the serialized transaction against the latest disk state.
+ */
+internal suspend fun updateWebFavoriteModels(
+    settingsStore: SettingsStore,
+    requestedFavoriteIds: List<Uuid>,
+): UpdateFavoriteModelsResponse {
+    val loadedSettings = settingsStore.awaitLoadedSettings()
+    if (loadedSettings.init) {
+        throw ConflictException("Settings are not loaded yet")
+    }
+    resolveFavoriteModelIds(requestedFavoriteIds, loadedSettings)
+    val persisted = settingsStore.updateAndGet { settings ->
+        if (settings.init) {
+            throw ConflictException("Settings are not loaded yet")
+        }
+        settings.copy(
+            favoriteModels = resolveFavoriteModelIds(requestedFavoriteIds, settings),
+        )
+    } ?: throw ConflictException("Settings are not loaded yet")
+    return UpdateFavoriteModelsResponse(
+        favoriteModels = persisted.favoriteModels.map { it.toString() },
+    )
 }
 
 /**

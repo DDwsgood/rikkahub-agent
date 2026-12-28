@@ -1474,6 +1474,30 @@ class SettingsStore internal constructor(
         }
     }
 
+    /**
+     * Transactional update that also returns the normalized settings actually persisted by this
+     * write (or null when the transform refuses to write dummy settings). Callers that need a
+     * canonical post-write snapshot under concurrency (e.g. Web favorite-models response) should
+     * use this instead of the pre-update snapshot.
+     */
+    suspend fun updateAndGet(fn: (Settings) -> Settings): Settings? {
+        return transformLock.withLock {
+            AppStartupGate.awaitReady()
+            var wrote = false
+            val finalPreferences = dataStore!!.edit { preferences ->
+                val base = decodeNormalizedSettings(preferences)
+                val updated = fn(base)
+                if (updated.init) {
+                    Log.w(TAG, "Cannot update dummy settings via transform")
+                    return@edit
+                }
+                writeAllSettings(preferences, updated)
+                wrote = true
+            }
+            if (wrote) decodeNormalizedSettings(finalPreferences) else null
+        }
+    }
+
     suspend fun updateAssistant(assistantId: Uuid) {
         transformLock.withLock {
             AppStartupGate.awaitReady()

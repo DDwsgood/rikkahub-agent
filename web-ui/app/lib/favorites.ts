@@ -21,3 +21,30 @@ export function applyFavoriteModelIds<T extends { favoriteModels: string[] }>(
 ): T {
   return { ...settings, favoriteModels: normalizeFavoriteModelIds(ids) } as T;
 }
+
+/**
+ * Sequence guard for favorite toggle requests. Only the response of the most recently started
+ * request may update the settings store, so an out-of-order older response cannot overwrite a
+ * newer toggle result.
+ */
+export class FavoriteRequestGuard {
+  private latestRequestId = 0;
+
+  begin(): number {
+    this.latestRequestId += 1;
+    return this.latestRequestId;
+  }
+
+  isLatest(requestId: number): boolean {
+    return requestId === this.latestRequestId;
+  }
+}
+
+/** Merge a server-acknowledged list (or optimistic fallback) while preserving other settings. */
+export function mergeFavoriteResponse<T extends { favoriteModels: string[] }>(
+  settings: T,
+  responseFavoriteModels: readonly string[] | null | undefined,
+  fallbackFavoriteModels: readonly string[] | null | undefined,
+): T {
+  return applyFavoriteModelIds(settings, responseFavoriteModels ?? fallbackFavoriteModels);
+}

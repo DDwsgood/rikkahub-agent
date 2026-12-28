@@ -1133,12 +1133,28 @@ class CronJobWorker(
         ledgerId: String? = null,
     ): Triple<String, String?, Uuid?> {
         val prompt = job.prompt ?: return Triple("failed", "missing_prompt_for_llm_mode", null)
-        val loadedSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
+        val loadedSettings = try {
+            settingsStore.awaitLoadedSettings()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            Log.w(TAG, "runLlm: settings unavailable for ${job.id}", t)
+            null
+        }?.takeIf { !it.init }
+        val isMemoryCuration = job.id == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
+        if (loadedSettings == null) {
+            // Fail closed BEFORE creating any Conversation/TaskSession: scheduling must never
+            // run against dummy/default or corrupted settings.
+            return if (isMemoryCuration) {
+                Triple("skipped", "无法确认记忆授权状态，已跳过后台定期记忆整理", null)
+            } else {
+                Triple("failed", "settings_unavailable", null)
+            }
+        }
         val assistantUuid = resolveScheduledJobAssistantId(job, loadedSettings)
             ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", null)
-        val jobAssistant = loadedSettings?.let { resolveScheduledJobAssistant(job, it) }
-        val isMemoryCuration = job.id == me.rerere.rikkahub.data.bot.SYSTEM_MEMORY_CURATION_JOB_ID
-        if (isMemoryCuration && (loadedSettings == null || jobAssistant == null || !jobAssistant.enableMemory)) {
+        val jobAssistant = resolveScheduledJobAssistant(job, loadedSettings)
+        if (isMemoryCuration && (jobAssistant == null || !jobAssistant.enableMemory)) {
             // Fail closed BEFORE creating any Conversation or TaskSession when memory is disabled
             // or assistant authorization cannot be confirmed.
             val reason = if (jobAssistant != null && !jobAssistant.enableMemory) {
@@ -1160,7 +1176,7 @@ class CronJobWorker(
         // scheduled LLM runs (legacy per-assistant localTools are retired UI and must not
         // silently strip user-enabled high-risk packs from migrated jobs).
         val conservativePacks = when {
-            loadedSettings == null || jobAssistant == null || isMemoryCuration -> emptySet()
+            jobAssistant == null || isMemoryCuration -> emptySet()
             loadedSettings.botModeMigrated -> loadedSettings.enabledCapabilityPacks
             else -> CapabilityPackCatalog.migrateLegacyLocalTools(jobAssistant.localTools) intersect loadedSettings.enabledCapabilityPacks
         }
@@ -1170,9 +1186,7 @@ class CronJobWorker(
             conversationId = conv.id,
             jobName = job.name,
             ledgerId = ledgerId,
-            resolvedModelId = loadedSettings?.let {
-                CapabilityPackCatalog.resolveModelId(it, ModelTier.BALANCED)
-            },
+            resolvedModelId = CapabilityPackCatalog.resolveModelId(loadedSettings, ModelTier.BALANCED),
             grantedPacks = conservativePacks,
             nowMs = now,
         )
@@ -1190,7 +1204,7 @@ class CronJobWorker(
         var activeTurnJob: Job? = null
         taskSessionEngine.registerExternalSession(
             runningSession,
-            globalEnabledPacks = loadedSettings?.enabledCapabilityPacks ?: emptySet(),
+            globalEnabledPacks = loadedSettings.enabledCapabilityPacks,
         )
         TaskExecutionRegistry.registerTaskLimits(conv.id, runningSession.maxTrips) { _, _, _ -> }
         ActiveCronRunRegistry.register(
@@ -1420,8 +1434,11 @@ class CronJobWorker(
         sourceTaskId: Uuid? = null,
         telegramChatId: Long? = null,
     ) {
-        val settings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
-        val proactiveOnly = settings?.cronProactiveBriefingOnly ?: true
+        val settings = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrNull()
+            ?.takeIf { !it.init }
+            ?: return
+        val proactiveOnly = settings.cronProactiveBriefingOnly
         if (!shouldPostCronBriefingToMainBot(proactiveOnly, outcome, summary)) return
 
         runCatching {
@@ -1432,7 +1449,7 @@ class CronJobWorker(
                         assistantId = me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID,
                         newConversation = false,
                     ).copy(
-                        title = settings?.botName?.trim()?.ifBlank { null } ?: "Rikka Bot",
+                        title = settings.botName.trim().ifBlank { "Rikka Bot" },
                         isPinned = true,
                     ),
                     updateSearchIndex = false,
@@ -1462,7 +1479,14 @@ class CronJobWorker(
         val parsed = DirectModeActionRunner.parse(actionsJson).getOrElse {
             return Triple("failed", "actions_parse:${(it as? DirectModeActionRunner.ParseError)?.code ?: it.message}", emptyList())
         }
-        val settings = settingsStore.awaitLoadedSettings()
+        val settings = try {
+            settingsStore.awaitLoadedSettings().takeIf { !it.init }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            Log.w(TAG, "runDirect: settings unavailable for ${job.id}", t)
+            null
+        } ?: return Triple("failed", "settings_unavailable", emptyList())
         val assistantUuid = resolveScheduledJobAssistantId(job, settings)
             ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", emptyList())
         val assistant = resolveScheduledJobAssistant(job, settings)

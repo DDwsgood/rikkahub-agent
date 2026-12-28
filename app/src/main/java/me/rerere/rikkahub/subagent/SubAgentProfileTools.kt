@@ -25,7 +25,7 @@ fun subagentProfileListTool(settingsStore: SettingsStore): Tool = Tool(
     description = "List all configured sub-agent profiles (including linked Assistant profiles, model overrides, enabled state, and timeout/trip defaults).",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     execute = {
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoadedSettings()
         val assistantNames = settings.assistants.associate { it.id to it.name }
         val modelNames = settings.providers.flatMap { it.models }.associate { it.id to "${it.displayName} (${it.modelId})" }
         jsonText(buildJsonObject {

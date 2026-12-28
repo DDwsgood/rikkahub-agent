@@ -242,7 +242,7 @@ fun appConfigGetTool(context: Context, settingsStore: SettingsStore): Tool = Too
     },
     execute = { input ->
         val section = input.jsonObject["section"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim() ?: "all"
-        val s = settingsStore.settingsFlow.first()
+        val s = settingsStore.awaitLoadedSettings()
         val colorMode = context.readStringPreference("colorMode", ColorMode.SYSTEM.name)
         val amoledDark = context.readBooleanPreference("amoledDark", false)
         val modelLabels = s.providers.flatMap { it.models }.associate { it.id to "${it.displayName} (${it.modelId})" }
@@ -915,7 +915,7 @@ fun appAssistantListTool(settingsStore: SettingsStore, skillManager: SkillManage
     description = "List all assistants, their models, enabled local tools, skills, MCP servers, memory/search/sub-agent settings, plus available local tool and skill names.",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     execute = {
-        val s = settingsStore.settingsFlow.first()
+        val s = settingsStore.awaitLoadedSettings()
         val allSkills = runCatching { skillManager.listSkills().map { it.name } }.getOrDefault(emptyList())
         val modelLabels = s.providers.flatMap { it.models }.associate { it.id to "${it.displayName} (${it.modelId})" }
         textJson(buildJsonObject {
@@ -1183,7 +1183,7 @@ fun appProviderListTool(settingsStore: SettingsStore): Tool = Tool(
     description = "List all configured model providers (enabled state, type, baseUrl, masked API key status, and their models).",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     execute = {
-        val s = settingsStore.settingsFlow.first()
+        val s = settingsStore.awaitLoadedSettings()
         textJson(buildJsonObject {
             put("count", s.providers.size)
             put("providers", buildJsonArray {
@@ -1454,7 +1454,7 @@ fun appQuickMessageManageTool(settingsStore: SettingsStore): Tool = Tool(
         val action = obj["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim().orEmpty()
         when (action) {
             "list" -> {
-                val list = settingsStore.settingsFlow.first().quickMessages
+                val list = settingsStore.awaitLoadedSettings().quickMessages
                 textJson(buildJsonObject {
                     put("count", list.size)
                     put("quick_messages", buildJsonArray {

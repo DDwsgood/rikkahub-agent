@@ -66,7 +66,7 @@ fun checkTokenUsageTool(
     execute = { args ->
         val params = args.jsonObject
         val rawConvId = params["conversation_id"]?.jsonPrimitive?.contentOrNull
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoadedSettings()
         val assistant = settings.getCurrentAssistant()
         val convId = rawConvId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
         val conv = if (convId != null) {

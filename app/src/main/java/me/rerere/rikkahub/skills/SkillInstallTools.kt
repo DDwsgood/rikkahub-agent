@@ -83,7 +83,7 @@ private suspend fun applyAutoEnable(
     existedBeforeInstall: Boolean,
 ): AutoEnableOutcome {
     return try {
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoadedSettings()
         val assistant = settings.getCurrentAssistant()
         val outcome = decideAutoEnable(assistant.enabledSkills, skillName, existedBeforeInstall)
         val newSet = outcome.updatedEnabledSkills

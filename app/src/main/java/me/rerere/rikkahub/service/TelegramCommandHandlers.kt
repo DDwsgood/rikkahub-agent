@@ -251,7 +251,10 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
 }
 
 internal suspend fun TelegramBotService.handleStatusCommand(chatId: Long) {
-    val s = settingsStore.settingsFlow.value
+    val s = runCatching { settingsStore.awaitLoadedSettings() }
+        .getOrNull()
+        ?.takeIf { !it.init }
+        ?: return
     val assistant = s.telegramActiveAssistant()
     val effectiveModelId = assistant.chatModelId ?: s.chatModelId
     val provider = s.providers.firstOrNull { p -> p.models.any { it.id == effectiveModelId } }
@@ -287,7 +290,8 @@ internal suspend fun TelegramBotService.handleStatusCommand(chatId: Long) {
  * sensible placeholders so callers can string-format without null guards.
  */
 internal fun TelegramBotService.activeModelDisplay(): Pair<String, String> {
-    val s = settingsStore.settingsFlow.value
+    val s = settingsStore.settingsFlow.value.takeIf { !it.init }
+        ?: return "the active model" to ""
     val assistant = s.telegramActiveAssistant()
     val effectiveModelId = assistant.chatModelId ?: s.chatModelId
     val provider = s.providers.firstOrNull { p -> p.models.any { it.id == effectiveModelId } }
@@ -304,7 +308,10 @@ internal suspend fun TelegramBotService.cfgSafe(): me.rerere.rikkahub.data.teleg
 } catch (_: Throwable) { null }
 
 internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: String) {
-    val s = settingsStore.settingsFlow.value
+    val s = runCatching { settingsStore.awaitLoadedSettings() }
+        .getOrNull()
+        ?.takeIf { !it.init }
+        ?: return
     val assistant = s.telegramActiveAssistant()
     val enabledProviders = s.providers
         .filter { it.enabled }
@@ -419,7 +426,10 @@ internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: St
 }
 
 internal suspend fun TelegramBotService.handleRateLimitCommand(chatId: Long, arg: String) {
-    val s = settingsStore.settingsFlow.value
+    val s = runCatching { settingsStore.awaitLoadedSettings() }
+        .getOrNull()
+        ?.takeIf { !it.init }
+        ?: return
     val assistant = s.telegramActiveAssistant()
     if (arg.isBlank()) {
         val current = assistant.maxTokens?.let { "$it tokens" } ?: "provider default (unlimited within model context)"

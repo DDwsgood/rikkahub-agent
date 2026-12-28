@@ -193,7 +193,9 @@ fun taskDispatchTool(
     toolReadinessProvider: suspend (Set<CapabilityPack>) -> TaskToolReadiness = { packs -> staticTaskToolReadiness(packs) },
 ): Tool {
     val enabledTemplates = runCatching {
-        SubAgentProfileResolver.enabledProfiles(settingsStore.settingsFlow.value.subAgents)
+        SubAgentProfileResolver.enabledProfiles(
+            settingsStore.settingsFlow.value.takeIf { !it.init }?.subAgents.orEmpty(),
+        )
     }.getOrDefault(emptyList())
 
     val description = buildString {
@@ -749,7 +751,16 @@ fun workspaceStatusTool(
     },
     execute = { args ->
         val requestedId = args.jsonObject["workspace_id"]?.jsonPrimitive?.contentOrNull?.trim()
-        val settings = settingsStore.awaitLoadedSettings()
+        val settings = try {
+            settingsStore.awaitLoadedSettings().takeIf { !it.init }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            null
+        } ?: return@Tool toolError(
+            error = "settings_unavailable",
+            detail = "Settings are unavailable; cannot resolve workspace authorization.",
+        )
         val allWorkspaces = workspaceRepo.getAll()
         val target = resolveTargetWorkspace(requestedId, allWorkspaces, settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }?.workspaceId?.toString())
 
@@ -873,7 +884,16 @@ fun workspaceManageTool(
         }
 
         val requestedId = obj["workspace_id"]?.jsonPrimitive?.contentOrNull?.trim()
-        val settings = settingsStore.awaitLoadedSettings()
+        val settings = try {
+            settingsStore.awaitLoadedSettings().takeIf { !it.init }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            null
+        } ?: return@Tool toolError(
+            error = "settings_unavailable",
+            detail = "Settings are unavailable; cannot resolve workspace authorization.",
+        )
         val allWorkspaces = workspaceRepo.getAll()
         val target = resolveTargetWorkspace(
             requestedId = requestedId,
@@ -1116,9 +1136,24 @@ fun taskRegisterArtifactTool(
             )
         }
         val koin = runCatching { org.koin.java.KoinJavaComponent.getKoin() }.getOrNull()
-        val liveGlobalPacks = globalPacksProvider?.invoke() ?: runCatching {
-            koin?.get<SettingsStore>()?.settingsFlow?.value?.enabledCapabilityPacks
-        }.getOrNull().orEmpty()
+        val koinSettingsStore = koin?.let { runCatching { it.get<SettingsStore>() }.getOrNull() }
+        val liveGlobalPacks = when {
+            globalPacksProvider != null -> globalPacksProvider.invoke()
+            koinSettingsStore != null -> {
+                val loaded = try {
+                    koinSettingsStore.awaitLoadedSettings().takeIf { !it.init }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    null
+                } ?: return@Tool toolError(
+                    error = "settings_unavailable",
+                    detail = "Settings are unavailable; cannot verify capability authorization.",
+                )
+                loaded.enabledCapabilityPacks
+            }
+            else -> emptySet()
+        }
         val livePacks = engine.resolveLiveAuthorizedPacks(taskConversationId, liveGlobalPacks)
         val hasWorkspaceAccess = CapabilityPack.WORKSPACE in livePacks
         val workspaceSdcardMounted = if (hasWorkspaceAccess && taskWorkspaceId != null) {

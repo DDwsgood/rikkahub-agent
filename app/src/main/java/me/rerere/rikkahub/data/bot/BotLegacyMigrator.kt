@@ -75,7 +75,20 @@ class BotLegacyMigrator internal constructor(
     private val migrationMutex = Mutex()
 
     suspend fun migrateIfNeeded() = migrationMutex.withLock {
-        val loaded = readSettings()
+        // Fail closed when settings cannot be read yet / are uninitialized: running the
+        // migration against dummy/defaults would persist wrong assistants, packs and rows.
+        val loaded = try {
+            readSettings()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            logSafe { Log.e(MIGRATOR_TAG, "BotLegacyMigrator deferred: settings unavailable", t) }
+            return@withLock
+        }
+        if (loaded.init) {
+            logSafe { Log.w(MIGRATOR_TAG, "BotLegacyMigrator deferred: settings are not loaded yet") }
+            return@withLock
+        }
         if (loaded.botModeMigrated) {
             // Restored/imported settings can pair botModeMigrated=true with a stale legacy
             // assistant pointer, legacy template bindings, or a missing default row; older

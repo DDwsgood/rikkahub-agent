@@ -328,9 +328,17 @@ class SkillManager(
         }
         // #84: names the user explicitly deleted. Read once per pass; deleteSkill() /
         // reinstallBundledSkill() are the only writers, both persisted before this can run.
-        // settingsFlow starts as Settings.dummy() (init = true, empty set) until DataStore
-        // loads, and this runs at process start, so wait for the real value.
-        val deletedBundledSkills = settingsStore.settingsFlow.first { !it.init }.deletedBundledSkills
+        // Never seed against dummy/default settings on read failure: fail closed and retry on
+        // the next startup rather than resurrecting user-deleted bundled skills.
+        val loadedSettings = try {
+            settingsStore.awaitLoadedSettings().takeIf { !it.init }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "seedDefaultSkillsIfNeeded: settings unavailable", t)
+            null
+        } ?: return
+        val deletedBundledSkills = loadedSettings.deletedBundledSkills
         val skillsRoot = getSkillsDir()
         if (!isRealDirectoryNoFollow(skillsRoot)) {
             Log.w(TAG, "seedDefaultSkillsIfNeeded: skills root is not a real directory")

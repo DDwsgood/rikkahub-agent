@@ -95,7 +95,7 @@ object AppConfigSession {
             armSetupTurn(mainId)
             return existing.id
         }
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoadedSettings()
         val assistantId = if (settings.botModeMigrated) {
             me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
         } else {

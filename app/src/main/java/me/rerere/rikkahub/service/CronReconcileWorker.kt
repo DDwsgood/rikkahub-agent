@@ -264,7 +264,8 @@ class CronReconcileWorker(
             // replace (both map to KIND_BOOT). START_STICKY cannot cross a reboot, so
             // this is its only boot-time revive path.
             runCatching {
-                if (settingsStore.settingsFlowRaw.first().keepaliveEnabled) {
+                val settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
+                if (settings?.keepaliveEnabled == true) {
                     AgentKeepaliveService.start(applicationContext)
                 }
             }.onFailure { Log.e(TAG, "keepalive boot restart failed", it) }

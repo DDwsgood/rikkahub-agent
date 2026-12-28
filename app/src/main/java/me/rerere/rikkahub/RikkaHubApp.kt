@@ -422,7 +422,7 @@ class RikkaHubApp : Application() {
         startupScope.launch {
             runCatching {
                 val settingsStore = get<SettingsStore>()
-                val rawSettings = settingsStore.settingsFlowRaw.first { !it.init }
+                val rawSettings = settingsStore.awaitLoadedSettings()
                 val codexRepo = get<me.rerere.rikkahub.data.codex.CodexAccountRepository>()
                 codexRepo.ensureLoaded()
                 val hasAvailableCodexAccount = codexRepo.accounts.value.any {
@@ -671,7 +671,7 @@ class RikkaHubApp : Application() {
     private suspend fun incrementLaunchCountNow() {
         val store = get<SettingsStore>()
         store.update { latest -> latest.copy(launchCount = latest.launchCount + 1) }
-        Log.i(TAG, "incrementLaunchCount: ${store.settingsFlowRaw.first().launchCount}")
+        Log.i(TAG, "incrementLaunchCount: ${store.awaitLoadedSettings().launchCount}")
     }
 
     private fun eagerlyInitChatService() {
@@ -710,7 +710,10 @@ class RikkaHubApp : Application() {
     }
 
     private suspend fun startKeepaliveIfEnabledNow() {
-        if (get<SettingsStore>().settingsFlowRaw.first().keepaliveEnabled) {
+        val settings = runCatching { get<SettingsStore>().awaitLoadedSettings() }.getOrNull()
+            ?.takeIf { !it.init }
+            ?: return
+        if (settings.keepaliveEnabled) {
             me.rerere.rikkahub.service.AgentKeepaliveService.start(this@RikkaHubApp)
         }
     }
@@ -773,7 +776,7 @@ class RikkaHubApp : Application() {
     private suspend fun startWebServerIfEnabledNow() {
         runCatching {
             delay(500)
-            val settings = get<SettingsStore>().settingsFlowRaw.first()
+            val settings = get<SettingsStore>().awaitLoadedSettings().takeIf { !it.init } ?: return@runCatching
             if (settings.webServerEnabled) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(

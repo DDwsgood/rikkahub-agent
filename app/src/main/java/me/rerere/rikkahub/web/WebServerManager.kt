@@ -106,7 +106,7 @@ class WebServerManager(
             var startedServer: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
             try {
                 _state.value = _state.value.copy(isLoading = true, error = null, startId = startId)
-                val settings = settingsStore.settingsFlowRaw.first()
+                val settings = settingsStore.awaitLoadedSettings()
                 // A stop or a newer start may have arrived while DataStore was loading.
                 if (startId != nextStartId) return@enqueueLifecycle
                 check(!settings.init) { "Web server settings are unavailable" }

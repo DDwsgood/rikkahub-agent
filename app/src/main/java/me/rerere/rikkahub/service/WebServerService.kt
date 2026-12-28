@@ -187,8 +187,10 @@ class WebServerService : Service() {
                     return START_NOT_STICKY
                 }
                 serviceScope.launch {
-                    val settings = settingsStore.settingsFlowRaw.first()
-                    if (settings.webServerEnabled) {
+                    val settings = runCatching { settingsStore.awaitLoadedSettings() }
+                        .getOrNull()
+                        ?.takeIf { !it.init }
+                    if (settings?.webServerEnabled == true) {
                         startObservingState()
                         webServerManager.start(
                             port = settings.webServerPort,

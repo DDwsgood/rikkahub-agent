@@ -78,7 +78,7 @@ class SkillTestRunner(
             settingsStore: SettingsStore,
         ): Driver = object : Driver {
             override suspend fun currentAssistantId(): Uuid =
-                settingsStore.settingsFlow.first().getCurrentAssistant().id
+                settingsStore.awaitLoadedSettings().getCurrentAssistant().id
 
             override suspend fun startConversation(conv: Conversation) {
                 conversationRepo.insertConversation(conv)

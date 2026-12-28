@@ -34,7 +34,7 @@ fun Route.botRoutes(
 ) {
     route("/bot") {
         get("/capability-packs") {
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings()
             call.respond(buildWebCapabilityPacksResponse(settings.enabledCapabilityPacks))
         }
 

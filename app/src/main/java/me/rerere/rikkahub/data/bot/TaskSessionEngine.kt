@@ -1069,7 +1069,16 @@ class TaskSessionEngine internal constructor(
             )
         }
 
-        val settings = readSettings()
+        val settings = try {
+            readSettings().takeIf { !it.init }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            null
+        } ?: return DispatchOutcome.Rejected(
+            error = "settings_unavailable",
+            detail = "Settings are unavailable; refusing to dispatch a task with fallback/default configuration.",
+        )
         val concurrencyLimit = runCatching {
             mainBotAssistant(settings).maxConcurrentSubAgents
         }.getOrDefault(MAX_CONCURRENT_TASKS).coerceIn(1, MAX_CONCURRENT_TASKS)
@@ -1355,12 +1364,15 @@ class TaskSessionEngine internal constructor(
             )
         }
 
-        val settings = runCatching { readSettings() }.getOrElse { t ->
+        val settings = runCatching { readSettings().takeIf { !it.init } }.getOrElse { t ->
             return SteerTaskOutcome.Rejected(
                 "settings_unavailable",
                 "${t::class.simpleName}: ${t.message.orEmpty()}".take(300),
             )
-        }
+        } ?: return SteerTaskOutcome.Rejected(
+            "settings_unavailable",
+            "Settings are not loaded; refusing to resume with fallback configuration.",
+        )
         val concurrencyLimit = runCatching {
             mainBotAssistant(settings).maxConcurrentSubAgents
         }.getOrDefault(MAX_CONCURRENT_TASKS).coerceIn(1, MAX_CONCURRENT_TASKS)
@@ -1709,7 +1721,13 @@ class TaskSessionEngine internal constructor(
             )
         }
 
-        val settings = readSettings()
+        val settings = try {
+            readSettings().takeIf { !it.init }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            null
+        } ?: return EscalationResolution.Cancelled("settings_unavailable")
         val permissionMode = permissionModeProvider()
         val eligibleForAutoGrant = requestedPack in settings.enabledCapabilityPacks &&
             requestedPack !in CapabilityPack.HIGH_RISK &&

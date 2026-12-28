@@ -46,10 +46,10 @@ class WebServerHealthWorker(
     private val settingsStore: SettingsStore by inject()
 
     override suspend fun doWork(): Result {
-        val settings = runCatching { settingsStore.settingsFlowRaw.first() }.getOrNull()
-        if (settings == null) {
-            return Result.success()
-        }
+        val settings = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrNull()
+            ?.takeIf { !it.init }
+            ?: return Result.success()
         // Don't restart if notification permission is missing — the service needs
         // foreground notification to survive, and starting without it would just
         // get killed again immediately.

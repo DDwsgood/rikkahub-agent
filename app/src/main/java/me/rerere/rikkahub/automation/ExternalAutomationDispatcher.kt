@@ -165,7 +165,7 @@ class ExternalAutomationDispatcher(
         var pinned = false
         try {
             val assistant = withContext(Dispatchers.IO) {
-                settingsStore.settingsFlow.first().getCurrentAssistant()
+                settingsStore.awaitLoadedSettings().getCurrentAssistant()
             }
             val conv = Conversation.ofId(
                 id = Uuid.random(),

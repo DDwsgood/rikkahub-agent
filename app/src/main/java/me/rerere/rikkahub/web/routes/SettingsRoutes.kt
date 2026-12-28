@@ -48,7 +48,7 @@ fun Route.settingsRoutes(
             if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
             val modelId = request.modelId.toUuid("modelId")
 
-            val settings = settingsStore.settingsFlow.value
+            val settings = settingsStore.awaitLoadedSettings()
             if (settings.assistants.none { it.id == assistantId }) {
                 throw NotFoundException("Assistant not found")
             }
@@ -68,7 +68,7 @@ fun Route.settingsRoutes(
             val assistantId = request.assistantId.toUuid("assistantId")
             if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
-            val settings = settingsStore.settingsFlow.value
+            val settings = settingsStore.awaitLoadedSettings()
             if (settings.assistants.none { it.id == assistantId }) {
                 throw NotFoundException("Assistant not found")
             }
@@ -82,7 +82,7 @@ fun Route.settingsRoutes(
             val assistantId = request.assistantId.toUuid("assistantId")
             if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
-            val settings = settingsStore.settingsFlow.value
+            val settings = settingsStore.awaitLoadedSettings()
             if (settings.assistants.none { it.id == assistantId }) {
                 throw NotFoundException("Assistant not found")
             }
@@ -102,7 +102,7 @@ fun Route.settingsRoutes(
             val assistantId = request.assistantId.toUuid("assistantId")
             if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
-            val settings = settingsStore.settingsFlow.value
+            val settings = settingsStore.awaitLoadedSettings()
             if (settings.assistants.none { it.id == assistantId }) {
                 throw NotFoundException("Assistant not found")
             }
@@ -141,7 +141,7 @@ fun Route.settingsRoutes(
             val assistantId = request.assistantId.toUuid("assistantId")
             if (assistantId != DEFAULT_ASSISTANT_ID) throw BadRequestException("Only the main bot can be configured")
 
-            val settings = settingsStore.settingsFlow.value
+            val settings = settingsStore.awaitLoadedSettings()
             if (settings.assistants.none { it.id == assistantId }) {
                 throw NotFoundException("Assistant not found")
             }

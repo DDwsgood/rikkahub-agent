@@ -1306,12 +1306,17 @@ class ChatService(
         return sessions.computeIfAbsentInstalled(
             key = conversationId,
             create = {
-                val settings = settingsStore.settingsFlow.value
+                // Never initialize a session from the uninitialized dummy placeholder; use the
+                // pinned default assistant until the persisted settings load/hydration arrives.
+                val settings = settingsStore.settingsFlow.value.takeIf { !it.init }
+                val initialAssistantId = settings
+                    ?.let { resolveConversationAssistant(it, conversationId, null).id }
+                    ?: DEFAULT_ASSISTANT_ID
                 ConversationSession(
                     id = conversationId,
                     initial = Conversation.ofId(
                         id = conversationId,
-                        assistantId = resolveConversationAssistant(settings, conversationId, null).id
+                        assistantId = initialAssistantId
                     ),
                     scope = appScope,
                     onIdle = { removeSession(it) },
@@ -2146,9 +2151,13 @@ class ChatService(
         // common no-match path stays at a single regex scan + an early return.
         // Fast-path is gated on !isHeadless above; pass the caller context so any tools the
         // router fires inherit the right assistant id (workflows / sub-agents / etc).
+        val fastPathSettings = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrNull()
+            ?.takeIf { !it.init }
+            ?: return false
         val tools = localTools.getTools(
             if (conversationId == MAIN_BOT_CONVERSATION_ID) {
-                CapabilityPackCatalog.mainToolOptions(settingsStore.settingsFlow.value.enabledCapabilityPacks)
+                CapabilityPackCatalog.mainToolOptions(fastPathSettings.enabledCapabilityPacks)
             } else assistant.localTools,
             me.rerere.rikkahub.data.ai.tools.ToolInvocationContext(
                 callerAssistantId = assistant.id.toString(),
@@ -2620,7 +2629,13 @@ class ChatService(
                     return RerunToolResult.Failure("blocked: $hardlineReason")
                 }
 
-                val settings = settingsStore.settingsFlow.first()
+                val settings = try {
+                    settingsStore.awaitLoadedSettings().takeIf { !it.init }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    null
+                } ?: return RerunToolResult.Failure("settings are unavailable")
                 val assistant = resolveConversationAssistant(
                     settings,
                     conversationId,
@@ -2724,7 +2739,9 @@ class ChatService(
         val activeTaskSession = policy.activeTaskSession
         val isMemoryCurationSession = me.rerere.rikkahub.data.bot.MemoryCurationSessionRegistry
             .isCurationSession(conversationId)
-        val liveGlobal = settingsStore.settingsFlow.value.enabledCapabilityPacks
+        fun currentLiveSettings(): Settings =
+            settingsStore.settingsFlow.value.takeIf { !it.init } ?: settings
+        val liveGlobal = currentLiveSettings().enabledCapabilityPacks
         val engine = taskSessionEngine
         val tracked = if (engine != null && engine.tracksAuthorization(conversationId)) {
             engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
@@ -2737,7 +2754,7 @@ class ChatService(
         fun isToolCurrentlyAuthorized(toolName: String): Boolean {
             if (isMainBotSession) {
                 return toolName != "post_notification" ||
-                    CapabilityPack.PHONE_DAILY in settingsStore.settingsFlow.value.enabledCapabilityPacks
+                    CapabilityPack.PHONE_DAILY in currentLiveSettings().enabledCapabilityPacks
             }
             return !policy.usesPackTools ||
                 CapabilityPackCatalog.isToolAllowedForPacks(toolName, currentPacks())
@@ -2962,7 +2979,7 @@ class ChatService(
                 description = "Inspect the authoritative Main Bot/worker tool catalog, enabled capability packs, and live runtime readiness (PRoot workspace, Embedded Termux, connected MCP). This grants no permissions.",
                 parameters = { me.rerere.ai.core.InputSchema.Obj(kotlinx.serialization.json.JsonObject(emptyMap())) },
                 execute = {
-                    val live = settingsStore.settingsFlow.value
+                    val live = currentLiveSettings()
                     val packs = live.enabledCapabilityPacks
                     val readiness = buildRerunTaskReadiness(assistant, invocationCtx, packs)
                     val mainTools = buildSet {
@@ -3068,7 +3085,10 @@ class ChatService(
     }
 
     private suspend fun workerBaselineTools(owner: Assistant, packs: Set<CapabilityPack>): List<String> {
-        val live = settingsStore.settingsFlow.value
+        val live = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrNull()
+            ?.takeIf { !it.init }
+            ?: return CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.toList()
         val baseline = CapabilityPackCatalog.BASELINE_WEB_READ_TOOLS.toMutableSet()
         if (live.searchCommonOptions.enableProviderScrape && createSearchTools(live).any { it.name == "scrape_web" }) {
             baseline.add("scrape_web")
@@ -3084,9 +3104,11 @@ class ChatService(
         baseCtx: ToolInvocationContext,
         packs: Set<CapabilityPack>,
     ): me.rerere.rikkahub.data.bot.TaskToolReadiness {
-        val owner = settingsStore.settingsFlow.value.let { live ->
-            live.getAssistantById(assistant.id) ?: assistant
-        }
+        val owner = runCatching { settingsStore.awaitLoadedSettings() }
+            .getOrNull()
+            ?.takeIf { !it.init }
+            ?.let { live -> live.getAssistantById(assistant.id) ?: assistant }
+            ?: assistant
         val workerCtx = baseCtx.copy(
             isTaskSession = true,
             isHeadless = true,
@@ -3167,6 +3189,8 @@ class ChatService(
         allowContextRetry: Boolean = true,
     ): Throwable? {
         val settings = settingsStore.awaitLoadedSettings()
+        fun currentSettings(): Settings =
+            settingsStore.settingsFlow.value.takeIf { !it.init } ?: settings
         // Resolve the assistant from this conversation's own assistantId — the global
         // current-assistant pointer can have moved if the user switched assistants while
         // this generation was queued (multi-assistant crosstalk). Everything downstream
@@ -3328,7 +3352,7 @@ class ChatService(
             val isBotUnscopedSession = sessionToolPolicy.isBotUnscopedSession
             val usesPackTools = sessionToolPolicy.usesPackTools
             fun resolveEffectiveTaskPacks(): Set<CapabilityPack> {
-                val liveGlobal = settingsStore.settingsFlow.value.enabledCapabilityPacks
+                val liveGlobal = currentSettings().enabledCapabilityPacks
                 val engine = taskSessionEngine
                 val tracked = if (engine != null && engine.tracksAuthorization(conversationId)) {
                     engine.resolveLiveAuthorizedPacks(conversationId, liveGlobal)
@@ -3341,15 +3365,15 @@ class ChatService(
             fun isTaskToolCurrentlyAuthorized(toolName: String): Boolean {
                 if (toolName == SCRATCH_SHELL) {
                     return activeTaskSession != null && taskSessionEngine?.isTaskActive(conversationId) == true &&
-                        CapabilityPack.WORKSPACE in settingsStore.settingsFlow.value.enabledCapabilityPacks &&
+                        CapabilityPack.WORKSPACE in currentSettings().enabledCapabilityPacks &&
                         CapabilityPack.WORKSPACE !in resolveEffectiveTaskPacks()
                 }
-                if (toolName == "scrape_web" && !settingsStore.settingsFlow.value.searchCommonOptions.enableProviderScrape) {
+                if (toolName == "scrape_web" && !currentSettings().searchCommonOptions.enableProviderScrape) {
                     return false
                 }
                 if (isMainBotSession) {
                     return toolName != "post_notification" ||
-                        CapabilityPack.PHONE_DAILY in settingsStore.settingsFlow.value.enabledCapabilityPacks
+                        CapabilityPack.PHONE_DAILY in currentSettings().enabledCapabilityPacks
                 }
                 return !usesPackTools || CapabilityPackCatalog.isToolAllowedForPacks(toolName, resolveEffectiveTaskPacks())
             }
@@ -3919,7 +3943,7 @@ class ChatService(
             }
 
             suspend fun buildTaskReadiness(packs: Set<CapabilityPack>): me.rerere.rikkahub.data.bot.TaskToolReadiness {
-                val owner = settingsStore.settingsFlow.value.let { live ->
+                val owner = currentSettings().let { live ->
                     live.getAssistantById(assistant.id) ?: assistant
                 }
                 val workerCtx = baseInvocationCtx.copy(
@@ -4024,7 +4048,7 @@ class ChatService(
                     description = "Inspect the authoritative Main Bot/worker tool catalog, enabled capability packs, and live runtime readiness (PRoot workspace, Embedded Termux, connected MCP). This grants no permissions.",
                     parameters = { me.rerere.ai.core.InputSchema.Obj(kotlinx.serialization.json.JsonObject(emptyMap())) },
                     execute = {
-                        val live = settingsStore.settingsFlow.value
+                        val live = currentSettings()
                         val packs = live.enabledCapabilityPacks
                         val readiness = buildTaskReadiness(packs)
                         val mainTools = buildSet {
@@ -4821,7 +4845,8 @@ class ChatService(
         }
 
         runCatching {
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
+                ?: run { applyTitle(fallback); return@runCatching }
             val model = settings.findModelById(settings.fastModelId)
                 ?: run { applyTitle(fallback); return@runCatching }
             val provider = model.findProvider(settings.providers)
@@ -4977,7 +5002,8 @@ class ChatService(
         conversation: Conversation,
     ) = withContext(Dispatchers.IO) {
         runCatching {
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
+                ?: return@runCatching
             if (!settings.enableSuggestion) return@runCatching
             val model = settings.findModelById(settings.fastModelId)
                 ?: return@runCatching
@@ -5601,7 +5627,8 @@ class ChatService(
 
                 generateAndStoreCompaction(
                     conversation = latestConversation,
-                    settings = settingsStore.settingsFlow.first(),
+                    settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
+                        ?: error("Settings are unavailable"),
                     messagesToCompress = messagesToCompress,
                     rawTailStartIndex = rawTailStartIndex,
                     additionalPrompt = additionalPrompt,
@@ -5969,7 +5996,10 @@ class ChatService(
                     Log.i(TAG, "Discarding stale Tier 2 shadow checkpoint for $conversationId (source mutated)")
                     return@launch
                 }
-                val latestSettings = settingsStore.settingsFlow.value
+                val latestSettings = runCatching { settingsStore.awaitLoadedSettings() }
+                    .getOrNull()
+                    ?.takeIf { !it.init }
+                    ?: return@launch
                 if (!latestSettings.enableAutoCompaction) return@launch
                 val latestAssistant = resolveConversationAssistant(
                     latestSettings,

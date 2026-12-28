@@ -288,7 +288,7 @@ class SubAgentEngine(
                 )
             }
         }
-        val liveSettings = runCatching { settingsStore.settingsFlow.first() }.getOrNull()
+        val liveSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
         if (liveSettings?.botModeMigrated == true) {
             return@withContext DispatchResult.Reject(
                 "legacy_subagent_retired",
@@ -386,7 +386,7 @@ class SubAgentEngine(
 
     private suspend fun currentAssistantCap(parentAssistantId: String): Int {
         val asstUuid = runCatching { Uuid.parse(parentAssistantId) }.getOrNull() ?: return SubAgentDefaults.MAX_PER_ASSISTANT_CAP
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoadedSettings()
         val asst = settings.assistants.firstOrNull { it.id == asstUuid }
             ?: return SubAgentDefaults.MAX_PER_ASSISTANT_CAP
         return asst.maxConcurrentSubAgents.coerceIn(
@@ -413,7 +413,7 @@ class SubAgentEngine(
                 )
                 return
             }
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings()
             // #36: resolve `agent` before `model_id` so model_id's own resolution can
             // fall back to the profile's model when model_id is absent - `model_id` still wins
             // when both are given (see SubAgentTools' parameter description).

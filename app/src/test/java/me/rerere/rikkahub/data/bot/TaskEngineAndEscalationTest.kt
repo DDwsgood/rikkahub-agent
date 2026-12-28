@@ -833,6 +833,47 @@ class TaskEngineAndEscalationTest {
     }
 
     @Test
+    fun `BotLegacyMigrator defers without writing when settings are dummy or unavailable`() = runBlocking {
+        val dummyState = MutableStateFlow(Settings.dummy())
+        val updates = AtomicInteger(0)
+        val ensured = AtomicInteger(0)
+        val taskRepo = TaskSessionRepository(FakeTaskSessionDao())
+        val migrator = BotLegacyMigrator(
+            readSettings = { dummyState.value },
+            updateSettings = { fn ->
+                updates.incrementAndGet()
+                dummyState.value = fn(dummyState.value)
+            },
+            memoryRepo = MemoryRepository(FakeMemoryDao()),
+            ensureMainBotConversationRow = { ensured.incrementAndGet() },
+            taskSessionRepo = taskRepo,
+        )
+        migrator.migrateIfNeeded()
+        assertTrue("dummy settings must remain untouched", dummyState.value.init)
+        assertEquals(0, updates.get())
+        assertEquals(0, ensured.get())
+        assertNull(taskRepo.getById(MAIN_BOT_CONVERSATION_ID))
+
+        val failingUpdates = AtomicInteger(0)
+        val failingEnsured = AtomicInteger(0)
+        val failingMigrator = BotLegacyMigrator(
+            readSettings = { throw IllegalStateException("settings unavailable") },
+            updateSettings = { fn ->
+                failingUpdates.incrementAndGet()
+                fn(Settings())
+                Unit
+            },
+            memoryRepo = MemoryRepository(FakeMemoryDao()),
+            ensureMainBotConversationRow = { failingEnsured.incrementAndGet() },
+            taskSessionRepo = taskRepo,
+        )
+        failingMigrator.migrateIfNeeded()
+        assertEquals(0, failingUpdates.get())
+        assertEquals(0, failingEnsured.get())
+        assertNull(taskRepo.getById(MAIN_BOT_CONVERSATION_ID))
+    }
+
+    @Test
     fun `BotLegacyMigrator clears legacy template assistant bindings while preserving template config`() {
         val legacyId = Uuid.random()
         val modelId = Uuid.random()

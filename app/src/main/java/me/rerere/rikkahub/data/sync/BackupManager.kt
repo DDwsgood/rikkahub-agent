@@ -124,7 +124,16 @@ class BackupManager(
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
                 val writer = BackupArchiveWriter(zip, limits)
                 if (includeSettings) {
-                    val settings = settingsStore.settingsFlowRaw.first()
+                    val settings = try {
+                        settingsStore.awaitLoadedSettings()
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        throw IllegalArgumentException(
+                            "Settings are unavailable (DataStore read failed); cannot create a settings backup",
+                            t,
+                        )
+                    }
                     require(!settings.init) {
                         "Settings are unavailable (DataStore read failed); cannot create a settings backup"
                     }

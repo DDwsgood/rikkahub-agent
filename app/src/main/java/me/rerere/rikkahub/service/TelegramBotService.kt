@@ -172,12 +172,16 @@ class TelegramBotService : Service() {
      *  /new and /stop on shared MAIN_BOT_CONVERSATION_ID never cancel an unrelated phone turn. */
     internal val activeGenerationJobsByChat = java.util.concurrent.ConcurrentHashMap<Long, Job>()
 
+    /** Real persisted settings only; a warm cached value is acceptable, dummy is never returned. */
+    private suspend fun loadedSettingsOrNull(): Settings? =
+        runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()?.takeIf { !it.init }
+            ?: settingsStore.settingsFlow.value.takeIf { !it.init }
+
     private suspend fun isChatStillAuthorizedForConversation(chatId: Long, convId: Uuid): Boolean {
         val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return false
         if (!cfg.enabled || chatId !in cfg.whitelist) return false
         if (convId == MAIN_BOT_CONVERSATION_ID) {
-            val settings = runCatching { settingsStore.awaitLoadedSettings() }
-                .getOrDefault(settingsStore.settingsFlow.value)
+            val settings = loadedSettingsOrNull() ?: return false
             if (!settings.telegramUnifiedMainThread) return false
         }
         val currentMapping = runCatching { chatRepo.getByChatId(chatId) }.getOrNull() ?: return false
@@ -843,8 +847,7 @@ class TelegramBotService : Service() {
             }
             val cfg = runCatching { prefs.flow.first() }.getOrNull() ?: return@collect
             if (!cfg.enabled || cfg.whitelist.isEmpty()) return@collect
-            val settings = runCatching { settingsStore.awaitLoadedSettings() }
-                .getOrDefault(settingsStore.settingsFlow.value)
+            val settings = loadedSettingsOrNull() ?: return@collect
             val isMainBotConv = convId == MAIN_BOT_CONVERSATION_ID
 
             val candidateRows = runCatching { chatRepo.listByConversationId(convId.toString()) }
@@ -1628,7 +1631,7 @@ class TelegramBotService : Service() {
         hasAudioAttachment: Boolean = false,
         hasPhotoAttachment: Boolean = false,
     ): String {
-        val s = settingsStore.settingsFlow.value
+        val s = settingsStore.settingsFlow.value.takeIf { !it.init } ?: return ""
         val assistant = s.telegramActiveAssistant()
         val effectiveModelId = assistant.chatModelId ?: s.chatModelId
         val provider = s.providers.firstOrNull { p -> p.models.any { it.id == effectiveModelId } }
@@ -1737,7 +1740,7 @@ class TelegramBotService : Service() {
         val streamMarker = if (!finalizing && text.isNotEmpty()) " $STREAM_TICK" else ""
         val tokenFooter = if (finalizing) tokenUsageFooter(
             lastAssistant,
-            settingsStore.settingsFlow.value.displaySetting.showTokenUsage,
+            settingsStore.settingsFlow.value.takeIf { !it.init }?.displaySetting?.showTokenUsage ?: false,
         ) else ""
         return buildString {
             if (toolSummary.isNotEmpty()) {
@@ -1759,8 +1762,7 @@ class TelegramBotService : Service() {
         cfg: me.rerere.rikkahub.data.telegram.TelegramBotConfig,
         chatId: Long,
     ): Pair<kotlin.uuid.Uuid, Boolean> {
-        val settings = runCatching { settingsStore.awaitLoadedSettings() }
-            .getOrDefault(settingsStore.settingsFlow.value)
+        val settings = loadedSettingsOrNull() ?: error("Settings are unavailable")
         val existing = chatRepo.getByChatId(chatId)
         val existingUuid = existing?.let {
             try { Uuid.parse(it.conversationId) } catch (_: Throwable) { null }
@@ -1887,8 +1889,7 @@ class TelegramBotService : Service() {
                 true
             }
             "/new", "/reset", "/clear" -> {
-                val settings = runCatching { settingsStore.awaitLoadedSettings() }
-                    .getOrDefault(settingsStore.settingsFlow.value)
+                val settings = loadedSettingsOrNull() ?: return false
                 if (settings.telegramUnifiedMainThread) {
                     handleNewScratchpadCommand(m.chatId)
                     SlashCommandLog.record(m.chatId, cmd)
@@ -1936,8 +1937,7 @@ class TelegramBotService : Service() {
     }
 
     private suspend fun handleReconnectMainCommand(chatId: Long) {
-        val settings = runCatching { settingsStore.awaitLoadedSettings() }
-            .getOrDefault(settingsStore.settingsFlow.value)
+        val settings = loadedSettingsOrNull() ?: return
         val existing = chatRepo.getByChatId(chatId)
         if (existing != null) {
             runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
@@ -2475,7 +2475,10 @@ class TelegramBotService : Service() {
      * see any models after picking a provider.
      */
     private suspend fun handleProviderPickCallback(cq: TelegramCallbackQuery) {
-        val s = settingsStore.settingsFlow.value
+        val s = loadedSettingsOrNull() ?: run {
+            client.answerCallbackQuery(cq.callbackQueryId, "settings are unavailable")
+            return
+        }
         val assistant = s.telegramActiveAssistant()
         val effectiveModelId = assistant.chatModelId ?: s.chatModelId
         val enabledProviders = s.providers
@@ -2568,7 +2571,10 @@ class TelegramBotService : Service() {
             client.answerCallbackQuery(cq.callbackQueryId, "model picker has expired — send /model again")
             return
         }
-        val s = settingsStore.settingsFlow.value
+        val s = loadedSettingsOrNull() ?: run {
+            client.answerCallbackQuery(cq.callbackQueryId, "settings are unavailable")
+            return
+        }
         val assistant = s.telegramActiveAssistant()
         val match = s.providers.flatMap { p -> p.models.map { p to it } }
             .firstOrNull { (_, m) -> m.id.toString() == modelId }

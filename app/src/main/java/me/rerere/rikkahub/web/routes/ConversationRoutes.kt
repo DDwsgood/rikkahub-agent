@@ -231,7 +231,7 @@ internal fun Route.conversationRoutes(
             if (conversationRepo.existsConversationById(uuid) || conversationRepo.isPrivateSession(uuid)) {
                 throw ConflictException("Conversation already exists")
             }
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings()
             val assistant = mainBotAssistantForWeb(settings)
             val conversation = Conversation.ofId(
                 id = uuid,
@@ -398,7 +398,7 @@ internal fun Route.conversationRoutes(
 
             chatService.initializeConversation(uuid)
             val conversation = chatService.getConversationFlow(uuid).first()
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings()
             val assistant = settings.assistants.firstOrNull { it.id == conversation.assistantId }
                 ?: throw NotFoundException("Assistant not found")
             if (!assistant.allowConversationPromptInjection) {
@@ -430,7 +430,7 @@ internal fun Route.conversationRoutes(
             val request = call.receive<MoveConversationRequest>()
             val targetAssistantId = request.assistantId.toUuid("assistant id")
 
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings()
             requireWebMainBotMoveTarget(settings, targetAssistantId)
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
@@ -491,7 +491,7 @@ internal fun Route.conversationRoutes(
 
             chatService.initializeConversation(uuid)
             val fork = chatService.forkConversationAtMessage(uuid, messageId)
-            val settings = settingsStore.settingsFlow.first()
+            val settings = settingsStore.awaitLoadedSettings()
             webConversationSessionRow(settings, fork.id, fork.title)?.let { session ->
                 taskSessionRepository?.upsert(session)
             }
@@ -701,7 +701,7 @@ private suspend fun applyInitialConversationInjections(
     }
 
     val conversation = chatService.getConversationFlow(conversationId).first()
-    val settings = settingsStore.settingsFlow.first()
+    val settings = settingsStore.awaitLoadedSettings()
     val assistant = settings.assistants.firstOrNull { it.id == conversation.assistantId }
         ?: throw NotFoundException("Assistant not found")
     if (!assistant.allowConversationPromptInjection) {

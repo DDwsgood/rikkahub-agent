@@ -18,6 +18,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.datastore.preferences.preferencesDataStoreFile
 import io.pebbletemplates.pebble.PebbleEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -25,13 +26,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -163,16 +166,46 @@ private val Context.settingsStore by preferencesDataStore(
 internal fun settingsReadRetryDelayMs(attempt: Long): Long =
     (1_000L shl attempt.coerceIn(0L, 5L).toInt()).coerceAtMost(30_000L)
 
+/** Maximum retries after the initial read failure before surfacing a transient read error. */
+internal const val MAX_SETTINGS_READ_RETRIES = 2
+
+/** Explicit state of the persisted settings load, distinct from the UI placeholder dummy value. */
+sealed interface SettingsLoadState {
+    /** No real settings have been read yet (cold start / AppStartupGate still closed). */
+    data object Loading : SettingsLoadState
+
+    /** Real, normalized persisted settings are available. */
+    data class Loaded(val settings: Settings) : SettingsLoadState
+
+    /** A transient IO read failed and the loader is backing off before retrying. */
+    data class Retrying(val attempt: Int, val error: IOException) : SettingsLoadState
+
+    /**
+     * Reading settings failed terminally. [corrupted] marks a deterministic parse/corruption
+     * failure that is never retried; [retryable] marks a transient IO failure after the bounded
+     * retry budget (a later read/restart may recover).
+     */
+    data class Failed(
+        val error: Throwable,
+        val retryable: Boolean,
+        val corrupted: Boolean,
+    ) : SettingsLoadState
+}
+
 class SettingsStore internal constructor(
     private val dataStore: DataStore<Preferences>?,
     scope: CoroutineScope,
     private val settingsFlowRawOverride: Flow<Settings>?,
+    private val settingsFile: File? = null,
+    private val corruptedSettingsDir: File? = null,
 ) : KoinComponent {
 
     constructor(context: Context, scope: AppScope) : this(
         dataStore = context.settingsStore,
         scope = scope,
         settingsFlowRawOverride = null,
+        settingsFile = context.preferencesDataStoreFile(SETTINGS_STORE_NAME),
+        corruptedSettingsDir = File(context.noBackupFilesDir, "settings-recovery"),
     )
 
     /**
@@ -872,28 +905,88 @@ class SettingsStore internal constructor(
         ).withChatReasoning(importLegacy = preferences[MODEL_REASONING_LEVELS] == null)
     }
 
-    val settingsFlowRaw = settingsFlowRawOverride ?: flow {
+    private val _settingsLoadState = MutableStateFlow<SettingsLoadState>(SettingsLoadState.Loading)
+
+    /** Explicit load/error state; never reports the dummy placeholder as loaded. */
+    val settingsLoadState: StateFlow<SettingsLoadState> = _settingsLoadState.asStateFlow()
+
+    private fun markSettingsLoaded(settings: Settings) {
+        if (!settings.init) {
+            _settingsLoadState.value = SettingsLoadState.Loaded(settings)
+        }
+    }
+
+    private fun markSettingsRetrying(error: IOException, attempt: Int) {
+        _settingsLoadState.value = SettingsLoadState.Retrying(attempt = attempt, error = error)
+    }
+
+    private fun markSettingsFailed(error: Throwable, retryable: Boolean) {
+        val corrupted = error is CorruptionException || error is SerializationException
+        _settingsLoadState.value = SettingsLoadState.Failed(
+            error = error,
+            retryable = retryable && !corrupted,
+            corrupted = corrupted,
+        )
+    }
+
+    private val settingsSourceFlow: Flow<Settings> = settingsFlowRawOverride ?: flow {
         // Never read the old preferences file while a pending backup restore is installing
         // a replacement (the restore writes DataStore before this gate opens).
         AppStartupGate.awaitReady()
-        var loaded = false
-        emitAll(
+        var consecutiveFailures = 0
+        while (true) {
+            var readFailure: Throwable? = null
             dataStore!!.data
                 .map { preferences -> decodeNormalizedSettings(preferences) }
-                .onEach { loaded = true }
-                .retryWhen { exception, attempt ->
-                    if (exception !is IOException) return@retryWhen false
-                    // Never synthesize a non-dummy default Settings on read failure — otherwise a
-                    // subsequent write could overwrite real persisted data on disk with defaults.
-                    runCatching {
-                        Log.e(TAG, "Failed to read settings DataStore; retrying", exception)
-                    }
-                    if (!loaded) emit(Settings.dummy())
-                    delay(settingsReadRetryDelayMs(attempt))
-                    true
+                .catch { exception ->
+                    if (exception is CancellationException) throw exception
+                    readFailure = exception
                 }
-        )
+                .collect { settings ->
+                    consecutiveFailures = 0
+                    emit(settings)
+                }
+            val failure = readFailure ?: return@flow
+            when (failure) {
+                is CorruptionException -> {
+                    // Deterministic corruption: never retry as if transient and never fall back
+                    // to default/dummy settings silently. The original file stays untouched for
+                    // explicit backup restore / recovery.
+                    runCatching {
+                        Log.e(TAG, "Settings DataStore is corrupted; failing closed without retry", failure)
+                    }
+                    markSettingsFailed(failure, retryable = false)
+                    throw failure
+                }
+                is IOException -> {
+                    if (consecutiveFailures >= MAX_SETTINGS_READ_RETRIES) {
+                        runCatching {
+                            Log.e(TAG, "Failed to read settings DataStore after retries; failing closed", failure)
+                        }
+                        markSettingsFailed(failure, retryable = true)
+                        throw failure
+                    }
+                    val retryAttempt = consecutiveFailures + 1
+                    runCatching {
+                        Log.w(TAG, "Failed to read settings DataStore; retry $retryAttempt", failure)
+                    }
+                    markSettingsRetrying(failure, retryAttempt)
+                    delay(settingsReadRetryDelayMs(consecutiveFailures.toLong()))
+                    consecutiveFailures++
+                }
+                else -> {
+                    // Deterministic decode/serialization failure: terminal, not transient IO.
+                    runCatching {
+                        Log.e(TAG, "Failed to decode settings DataStore; failing closed", failure)
+                    }
+                    markSettingsFailed(failure, retryable = false)
+                    throw failure
+                }
+            }
+        }
     }
+
+    val settingsFlowRaw = settingsSourceFlow
         .map { settings ->
             // 去重并清理无效引用
             val validMcpServerIds = settings.mcpServers.map { it.id }.toSet()
@@ -974,7 +1067,13 @@ class SettingsStore internal constructor(
                 quickMessages = settings.quickMessages.distinctBy { it.id },
             )
         }
-        .onEach {
+        .catch { exception ->
+            if (exception is CancellationException) throw exception
+            markSettingsFailed(exception, retryable = exception is IOException)
+            throw exception
+        }
+        .onEach { settings ->
+            markSettingsLoaded(settings)
             onSettingsEmitted()
         }
 
@@ -997,7 +1096,39 @@ class SettingsStore internal constructor(
     suspend fun awaitLoadedSettings(): Settings {
         val cached = settingsFlow.value
         if (!cached.init) return cached
-        return settingsFlowRaw.first()
+        // Fail fast for deterministic failures (e.g. CorruptionException) instead of waiting on
+        // a flow that will immediately throw the same terminal error again.
+        val failure = settingsLoadState.value as? SettingsLoadState.Failed
+        if (failure != null && !failure.retryable) throw failure.error
+        // Filter out the dummy sentinel: an uninitialized placeholder is never a loaded config.
+        return settingsFlowRaw.first { !it.init }
+    }
+
+    /**
+     * Explicit, user/recovery-triggered reset for a corrupted settings file. Preserves the
+     * corrupted original under noBackupFilesDir and atomically installs a fresh normalized
+     * default file; never called automatically on read failure.
+     */
+    suspend fun recoverCorruptedSettings(): Result<Settings> = runCatching {
+        val failed = settingsLoadState.value as? SettingsLoadState.Failed
+        check(failed?.corrupted == true) {
+            "Settings load is not in a corrupted failure state"
+        }
+        val file = checkNotNull(settingsFile) { "Settings file path is unavailable" }
+        val originalsRoot = checkNotNull(corruptedSettingsDir) {
+            "Corrupted settings recovery directory is unavailable"
+        }
+        val originalsDir = File(
+            originalsRoot,
+            "corrupted-${System.currentTimeMillis()}-${Uuid.random().toString().take(8)}",
+        )
+        SettingsStore.restoreInto(
+            dataStore = checkNotNull(dataStore) { "DataStore is unavailable" },
+            settingsFile = file,
+            corruptedOriginalsDir = originalsDir,
+            settings = Settings().normalizeForRestore(),
+        )
+        settingsFlowRaw.first { !it.init }
     }
 
     internal class WebAccess(val enabled: Boolean, val password: String)

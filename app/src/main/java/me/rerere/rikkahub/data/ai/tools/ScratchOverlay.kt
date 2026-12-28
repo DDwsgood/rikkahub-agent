@@ -192,7 +192,7 @@ internal fun prepareScratchStaticOverlay(
                 "etc/os-release",
                 "etc/os-release",
             )
-            attrs.isRegularFile && attrs.size() > 0L
+            attrs.isRegularFile && attrs.size() > 0L && attrs.size() <= 64L * 1024
         }.getOrDefault(false)
         val existingOsRelease = runCatching {
             entryAttrsNoFollow(layout.etcRootDir, "etc/os-release")

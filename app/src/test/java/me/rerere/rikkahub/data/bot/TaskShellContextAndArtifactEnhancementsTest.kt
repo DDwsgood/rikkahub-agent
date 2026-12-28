@@ -492,15 +492,120 @@ class TaskShellContextAndArtifactEnhancementsTest {
             )
             val badDestWarnings = prepareScratchToolchainOverlay(badDestRootfs, badDestLayout)
             assertTrue(
-                "expected existing destination warning: $badDestWarnings",
+                "expected healed existing destination warning: $badDestWarnings",
                 badDestWarnings.any {
                     it.contains("uv (/root/.local/bin/uv)") && it.contains("existing destination")
                 },
             )
             assertEquals("OUTSIDE-UV", badOutside.readText())
-            assertFalse(
-                Files.exists(badDestLayout.usrLocalDir.resolve("bin/uv").toPath(), LinkOption.NOFOLLOW_LINKS),
+            val healedHomeUv = badDestLayout.homeDir.resolve(".local/bin/uv")
+            assertFalse(Files.isSymbolicLink(healedHomeUv.toPath()))
+            assertTrue(healedHomeUv.isFile)
+            assertEquals("UV-BINARY", healedHomeUv.readText())
+            assertEquals(
+                "rwx------",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(healedHomeUv.toPath())),
             )
+            val healedUsrLocalUv = badDestLayout.usrLocalDir.resolve("bin/uv")
+            assertTrue(Files.isSymbolicLink(healedUsrLocalUv.toPath()))
+            assertEquals(
+                "/root/.local/bin/uv",
+                Files.readSymbolicLink(healedUsrLocalUv.toPath()).toString(),
+            )
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `prepareScratchToolchainOverlay heals invalid uv and fd destinations without external writes`() {
+        val tmpRoot = Files.createTempDirectory("scratch_toolchain_heal_test").toFile()
+        try {
+            val sourceRootfs = File(tmpRoot, "source-rootfs").apply { mkdirs() }
+            File(sourceRootfs, "usr/bin").mkdirs()
+            File(sourceRootfs, "usr/bin/fdfind").apply {
+                writeText("FD-BINARY")
+                Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
+            }
+            File(sourceRootfs, "root/.local/bin").mkdirs()
+            File(sourceRootfs, "root/.local/bin/uv").apply {
+                writeText("UV-BINARY")
+                Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
+            }
+            val outsideUv = File(tmpRoot, "outside-uv-target").apply { writeText("OUTSIDE-UV") }
+            val outsideFd = File(tmpRoot, "outside-fd-target").apply { writeText("OUTSIDE-FD") }
+
+            val uvCases = listOf("empty", "000", "0644", "0755-wrong-size", "directory-000", "symlink")
+            for (case in uvCases) {
+                val layout = ScratchDirLayout.under(File(tmpRoot, "uv-$case")).apply { ensurePrepared() }
+                val dest = layout.homeDir.resolve(".local/bin/uv")
+                when (case) {
+                    "empty" -> dest.writeText("")
+                    "000" -> {
+                        dest.writeText("OLD-UV")
+                        Files.setPosixFilePermissions(dest.toPath(), PosixFilePermissions.fromString("---------"))
+                    }
+                    "0644" -> {
+                        dest.writeText("OLD-UV")
+                        Files.setPosixFilePermissions(dest.toPath(), PosixFilePermissions.fromString("rw-r--r--"))
+                    }
+                    "0755-wrong-size" -> {
+                        dest.writeText("OLD-UV")
+                        Files.setPosixFilePermissions(dest.toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
+                    }
+                    "directory-000" -> {
+                        assertTrue(dest.mkdir())
+                        File(dest, "nested.txt").writeText("NESTED")
+                        Files.setPosixFilePermissions(dest.toPath(), PosixFilePermissions.fromString("---------"))
+                    }
+                    "symlink" -> Files.createSymbolicLink(dest.toPath(), outsideUv.toPath())
+                }
+                val warnings = prepareScratchToolchainOverlay(sourceRootfs, layout)
+                assertTrue(
+                    "expected healed uv warning for $case: $warnings",
+                    warnings.any {
+                        it.contains("uv (/root/.local/bin/uv)") && it.contains("healed invalid existing destination")
+                    },
+                )
+                assertFalse("uv must not remain symlink for $case", Files.isSymbolicLink(dest.toPath()))
+                assertTrue("uv must be a regular file for $case", dest.isFile)
+                assertEquals("UV-BINARY", dest.readText())
+                assertEquals(
+                    "rwx------",
+                    PosixFilePermissions.toString(Files.getPosixFilePermissions(dest.toPath())),
+                )
+                val link = layout.usrLocalDir.resolve("bin/uv")
+                assertTrue(Files.isSymbolicLink(link.toPath()))
+                assertEquals("/root/.local/bin/uv", Files.readSymbolicLink(link.toPath()).toString())
+                assertEquals("OUTSIDE-UV", outsideUv.readText())
+                layout.cleanup()
+            }
+
+            val fdLayout = ScratchDirLayout.under(File(tmpRoot, "fd-wrong-symlink")).apply { ensurePrepared() }
+            val fdLink = fdLayout.usrLocalDir.resolve("bin/fd")
+            Files.createSymbolicLink(fdLink.toPath(), outsideFd.toPath())
+            val fdLinkWarnings = prepareScratchToolchainOverlay(sourceRootfs, fdLayout)
+            assertTrue(
+                "expected fd replacement warning: $fdLinkWarnings",
+                fdLinkWarnings.any { it.contains("usr/local/bin/fd") && it.contains("replaced") },
+            )
+            assertTrue(Files.isSymbolicLink(fdLink.toPath()))
+            assertEquals("/usr/bin/fdfind", Files.readSymbolicLink(fdLink.toPath()).toString())
+            assertEquals("OUTSIDE-FD", outsideFd.readText())
+
+            Files.delete(fdLink.toPath())
+            assertTrue(fdLink.mkdir())
+            File(fdLink, "nested.txt").writeText("NESTED")
+            Files.setPosixFilePermissions(fdLink.toPath(), PosixFilePermissions.fromString("r-xr-xr-x"))
+            val fdDirWarnings = prepareScratchToolchainOverlay(sourceRootfs, fdLayout)
+            assertTrue(
+                "expected fd directory replacement warning: $fdDirWarnings",
+                fdDirWarnings.any { it.contains("usr/local/bin/fd") && it.contains("replaced") },
+            )
+            assertTrue(Files.isSymbolicLink(fdLink.toPath()))
+            assertEquals("/usr/bin/fdfind", Files.readSymbolicLink(fdLink.toPath()).toString())
+            assertEquals("OUTSIDE-FD", outsideFd.readText())
+            fdLayout.cleanup()
         } finally {
             tmpRoot.deleteRecursively()
         }

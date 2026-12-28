@@ -266,37 +266,39 @@ class ScratchOverlayHardeningTest {
             assertEquals("certs/ca-certificates.crt", Files.readSymbolicLink(certPem.toPath()).toString())
             assertEquals("/usr/lib/os-release", Files.readSymbolicLink(osRelease.toPath()).toString())
 
-            // Existing symlink with a different target fails closed and stays untouched.
+            // Existing wrong symlink is safely replaced (external target untouched).
             val outsideTarget = File(tmpRoot, "outside-target.txt").apply { writeText("OUTSIDE") }
             Files.delete(certPem.toPath())
             Files.createSymbolicLink(certPem.toPath(), outsideTarget.toPath())
             val mismatchWarnings = prepareScratchStaticOverlay(sourceRootfs, layout)
             assertTrue(
-                "expected cert.pem target mismatch warning: $mismatchWarnings",
-                mismatchWarnings.any { it.contains("etc/ssl/cert.pem") && it.contains("mismatch") },
+                "expected cert.pem replacement warning: $mismatchWarnings",
+                mismatchWarnings.any { it.contains("etc/ssl/cert.pem") && it.contains("replaced") },
             )
-            assertEquals(outsideTarget.toPath().toString(), Files.readSymbolicLink(certPem.toPath()).toString())
+            assertEquals("certs/ca-certificates.crt", Files.readSymbolicLink(certPem.toPath()).toString())
             assertEquals("OUTSIDE", outsideTarget.readText())
 
-            // Existing regular file at the symlink path also fails closed without replacing it.
+            // Existing regular file at a generated symlink leaf is safely replaced too.
             Files.delete(certPem.toPath())
             certPem.writeText("GUEST-REGULAR")
             val regularWarnings = prepareScratchStaticOverlay(sourceRootfs, layout)
             assertTrue(
-                "expected non-symlink warning: $regularWarnings",
-                regularWarnings.any { it.contains("etc/ssl/cert.pem") && it.contains("not a symbolic link") },
+                "expected generated symlink replacement warning: $regularWarnings",
+                regularWarnings.any { it.contains("etc/ssl/cert.pem") && it.contains("replaced") },
             )
-            assertEquals("GUEST-REGULAR", certPem.readText())
+            assertTrue(Files.isSymbolicLink(certPem.toPath()))
+            assertEquals("certs/ca-certificates.crt", Files.readSymbolicLink(certPem.toPath()).toString())
+            assertFalse(certPem.readText() == "GUEST-REGULAR")
 
             val outsideOs = File(tmpRoot, "outside-os-release").apply { writeText("OUTSIDE-OS") }
             Files.delete(osRelease.toPath())
             Files.createSymbolicLink(osRelease.toPath(), outsideOs.toPath())
             val osWarnings = prepareScratchStaticOverlay(sourceRootfs, layout)
             assertTrue(
-                "expected os-release target mismatch warning: $osWarnings",
-                osWarnings.any { it.contains("etc/os-release") && it.contains("mismatch") },
+                "expected os-release replacement warning: $osWarnings",
+                osWarnings.any { it.contains("etc/os-release") && it.contains("replaced") },
             )
-            assertEquals(outsideOs.toPath().toString(), Files.readSymbolicLink(osRelease.toPath()).toString())
+            assertEquals("/usr/lib/os-release", Files.readSymbolicLink(osRelease.toPath()).toString())
             assertEquals("OUTSIDE-OS", outsideOs.readText())
 
             layout.cleanup()
@@ -623,6 +625,313 @@ class ScratchOverlayHardeningTest {
             )
             assertFalse(Files.exists(layout.etcDir.resolve("apk/repositories").toPath(), LinkOption.NOFOLLOW_LINKS))
             assertFalse(Files.exists(layout.etcDir.resolve("apk/arch").toPath(), LinkOption.NOFOLLOW_LINKS))
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `restricted directory leaves self heal for generated profile and markers without external writes`() {
+        val tmpRoot = Files.createTempDirectory("scratch_restricted_dir_heal").toFile()
+        try {
+            val sourceRootfs = completeSourceRootfs(File(tmpRoot, "rootfs").apply { mkdirs() })
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            prepareScratchStaticOverlay(sourceRootfs, layout)
+            assertTrue(scratchOverlayMarkersValid(layout))
+
+            val outside = File(tmpRoot, "outside-restricted-dir-target").apply { writeText("OUTSIDE") }
+            val outsideMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outside.toPath()))
+            val targets = listOf(
+                "etc/profile" to layout.etcDir.resolve("profile"),
+                "etc marker" to layout.etcDir.resolve(SCRATCH_OVERLAY_MARKER_FILE),
+                "var marker" to layout.varDir.resolve(SCRATCH_OVERLAY_MARKER_FILE),
+            )
+            for ((label, file) in targets) {
+                // 000 empty directory leaf: rmdir fast path must succeed without external chmod.
+                Files.delete(file.toPath())
+                assertTrue(file.mkdir())
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("---------"))
+                val emptyDirPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("expected reseed after 000 empty dir $label", emptyDirPrep.reseeded)
+                assertTrue("expected regular file $label", file.isFile)
+                assertPosixMode(file, "rw-r--r--")
+                assertTrue(scratchOverlayMarkersValid(layout))
+                assertEquals("OUTSIDE", outside.readText())
+                assertPosixMode(outside, outsideMode)
+
+                // 555 non-empty directory with nested 000 subdirectory and an internal symlink.
+                Files.delete(file.toPath())
+                assertTrue(file.mkdir())
+                File(file, "nested.txt").writeText("NESTED")
+                val nestedDir = File(file, "nested-000").apply { mkdir() }
+                File(nestedDir, "deep.txt").writeText("DEEP")
+                val escape = File(file, "escape")
+                Files.createSymbolicLink(escape.toPath(), outside.toPath())
+                Files.setPosixFilePermissions(nestedDir.toPath(), PosixFilePermissions.fromString("---------"))
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("r-xr-xr-x"))
+                val restrictedDirPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("expected reseed after 555/000 dir $label", restrictedDirPrep.reseeded)
+                assertFalse("$label must not remain a directory", Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS))
+                assertTrue("$label must be restored as a regular file", file.isFile)
+                assertPosixMode(file, "rw-r--r--")
+                if (label == "etc/profile") {
+                    assertTrue(file.readText().contains(SCRATCH_ETC_PROFILE_MARKER_LINE))
+                } else {
+                    assertTrue(file.readText().isNotBlank())
+                }
+                assertTrue(scratchOverlayMarkersValid(layout))
+                assertEquals("OUTSIDE", outside.readText())
+                assertPosixMode(outside, outsideMode)
+            }
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `task rootfs patcher generated files self heal from chmod 000 directories and symlinks`() {
+        val tmpRoot = Files.createTempDirectory("scratch_patcher_files_heal").toFile()
+        try {
+            val sourceRootfs = completeSourceRootfs(File(tmpRoot, "rootfs").apply { mkdirs() })
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(scratchOverlayMarkersValid(layout))
+
+            val outside = File(tmpRoot, "outside-patcher-target").apply { writeText("OUTSIDE") }
+            assertPosixMode(outside, "rw-r--r--")
+            val outsideMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outside.toPath()))
+            val targets = listOf(
+                ".rikkahub-patched",
+                "hosts",
+                "resolv.conf",
+                ".rikkahub-resolv.conf",
+                "hostname",
+                "group",
+                "default/locale",
+            )
+            for (rel in targets) {
+                val file = layout.etcDir.resolve(rel)
+                assertTrue("expected patched file $rel", file.isFile)
+
+                // chmod 000 regular file
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("---------"))
+                prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("/etc/$rel must heal from chmod 000", file.isFile && file.canRead())
+                assertPosixMode(file, "rw-r--r--")
+
+                // directory leaf (restricted non-empty)
+                Files.delete(file.toPath())
+                assertTrue(file.mkdir())
+                File(file, "nested.txt").writeText("NESTED")
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("r-xr-xr-x"))
+                prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertFalse(
+                    "/etc/$rel must not remain a directory",
+                    Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS),
+                )
+                assertTrue("/etc/$rel must heal from directory", file.isFile && file.canRead())
+                assertPosixMode(file, "rw-r--r--")
+
+                // symlink to external target: external target untouched
+                Files.delete(file.toPath())
+                Files.createSymbolicLink(file.toPath(), outside.toPath())
+                prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertFalse("/etc/$rel must not remain a symlink", Files.isSymbolicLink(file.toPath()))
+                assertTrue(file.isFile && file.canRead())
+                assertPosixMode(file, "rw-r--r--")
+                assertEquals("OUTSIDE", outside.readText())
+                assertPosixMode(outside, outsideMode)
+                assertTrue(scratchOverlayMarkersValid(layout))
+            }
+            assertTrue(layout.etcDir.resolve("hosts").readText().contains("localhost"))
+            assertTrue(layout.etcDir.resolve("default/locale").readText().contains("LANG="))
+            assertTrue(layout.etcDir.resolve(".rikkahub-patched").readText().isNotBlank())
+
+            // Marker valid + /etc/hosts 000 directory: healed even without signature change, and
+            // still heals after DNS signature change with marker intact.
+            val markerBefore = layout.etcDir.resolve(".rikkahub-patched").readText()
+            val hosts = layout.etcDir.resolve("hosts")
+            Files.delete(hosts.toPath())
+            assertTrue(hosts.mkdir())
+            Files.setPosixFilePermissions(hosts.toPath(), PosixFilePermissions.fromString("---------"))
+            prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(hosts.isFile && hosts.canRead())
+            assertEquals(markerBefore, layout.etcDir.resolve(".rikkahub-patched").readText())
+
+            Files.delete(hosts.toPath())
+            assertTrue(hosts.mkdir())
+            Files.setPosixFilePermissions(hosts.toPath(), PosixFilePermissions.fromString("---------"))
+            prepareScratchOverlayForCommand(sourceRootfs, layout, listOf("10.0.0.2"))
+            assertTrue(hosts.isFile && hosts.canRead())
+            assertTrue(layout.etcDir.resolve("resolv.conf").readText().contains("nameserver 10.0.0.2"))
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `copied allowlist files self heal from chmod 000 symlink and directory tampering`() {
+        val tmpRoot = Files.createTempDirectory("scratch_allowlist_heal").toFile()
+        try {
+            val sourceRootfs = completeSourceRootfs(File(tmpRoot, "rootfs").apply { mkdirs() })
+            writeSourceFile(sourceRootfs, "etc/services", "http 80/tcp\n")
+            writeSourceFile(sourceRootfs, "var/lib/dpkg/status", "Package: bash\n")
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            val outside = File(tmpRoot, "outside-allowlist-target").apply { writeText("OUTSIDE") }
+            val outsideMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outside.toPath()))
+
+            val targets: List<Pair<String, File>> = listOf(
+                "etc/ssl/certs/ca-certificates.crt" to
+                    layout.etcRootDir.resolve("etc/ssl/certs/ca-certificates.crt"),
+                "etc/services" to layout.etcRootDir.resolve("etc/services"),
+                "etc/apk/repositories" to layout.etcRootDir.resolve("etc/apk/repositories"),
+                "var/lib/dpkg/status" to layout.varDir.resolve("lib/dpkg/status"),
+            )
+            val expectedContents = mapOf(
+                "etc/ssl/certs/ca-certificates.crt" to "CA-BUNDLE",
+                "etc/services" to "http 80/tcp\n",
+                "etc/apk/repositories" to
+                    "https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n" +
+                    "https://dl-cdn.alpinelinux.org/alpine/v3.21/community\n",
+                "var/lib/dpkg/status" to "Package: bash\n",
+            )
+            for ((rel, file) in targets) {
+                val expected = expectedContents.getValue(rel)
+                assertTrue("expected copied allowlist file $rel", file.isFile)
+
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("---------"))
+                val chmodPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("expected reseed after chmod 000 $rel", chmodPrep.reseeded)
+                assertEquals(expected, file.readText())
+                assertPosixMode(file, "rw-r--r--")
+
+                Files.delete(file.toPath())
+                Files.createSymbolicLink(file.toPath(), outside.toPath())
+                val linkPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("expected reseed after symlink $rel", linkPrep.reseeded)
+                assertFalse("$rel must not remain a symlink", Files.isSymbolicLink(file.toPath()))
+                assertEquals(expected, file.readText())
+                assertPosixMode(file, "rw-r--r--")
+                assertEquals("OUTSIDE", outside.readText())
+                assertPosixMode(outside, outsideMode)
+
+                Files.delete(file.toPath())
+                assertTrue(file.mkdir())
+                File(file, "nested.txt").writeText("NESTED")
+                Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("r-xr-xr-x"))
+                val dirPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("expected reseed after directory $rel", dirPrep.reseeded)
+                assertTrue(file.isFile)
+                assertEquals(expected, file.readText())
+                assertPosixMode(file, "rw-r--r--")
+
+                // Deleting an expected copy also self-heals on the next command.
+                Files.delete(file.toPath())
+                val missingPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+                assertTrue("expected reseed after missing $rel", missingPrep.reseeded)
+                assertEquals(expected, file.readText())
+                assertPosixMode(file, "rw-r--r--")
+            }
+            assertTrue(scratchOverlayMarkersValid(layout))
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `tampered uv and fd shims trigger reseed and self heal`() {
+        val tmpRoot = Files.createTempDirectory("scratch_shims_reseed_heal").toFile()
+        try {
+            val sourceRootfs = completeSourceRootfs(File(tmpRoot, "rootfs").apply { mkdirs() })
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(scratchOverlayMarkersValid(layout))
+            val outside = File(tmpRoot, "outside-shim-target").apply { writeText("OUTSIDE") }
+            val outsideMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outside.toPath()))
+
+            val homeUv = layout.homeDir.resolve(".local/bin/uv")
+            Files.setPosixFilePermissions(homeUv.toPath(), PosixFilePermissions.fromString("---------"))
+            val uvPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue("expected reseed for tampered uv", uvPrep.reseeded)
+            assertTrue(homeUv.isFile && homeUv.canRead())
+            assertEquals("UV-BINARY", homeUv.readText())
+            assertPosixMode(homeUv, "rwx------")
+            assertTrue(Files.isSymbolicLink(layout.usrLocalDir.resolve("bin/uv").toPath()))
+            assertEquals("OUTSIDE", outside.readText())
+            assertPosixMode(outside, outsideMode)
+
+            val fdLink = layout.usrLocalDir.resolve("bin/fd")
+            Files.delete(fdLink.toPath())
+            Files.createSymbolicLink(fdLink.toPath(), outside.toPath())
+            val fdPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue("expected reseed for tampered fd symlink", fdPrep.reseeded)
+            assertTrue(Files.isSymbolicLink(fdLink.toPath()))
+            assertEquals("/usr/bin/fdfind", Files.readSymbolicLink(fdLink.toPath()).toString())
+            assertEquals("OUTSIDE", outside.readText())
+            assertPosixMode(outside, outsideMode)
+            assertTrue(scratchOverlayMarkersValid(layout))
+            layout.cleanup()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `missing nested spec dirs are created in place preserving guest tmp and home files`() {
+        val tmpRoot = Files.createTempDirectory("scratch_missing_nested_dirs").toFile()
+        try {
+            val sourceRootfs = completeSourceRootfs(File(tmpRoot, "rootfs").apply { mkdirs() })
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(scratchOverlayMarkersValid(layout))
+
+            val artifact = File(layout.guestTempDir, "artifact.txt").apply { writeText("KEEP-ARTIFACT") }
+            layout.guestTempDir.resolve(".cache").deleteRecursively()
+            layout.guestTempDir.resolve(".runtime").deleteRecursively()
+            val tmpPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(tmpPrep.repaired.contains("guest-tmp"))
+            assertTrue("guest artifact must survive missing nested dir repair", artifact.isFile)
+            assertEquals("KEEP-ARTIFACT", artifact.readText())
+            assertTrue(layout.guestTempDir.resolve(".cache").isDirectory)
+            assertTrue(layout.guestTempDir.resolve(".runtime").isDirectory)
+            assertPosixMode(layout.guestTempDir.resolve(".cache"), "rwxr-xr-x")
+            assertPosixMode(layout.guestTempDir.resolve(".runtime"), "rwx------")
+            assertPosixMode(layout.guestTempDir, "rwxr-xr-x")
+
+            val homeKeep = File(layout.homeDir, "custom.txt").apply { writeText("KEEP-HOME") }
+            layout.homeDir.resolve(".local").deleteRecursively()
+            val homePrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(homePrep.repaired.contains("home"))
+            assertEquals("KEEP-HOME", homeKeep.readText())
+            assertTrue(layout.homeDir.resolve(".local").isDirectory)
+            assertTrue(layout.homeDir.resolve(".local/bin").isDirectory)
+            assertPosixMode(layout.homeDir.resolve(".local"), "rwx------")
+            assertPosixMode(layout.homeDir.resolve(".local/bin"), "rwx------")
+            assertEquals("UV-BINARY", layout.homeDir.resolve(".local/bin/uv").readText())
+
+            val varKeep = File(layout.varDir, "custom.txt").apply { writeText("KEEP-VAR") }
+            layout.varDir.resolve("lib/dpkg").deleteRecursively()
+            val varPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(varPrep.repaired.contains("var"))
+            assertEquals("KEEP-VAR", varKeep.readText())
+            assertTrue(layout.varDir.resolve("lib/dpkg").isDirectory)
+            assertPosixMode(layout.varDir.resolve("lib/dpkg"), "rwxr-xr-x")
+
+            // A type anomaly still triggers full top-level tree repair (symlink must not be followed).
+            val outside = File(tmpRoot, "outside-cache").apply { mkdirs() }
+            val sentinel = File(outside, "keep").apply { writeText("OUTSIDE-CACHE") }
+            layout.guestTempDir.resolve(".cache").deleteRecursively()
+            Files.createSymbolicLink(layout.guestTempDir.resolve(".cache").toPath(), outside.toPath())
+            val symlinkPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(symlinkPrep.repaired.contains("guest-tmp"))
+            assertFalse(Files.isSymbolicLink(layout.guestTempDir.resolve(".cache").toPath()))
+            assertTrue(layout.guestTempDir.resolve(".cache").isDirectory)
+            assertEquals("OUTSIDE-CACHE", sentinel.readText())
             layout.cleanup()
         } finally {
             tmpRoot.deleteRecursively()

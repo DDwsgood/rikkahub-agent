@@ -221,7 +221,7 @@ internal data class ScratchDirLayout(
             WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
                 val parentPath = dirPath.toAbsolutePath()
                 val leafName = parentPath.fileSystem.getPath(leaf)
-                if (!restoreDirectoryPermissionsNoFollow(sds, parentPath, leafName)) {
+                if (!WorkspaceSafeFiles.restoreDirectoryPermissionsNoFollow(sds, parentPath, leafName)) {
                     return@withPinnedDir
                 }
                 runCatching {
@@ -241,109 +241,13 @@ internal data class ScratchDirLayout(
         runCatching { for (entry in sds) names.add(entry.fileName) }
         val parentPath = dirPath.toAbsolutePath()
         for (name in names) {
-            if (!restoreDirectoryPermissionsNoFollow(sds, parentPath, name)) continue
+            if (!WorkspaceSafeFiles.restoreDirectoryPermissionsNoFollow(sds, parentPath, name)) continue
             runCatching {
                 sds.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS).use { child ->
                     makeEntriesRemovableNoFollow(child, parentPath.resolve(name))
                 }
             }
         }
-    }
-
-    /**
-     * Restores owner rwx on a verified real directory before repair/deletion, without ever
-     * chmodding through a symlink. Prefers the FD-relative SecureDirectoryStream view, but older
-     * OpenJDK/Android implementations implement setPermissions via openat(O_RDONLY)+fchmod
-     * (JDK-8357425), which fails EACCES on 000 directories. In that case, after re-verifying the
-     * leaf via pinned NOFOLLOW attributes, leaf inode identity, and parent directory inode
-     * identity, fall back to path-based chmod on the verified real directory.
-     */
-    private fun restoreDirectoryPermissionsNoFollow(
-        sds: SecureDirectoryStream<Path>,
-        dirPath: Path,
-        leafName: Path,
-        mode: String = "rwx------",
-    ): Boolean {
-        val expected = runCatching { PosixFilePermissions.fromString(mode) }.getOrNull() ?: return false
-        val before = runCatching {
-            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                .readAttributes()
-        }.getOrNull() ?: return false
-        if (before.isSymbolicLink || !before.isDirectory) return false
-        val beforeKey = before.fileKey()
-        val dirAbs = dirPath.toAbsolutePath()
-        val fallbackPath = dirAbs.resolve(leafName)
-        if (readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected) return true
-
-        val secureUpdated = runCatching {
-            sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                .setPermissions(expected)
-            true
-        }.getOrDefault(false)
-        if (secureUpdated) {
-            val afterSecure = runCatching {
-                sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                    .readAttributes()
-            }.getOrNull()
-            val secureKey = afterSecure?.fileKey()
-            if (afterSecure != null &&
-                !afterSecure.isSymbolicLink &&
-                afterSecure.isDirectory &&
-                (beforeKey == null || secureKey == null || secureKey == beforeKey) &&
-                readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected
-            ) {
-                return true
-            }
-        }
-
-        val recheck = runCatching {
-            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                .readAttributes()
-        }.getOrNull() ?: return false
-        if (recheck.isSymbolicLink || !recheck.isDirectory) return false
-        val recheckKey = recheck.fileKey()
-        if (beforeKey != null && recheckKey != null && beforeKey != recheckKey) return false
-
-        val parentStreamKey = runCatching {
-            sds.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes().fileKey()
-        }.getOrNull()
-        val parentPathKey = runCatching {
-            Files.readAttributes(
-                dirAbs,
-                BasicFileAttributes::class.java,
-                LinkOption.NOFOLLOW_LINKS,
-            ).fileKey()
-        }.getOrNull()
-        if (parentStreamKey != null && parentPathKey != null && parentStreamKey != parentPathKey) {
-            return false
-        }
-
-        runCatching {
-            Files.setPosixFilePermissions(fallbackPath, expected)
-        }
-        val after = runCatching {
-            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                .readAttributes()
-        }.getOrNull() ?: return false
-        if (after.isSymbolicLink || !after.isDirectory) return false
-        val afterKey = after.fileKey()
-        if (beforeKey != null && afterKey != null && afterKey != beforeKey) return false
-        return readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected
-    }
-
-    private fun readPosixPermissionsNoFollow(
-        sds: SecureDirectoryStream<Path>,
-        leafName: Path,
-        fallbackPath: Path,
-    ): Set<PosixFilePermission>? {
-        runCatching {
-            sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                .readAttributes()
-                .permissions()
-        }.getOrNull()?.let { return it }
-        return runCatching {
-            Files.getPosixFilePermissions(fallbackPath, LinkOption.NOFOLLOW_LINKS)
-        }.getOrNull()
     }
 
     private fun ensureBaseDirStrict() {
@@ -486,10 +390,36 @@ internal data class ScratchDirLayout(
         if (segments.isEmpty()) return false
         val parentSegments = segments.dropLast(1)
         val leaf = segments.last()
-        return WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
+        return WorkspaceSafeFiles.withPinnedDirAndRoot(
+            baseDir,
+            parentSegments,
+            createMissing = false,
+        ) { rootSds, rootPath, sds, dirPath, _ ->
             val parentPath = dirPath.toAbsolutePath()
             val leafName = parentPath.fileSystem.getPath(leaf)
-            restoreDirectoryPermissionsNoFollow(sds, parentPath, leafName, mode)
+            val existingAttrs = try {
+                sds.getFileAttributeView(
+                    leafName,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+            } catch (_: NoSuchFileException) {
+                null
+            }
+            if (existingAttrs == null) {
+                // Missing nested spec directory: create it in place (parent-first specs order)
+                // instead of deleting the whole top-level tree and losing guest contents like /tmp.
+                WorkspaceSafeFiles.createDirectoryInPinnedDir(
+                    rootSds = rootSds,
+                    rootPath = rootPath,
+                    parentSds = sds,
+                    childName = leaf,
+                    failIfExists = false,
+                )
+            } else if (existingAttrs.isSymbolicLink || !existingAttrs.isDirectory) {
+                return@withPinnedDirAndRoot false
+            }
+            WorkspaceSafeFiles.restoreDirectoryPermissionsNoFollow(sds, parentPath, leafName, mode)
         }
     }
 
@@ -645,6 +575,8 @@ internal fun buildRestrictedScratchBindMounts(
         }
         for (name in SCRATCH_OPTIONAL_HOST_DEVICES) {
             val source = File("/dev", name)
+            // Optional devices may be absent, a symlink, or denied by SELinux getattr (e.g.
+            // /dev/full on Android untrusted_app); skip fail-closed and keep the placeholder.
             val attrs = runCatching {
                 Files.readAttributes(
                     source.toPath(),

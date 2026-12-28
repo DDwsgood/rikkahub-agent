@@ -59,6 +59,25 @@ STATE_ROOT="${DEVICE_DEBUG_OUTPUT_ROOT:-/home/ddwsgood/swarm-research/device-deb
 STATE_DIR="$STATE_ROOT/device-state"
 STATE_FILE=""
 DEVICE_SERIAL=""
+STATE_REQUIRED_KEYS=(
+  "version"
+  "serial"
+  "package"
+  "secure.enabled_accessibility_services"
+  "secure.enabled_notification_listeners"
+  "secure.accessibility_enabled"
+  "appops.MANAGE_EXTERNAL_STORAGE"
+  "appops.MANAGE_EXTERNAL_STORAGE.present"
+  "appops.MANAGE_EXTERNAL_STORAGE.mode"
+  "appops.SYSTEM_ALERT_WINDOW"
+  "appops.SYSTEM_ALERT_WINDOW.present"
+  "appops.SYSTEM_ALERT_WINDOW.mode"
+  "permission.POST_NOTIFICATIONS"
+  "permission.MANAGE_EXTERNAL_STORAGE"
+  "deviceidle_whitelisted"
+  "notification_listener_component_present"
+  "accessibility_component_present"
+)
 
 ADB=(adb)
 if [[ -n "$SERIAL" ]]; then
@@ -120,6 +139,10 @@ check_adb_device() {
       *)
         DEVICE_SERIAL="$dry_serial"
         say "[dry-run] connected device serial: $DEVICE_SERIAL"
+        if [[ -n "$SERIAL" && "$DEVICE_SERIAL" != "$SERIAL" ]]; then
+          echo "Requested --serial '$SERIAL' but adb reports connected device serial '$DEVICE_SERIAL'." >&2
+          exit 1
+        fi
         ;;
     esac
     return 0
@@ -235,8 +258,11 @@ appops_mode_from_raw() {
 }
 
 appops_get_raw() {
-  local op="$1"
-  "${ADB[@]}" shell appops get "$PKG" "$op" 2>/dev/null | tr -d '\r' || true
+  local op="$1" out
+  if ! out="$("${ADB[@]}" shell appops get "$PKG" "$op" 2>/dev/null)"; then
+    return 1
+  fi
+  printf '%s' "${out//$'\r'/}"
 }
 
 appops_get_raw_snapshot() {
@@ -274,9 +300,21 @@ permission_state_snapshot() {
     return 1
   fi
   out="${out//$'\r'/}"
-  if [[ -z "${out//[[:space:]]/}" || "$out" == *"Unable to find package"* ]]; then
+  if [[ -z "${out//[[:space:]]/}" ]]; then
+    echo "Empty package permission output for $PKG from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  if [[ "$out" == *"Unable to find package"* ]]; then
     printf '0'
     return 0
+  fi
+  if printf '%s\n' "$out" | grep -Eiq '^[[:space:]]*(error|exception|java\.|android\.os\.|securityexception|permission denial|can.t find service|unknown command|usage:)'; then
+    echo "Error reading package permissions for $PKG from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  if [[ "$out" != *"Package ["* && "$out" != *"android.permission."* ]]; then
+    echo "Unexpected package permission output for $PKG from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
   fi
   if printf '%s\n' "$out" | grep -qF "android.permission.${perm}: granted=true"; then
     printf '1'
@@ -292,12 +330,47 @@ deviceidle_whitelisted_snapshot() {
     return 1
   fi
   out="${out//$'\r'/}"
+  if [[ -z "${out//[[:space:]]/}" ]]; then
+    echo "Empty deviceidle whitelist output from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  if printf '%s\n' "$out" | grep -Eiq '^[[:space:]]*(error|exception|java\.|android\.os\.|securityexception|permission denial|can.t find service|unknown command|usage:)'; then
+    echo "Error reading deviceidle whitelist from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
   pkg_re="${PKG//./\\.}"
   if printf '%s\n' "$out" | grep -Eq "(^|[^A-Za-z0-9_.])${pkg_re}([^A-Za-z0-9_.]|$)"; then
     printf '1'
   else
     printf '0'
   fi
+}
+
+validate_path_no_symlink_ancestors() {
+  local raw="$1" label="$2"
+  local path="$raw" current="" part
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  local IFS='/'
+  local -a parts
+  read -r -a parts <<< "$path"
+  for part in "${parts[@]}"; do
+    if [[ -z "$part" || "$part" == "." ]]; then
+      continue
+    fi
+    if [[ "$part" == ".." ]]; then
+      current="$(dirname "$current")"
+      continue
+    fi
+    current="${current}/${part}"
+    if [[ -L "$current" ]]; then
+      echo "Refusing $label path with a symlink ancestor: $current" >&2
+      return 1
+    fi
+    if [[ "$current" != "$path" && -e "$current" && ! -d "$current" ]]; then
+      echo "Refusing $label path with a non-directory ancestor: $current" >&2
+      return 1
+    fi
+  done
 }
 
 validate_state_file_path() {
@@ -313,12 +386,41 @@ validate_state_file_path() {
     echo "Refusing --state-file path that is not a regular file: $STATE_FILE" >&2
     exit 1
   fi
+  if ! validate_path_no_symlink_ancestors "$STATE_FILE" "--state-file"; then
+    exit 1
+  fi
   local parent
   parent="$(dirname "$STATE_FILE")"
   if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
     echo "Refusing --state-file parent that is a symlink or not a directory: $parent" >&2
     exit 1
   fi
+}
+
+validate_state_file_integrity() {
+  local action="$1"
+  [[ -f "$STATE_FILE" ]] || return 0
+  local version
+  if ! version="$(read_state_value "version" 2>/dev/null)" || [[ "$version" != "1" ]]; then
+    if [[ "$action" == "revert" ]]; then
+      say "Warning: state file $STATE_FILE has missing or unsupported version; ignoring it and using surgical fallback."
+      return 2
+    fi
+    echo "Refusing: state file $STATE_FILE has missing or unsupported version (expected version=1)." >&2
+    return 1
+  fi
+  local key
+  for key in "${STATE_REQUIRED_KEYS[@]}"; do
+    if ! read_state_value "$key" >/dev/null 2>&1; then
+      if [[ "$action" == "revert" ]]; then
+        say "Warning: state file $STATE_FILE is missing required field '$key'; ignoring it and using surgical fallback."
+        return 2
+      fi
+      echo "Refusing: state file $STATE_FILE is missing required field '$key'." >&2
+      return 1
+    fi
+  done
+  return 0
 }
 
 state_file_serial() {
@@ -362,6 +464,9 @@ save_state() {
     echo "Cannot determine connected device serial; refusing to save state file." >&2
     exit 1
   fi
+  if ! validate_path_no_symlink_ancestors "$STATE_FILE" "--state-file"; then
+    return 1
+  fi
   if [[ -f "$STATE_FILE" ]]; then
     chmod 600 "$STATE_FILE" 2>/dev/null || true
     say "Keeping existing pre-setup state file: $STATE_FILE"
@@ -393,35 +498,65 @@ save_state() {
     *) accessibility_present=0 ;;
   esac
 
-  mkdir -p "$STATE_DIR" "$(dirname "$STATE_FILE")"
-  chmod 700 "$STATE_ROOT" "$STATE_DIR" 2>/dev/null || true
-  local old_umask tmp
+  local old_umask tmpdir tmp tmp_ok=1
   old_umask="$(umask)"
   umask 077
-  tmp="${STATE_FILE}.tmp.$$"
-  {
-    state_write "version" "1"
-    state_write "serial" "$DEVICE_SERIAL"
-    state_write "package" "$PKG"
-    state_write "secure.enabled_accessibility_services" "$secure_accessibility"
-    state_write "secure.enabled_notification_listeners" "$secure_notification"
-    state_write "secure.accessibility_enabled" "$secure_enabled"
-    state_write "appops.MANAGE_EXTERNAL_STORAGE" "$manage_raw"
-    state_write "appops.MANAGE_EXTERNAL_STORAGE.present" "$manage_present"
-    state_write "appops.MANAGE_EXTERNAL_STORAGE.mode" "$manage_mode"
-    state_write "appops.SYSTEM_ALERT_WINDOW" "$alert_raw"
-    state_write "appops.SYSTEM_ALERT_WINDOW.present" "$alert_present"
-    state_write "appops.SYSTEM_ALERT_WINDOW.mode" "$alert_mode"
-    state_write "permission.POST_NOTIFICATIONS" "$perm_post"
-    state_write "permission.MANAGE_EXTERNAL_STORAGE" "$perm_manage"
-    state_write "deviceidle_whitelisted" "$whitelisted"
-    state_write "notification_listener_component_present" "$listener_present"
-    state_write "accessibility_component_present" "$accessibility_present"
-  } > "$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$STATE_FILE"
-  chmod 600 "$STATE_FILE"
+  if ! mkdir -p "$STATE_DIR" "$(dirname "$STATE_FILE")"; then
+    umask "$old_umask"
+    echo "Cannot create state directory" >&2
+    return 1
+  fi
+  chmod 700 "$STATE_ROOT" "$STATE_DIR" 2>/dev/null || true
+  if ! tmpdir="$(mktemp -d "${STATE_FILE}.tmp.XXXXXX")"; then
+    umask "$old_umask"
+    echo "Failed to create temporary state directory" >&2
+    return 1
+  fi
+  tmp="${tmpdir}/state"
+  if ( set -C; {
+      state_write "version" "1"
+      state_write "serial" "$DEVICE_SERIAL"
+      state_write "package" "$PKG"
+      state_write "secure.enabled_accessibility_services" "$secure_accessibility"
+      state_write "secure.enabled_notification_listeners" "$secure_notification"
+      state_write "secure.accessibility_enabled" "$secure_enabled"
+      state_write "appops.MANAGE_EXTERNAL_STORAGE" "$manage_raw"
+      state_write "appops.MANAGE_EXTERNAL_STORAGE.present" "$manage_present"
+      state_write "appops.MANAGE_EXTERNAL_STORAGE.mode" "$manage_mode"
+      state_write "appops.SYSTEM_ALERT_WINDOW" "$alert_raw"
+      state_write "appops.SYSTEM_ALERT_WINDOW.present" "$alert_present"
+      state_write "appops.SYSTEM_ALERT_WINDOW.mode" "$alert_mode"
+      state_write "permission.POST_NOTIFICATIONS" "$perm_post"
+      state_write "permission.MANAGE_EXTERNAL_STORAGE" "$perm_manage"
+      state_write "deviceidle_whitelisted" "$whitelisted"
+      state_write "notification_listener_component_present" "$listener_present"
+      state_write "accessibility_component_present" "$accessibility_present"
+    } > "$tmp" ); then
+    if [[ -L "$tmp" || ! -f "$tmp" ]]; then
+      echo "Refusing unsafe temporary state file" >&2
+      tmp_ok=0
+    elif ! chmod 600 "$tmp"; then
+      echo "Failed to secure temporary state file" >&2
+      tmp_ok=0
+    elif ! mv -T "$tmp" "$STATE_FILE"; then
+      echo "Failed to install state file" >&2
+      tmp_ok=0
+    elif [[ ! -f "$STATE_FILE" || -L "$STATE_FILE" ]]; then
+      echo "Refusing unsafe installed state file" >&2
+      tmp_ok=0
+    elif ! chmod 600 "$STATE_FILE"; then
+      echo "Failed to secure state file" >&2
+      tmp_ok=0
+    fi
+  else
+    echo "Failed to write temporary state file" >&2
+    tmp_ok=0
+  fi
+  rm -rf -- "$tmpdir"
   umask "$old_umask"
+  if [[ "$tmp_ok" -ne 1 ]]; then
+    return 1
+  fi
   say "Saved pre-setup device state: $STATE_FILE"
 }
 
@@ -554,12 +689,20 @@ restore_appops_from_state() {
     fi
   done
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    local need_package_reset=0
+    local need_package_reset=0 after_mode
     for idx in 0 1; do
       if [[ "${present_flags[$idx]}" == "1" ]]; then continue; fi
       op="${ops[$idx]}"
-      after="$(appops_get_raw "$op")"
-      if [[ -n "$(appops_mode_from_raw "$after")" ]]; then
+      if ! after="$(appops_get_raw "$op")"; then
+        echo "Warning: failed to verify appops reset for $op; using package-wide reset fallback." >&2
+        need_package_reset=1
+        continue
+      fi
+      after_mode="$(appops_mode_from_raw "$after")"
+      if [[ -n "$after_mode" ]]; then
+        need_package_reset=1
+      elif [[ -n "${after//[[:space:]]/}" && "$after" != *"No operations."* ]]; then
+        echo "Warning: unexpected appops verification output for $op; using package-wide reset fallback." >&2
         need_package_reset=1
       fi
     done
@@ -586,9 +729,18 @@ reset_appops_fallback() {
     fi
   done
   if [[ "$DRY_RUN" -eq 0 ]]; then
+    local after_mode
     for op in "${ops[@]}"; do
-      after="$(appops_get_raw "$op")"
-      if [[ -n "$(appops_mode_from_raw "$after")" ]]; then
+      if ! after="$(appops_get_raw "$op")"; then
+        echo "Warning: failed to verify appops reset for $op; using package-wide reset fallback." >&2
+        need_package_reset=1
+        continue
+      fi
+      after_mode="$(appops_mode_from_raw "$after")"
+      if [[ -n "$after_mode" ]]; then
+        need_package_reset=1
+      elif [[ -n "${after//[[:space:]]/}" && "$after" != *"No operations."* ]]; then
+        echo "Warning: unexpected appops verification output for $op; using package-wide reset fallback." >&2
         need_package_reset=1
       fi
     done
@@ -687,7 +839,10 @@ if [[ "$REVERT" -eq 1 ]]; then
   STATE_FILE_USABLE=0
   if [[ -f "$STATE_FILE" ]]; then
     rc=0
-    validate_state_file_serial revert || rc=$?
+    validate_state_file_integrity revert || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      validate_state_file_serial revert || rc=$?
+    fi
     if [[ "$rc" -eq 0 ]]; then
       STATE_FILE_USABLE=1
     elif [[ "$rc" -eq 2 ]]; then
@@ -700,6 +855,7 @@ if [[ "$REVERT" -eq 1 ]]; then
   exit 0
 fi
 
+validate_state_file_integrity setup || exit 1
 validate_state_file_serial setup || exit 1
 
 if [[ "$NO_GRANTS" -eq 0 ]]; then

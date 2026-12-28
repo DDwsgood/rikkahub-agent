@@ -46,14 +46,21 @@ abort; individual grant commands are best-effort because OEM/Android versions ma
   `SYSTEM_ALERT_WINDOW`, and known permission grant states to a 0600 host state file (no secrets):
   `$DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<actual-adb-serial>.state`
   (default output root `/home/ddwsgood/swarm-research/device-debug`; override with `--state-file`,
-  which rejects symlink/directory/non-regular targets). The file records the actual serial
-  returned by `adb get-serialno`; setup, `--revert`, and `--dry-run` (when a device is reachable)
-  validate it against the currently connected device and refuse on mismatch so state from device
-  A is not reused/restored on device B. Critical settings/appops/permission/whitelist reads use
-  strict error checks: a failed or empty read aborts before any state file is written, avoiding
-  incomplete snapshots. Appops parsing accepts Android 15/16 `Uid mode:`/`Default mode:` lines
-  and dual-line output (first valid `allow|deny|ignore|foreground|default` mode). Existing
-  matching state files are reused so a second setup run preserves the true pre-setup baseline.
+  which rejects state paths whose final component or any ancestor is a symlink, as well as
+  directory/non-regular targets). The file records the actual serial returned by
+  `adb get-serialno` and must carry `version=1` plus all required fields; setup refuses an
+  existing incomplete/corrupt state file, while `--revert` warns and falls back to surgical
+  removal. Setup, `--revert`, and `--dry-run` (when a device is reachable) validate the serial
+  against the currently connected device and refuse on mismatch so state from device A is not
+  reused/restored on device B; `--dry-run --serial X` also refuses when the reachable device
+  reports a different serial. Critical settings/appops/permission/whitelist reads use strict
+  error checks: adb failure, empty output, or non-empty error text (exit code 0) aborts before
+  any state file is written, avoiding incomplete snapshots. Appops parsing accepts Android
+  15/16 `Uid mode:`/`Default mode:` lines and dual-line output, but only the first valid
+  `allow|deny|ignore|foreground|default` mode is recorded/restored (separate Uid vs package
+  modes are not preserved). Existing matching state files are reused so a second setup run
+  preserves the true pre-setup baseline. The state file is written via a private temp directory
+  + noclobber temp file with symlink checks and cleanup on failure.
 - installs/updates the debug APK (`adb install -r -t`),
 - grants `POST_NOTIFICATIONS` and `MANAGE_EXTERNAL_STORAGE` (appops `allow`) plus overlay appop,
 - appends the RikkaHub debug components to `enabled_accessibility_services` and
@@ -75,15 +82,16 @@ membership, and only disallows the notification listener if it was not allowed b
 For appops recorded as originally absent (`No operations`/empty), revert requests
 `appops reset <pkg> <op>`; because current AOSP only implements package-wide
 `appops reset <pkg>` (rejecting a second argument), the script verifies the result and falls
-back to package-wide reset, then re-applies any originally-present tracked appops (other
-appops of the dedicated debug package may therefore be reset). If the state file is missing (for
+back to package-wide reset when a mode remains, when the verification read fails, or when it
+returns unexpected non-`No operations.` text; it then re-applies any originally-present tracked
+appops (other appops of the dedicated debug package may therefore be reset). If the state file is missing (for
 example, grants were applied by an older script) or its serial is unreadable during revert, it
 falls back to surgical removal with appops reset and warns that pre-existing package-level grants
 may be revoked. A state file for a different device serial is refused rather than reused. Any
 entries added to the same recorded secure-setting keys *after* setup are overwritten by the
 saved snapshot. `--dry-run` prints commands and the state path without writing state files or
 changing the device (it only performs the read-only serial check when adb/device is available;
-mismatch with a saved state file is refused).
+mismatch with `--serial` or a saved state file is refused).
 
 Manual equivalents are documented at the end of this file. No port forwarding is required for
 the bridge; the existing `DeviceSmokeTest` manages its own `adb reverse` when used.
@@ -688,10 +696,11 @@ no longer needed.
   canonicalization and the bounded `FileInputStream` read is accepted for this debug-only,
   DUMP-protected bridge (same trust boundary as adb shell), while reads remain size-bounded.
 - Report files use unique temp names and NIO `ATOMIC_MOVE`/`REPLACE_EXISTING` with a non-atomic
-  move and a legacy fallback that backs up any existing target before replacing it and restores
-  the backup if the final rename fails (keeping the backup and logging its name only if restore
-  itself also fails); the fallback is only a last-resort compatibility path (same-action requests
-  are already serialized).
+  move and a legacy fallback that backs up any existing target before replacing it, restores the
+  backup if the final rename fails or throws, and logs the backup name if restore fails; the
+  backup is also deleted after a successful replacement, with deletion failure logged and the
+  backup name reported (left on disk) rather than silently ignored. The fallback is only a
+  last-resort compatibility path (same-action requests are already serialized).
 - Setup state is keyed and validated by actual adb serial; older state files named
   `setup-default.state` were written by older scripts with literal serial `default`, so they will
   never match a real adb serial and cannot be reused via `--state-file` (the serial check refuses

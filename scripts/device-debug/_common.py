@@ -302,6 +302,46 @@ def remove_device_file(
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
 
 
+def _parse_env_value(raw: str) -> str:
+    """Parse one env value: quoted strings may be followed by a trailing # comment."""
+    raw = raw.strip()
+    if not raw:
+        return ""
+    if raw[0] in ("'", '"'):
+        quote_char = raw[0]
+        chars: List[str] = []
+        i = 1
+        escaped = False
+        closed = False
+        while i < len(raw):
+            ch = raw[i]
+            if quote_char == '"' and escaped:
+                if ch == "n":
+                    chars.append("\n")
+                elif ch == "r":
+                    chars.append("\r")
+                elif ch == '"':
+                    chars.append('"')
+                elif ch == "\\":
+                    chars.append("\\")
+                else:
+                    chars.append(ch)
+                escaped = False
+            elif quote_char == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote_char:
+                closed = True
+                i += 1
+                break
+            else:
+                chars.append(ch)
+            i += 1
+        if closed:
+            # Anything after the closing quote should be whitespace and/or a # comment.
+            return "".join(chars)
+    return re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+
+
 def parse_env_file(path: Path) -> Dict[str, str]:
     result: Dict[str, str] = {}
     try:
@@ -316,18 +356,7 @@ def parse_env_file(path: Path) -> Dict[str, str]:
         if not match:
             continue
         name, raw = match.group(1), match.group(2).strip()
-        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
-            value = raw[1:-1]
-            if raw[0] == '"':
-                value = (
-                    value.replace("\\n", "\n")
-                    .replace("\\r", "\r")
-                    .replace('\\"', '"')
-                    .replace("\\\\", "\\")
-                )
-        else:
-            value = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
-        result[name] = value
+        result[name] = _parse_env_value(raw)
     return result
 
 
@@ -514,6 +543,31 @@ def redact_text(text: str, secrets: Iterable[str]) -> Tuple[str, int]:
     return text, count + n1 + n2 + n3 + n4
 
 
+def redact_json_values(value: Any, secrets: Iterable[str]) -> Tuple[Any, int]:
+    """Recursively redact every string value before JSON serialization (keeps JSON valid)."""
+    count = 0
+
+    def walk(node: Any) -> Any:
+        nonlocal count
+        if isinstance(node, str):
+            redacted, n = redact_text(node, secrets)
+            count += n
+            return redacted
+        if isinstance(node, dict):
+            return {key: walk(item) for key, item in node.items()}
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        return node
+
+    return walk(value), count
+
+
+def redact_json_text(value: Any, secrets: Iterable[str], *, indent: int = 2) -> Tuple[str, int]:
+    """Return valid JSON with string values redacted (never applies regexes to JSON syntax)."""
+    sanitized, count = redact_json_values(value, secrets)
+    return json.dumps(sanitized, indent=indent, ensure_ascii=False), count
+
+
 def redact_json(value: Any) -> Any:
     if isinstance(value, dict):
         result = {}
@@ -536,17 +590,58 @@ def redact_json(value: Any) -> Any:
     return value
 
 
+def _ensure_private_parent(path: Path) -> None:
+    """Create parent directories while refusing any existing symlink component."""
+    parent = path.parent
+    if parent.anchor:
+        current = Path(parent.anchor)
+        parts = parent.parts[1:]
+    else:
+        current = Path(".")
+        parts = parent.parts
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise OSError(f"Refusing symbolic link in output directory path: {current}")
+        if current.exists():
+            if not current.is_dir():
+                raise OSError(f"Output parent is not a directory: {current}")
+        else:
+            current.mkdir(mode=0o700)
+            try:
+                os.chmod(current, 0o700)
+            except OSError:
+                pass
+
+
 def write_private_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = Path(os.path.abspath(str(path)))
+    _ensure_private_parent(path)
+    existed_before = os.path.lexists(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     flags |= getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_CLOEXEC", 0)
     fd = os.open(str(path), flags, mode)
+    created_new = not existed_before
     try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
-            handle.write(data)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = -1
+            if created_new:
+                try:
+                    os.unlink(str(path))
+                except OSError:
+                    pass
+            raise
     finally:
         if fd >= 0:
             try:

@@ -752,10 +752,13 @@ def main() -> int:
             summary, unknown_keys = safe_config_summary(config)
             print(redact_dry_run_json(summary, dry_run_secrets))
             if unknown_keys:
+                safe_unknown_keys = list(dict.fromkeys(
+                    redact_text(key, dry_run_secrets)[0] for key in unknown_keys
+                ))
                 print(
                     "Warning: --config-json contains keys outside the known schema; unknown field values "
                     "are omitted from this summary and ignored by the importer: "
-                    + ", ".join(unknown_keys[:50]),
+                    + ", ".join(safe_unknown_keys[:50]),
                     file=sys.stderr,
                 )
         else:

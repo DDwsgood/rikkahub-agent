@@ -50,6 +50,13 @@ case "$cmd" in
           exit 1
         fi
         if [[ -n "${FAKE_APOPS_RESET_DIR:-}" && -f "$FAKE_APOPS_RESET_DIR/reset_$op" ]]; then
+          if [[ "${FAKE_APOPS_VERIFY_FAIL:-}" == "1" ]]; then
+            exit 1
+          fi
+          if [[ -n "${FAKE_APOPS_GET_OVERFLOW:-}" ]]; then
+            printf '%s\n' "$FAKE_APOPS_GET_OVERFLOW"
+            exit 0
+          fi
           printf 'No operations.\n'
           exit 0
         fi
@@ -85,6 +92,10 @@ case "$cmd" in
         fi
         ;;
       "dumpsys deviceidle whitelist"*)
+        if [[ "${FAKE_FAIL_READ:-}" == "deviceidle" ]]; then exit 1; fi
+        printf '%s\n' "${FAKE_DEVICEIDLE:-user,system}"
+        ;;
+      "dumpsys deviceidle whitelist "*)
         if [[ "${FAKE_FAIL_READ:-}" == "deviceidle" ]]; then exit 1; fi
         printf '%s\n' "${FAKE_DEVICEIDLE:-user,system}"
         ;;
@@ -152,7 +163,58 @@ grep -q 'shell appops get excp.rikkahub.bot.debug MANAGE_EXTERNAL_STORAGE' "$FAK
 grep -q 'shell appops get excp.rikkahub.bot.debug SYSTEM_ALERT_WINDOW' "$FAKE_ADB_LOG" \
   || fail "save_state did not read SYSTEM_ALERT_WINDOW"
 
-# --- Serial validation / mismatch refusal ---
+# --- Preset temp symlink must not be followed; failed install cleans temp dir ---
+export STATE_ROOT="$TMP/state-root"
+export STATE_DIR="$TMP/state-root/device-state"
+mkdir -p "$STATE_DIR"
+STATE_FILE="$STATE_DIR/preset.state"
+VICTIM="$TMP/preset-victim.txt"
+printf 'unchanged' > "$VICTIM"
+ln -s "$VICTIM" "${STATE_FILE}.tmp.$$"
+save_state >/dev/null
+check_eq "$(cat "$VICTIM")" "unchanged" "preset temp symlink target was modified"
+[[ -f "$STATE_FILE" && ! -L "$STATE_FILE" ]] || fail "save_state failed with preset temp symlink"
+check_eq "$(stat -c %a "$STATE_FILE")" "600" "preset state file mode"
+rm -f "${STATE_FILE}.tmp.$$"
+
+FAIL_TARGET="$STATE_DIR/fail-target"
+mkdir -p "$FAIL_TARGET"
+STATE_FILE="$FAIL_TARGET"
+if save_state >"$TMP/logs/save-fail.out" 2>&1; then
+  fail "save_state overwrote a directory target"
+fi
+leftover_tmp="$(find "$STATE_DIR" -maxdepth 1 -name 'fail-target.tmp.*' | wc -l)"
+check_eq "$leftover_tmp" "0" "temporary state directory left behind on failure"
+
+# Restore test state locations for subsequent main/function tests.
+export STATE_ROOT="${DEVICE_DEBUG_OUTPUT_ROOT}"
+export STATE_DIR="$TMP/state"
+
+# --- Serial validation / mismatch and state integrity ---
+write_complete_state() {
+  local file="$1" serial="${2:-DEVICE-A}"
+  {
+    state_write "version" "1"
+    state_write "serial" "$serial"
+    state_write "package" "$PKG"
+    state_write "secure.enabled_accessibility_services" "null"
+    state_write "secure.enabled_notification_listeners" "null"
+    state_write "secure.accessibility_enabled" "null"
+    state_write "appops.MANAGE_EXTERNAL_STORAGE" "No operations."
+    state_write "appops.MANAGE_EXTERNAL_STORAGE.present" "0"
+    state_write "appops.MANAGE_EXTERNAL_STORAGE.mode" "allow"
+    state_write "appops.SYSTEM_ALERT_WINDOW" "No operations."
+    state_write "appops.SYSTEM_ALERT_WINDOW.present" "0"
+    state_write "appops.SYSTEM_ALERT_WINDOW.mode" "allow"
+    state_write "permission.POST_NOTIFICATIONS" "0"
+    state_write "permission.MANAGE_EXTERNAL_STORAGE" "0"
+    state_write "deviceidle_whitelisted" "0"
+    state_write "notification_listener_component_present" "0"
+    state_write "accessibility_component_present" "0"
+  } > "$file"
+  chmod 600 "$file"
+}
+
 STATE_FILE="$TMP/state/mismatch.state"
 {
   state_write "version" "1"
@@ -171,6 +233,59 @@ DEVICE_SERIAL="DEVICE-A"
 rc=0
 validate_state_file_serial revert >/dev/null 2>&1 || rc=$?
 check_eq "$rc" "2" "unreadable serial revert fallback code"
+
+STATE_FILE="$TMP/state/complete.state"
+write_complete_state "$STATE_FILE" "DEVICE-A"
+validate_state_file_integrity setup || fail "complete state file was rejected"
+validate_state_file_integrity revert || fail "complete state file rejected for revert"
+
+BAD_VERSION_STATE="$TMP/state/bad-version.state"
+{
+  grep -v $'^version\t' "$STATE_FILE" || true
+  printf 'version\t%s\n' "$(printf '2' | base64 | tr -d '\n')"
+} > "$BAD_VERSION_STATE"
+chmod 600 "$BAD_VERSION_STATE"
+STATE_FILE="$BAD_VERSION_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/bad-version-setup.out" 2>&1; then
+  fail "unsupported state version accepted for setup"
+fi
+grep -q "unsupported version" "$TMP/logs/bad-version-setup.out" || fail "unsupported version refusal missing"
+rc=0
+validate_state_file_integrity revert >"$TMP/logs/bad-version-revert.out" 2>&1 || rc=$?
+check_eq "$rc" "2" "corrupt state revert fallback code"
+grep -q "using surgical fallback" "$TMP/logs/bad-version-revert.out" || fail "corrupt state revert fallback warning missing"
+
+MISSING_KEY_STATE="$TMP/state/missing-key.state"
+{
+  grep -v $'^package\t' "$TMP/state/complete.state" || true
+} > "$MISSING_KEY_STATE"
+chmod 600 "$MISSING_KEY_STATE"
+STATE_FILE="$MISSING_KEY_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/missing-key-setup.out" 2>&1; then
+  fail "state file missing required key accepted for setup"
+fi
+grep -q "missing required field" "$TMP/logs/missing-key-setup.out" || fail "missing key refusal missing"
+rc=0
+validate_state_file_integrity revert >"$TMP/logs/missing-key-revert.out" 2>&1 || rc=$?
+check_eq "$rc" "2" "missing key revert fallback code"
+
+# Main flow refuses an incomplete existing state file and reverts corrupt ones via fallback.
+if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/integrity-out" \
+  FAKE_ADB_LOG="$TMP/logs/integrity-setup.log" FAKE_ADB_SERIAL="DEVICE-A" \
+  bash "$SETUP" --skip-install --no-grants --serial DEVICE-A --state-file "$MISSING_KEY_STATE" \
+  >"$TMP/logs/integrity-setup.out" 2>&1; then
+  fail "setup accepted incomplete existing state file"
+fi
+grep -q "Refusing" "$TMP/logs/integrity-setup.out" || fail "incomplete state refusal missing in setup"
+
+if ! PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/integrity-out" \
+  FAKE_ADB_LOG="$TMP/logs/integrity-revert.log" FAKE_ADB_SERIAL="DEVICE-A" \
+  bash "$SETUP" --revert --state-file "$BAD_VERSION_STATE" \
+  >"$TMP/logs/integrity-revert.out" 2>&1; then
+  fail "revert with corrupt state file did not fall back cleanly"
+fi
+grep -q "using surgical fallback" "$TMP/logs/integrity-revert.out" \
+  || fail "revert corrupt-state fallback warning missing in main flow"
 
 # --- Appops restore: Uid-mode-present op restored; absent op reset (per-op, fallback path) ---
 make_restore_state() {
@@ -214,6 +329,29 @@ grep -q 'shell appops reset excp.rikkahub.bot.debug$' "$FAKE_ADB_LOG" \
 grep -q 'shell appops set excp.rikkahub.bot.debug MANAGE_EXTERNAL_STORAGE allow' "$FAKE_ADB_LOG" \
   || fail "restore did not re-apply present appop after package reset"
 
+# Verification reads that return non-No-operations error text (exit 0) or adb failure must
+# trigger the package-wide reset fallback instead of being mistaken for a successful reset.
+export FAKE_APOPS_RESET_EFFECTIVE=1
+export FAKE_ADB_LOG="$TMP/logs/restore-verify-overflow.log"
+rm -f "$FAKE_APOPS_RESET_DIR"/reset_*
+export FAKE_APOPS_GET_OVERFLOW="Error: transient appops read failure"
+restore_appops_from_state >"$TMP/logs/restore-verify-overflow.out" 2>&1
+grep -q 'shell appops reset excp.rikkahub.bot.debug$' "$FAKE_ADB_LOG" \
+  || fail "unexpected appops verification output did not trigger package-wide reset"
+grep -q "unexpected appops verification output" "$TMP/logs/restore-verify-overflow.out" \
+  || fail "missing verification overflow warning"
+unset FAKE_APOPS_GET_OVERFLOW
+
+export FAKE_ADB_LOG="$TMP/logs/restore-verify-adb-fail.log"
+rm -f "$FAKE_APOPS_RESET_DIR"/reset_*
+export FAKE_APOPS_VERIFY_FAIL=1
+restore_appops_from_state >"$TMP/logs/restore-verify-adb-fail.out" 2>&1
+grep -q 'shell appops reset excp.rikkahub.bot.debug$' "$FAKE_ADB_LOG" \
+  || fail "appops verification adb failure did not trigger package-wide reset"
+grep -q "failed to verify appops reset" "$TMP/logs/restore-verify-adb-fail.out" \
+  || fail "missing verification adb failure warning"
+unset FAKE_APOPS_VERIFY_FAIL
+
 # --- Dry-run: read-only serial query, no state write, no device mutation ---
 DRY_STATE="$TMP/state/dry.state"
 DRY_LOG="$TMP/logs/dry.log"
@@ -228,10 +366,19 @@ if grep -Eq 'install|settings put|appops set|pm grant|pm revoke|am start' "$DRY_
 fi
 grep -q 'get-serialno' "$DRY_LOG" || fail "dry-run did not perform read-only serial check"
 
+# Dry-run validates --serial against the reachable device serial even without a state file.
+if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/dry-out" \
+  FAKE_ADB_LOG="$TMP/logs/dry-serial-mismatch.log" FAKE_ADB_SERIAL="DRYSERIAL" \
+  bash "$SETUP" --dry-run --skip-install --no-grants --serial OTHER \
+  >"$TMP/logs/dry-serial-mismatch.out" 2>&1; then
+  fail "dry-run accepted mismatched --serial"
+fi
+grep -q "Requested --serial 'OTHER'" "$TMP/logs/dry-serial-mismatch.out" \
+  || fail "dry-run --serial mismatch refusal missing"
+
 # Dry-run serial mismatch against custom state file is refused.
 MISMATCH_STATE="$TMP/state/dry-mismatch.state"
-printf 'version\tMQ==\n' > "$MISMATCH_STATE"
-printf 'serial\t%s\n' "$(printf '%s' "DEVICE-A" | base64 | tr -d '\n')" >> "$MISMATCH_STATE"
+write_complete_state "$MISMATCH_STATE" "DEVICE-A"
 if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/dry-out" \
   FAKE_ADB_LOG="$TMP/logs/dry-mismatch.log" FAKE_ADB_SERIAL="DEVICE-B" \
   bash "$SETUP" --dry-run --skip-install --no-grants --state-file "$MISMATCH_STATE" \
@@ -257,8 +404,18 @@ if PATH="$TMP/bin:$PATH" FAKE_ADB_LOG="$TMP/logs/link-state.log" FAKE_ADB_SERIAL
 fi
 grep -q "symlink" "$TMP/logs/link-state.out" || fail "symlink state-file refusal missing"
 
+# --- Ancestor symlink above the state file's direct parent is refused ---
+mkdir -p "$TMP/real-parent/sub"
+ln -s "$TMP/real-parent" "$TMP/link-parent"
+if PATH="$TMP/bin:$PATH" FAKE_ADB_LOG="$TMP/logs/ancestor-state.log" FAKE_ADB_SERIAL="DRYSERIAL" \
+  bash "$SETUP" --dry-run --skip-install --no-grants --state-file "$TMP/link-parent/sub/state.state" \
+  >"$TMP/logs/ancestor-state.out" 2>&1; then
+  fail "--state-file accepted an ancestor symlink"
+fi
+grep -q "symlink ancestor" "$TMP/logs/ancestor-state.out" || fail "ancestor symlink refusal missing"
+
 # --- P3-5: critical read failure must not create an incomplete snapshot ---
-for mode in settings appops permissions; do
+for mode in settings appops permissions deviceidle; do
   FAIL_STATE="$TMP/state/fail-$mode.state"
   FAIL_LOG="$TMP/logs/fail-$mode.log"
   FAIL_OUT="$TMP/logs/fail-$mode.out"
@@ -270,5 +427,26 @@ for mode in settings appops permissions; do
   [[ ! -e "$FAIL_STATE" ]] || fail "incomplete state file created after $mode read failure"
   grep -q "aborting state snapshot" "$FAIL_OUT" || fail "missing snapshot failure message for $mode"
 done
+
+# Non-empty error text with exit code 0 must abort snapshots instead of recording false state.
+ERR_PKG_STATE="$TMP/state/fail-pkg-error-text.state"
+if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/fail-out" \
+  FAKE_ADB_LOG="$TMP/logs/fail-pkg-error.log" FAKE_ADB_SERIAL="FAILSERIAL" \
+  FAKE_DUMPSYS_PACKAGE="Error: binder transaction failed" \
+  bash "$SETUP" --skip-install --state-file "$ERR_PKG_STATE" >"$TMP/logs/fail-pkg-error.out" 2>&1; then
+  fail "setup accepted non-empty dumpsys package error text"
+fi
+[[ ! -e "$ERR_PKG_STATE" ]] || fail "state file created after permission error text"
+grep -q "aborting state snapshot" "$TMP/logs/fail-pkg-error.out" || fail "missing permission error-text abort message"
+
+ERR_IDLE_STATE="$TMP/state/fail-idle-error-text.state"
+if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/fail-out" \
+  FAKE_ADB_LOG="$TMP/logs/fail-idle-error.log" FAKE_ADB_SERIAL="FAILSERIAL" \
+  FAKE_DEVICEIDLE="Error: Can't find service deviceidle" \
+  bash "$SETUP" --skip-install --state-file "$ERR_IDLE_STATE" >"$TMP/logs/fail-idle-error.out" 2>&1; then
+  fail "setup accepted non-empty deviceidle error text"
+fi
+[[ ! -e "$ERR_IDLE_STATE" ]] || fail "state file created after deviceidle error text"
+grep -q "aborting state snapshot" "$TMP/logs/fail-idle-error.out" || fail "missing deviceidle error-text abort message"
 
 echo "setup_device fake-adb selftest OK"

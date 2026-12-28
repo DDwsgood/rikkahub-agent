@@ -22,6 +22,7 @@ from _common import (
     load_redaction_secrets,
     parse_env_file,
     redact_json,
+    redact_json_text,
     redact_text,
     request_id_slug,
     write_private_bytes,
@@ -246,6 +247,9 @@ def run() -> None:
             "# comment line\n"
             "SYNTHETIC_ENV_FILE_API_KEY=envfile-secret-123 # trailing comment\n"
             "export SYNTHETIC_QUOTED_TOKEN=\"quoted-env-secret-456\"\n"
+            "SYNTHETIC_QUOTED_COMMENT_TOKEN=\"quoted-comment-secret-789\" # trailing comment\n"
+            "SYNTHETIC_SINGLE_QUOTED_TOKEN='single-quoted-secret-012' # another comment\n"
+            "SYNTHETIC_ESCAPED_QUOTED_TOKEN=\"escaped-\\\"quote-secret-345\" # comment\n"
             "PLAIN_VAR=plain-value\n",
             encoding="utf-8",
         )
@@ -254,9 +258,20 @@ def run() -> None:
               "env-file inline comment parsing failed")
         check(parsed_env.get("SYNTHETIC_QUOTED_TOKEN") == "quoted-env-secret-456",
               "env-file quoted/export parsing failed")
+        check(parsed_env.get("SYNTHETIC_QUOTED_COMMENT_TOKEN") == "quoted-comment-secret-789",
+              "env-file quoted value with trailing comment parsing failed")
+        check(parsed_env.get("SYNTHETIC_SINGLE_QUOTED_TOKEN") == "single-quoted-secret-012",
+              "env-file single-quoted value with trailing comment parsing failed")
+        check(parsed_env.get("SYNTHETIC_ESCAPED_QUOTED_TOKEN") == 'escaped-"quote-secret-345',
+              "env-file escaped quote parsing failed")
+        quoted_comment_value = parsed_env.get("SYNTHETIC_QUOTED_COMMENT_TOKEN") or ""
+        check(" #" not in quoted_comment_value and not quoted_comment_value.endswith("comment"),
+              "env-file trailing comment leaked into quoted value")
         loaded_env_file = load_redaction_secrets(env_path)
         check("envfile-secret-123" in loaded_env_file, "env-file secret not loaded")
         check("quoted-env-secret-456" in loaded_env_file, "env-file quoted secret not loaded")
+        check("quoted-comment-secret-789" in loaded_env_file, "env-file quoted+comment secret not loaded")
+        check("single-quoted-secret-012" in loaded_env_file, "env-file single-quoted secret not loaded")
 
         # Generated-config dry-run passes loaded env secrets and stays valid JSON.
         dry_env_path = Path(env_tmp) / "dry.env"
@@ -379,6 +394,20 @@ def run() -> None:
     check("loaded-secret-value" not in dry_with_secrets,
           "dry-run did not redact loaded secrets from non-secret fields")
 
+    # Structured JSON redaction keeps output parseable even with escaped quotes in URL secrets.
+    tricky = {
+        "url": 'https://example.test/v1?token=part1"part2',
+        "note": "value-containing loaded-secret-value",
+        "apiKey": "raw-secret",
+    }
+    json_text, json_count = redact_json_text(redact_json(tricky), ["loaded-secret-value"])
+    parsed_structured = json.loads(json_text)
+    check(json_count >= 1, "structured JSON redaction did not replace loaded secret")
+    check("loaded-secret-value" not in json_text and "part1" not in json_text,
+          "structured JSON redaction leaked secret")
+    check("part2" in parsed_structured["url"], "structured JSON redaction corrupted URL suffix")
+    check(parsed_structured["apiKey"] == "<set>", "structured JSON redaction lost key masking")
+
     # Request ID file-slug helper stays filesystem-safe.
     simple_uuid = "0123456789abcdef0123456789abcdef"
     check(request_id_slug(simple_uuid) == simple_uuid, "plain UUID slug changed")
@@ -388,12 +417,18 @@ def run() -> None:
           f"unsafe request slug: {slug!r}")
     check(request_id_slug("   ") is None, "blank request id should have no slug")
 
-    # Private file writer creates 0600 files and refuses pre-existing symlink targets.
+    # Private file writer creates 0600 files, refuses symlinks (leaf and parents), and removes
+    # newly created files when a post-open step fails.
     with tempfile.TemporaryDirectory(prefix="rikkahub-redact-selftest-") as tmp:
         target = Path(tmp) / "screencap.png"
         write_private_bytes(target, b"synthetic-png-bytes")
         check((target.stat().st_mode & 0o777) == 0o600, "write_private_bytes did not create 0600 file")
         check(target.read_bytes() == b"synthetic-png-bytes", "write_private_bytes content mismatch")
+        nested = Path(tmp) / "new-parent" / "child.bin"
+        write_private_bytes(nested, b"nested")
+        check(nested.read_bytes() == b"nested", "write_private_bytes failed to create nested file")
+        check((nested.parent.stat().st_mode & 0o777) == 0o700,
+              "write_private_bytes created parent with loose permissions")
         victim = Path(tmp) / "victim.txt"
         victim.write_text("unchanged", encoding="utf-8")
         link = Path(tmp) / "link.png"
@@ -406,6 +441,70 @@ def run() -> None:
         check(victim.read_text(encoding="utf-8") == "unchanged",
               "write_private_bytes modified symlink target")
         check(link.is_symlink(), "write_private_bytes replaced symlink unexpectedly")
+
+        real_parent = Path(tmp) / "real-parent"
+        real_parent.mkdir()
+        linked_parent = Path(tmp) / "linked-parent"
+        linked_parent.symlink_to(real_parent)
+        try:
+            write_private_bytes(linked_parent / "secret.bin", b"nope")
+            raise AssertionError("write_private_bytes followed a symlinked parent")
+        except OSError:
+            pass
+        check(not (real_parent / "secret.bin").exists(),
+              "write_private_bytes wrote through symlinked parent")
+
+        cleanup_target = Path(tmp) / "fchmod-fail.bin"
+        real_fchmod = os.fchmod
+        try:
+            def failing_fchmod(fd, mode):
+                raise OSError("injected fchmod failure")
+
+            os.fchmod = failing_fchmod
+            try:
+                write_private_bytes(cleanup_target, b"partial")
+                raise AssertionError("write_private_bytes ignored fchmod failure")
+            except OSError:
+                pass
+        finally:
+            os.fchmod = real_fchmod
+        check(not cleanup_target.exists(),
+              "write_private_bytes left a newly created file after fchmod failure")
+
+    # --config-json dry-run warning must redact secret-looking unknown key names.
+    with tempfile.TemporaryDirectory(prefix="rikkahub-warn-selftest-") as tmp:
+        warn_env = Path(tmp) / "warn.env"
+        warn_env.write_text(
+            "SYNTHETIC_WARN_API_KEY=warn-key-secret-123\n",
+            encoding="utf-8",
+        )
+        warn_config = Path(tmp) / "config.json"
+        warn_config.write_text(
+            json.dumps({
+                "version": 1,
+                "warn-key-secret-123": "ignored unknown value",
+            }),
+            encoding="utf-8",
+        )
+        saved_argv = sys.argv[:]
+        out = io.StringIO()
+        err = io.StringIO()
+        try:
+            sys.argv = [
+                "push_config.py",
+                "--dry-run",
+                "--env-file", str(warn_env),
+                "--config-json", str(warn_config),
+            ]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = push_config_module.main()
+        finally:
+            sys.argv = saved_argv
+        check(rc == 0, "push_config config-json dry-run returned nonzero")
+        combined = out.getvalue() + err.getvalue()
+        check("warn-key-secret-123" not in combined,
+              "config-json unknown key name leaked a loaded secret")
+        check("***" in err.getvalue(), "unknown key warning was not redacted")
 
     print("redaction selftest OK")
 

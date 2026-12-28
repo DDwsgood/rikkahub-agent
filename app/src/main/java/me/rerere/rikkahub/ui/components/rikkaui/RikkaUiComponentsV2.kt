@@ -1059,12 +1059,12 @@ internal fun RenderGauge(
     props: Map<String, Any?>,
     ctx: RenderCtx,
 ) {
-    val minVal = RikkaUiExpr.toDouble(props["min"]).let { if (it.isFinite()) it else 0.0 }
-    val rawMax = RikkaUiExpr.toDouble(props["max"]).let { if (it.isFinite()) it else 100.0 }
-    val maxVal = if (rawMax > minVal) rawMax else minVal + 100.0
-    val rawVal = RikkaUiExpr.toDouble(props["value"]).let { if (it.isFinite()) it else minVal }
-    val clamped = rawVal.coerceIn(minVal, maxVal)
-    val targetFrac = ((clamped - minVal) / (maxVal - minVal)).toFloat().coerceIn(0f, 1f)
+    val model = resolveRikkaGaugeModel(props)
+    val range = model.range
+    val minVal = range.min
+    val maxVal = range.max
+    val clamped = model.current
+    val targetFrac = model.fraction
     val label = props["label"]?.toString().orEmpty()
     val unit = props["unit"]?.toString().orEmpty()
     val shouldAnimate = props["animate"] == null || RikkaUiExpr.isTruthy(props["animate"])
@@ -1077,15 +1077,14 @@ internal fun RenderGauge(
         val to = RikkaUiExpr.toDouble(m["to"] ?: m["max"])
         if (!to.isFinite()) return@mapNotNull null
         val col = toneColor(m["color"] ?: m["tone"], ctx.palette, ctx.palette.accent)
-        GaugeZone(to.coerceIn(minVal, maxVal), col, m["label"]?.toString())
+        GaugeZone(range.clamp(to), col, m["label"]?.toString())
     }?.sortedBy { it.to }.orEmpty()
 
     val effectiveZones = zones.ifEmpty {
-        val span = maxVal - minVal
         listOf(
-            GaugeZone(minVal + span * 0.5, ctx.palette.success, null),
-            GaugeZone(minVal + span * 0.8, ctx.palette.warning, null),
-            GaugeZone(maxVal, ctx.palette.danger, null),
+            GaugeZone(range.valueAt(0.5f), ctx.palette.success, null),
+            GaugeZone(range.valueAt(0.8f), ctx.palette.warning, null),
+            GaugeZone(range.max, ctx.palette.danger, null),
         )
     }
 
@@ -1118,9 +1117,8 @@ internal fun RenderGauge(
 
                 // Draw zone segments across the 180-degree top semicircle
                 var prevFrac = 0f
-                val span = (maxVal - minVal).coerceAtLeast(1e-6)
                 effectiveZones.forEach { z ->
-                    val endFrac = ((z.to - minVal) / span).toFloat().coerceIn(prevFrac, 1f)
+                    val endFrac = range.fraction(z.to).coerceIn(prevFrac, 1f)
                     val segSweep = (endFrac - prevFrac) * 180f
                     if (segSweep > 0.5f) {
                         drawArc(

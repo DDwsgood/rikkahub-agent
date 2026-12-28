@@ -21,6 +21,11 @@ internal data class RikkaCheckResult(
 )
 
 internal object RikkaUiChecker {
+    val REPAIR_FATAL_CODES: Set<String> = setOf(
+        "blocked-html", "blocked-style", "unclosed-element", "unclosed-tag",
+        "unknown-tag", "unknown-component", "bad-expression", "invalid-range",
+    )
+
     private val BLOCKED_URL_SCHEMES = Regex("""^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:?""", RegexOption.IGNORE_CASE)
 
     fun isBlockedUrl(raw: String?): Boolean {
@@ -261,6 +266,67 @@ internal object RikkaUiChecker {
                             }
                         }
 
+                        // Static numeric range/step diagnostics (dynamic values are validated and clamped at runtime)
+                        if (tag in setOf("Stepper", "Slider", "Gauge") && node.attrs.none { it.name == "..." }) {
+                            val rawMinAttr = node.attrs.firstOrNull { it.name == "min" }?.value
+                            val rawMaxAttr = node.attrs.firstOrNull { it.name == "max" }?.value
+                            val rawValueAttr = node.attrs.firstOrNull { it.name == "value" }?.value
+                            val rawStepAttr = node.attrs.firstOrNull { it.name == "step" }?.value
+                            val staticValueAttr = staticNumber(rawValueAttr)
+                            val rawCur = if (rawValueAttr == null) 0.0 else staticValueAttr
+                            val stepperMinDefault = if (rawCur != null && rawCur.isFinite() && rawCur < 1.0) minOf(0.0, rawCur) else 0.0
+                            val minStatic = staticNumber(rawMinAttr)
+                            val maxStatic = staticNumber(rawMaxAttr)
+                            val effectiveMin: Double? = when {
+                                rawMinAttr == null -> if (tag == "Stepper" && rawCur == null) null else if (tag == "Stepper") stepperMinDefault else 0.0
+                                minStatic == null -> null
+                                !minStatic.isFinite() -> if (tag == "Stepper" && rawCur == null) null else if (tag == "Stepper") stepperMinDefault else 0.0
+                                else -> minStatic
+                            }
+                            val effectiveMax: Double? = when {
+                                rawMaxAttr == null -> if (tag == "Stepper") 99.0 else 100.0
+                                maxStatic == null -> null
+                                !maxStatic.isFinite() -> if (tag == "Stepper") 99.0 else 100.0
+                                else -> maxStatic
+                            }
+                            if (effectiveMin != null && effectiveMax != null && effectiveMin > effectiveMax) {
+                                add(
+                                    "invalid-range",
+                                    DiagnosticSeverity.ERROR,
+                                    "<$tag> min (${RikkaUiExpr.formatNum(effectiveMin)}) is greater than max (${RikkaUiExpr.formatNum(effectiveMax)})",
+                                    node.pos,
+                                    if (tag == "Stepper") {
+                                        "Set min <= max; when min is above 99 provide an explicit max."
+                                    } else {
+                                        "Set min <= max."
+                                    },
+                                )
+                            } else if (effectiveMin != null && effectiveMax != null &&
+                                rawValueAttr != null && staticValueAttr != null && staticValueAttr.isFinite() &&
+                                (staticValueAttr < effectiveMin || staticValueAttr > effectiveMax)
+                            ) {
+                                add(
+                                    "value-out-of-range",
+                                    DiagnosticSeverity.WARNING,
+                                    "<$tag> value (${RikkaUiExpr.formatNum(staticValueAttr)}) is outside ${RikkaUiExpr.formatNum(effectiveMin)}..${RikkaUiExpr.formatNum(effectiveMax)}",
+                                    node.pos,
+                                    "The control clamps out-of-range values; keep value within min..max.",
+                                )
+                            }
+                            if (tag != "Gauge" && rawStepAttr != null) {
+                                val staticStep = staticNumber(rawStepAttr)
+                                if (staticStep != null && (!staticStep.isFinite() || staticStep <= 0.0)) {
+                                    add(
+                                        "invalid-step",
+                                        DiagnosticSeverity.WARNING,
+                                        "<$tag> step must be a finite number greater than 0",
+                                        node.pos,
+                                        "Invalid step values fall back to 1 at runtime.",
+                                    )
+                                }
+                            }
+                        }
+
                         // Segmented initial state vs static options consistency
                         if (tag == "Segmented") {
                             val bindVal = node.attrs.firstOrNull { it.name == "bind:value" }?.value
@@ -377,6 +443,45 @@ internal object RikkaUiChecker {
         }
         walk(doc.children)
         return sb.toString().replace(Regex("""\n{3,}"""), "\n\n").trim()
+    }
+
+    private fun staticValueNumber(value: Any?): Double? = when (value) {
+        is Number -> value.toDouble()
+        is Boolean -> if (value) 1.0 else 0.0
+        is String -> staticStringNumber(value)
+        else -> null
+    }
+
+    private fun staticStringNumber(raw: String): Double? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return 0.0
+        return trimmed.toDoubleOrNull() ?: Double.NaN
+    }
+
+    private fun staticExprNumber(expr: RikkaExpr): Double? = when (expr) {
+        is RikkaExpr.Literal -> staticValueNumber(expr.value)
+        is RikkaExpr.Unary -> when (expr.op) {
+            "-" -> staticExprNumber(expr.arg)?.let { -it }
+            "+" -> staticExprNumber(expr.arg)
+            else -> null
+        }
+        is RikkaExpr.TemplateStr -> if (expr.exprs.isEmpty()) {
+            staticStringNumber(expr.quasis.joinToString(""))
+        } else {
+            null
+        }
+        else -> null
+    }
+
+    private fun staticNumber(attr: RikkaAttrValue?): Double? = when (attr) {
+        null -> null
+        is RikkaAttrValue.Static -> staticValueNumber(attr.value)
+        is RikkaAttrValue.ExprVal -> staticExprNumber(attr.expr)
+        is RikkaAttrValue.TemplateVal -> if (attr.parts.none { it is TemplatePart.Dyn }) {
+            staticStringNumber(attr.parts.joinToString("") { (it as TemplatePart.Lit).text })
+        } else {
+            null
+        }
     }
 
     private fun extractStaticOptionValues(arr: RikkaExpr.ArrayLit): List<Any>? {

@@ -162,10 +162,7 @@ internal fun RikkaUiView(
             runCatching { RikkaUiChecker.check(source) }.getOrNull()
         }
         val hasFatal = checked?.issues?.any {
-            it.severity == DiagnosticSeverity.ERROR && it.code in setOf(
-                "blocked-html", "blocked-style", "unclosed-element", "unclosed-tag",
-                "unknown-tag", "unknown-component", "bad-expression",
-            )
+            it.severity == DiagnosticSeverity.ERROR && it.code in RikkaUiChecker.REPAIR_FATAL_CODES
         } == true
         repairResult = if (hasFatal) checked else null
         repairDismissed = false
@@ -1790,13 +1787,11 @@ private fun RenderImage(props: Map<String, Any?>, ctx: RenderCtx) {
 
 @Composable
 private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
-    val minVal = RikkaUiExpr.toDouble(props["min"]).let { if (it.isFinite()) it else 0.0 }
-    val rawMax = props["max"]?.let { RikkaUiExpr.toDouble(it) }?.takeIf { it.isFinite() } ?: 100.0
-    val maxVal = if (rawMax > minVal) rawMax else minVal + 1.0
-    val step = RikkaUiExpr.toDouble(props["step"]).let { if (it.isFinite() && it > 0.0) it else 1.0 }
-    val rawVal = RikkaUiExpr.toDouble(props["value"]).let { if (it.isFinite()) it else minVal }
-    val curVal = rawVal.coerceIn(minVal, maxVal)
-    val frac = ((curVal - minVal) / (maxVal - minVal)).toFloat().coerceIn(0f, 1f)
+    val model = resolveRikkaSliderModel(props)
+    val range = model.range
+    val step = model.step
+    val curVal = model.current
+    val frac = model.fraction
     val label = props["label"]?.toString().orEmpty()
     val unit = props["unit"]?.toString().orEmpty()
     val valueText = props["valueText"]?.toString() ?: (RikkaUiExpr.formatNum(curVal) + unit)
@@ -1804,9 +1799,7 @@ private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     val onChangeExpr = findHandlerExpr(node, "change")
 
     fun commitValue(next: Double) {
-        if (!next.isFinite()) return
-        val snapped = (minVal + kotlin.math.round((next - minVal) / step) * step).coerceIn(minVal, maxVal)
-        val rounded = kotlin.math.round(snapped * 1e9) / 1e9
+        val rounded = model.resolveWrite(next) ?: return
         if (bindExpr != null) ctx.surface.writeBinding(bindExpr, rounded, ctx.scope)
         if (onChangeExpr != null) ctx.surface.runHandler(onChangeExpr, ctx.scope, rounded)
     }
@@ -1863,15 +1856,12 @@ private fun RenderSlider(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
         )
 
         val sliderLabel = label.ifEmpty { stringResource(R.string.rikka_slider_label) }
-        val intervals = (maxVal - minVal) / step
-        val steps = if (intervals in 2.0..1001.0 && abs(intervals - intervals.roundToInt()) < 1e-6) {
-            intervals.roundToInt() - 1
-        } else 0
+        val steps = model.steps
         Slider(
             value = frac.coerceIn(0f, 1f),
             onValueChange = {
                 ctx.isDraggingControl.value = true
-                commitValue(minVal + (maxVal - minVal) * it)
+                commitValue(range.valueAt(it))
             },
             onValueChangeFinished = { ctx.isDraggingControl.value = false },
             steps = steps,
@@ -2111,26 +2101,16 @@ private fun RenderButton(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
 
 @Composable
 private fun RenderStepper(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
-    val rawCur = RikkaUiExpr.toDouble(props["value"])
-    val minVal = RikkaUiExpr.toDouble(props["min"]).let {
-        if (props.containsKey("min") && it.isFinite()) it
-        else if (rawCur.isFinite() && rawCur < 1.0) min(0.0, rawCur) else 0.0
-    }
-    val maxVal = RikkaUiExpr.toDouble(props["max"]).let { if (props.containsKey("max") && it.isFinite()) it else 99.0 }
-    val step = RikkaUiExpr.toDouble(props["step"]).let { if (it.isFinite() && it > 0.0) it else 1.0 }
-    val curVal = if (rawCur.isFinite()) rawCur else minVal
+    val model = resolveRikkaStepperModel(props)
+    val step = model.step
+    val curVal = model.current
     val label = props["label"]?.toString().orEmpty()
     val unit = props["unit"]?.toString().orEmpty()
     val bindExpr = findBindExpr(node, "value")
     val changeExpr = findHandlerExpr(node, "change")
 
     fun write(next: Double) {
-        val clamped = next.coerceIn(minVal, maxVal)
-        val rounded = if (step >= 1.0 && minVal == minVal.roundToInt().toDouble()) {
-            clamped.roundToInt().toDouble()
-        } else {
-            (clamped * 1000.0).roundToInt() / 1000.0
-        }
+        val rounded = model.resolveWrite(next) ?: return
         if (bindExpr != null) ctx.surface.writeBinding(bindExpr, rounded, ctx.scope)
         if (changeExpr != null) ctx.surface.runHandler(changeExpr, ctx.scope, rounded)
     }
@@ -2165,7 +2145,7 @@ private fun RenderStepper(node: RikkaNode.ElementNode, props: Map<String, Any?>,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StepperBtn(
-                    enabled = curVal > minVal,
+                    enabled = model.canDecrease,
                     symbol = "−",
                     description = if (label.isNotEmpty()) "Decrease $label" else "Decrease",
                     ctx = ctx,
@@ -2182,7 +2162,7 @@ private fun RenderStepper(node: RikkaNode.ElementNode, props: Map<String, Any?>,
                     textAlign = TextAlign.Center,
                 )
                 StepperBtn(
-                    enabled = curVal < maxVal,
+                    enabled = model.canIncrease,
                     symbol = "+",
                     description = if (label.isNotEmpty()) "Increase $label" else "Increase",
                     ctx = ctx,

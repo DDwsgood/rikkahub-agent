@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prepare a test device/emulator for the debug-only ADB bridge and tonight's verification.
-# Only touches the debug package's permissions and the two accessibility/notification
-# service entries; use --revert to undo those system-setting changes.
+# Only touches the debug package's permissions, appops, battery whitelist, and the two
+# accessibility/notification service entries. Before changing anything it saves the relevant
+# pre-setup values to a host-side 0600 state file (no secrets); --revert restores them.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -12,6 +13,7 @@ SKIP_INSTALL=0
 NO_GRANTS=0
 DRY_RUN=0
 REVERT=0
+STATE_FILE_OVERRIDE=""
 
 ACCESSIBILITY_COMP="$PKG/me.rerere.rikkahub.service.RikkaAccessibilityService"
 NOTIFICATION_COMP="$PKG/me.rerere.rikkahub.service.RikkaNotificationListenerService"
@@ -25,11 +27,15 @@ Options:
   --apk PATH             debug APK path (default: app/build/outputs/apk/debug/*universal*.apk)
   --skip-install         do not install an APK
   --no-grants            only install/start; skip permission and service grants
-  --dry-run              print commands without running them
-  --revert               remove this script's permission/service grants and exit
+  --dry-run              print commands without running them or writing state/device changes
+  --revert               restore the pre-setup state saved on this host and exit
+  --state-file PATH      override the saved state file path
+                         (default: $DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<serial-or-default>.state)
   --help                 show this help
 
-No secrets are read or printed by this script.
+No secrets are read or printed by this script. Before install/grants the relevant pre-setup
+secure settings, deviceidle whitelist membership, appops modes, and known permission grants
+are recorded in a 0600 host-side state file (override output root with DEVICE_DEBUG_OUTPUT_ROOT).
 EOF
 }
 
@@ -41,10 +47,20 @@ while [[ $# -gt 0 ]]; do
     --no-grants) NO_GRANTS=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --revert) REVERT=1; shift ;;
+    --state-file) STATE_FILE_OVERRIDE="${2:?--state-file needs a value}"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+STATE_ROOT="${DEVICE_DEBUG_OUTPUT_ROOT:-/home/ddwsgood/swarm-research/device-debug}"
+STATE_DIR="$STATE_ROOT/device-state"
+if [[ -n "$STATE_FILE_OVERRIDE" ]]; then
+  STATE_FILE="$STATE_FILE_OVERRIDE"
+else
+  SERIAL_SAFE="$(printf '%s' "${SERIAL:-default}" | tr -c 'A-Za-z0-9._-' '_')"
+  STATE_FILE="$STATE_DIR/setup-${SERIAL_SAFE}.state"
+fi
 
 ADB=(adb)
 if [[ -n "$SERIAL" ]]; then
@@ -78,6 +94,16 @@ adb_best_effort() {
   "${ADB[@]}" "$@" >/dev/null 2>&1 || true
 }
 
+adb_restore() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    quote_cmd "${ADB[@]}" "$@"
+    return 0
+  fi
+  if ! "${ADB[@]}" "$@" >/dev/null 2>&1; then
+    echo "Warning: restore command failed: adb $*" >&2
+  fi
+}
+
 check_adb_device() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     say "[dry-run] adb get-state"
@@ -95,6 +121,13 @@ check_adb_device() {
   fi
 }
 
+get_secure_setting_raw() {
+  local key="$1"
+  local value
+  value="$("${ADB[@]}" shell settings get secure "$key" 2>/dev/null | tr -d '\r' || true)"
+  printf '%s' "$value"
+}
+
 get_secure_setting() {
   local key="$1"
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -102,11 +135,115 @@ get_secure_setting() {
     return 0
   fi
   local value
-  value="$("${ADB[@]}" shell settings get secure "$key" 2>/dev/null | tr -d '\r' || true)"
+  value="$(get_secure_setting_raw "$key")"
   if [[ "$value" == "null" ]]; then
     value=""
   fi
   printf '%s' "$value"
+}
+
+component_present() {
+  local key="$1"
+  local component="$2"
+  local current
+  current="$(get_secure_setting_raw "$key")"
+  case ":${current}:" in
+    *":${component}:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+permission_granted() {
+  local perm="$1"
+  local out
+  out="$("${ADB[@]}" shell dumpsys package "$PKG" 2>/dev/null | tr -d '\r' || true)"
+  if printf '%s\n' "$out" | grep -qF "android.permission.${perm}: granted=true"; then
+    return 0
+  fi
+  return 1
+}
+
+deviceidle_whitelisted() {
+  local out pkg_re
+  out="$("${ADB[@]}" shell dumpsys deviceidle whitelist 2>/dev/null | tr -d '\r' || true)"
+  pkg_re="${PKG//./\\.}"
+  if printf '%s\n' "$out" | grep -Eq "(^|[^A-Za-z0-9_.])${pkg_re}([^A-Za-z0-9_.]|$)"; then
+    return 0
+  fi
+  return 1
+}
+
+state_write() {
+  local key="$1"
+  local value="$2"
+  local encoded
+  encoded="$(printf '%s' "$value" | base64 | tr -d '\n')"
+  printf '%s\t%s\n' "$key" "$encoded"
+}
+
+read_state_value() {
+  local key="$1"
+  local encoded
+  encoded="$(awk -F '\t' -v k="$key" '$1 == k { print $2; found=1 } END { exit(found ? 0 : 1) }' "$STATE_FILE")" || return 1
+  printf '%s' "$encoded" | base64 -d
+}
+
+appops_mode_from_raw() {
+  local raw="$1"
+  local mode
+  mode="$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*[A-Za-z_]*: *\([a-z][a-z]*\).*/\1/p' | head -n 1)"
+  case "$mode" in
+    allow|deny|ignore|foreground|default) printf '%s' "$mode" ;;
+    *) printf 'default' ;;
+  esac
+}
+
+save_state() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    say "[dry-run] would save pre-setup device state to $STATE_FILE (0600, no secrets)"
+    return 0
+  fi
+  if [[ -f "$STATE_FILE" ]]; then
+    chmod 600 "$STATE_FILE" 2>/dev/null || true
+    say "Keeping existing pre-setup state file: $STATE_FILE"
+    return 0
+  fi
+  mkdir -p "$STATE_DIR" "$(dirname "$STATE_FILE")"
+  chmod 700 "$STATE_ROOT" "$STATE_DIR" 2>/dev/null || true
+  local old_umask tmp
+  old_umask="$(umask)"
+  umask 077
+  tmp="${STATE_FILE}.tmp.$$"
+  {
+    state_write "version" "1"
+    state_write "serial" "${SERIAL:-default}"
+    state_write "package" "$PKG"
+    state_write "secure.enabled_accessibility_services" "$(get_secure_setting_raw enabled_accessibility_services)"
+    state_write "secure.enabled_notification_listeners" "$(get_secure_setting_raw enabled_notification_listeners)"
+    state_write "secure.accessibility_enabled" "$(get_secure_setting_raw accessibility_enabled)"
+    state_write "appops.MANAGE_EXTERNAL_STORAGE" "$("${ADB[@]}" shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE 2>/dev/null | tr -d '\r' || true)"
+    state_write "appops.SYSTEM_ALERT_WINDOW" "$("${ADB[@]}" shell appops get "$PKG" SYSTEM_ALERT_WINDOW 2>/dev/null | tr -d '\r' || true)"
+    state_write "permission.POST_NOTIFICATIONS" "$(permission_granted POST_NOTIFICATIONS && echo 1 || echo 0)"
+    state_write "permission.MANAGE_EXTERNAL_STORAGE" "$(permission_granted MANAGE_EXTERNAL_STORAGE && echo 1 || echo 0)"
+    state_write "deviceidle_whitelisted" "$(deviceidle_whitelisted && echo 1 || echo 0)"
+    state_write "notification_listener_component_present" "$(component_present enabled_notification_listeners "$NOTIFICATION_COMP" && echo 1 || echo 0)"
+    state_write "accessibility_component_present" "$(component_present enabled_accessibility_services "$ACCESSIBILITY_COMP" && echo 1 || echo 0)"
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$STATE_FILE"
+  chmod 600 "$STATE_FILE"
+  umask "$old_umask"
+  say "Saved pre-setup device state: $STATE_FILE"
+}
+
+restore_secure_setting() {
+  local key="$1"
+  local original="$2"
+  if [[ "$original" == "null" ]]; then
+    adb_restore shell settings delete secure "$key"
+  else
+    adb_restore shell settings put secure "$key" "$original"
+  fi
 }
 
 append_secure_component() {
@@ -188,15 +325,75 @@ find_apk() {
 revert_grants() {
   check_adb_device
   say "Reverting debug bridge permission/service grants for $PKG"
-  remove_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
-  remove_secure_component "enabled_notification_listeners" "$NOTIFICATION_COMP"
-  adb_best_effort shell cmd notification disallow_listener "$NOTIFICATION_COMP"
-  adb_best_effort shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE default
-  adb_best_effort shell appops set "$PKG" SYSTEM_ALERT_WINDOW default
-  adb_best_effort shell dumpsys deviceidle whitelist "-$PKG"
-  adb_best_effort shell cmd deviceidle whitelist "-$PKG"
-  adb_best_effort shell pm revoke "$PKG" android.permission.POST_NOTIFICATIONS
-  say "Reverted service/appop/battery grants (permissions are also revocable from Android Settings)."
+  if [[ -f "$STATE_FILE" ]]; then
+    say "Restoring pre-setup state from $STATE_FILE"
+    local orig op raw perm granted was present remaining
+    if orig="$(read_state_value "secure.enabled_accessibility_services")"; then
+      restore_secure_setting "enabled_accessibility_services" "$orig"
+    else
+      remove_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
+    fi
+    if orig="$(read_state_value "secure.enabled_notification_listeners")"; then
+      restore_secure_setting "enabled_notification_listeners" "$orig"
+    else
+      remove_secure_component "enabled_notification_listeners" "$NOTIFICATION_COMP"
+    fi
+    if orig="$(read_state_value "secure.accessibility_enabled")"; then
+      restore_secure_setting "accessibility_enabled" "$orig"
+    else
+      remaining="$(get_secure_setting enabled_accessibility_services)"
+      if [[ -z "$remaining" ]]; then
+        adb_restore shell settings delete secure accessibility_enabled
+      fi
+    fi
+
+    for op in MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW; do
+      if raw="$(read_state_value "appops.$op")"; then
+        adb_restore shell appops set "$PKG" "$op" "$(appops_mode_from_raw "$raw")"
+      else
+        adb_restore shell appops set "$PKG" "$op" default
+      fi
+    done
+
+    for perm in POST_NOTIFICATIONS MANAGE_EXTERNAL_STORAGE; do
+      if granted="$(read_state_value "permission.$perm")" && [[ "$granted" == "1" ]]; then
+        adb_restore shell pm grant "$PKG" "android.permission.$perm"
+      else
+        adb_restore shell pm revoke "$PKG" "android.permission.$perm"
+      fi
+    done
+
+    if was="$(read_state_value "deviceidle_whitelisted")" && [[ "$was" == "1" ]]; then
+      say "Package was already battery-whitelisted before setup; preserving it."
+    else
+      adb_restore shell dumpsys deviceidle whitelist "-$PKG"
+      adb_restore shell cmd deviceidle whitelist "-$PKG"
+    fi
+
+    if present="$(read_state_value "notification_listener_component_present")" && [[ "$present" == "1" ]]; then
+      say "Notification listener component existed before setup; preserving its allow state."
+    else
+      adb_restore shell cmd notification disallow_listener "$NOTIFICATION_COMP"
+    fi
+  else
+    say "Warning: no saved state file at $STATE_FILE; using fallback surgical removal."
+    say "Pre-existing package-level grants may be revoked in fallback mode."
+    remove_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
+    remove_secure_component "enabled_notification_listeners" "$NOTIFICATION_COMP"
+    adb_restore shell cmd notification disallow_listener "$NOTIFICATION_COMP"
+    adb_restore shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE default
+    adb_restore shell appops set "$PKG" SYSTEM_ALERT_WINDOW default
+    adb_restore shell dumpsys deviceidle whitelist "-$PKG"
+    adb_restore shell cmd deviceidle whitelist "-$PKG"
+    adb_restore shell pm revoke "$PKG" android.permission.POST_NOTIFICATIONS
+    adb_restore shell pm revoke "$PKG" android.permission.MANAGE_EXTERNAL_STORAGE
+    local remaining
+    remaining="$(get_secure_setting enabled_accessibility_services)"
+    if [[ -z "$remaining" ]]; then
+      adb_restore shell settings delete secure accessibility_enabled
+    fi
+  fi
+  say "Restored service/appop/battery/permission state where recorded. If a toggle remains in OEM Settings, turn it off manually."
 }
 
 if [[ "$REVERT" -eq 1 ]]; then
@@ -205,6 +402,10 @@ if [[ "$REVERT" -eq 1 ]]; then
 fi
 
 check_adb_device
+
+if [[ "$NO_GRANTS" -eq 0 ]]; then
+  save_state
+fi
 
 if [[ "$SKIP_INSTALL" -eq 0 ]]; then
   find_apk
@@ -224,7 +425,7 @@ else
 fi
 
 if [[ "$NO_GRANTS" -eq 0 ]]; then
-  say "Granting debug test permissions/services (reversible with --revert)"
+  say "Granting debug test permissions/services (reversible with --revert using saved state)"
   adb_best_effort shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
   adb_best_effort shell pm grant "$PKG" android.permission.MANAGE_EXTERNAL_STORAGE
   adb_best_effort shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow
@@ -269,4 +470,5 @@ say "  2. Run: python3 scripts/device-debug/push_config.py --dry-run"
 say "     then: python3 scripts/device-debug/push_config.py"
 say "  3. Trigger STATUS/SHELL_PROBE via the scripts or documented adb broadcast commands."
 say "Reverse grants later with: scripts/device-debug/setup_device.sh --revert"
+say "Saved pre-setup state file (if grants ran): $STATE_FILE"
 say "No port forwarding is required for the debug bridge (existing DeviceSmokeTest manages its own adb reverse)."

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Collect redacted device diagnostics into an output directory.
 
-Secrets from ~/.env (or --redact-env) are loaded into host memory and replaced with *** in
-every text artifact before it is written. Secret values are never printed or stored.
-Screenshots are binary and cannot be redacted: use a clean test device and avoid opening
-credential screens while collecting.
+Secrets from ~/.env (or --redact-env), additional secret files/config JSON, and env vars are
+loaded into host memory and replaced with *** in every text artifact before it is written.
+Each secret is matched as raw, URL-encoded, JSON-escaped, and (for long values) case variants.
+Secret values are never printed or stored.
+
+Screenshots are binary and cannot be redacted, so capture is skipped by default; pass
+--allow-screenshot only on a clean device screen without credentials.
 """
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -20,12 +24,15 @@ from typing import Any, Dict, List
 from _common import (
     DEFAULT_PACKAGE,
     broadcast_and_wait,
+    extract_json_secrets,
     load_redaction_secrets,
     new_output_dir,
+    read_secret_file_values,
     redact_json,
     redact_text,
     require_device,
     run_adb,
+    validate_package,
     write_private_text,
 )
 
@@ -38,7 +45,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--redact-env", default="~/.env", help="env file whose secret values are redacted (default ~/.env)")
     parser.add_argument("--skip-status", action="store_true", help="do not trigger debug STATUS action")
     parser.add_argument("--skip-logcat", action="store_true")
-    parser.add_argument("--skip-screencap", action="store_true")
+    parser.add_argument(
+        "--allow-screenshot",
+        action="store_true",
+        help="capture screencap.png (raw binary, cannot be redacted; skipped by default)",
+    )
+    parser.add_argument(
+        "--skip-screencap",
+        action="store_true",
+        help="deprecated alias; screenshots are already skipped unless --allow-screenshot is passed",
+    )
+    parser.add_argument("--redact-env-name", action="append", default=[], metavar="VAR",
+                        help="additional environment variable name whose value is redacted")
+    parser.add_argument("--redact-secret-file", action="append", default=[], metavar="PATH",
+                        help="file whose contents are loaded into memory for redaction only")
+    parser.add_argument("--telegram-token-file", metavar="PATH",
+                        help="Telegram token file loaded into memory for redaction only")
+    parser.add_argument("--config-json", metavar="PATH",
+                        help="config JSON whose secret-key values are loaded into memory for redaction only")
     parser.add_argument("--logcat-lines", type=int, default=20000)
     parser.add_argument("--timeout", type=int, default=30, help="seconds to wait for STATUS report")
     return parser
@@ -46,8 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    try:
+        package = validate_package(args.package)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
     require_device(args.serial)
-    package = args.package
     out_dir = Path(args.output).expanduser() if args.output else new_output_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -56,9 +83,38 @@ def main() -> int:
         pass
 
     env_file = Path(args.redact_env).expanduser() if args.redact_env else None
-    secrets = load_redaction_secrets(env_file)
+    extra_secrets: List[str] = []
+    extra_source_count = 0
+    for raw_path in args.redact_secret_file or []:
+        try:
+            values = read_secret_file_values(Path(raw_path).expanduser())
+            extra_secrets.extend(values)
+            extra_source_count += 1
+        except RuntimeError as exc:
+            print(f"Warning: {exc}; continuing with remaining redaction sources.", file=sys.stderr)
+    if args.telegram_token_file:
+        try:
+            extra_secrets.extend(read_secret_file_values(Path(args.telegram_token_file).expanduser()))
+            extra_source_count += 1
+        except RuntimeError as exc:
+            print(f"Warning: {exc}; continuing with remaining redaction sources.", file=sys.stderr)
+    if args.config_json:
+        config_path = Path(args.config_json).expanduser()
+        try:
+            parsed_config = json.loads(config_path.read_text(encoding="utf-8"))
+            extra_secrets.extend(extract_json_secrets(parsed_config))
+            extra_source_count += 1
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"Warning: cannot load --config-json {config_path} for redaction ({type(exc).__name__}); "
+                  "continuing.", file=sys.stderr)
+    secrets = load_redaction_secrets(
+        env_file,
+        extra_secrets=extra_secrets,
+        extra_env_names=args.redact_env_name or [],
+    )
     redaction_total = 0
     files_written: List[str] = []
+    screenshot_captured = False
 
     def save_text(name: str, text: str) -> None:
         nonlocal redaction_total
@@ -97,8 +153,13 @@ def main() -> int:
         log_text = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
         save_text("logcat.txt", log_text)
 
-    # 3. Current screen (binary, NOT redacted; keep test device on a clean screen).
-    if not args.skip_screencap:
+    # 3. Current screen (binary, NOT redacted; opt-in only, with a warning before capture).
+    if args.allow_screenshot and not args.skip_screencap:
+        print(
+            "WARNING: capturing screencap.png (raw binary image, cannot be redacted). "
+            "Ensure no credentials or private data are visible on the device screen.",
+            file=sys.stderr,
+        )
         proc = run_adb(args.serial, ["exec-out", "screencap", "-p"], check=False, timeout=30)
         png = proc.stdout
         if png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) > 1000:
@@ -109,6 +170,7 @@ def main() -> int:
             except OSError:
                 pass
             files_written.append("screencap.png")
+            screenshot_captured = True
         else:
             save_text("screencap_error.txt", "screencap failed or returned no PNG\n")
 
@@ -182,16 +244,18 @@ def main() -> int:
 
     # 6. App-private data listing via run-as (debuggable build only; metadata only).
     listing_parts = []
+    quoted_package = shlex.quote(package)
     run_as_cmd = (
-        f"run-as {package} sh -c 'for d in . files files/debug-bridge cache databases shared_prefs; "
-        f"do echo \"== {package}/$d ==\"; ls -la \"$d\" 2>&1; done'"
+        f"run-as {quoted_package} sh -c 'for d in . files files/debug-bridge cache databases shared_prefs; "
+        f"do echo \"== $d ==\"; ls -la \"$d\" 2>&1; done'"
     )
     proc = run_adb(args.serial, ["shell", run_as_cmd], check=False, timeout=30)
     listing_parts.append("== run-as private listing ==")
     listing_parts.append((proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip())
+    external_bridge_path = f"/sdcard/Android/data/{package}/files/debug-bridge"
     proc = run_adb(
         args.serial,
-        ["shell", "ls", "-la", f"/sdcard/Android/data/{package}/files/debug-bridge"],
+        ["shell", f"ls -la {shlex.quote(external_bridge_path)}"],
         check=False,
         timeout=15,
     )
@@ -203,7 +267,9 @@ def main() -> int:
         f"Collected at {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"package={package}\n"
         f"redaction_secret_values_loaded={len(secrets)}\n"
+        f"redaction_extra_sources_loaded={extra_source_count}\n"
         f"redacted_occurrences={redaction_total}\n"
+        f"screenshot_captured={screenshot_captured}\n"
         f"files={', '.join(files_written)}\n"
     )
     write_private_text(out_dir / "collection_summary.txt", summary)
@@ -211,8 +277,11 @@ def main() -> int:
     print(f"Files: {', '.join(files_written + ['collection_summary.txt'])}")
     print(f"Redacted {redaction_total} occurrence(s) using {len(secrets)} loaded secret value(s).")
     if not secrets:
-        print("Warning: no redaction secrets loaded; check --redact-env if logs may contain credentials.")
-    print("Note: screencap.png is binary and cannot be redacted; verify it contains no secrets before sharing.")
+        print("Warning: no redaction secrets loaded; check --redact-env/--redact-secret-file if logs may contain credentials.")
+    if screenshot_captured:
+        print("Warning: screencap.png is binary and cannot be redacted; verify it contains no secrets before sharing.")
+    else:
+        print("Screenshot skipped (pass --allow-screenshot on a clean screen to capture it).")
     return 0
 
 

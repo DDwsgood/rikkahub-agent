@@ -4,10 +4,11 @@ This directory is the host-side toolkit for the **debug-build-only** Android bri
 `app/src/debug/`. It is intended for a dedicated emulator or test phone connected over adb.
 
 > Nothing here is compiled into `main` or `release`. The debug manifest adds one exported
-> receiver protected by `android.permission.DUMP` (not granted by default to ordinary
-> third-party apps; only platform/privileged callers or ADB-authorized callers explicitly
-> granted it can invoke it). The debug APK has applicationId `excp.rikkahub.bot.debug`; the
-> release package `excp.rikkahub.bot` is untouched.
+> receiver protected by `android.permission.DUMP` (protectionLevel `signature|privileged|development`:
+> not granted by default to ordinary third-party apps, but platform/privileged components or an
+> app explicitly granted DUMP via ADB `pm grant` can hold it; the adb shell UID normally holds it).
+> The debug APK has applicationId `excp.rikkahub.bot.debug`; the release package
+> `excp.rikkahub.bot` is untouched.
 
 ## 0. Build and install (main agent)
 
@@ -35,13 +36,21 @@ scripts/device-debug/setup_device.sh --apk app/build/outputs/apk/debug/app-unive
 # optional: --dry-run to preview, --skip-install, --no-grants, --serial <id>
 ```
 
-`setup_device.sh` performs only these reversible actions:
+`setup_device.sh` performs only these actions (critical adb/install failures are reported and
+abort; individual grant commands are best-effort because OEM/Android versions may reject some):
 
+- **Before install/grants** (unless `--dry-run` or `--no-grants`), records the pre-setup
+  `enabled_accessibility_services`, `enabled_notification_listeners`, `accessibility_enabled`,
+  battery-whitelist membership, appops modes for `MANAGE_EXTERNAL_STORAGE` /
+  `SYSTEM_ALERT_WINDOW`, and known permission grant states to a 0600 host state file (no secrets):
+  `$DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<serial-or-default>.state`
+  (default output root `/home/ddwsgood/swarm-research/device-debug`; override with `--state-file`).
+  Existing state files are reused so a second setup run preserves the true pre-setup baseline.
 - installs/updates the debug APK (`adb install -r -t`),
 - grants `POST_NOTIFICATIONS` and `MANAGE_EXTERNAL_STORAGE` (appops `allow`) plus overlay appop,
 - appends the RikkaHub debug components to `enabled_accessibility_services` and
-  `enabled_notification_listeners` (existing entries are preserved) and runs best-effort
-  `cmd notification allow_listener`,
+  `enabled_notification_listeners` (existing entries are preserved), sets
+  `accessibility_enabled=1`, and runs best-effort `cmd notification allow_listener`,
 - adds the package to the Doze battery-optimization whitelist,
 - launches `excp.rikkahub.bot.debug/me.rerere.rikkahub.RouteActivity`.
 
@@ -50,6 +59,15 @@ Revert those grants/settings later:
 ```bash
 scripts/device-debug/setup_device.sh --revert
 ```
+
+`--revert` restores the recorded pre-setup secure settings (removing only this app's components
+while preserving original other entries), restores `accessibility_enabled` to its recorded value
+(or deletes it if originally unset), restores appops/permission/whitelist membership, and only
+disallows the notification listener if it was not allowed before setup. If the state file is
+missing (for example, grants were applied by an older script), it falls back to surgical removal
+and warns that pre-existing package-level grants may be revoked. Any entries added to the same
+recorded secure-setting keys *after* setup are overwritten by the saved snapshot. `--dry-run`
+prints commands and the state path without writing state files or changing the device.
 
 Manual equivalents are documented at the end of this file. No port forwarding is required for
 the bridge; the existing `DeviceSmokeTest` manages its own `adb reverse` when used.
@@ -62,12 +80,18 @@ On first launch, complete the PRoot workspace onboarding so a workspace rootfs i
 Receiver component: `excp.rikkahub.bot.debug/me.rerere.rikkahub.debug.DebugBridgeReceiver`.
 
 All actions accept an optional string extra `requestId` (the host scripts generate one and
-poll for the matching result). Results are written atomically to:
+poll for the matching result). Same-action requests are serialized in the receiver, temporary
+report files use unique names, and results are atomically renamed to:
 
+- `/sdcard/Android/data/excp.rikkahub.bot.debug/files/debug-bridge/result-<action>-<requestId>.json`
+  (per-request file when a non-blank `requestId` is supplied; the host scripts poll this first)
 - `/sdcard/Android/data/excp.rikkahub.bot.debug/files/debug-bridge/result-<action>.json`
+  (canonical latest-result copy for manual `adb` calls and legacy tooling)
 
 or (if external storage is unavailable) the app-private fallback:
-`run-as excp.rikkahub.bot.debug cat files/debug-bridge/result-<action>.json`.
+`run-as excp.rikkahub.bot.debug cat files/debug-bridge/result-<action>[-<requestId>].json`.
+Request IDs are sanitized for the file name (unsafe or >64-char IDs get a short SHA-256 suffix
+using the same rule in `_common.py` and `DebugBridgeSupport.kt`).
 
 | Action | Type | Result file | Purpose |
 | --- | --- | --- | --- |
@@ -90,11 +114,15 @@ adb exec-out cat /sdcard/Android/data/excp.rikkahub.bot.debug/files/debug-bridge
 ```
 
 `SHELL_PROBE` and `MODEL_SEARCH_SMOKE` are detached from `onReceive` (the host scripts poll
-the result file) so long network/PRoot work cannot trip the broadcast timeout. Keep the app
-process alive while they run. If a broadcast times out after a force-stop/fresh install,
-launch the app once (`setup_device.sh --skip-install` or `adb shell am start -n
+the result file) so long network/PRoot work cannot trip the broadcast timeout. **Detached
+process limitation:** they rely on the app process staying alive until the coroutine writes a
+report; no foreground service keeps it alive, so an OS process kill, force-stop, crash, or
+reboot during the run leaves no result and the host script times out (re-run after relaunching).
+If a broadcast times out after a force-stop/fresh install, launch the app once
+(`setup_device.sh --skip-install` or `adb shell am start -n
 excp.rikkahub.bot.debug/me.rerere.rikkahub.RouteActivity`) and retry; Android does not deliver
-broadcasts to force-stopped packages.
+broadcasts to force-stopped packages. Manual example below reads the canonical latest copy;
+for concurrent scripts prefer the per-request file name or use the host scripts.
 
 ### `IMPORT_CONFIG` schema and safety
 
@@ -103,10 +131,28 @@ broadcasts to force-stopped packages.
 - Allowed roots only: app external files dir, app private files dir (for the `run-as` push
   fallback), and `/sdcard/Download` (the last requires shared-storage access on Android 10+).
   Paths are canonicalized; other paths are rejected.
-- Max size 512 KiB; JSON must be an object; unknown top-level keys are ignored.
+- Max size 512 KiB, enforced with a bounded stream read (no read-all-then-check TOCTOU); JSON
+  must be an object; unknown top-level keys are ignored.
 - `deleteSource` boolean extra defaults to `true`: the receiver deletes the source config file
-  even on validation failure (the host script also removes it in a `finally`). Keep it `true`
-  unless actively debugging a config file you own.
+  even on validation failure (the host script also removes it in `finally` and cleanup handlers).
+  Keep it `true` unless actively debugging a config file you own. `sourceDeleted` reflects the
+  final retry result (two immediate attempts before reporting); if deletion still fails the
+  result contains `warnings: ["source_delete_failed"]`.
+- `assistant.workspaceId`/`workspaceName` are validated against `WorkspaceRepository`; if the
+  repository is unavailable the result is `invalid_state` (an unverified UUID is never accepted).
+- Explicit model `id` values are respected; previous-model metadata is reused only when the
+  explicit id matches (or, without an explicit id, by `modelId` compatibility) and a new random
+  id is created when no previous model matches.
+- Replacing/deleting provider models also repairs dangling default references when providers or
+  `defaults` are imported: invalid `chatModelId`/`fastModelId`/`deepModelId` and Main Bot
+  assistant model pins fall back to the first valid model (preferring enabled providers), or the
+  import fails with `invalid_config` if no model remains. Repairs are reported as
+  `defaults.*_repaired` / `assistant.chatModelId_cleared` warnings.
+- `Settings` is written first in one atomic DataStore edit; `ToolApprovalPreferences` and
+  `TelegramBotPreferences` are then written separately and service start is best-effort after
+  all writes. If a later write fails, the receiver attempts rollback to pre-import snapshots and
+  returns `{ok:false,error,detail,partialApplied,appliedFields,rolledBackFields,warnings,...}` so
+  partial application is explicit. Validation errors still fail without applying anything.
 - Validation errors return `{ok:false,error,detail}` without echoing secret values; results
   never include `apiKey`, Telegram token, private key, etc. The host script never prints them.
 
@@ -246,11 +292,16 @@ anywhere (they resolve their own directory). `--serial` selects a device; output
 
 ### `push_config.py`
 
-Reads `OLLAMA_CLOUD_API_KEY` and `EXA_API_KEY` (and optional Telegram token env) from
-`~/.env` by default; values are never printed or written into the repo. It creates a 0600
-temporary JSON file, pushes it (external files path first, `run-as` stdin fallback), calls
-`IMPORT_CONFIG` with `deleteSource=true`, prints a redacted report summary, and deletes both
-local and device copies in `finally`.
+Reads `OLLAMA_CLOUD_API_KEY` and `EXA_API_KEY` (and optional Telegram token env/file) from
+`~/.env` by default; values are never printed or written into the repo. It writes the JSON
+directly into app-private `files/rikkahub-debug-config.json` via `adb shell -T run-as <pkg>
+sh -c 'umask 077 && ... cat > files/...'` stdin (no local or external-storage copy), verifies the
+byte count, calls `IMPORT_CONFIG` with `deleteSource=true`, prints a redacted report summary, and
+removes any leftover local/device staging in `finally` plus `atexit`/SIGINT/SIGTERM/SIGHUP cleanup
+handlers. If `run-as` is unavailable it fails with instructions; app-external `/sdcard/Android/data`
+push (with a local 0600 temp file) is only used when `--allow-external-fallback` is passed
+explicitly. Device residue is still possible after `SIGKILL`/USB disconnect/power loss; cleanup
+commands are listed in section 5.
 
 ```bash
 # show redacted config only; no adb needed
@@ -273,28 +324,41 @@ Useful options: `--base-url`, `--chat-path`, `--responses-api`, `--model-key-env
 `--exa-key-env`, `--fast-model`, `--deep-model`, `--abilities`, `--mark-proot-setup`,
 `--developer-mode`, `--ai-log-level`, `--allow-builtin-server-tools-in-manual`,
 `--telegram-token-env VAR`, `--telegram-token-file PATH`, `--telegram-whitelist ID`,
-`--telegram-chat-id ID`, `--telegram-no-start`, `--no-telegram-screenshots`.
-`--search auto` prefers Exa when `EXA_API_KEY` is set, else Ollama search with the Ollama key.
-Dry-run prints a redacted JSON summary (secrets become `<set>`).
+`--telegram-chat-id ID`, `--telegram-no-start`, `--no-telegram-screenshots`,
+`--allow-external-fallback`. `--search auto` prefers Exa when `EXA_API_KEY` is set, else Ollama
+search with the Ollama key. Generated-config dry-run prints a redacted JSON summary (secrets
+become `<set>`). `--config-json --dry-run` prints a **whitelist-only summary** (never unknown
+fields/secret values; unknown key names are warned on stderr and omitted) so arbitrary extra
+fields cannot leak through dry-run.
 
 ### `collect_diagnostics.py`
 
 ```bash
 python3 scripts/device-debug/collect_diagnostics.py
 # -> /home/ddwsgood/swarm-research/device-debug/<timestamp>/
+
+# optional raw screenshot on a verified clean screen (warns before capture)
+python3 scripts/device-debug/collect_diagnostics.py --allow-screenshot
 ```
 
 Collects `status.json` (triggers `STATUS`), recent `logcat.txt`, `device_info.txt`,
 `dumpsys_package.txt`, `dumpsys_services.txt`, `device_permissions.txt`,
-`app_private_listing.txt` (metadata only via `run-as`), `screencap.png`, and
-`collection_summary.txt`. It loads secret values named like KEY/TOKEN/SECRET/PASSWORD from
-`--redact-env` (default `~/.env`) plus known env vars into host memory and replaces them with
-`***` (also `Bearer ...`/`sk-...` patterns) in **every text artifact** before writing. It never
-prints secret values. Options: `--output`, `--skip-status`, `--skip-logcat`,
-`--skip-screencap`, `--logcat-lines`, `--redact-env`.
+`app_private_listing.txt` (metadata only via `run-as`), optionally `screencap.png`, and
+`collection_summary.txt`. `screencap.png` is **skipped by default**; `--allow-screenshot` prints a
+warning immediately before capture (`--skip-screencap` is kept as a deprecated no-op alias).
+Redaction loads secret values named like KEY/TOKEN/SECRET/PASSWORD from `--redact-env` (default
+`~/.env`) plus known env vars, optional `--redact-env-name VAR`, `--redact-secret-file PATH`,
+`--telegram-token-file PATH`, and secret-key values from `--config-json PATH` into host memory
+only. For each secret it replaces raw, URL-encoded (`quote`/`quote_plus`), JSON-escaped, and (for
+values >=8 chars with letters, case variants) forms, longest-first with occurrence counts, plus
+`Bearer ...`/`sk-...` patterns in **every text artifact** before writing. It never prints secret
+values. Run the synthetic-value self-test with
+`python3 scripts/device-debug/_selftest_redaction.py`. Options: `--output`, `--skip-status`,
+`--skip-logcat`, `--logcat-lines`, `--redact-env`, plus the redaction sources and screenshot flag
+above.
 
 **Screenshot caveat:** PNG output cannot be redacted. Use a clean test device/screen; do not
-collect a screenshot while credentials are visible.
+pass `--allow-screenshot` while credentials are visible, and verify any PNG before sharing.
 
 ### `probe_shell.sh` / `probe_shell.py`
 
@@ -381,7 +445,8 @@ and cleanup.
   `STATUS.toolApproval.permissionMode` and re-run `collect_diagnostics.py`. Note `FULL_ACCESS`
   is intentionally the debug-test-only escape hatch already present in production prefs; do not
   use it outside test devices.
-- Capture clean screens/`screencap.png` and `dumpsys_services.txt` as evidence.
+- Capture clean screens (`collect_diagnostics.py --allow-screenshot` only after confirming no
+  credentials are visible) and `dumpsys_services.txt` as evidence.
 
 ### (d) Screen safety / accessibility
 
@@ -444,28 +509,43 @@ and cleanup.
 scripts/device-debug/setup_device.sh --revert
 adb uninstall excp.rikkahub.bot.debug
 adb shell rm -rf /sdcard/Android/data/excp.rikkahub.bot.debug   # after uninstall if residue remains
-rm -rf /tmp/opencode/rikkahub-debug-config-*                   # scripts already delete their own temp files
+# Key-config residue cleanup if a script was killed/disconnected mid-push:
+adb shell rm -f /sdcard/Android/data/excp.rikkahub.bot.debug/files/rikkahub-debug-config.json
+adb shell "run-as excp.rikkahub.bot.debug rm -f files/rikkahub-debug-config.json"
+adb shell rm -f /sdcard/Download/rikkahub-debug-config.json     # only if you manually used Download
+rm -f /tmp/opencode/rikkahub-debug-config-*                     # scripts already delete their own temp files
+# Optional: remove the saved setup snapshot once you no longer need --revert
+rm -f /home/ddwsgood/swarm-research/device-debug/device-state/setup-*.state
 ```
 
-`setup_device.sh --revert` removes only this app's accessibility/notification-listener entries
-from secure settings (preserving other entries), resets its two appops to `default`, removes it
-from the deviceidle whitelist, and revokes `POST_NOTIFICATIONS`. If a toggle remains in Android
-Settings (OEM differences), turn it off in Settings → Accessibility / Notification access / App
-info manually. `collect_diagnostics.py` outputs may contain test-device data; delete the output
-directory when no longer needed.
+`setup_device.sh --revert` restores the recorded pre-setup values from the host state file
+(secure component lists including `accessibility_enabled`, appops modes, `POST_NOTIFICATIONS`/
+`MANAGE_EXTERNAL_STORAGE` grant state, deviceidle whitelist membership, and notification-listener
+allow state). Without a state file, it falls back to removing only this app's components from
+secure settings, resetting its two appops to `default`, removing it from the deviceidle
+whitelist, revoking known permissions, and clearing `accessibility_enabled` when no accessibility
+components remain, but warns that pre-existing package-level grants may be revoked. If a toggle
+remains in Android Settings (OEM differences), turn it off in Settings → Accessibility /
+Notification access / App info manually. `collect_diagnostics.py` outputs may contain
+test-device data; delete the output directory when no longer needed.
 
 ## 6. Known limitations / residual risks
 
-- **Build baseline:** the integrated main tree has been built by the main agent
-  (`:app:assembleDebug`); debug/shell source changes in a worktree must still be compiled and
-  tested by the main agent (`:app:compileDebugKotlin :app:assembleDebug`) before device use.
-- Debug receiver requires `android.permission.DUMP`; it is not granted by default to ordinary
-  third-party apps, but platform/privileged callers or ADB-authorized callers explicitly
-  granted it can invoke it (same trust boundary as adb itself). It only exposes the five fixed
-  actions above; there is no arbitrary shell or arbitrary file read/write action.
+- **Build baseline:** the main agent previously built the integrated debug APK
+  (`:app:assembleDebug`) and verified PING/STATUS/IMPORT_CONFIG/MODEL_SEARCH_SMOKE on an Android 16
+  emulator. Changes made after that build (diagnostics redaction/screenshot opt-in, per-request
+  reports, importer validation/rollback, setup state/revert, push staging) must be recompiled and
+  re-verified by the main agent (`./gradlew :app:compileDebugKotlin :app:assembleDebug`) before
+  device use; host-only Python/shell changes still need device checks where noted.
+- Debug receiver requires `android.permission.DUMP` (protectionLevel
+  `signature|privileged|development`); it is not granted by default to ordinary third-party
+  apps, but platform/privileged components or an app explicitly granted it via ADB `pm grant`
+  can invoke it (same trust boundary as adb itself). It only exposes the five fixed actions
+  above; there is no arbitrary shell or arbitrary file read/write action.
 - Config import accepts only app-local external/internal files and Download; source config is
-  deleted by default. If you pass `deleteSource=false`, you are responsible for removing the
-  key-bearing file from the test device.
+  deleted by default. If you pass `deleteSource=false`, or a push process is killed before its
+  cleanup runs, you are responsible for removing the key-bearing file from the test device
+  (section 5 lists the external/internal paths).
 - `SHELL_PROBE` needs an already-READY workspace rootfs; it follows the latest scratch overlay
   contract: task-private minimal safe `/etc`, `/opt`, `/usr/local` (with `uv`/`fd` shims),
   `/srv`, `/mnt`, `/media`, `/root`, `/home`, `/tmp`, `/var` (writable log/cache/tmp/lib/run),
@@ -479,9 +559,14 @@ directory when no longer needed.
   enough to finish and write its report; if the device kills the process, re-run.
 - Telegram service start from a broadcast is best-effort and may be blocked by background
   foreground-service rules; start from the app UI if needed.
-- `screencap.png` is not text-redacted; avoid capturing credential screens.
+- `screencap.png` is not collected by default and is not text-redacted when requested; avoid
+  capturing credential screens.
 - `COMMAND_CODE_API_KEY` is not wired to any provider/search config until its endpoint and
   request format are confirmed.
 - `adb`/Android version differences (Android 10 scoped storage, Android 11+ `Android/data`
   access, Android 14+ background FGS/broadcast rules, OEM permission UIs) may change exact
-  behavior; the scripts report errors instead of hiding them.
+  behavior. Critical preconditions (missing adb/device/APK, broadcast failure, report timeout)
+  fail with errors; optional `setup_device.sh` grant commands are best-effort and may be
+  rejected silently on some OEM builds, so verify with `STATUS.permissions`/`device_permissions`.
+  Collection prints warnings when no redaction secrets/sources loaded or when screenshot gating
+  is bypassed.

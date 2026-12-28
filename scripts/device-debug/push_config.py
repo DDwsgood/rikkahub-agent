@@ -8,14 +8,18 @@ deleted from both host and device. Key values are never printed.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import shlex
+import signal
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from _common import (
     CONFIG_FILE_NAME,
@@ -25,10 +29,10 @@ from _common import (
     internal_config_path,
     load_env_value,
     redact_json,
-    remove_device_file,
     require_device,
     run_adb,
     broadcast_and_wait,
+    validate_package,
 )
 
 ALL_PACKS = ["workspace", "browser_interact", "phone_daily", "screen_auto", "privacy_external"]
@@ -224,6 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--package", default=DEFAULT_PACKAGE, help=f"debug applicationId (default {DEFAULT_PACKAGE})")
     parser.add_argument("--env-file", default="~/.env", help="env file containing API keys (default ~/.env)")
     parser.add_argument("--config-json", help="use an existing config JSON file instead of generating one")
+    parser.add_argument(
+        "--allow-external-fallback",
+        action="store_true",
+        help="if run-as app-private writes fail, explicitly allow pushing to app external files (less private)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print a redacted config summary and exit without adb")
     parser.add_argument("--timeout", type=int, default=30, help="seconds to wait for the IMPORT_CONFIG report")
     parser.add_argument("--model-key-env", default="OLLAMA_CLOUD_API_KEY")
@@ -274,6 +283,14 @@ def print_report_summary(report: Dict[str, Any]) -> None:
         print(f"  error: {report.get('error')}")
         if report.get("detail"):
             print(f"  detail: {report.get('detail')}")
+        if "partialApplied" in report:
+            print(f"  partialApplied: {report.get('partialApplied')}")
+        if report.get("appliedFields"):
+            print(f"  appliedFields: {', '.join(report.get('appliedFields', []))}")
+        if report.get("rolledBackFields"):
+            print(f"  rolledBackFields: {', '.join(report.get('rolledBackFields', []))}")
+        if report.get("warnings"):
+            print(f"  warnings: {report.get('warnings')}")
         return
     print(f"  sourceDeleted: {report.get('sourceDeleted')} sourceRetained: {report.get('sourceRetained')}")
     for provider in report.get("providers", []):
@@ -310,54 +327,371 @@ def print_report_summary(report: Dict[str, Any]) -> None:
         print(f"  warnings: {report.get('warnings')}")
 
 
-def push_and_import(args: argparse.Namespace, config: Dict[str, Any]) -> None:
-    require_device(args.serial)
-    package = args.package
-    temp_dir = Path("/tmp/opencode")
-    if not temp_dir.is_dir():
-        temp_dir = Path(tempfile.gettempdir())
-    fd, temp_name = tempfile.mkstemp(prefix="rikkahub-debug-config-", suffix=".json", dir=str(temp_dir))
-    temp_path = Path(temp_name)
-    device_path: Optional[str] = None
-    internal_rel: Optional[str] = None
+def _secret_state(value: Any) -> str:
+    if isinstance(value, str):
+        return "<set>" if value else "<empty>"
+    if value is None:
+        return "<empty>"
+    return "<redacted>"
+
+
+def _host_of_url(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value:
+        return None
     try:
-        os.chmod(temp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(config, handle, ensure_ascii=False)
-        # Verify the device-side directory exists, then try the external files path first.
-        run_adb(args.serial, ["shell", f"mkdir -p {shlex.quote(external_files_dir(package))}"], check=False, timeout=15)
-        external_path = device_config_path(package)
-        proc = run_adb(
-            args.serial,
-            ["push", str(temp_path), external_path],
-            check=False,
-            timeout=30,
-        )
-        ok = proc.returncode == 0
-        if ok:
-            check = run_adb(args.serial, ["shell", "test", "-s", shlex.quote(external_path)], check=False, timeout=15)
-            ok = check.returncode == 0
-        if ok:
-            device_path = external_path
-        else:
-            # Fallback: stream directly into app-private files/ via run-as (debuggable build).
-            data = temp_path.read_bytes()
-            rel = f"files/{CONFIG_FILE_NAME}"
-            remote = f"run-as {shlex.quote(package)} sh -c 'mkdir -p files && cat > {CONFIG_FILE_NAME}'"
-            fallback = run_adb(args.serial, ["shell", remote], check=False, timeout=30, input_bytes=data)
-            if fallback.returncode != 0:
-                raise RuntimeError(
-                    "Could not push config to app external files or app-private files via run-as. "
-                    "Make sure the debug APK is installed and has been launched once."
-                )
-            device_path = internal_config_path(package)
-            internal_rel = rel
-        # Delete the local temp immediately after a successful device write.
+        parts = urlsplit(value)
+        if not parts.scheme or not parts.hostname:
+            return None
+        host = f"{parts.scheme}://{parts.hostname}"
+        if parts.port:
+            host += f":{parts.port}"
+        return host
+    except ValueError:
+        return None
+
+
+TOP_LEVEL_KEYS = {
+    "version", "providers", "defaults", "search", "capabilityPacks", "flags", "bot",
+    "assistant", "toolApproval", "telegram",
+}
+PROVIDER_KEYS = {
+    "type", "id", "name", "enabled", "apiKey", "baseUrl", "models", "model",
+    "chatCompletionsPath", "responsesPath", "useResponseApi", "promptCaching",
+    "includeHistoryReasoning", "vertexAI", "useServiceAccount", "privateKey",
+    "serviceAccountEmail", "location", "projectId", "promptCacheTtl",
+}
+MODEL_KEYS = {"id", "modelId", "displayName", "type", "abilities", "tools", "contextLength"}
+SEARCH_KEYS = {"services", "selected", "enableWebFetchTools"}
+SEARCH_SERVICE_KEYS = {"type", "id", "apiKey"}
+DEFAULTS_KEYS = {"chatModel", "fastModel", "deepModel"}
+FLAGS_KEYS = {"botModeMigrated", "prootSetupCompleted", "developerMode", "aiLogLevel"}
+BOT_KEYS = {"name", "soulPrompt"}
+ASSISTANT_KEYS = {
+    "workspaceId", "workspaceName", "enableWebSearch", "streamOutput",
+    "enableMemory", "useGlobalMemory",
+}
+TOOL_APPROVAL_KEYS = {"permissionMode", "allowBuiltInServerToolsInManual"}
+TELEGRAM_KEYS = {
+    "token", "enabled", "defaultChatId", "whitelist", "streamScreenshots",
+    "assistantId", "start",
+}
+
+
+def safe_config_summary(config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """Whitelist-only dry-run summary: never echoes unknown fields or known secret strings."""
+    unknown_keys: List[str] = []
+
+    def check_unknown(obj: Any, allowed: set, prefix: str) -> None:
+        if not isinstance(obj, dict):
+            return
+        for key in obj:
+            if key not in allowed:
+                unknown_keys.append(f"{prefix}{key}")
+
+    check_unknown(config, TOP_LEVEL_KEYS, "")
+    summary: Dict[str, Any] = {"version": config.get("version")}
+
+    providers = []
+    raw_providers = config.get("providers")
+    if isinstance(raw_providers, list):
+        for idx, provider in enumerate(raw_providers):
+            if not isinstance(provider, dict):
+                continue
+            check_unknown(provider, PROVIDER_KEYS, f"providers[{idx}].")
+            models = []
+            raw_models = provider.get("models")
+            if isinstance(raw_models, list):
+                for m_idx, model in enumerate(raw_models):
+                    if not isinstance(model, dict):
+                        continue
+                    check_unknown(model, MODEL_KEYS, f"providers[{idx}].models[{m_idx}].")
+                    models.append({
+                        "id": model.get("id"),
+                        "modelId": model.get("modelId"),
+                        "displayName": model.get("displayName"),
+                        "type": model.get("type"),
+                        "abilities": model.get("abilities"),
+                        "tools": model.get("tools"),
+                        "contextLength": model.get("contextLength"),
+                    })
+            providers.append({
+                "type": provider.get("type"),
+                "id": provider.get("id"),
+                "name": provider.get("name"),
+                "enabled": provider.get("enabled"),
+                "baseUrlHost": _host_of_url(provider.get("baseUrl")),
+                "apiKey": _secret_state(provider.get("apiKey")),
+                "privateKey": _secret_state(provider.get("privateKey")),
+                "serviceAccountEmail": _secret_state(provider.get("serviceAccountEmail")),
+                "chatCompletionsPath": provider.get("chatCompletionsPath"),
+                "responsesPath": provider.get("responsesPath"),
+                "useResponseApi": provider.get("useResponseApi"),
+                "promptCaching": provider.get("promptCaching"),
+                "includeHistoryReasoning": provider.get("includeHistoryReasoning"),
+                "vertexAI": provider.get("vertexAI"),
+                "useServiceAccount": provider.get("useServiceAccount"),
+                "location": provider.get("location"),
+                "projectId": provider.get("projectId"),
+                "promptCacheTtl": provider.get("promptCacheTtl"),
+                "models": models,
+            })
+    summary["providers"] = providers
+
+    raw_defaults = config.get("defaults")
+    if isinstance(raw_defaults, dict):
+        check_unknown(raw_defaults, DEFAULTS_KEYS, "defaults.")
+        summary["defaults"] = {key: raw_defaults.get(key) for key in ("chatModel", "fastModel", "deepModel")}
+
+    raw_search = config.get("search")
+    if isinstance(raw_search, dict):
+        check_unknown(raw_search, SEARCH_KEYS, "search.")
+        services = []
+        raw_services = raw_search.get("services")
+        if isinstance(raw_services, list):
+            for idx, service in enumerate(raw_services):
+                if not isinstance(service, dict):
+                    continue
+                check_unknown(service, SEARCH_SERVICE_KEYS, f"search.services[{idx}].")
+                services.append({
+                    "type": service.get("type"),
+                    "id": service.get("id"),
+                    "apiKey": _secret_state(service.get("apiKey")),
+                })
+        summary["search"] = {
+            "services": services,
+            "selected": raw_search.get("selected"),
+            "enableWebFetchTools": raw_search.get("enableWebFetchTools"),
+        }
+
+    if isinstance(config.get("capabilityPacks"), list):
+        summary["capabilityPacks"] = config.get("capabilityPacks")
+    raw_flags = config.get("flags")
+    if isinstance(raw_flags, dict):
+        check_unknown(raw_flags, FLAGS_KEYS, "flags.")
+        summary["flags"] = {key: raw_flags.get(key) for key in FLAGS_KEYS if key in raw_flags}
+
+    raw_bot = config.get("bot")
+    if isinstance(raw_bot, dict):
+        check_unknown(raw_bot, BOT_KEYS, "bot.")
+        soul_prompt = raw_bot.get("soulPrompt")
+        summary["bot"] = {
+            "name": raw_bot.get("name"),
+            "soulPromptChars": len(soul_prompt) if isinstance(soul_prompt, str) else None,
+        }
+
+    raw_assistant = config.get("assistant")
+    if isinstance(raw_assistant, dict):
+        check_unknown(raw_assistant, ASSISTANT_KEYS, "assistant.")
+        summary["assistant"] = {key: raw_assistant.get(key) for key in ASSISTANT_KEYS if key in raw_assistant}
+
+    raw_tool_approval = config.get("toolApproval")
+    if isinstance(raw_tool_approval, dict):
+        check_unknown(raw_tool_approval, TOOL_APPROVAL_KEYS, "toolApproval.")
+        summary["toolApproval"] = {key: raw_tool_approval.get(key) for key in TOOL_APPROVAL_KEYS if key in raw_tool_approval}
+
+    raw_telegram = config.get("telegram")
+    if isinstance(raw_telegram, dict):
+        check_unknown(raw_telegram, TELEGRAM_KEYS, "telegram.")
+        whitelist = raw_telegram.get("whitelist")
+        summary["telegram"] = {
+            "token": _secret_state(raw_telegram.get("token")),
+            "enabled": raw_telegram.get("enabled"),
+            "defaultChatId": raw_telegram.get("defaultChatId"),
+            "whitelistCount": len(whitelist) if isinstance(whitelist, list) else None,
+            "streamScreenshots": raw_telegram.get("streamScreenshots"),
+            "assistantId": raw_telegram.get("assistantId"),
+            "start": raw_telegram.get("start"),
+        }
+
+    if unknown_keys:
+        summary["unknownKeys"] = sorted(set(unknown_keys))
+    return summary, sorted(set(unknown_keys))
+
+
+class StagingCleanup:
+    """Tracks key-bearing staging files and removes them on exit, SIGINT, or SIGTERM."""
+
+    def __init__(self, serial: Optional[str], package: str):
+        self.serial = serial
+        self.package = validate_package(package)
+        self.local_paths: set = set()
+        self.external_paths: set = set()
+        self.internal_rels: set = set()
+        self._cleaning = False
+        self._prev_handlers: Dict[int, Any] = {}
+        self._atexit_registered = False
+
+    def install(self) -> None:
+        if not self._atexit_registered:
+            atexit.register(self.cleanup)
+            self._atexit_registered = True
+        if threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None or sig in self._prev_handlers:
+                    continue
+                try:
+                    self._prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, self._handle_signal)
+                except (ValueError, OSError):
+                    pass
+
+    def uninstall(self) -> None:
+        for sig, prev in list(self._prev_handlers.items()):
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError, TypeError):
+                pass
+        self._prev_handlers.clear()
+        if self._atexit_registered:
+            try:
+                atexit.unregister(self.cleanup)
+            except Exception:
+                pass
+            self._atexit_registered = False
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        self.cleanup()
+        self.uninstall()
+        raise SystemExit(128 + signum)
+
+    def track_local(self, path: Path) -> None:
+        self.local_paths.add(str(path))
+
+    def remove_local(self, path: Path) -> None:
+        text = str(path)
         try:
-            temp_path.unlink()
+            os.unlink(text)
+            self.local_paths.discard(text)
+        except FileNotFoundError:
+            self.local_paths.discard(text)
         except OSError:
             pass
-        temp_path = None
+
+    def track_external(self, path: str) -> None:
+        self.external_paths.add(path)
+
+    def track_internal(self, rel: str) -> None:
+        self.internal_rels.add(rel)
+
+    def cleanup(self) -> None:
+        if self._cleaning:
+            return
+        self._cleaning = True
+        try:
+            for path in list(self.local_paths):
+                self.remove_local(Path(path))
+            for path in list(self.external_paths):
+                try:
+                    proc = run_adb(self.serial, ["shell", f"rm -f {shlex.quote(path)}"], check=False, timeout=10)
+                    if proc.returncode == 0:
+                        self.external_paths.discard(path)
+                except Exception:
+                    pass
+            if self.internal_rels:
+                rels = sorted(self.internal_rels)
+                joined = " ".join(shlex.quote(rel) for rel in rels)
+                try:
+                    proc = run_adb(
+                        self.serial,
+                        ["shell", f"run-as {shlex.quote(self.package)} rm -f {joined}"],
+                        check=False,
+                        timeout=10,
+                    )
+                    if proc.returncode == 0:
+                        for rel in rels:
+                            self.internal_rels.discard(rel)
+                except Exception:
+                    pass
+        finally:
+            self._cleaning = False
+
+
+def create_private_temp_file(temp_dir: Path, data: bytes, cleanup: StagingCleanup) -> Path:
+    old_umask = os.umask(0o077)
+    try:
+        fd = -1
+        candidate: Optional[Path] = None
+        for _ in range(16):
+            attempt = temp_dir / f"rikkahub-debug-config-{uuid.uuid4().hex}.json"
+            try:
+                fd = os.open(str(attempt), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                candidate = attempt
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or candidate is None:
+            raise RuntimeError("Could not create a private temporary config file")
+        cleanup.track_local(candidate)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            cleanup.remove_local(candidate)
+            raise
+        return candidate
+    finally:
+        os.umask(old_umask)
+
+
+def push_and_import(args: argparse.Namespace, config: Dict[str, Any]) -> None:
+    try:
+        package = validate_package(args.package)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    require_device(args.serial)
+    data = json.dumps(config, ensure_ascii=False).encode("utf-8")
+    cleanup = StagingCleanup(args.serial, package)
+    cleanup.install()
+    try:
+        device_path: Optional[str] = None
+        rel = f"files/{CONFIG_FILE_NAME}"
+        remote_write = (
+            f"umask 077 && mkdir -p files && cat > {rel} && "
+            f"test \"$(wc -c < {rel} | tr -d '[:space:]')\" -eq {len(data)}"
+        )
+        remote_cmd = f"run-as {shlex.quote(package)} sh -c {shlex.quote(remote_write)}"
+        cleanup.track_internal(rel)
+        proc = run_adb(args.serial, ["shell", "-T", remote_cmd], check=False, timeout=30, input_bytes=data)
+        if proc.returncode == 0:
+            device_path = internal_config_path(package)
+        else:
+            if not args.allow_external_fallback:
+                detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()[:200]
+                raise RuntimeError(
+                    "Could not write config via run-as stdin into app-private files. "
+                    "Make sure the debug APK is installed and launched once; or pass "
+                    "--allow-external-fallback to push to app external files explicitly."
+                    + (f" adb: {detail}" if detail else "")
+                )
+            temp_dir = Path("/tmp/opencode")
+            if not temp_dir.is_dir():
+                temp_dir = Path(tempfile.gettempdir())
+            try:
+                temp_path = create_private_temp_file(temp_dir, data, cleanup)
+            except (OSError, RuntimeError) as exc:
+                raise RuntimeError(f"Could not create private temporary config file: {exc}") from exc
+            external_path = device_config_path(package)
+            cleanup.track_external(external_path)
+            run_adb(args.serial, ["shell", f"mkdir -p {shlex.quote(external_files_dir(package))}"], check=False, timeout=15)
+            try:
+                push_proc = run_adb(args.serial, ["push", str(temp_path), external_path], check=False, timeout=30)
+            finally:
+                cleanup.remove_local(temp_path)
+            ok = push_proc.returncode == 0
+            if ok:
+                check = run_adb(args.serial, ["shell", "test", "-s", shlex.quote(external_path)], check=False, timeout=15)
+                ok = check.returncode == 0
+            if not ok:
+                raise RuntimeError("Could not write config to app external files fallback path.")
+            device_path = external_path
 
         report, _ = broadcast_and_wait(
             args.serial,
@@ -373,27 +707,8 @@ def push_and_import(args: argparse.Namespace, config: Dict[str, Any]) -> None:
         if not report.get("ok"):
             raise SystemExit(1)
     finally:
-        if temp_path is not None:
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
-        try:
-            remove_device_file(
-                args.serial,
-                package,
-                device_config_path(package),
-                internal_relative=f"files/{CONFIG_FILE_NAME}",
-            )
-            if internal_rel:
-                remove_device_file(
-                    args.serial,
-                    package,
-                    internal_config_path(package),
-                    internal_relative=internal_rel,
-                )
-        except Exception:
-            pass
+        cleanup.cleanup()
+        cleanup.uninstall()
 
 
 def main() -> int:
@@ -407,7 +722,18 @@ def main() -> int:
     )
     if args.dry_run:
         print("Dry run: config summary (secrets redacted, nothing pushed):")
-        print(json.dumps(redact_json(config), indent=2, ensure_ascii=False))
+        if args.config_json:
+            summary, unknown_keys = safe_config_summary(config)
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            if unknown_keys:
+                print(
+                    "Warning: --config-json contains keys outside the known schema; unknown field values "
+                    "are omitted from this summary and ignored by the importer: "
+                    + ", ".join(unknown_keys[:50]),
+                    file=sys.stderr,
+                )
+        else:
+            print(json.dumps(redact_json(config), indent=2, ensure_ascii=False))
         print(command_code_note)
         return 0
 

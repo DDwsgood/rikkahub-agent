@@ -5,6 +5,7 @@ environment variables); nothing here prints or persists secret values.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import quote, quote_plus
 
 DEFAULT_PACKAGE = "excp.rikkahub.bot.debug"
 RECEIVER_CLASS = "me.rerere.rikkahub.debug.DebugBridgeReceiver"
@@ -43,15 +45,52 @@ SECRET_ENV_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)"
 SECRET_JSON_KEYS = {
     "apikey",
     "api_key",
+    "api-key",
+    "x-api-key",
     "token",
     "privatekey",
     "private_key",
     "password",
     "passwd",
     "secret",
+    "client_secret",
     "accesskey",
     "access_key",
+    "access_token",
+    "accesstoken",
+    "refresh_token",
+    "refreshtoken",
+    "authorization",
+    "bearer",
 }
+PACKAGE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+REQUEST_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def validate_package(package: str) -> str:
+    """Validate an Android applicationId before using it in paths or adb shell commands."""
+    if not isinstance(package, str) or not PACKAGE_RE.match(package):
+        raise RuntimeError("Invalid Android package name (expected dot-separated applicationId)")
+    return package
+
+
+def request_id_slug(request_id: Optional[str]) -> Optional[str]:
+    """Return a filesystem-safe slug matching the Kotlin DebugBridgeSupport implementation."""
+    if not request_id or not request_id.strip():
+        return None
+    safe = REQUEST_ID_SAFE_RE.sub("_", request_id)[:64]
+    if safe == request_id and len(request_id) <= 64:
+        return safe
+    digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:12]
+    return f"{safe[:48]}-{digest}"
+
+
+def report_filename(action_key: str, request_id: Optional[str] = None) -> str:
+    base = REPORT_FILES[action_key]
+    slug = request_id_slug(request_id)
+    if not slug:
+        return base
+    return f"{base[:-5]}-{slug}.json" if base.endswith(".json") else f"{base}-{slug}.json"
 
 
 def repo_root() -> Path:
@@ -121,11 +160,11 @@ def find_debug_apk(root: Optional[Path] = None) -> Path:
 
 
 def external_files_dir(package: str) -> str:
-    return f"/sdcard/Android/data/{package}/files"
+    return f"/sdcard/Android/data/{validate_package(package)}/files"
 
 
-def device_result_path(package: str, action_key: str) -> str:
-    return f"{external_files_dir(package)}/debug-bridge/{REPORT_FILES[action_key]}"
+def device_result_path(package: str, action_key: str, request_id: Optional[str] = None) -> str:
+    return f"{external_files_dir(package)}/debug-bridge/{report_filename(action_key, request_id)}"
 
 
 def device_config_path(package: str) -> str:
@@ -133,27 +172,35 @@ def device_config_path(package: str) -> str:
 
 
 def internal_config_path(package: str) -> str:
-    return f"/data/data/{package}/files/{CONFIG_FILE_NAME}"
+    return f"/data/data/{validate_package(package)}/files/{CONFIG_FILE_NAME}"
 
 
-def read_report(serial: Optional[str], package: str, action_key: str) -> Optional[Dict[str, Any]]:
-    filename = REPORT_FILES[action_key]
-    external = device_result_path(package, action_key)
-    attempts = [
-        ["exec-out", "cat", external],
-        ["exec-out", "run-as", package, "cat", f"files/debug-bridge/{filename}"],
-        ["exec-out", "run-as", package, "cat", external],
-    ]
-    for args in attempts:
-        proc = run_adb(serial, args, check=False, timeout=15)
-        if proc.returncode != 0 or not proc.stdout:
-            continue
-        try:
-            obj = json.loads(proc.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if isinstance(obj, dict):
-            return obj
+def read_report(
+    serial: Optional[str],
+    package: str,
+    action_key: str,
+    request_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    package = validate_package(package)
+    filenames = [report_filename(action_key, request_id), REPORT_FILES[action_key]]
+    filenames = list(dict.fromkeys(filenames))
+    for filename in filenames:
+        external = f"{external_files_dir(package)}/debug-bridge/{filename}"
+        attempts = [
+            ["exec-out", "cat", external],
+            ["exec-out", "run-as", package, "cat", f"files/debug-bridge/{filename}"],
+            ["exec-out", "run-as", package, "cat", external],
+        ]
+        for args in attempts:
+            proc = run_adb(serial, args, check=False, timeout=15)
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            try:
+                obj = json.loads(proc.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(obj, dict):
+                return obj
     return None
 
 
@@ -166,6 +213,7 @@ def broadcast_and_wait(
     request_id: Optional[str] = None,
     timeout: int = 30,
 ) -> Tuple[Dict[str, Any], str]:
+    package = validate_package(package)
     action = ACTIONS[action_key]
     request_id = request_id or uuid.uuid4().hex
     component = f"{package}/{RECEIVER_CLASS}"
@@ -195,7 +243,7 @@ def broadcast_and_wait(
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        report = read_report(serial, package, action_key)
+        report = read_report(serial, package, action_key, request_id=request_id)
         if (
             report is not None
             and report.get("requestId") == request_id
@@ -216,6 +264,7 @@ def remove_device_file(
     *,
     internal_relative: Optional[str] = None,
 ) -> None:
+    package = validate_package(package)
     run_adb(serial, ["shell", "rm", "-f", shlex.quote(path)], check=False, timeout=15)
     if internal_relative:
         run_adb(
@@ -267,17 +316,111 @@ def load_env_value(name: str, env_file: Optional[Path]) -> Optional[str]:
     return value if value else None
 
 
-def load_redaction_secrets(env_file: Optional[Path]) -> List[str]:
-    values = set()
+def _add_secret_value(values: set, value: Any) -> None:
+    if not isinstance(value, str):
+        return
+    if len(value) >= 4:
+        values.add(value)
+    stripped = value.strip()
+    if stripped and stripped != value and len(stripped) >= 4:
+        values.add(stripped)
+
+
+def load_redaction_secrets(
+    env_file: Optional[Path],
+    *,
+    extra_secrets: Iterable[str] = (),
+    extra_env_names: Iterable[str] = (),
+) -> List[str]:
+    values: set = set()
+    env_names = set(SECRET_ENV_NAMES) | set(extra_env_names or [])
+    env_values: Dict[str, str] = {}
     if env_file and env_file.is_file():
-        for name, value in parse_env_file(env_file).items():
-            if SECRET_ENV_NAME_RE.search(name) and value and len(value) >= 4:
-                values.add(value)
-    for name in SECRET_ENV_NAMES:
+        env_values = parse_env_file(env_file)
+        for name, value in env_values.items():
+            if (SECRET_ENV_NAME_RE.search(name) or name in env_names) and value and len(value) >= 4:
+                _add_secret_value(values, value)
+    for name in env_names:
         value = os.environ.get(name)
         if value and len(value) >= 4:
-            values.add(value)
+            _add_secret_value(values, value)
+        elif env_values.get(name):
+            _add_secret_value(values, env_values[name])
+    for secret in extra_secrets or []:
+        _add_secret_value(values, secret)
     return sorted(values, key=len, reverse=True)
+
+
+def extract_json_secrets(value: Any) -> List[str]:
+    """Collect string values under secret-looking JSON keys for in-memory redaction only."""
+    found: List[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, item in node.items():
+                key_text = str(key)
+                if (key_text.lower() in SECRET_JSON_KEYS or SECRET_ENV_NAME_RE.search(key_text)) and isinstance(item, str):
+                    if item:
+                        found.append(item)
+                else:
+                    walk(item)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(value)
+    return found
+
+
+def read_secret_file_values(path: Path) -> List[str]:
+    """Read a secret-bearing file into memory without ever logging its contents."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"Cannot read secret file {path}: {exc.strerror or type(exc).__name__}") from exc
+    values: List[str] = []
+    if text:
+        if len(text) >= 4:
+            values.append(text)
+        stripped = text.strip()
+        if stripped and stripped != text and len(stripped) >= 4:
+            values.append(stripped)
+        elif stripped and len(stripped) >= 4 and not values:
+            values.append(stripped)
+        for line in text.splitlines():
+            candidate = line.strip()
+            if len(candidate) >= 4:
+                values.append(candidate)
+    return values
+
+
+def _add_secret_forms(variants: set, value: str) -> None:
+    if not value:
+        return
+    for form in (
+        value,
+        quote(value, safe=""),
+        quote_plus(value),
+        json.dumps(value)[1:-1],
+    ):
+        if len(form) >= 4:
+            variants.add(form)
+
+
+def build_redaction_variants(secrets: Iterable[str]) -> List[str]:
+    """Expand raw secrets to raw/URL-encoded/JSON-escaped/case variants, longest first."""
+    variants: set = set()
+    for secret in secrets:
+        if not secret or len(secret) < 4:
+            continue
+        _add_secret_forms(variants, secret)
+        # Case-fold only reasonably long, non-numeric values so short/ordinary words are
+        # not over-redacted in unrelated diagnostic text.
+        if len(secret) >= 8 and not secret.isdigit() and any(ch.isalpha() for ch in secret):
+            for case_value in (secret.lower(), secret.upper()):
+                if case_value != secret:
+                    _add_secret_forms(variants, case_value)
+    return sorted(variants, key=lambda item: (-len(item), item))
 
 
 BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
@@ -286,13 +429,11 @@ SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 
 def redact_text(text: str, secrets: Iterable[str]) -> Tuple[str, int]:
     count = 0
-    for secret in secrets:
-        if not secret:
-            continue
-        occurrences = text.count(secret)
+    for variant in build_redaction_variants(secrets):
+        occurrences = text.count(variant)
         if occurrences:
             count += occurrences
-            text = text.replace(secret, "***")
+            text = text.replace(variant, "***")
     text, n1 = BEARER_RE.subn(r"\1***", text)
     text, n2 = SK_RE.subn("sk-***", text)
     return text, count + n1 + n2
@@ -317,13 +458,24 @@ def redact_json(value: Any) -> Any:
     return value
 
 
-def write_private_text(path: Path, text: str) -> None:
+def write_private_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def write_private_text(path: Path, text: str) -> None:
+    write_private_bytes(path, text.encode("utf-8"))
 
 
 def new_output_dir(prefix: str = "") -> Path:

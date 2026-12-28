@@ -42,7 +42,10 @@ enum class SubAgentStatus {
     SUCCEEDED,
     FAILED,
     TIMED_OUT,
-    CANCELLED,
+    CANCELLED;
+
+    val isTerminal: Boolean
+        get() = this == SUCCEEDED || this == FAILED || this == TIMED_OUT || this == CANCELLED
 }
 
 object SubAgentDefaults {

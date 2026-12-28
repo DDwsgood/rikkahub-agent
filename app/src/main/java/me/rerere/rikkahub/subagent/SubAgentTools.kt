@@ -256,9 +256,10 @@ fun subagentGetTool(registry: SubAgentRegistry): Tool = Tool(
 fun subagentCancelTool(registry: SubAgentRegistry): Tool = Tool(
     name = "subagent_cancel",
     description = """
-        Cancel a running sub-agent by id. Marks the run CANCELLED; safe to call on
-        already-terminal runs (returns ok=false). Read-only from the user's perspective
-        — no approval required.
+        Cancel a running sub-agent by id. Marks the active run CANCELLED and propagates
+        cancellation to its generation; safe to call on already-terminal runs (returns
+        ok=false without overwriting their terminal state). Read-only from the user's
+        perspective — no approval required.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -271,10 +272,9 @@ fun subagentCancelTool(registry: SubAgentRegistry): Tool = Tool(
     execute = { args ->
         val id = args.jsonObject["id"]?.jsonPrimitive?.contentOrNull
             ?: return@Tool errEnv("invalid_id", "id is required")
-        val cancelled = registry.requestCancel(id)
-        if (cancelled) {
-            registry.update(id) { it.copy(status = SubAgentStatus.CANCELLED, finishedAtMs = System.currentTimeMillis()) }
-        }
+        // Atomic terminal claim + job cancel: never a follow-up registry.update that could
+        // overwrite a terminal state written concurrently by the engine.
+        val cancelled = registry.cancelRun(id, error = "cancelled by subagent_cancel")
         listOf(UIMessagePart.Text(buildJsonObject {
             put("ok", cancelled)
             put("id", id)

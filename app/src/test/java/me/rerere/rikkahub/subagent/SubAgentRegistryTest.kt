@@ -1,6 +1,14 @@
 package me.rerere.rikkahub.subagent
 
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -95,5 +103,62 @@ class SubAgentRegistryTest {
     @Test fun `unknown id returns null on get`() {
         val r = SubAgentRegistry()
         assertNull(r.get("nonexistent"))
+    }
+
+    @Test fun `first terminal transition wins and terminal state is frozen`() {
+        val r = SubAgentRegistry()
+        val job = Job()
+        r.addPending(makeRun("a", status = SubAgentStatus.RUNNING), job = job)
+
+        assertTrue(r.markTerminal("a", SubAgentStatus.SUCCEEDED, result = "done"))
+        assertFalse(r.markTerminal("a", SubAgentStatus.FAILED, error = "late failure"))
+        r.update("a") { it.copy(status = SubAgentStatus.CANCELLED, result = "overwritten") }
+
+        val run = r.get("a")!!
+        assertEquals(SubAgentStatus.SUCCEEDED, run.status)
+        assertEquals("done", run.result)
+        assertNull(run.error)
+        assertFalse("terminal claim must drop the cancellable job", r.requestCancel("a"))
+    }
+
+    @Test fun `cancelRun atomically marks active run cancelled and never overwrites terminal`() {
+        val r = SubAgentRegistry()
+        val activeJob = Job()
+        r.addPending(makeRun("a", status = SubAgentStatus.RUNNING), job = activeJob)
+        assertTrue(r.cancelRun("a", error = "cancelled by subagent_cancel"))
+        assertTrue(activeJob.isCancelled)
+        assertEquals(SubAgentStatus.CANCELLED, r.get("a")?.status)
+        assertEquals("cancelled by subagent_cancel", r.get("a")?.error)
+        assertFalse("second cancel is safe and reports false", r.cancelRun("a"))
+
+        val completedJob = Job()
+        r.addPending(
+            makeRun("done", status = SubAgentStatus.SUCCEEDED).copy(result = "final"),
+            job = completedJob,
+        )
+        assertFalse("terminal run must not be overwritten or cancelled", r.cancelRun("done"))
+        assertEquals(SubAgentStatus.SUCCEEDED, r.get("done")?.status)
+        assertEquals("final", r.get("done")?.result)
+    }
+
+    @Test fun `subagent_cancel tool cancels active run and never overwrites terminal`() = runBlocking {
+        val r = SubAgentRegistry()
+        val activeJob = Job()
+        r.addPending(makeRun("active", status = SubAgentStatus.RUNNING), job = activeJob)
+        val activeOutput = subagentCancelTool(r).execute(buildJsonObject { put("id", "active") })
+        val activeJson = Json.parseToJsonElement((activeOutput.single() as UIMessagePart.Text).text).jsonObject
+        assertTrue(activeJson["ok"]!!.jsonPrimitive.boolean)
+        assertTrue(activeJob.isCancelled)
+        assertEquals(SubAgentStatus.CANCELLED, r.get("active")?.status)
+
+        r.addPending(
+            makeRun("done", status = SubAgentStatus.SUCCEEDED).copy(result = "kept"),
+            job = Job(),
+        )
+        val output = subagentCancelTool(r).execute(buildJsonObject { put("id", "done") })
+        val json = Json.parseToJsonElement((output.single() as UIMessagePart.Text).text).jsonObject
+        assertFalse(json["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(SubAgentStatus.SUCCEEDED, r.get("done")?.status)
+        assertEquals("kept", r.get("done")?.result)
     }
 }

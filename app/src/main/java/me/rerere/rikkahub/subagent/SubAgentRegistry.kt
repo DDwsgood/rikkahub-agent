@@ -3,7 +3,6 @@ package me.rerere.rikkahub.subagent
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -17,6 +16,10 @@ import java.util.concurrent.ConcurrentHashMap
  * The registry intentionally does NOT enforce concurrency caps on its own — that's the
  * engine's job, since the engine has access to per-assistant configuration. This object
  * is just a typed mutable map with cancel hooks.
+ *
+ * Terminal states are frozen: [markTerminal] atomically claims the first terminal outcome
+ * and every later update/cancel attempt is a no-op, so a late result or `subagent_cancel`
+ * can never overwrite an already-finished run.
  */
 class SubAgentRegistry {
 
@@ -29,54 +32,131 @@ class SubAgentRegistry {
      * serialisable and we don't want UI consumers re-collecting on Job-pointer churn.
      */
     private val activeJobs: ConcurrentHashMap<String, Job> = ConcurrentHashMap()
+    private val lock = Any()
 
     fun addPending(run: SubAgentRun, job: Job? = null) {
-        _runs.update { current ->
+        synchronized(lock) {
+            val current = _runs.value
             val pruned = pruneIfNeeded(current)
-            pruned + (run.id to run)
+            _runs.value = pruned + (run.id to run)
+            if (job != null && !run.status.isTerminal) activeJobs[run.id] = job
         }
-        if (job != null) activeJobs[run.id] = job
     }
 
+    /**
+     * Transforms a non-terminal run. Terminal runs are frozen: an update targeting one is a
+     * no-op, preserving the first terminal status/result/error/timestamp.
+     */
     fun update(id: String, transform: (SubAgentRun) -> SubAgentRun) {
-        _runs.update { current ->
-            val existing = current[id] ?: return@update current
-            current + (id to transform(existing))
+        synchronized(lock) {
+            val current = _runs.value
+            val existing = current[id] ?: return
+            if (existing.status.isTerminal) return
+            val updated = transform(existing)
+            if (updated.status.isTerminal) activeJobs.remove(id)
+            _runs.value = current + (id to updated)
+        }
+    }
+
+    /**
+     * Atomically claims the first terminal transition for [id]. Returns true only for the
+     * caller that won; false when the run is unknown or already terminal. The winning
+     * transition also drops the cancellable job handle so a late cancel cannot touch it.
+     */
+    fun markTerminal(
+        id: String,
+        status: SubAgentStatus,
+        result: String? = null,
+        error: String? = null,
+    ): Boolean {
+        if (!status.isTerminal) return false
+        synchronized(lock) {
+            val current = _runs.value
+            val existing = current[id] ?: return false
+            if (existing.status.isTerminal) return false
+            _runs.value = current + (id to existing.copy(
+                status = status,
+                result = result ?: existing.result,
+                error = error,
+                finishedAtMs = System.currentTimeMillis(),
+            ))
+            activeJobs.remove(id)
+            return true
         }
     }
 
     fun setJob(id: String, job: Job) {
-        activeJobs[id] = job
+        synchronized(lock) {
+            val existing = _runs.value[id] ?: return
+            if (existing.status.isTerminal) return
+            activeJobs[id] = job
+        }
     }
 
     fun get(id: String): SubAgentRun? = _runs.value[id]
 
     fun list(activeOnly: Boolean): List<SubAgentRun> {
         val all = _runs.value.values
-        return if (activeOnly) all.filter { it.status == SubAgentStatus.RUNNING || it.status == SubAgentStatus.PENDING }
+        return if (activeOnly) all.filter { !it.status.isTerminal }
         else all.toList()
     }
 
     fun activeCountForAssistant(parentAssistantId: String): Int =
         _runs.value.values.count {
-            it.parentAssistantId == parentAssistantId &&
-                (it.status == SubAgentStatus.RUNNING || it.status == SubAgentStatus.PENDING)
+            it.parentAssistantId == parentAssistantId && !it.status.isTerminal
         }
 
     fun globalActiveCount(): Int =
-        _runs.value.values.count {
-            it.status == SubAgentStatus.RUNNING || it.status == SubAgentStatus.PENDING
-        }
+        _runs.value.values.count { !it.status.isTerminal }
 
     /**
-     * Cancel a single run by id. Returns true if a cancellable job existed; false if the
-     * run was already in a terminal state or if the id is unknown. Marking the status to
-     * CANCELLED is the caller's job (typically the engine after the Job's onCompletion
-     * fires) so we don't double-write.
+     * Request cancellation of a single non-terminal run by id. Cancels its execution job
+     * (whose cancellation handler stops the underlying generation and records the terminal
+     * state) but does not itself mutate the run status. Returns true only if an active
+     * cancellable job existed; false for terminal/unknown runs or missing jobs.
      */
     fun requestCancel(id: String): Boolean {
-        val job = activeJobs.remove(id) ?: return false
+        val job = synchronized(lock) {
+            val run = _runs.value[id] ?: return false
+            if (run.status.isTerminal) return false
+            val candidate = activeJobs[id] ?: return false
+            if (!candidate.isActive) {
+                activeJobs.remove(id, candidate)
+                return false
+            }
+            activeJobs.remove(id, candidate)
+            candidate
+        }
         job.cancel()
+        return true
+    }
+
+    /**
+     * User-facing cancel (subagent_cancel): atomically freezes the run as CANCELLED and
+     * cancels its active execution job. Returns false for already-terminal runs, preserving
+     * the first terminal outcome. The engine still observes the cancellation, stops the
+     * underlying generation, and writes the matching ledger terminal under NonCancellable.
+     */
+    fun cancelRun(id: String, error: String? = null): Boolean {
+        var job: Job? = null
+        synchronized(lock) {
+            val current = _runs.value
+            val existing = current[id] ?: return false
+            if (existing.status.isTerminal) return false
+            val candidate = activeJobs[id] ?: return false
+            if (!candidate.isActive) {
+                activeJobs.remove(id, candidate)
+                return false
+            }
+            activeJobs.remove(id, candidate)
+            _runs.value = current + (id to existing.copy(
+                status = SubAgentStatus.CANCELLED,
+                error = error,
+                finishedAtMs = System.currentTimeMillis(),
+            ))
+            job = candidate
+        }
+        job?.cancel()
         return true
     }
 
@@ -88,7 +168,7 @@ class SubAgentRegistry {
     fun cancelAllForParent(parentChatId: String): Int {
         var count = 0
         val toCancel = _runs.value.values
-            .filter { it.parentChatId == parentChatId && (it.status == SubAgentStatus.RUNNING || it.status == SubAgentStatus.PENDING) }
+            .filter { it.parentChatId == parentChatId && !it.status.isTerminal }
             .map { it.id }
         for (runId in toCancel) {
             if (requestCancel(runId)) count++
@@ -106,7 +186,7 @@ class SubAgentRegistry {
         // running, the cap would be exceeded — we accept this since it should be rare
         // (50 concurrent sub-agents would already have been blocked by the global cap of 30).
         val terminalSorted = current.values
-            .filter { it.status != SubAgentStatus.RUNNING && it.status != SubAgentStatus.PENDING }
+            .filter { it.status.isTerminal }
             .sortedBy { it.finishedAtMs ?: it.startedAtMs }
         val toEvictId = terminalSorted.firstOrNull()?.id
         return if (toEvictId != null) current - toEvictId else current

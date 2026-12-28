@@ -1,13 +1,15 @@
 package me.rerere.rikkahub.subagent
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Model
@@ -33,13 +35,11 @@ private const val TAG = "SubAgentEngine"
  * natural completion. The generation itself is NOT cancelled by withTimeoutOrNull — that
  * only abandons the wait, leaving the LLM call running in ChatService's own session job.
  * Left uncalled, a timed-out sub-agent keeps burning tokens (and, if it later succeeds,
- * races a duplicate parallel run against whatever the parent does next). [stop] is
- * responsible for its own failure handling (see the runCatching wrapper around
- * chatService.stopGeneration at the call site in [SubAgentEngine.executeRun]) — kept out
- * of this pure function so it stays testable without touching android.util.Log, which
- * isn't mocked in this module's plain-JVM unit tests. Split out the same way
- * CronJobWorker.finishRunLlm is, so a JVM test can pin the stop-on-timeout contract
- * without a live ChatService.
+ * races a duplicate parallel run against whatever the parent does next). Retained as the
+ * pure decision helper pinned by SubAgentTimeoutStopTest; production runs now go through
+ * [awaitSubAgentTurn], which also joins the generation job and runs stop under
+ * [NonCancellable]. Kept out of this file's Android Log path so it stays testable without a
+ * live ChatService.
  */
 internal suspend fun finishSubAgentWait(completed: Boolean, stop: suspend () -> Unit): Boolean {
     if (!completed) {
@@ -356,7 +356,10 @@ class SubAgentEngine(
         )
         ledgerIds[runId] = ledgerId
 
-        val executionJob = appScope.launch(Dispatchers.IO) {
+        // UNDISPATCHED starts executeRun synchronously up to its first suspension so a cancel
+        // immediately after dispatch cannot cancel the job before its lifecycle try/catch is
+        // installed (which would leave the ledger row stranded without a terminal write).
+        val executionJob = appScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             executeRun(runId, parentAssistantId, parentChatId, cleaned)
         }
         registry.setJob(runId, executionJob)
@@ -365,9 +368,15 @@ class SubAgentEngine(
             // Return immediately; final status delivered via registry observation.
             DispatchResult.Ok(registry.get(runId) ?: initialRun)
         } else {
-            // Foreground — block until terminal.
+            // Foreground — block until terminal. If the caller is cancelled while waiting,
+            // cancel the owned job, wait for its NonCancellable cleanup to stop generation
+            // and write the ledger, then propagate the cancellation instead of detaching it.
             try {
                 executionJob.join()
+            } catch (ce: CancellationException) {
+                executionJob.cancel(ce)
+                withContext(NonCancellable) { runCatching { executionJob.join() } }
+                throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "foreground sub-agent join failed for $runId", t)
             }
@@ -392,89 +401,97 @@ class SubAgentEngine(
         parentChatId: String?,
         request: SubAgentRequest,
     ) {
-        registry.update(runId) { it.copy(status = SubAgentStatus.RUNNING) }
-        ledgerIds[runId]?.let { agentRunRepo.setStatus(it, AgentRunStatus.running) }
-
-        val parentAsstUuid = runCatching { Uuid.parse(parentAssistantId) }.getOrNull()
-            ?: run {
-                markTerminal(runId, SubAgentStatus.FAILED, "bad parent assistant id")
-                return
-            }
-        val settings = settingsStore.settingsFlow.first()
-        // #36: resolve `agent` before `model_id` so model_id's own resolution can
-        // fall back to the profile's model when model_id is absent - `model_id` still wins
-        // when both are given (see SubAgentTools' parameter description).
-        val profileResolution = SubAgentProfileResolver.resolve(request.agentName, settings.subAgents)
-        val profile = when (profileResolution) {
-            is SubAgentProfileResolver.Result.NotRequested -> null
-            is SubAgentProfileResolver.Result.Resolved -> profileResolution.profile
-            is SubAgentProfileResolver.Result.Failed -> {
-                markTerminal(runId, SubAgentStatus.FAILED, profileResolution.message)
-                return
-            }
-        }
-        val modelResolution = resolveSubAgentModel(
-            SubAgentModelResolver.resolve(request.modelId, settings.providers),
-            profile,
-        )
-        val resolvedChatModelId = when (modelResolution) {
-            is SubAgentModelResolver.Result.Inherit -> null
-            is SubAgentModelResolver.Result.Resolved -> modelResolution.modelId
-            is SubAgentModelResolver.Result.Failed -> {
-                markTerminal(runId, SubAgentStatus.FAILED, modelResolution.message)
-                return
-            }
-        }
-        val effectiveAssistantId = resolveEffectiveSubAgentAssistantId(
-            parentAssistantId = parentAsstUuid,
-            profile = profile,
-            assistants = settings.assistants,
-        )
-        val effectiveTimeoutSeconds = if (
-            !request.explicitTimeout &&
-            profile?.defaultTimeoutSeconds != null &&
-            profile.defaultTimeoutSeconds >= 1
-        ) {
-            profile.defaultTimeoutSeconds
-        } else {
-            request.timeoutSeconds
-        }
-        val effectiveMaxTrips = if (
-            !request.explicitMaxTrips &&
-            profile?.defaultMaxTrips != null &&
-            profile.defaultMaxTrips in 1..SubAgentDefaults.MAX_MAX_TRIPS
-        ) {
-            profile.defaultMaxTrips
-        } else {
-            request.maxTrips
-        }
-        registry.update(runId) {
-            it.copy(
-                timeoutSeconds = effectiveTimeoutSeconds,
-                maxTrips = effectiveMaxTrips,
-            )
-        }
-        val promptPrefix = listOfNotNull(
-            profile?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() },
-            request.systemPrompt?.trim()?.takeIf { it.isNotEmpty() },
-        ).joinToString("\n\n")
-        val effectiveTask = if (promptPrefix.isNotEmpty()) {
-            "$promptPrefix\n\n${request.task}"
-        } else {
-            request.task
-        }
-        val conv = Conversation.ofId(
-            id = Uuid.random(),
-            assistantId = effectiveAssistantId,
-            newConversation = true,
-        ).copy(
-            title = "[Sub-agent] ${request.label?.take(40) ?: request.task.take(40)}",
-            chatModelId = resolvedChatModelId,
-        )
-        conversationRepo.insertConversation(conv)
-        chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
-        HeadlessConversations.mark(conv.id)
         try {
+            registry.update(runId) { it.copy(status = SubAgentStatus.RUNNING) }
+            ledgerIds[runId]?.let { agentRunRepo.setStatus(it, AgentRunStatus.running) }
+
+            val parentAsstUuid = runCatching { Uuid.parse(parentAssistantId) }.getOrNull()
+            if (parentAsstUuid == null) {
+                markTerminal(
+                    runId,
+                    SubAgentTerminal(SubAgentStatus.FAILED, error = "bad parent assistant id"),
+                )
+                return
+            }
+            val settings = settingsStore.settingsFlow.first()
+            // #36: resolve `agent` before `model_id` so model_id's own resolution can
+            // fall back to the profile's model when model_id is absent - `model_id` still wins
+            // when both are given (see SubAgentTools' parameter description).
+            val profileResolution = SubAgentProfileResolver.resolve(request.agentName, settings.subAgents)
+            val profile = when (profileResolution) {
+                is SubAgentProfileResolver.Result.NotRequested -> null
+                is SubAgentProfileResolver.Result.Resolved -> profileResolution.profile
+                is SubAgentProfileResolver.Result.Failed -> {
+                    markTerminal(
+                        runId,
+                        SubAgentTerminal(SubAgentStatus.FAILED, error = profileResolution.message),
+                    )
+                    return
+                }
+            }
+            val modelResolution = resolveSubAgentModel(
+                SubAgentModelResolver.resolve(request.modelId, settings.providers),
+                profile,
+            )
+            val resolvedChatModelId = when (modelResolution) {
+                is SubAgentModelResolver.Result.Inherit -> null
+                is SubAgentModelResolver.Result.Resolved -> modelResolution.modelId
+                is SubAgentModelResolver.Result.Failed -> {
+                    markTerminal(
+                        runId,
+                        SubAgentTerminal(SubAgentStatus.FAILED, error = modelResolution.message),
+                    )
+                    return
+                }
+            }
+            val effectiveAssistantId = resolveEffectiveSubAgentAssistantId(
+                parentAssistantId = parentAsstUuid,
+                profile = profile,
+                assistants = settings.assistants,
+            )
+            val effectiveTimeoutSeconds = if (
+                !request.explicitTimeout &&
+                profile?.defaultTimeoutSeconds != null &&
+                profile.defaultTimeoutSeconds >= 1
+            ) {
+                profile.defaultTimeoutSeconds
+            } else {
+                request.timeoutSeconds
+            }
+            val effectiveMaxTrips = if (
+                !request.explicitMaxTrips &&
+                profile?.defaultMaxTrips != null &&
+                profile.defaultMaxTrips in 1..SubAgentDefaults.MAX_MAX_TRIPS
+            ) {
+                profile.defaultMaxTrips
+            } else {
+                request.maxTrips
+            }
+            registry.update(runId) {
+                it.copy(
+                    timeoutSeconds = effectiveTimeoutSeconds,
+                    maxTrips = effectiveMaxTrips,
+                )
+            }
+            val promptPrefix = listOfNotNull(
+                profile?.systemPrompt?.trim()?.takeIf { it.isNotEmpty() },
+                request.systemPrompt?.trim()?.takeIf { it.isNotEmpty() },
+            ).joinToString("\n\n")
+            val effectiveTask = if (promptPrefix.isNotEmpty()) {
+                "$promptPrefix\n\n${request.task}"
+            } else {
+                request.task
+            }
+            val conv = Conversation.ofId(
+                id = Uuid.random(),
+                assistantId = effectiveAssistantId,
+                newConversation = true,
+            ).copy(
+                title = "[Sub-agent] ${request.label?.take(40) ?: request.task.take(40)}",
+                chatModelId = resolvedChatModelId,
+            )
+            conversationRepo.insertConversation(conv)
+            chatService.initializeConversation(conv.id, updateGlobalAssistant = false)
             // Prepend a wrap-up instruction. Some models naturally write a summary paragraph
             // after their tool-call sequence; others stop after the last tool result and emit
             // no closing text. Without explicit text the parent has nothing to harvest and
@@ -486,72 +503,72 @@ class SubAgentEngine(
                 append("Tool-call step budget: aim to complete within $effectiveMaxTrips tool rounds. ")
                 append("When you have finished, end with one short paragraph in plain text that summarises what you did and what you found. Do NOT stop on a tool call — finish with assistant text. The dispatcher harvests only your final text reply, so this paragraph is the entire response the parent sees.")
             }
-            chatService.sendMessage(conv.id, listOf(UIMessagePart.Text(taskWithWrapup)))
-            // The naive form `withTimeoutOrNull { …first { it == null } }` followed by a
-            // `finished == null` check is BROKEN: `.first { it == null }` returns the matched
-            // value — which IS null on successful completion (the Job? went to null when the
-            // LLM finished). So `finished == null` was true on BOTH timeout AND success, and
-            // every sub-agent looked TIMED_OUT despite actually finishing. Use a Unit sentinel
-            // so the two outcomes are distinguishable.
-            val completed: Unit? = withTimeoutOrNull(effectiveTimeoutSeconds * 1000L) {
-                chatService.getGenerationJobStateFlow(conv.id).first { it == null }
-                Unit
-            }
-            val timedOut = finishSubAgentWait(completed = completed != null) {
-                runCatching { chatService.stopGeneration(conv.id) }
-                    .onFailure { Log.w(TAG, "sub-agent timeout: stopGeneration failed for $runId", it) }
-            }
-            if (timedOut) {
-                markTerminal(runId, SubAgentStatus.TIMED_OUT, "exceeded ${effectiveTimeoutSeconds}-second cap")
-                notifyParentIfBackground(parentChatId, registry.get(runId))
-                return
-            }
-            // Harvest the assistant's final text from the conversation. Best-effort —
-            // we read the latest persisted state of the conversation and concatenate any
-            // text parts from the last assistant message. This mirrors how the
-            // CronJobWorker treats LLM-mode jobs.
-            val finalText = harvestFinalText(conv.id)
-            registry.update(runId) {
-                it.copy(
-                    status = SubAgentStatus.SUCCEEDED,
-                    result = finalText,
-                    finishedAtMs = System.currentTimeMillis(),
-                )
-            }
-            ledgerIds.remove(runId)?.let {
-                agentRunRepo.markTerminal(it, AgentRunStatus.succeeded)
-            }
+            executeSubAgentTurn(
+                conversationId = conv.id,
+                timeoutSeconds = effectiveTimeoutSeconds,
+                startTurn = {
+                    chatService.startMessageTurn(
+                        conversationId = conv.id,
+                        content = listOf(UIMessagePart.Text(taskWithWrapup)),
+                    )
+                },
+                stopGeneration = { chatService.stopGeneration(conv.id) },
+                harvestFinalText = { harvestFinalText(conv.id) },
+                reportTerminal = { terminal -> markTerminal(runId, terminal) },
+            )
             notifyParentIfBackground(parentChatId, registry.get(runId))
+        } catch (ce: CancellationException) {
+            // Setup-phase cancellation; generation-phase cancellation is stopped/reported by
+            // executeSubAgentTurn before rethrowing. NonCancellable guarantees the terminal
+            // ledger write and parent wake still happen for a cancelled run.
+            withContext(NonCancellable) {
+                markTerminal(runId, subAgentTerminalForException(ce))
+                notifyParentIfBackground(parentChatId, registry.get(runId))
+            }
+            throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "sub-agent run failed", t)
-            // CancellationException → CANCELLED, anything else → FAILED.
-            val terminal = if (t is kotlinx.coroutines.CancellationException) SubAgentStatus.CANCELLED else SubAgentStatus.FAILED
-            markTerminal(runId, terminal, "${t::class.simpleName}: ${t.message.orEmpty()}")
-            notifyParentIfBackground(parentChatId, registry.get(runId))
+            withContext(NonCancellable) {
+                markTerminal(runId, subAgentTerminalForException(t))
+                notifyParentIfBackground(parentChatId, registry.get(runId))
+            }
         } finally {
-            HeadlessConversations.unmark(conv.id)
             registry.clearJob(runId)
         }
     }
 
-    private suspend fun markTerminal(runId: String, status: SubAgentStatus, error: String?) {
-        registry.update(runId) {
-            it.copy(
-                status = status,
-                error = error,
-                finishedAtMs = System.currentTimeMillis(),
-            )
+    private suspend fun markTerminal(runId: String, terminal: SubAgentTerminal) {
+        val claimed = registry.markTerminal(
+            id = runId,
+            status = terminal.status,
+            result = terminal.result,
+            error = terminal.error,
+        )
+        // subagent_cancel may have frozen the run as CANCELLED before the engine observed
+        // cancellation. Still write the matching ledger terminal using the frozen outcome;
+        // ledgerIds.remove makes the ledger write at-most-once across duplicate terminal paths.
+        val effectiveTerminal = if (claimed) {
+            terminal
+        } else {
+            registry.get(runId)?.takeIf { it.status.isTerminal }?.let { frozen ->
+                SubAgentTerminal(
+                    status = frozen.status,
+                    result = frozen.result,
+                    error = frozen.error,
+                )
+            } ?: terminal
         }
-        // Phase 24 — mirror the terminal status into the cross-pillar ledger. TIMED_OUT and
-        // FAILED both map to `failed`; CANCELLED maps to `cancelled`. (SUCCEEDED never
-        // routes through here — it transitions the ledger row inline in executeRun.)
-        ledgerIds.remove(runId)?.let { ledgerId ->
-            val ledgerStatus = when (status) {
-                SubAgentStatus.CANCELLED -> AgentRunStatus.cancelled
-                SubAgentStatus.SUCCEEDED -> AgentRunStatus.succeeded
-                else -> AgentRunStatus.failed
+        val ledgerId = ledgerIds.remove(runId) ?: return
+        withContext(NonCancellable) {
+            runCatching {
+                agentRunRepo.markTerminal(
+                    id = ledgerId,
+                    status = subAgentLedgerStatus(effectiveTerminal.status),
+                    lastError = effectiveTerminal.error,
+                )
+            }.onFailure {
+                Log.w(TAG, "sub-agent ledger terminal write failed for $runId", it)
             }
-            agentRunRepo.markTerminal(ledgerId, ledgerStatus, error)
         }
     }
 
@@ -568,12 +585,13 @@ class SubAgentEngine(
      *    runs. The parent must be a regular interactive (in-app or Telegram-bot) conversation.
      *  - parentChatId / runs missing: defensive.
      *
-     * Cancellation hygiene: ChatService.sendMessage cancels any in-flight generation in the
-     * target conversation. To avoid stomping on a turn the user is engaged with, we wait up
-     * to 5 minutes for the parent to be idle before posting. After 5 minutes we post anyway
-     * — better to interrupt than to silently lose the completion.
+     * Delivery uses [ChatService.enqueueTaskEvent] (the same queue/turn pipeline as task
+     * events) instead of calling sendMessage directly: a raw sendMessage cancels any active
+     * generation in the parent conversation, so a late background completion could cut off
+     * the user's current main-thread turn. enqueueTaskEvent queues behind an active turn or
+     * pending tool approval and never interrupts it.
      */
-    private suspend fun notifyParentIfBackground(parentChatId: String?, run: SubAgentRun?) {
+    private fun notifyParentIfBackground(parentChatId: String?, run: SubAgentRun?) {
         if (parentChatId == null || run == null || !run.runInBackground) return
         val parentUuid = runCatching { Uuid.parse(parentChatId) }.getOrNull() ?: return
         if (HeadlessConversations.isHeadless(parentUuid)) return
@@ -592,11 +610,11 @@ class SubAgentEngine(
         }.trimEnd()
 
         runCatching {
-            withTimeoutOrNull(5 * 60_000L) {
-                chatService.getGenerationJobStateFlow(parentUuid).first { it == null }
-                Unit
-            }
-            chatService.sendMessage(parentUuid, listOf(UIMessagePart.Text(message)))
+            chatService.enqueueTaskEvent(
+                conversationId = parentUuid,
+                text = message,
+                origin = ChatService.TurnOrigin.TASK,
+            )
         }.onFailure {
             Log.w(TAG, "failed to notify parent $parentChatId of subagent completion", it)
         }
@@ -614,28 +632,42 @@ class SubAgentEngine(
         // messages and concatenate their Text parts so we don't return empty. Better to
         // surface partial intermediate text than to return "" and lose the sub-agent's
         // work entirely.
-        return runCatching {
-            val conv = conversationRepo.getConversationById(conversationId) ?: return@runCatching ""
-            val selectedMessages = conv.messageNodes.mapNotNull { node ->
-                node.messages.getOrNull(node.selectIndex)
+        // Keep CancellationException propagating: runCatching would swallow it and turn a
+        // cancelled read into an empty-result FAILED report.
+        return try {
+            val conv = conversationRepo.getConversationById(conversationId)
+            if (conv == null) {
+                ""
+            } else {
+                val selectedMessages = conv.messageNodes.mapNotNull { node ->
+                    node.messages.getOrNull(node.selectIndex)
+                }
+                val assistantMessages = selectedMessages.filter { msg ->
+                    msg.role.name.equals("assistant", ignoreCase = true)
+                }
+                if (assistantMessages.isEmpty()) {
+                    ""
+                } else {
+                    // Try the last assistant message's text first.
+                    val lastTexts = assistantMessages.last().parts
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .joinToString("\n") { it.text }
+                        .trim()
+                    if (lastTexts.isNotBlank()) {
+                        lastTexts
+                    } else {
+                        // Fallback: collect text from all assistant messages (preserve order).
+                        assistantMessages
+                            .flatMap { it.parts.filterIsInstance<UIMessagePart.Text>() }
+                            .joinToString("\n") { it.text }
+                            .trim()
+                    }
+                }
             }
-            val assistantMessages = selectedMessages.filter { msg ->
-                msg.role.name.equals("assistant", ignoreCase = true)
-            }
-            if (assistantMessages.isEmpty()) return@runCatching ""
-
-            // Try the last assistant message's text first.
-            val lastTexts = assistantMessages.last().parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text }
-                .trim()
-            if (lastTexts.isNotBlank()) return@runCatching lastTexts
-
-            // Fallback: collect text from all assistant messages (preserve order).
-            assistantMessages
-                .flatMap { it.parts.filterIsInstance<UIMessagePart.Text>() }
-                .joinToString("\n") { it.text }
-                .trim()
-        }.getOrDefault("")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            ""
+        }
     }
 }

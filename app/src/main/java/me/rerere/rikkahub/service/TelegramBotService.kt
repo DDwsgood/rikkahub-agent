@@ -3737,8 +3737,10 @@ class TelegramBotService : Service() {
         // call handleToolApproval, and have the second cancel() interrupt the first's
         // resume — the recorded scope would flip silently. The mutex serves as an atomic
         // guard around (read-state, decide, mutate) so only one tap actually applies.
+        // The cache never removes a mutex on the hot path: an unlocked mutex may still have a
+        // waiter holding a reference from forKey(), and replacing it would allow two callbacks
+        // for the same toolCallId to run concurrently. Bounded eviction below skips locked keys.
         val approvalMutex = approvalMutexFor(toolCallId)
-        try {
         approvalMutex.withLock {
             // Waiting on the per-tool mutex may have outlived authorization/shutdown.
             if (!isCallbackStillAuthorized(cq, callbackEpoch)) {
@@ -3880,13 +3882,6 @@ class TelegramBotService : Service() {
             }
             ApprovalPromptRegistry.clear(toolCallId)
             TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
-        }
-        } finally {
-            // Drop the per-toolCallId mutex on EVERY exit path (including early returns), once
-            // it is no longer held by us or a concurrent waiter.
-            if (!approvalMutex.isLocked) {
-                approvalMutexes.remove(toolCallId, approvalMutex)
-            }
         }
         android.util.Log.i(TAG, "cb:${cq.callbackQueryId} END after ${System.currentTimeMillis() - cbStartMs} ms")
     }
@@ -4201,7 +4196,11 @@ class TelegramBotService : Service() {
 
 internal const val MAX_APPROVAL_MUTEX_ENTRIES: Int = 128
 
-/** Bounded per-key mutex cache so old approval cards cannot grow the map without bound. */
+/**
+ * Bounded per-key mutex cache so old approval cards cannot grow the map without bound.
+ * Eviction skips held/locked mutexes: if every entry is busy the cache is allowed to grow
+ * temporarily instead of splitting serialization for a key with two different mutexes.
+ */
 internal class BoundedMutexCache(private val maxEntries: Int = MAX_APPROVAL_MUTEX_ENTRIES) {
     private val mutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val insertionOrder = java.util.ArrayDeque<String>()
@@ -4209,9 +4208,19 @@ internal class BoundedMutexCache(private val maxEntries: Int = MAX_APPROVAL_MUTE
     @Synchronized
     fun forKey(key: String): Mutex {
         mutexes[key]?.let { return it }
-        while (mutexes.size >= maxEntries) {
-            val oldest = insertionOrder.pollFirst() ?: break
-            mutexes.remove(oldest)
+        val iterator = insertionOrder.iterator()
+        while (mutexes.size >= maxEntries && iterator.hasNext()) {
+            val candidateKey = iterator.next()
+            val candidate = mutexes[candidateKey]
+            if (candidate == null) {
+                iterator.remove()
+                continue
+            }
+            // Never evict a mutex that is currently held or that another caller may still be
+            // waiting on: replacing it would break same-key serialization.
+            if (candidate.isLocked) continue
+            iterator.remove()
+            mutexes.remove(candidateKey, candidate)
         }
         val mutex = Mutex()
         mutexes[key] = mutex
@@ -4221,6 +4230,10 @@ internal class BoundedMutexCache(private val maxEntries: Int = MAX_APPROVAL_MUTE
 
     @Synchronized
     fun remove(key: String, mutex: Mutex) {
+        val current = mutexes[key] ?: return
+        if (current !== mutex) return
+        // Do not drop a held/possibly-waited-on mutex; callers should rely on bounded eviction.
+        if (mutex.isLocked) return
         if (mutexes.remove(key, mutex)) {
             insertionOrder.remove(key)
         }
@@ -4592,10 +4605,12 @@ internal fun formatTelegramGenerationFailureMessage(rawMessage: String?): String
 /** Formats the bounded failure notice shown when sendChunked's HTML/plain fallbacks fail. */
 internal fun formatTelegramChunkFailureNotice(failure: Throwable?): String {
     val cls = failure?.javaClass?.simpleName.orEmpty()
+    // Redact the COMPLETE message first so secrets split across newlines are recognised before
+    // selecting the first line and truncating for display.
     val first = failure?.message
+        ?.let(::redactTelegramDisplay)
         ?.lineSequence()
         ?.firstOrNull()
-        ?.let(::redactTelegramDisplay)
         ?.take(120)
         .orEmpty()
     return "⚠️ Reply too long for Telegram and the formatting was rejected by the API." +

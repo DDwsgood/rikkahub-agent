@@ -283,6 +283,49 @@ class SanitizeAttachmentFilenameTest {
     }
 
     @Test
+    fun `uniqueFile caps very long extensions and preserves normal extensions`() {
+        val dir = Files.createTempDirectory("telegram-unique-ext-test").toFile()
+        try {
+            val longExtension = "b".repeat(300)
+            val preferred = "a.$longExtension"
+            val first = uniqueFile(dir, preferred)
+            assertTrue(
+                "first bounded name exceeds 255 bytes: ${first.name.toByteArray().size}",
+                first.name.toByteArray().size <= 255,
+            )
+            assertTrue(first.name.startsWith("a."))
+            val cappedExtension = first.name.substringAfterLast('.')
+            assertTrue("extension must be capped: ${cappedExtension.length}", cappedExtension.length <= 32)
+            assertTrue(first.name.endsWith(".$cappedExtension"))
+            first.writeText("first")
+            assertTrue(first.exists())
+
+            val collision = uniqueFile(dir, preferred)
+            assertTrue(
+                "collision name exceeds 255 bytes: ${collision.name.toByteArray().size}",
+                collision.name.toByteArray().size <= 255,
+            )
+            assertTrue(collision.name != first.name)
+            assertTrue(collision.name.startsWith("a-"))
+            assertTrue(collision.name.endsWith(".$cappedExtension"))
+
+            val emoji = uniqueFile(dir, "x." + "😀".repeat(100))
+            assertTrue(emoji.name.toByteArray().size <= 255)
+            assertFalse(emoji.name.last().isHighSurrogate())
+            assertFalse(emoji.name.contains('\uFFFD'))
+
+            val normalExisting = File(dir, "photo.jpg").apply { writeText("normal") }
+            assertTrue(normalExisting.exists())
+            val normalCollision = uniqueFile(dir, "photo.jpg")
+            assertTrue(normalCollision.name.startsWith("photo-"))
+            assertTrue(normalCollision.name.endsWith(".jpg"))
+            assertTrue(normalCollision.name.toByteArray().size <= 255)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `leading whitespace or control characters cannot bypass hidden-file stripping`() {
         assertEquals("hidden", sanitizeAttachmentFilename(" .hidden", "abc123", "bin"))
         assertEquals("hidden", sanitizeAttachmentFilename("\u0001.hidden", "abc123", "bin"))

@@ -247,6 +247,44 @@ class TelegramMessageFormatterRedactionTest {
     }
 
     @Test
+    fun `redactTelegramDisplay handles password containing slash without harming normal urls`() {
+        val result = formatArgsForDisplay("https://user:p/ss@example.com/api?x=1")
+        assertFalse("password with / must not leak: $result", result.contains("p/ss"))
+        assertFalse(result.contains("user"))
+        assertTrue(result.contains("example.com"))
+        assertTrue(result.contains("[REDACTED]"))
+
+        val normalPath = "https://example.com/users/alice@example.com"
+        assertTrue(
+            "normal path @ must stay readable: ${formatArgsForDisplay(normalPath)}",
+            formatArgsForDisplay(normalPath).contains("example.com/users/alice@example.com"),
+        )
+        val hostPortPath = "https://example.com:8443/users/alice@example.com/avatar"
+        assertTrue(
+            "normal host:port/path@user must stay readable: ${formatArgsForDisplay(hostPortPath)}",
+            formatArgsForDisplay(hostPortPath).contains("example.com:8443/users/alice@example.com/avatar"),
+        )
+    }
+
+    @Test
+    fun `redactTelegramDisplay exempts numeric token metadata assignments in free text`() {
+        val result = redactTelegramDisplay(
+            "max_token=4096 token_usage=12345 max_tokens=789 max_output_token=55 " +
+                "token=abc password=secret auth_token=xyz",
+        )
+        assertTrue("max_token numeric value must stay: $result", result.contains("max_token=4096"))
+        assertTrue("token_usage numeric value must stay: $result", result.contains("token_usage=12345"))
+        assertTrue(result.contains("max_tokens=789"))
+        assertTrue(result.contains("max_output_token=55"))
+        assertFalse("bare token= must still redact: $result", result.contains("abc"))
+        assertFalse("password= must still redact: $result", result.contains("secret"))
+        assertFalse("auth_token= must still redact: $result", result.contains("xyz"))
+        assertTrue(result.contains("token=[REDACTED]"))
+        assertTrue(result.contains("password=[REDACTED]"))
+        assertTrue(result.contains("auth_token=[REDACTED]"))
+    }
+
+    @Test
     fun `redactTelegramDisplay redacts 13 digit bot ids and short bearer values`() {
         val longBotToken = "1234567890123:" + "A".repeat(35)
         val tokenResult = redactTelegramDisplay("failed for bot $longBotToken and more")
@@ -287,6 +325,26 @@ class TelegramMessageFormatterRedactionTest {
         assertFalse(notice.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
         assertTrue(notice.contains("IllegalStateException"))
         assertFalse(notice.contains("second line"))
+    }
+
+    @Test
+    fun `formatTelegramChunkFailureNotice redacts multiline token and url before taking first line`() {
+        val token = "1234567890123:" + "Z".repeat(35)
+        val notice = formatTelegramChunkFailureNotice(
+            IllegalStateException(
+                "request failed https://alice:p/ss@example.com/api?token=query-secret-xyz\n" +
+                    "bot $token\nBearer multiline-secret",
+            ),
+        )
+        assertFalse(notice.contains("alice"))
+        assertFalse(notice.contains("p/ss"))
+        assertFalse(notice.contains("query-secret-xyz"))
+        assertFalse(notice.contains(token))
+        assertFalse(notice.contains("Z".repeat(20)))
+        assertFalse(notice.contains("multiline-secret"))
+        assertTrue(notice.contains("IllegalStateException"))
+        assertTrue(notice.contains("example.com"))
+        assertFalse(notice.contains("\n"))
     }
 
     @Test

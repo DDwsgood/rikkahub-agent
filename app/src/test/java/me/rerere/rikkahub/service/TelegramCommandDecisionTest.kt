@@ -1,7 +1,13 @@
 package me.rerere.rikkahub.service
 
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -69,6 +75,68 @@ class TelegramCommandDecisionTest {
         assertEquals(2, cache.size())
         assertSame(c, cache.forKey("c"))
         assertSame(d, cache.forKey("d"))
+    }
+
+    @Test
+    fun `approval mutex cache skips locked entries and never removes a held mutex`() = runBlocking {
+        val cache = BoundedMutexCache(maxEntries = 2)
+        val a = cache.forKey("a")
+        val b = cache.forKey("b")
+        assertTrue(a.tryLock())
+        assertTrue(b.tryLock())
+        val c = cache.forKey("c")
+        assertEquals("all locked entries allow temporary growth", 3, cache.size())
+        assertSame(a, cache.forKey("a"))
+        assertSame(b, cache.forKey("b"))
+        assertSame(c, cache.forKey("c"))
+
+        cache.remove("a", a)
+        assertSame("held mutex must not be removed from cache", a, cache.forKey("a"))
+        a.unlock()
+        b.unlock()
+        cache.remove("a", a)
+        assertEquals(2, cache.size())
+        val freshA = cache.forKey("a")
+        assertNotSame("removed idle mutex can be replaced", a, freshA)
+
+        // With one locked key at cap, only unlocked entries are evicted.
+        val cache2 = BoundedMutexCache(maxEntries = 2)
+        val x = cache2.forKey("x")
+        val y = cache2.forKey("y")
+        assertTrue(x.tryLock())
+        val z = cache2.forKey("z")
+        assertEquals(2, cache2.size())
+        assertSame("locked oldest entry must survive eviction", x, cache2.forKey("x"))
+        assertSame(z, cache2.forKey("z"))
+        assertNotSame("unlocked oldest entry was evicted", y, cache2.forKey("y"))
+        val freshY = cache2.forKey("y")
+        x.unlock()
+        cache2.remove("x", x)
+        assertSame(freshY, cache2.forKey("y"))
+    }
+
+    @Test
+    fun `concurrent callbacks for same tool call share one cached mutex`() = runBlocking {
+        val cache = BoundedMutexCache(maxEntries = 2)
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        coroutineScope {
+            repeat(4) {
+                launch(Dispatchers.Default) {
+                    cache.forKey("same-tool-call").withLock {
+                        val now = active.incrementAndGet()
+                        maxActive.accumulateAndGet(now) { previous, current -> maxOf(previous, current) }
+                        try {
+                            yield()
+                        } finally {
+                            active.decrementAndGet()
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals("same toolCallId callbacks must be serialized", 1, maxActive.get())
+        assertSame(cache.forKey("same-tool-call"), cache.forKey("same-tool-call"))
     }
 
     @Test

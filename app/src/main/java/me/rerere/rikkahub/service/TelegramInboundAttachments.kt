@@ -337,19 +337,40 @@ private fun truncateFilenameToUtf8Bytes(s: String, maxBytes: Int): String {
     return out.toString()
 }
 
+private const val UNIQUE_FILENAME_MAX_BYTES = 255
+private const val UNIQUE_EXTENSION_MAX_BYTES = 32
+
+/** Split [name] into a bounded (base, extension) pair whose combined UTF-8 length fits the cap. */
+private fun boundUniqueFilenameParts(name: String): Pair<String, String> {
+    val hasDot = '.' in name
+    val rawExt = if (hasDot) name.substringAfterLast('.') else ""
+    val ext = when {
+        !hasDot -> ""
+        rawExt.isEmpty() -> "."
+        else -> "." + truncateFilenameToUtf8Bytes(rawExt, UNIQUE_EXTENSION_MAX_BYTES)
+    }
+    val rawBase = if (hasDot) name.substringBeforeLast('.') else name
+    val baseBudget = (UNIQUE_FILENAME_MAX_BYTES - utf8ByteLength(ext)).coerceAtLeast(0)
+    val base = truncateFilenameToUtf8Bytes(rawBase, baseBudget)
+    return base to ext
+}
+
 /**
  * Return a [File] in [dir] with [preferredName] that does not already exist.
  * If a file with that name already exists, appends `-<timestamp>` before the extension.
+ * Long extensions are capped and the final name stays within the 255-byte filesystem NAME_MAX
+ * even for direct callers that bypass [sanitizeAttachmentFilename].
  */
 internal fun uniqueFile(dir: File, preferredName: String): File {
-    val candidate = File(dir, preferredName)
+    val (boundedBase, ext) = boundUniqueFilenameParts(preferredName)
+    val boundedName = "$boundedBase$ext"
+    val candidate = File(dir, boundedName)
     if (!candidate.exists()) return candidate
     val ts = System.currentTimeMillis()
-    val ext = if (preferredName.contains('.')) ".${preferredName.substringAfterLast('.')}" else ""
-    val base = if (ext.isNotEmpty()) preferredName.substringBeforeLast('.') else preferredName
     val suffix = "-$ts"
     // ext4/shared-storage NAME_MAX is 255 bytes; keep the timestamped name within that cap.
-    val maxBaseBytes = (255 - utf8ByteLength(suffix) - utf8ByteLength(ext)).coerceAtLeast(1)
-    val safeBase = truncateFilenameToUtf8Bytes(base, maxBaseBytes)
+    val maxBaseBytes = (UNIQUE_FILENAME_MAX_BYTES - utf8ByteLength(suffix) - utf8ByteLength(ext))
+        .coerceAtLeast(0)
+    val safeBase = truncateFilenameToUtf8Bytes(boundedBase, maxBaseBytes)
     return File(dir, "$safeBase$suffix$ext")
 }

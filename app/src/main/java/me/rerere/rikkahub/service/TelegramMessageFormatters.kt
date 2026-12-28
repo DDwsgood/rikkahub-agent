@@ -37,6 +37,11 @@ private val TELEGRAM_BOT_TOKEN_REGEX = Regex("""\d+:[A-Za-z0-9_-]{20,}(?![A-Za-z
 // Password may itself contain '@' (malformed URL): greedy password group backtracks to the
 // last '@' before the host segment (lookahead requires a non-@/non-slash host character).
 private val URL_USERINFO_REGEX = Regex("""(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^/\s?#]+)@(?=[^@/\s?#])""")
+// Malformed userinfo whose password contains '/': anchor the match to a userinfo '@' followed by
+// a host-ish segment and reject normal host:port/path@user URLs in [isLikelyHostPortPath].
+private val URL_USERINFO_SLASH_REGEX = Regex(
+    """(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^\s?#]*/[^\s?#]*)@(?=[^@/\s?#])""",
+)
 private val URL_QUERY_SECRET_REGEX = Regex(
     """(?i)([?&](?:token|access_token|refresh_token|id_token|key|api_key|apikey|secret|signature|sig|password|auth)=)([^&#\s"']+)""",
 )
@@ -44,17 +49,31 @@ private val BEARER_TOKEN_REGEX = Regex("""(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+"
 private val CLI_SECRET_FLAG_REGEX = Regex(
     """(?i)(--[a-z0-9-]*(?:token|password|passwd|passphrase|secret|api-?key|private-?key)[a-z0-9-]*\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)""",
 )
+// Match the full assignment key (not a suffix such as `token` inside `max_token=`) and decide
+// sensitivity via [isSensitiveTelegramKey], so token-accounting metadata stays readable while
+// credential keys (including snake/camel/kebab variants) remain redacted. `(?!//)` prevents a
+// URL scheme like `https://` from being consumed as an assignment and hiding later key=value text.
 private val SENSITIVE_ASSIGNMENT_REGEX = Regex(
-    """(?i)((?:["']?(?:authorization|proxy-authorization|www-authenticate|cookie|set-cookie|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|csrf[_-]?token|token|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|secret|password|passwd|pwd|passphrase|private[_-]?key|credentials?|auth|sig|signature|bearer)["']?\s*[:=]\s*))(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\s,;}{\[\]\r\n]+)""",
+    """(?i)(?<![A-Za-z0-9_-])(["']?([a-z0-9][a-z0-9_-]*)["']?\s*[:=]\s*)(?!//)(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\s,;}{\[\]\r\n]+)""",
 )
+private fun isLikelyHostPortPath(username: String, password: String): Boolean {
+    val slash = password.indexOf('/')
+    if (slash <= 0) return false
+    val portPart = password.substring(0, slash)
+    if (portPart.isEmpty() || !portPart.all { it.isDigit() }) return false
+    val hostLike = username.contains('.') ||
+        username.equals("localhost", ignoreCase = true) ||
+        (username.isNotEmpty() && username.all { it.isDigit() || it == '.' })
+    return hostLike
+}
 
 private val SENSITIVE_KEY_EXACT = setOf(
     "token", "tokens", "password", "passwd", "pwd", "passphrase", "passcode",
-    "secret", "secrets", "authorization", "proxyauthorization", "cookie", "setcookie",
-    "cookies", "privatekey", "apikey", "xapikey", "accesstoken", "refreshtoken",
-    "idtoken", "authtoken", "bottoken", "sessiontoken", "csrftoken", "secretkey",
-    "clientsecret", "webhooksecret", "credential", "credentials", "privatekeypem",
-    "auth", "sig", "signature", "bearer",
+    "secret", "secrets", "authorization", "proxyauthorization", "wwwauthenticate",
+    "cookie", "setcookie", "cookies", "privatekey", "apikey", "xapikey", "accesstoken",
+    "refreshtoken", "idtoken", "authtoken", "bottoken", "sessiontoken", "csrftoken",
+    "secretkey", "clientsecret", "webhooksecret", "credential", "credentials",
+    "privatekeypem", "auth", "sig", "signature", "bearer",
 )
 private val SENSITIVE_KEY_SUFFIXES = listOf(
     "token", "password", "passwd", "passphrase", "secret", "privatekey", "apikey",
@@ -71,12 +90,16 @@ private val SENSITIVE_KEY_WORDS = setOf(
 // Common token-accounting/limit metadata keys are harmless numbers, not credentials. Keep the
 // exact/word/suffix sensitive rules for real token keys (token, auth, bearer, ...).
 private val NON_SENSITIVE_TOKEN_METADATA_KEYS = setOf(
-    "maxtokens", "maxoutputtokens", "maxcompletiontokens", "maxnewtokens", "maxtokencount",
-    "prompttokens", "completiontokens", "totaltokens", "inputtokens", "outputtokens",
-    "cachedtokens", "reasoningtokens", "contexttokens", "usedtokens", "remainingtokens",
-    "tokencount", "tokencounts", "tokenusage", "tokenbudget", "tokenlimit", "tokensused",
-    "prompttokencount", "completiontokencount", "totaltokencount", "inputtokencount",
-    "outputtokencount", "maxcontexttokens",
+    "maxtoken", "maxtokens", "maxoutputtoken", "maxoutputtokens",
+    "maxcompletiontoken", "maxcompletiontokens", "maxnewtoken", "maxnewtokens",
+    "maxtokencount", "prompttoken", "prompttokens", "completiontoken",
+    "completiontokens", "totaltoken", "totaltokens", "inputtoken", "inputtokens",
+    "outputtoken", "outputtokens", "cachedtoken", "cachedtokens", "reasoningtoken",
+    "reasoningtokens", "contexttoken", "contexttokens", "usedtoken", "usedtokens",
+    "remainingtoken", "remainingtokens", "tokencount", "tokencounts", "tokenusage",
+    "tokenusages", "tokenbudget", "tokenlimit", "tokensused", "prompttokencount",
+    "completiontokencount", "totaltokencount", "inputtokencount", "outputtokencount",
+    "maxcontexttoken", "maxcontexttokens",
 )
 private val CAMEL_CASE_BOUNDARY_REGEX = Regex("""([a-z0-9])([A-Z])""")
 
@@ -126,6 +149,16 @@ private fun redactJsonElement(element: JsonElement, parentKeySensitive: Boolean)
     }
 }
 
+private fun isNonSensitiveTelegramTokenMetadataKey(key: String): Boolean =
+    key.lowercase().filter { it.isLetterOrDigit() } in NON_SENSITIVE_TOKEN_METADATA_KEYS
+
+private fun isNumericTelegramMetadataValue(value: String): Boolean {
+    val trimmed = value.trim().trim('"', '\'')
+    return trimmed.isNotEmpty() && trimmed.all {
+        it.isDigit() || it == '.' || it == ',' || it == '%' || it == '_' || it == '-'
+    }
+}
+
 private fun isSensitiveTelegramKey(key: String): Boolean {
     val normalized = key.lowercase().filter { it.isLetterOrDigit() }
     if (normalized.isEmpty()) return false
@@ -145,14 +178,48 @@ private fun isSensitiveTelegramKey(key: String): Boolean {
 private fun redactSensitiveText(raw: String): String {
     if (raw.isEmpty()) return raw
     return runCatching {
-        var out = ConversationRedactor.redact(raw)
+        // ConversationRedactor matches sensitive key names by suffix (so its bare `token`
+        // alternative would rewrite `max_token=4096`). Temporarily shield numeric token-metadata
+        // assignments, restore them after all redaction so common token accounting stays readable.
+        val protectedMetadata = mutableListOf<String>()
+        var out = SENSITIVE_ASSIGNMENT_REGEX.replace(raw) { m ->
+            val value = m.value.removePrefix(m.groupValues[1])
+            if (isNonSensitiveTelegramTokenMetadataKey(m.groupValues[2]) &&
+                isNumericTelegramMetadataValue(value)
+            ) {
+                val placeholder = "\u0001TG_META_${protectedMetadata.size}\u0001"
+                protectedMetadata += m.value
+                placeholder
+            } else {
+                m.value
+            }
+        }
+        out = ConversationRedactor.redact(out)
         out = UNTERMINATED_PEM_REGEX.replace(out, "[REDACTED_PRIVATE_KEY]")
         out = TELEGRAM_BOT_TOKEN_REGEX.replace(out, "[REDACTED_TOKEN]")
         out = URL_USERINFO_REGEX.replace(out) { m -> "${m.groupValues[1]}[REDACTED]:[REDACTED]@" }
+        out = URL_USERINFO_SLASH_REGEX.replace(out) { m ->
+            val username = m.groupValues[2]
+            val password = m.groupValues[3]
+            if (isLikelyHostPortPath(username, password)) {
+                m.value
+            } else {
+                "${m.groupValues[1]}[REDACTED]:[REDACTED]@"
+            }
+        }
         out = URL_QUERY_SECRET_REGEX.replace(out) { m -> "${m.groupValues[1]}[REDACTED]" }
         out = BEARER_TOKEN_REGEX.replace(out, "Bearer [REDACTED]")
         out = CLI_SECRET_FLAG_REGEX.replace(out) { m -> "${m.groupValues[1]}[REDACTED]" }
-        out = SENSITIVE_ASSIGNMENT_REGEX.replace(out) { m -> "${m.groupValues[1]}[REDACTED]" }
+        out = SENSITIVE_ASSIGNMENT_REGEX.replace(out) { m ->
+            if (isSensitiveTelegramKey(m.groupValues[2])) {
+                "${m.groupValues[1]}[REDACTED]"
+            } else {
+                m.value
+            }
+        }
+        for ((index, original) in protectedMetadata.withIndex()) {
+            out = out.replace("\u0001TG_META_$index\u0001", original)
+        }
         out
     }.getOrElse { "[REDACTED]" }
 }

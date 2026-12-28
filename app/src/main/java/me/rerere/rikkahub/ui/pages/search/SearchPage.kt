@@ -122,6 +122,20 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
         )
     }
 
+    val rebuildError = vm.rebuildError
+    if (rebuildError != null) {
+        AlertDialog(
+            onDismissRequest = { vm.clearRebuildError() },
+            title = { Text(stringResource(R.string.search_page_rebuild_index)) },
+            text = { Text(rebuildError) },
+            confirmButton = {
+                TextButton(onClick = { vm.clearRebuildError() }) {
+                    Text(stringResource(R.string.confirm))
+                }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(

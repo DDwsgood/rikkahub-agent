@@ -463,6 +463,7 @@
   <string name="search_page_no_results">沒有結果</string>
   <string name="search_page_placeholder">搜尋訊息內容…</string>
   <string name="search_page_rebuild_button">重建索引</string>
+  <string name="search_page_rebuild_failed">重建搜尋索引失敗：%1$s</string>
   <string name="search_page_rebuild_index">重建訊息索引</string>
   <string name="search_page_rebuild_index_desc">這將清除現有索引並重新掃描所有聊天記錄。訊息越多，所需時間越長。是否繼續？</string>
   <string name="search_page_rebuilding">正在重建索引 (%1$d / %2$d)…</string>

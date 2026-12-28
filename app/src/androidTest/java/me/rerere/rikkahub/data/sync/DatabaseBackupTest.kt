@@ -142,24 +142,26 @@ class DatabaseBackupTest {
     @Test fun ftsOnlyCorruptBackupWithWalIsAcceptedAndReset() {
         val source = File(directory, "source-fts-wal")
         val staged = File(directory, "staged-fts-wal")
-        val db = open(source).apply {
-            enableWriteAheadLogging()
-            query("PRAGMA wal_autocheckpoint=0").use { assertTrue(it.moveToFirst()) }
-            execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
-            execSQL(MESSAGE_FTS_CREATE_SQL.trimIndent())
-            execSQL("INSERT INTO messages(text) VALUES ('keep authoritative wal row')")
-            execSQL(
+        val db = open(source)
+        try {
+            db.enableWriteAheadLogging()
+            db.query("PRAGMA wal_autocheckpoint=0").use { assertTrue(it.moveToFirst()) }
+            db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
+            db.execSQL(MESSAGE_FTS_CREATE_SQL.trimIndent())
+            db.execSQL("INSERT INTO messages(text) VALUES ('keep authoritative wal row')")
+            db.execSQL(
                 "INSERT INTO message_fts(text, node_id, message_id, conversation_id, title, update_at) " +
                     "VALUES ('repairable wal row', 'n1', 'm1', 'c1', 'title', '1')"
             )
-            query("PRAGMA wal_checkpoint(TRUNCATE)").use { assertTrue(it.moveToFirst()) }
+            db.query("PRAGMA wal_checkpoint(TRUNCATE)").use { assertTrue(it.moveToFirst()) }
             // Corrupt the derived inverted index in WAL only (autocheckpoint disabled).
-            execSQL("DELETE FROM message_fts_data WHERE id > 10")
+            db.execSQL("DELETE FROM message_fts_data WHERE id > 10")
             assertTrue(File(source.path + "-wal").length() > 0)
             source.copyTo(staged, overwrite = true)
             File(source.path + "-wal").copyTo(File(staged.path + "-wal"), overwrite = true)
+        } finally {
+            db.close()
         }
-        db.close()
 
         DatabaseBackup.normalize(context, staged)
         assertFalse(File(staged.path + "-wal").exists())

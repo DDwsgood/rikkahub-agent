@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.repository
 
+import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
@@ -23,6 +24,8 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
+import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
+import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.db.fts.FTS_RECOVERY_PREFS
 import me.rerere.rikkahub.data.db.fts.FtsIntegrityState
 import me.rerere.rikkahub.data.db.fts.FtsRecoveryMarker
@@ -37,6 +40,7 @@ import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.ui.pages.search.SearchVM
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -680,10 +684,16 @@ class MessageIndexCorruptionTest {
             messages = listOf(MessageNode.of(UIMessage.user("markercommitmanualtoken"))),
         )
         repository.insertConversation(conversation)
-        val failingMaintenance = createMaintenance(maintenanceContext = FailingMarkerContext(context))
+        val markerContext = ScriptedMarkerContext(context).apply { rejectAllCommits = true }
+        val failingMaintenance = createMaintenance(maintenanceContext = markerContext)
 
         val manualFailure = runCatching { failingMaintenance.rebuildAllIndexes() }.exceptionOrNull()
         assertTrue("manual rebuild must fail when marker cannot be committed, got $manualFailure", manualFailure is IllegalStateException)
+        assertEquals(
+            "failed commit must restore the previous phase instead of leaving a phantom REBUILD",
+            FtsRecoveryPhase.NONE,
+            FtsRecoveryMarker.read(markerContext),
+        )
         assertEquals(
             1,
             repository.searchMessages("markercommitmanualtoken", assistantId = conversation.assistantId).size,
@@ -702,12 +712,123 @@ class MessageIndexCorruptionTest {
             "automatic recovery must rethrow original corruption when marker cannot commit, got $caught",
             caught is SQLiteDatabaseCorruptException,
         )
+        assertEquals(
+            "failed RESET commit must restore the previous phase instead of leaving a phantom marker",
+            FtsRecoveryPhase.NONE,
+            FtsRecoveryMarker.read(markerContext),
+        )
         val state = fts.checkIntegrity()
         assertTrue(
             "FTS tables must not be dropped/recreated when marker commit fails: $state",
             state is FtsIntegrityState.OnlyFtsCorrupt,
         )
         assertTrue(databaseFile.exists())
+    }
+
+    @Test
+    fun markerFailedCommitRetryMustDurablyWriteBeforeDestructiveRebuild() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("markerphantomtoken"))),
+        )
+        repository.insertConversation(conversation)
+        database.openHelper.writableDatabase.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+
+        val markerContext = ScriptedMarkerContext(context).apply { rejectAllCommits = true }
+        val failingMaintenance = createMaintenance(maintenanceContext = markerContext)
+
+        val firstFailure = runCatching { failingMaintenance.rebuildAllIndexes() }.exceptionOrNull()
+        assertTrue("first rebuild must fail closed, got $firstFailure", firstFailure is IllegalStateException)
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(markerContext))
+        assertTrue(
+            "failed marker commit must not perform DROP/CREATE",
+            fts.checkIntegrity() is FtsIntegrityState.OnlyFtsCorrupt,
+        )
+
+        // Retry while commits still fail: an in-memory phantom REBUILD must not bypass the
+        // durable-marker requirement and drop/recreate the tables.
+        val retryFailure = runCatching { failingMaintenance.rebuildAllIndexes() }.exceptionOrNull()
+        assertTrue("retry must still fail closed, got $retryFailure", retryFailure is IllegalStateException)
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(markerContext))
+        assertTrue(
+            "retry with failing marker commit must not drop tables",
+            fts.checkIntegrity() is FtsIntegrityState.OnlyFtsCorrupt,
+        )
+
+        markerContext.rejectAllCommits = false
+        failingMaintenance.rebuildAllIndexes()
+        assertFalse(failingMaintenance.hasPendingRebuild())
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(markerContext))
+        assertTrue(fts.checkIntegrity() == FtsIntegrityState.Healthy)
+        assertEquals(1, repository.searchMessages("markerphantomtoken", assistantId = conversation.assistantId).size)
+    }
+
+    @Test
+    fun markerNoneCommitFailureRestoresPendingPhaseAndResumes() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("markernonefailedtoken"))),
+        )
+        repository.insertConversation(conversation)
+        val markerContext = ScriptedMarkerContext(context).apply {
+            rejectPhase = FtsRecoveryPhase.NONE.wire
+        }
+        val failingMaintenance = createMaintenance(maintenanceContext = markerContext)
+
+        failingMaintenance.rebuildAllIndexes()
+
+        assertEquals(
+            "failed NONE commit must restore the previous durable REBUILD marker",
+            FtsRecoveryPhase.REBUILD,
+            FtsRecoveryMarker.read(markerContext),
+        )
+        assertTrue("pending marker must remain observable for retry", failingMaintenance.hasPendingRebuild())
+
+        markerContext.rejectPhase = null
+        failingMaintenance.resumePendingRebuildIfNeeded()
+        withTimeout(10_000) {
+            while (failingMaintenance.hasPendingRebuild() || failingMaintenance.hasScheduledRebuild()) delay(20)
+        }
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(markerContext))
+        assertEquals(1, repository.searchMessages("markernonefailedtoken", assistantId = conversation.assistantId).size)
+    }
+
+    @Test
+    fun backgroundWorkerCommitFailureRefusesDestructiveWorkAndKeepsDurablePhase() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("backgroundmarkerfailtoken"))),
+        )
+        repository.insertConversation(conversation)
+        database.openHelper.writableDatabase.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+
+        val markerContext = ScriptedMarkerContext(context)
+        assertTrue(FtsRecoveryMarker.write(markerContext, FtsRecoveryPhase.RESET_AND_REBUILD))
+        markerContext.rejectAllCommits = true
+        val queuedDispatcher = QueuedDispatcher()
+        val queuedMaintenance = createMaintenance(
+            maintenanceContext = markerContext,
+            dispatcher = queuedDispatcher.dispatcher,
+        )
+        try {
+            queuedMaintenance.resumePendingRebuildIfNeeded()
+            assertTrue(queuedMaintenance.hasScheduledRebuild())
+            queuedDispatcher.release()
+            awaitBackgroundIdle(queuedMaintenance)
+
+            assertEquals(
+                "failed background REBUILD commit must keep the durable RESET phase",
+                FtsRecoveryPhase.RESET_AND_REBUILD,
+                FtsRecoveryMarker.read(markerContext),
+            )
+            assertTrue("pending marker must remain", queuedMaintenance.hasPendingRebuild())
+            assertTrue(
+                "background worker must not drop tables when REBUILD commit fails",
+                fts.checkIntegrity() is FtsIntegrityState.OnlyFtsCorrupt,
+            )
+        } finally {
+            queuedDispatcher.close()
+        }
     }
 
     @Test
@@ -722,6 +843,27 @@ class MessageIndexCorruptionTest {
         )
         repository.insertConversation(good)
         repository.insertConversation(bad)
+        database.taskSessionDao().upsert(
+            TaskSessionEntity(
+                conversationId = bad.id.toString(),
+                sessionKind = "task",
+                title = "badtasktitle",
+                summary = "badtasksummarytoken",
+                createdAtMs = 1,
+                updatedAtMs = 2,
+            )
+        )
+        database.taskArtifactDao().upsert(
+            TaskArtifactEntity(
+                id = "artifact-bad-conversation",
+                taskConversationId = bad.id.toString(),
+                type = "text",
+                title = "badartifacttitle",
+                description = "badartifactdescriptiontoken",
+                content = "badartifactbodytoken",
+                createdAtMs = 3,
+            )
+        )
         database.openHelper.writableDatabase.execSQL(
             "UPDATE ConversationEntity SET suggestions = 'not-json' WHERE id = ?",
             arrayOf(bad.id.toString()),
@@ -729,7 +871,11 @@ class MessageIndexCorruptionTest {
 
         maintenance.rebuildAllIndexes()
 
-        assertFalse(maintenance.hasPendingRebuild())
+        assertTrue(
+            "incomplete rebuild must keep the durable marker pending for retry",
+            maintenance.hasPendingRebuild(),
+        )
+        assertEquals(FtsRecoveryPhase.REBUILD, FtsRecoveryMarker.read(context))
         assertTrue(fts.checkIntegrity() == FtsIntegrityState.Healthy)
         assertEquals(1, repository.searchMessages("goodrebuildtoken", assistantId = good.assistantId).size)
         assertTrue(
@@ -737,6 +883,66 @@ class MessageIndexCorruptionTest {
             repository.searchMessages("badrebuildtoken", assistantId = bad.assistantId).isEmpty(),
         )
         assertNotNull(database.conversationDao().getConversationById(bad.id.toString()))
+        val badTaskHit = repository.searchMessagesScoped(
+            keyword = "badtasksummarytoken",
+            scope = MessageSearchScope.TASKS,
+        ).single()
+        assertEquals(bad.id.toString(), badTaskHit.conversationId)
+        val badArtifactHit = repository.searchMessagesScoped(
+            keyword = "badartifactbodytoken",
+            scope = MessageSearchScope.ARTIFACTS,
+        ).single()
+        assertEquals(bad.id.toString(), badArtifactHit.conversationId)
+
+        // Once the row becomes readable, the retained marker lets a retry cover the skipped
+        // conversation's message index and clear the marker.
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE ConversationEntity SET suggestions = '[]' WHERE id = ?",
+            arrayOf(bad.id.toString()),
+        )
+        maintenance.rebuildAllIndexes()
+        assertFalse(maintenance.hasPendingRebuild())
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(context))
+        assertEquals(1, repository.searchMessages("badrebuildtoken", assistantId = bad.assistantId).size)
+        assertEquals(
+            bad.id.toString(),
+            repository.searchMessagesScoped("badtasksummarytoken", scope = MessageSearchScope.TASKS)
+                .single().conversationId,
+        )
+        assertEquals(
+            bad.id.toString(),
+            repository.searchMessagesScoped("badartifactbodytoken", scope = MessageSearchScope.ARTIFACTS)
+                .single().conversationId,
+        )
+    }
+
+    @Test
+    fun searchVmRebuildReportsFailureInsteadOfCrashingOnUnsafeDatabase() = runBlocking {
+        seedMixedCorruption("searchvmmixedtoken")
+        val application = context.applicationContext as Application
+        val vm = SearchVM(application, repository)
+
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync { vm.rebuildIndex() }
+        var rebuilding = true
+        var error: String? = null
+        withTimeout(10_000) {
+            while (rebuilding || error == null) {
+                delay(20)
+                instrumentation.runOnMainSync {
+                    rebuilding = vm.isRebuilding
+                    error = vm.rebuildError
+                }
+            }
+        }
+
+        assertFalse(rebuilding)
+        assertNotNull("SearchVM must expose a user-visible rebuild error", error)
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(context))
+        assertTrue(
+            "unsafe database must remain untouched after failed manual rebuild",
+            fts.checkIntegrity() is FtsIntegrityState.Unsafe,
+        )
     }
 
     private class QueuedDispatcher : AutoCloseable {
@@ -765,29 +971,33 @@ class MessageIndexCorruptionTest {
         }
     }
 
-    /** Fake SharedPreferences whose edit().commit() always fails, to test fail-closed marker writes. */
-    private class FailingMarkerContext(base: Context) : ContextWrapper(base) {
+    /**
+     * Fake SharedPreferences matching Android's commit ordering: pending edits are applied to
+     * the in-memory map before the synchronous disk write is reported as failed. This lets tests
+     * prove that a failed marker commit cannot leave a phantom in-memory phase.
+     */
+    private class ScriptedMarkerContext(base: Context) : ContextWrapper(base) {
+        var rejectAllCommits: Boolean = false
+        var rejectPhase: String? = null
+
+        private val values = mutableMapOf<String, Any>()
         private val prefs = object : SharedPreferences {
-            override fun getAll(): MutableMap<String, *> = mutableMapOf<String, Any>()
-            override fun getString(key: String?, defValue: String?): String? = defValue
-            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
-            override fun getInt(key: String?, defValue: Int): Int = defValue
-            override fun getLong(key: String?, defValue: Long): Long = defValue
-            override fun getFloat(key: String?, defValue: Float): Float = defValue
-            override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
-            override fun contains(key: String?): Boolean = false
-            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
-                override fun putString(key: String?, value: String?): SharedPreferences.Editor = this
-                override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = this
-                override fun putInt(key: String?, value: Int): SharedPreferences.Editor = this
-                override fun putLong(key: String?, value: Long): SharedPreferences.Editor = this
-                override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = this
-                override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = this
-                override fun remove(key: String?): SharedPreferences.Editor = this
-                override fun clear(): SharedPreferences.Editor = this
-                override fun commit(): Boolean = false
-                override fun apply() = Unit
-            }
+            override fun getAll(): MutableMap<String, *> = values.toMutableMap()
+            override fun getString(key: String?, defValue: String?): String? =
+                if (key != null && values.containsKey(key)) values[key] as? String else defValue
+            @Suppress("UNCHECKED_CAST")
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+                if (key != null && values.containsKey(key)) values[key] as? MutableSet<String> else defValues
+            override fun getInt(key: String?, defValue: Int): Int =
+                if (key != null && values.containsKey(key)) values[key] as? Int ?: defValue else defValue
+            override fun getLong(key: String?, defValue: Long): Long =
+                if (key != null && values.containsKey(key)) values[key] as? Long ?: defValue else defValue
+            override fun getFloat(key: String?, defValue: Float): Float =
+                if (key != null && values.containsKey(key)) values[key] as? Float ?: defValue else defValue
+            override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+                if (key != null && values.containsKey(key)) values[key] as? Boolean ?: defValue else defValue
+            override fun contains(key: String?): Boolean = key != null && values.containsKey(key)
+            override fun edit(): SharedPreferences.Editor = ScriptedEditor(values, this@ScriptedMarkerContext)
             override fun registerOnSharedPreferenceChangeListener(
                 listener: SharedPreferences.OnSharedPreferenceChangeListener?,
             ) = Unit
@@ -798,5 +1008,59 @@ class MessageIndexCorruptionTest {
 
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
         override fun getApplicationContext(): Context = this
+
+        private class ScriptedEditor(
+            private val values: MutableMap<String, Any>,
+            private val owner: ScriptedMarkerContext,
+        ) : SharedPreferences.Editor {
+            private val pending = mutableMapOf<String, Any?>()
+            private var clearRequested = false
+            private val removed = Any()
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value ?: removed
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values?.toMutableSet() ?: removed
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = removed
+            }
+            override fun clear(): SharedPreferences.Editor = apply { clearRequested = true }
+
+            override fun commit(): Boolean {
+                val requestedPhase = pending[KEY_RECOVERY_PHASE] as? String
+                if (clearRequested) values.clear()
+                pending.forEach { (key, value) ->
+                    val stored = value
+                    if (stored == null || stored === removed) {
+                        values.remove(key)
+                    } else {
+                        values[key] = stored
+                    }
+                }
+                pending.clear()
+                clearRequested = false
+                val rejected = owner.rejectAllCommits ||
+                    (owner.rejectPhase != null && requestedPhase == owner.rejectPhase)
+                return !rejected
+            }
+
+            override fun apply() {
+                commit()
+            }
+        }
     }
 }

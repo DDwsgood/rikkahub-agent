@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID
 import me.rerere.rikkahub.data.bot.SessionKind
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
@@ -77,6 +79,8 @@ class SearchVM(
     var isRebuilding by mutableStateOf(false)
         private set
     var rebuildProgress by mutableStateOf(0 to 0)
+        private set
+    var rebuildError by mutableStateOf<String?>(null)
         private set
 
     val reachedLimit: Boolean
@@ -165,14 +169,28 @@ class SearchVM(
         )
     }
 
+    fun clearRebuildError() {
+        rebuildError = null
+    }
+
     fun rebuildIndex() {
+        if (isRebuilding) return
         viewModelScope.launch {
             isRebuilding = true
             rebuildProgress = 0 to 0
+            rebuildError = null
             try {
                 conversationRepo.rebuildAllIndexes { current, total ->
                     rebuildProgress = current to total
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "Error rebuilding search index", t)
+                rebuildError = context.getString(
+                    R.string.search_page_rebuild_failed,
+                    t.message?.takeIf { it.isNotBlank() } ?: (t::class.simpleName ?: "?"),
+                )
             } finally {
                 isRebuilding = false
                 if (searchQuery.isNotBlank()) {

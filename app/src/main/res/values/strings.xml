@@ -469,6 +469,7 @@
   <string name="search_page_no_results">No results</string>
   <string name="search_page_placeholder">Search message content...</string>
   <string name="search_page_rebuild_button">Rebuild Index</string>
+  <string name="search_page_rebuild_failed">Failed to rebuild search index: %1$s</string>
   <string name="search_page_rebuild_index">Rebuild Message Index</string>
   <string name="search_page_rebuild_index_desc">This will clear the existing index and re-scan all chat history. The more messages, the longer it takes. Continue?</string>
   <string name="search_page_rebuilding">Rebuilding index (%1$d / %2$d)...</string>

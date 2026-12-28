@@ -157,7 +157,7 @@ class MessageFtsManager(private val database: AppDatabase) {
      * inverted index (PRAGMA integrity_check) — DELETE-from-FTS5 doesn't free corrupted index
      * pages, only DROP TABLE does. Safe because both are standalone search projections.
      */
-    suspend fun dropAndRecreate() = database.withTransaction {
+    internal suspend fun dropAndRecreate() = database.withTransaction {
         dropAndRecreateFtsTablesLocked()
     }
 
@@ -201,7 +201,7 @@ class MessageFtsManager(private val database: AppDatabase) {
      * Returns null when the main database itself may be corrupt or the check/DDL fails: the
      * caller must rethrow and must not perform extra writes.
      */
-    suspend fun resetIfOnlyIndexCorrupt(): FtsResetResult? {
+    internal suspend fun resetIfOnlyIndexCorrupt(): FtsResetResult? {
         val state = checkIntegrity()
         val onlyFts = state as? FtsIntegrityState.OnlyFtsCorrupt ?: run {
             Log.e(TAG, "resetIfOnlyIndexCorrupt: not an FTS-only corruption: $state")
@@ -283,6 +283,22 @@ class MessageFtsManager(private val database: AppDatabase) {
     suspend fun indexTaskArtifacts(taskConversationId: String) = database.withTransaction {
         indexTaskArtifactsLocked(taskConversationId)
     }
+
+    /**
+     * Rebuilds only the task_session/artifact projection for a conversation whose message
+     * projection could not be constructed (for example malformed ConversationEntity metadata).
+     * Reads only task_sessions/task_artifacts and the plain conversation title, never parsing
+     * the unreadable conversation metadata. Scratchpad rows stay excluded.
+     */
+    internal suspend fun rebuildTaskSearchRowsForConversation(conversationId: String) =
+        database.withTransaction {
+            val taskSession = database.taskSessionDao().getById(conversationId)
+            deleteTaskSessionRow(conversationId)
+            deleteArtifactRows(conversationId)
+            if (taskSession?.sessionKind == SessionKind.SCRATCHPAD.wire) return@withTransaction
+            insertTaskSessionRow(conversationId, taskSession)
+            insertArtifactRows(conversationId)
+        }
 
     internal suspend fun indexTaskArtifactsLocked(taskConversationId: String) {
         deleteArtifactRows(taskConversationId)

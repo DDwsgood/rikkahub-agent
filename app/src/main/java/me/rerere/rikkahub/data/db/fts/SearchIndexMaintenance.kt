@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.db.fts
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.database.sqlite.SQLiteException
 import android.util.Log
@@ -13,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
@@ -68,16 +70,99 @@ internal object FtsRecoveryMarker {
         return if (legacyPending) FtsRecoveryPhase.REBUILD else FtsRecoveryPhase.NONE
     }
 
-    /** @return true only when the phase was durably committed. */
-    fun write(context: Context, phase: FtsRecoveryPhase): Boolean = try {
-        context.getSharedPreferences(FTS_RECOVERY_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_RECOVERY_PHASE, phase.wire)
-            .remove(LEGACY_KEY_REBUILD_PENDING)
-            .commit()
-    } catch (e: Exception) {
-        Log.e(TAG, "FtsRecoveryMarker: failed to persist phase=$phase", e)
-        false
+    /**
+     * @return true only when the phase was durably committed. On failure the previous marker
+     * values are restored because Android's SharedPreferences.commit() updates its in-memory map
+     * before the synchronous disk write; a failed write must not leave a phantom phase that a
+     * retry could mistake for a durable marker.
+     */
+    fun write(context: Context, phase: FtsRecoveryPhase): Boolean {
+        val prefs = try {
+            context.getSharedPreferences(FTS_RECOVERY_PREFS, Context.MODE_PRIVATE)
+        } catch (e: Exception) {
+            Log.e(TAG, "FtsRecoveryMarker: failed to access recovery prefs for phase=$phase", e)
+            return false
+        }
+        val previous = snapshot(prefs)
+        val committed = try {
+            prefs.edit()
+                .putString(KEY_RECOVERY_PHASE, phase.wire)
+                .remove(LEGACY_KEY_REBUILD_PENDING)
+                .commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "FtsRecoveryMarker: failed to persist phase=$phase", e)
+            false
+        }
+        if (committed) return true
+        Log.e(TAG, "FtsRecoveryMarker: commit failed for phase=$phase; restoring previous marker state")
+        restore(prefs, previous)
+        return false
+    }
+
+    private data class KeySnapshot(val present: Boolean, val value: Any?)
+    private data class MarkerSnapshot(val phase: KeySnapshot, val legacyPending: KeySnapshot)
+
+    private fun snapshot(prefs: SharedPreferences): MarkerSnapshot {
+        val all: Map<String, *> = try {
+            prefs.all
+        } catch (e: Exception) {
+            Log.w(TAG, "FtsRecoveryMarker: could not read marker snapshot", e)
+            emptyMap()
+        }
+        return MarkerSnapshot(
+            phase = snapshotKey(prefs, all, KEY_RECOVERY_PHASE),
+            legacyPending = snapshotKey(prefs, all, LEGACY_KEY_REBUILD_PENDING),
+        )
+    }
+
+    private fun snapshotKey(prefs: SharedPreferences, all: Map<String, *>, key: String): KeySnapshot {
+        val present = try {
+            prefs.contains(key)
+        } catch (e: Exception) {
+            all.containsKey(key)
+        }
+        if (!present) return KeySnapshot(present = false, value = null)
+        return KeySnapshot(present = true, value = all[key])
+    }
+
+    private fun restore(prefs: SharedPreferences, previous: MarkerSnapshot) {
+        try {
+            val editor = prefs.edit()
+            restoreKey(editor, KEY_RECOVERY_PHASE, previous.phase)
+            restoreKey(editor, LEGACY_KEY_REBUILD_PENDING, previous.legacyPending)
+            if (!editor.commit()) {
+                Log.e(
+                    TAG,
+                    "FtsRecoveryMarker: restoring previous marker state was not durable; " +
+                        "in-memory map still matches the previous phase because commit applies to memory first",
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "FtsRecoveryMarker: failed to restore previous marker state", e)
+        }
+    }
+
+    private fun restoreKey(editor: SharedPreferences.Editor, key: String, snapshot: KeySnapshot) {
+        if (!snapshot.present) {
+            editor.remove(key)
+            return
+        }
+        when (val value = snapshot.value) {
+            is String -> editor.putString(key, value)
+            is Boolean -> editor.putBoolean(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            is Float -> editor.putFloat(key, value)
+            is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toMutableSet())
+            null -> editor.putString(key, null)
+            else -> {
+                Log.w(
+                    TAG,
+                    "FtsRecoveryMarker: restoring unsupported marker value type ${value::class.java.name} as absent",
+                )
+                editor.remove(key)
+            }
+        }
     }
 }
 
@@ -296,12 +381,19 @@ class SearchIndexMaintenance(
                     )
                     return
                 }
-                rebuildAllRowsLocked()
-                resetEpoch.incrementAndGet()
-                if (!persistPhase(FtsRecoveryPhase.NONE)) {
-                    Log.e(
+                val outcome = rebuildAllRowsLocked()
+                if (outcome.isComplete) {
+                    if (!persistPhase(FtsRecoveryPhase.NONE)) {
+                        Log.e(
+                            TAG,
+                            "scheduled FTS rebuild finished but could not clear pending marker; next launch will retry",
+                        )
+                    }
+                } else {
+                    Log.w(
                         TAG,
-                        "scheduled FTS rebuild finished but could not clear pending marker; next launch will retry",
+                        "scheduled FTS rebuild incomplete: skipped ${outcome.skippedConversationIds.size} " +
+                            "conversation(s); keeping pending marker for retry",
                     )
                 }
             }
@@ -395,15 +487,22 @@ class SearchIndexMaintenance(
                             "Could not persist FTS recovery marker; refusing to rebuild search index",
                         )
                     }
-                    val count = rebuildAllRowsLocked(onProgress)
-                    resetEpoch.incrementAndGet()
-                    if (!persistPhase(FtsRecoveryPhase.NONE)) {
-                        Log.e(
+                    val outcome = rebuildAllRowsLocked(onProgress)
+                    if (outcome.isComplete) {
+                        if (!persistPhase(FtsRecoveryPhase.NONE)) {
+                            Log.e(
+                                TAG,
+                                "manual FTS rebuild finished but could not clear pending marker; it will be retried",
+                            )
+                        }
+                    } else {
+                        Log.w(
                             TAG,
-                            "manual FTS rebuild finished but could not clear pending marker; it will be retried",
+                            "manual FTS rebuild incomplete: skipped ${outcome.skippedConversationIds.size} " +
+                                "conversation(s); keeping pending marker for retry",
                         )
                     }
-                    count
+                    outcome.processedCount
                 }
 
                 is FtsIntegrityState.Unsafe -> {
@@ -429,15 +528,23 @@ class SearchIndexMaintenance(
      * Drops/recreates both FTS tables (one transaction) and rebuilds all rows. Each
      * conversation's authoritative read and its index write happen in one Room transaction so
      * a concurrent conversation save cannot be overwritten by a stale rebuild snapshot.
+     *
+     * A conversation whose metadata cannot be parsed is skipped for message indexing, but its
+     * readable task/artifact projection is still rebuilt and the return value marks the rebuild
+     * incomplete so callers keep the durable marker pending for a later retry. SQLite and other
+     * unexpected failures abort the rebuild without clearing the marker.
      */
     private suspend fun rebuildAllRowsLocked(
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> },
-    ): Int {
+    ): RebuildOutcome {
         messageFtsManager.dropAndRecreate()
+        // The destructive reset has committed; any stale FTS corruption observed against the
+        // previous generation is now repairable even if the row loop fails partway through.
+        resetEpoch.incrementAndGet()
         val allIds = conversationDAO.getAllIds()
         val indexedIds = HashSet<String>(allIds.size)
+        val skippedIds = ArrayList<String>()
         val total = allIds.size + 1
-        var skipped = 0
         allIds.forEachIndexed { index, id ->
             try {
                 database.withTransaction {
@@ -453,21 +560,40 @@ class SearchIndexMaintenance(
             } catch (e: SQLiteException) {
                 // SQLite/disk failures abort the rebuild and retain the pending marker.
                 throw e
-            } catch (e: Exception) {
-                // A single unreadable row (for example malformed JSON/UUID metadata) must not
-                // permanently poison the whole rebuild. Authoritative data stays untouched.
-                skipped++
-                indexedIds += id
+            } catch (e: SerializationException) {
+                // A single row with malformed JSON metadata must not permanently poison the whole
+                // rebuild. Authoritative data stays untouched and its task/artifact projection is
+                // rebuilt below; the marker stays pending for retry.
+                skippedIds += id
                 Log.e(TAG, "rebuildAllRowsLocked: skipping unreadable conversation id=$id", e)
+            } catch (e: IllegalArgumentException) {
+                // Malformed UUID/other row metadata has the same isolated-skip policy.
+                skippedIds += id
+                Log.e(TAG, "rebuildAllRowsLocked: skipping malformed conversation id=$id", e)
             }
             onProgress(index + 1, total)
         }
-        messageFtsManager.syncOrphanTaskSessions(indexedIds)
+        val handledIds = HashSet<String>(indexedIds.size + skippedIds.size)
+        handledIds.addAll(indexedIds)
+        skippedIds.forEach { id ->
+            // Rebuild task/artifact rows without decoding Conversation JSON; the conversation's
+            // message rows remain missing until the row becomes readable and the retry succeeds.
+            messageFtsManager.rebuildTaskSearchRowsForConversation(id)
+            handledIds.add(id)
+        }
+        messageFtsManager.syncOrphanTaskSessions(handledIds)
         messageFtsManager.syncAllMemories()
         onProgress(total, total)
-        if (skipped > 0) {
-            Log.w(TAG, "rebuildAllRowsLocked: skipped $skipped unreadable conversation(s)")
+        if (skippedIds.isNotEmpty()) {
+            Log.w(TAG, "rebuildAllRowsLocked: skipped ${skippedIds.size} unreadable conversation(s)")
         }
-        return allIds.size
+        return RebuildOutcome(processedCount = allIds.size, skippedConversationIds = skippedIds)
+    }
+
+    private data class RebuildOutcome(
+        val processedCount: Int,
+        val skippedConversationIds: List<String>,
+    ) {
+        val isComplete: Boolean get() = skippedConversationIds.isEmpty()
     }
 }

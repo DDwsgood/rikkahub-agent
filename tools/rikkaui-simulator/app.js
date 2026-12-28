@@ -82,6 +82,7 @@
     stageSizeLabel: $('stage-size-label'),
     phoneFrame: $('phone-frame'),
     phoneContent: $('phone-content'),
+    scrollHint: $('phone-scroll-hint'),
     stateJson: $('state-json'),
     runtimeJson: $('runtime-json'),
     eventList: $('event-list'),
@@ -297,6 +298,15 @@
     els.viewportSelect.value = VIEWPORTS[state.viewportKey] ? state.viewportKey : 'custom';
   }
 
+  function updateScrollHint() {
+    const hint = els.scrollHint;
+    const el = els.phoneContent;
+    if (!hint || !el) return;
+    const canScroll = el.scrollHeight > el.clientHeight + 8;
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 16;
+    hint.classList.toggle('show', !state.screenshotMode && canScroll && !atBottom);
+  }
+
   function selectSample(id) {
     const sample = SAMPLES.find((s) => s.id === id) || SAMPLES[0];
     if (!sample) return;
@@ -336,6 +346,7 @@
       runLayoutPanel();
       runConsistencyPanel();
     } catch (_) { /* ignore */ }
+    updateScrollHint();
   }
 
   function updateUrlSample(id) {
@@ -392,6 +403,7 @@
     // Layout analysis is synchronous after draw; consistency is checked separately / on apply.
     runLayoutPanel();
     updatePerfPanel(res.metrics);
+    updateScrollHint();
     if (state.lastConsistency != null) {
       els.consistencyDetail.textContent = '源码已变化，请点击“重新检查”运行重复渲染一致性检查。';
       els.consistencyDetail.className = 'empty-note';
@@ -664,6 +676,13 @@
         runLayoutPanel();
         runConsistencyPanel();
       } catch (_) { /* ignore */ }
+      updateScrollHint();
+    }
+    els.phoneContent.addEventListener('scroll', updateScrollHint, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      const scrollHintObserver = new ResizeObserver(() => updateScrollHint());
+      scrollHintObserver.observe(els.phoneContent);
+      scrollHintObserver.observe(els.phoneFrame);
     }
     function applyCustomWidth() {
       const w = Math.max(260, Math.min(800, Math.round(parseFloat(els.customWidth.value) || 393)));

@@ -42,13 +42,13 @@
       foreground: '#141923',
       muted: '#eef2f7',
       mutedForeground: '#5b6472',
-      border: 'rgba(100,116,139,0.28)',
+      border: 'rgba(100,116,139,0.34)',
       accent: '#2563eb',
       success: '#116334',
-      warning: '#844205',
+      warning: '#b45309',
       danger: '#a51d2d',
-      info: '#0284c7',
-      chartColors: ['#2563eb', '#116334', '#844205', '#0ea5e9', '#a51d2d', '#64748b'],
+      info: '#0369a1',
+      chartColors: ['#2563eb', '#0f766e', '#b45309', '#6d28d9', '#be123c', '#475569'],
       dark: false,
     },
     dark: {
@@ -67,13 +67,13 @@
       foreground: '#e8edf7',
       muted: '#1b2437',
       mutedForeground: '#9aa6bb',
-      border: 'rgba(226,232,240,0.16)',
+      border: 'rgba(226,232,240,0.20)',
       accent: '#5b9bff',
       success: '#34d399',
       warning: '#fbbf24',
       danger: '#f87171',
       info: '#38bdf8',
-      chartColors: ['#5b9bff', '#34d399', '#fbbf24', '#38bdf8', '#f87171', '#94a3b8'],
+      chartColors: ['#60a5fa', '#34d399', '#fbbf24', '#a78bfa', '#fb7185', '#94a3b8'],
       dark: true,
     },
   };
@@ -262,6 +262,29 @@
     }
     return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
   }
+  function contrastRatio(a, b) {
+    const la = luminance(a);
+    const lb = luminance(b);
+    const lighter = Math.max(la, lb);
+    const darker = Math.min(la, lb);
+    return (lighter + 0.05) / (darker + 0.05);
+  }
+  function bestTextOn(bg, palette) {
+    const candidates = ['#ffffff', '#081221'];
+    let best = candidates[0];
+    let bestRatio = -1;
+    for (const c of candidates) {
+      const r = contrastRatio(c, bg);
+      if (r > bestRatio) {
+        best = c;
+        bestRatio = r;
+      }
+    }
+    return best;
+  }
+  function scaledFont(sp, ctx) {
+    return sp * clamp(ctx && ctx.fontScale ? ctx.fontScale : 1, 0.8, 1.8);
+  }
   function normalizeExternalUrl(raw) {
     return DataBridge.normalizeExternalUrl(raw);
   }
@@ -282,6 +305,150 @@
   }
 
   // ===================== Markdown / Math =====================
+
+  const TEX_SYMBOLS = {
+    times: '×', cdot: '·', div: '÷', pm: '±', mp: '∓', le: '≤', leq: '≤', ge: '≥', geq: '≥',
+    ne: '≠', neq: '≠', approx: '≈', equiv: '≡', lt: '<', gt: '>',
+    pi: 'π', alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', Delta: 'Δ', theta: 'θ',
+    lambda: 'λ', mu: 'μ', sigma: 'σ', omega: 'ω', Omega: 'Ω', phi: 'φ', varphi: 'φ',
+    psi: 'ψ', rho: 'ρ', tau: 'τ', nu: 'ν', xi: 'ξ', zeta: 'ζ', eta: 'η', epsilon: 'ε',
+    varepsilon: 'ε', iota: 'ι', kappa: 'κ', chi: 'χ',
+    infty: '∞', to: '→', rightarrow: '→', leftarrow: '←', leftrightarrow: '↔',
+    Rightarrow: '⇒', Leftarrow: '⇐', mapsto: '↦',
+    sum: '∑', prod: '∏', int: '∫', partial: '∂', nabla: '∇',
+    in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩',
+    forall: '∀', exists: '∃',
+    ldots: '…', cdots: '⋯', dots: '…', degree: '°', circ: '∘', prime: '′',
+    left: '', right: '', quad: ' ', qquad: '  ', space: ' ',
+    sin: 'sin', cos: 'cos', tan: 'tan', log: 'log', ln: 'ln', lim: 'lim',
+    max: 'max', min: 'min', exp: 'exp',
+  };
+
+  function readTexGroup(src, pos) {
+    if (src[pos] !== '{') return null;
+    let depth = 0;
+    for (let i = pos; i < src.length; i++) {
+      if (src[i] === '\\') { i++; continue; }
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') {
+        depth--;
+        if (depth === 0) return { content: src.slice(pos + 1, i), end: i + 1 };
+      }
+    }
+    return null;
+  }
+
+  function parseTexInto(parent, src) {
+    const s = src == null ? '' : String(src);
+    const n = s.length;
+    let i = 0;
+    while (i < n) {
+      const ch = s[i];
+      if (ch === '\\') {
+        let j = i + 1;
+        if (j >= n) break;
+        if (!/[a-zA-Z]/.test(s[j])) {
+          const esc = s[j];
+          const map = { '{': '{', '}': '}', '_': '_', '%': '%', '$': '$', '#': '#', '&': '&', '\\': ' ' };
+          parent.appendChild(document.createTextNode(Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc));
+          i = j + 1;
+          continue;
+        }
+        while (j < n && /[a-zA-Z]/.test(s[j])) j++;
+        const cmd = s.slice(i + 1, j);
+        if (cmd === 'frac') {
+          const g1 = readTexGroup(s, j);
+          const g2 = g1 ? readTexGroup(s, g1.end) : null;
+          if (g1 && g2) {
+            const frac = h('span', 'rk-math-frac');
+            const num = h('span', 'rk-math-num');
+            parseTexInto(num, g1.content);
+            const den = h('span', 'rk-math-den');
+            parseTexInto(den, g2.content);
+            frac.appendChild(num);
+            frac.appendChild(den);
+            parent.appendChild(frac);
+            i = g2.end;
+            continue;
+          }
+        } else if (cmd === 'sqrt') {
+          const g = readTexGroup(s, j);
+          if (g) {
+            const sq = h('span', 'rk-math-sqrt');
+            sq.appendChild(h('span', 'rk-math-sqrt-sign', null, '√'));
+            const rad = h('span', 'rk-math-rad');
+            parseTexInto(rad, g.content);
+            sq.appendChild(rad);
+            parent.appendChild(sq);
+            i = g.end;
+            continue;
+          }
+        } else if (cmd === 'text' || cmd === 'mathrm' || cmd === 'mathbf' || cmd === 'operatorname') {
+          const g = readTexGroup(s, j);
+          if (g) {
+            const span = h('span', cmd === 'text' ? 'rk-math-text' : 'rk-math-roman', null, g.content);
+            parent.appendChild(span);
+            i = g.end;
+            continue;
+          }
+        } else if (Object.prototype.hasOwnProperty.call(TEX_SYMBOLS, cmd)) {
+          const sym = TEX_SYMBOLS[cmd];
+          if (sym !== '') parent.appendChild(document.createTextNode(sym));
+          i = j;
+          continue;
+        } else {
+          parent.appendChild(document.createTextNode(cmd));
+          i = j;
+          continue;
+        }
+        parent.appendChild(document.createTextNode(cmd));
+        i = j;
+        continue;
+      }
+      if (ch === '^' || ch === '_') {
+        const tag = ch === '^' ? 'sup' : 'sub';
+        let j = i + 1;
+        let content = '';
+        if (s[j] === '{') {
+          const g = readTexGroup(s, j);
+          if (g) { content = g.content; j = g.end; }
+        } else if (j < n) {
+          content = s[j];
+          j++;
+        }
+        const el = document.createElement(tag);
+        parseTexInto(el, content);
+        parent.appendChild(el);
+        i = j;
+        continue;
+      }
+      if (ch === '{') {
+        const g = readTexGroup(s, i);
+        if (g) { parseTexInto(parent, g.content); i = g.end; continue; }
+      }
+      if (ch === '}') { i++; continue; }
+      if (ch === '~') { parent.appendChild(document.createTextNode(' ')); i++; continue; }
+      let j = i + 1;
+      while (j < n && !['\\', '^', '_', '{', '}', '~'].includes(s[j])) j++;
+      parent.appendChild(document.createTextNode(s.slice(i, j)));
+      i = j;
+    }
+  }
+
+  function createMathElement(raw, display) {
+    const rawStr = raw == null ? '' : String(raw);
+    let tex = rawStr;
+    if (tex.startsWith('$$') && tex.endsWith('$$') && tex.length >= 4) tex = tex.slice(2, -2);
+    else if (tex.startsWith('\\(') && tex.endsWith('\\)') && tex.length >= 4) tex = tex.slice(2, -2);
+    else if (tex.startsWith('\\[') && tex.endsWith('\\]') && tex.length >= 4) tex = tex.slice(2, -2);
+    else if (tex.startsWith('$') && tex.endsWith('$') && tex.length >= 2) tex = tex.slice(1, -1);
+    const el = h('span', 'rk-math' + (display ? ' rk-math-display' : ''));
+    el.title = 'TeX 公式：' + rawStr;
+    el.setAttribute('aria-label', rawStr);
+    el.dataset.tex = rawStr;
+    parseTexInto(el, tex.trim());
+    return el;
+  }
 
   function appendMathText(parent, text, opts = {}) {
     const raw = text == null ? '' : String(text);
@@ -356,10 +523,7 @@
           parent.appendChild(s);
         }
       } else {
-        const m = h('span', sp.type === 'display' ? 'rk-math rk-math-display' : 'rk-math');
-        m.textContent = sp.text;
-        m.title = 'TeX 公式（离线排版模拟）';
-        parent.appendChild(m);
+        parent.appendChild(createMathElement(sp.text, sp.type === 'display'));
       }
     }
     return parent;
@@ -408,8 +572,11 @@
           const label = m[1];
           const target = m[2];
           if (/^citation,/i.test(label)) {
-            const chip = h('span', 'rk-citation', null, label.replace(/^citation,/, '') + ' [' + target + ']');
-            chip.title = '引用 ' + target;
+            const citeText = label.replace(/^citation,/, '');
+            const chip = h('span', 'rk-citation', null, citeText);
+            chip.title = '引用：' + citeText + '（来源编号 ' + target + '）';
+            chip.setAttribute('aria-label', '引用 ' + citeText);
+            chip.dataset.ref = target;
             cur().appendChild(chip);
           } else {
             const url = normalizeExternalUrl(target);
@@ -429,20 +596,17 @@
       if (s.startsWith('$$', i)) {
         const end = s.indexOf('$$', i + 2);
         if (end > i + 2) {
-          const m = h('span', 'rk-math rk-math-display', null, s.slice(i, end + 2));
-          m.title = 'TeX 公式（离线排版模拟）';
-          cur().appendChild(m);
+          cur().appendChild(createMathElement(s.slice(i, end + 2), true));
           i = end + 2;
           continue;
         }
       }
       if (s.startsWith('\\(', i) || s.startsWith('\\[', i)) {
-        const close = s.startsWith('\\(', i) ? '\\)' : '\\]';
+        const isDisplay = s.startsWith('\\[', i);
+        const close = isDisplay ? '\\]' : '\\)';
         const end = s.indexOf(close, i + 2);
         if (end > i + 2) {
-          const m = h('span', close === '\\]' ? 'rk-math rk-math-display' : 'rk-math', null, s.slice(i, end + 2));
-          m.title = 'TeX 公式（离线排版模拟）';
-          cur().appendChild(m);
+          cur().appendChild(createMathElement(s.slice(i, end + 2), isDisplay));
           i = end + 2;
           continue;
         }
@@ -455,9 +619,7 @@
             const after = s[end + 1];
             const isDigitAfter = after != null && after >= '0' && after <= '9';
             if (!isDigitAfter) {
-              const m = h('span', 'rk-math', null, s.slice(i, end + 1));
-              m.title = 'TeX 公式（离线排版模拟）';
-              cur().appendChild(m);
+              cur().appendChild(createMathElement(s.slice(i, end + 1), false));
               i = end + 1;
               continue;
             }
@@ -520,8 +682,13 @@
           mathLines.push(lines[i]);
           i++;
         }
-        const m = h('div', 'rk-math-block', null, mathLines.join('\n').replace(/^\s*\$\$\s*/, '').replace(/\s*\$\$\s*$/, ''));
-        m.title = 'TeX 公式（离线排版模拟）';
+        const rawMath = mathLines.join('\n');
+        const strippedMath = rawMath.replace(/^\s*\$\$\s*/, '').replace(/\s*\$\$\s*$/, '');
+        const m = h('div', 'rk-math-block');
+        m.title = 'TeX 公式：' + rawMath.trim();
+        m.setAttribute('aria-label', rawMath.trim());
+        m.dataset.tex = rawMath.trim();
+        parseTexInto(m, strippedMath.trim());
         container.appendChild(m);
         continue;
       }
@@ -1069,21 +1236,49 @@
           this.lastStable = this.doc ? this.doc.children : [];
         }
         renderBlockSequence(this.root, expanded, ctx);
-        // Repair pill
-        const hasFatal = this.issues && this.issues.issues && this.issues.issues.some((i) => i.severity === 'error' && Checker.REPAIR_FATAL_CODES.has(i.code));
-        if (!ctx.streaming && hasFatal) {
-          const row = h('div', 'rk-repair-row');
-          const pill = h('button', 'rk-repair-pill', null, '✦ 修复语法（repair 提示）');
-          pill.type = 'button';
-          pill.dataset.rkAction = 'repair';
-          pill.addEventListener('click', () => {
+        // Repair banner
+        const fatalIssues = this.issues && this.issues.issues
+          ? this.issues.issues.filter((i) => i.severity === 'error' && Checker.REPAIR_FATAL_CODES.has(i.code))
+          : [];
+        if (!ctx.streaming && fatalIssues.length > 0) {
+          const first = fatalIssues[0];
+          let title = '检测到语法问题';
+          let desc = '已显示可恢复内容，可尝试自动修复语法。';
+          if (first.code === 'unclosed-element' || first.code === 'unclosed-tag') {
+            title = '检测到未闭合标签';
+            desc = '已显示可恢复内容，可自动修复标签闭合。';
+          } else if (first.code === 'bad-expression') {
+            title = '检测到表达式语法错误';
+            desc = '已显示可恢复内容，请检查或修复表达式。';
+          } else if (first.code === 'missing-prop') {
+            title = '检测到缺失的必填属性';
+            desc = '已显示可恢复内容，可补齐属性后重试。';
+          }
+          const banner = h('div', 'rk-repair-banner');
+          banner.setAttribute('role', 'alert');
+          banner.appendChild(iconElement('triangle-alert', 18, ctx.palette.warning, 'line'));
+          const text = h('div', 'rk-repair-text');
+          const t = h('div', 'rk-repair-title', null, title);
+          t.style.fontSize = fontSizePx(13, ctx);
+          const d = h('div', 'rk-repair-desc', null, desc);
+          d.style.fontSize = fontSizePx(11.5, ctx);
+          text.appendChild(t);
+          text.appendChild(d);
+          banner.appendChild(text);
+          const action = h('button', 'rk-repair-action');
+          action.type = 'button';
+          action.dataset.rkAction = 'repair';
+          action.setAttribute('aria-label', '修复语法（repair）');
+          action.appendChild(iconElement('wrench', 14, ctx.palette.warning, 'line'));
+          action.appendChild(h('span', null, null, '修复语法'));
+          action.addEventListener('click', () => {
             const prompt = Checker.repairMessage(this.issues);
             if (this.options.onRepair) this.options.onRepair(prompt);
             if (this.options.onEvent) this.options.onEvent({ type: 'repair', detail: { prompt } });
             this.showToast('已生成修复提示（见诊断面板）');
           });
-          row.appendChild(pill);
-          this.root.appendChild(row);
+          banner.appendChild(action);
+          this.root.appendChild(banner);
         }
       }
       if (keptToast) this.root.appendChild(keptToast);
@@ -1529,7 +1724,8 @@
     const topLevel = ctx.cardDepth === 0 && !ctx.streaming;
     const pinId = (topLevel && pinnable) ? ('card@' + node.pos + '@' + ctx.path) : null;
     const pinned = pinId != null && ctx.pinned.has(pinId);
-    ctx = Object.assign({}, ctx, { cardDepth: ctx.cardDepth + 1, width: Math.max(120, ctx.width - pad * 2) });
+    const cardBorderInset = variant === 'ghost' ? 0 : 2;
+    ctx = Object.assign({}, ctx, { cardDepth: ctx.cardDepth + 1, width: Math.max(120, ctx.width - cardBorderInset - pad * 2) });
 
     const card = h('div', 'rk-card rk-card-' + variant);
     card.style.borderRadius = px(rad);
@@ -1606,7 +1802,8 @@
     }
     if (hasBorder && bg !== 'surface') box.classList.add('rk-bordered');
     if (pad > 0) box.style.padding = px(pad);
-    const childCtx = Object.assign({}, ctx, { width: Math.max(120, ctx.width - pad * 2) });
+    const boxBorderInset = (bg === 'surface' || hasBorder) ? 2 : 0;
+    const childCtx = Object.assign({}, ctx, { width: Math.max(120, ctx.width - boxBorderInset - pad * 2) });
     if (isRow) {
       box.classList.add('rk-row');
       box.style.gap = px(gap);
@@ -1720,6 +1917,7 @@
     if (cells.length === 0) return null;
     const maxFitCols = clamp(Math.floor((ctx.width + gap) / (minColW + gap)), 1, 4);
     const cols = Math.max(1, Math.min(requestedCols, maxFitCols));
+    const cellWidth = Math.max(80, (ctx.width - gap * Math.max(0, cols - 1)) / cols);
     const grid = h('div', 'rk-grid');
     grid.style.gap = px(gap);
     grid.style.gridTemplateColumns = 'repeat(' + cols + ',minmax(0,1fr))';
@@ -1731,7 +1929,10 @@
         const d = Expr.toDouble(sp);
         span = Number.isFinite(d) ? Math.round(d) : 1;
       }
-      const el = cell.node.t === 'Element' ? renderElement(cell.node, cell.ctx) : buildSingleNode(cell.node, cell.ctx);
+      const effectiveSpan = Math.max(1, Math.min(span, cols));
+      const spanWidth = Math.max(80, cellWidth * effectiveSpan + gap * Math.max(0, effectiveSpan - 1));
+      const cellCtx = Object.assign({}, cell.ctx, { width: spanWidth });
+      const el = cell.node.t === 'Element' ? renderElement(cell.node, cellCtx) : buildSingleNode(cell.node, cellCtx);
       if (!el) continue;
       if (span >= cols) el.style.gridColumn = '1 / -1';
       else if (span > 1) el.style.gridColumn = 'span ' + span;
@@ -2075,7 +2276,7 @@
         (typeof activeVal === 'number' && typeof item.v === 'number' && activeVal === item.v);
       const pill = h('button', 'rk-seg-pill' + (active ? ' active' : '') + (small ? ' sm' : ''), null, item.label);
       pill.type = 'button';
-      pill.style.minHeight = px(small ? 38 : 42);
+      pill.style.minHeight = '44px';
       pill.style.fontSize = fontSizePx(small ? 12 : 13, ctx);
       pill.setAttribute('role', 'tab');
       pill.setAttribute('aria-selected', active ? 'true' : 'false');
@@ -2115,9 +2316,13 @@
       tone === 'warning' ? ctx.palette.warning : tone === 'danger' ? ctx.palette.danger :
         (ctx.dark ? '#334155' : '#1e293b');
     let bg, fg, border;
-    if (variant === 'solid') {
+    if (disabled) {
+      bg = ctx.dark ? '#222b3d' : '#e8edf4';
+      fg = ctx.dark ? '#b8c4d9' : '#475569';
+      border = ctx.dark ? '#465066' : '#cbd5e1';
+    } else if (variant === 'solid') {
       bg = semantic;
-      fg = tone === 'default' ? '#ffffff' : (luminance(semantic) > 0.58 ? '#0f172a' : '#ffffff');
+      fg = bestTextOn(semantic, ctx.palette);
       border = 'transparent';
     } else if (variant === 'soft') {
       const tint = tone === 'default' ? ctx.palette.onSurface : semantic;
@@ -2133,18 +2338,17 @@
       fg = tone === 'default' ? ctx.palette.onSurface : semantic;
       border = tone === 'default' ? ctx.palette.border : withAlpha(semantic, 0.45);
     }
-    const alpha = disabled ? 0.45 : 1;
     const btn = h('button', 'rk-button rk-button-' + variant);
     btn.type = 'button';
-    btn.style.minHeight = px(small ? 38 : 44);
-    btn.style.background = withAlpha(bg, alpha);
-    if (border !== 'transparent') btn.style.border = '0.9px solid ' + withAlpha(border, alpha);
-    btn.style.color = withAlpha(fg, alpha);
+    btn.style.minHeight = '44px';
+    btn.style.background = bg;
+    if (border !== 'transparent' || disabled) btn.style.border = '0.9px solid ' + border;
+    btn.style.color = fg;
     btn.style.justifyContent = block ? 'center' : 'center';
     if (block) btn.style.width = '100%';
     btn.disabled = disabled || clickExpr == null;
     if (disabled) btn.setAttribute('aria-disabled', 'true');
-    if (iconName) btn.appendChild(iconElement(iconName, small ? 13 : 15, withAlpha(fg, alpha), 'line'));
+    if (iconName) btn.appendChild(iconElement(iconName, small ? 13 : 15, fg, 'line'));
     if (label !== '') {
       const span = h('span', 'rk-button-label', null, label);
       span.style.fontSize = fontSizePx(small ? 12 : 13, ctx);
@@ -2179,6 +2383,8 @@
     const trailing = h('div', 'rk-stepper-pill');
     const dec = h('button', 'rk-step-btn', null, '−');
     dec.type = 'button';
+    dec.style.minHeight = '44px';
+    dec.style.minWidth = '44px';
     dec.disabled = !model.canDecrease;
     dec.setAttribute('aria-label', label ? 'Decrease ' + label : 'Decrease');
     dec.addEventListener('click', () => write(curVal - step));
@@ -2186,6 +2392,8 @@
     valueEl.style.fontSize = fontSizePx(13.5, ctx);
     const inc = h('button', 'rk-step-btn', null, '+');
     inc.type = 'button';
+    inc.style.minHeight = '44px';
+    inc.style.minWidth = '44px';
     inc.disabled = !model.canIncrease;
     inc.setAttribute('aria-label', label ? 'Increase ' + label : 'Increase');
     inc.addEventListener('click', () => write(curVal + step));
@@ -2410,7 +2618,28 @@
     let sortState = ctx.localState.get(stateKey) || { key: null, desc: false };
     const rows = sortState.key == null ? rawRows.slice() : Ordering.sortedByKey(rawRows, sortState.desc, (r) => r[sortState.key]);
     const exportable = Expr.isTruthy(props.exportable);
+    const numericCols = new Set();
+    for (const c of rawCols) {
+      const vals = rawRows.map((r) => r[c.key]).filter((v) => v != null);
+      if (vals.length > 0 && vals.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        numericCols.add(c.key);
+      }
+    }
     const col = h('div', 'rk-datatable');
+    if (rows.length === 0) {
+      const empty = h('div', 'rk-table-empty');
+      const iconWrap = h('div', 'rk-table-empty-icon');
+      iconWrap.appendChild(iconElement('table', 22, ctx.palette.mutedForeground, 'line'));
+      empty.appendChild(iconWrap);
+      const emptyTitle = h('div', 'rk-table-empty-title', null, '暂无数据');
+      emptyTitle.style.fontSize = fontSizePx(13.5, ctx);
+      const emptyDesc = h('div', 'rk-table-empty-desc', null, '当前没有可显示的记录');
+      emptyDesc.style.fontSize = fontSizePx(12, ctx);
+      empty.appendChild(emptyTitle);
+      empty.appendChild(emptyDesc);
+      col.appendChild(empty);
+      return col;
+    }
     if (exportable && rows.length > 0) {
       const bar = h('div', 'rk-table-export-row');
       const btn = h('button', 'rk-pill-button', null, '导出 CSV');
@@ -2432,10 +2661,15 @@
     const trh = h('tr');
     for (const c of rawCols) {
       const th = h('th');
+      const isNumCol = numericCols.has(c.key);
+      if (isNumCol) {
+        th.classList.add('rk-num');
+        th.style.textAlign = 'right';
+      }
       th.style.minWidth = '78px';
       th.style.maxWidth = '210px';
       const label = h('span', 'rk-th-label');
-      renderInlineMathText(label, c.label, { wrap: 'span', style: { fontSize: fontSizePx(12, ctx), fontWeight: '600', color: ctx.palette.onSurfaceVariant } });
+      renderInlineMathText(label, c.label, { wrap: 'span', style: { fontSize: fontSizePx(12.5, ctx), fontWeight: '600', color: ctx.palette.onSurface } });
       th.appendChild(label);
       if (sortable) {
         th.classList.add('sortable');
@@ -2459,8 +2693,31 @@
       for (const c of rawCols) {
         const td = h('td');
         const raw = row[c.key];
-        const cell = Expr.displayValue(raw) != null ? Expr.displayValue(raw) : (raw == null ? '' : String(raw));
-        renderInlineMathText(td, cell, { wrap: 'span', style: { fontSize: fontSizePx(12.5, ctx), color: ctx.palette.onSurface, fontVariantNumeric: 'tabular-nums' } });
+        if (numericCols.has(c.key)) td.classList.add('rk-num');
+        if (typeof raw === 'boolean') {
+          const badge = h('span', 'rk-bool ' + (raw ? 'is-true' : 'is-false'));
+          badge.style.fontSize = fontSizePx(13, ctx);
+          const dot = h('span', 'rk-bool-dot');
+          dot.style.background = raw ? ctx.palette.success : ctx.palette.mutedForeground;
+          badge.appendChild(dot);
+          badge.appendChild(h('span', null, null, raw ? '是' : '否'));
+          td.appendChild(badge);
+        } else if (raw == null) {
+          const dash = h('span', 'rk-cell-empty', null, '—');
+          dash.style.fontSize = fontSizePx(13, ctx);
+          td.appendChild(dash);
+        } else {
+          const cell = Expr.displayValue(raw) != null ? Expr.displayValue(raw) : String(raw);
+          renderInlineMathText(td, cell, {
+            wrap: 'span',
+            style: {
+              fontSize: fontSizePx(13, ctx),
+              color: ctx.palette.onSurface,
+              fontVariantNumeric: 'tabular-nums',
+              fontWeight: numericCols.has(c.key) ? '500' : '400',
+            },
+          });
+        }
         tr.appendChild(td);
       }
       tbody.appendChild(tr);
@@ -3171,6 +3428,24 @@
     const isRadar = normalizedType === 'radar';
     const chartHeight = heightDp > 20 ? clamp(heightDp, 36, 380) : (isSpark ? 44 : (isRound || isRadar ? 216 : 196));
     const unit = props.unit != null ? String(props.unit) : '';
+    const fontScale = clamp(ctx.fontScale || 1, 0.8, 1.8);
+    const defaultTitles = {
+      bar: '柱状图', 'stacked-bar': '堆叠柱状图', line: '折线图', area: '面积图',
+      donut: '环形图', pie: '饼图', sparkline: '迷你趋势', spark: '迷你趋势', radar: '雷达图',
+    };
+    const chartTitle = props.title != null && String(props.title).trim() !== ''
+      ? String(props.title).trim()
+      : (defaultTitles[normalizedType] || '图表');
+    const head = h('div', 'rk-chart-head');
+    const titleEl = h('span', 'rk-chart-title', null, chartTitle);
+    titleEl.style.fontSize = fontSizePx(isSpark ? 12 : 12.5, ctx);
+    head.appendChild(titleEl);
+    if (unit !== '') {
+      const unitEl = h('span', 'rk-chart-unit', null, '单位：' + unit);
+      unitEl.style.fontSize = fontSizePx(11.5, ctx);
+      head.appendChild(unitEl);
+    }
+    col.appendChild(head);
     const goalRaw = props.goal != null ? Expr.toDouble(props.goal) : NaN;
     const goal = Number.isFinite(goalRaw) ? goalRaw : null;
     const goalLabel = props.goalLabel != null ? String(props.goalLabel) : null;
@@ -3186,8 +3461,11 @@
       for (const s of parsed.series) {
         const v = s.values[active] != null ? s.values[active] : 0;
         const fmt = Expr.formatNum(v) + unit;
-        const chip = h('span', null, null, parsed.series.length > 1 ? s.label + ': ' + fmt : fmt);
-        chip.style.color = s.color;
+        const chip = h('span', 'rk-chart-val');
+        const dot = h('span', 'rk-legend-dot');
+        dot.style.background = s.color;
+        chip.appendChild(dot);
+        chip.appendChild(h('span', null, null, parsed.series.length > 1 ? s.label + ': ' + fmt : fmt));
         vals.appendChild(chip);
       }
       pill.appendChild(vals);
@@ -3202,6 +3480,7 @@
       col.appendChild(goalRow);
     }
     const svg = svgEl('svg', { viewBox: '0 0 320 ' + chartHeight, width: '100%', height: '100%', preserveAspectRatio: 'none' });
+    svg.setAttribute('aria-label', chartTitle + (unit !== '' ? '（单位：' + unit + '）' : ''));
     svg.style.display = 'block';
     svg.style.height = px(chartHeight);
     svg.style.width = '100%';
@@ -3212,14 +3491,14 @@
       ctx.requestRender();
     };
     if (isRound) {
-      drawRoundChart(svg, parsed, normalizedType === 'pie', active, ctx.palette, selectIndex, W, H);
+      drawRoundChart(svg, parsed, normalizedType === 'pie', active, ctx.palette, selectIndex, W, H, fontScale);
     } else if (isRadar) {
-      drawRadarChart(svg, parsed, active, ctx.palette, selectIndex, W, H);
+      drawRadarChart(svg, parsed, active, ctx.palette, selectIndex, W, H, fontScale);
     } else {
-      drawCartesianChart(svg, isSpark ? 'spark' : normalizedType, isSpark, parsed, active, ctx.palette, goal, selectIndex, W, H);
+      drawCartesianChart(svg, isSpark ? 'spark' : normalizedType, isSpark, parsed, active, ctx.palette, goal, selectIndex, W, H, fontScale);
     }
     col.appendChild(svg);
-    const showLegend = (parsed.series.length > 1 || isRound || isRadar) && !isSpark;
+    const showLegend = (parsed.series.length > 1 || isRound) && !isSpark;
     if (showLegend) {
       const legend = h('div', 'rk-chart-legend');
       if (isRound) {
@@ -3250,7 +3529,8 @@
     return col;
   }
 
-  function drawCartesianChart(svg, type, isSpark, parsed, activeIndex, palette, goal, onSelect, W, H) {
+  function drawCartesianChart(svg, type, isSpark, parsed, activeIndex, palette, goal, onSelect, W, H, fontScale) {
+    const fs = clamp(fontScale || 1, 0.8, 1.8);
     const count = parsed.labels.length;
     const isStackedBar = type === 'stacked-bar';
     const rangeVals = [];
@@ -3277,10 +3557,12 @@
     const rawMax = yRange[1];
     const span = (rawMax - rawMin) > 1e-9 ? (rawMax - rawMin) : 1;
     const isBar = type === 'bar' || isStackedBar || !['line', 'area', 'spark'].includes(type);
-    const leftPad = isSpark ? 4 : 38;
+    const tickFont = 11 * fs;
+    const axisFont = 11 * fs;
+    const leftPad = isSpark ? 4 : Math.max(38, Math.ceil(10 + tickFont * 2.4));
     const rightPad = isSpark ? 4 : 8;
     const topPad = isSpark ? 4 : 10;
-    const bottomPad = isSpark ? 4 : 24;
+    const bottomPad = isSpark ? 4 : Math.ceil(axisFont + 13);
     const plotW = Math.max(1, W - leftPad - rightPad);
     const plotH = Math.max(1, H - topPad - bottomPad);
     const yFor = (v) => {
@@ -3293,8 +3575,8 @@
         const y = topPad + plotH * (1 - frac);
         svg.appendChild(svgEl('line', { x1: leftPad, y1: y, x2: leftPad + plotW, y2: y, stroke: withAlpha(palette.border, 0.55), 'stroke-width': 1 }));
         const tickVal = rawMin + span * frac;
-        svg.appendChild(svgText(leftPad - 6, y + 3.5, formatCompactTick(tickVal), {
-          'text-anchor': 'end', 'font-size': 10, fill: palette.mutedForeground,
+        svg.appendChild(svgText(leftPad - 6, y + tickFont * 0.34, formatCompactTick(tickVal), {
+          'text-anchor': 'end', 'font-size': tickFont, fill: palette.mutedForeground,
         }));
       }
     }
@@ -3411,9 +3693,10 @@
         if (isBar) x = leftPad + (i + 0.5) * (plotW / count);
         else if (count === 1) x = leftPad + plotW / 2;
         else x = leftPad + plotW * i / (count - 1);
-        const lbl = parsed.labels[i].length > 8 ? parsed.labels[i].slice(0, 7) + '…' : parsed.labels[i];
+        const maxXChars = Math.max(4, Math.round(8 / fs));
+        const lbl = parsed.labels[i].length > maxXChars ? parsed.labels[i].slice(0, maxXChars - 1) + '…' : parsed.labels[i];
         svg.appendChild(svgText(x, H - 4, lbl, {
-          'text-anchor': 'middle', 'font-size': 10, fill: palette.mutedForeground,
+          'text-anchor': 'middle', 'font-size': axisFont, fill: palette.mutedForeground,
         }));
       }
     }
@@ -3449,12 +3732,13 @@
       ' L ' + ix1 + ' ' + iy1 + ' A ' + rInner + ' ' + rInner + ' 0 ' + large + ' 0 ' + ix0 + ' ' + iy0 + ' Z';
   }
 
-  function drawRoundChart(svg, parsed, isPie, activeIndex, palette, onSelect, W, H) {
+  function drawRoundChart(svg, parsed, isPie, activeIndex, palette, onSelect, W, H, fontScale) {
+    const fs = clamp(fontScale || 1, 0.8, 1.8);
     const series = parsed.series[0];
     const positiveVals = series.values.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
     const total = positiveVals.reduce((a, b) => a + b, 0);
     if (total <= 0) {
-      svg.appendChild(svgText(W / 2, H / 2, '0', { 'text-anchor': 'middle', 'font-size': 13, fill: palette.mutedForeground }));
+      svg.appendChild(svgText(W / 2, H / 2, '0', { 'text-anchor': 'middle', 'font-size': 13 * fs, fill: palette.mutedForeground }));
       return;
     }
     const cx = W / 2;
@@ -3475,19 +3759,24 @@
       startAngle += sweep;
     });
     if (!isPie) {
-      const centerText = activeIndex != null && activeIndex < parsed.labels.length
-        ? Expr.formatNum(positiveVals[activeIndex]) : formatCompactTick(total);
-      svg.appendChild(svgText(cx, cy + 5, centerText, {
-        'text-anchor': 'middle', 'font-size': 16, 'font-weight': 700, fill: palette.foreground,
+      const hasActive = activeIndex != null && activeIndex < parsed.labels.length;
+      const centerText = hasActive ? Expr.formatNum(positiveVals[activeIndex]) : formatCompactTick(total);
+      const centerFont = 16 * fs;
+      svg.appendChild(svgText(cx, cy + centerFont * 0.35, centerText, {
+        'text-anchor': 'middle', 'font-size': centerFont, 'font-weight': 700, fill: palette.foreground,
+      }));
+      svg.appendChild(svgText(cx, cy + centerFont * 0.35 + 15 * fs, hasActive ? parsed.labels[activeIndex] : '合计', {
+        'text-anchor': 'middle', 'font-size': 10.5 * fs, fill: palette.mutedForeground,
       }));
     }
   }
 
-  function drawRadarChart(svg, parsed, activeIndex, palette, onSelect, W, H) {
+  function drawRadarChart(svg, parsed, activeIndex, palette, onSelect, W, H, fontScale) {
+    const fs = clamp(fontScale || 1, 0.8, 1.8);
     const axes = parsed.labels.length;
     if (axes < 3) {
       svg.appendChild(svgText(W / 2, H / 2, '雷达图至少需要 3 个维度', {
-        'text-anchor': 'middle', 'font-size': 12, fill: palette.mutedForeground,
+        'text-anchor': 'middle', 'font-size': 12 * fs, fill: palette.mutedForeground,
       }));
       return;
     }
@@ -3497,7 +3786,8 @@
     if (maxVal <= 1e-6) maxVal = 100;
     const cx = W / 2;
     const cy = H / 2;
-    const radius = Math.max(36, Math.min(W, H) * 0.36);
+    const axisFont = 11 * fs;
+    const radius = Math.max(34, Math.min(W, H) * 0.36 - (axisFont - 11) * 1.9);
     const vertex = (axis, frac) => {
       const angle = -Math.PI / 2 + 2 * Math.PI * axis / axes;
       return {
@@ -3526,12 +3816,12 @@
       const lblPos = vertex(a, 1.22);
       const dx = lblPos.x - cx;
       const lbl = parsed.labels[a].length > 8 ? parsed.labels[a].slice(0, 7) + '…' : parsed.labels[a];
-      svg.appendChild(svgText(lblPos.x, lblPos.y + 3.5, lbl, {
+      svg.appendChild(svgText(lblPos.x, lblPos.y + axisFont * 0.35, lbl, {
         'text-anchor': dx < -10 ? 'end' : dx > 10 ? 'start' : 'middle',
-        'font-size': 10.5, 'font-weight': isAct ? 700 : 400,
+        'font-size': axisFont, 'font-weight': isAct ? 700 : 400,
         fill: isAct ? palette.accent : palette.mutedForeground,
       }));
-      svg.appendChild(svgEl('circle', { cx: outer.x, cy: outer.y, r: 8, fill: 'transparent', style: 'cursor:pointer' }))
+      svg.appendChild(svgEl('circle', { cx: outer.x, cy: outer.y, r: 22, fill: 'transparent', style: 'cursor:pointer' }))
         .addEventListener('click', () => onSelect(a));
     }
     for (const s of parsed.series) {
@@ -3587,23 +3877,14 @@
         return [fromLabel, e.label && e.label.trim() !== '' ? e.label : null].filter(Boolean).join(' · ');
       });
       const label = graph.nodes.get(id).label;
-      const el = h('div', 'rk-flow-item' + (active ? ' active' : '') + (modifierCls ? ' ' + modifierCls : ''));
+      const hasChildEdges = (graph.children.get(id) || []).some((e) => graph.parent.get(e.to) === e);
+      const el = h('div', 'rk-flow-item' + (active ? ' active' : '') + (modifierCls ? ' ' + modifierCls : '') + (layers == null && hasChildEdges ? ' rk-tree-parent' : ''));
       el.setAttribute('aria-label', links.concat([label]).join(' → '));
       el.setAttribute('aria-selected', id === selected ? 'true' : 'false');
       const inner = h('div', 'rk-flow-item-inner');
-      const hint = incoming.length > 1 ? links.join(' / ') : (incoming[0] && incoming[0].label ? incoming[0].label : '');
-      if (hint && hint.trim() !== '') inner.appendChild(h('div', 'rk-flow-hint', null, hint));
       inner.appendChild(h('div', 'rk-flow-label', null, label));
-      if (layers == null) {
-        for (const e of graph.children.get(id) || []) {
-          if (graph.parent.get(e.to) !== e) {
-            const toLabel = graph.nodes.get(e.to) ? graph.nodes.get(e.to).label : e.to;
-            inner.appendChild(h('div', 'rk-flow-edge-label', null, e.label + ' → ' + toLabel));
-          }
-        }
-      }
       el.appendChild(inner);
-      if (layers == null && (graph.children.get(id) || []).some((e) => graph.parent.get(e.to) === e)) {
+      if (layers == null && hasChildEdges) {
         const foldBtn = h('button', 'rk-flow-fold', null, '');
         foldBtn.type = 'button';
         foldBtn.setAttribute('aria-label', label + ' ' + (st.folded.has(id) ? '展开' : '折叠'));
@@ -3627,18 +3908,43 @@
       layers.forEach((row, index) => {
         if (index > 0) {
           const prev = layers[index - 1];
-          const conn = svgEl('svg', { viewBox: '0 0 320 30', width: '100%', height: '30', preserveAspectRatio: 'none' });
-          conn.style.display = 'block';
-          conn.style.height = '30px';
+          const connHeight = 42;
+          const connWrap = h('div', 'rk-flow-conn');
+          const conn = svgEl('svg', { viewBox: '0 0 320 ' + connHeight, preserveAspectRatio: 'none' });
+          const labels = [];
           row.forEach((target, j) => {
             for (const edge of graph.incoming.get(target) || []) {
-              const startX = (prev.indexOf(edge.from) + 0.5) * 320 / prev.length;
+              const fromPos = Math.max(0, prev.indexOf(edge.from));
+              const startX = (fromPos + 0.5) * 320 / prev.length;
               const endX = (j + 0.5) * 320 / row.length;
               const color = pathSet.has(edge.from) && pathSet.has(target) ? ctx.palette.accent : ctx.palette.mutedForeground;
-              drawSvgArrow(conn, startX, 0, endX, 30, color);
+              drawSvgArrow(conn, startX, 0, endX, connHeight, color);
+              const edgeText = edge.label != null ? Diagrams.diagramText(edge.label) : '';
+              if (edgeText !== '') {
+                labels.push({ x: (startX + endX) / 2, dx: endX - startX, text: edgeText });
+              }
             }
           });
-          col.appendChild(conn);
+          connWrap.appendChild(conn);
+          labels.forEach((lb, lbIdx) => {
+            const pill = h('span', 'rk-flow-conn-label', null, lb.text);
+            const pct = clamp(lb.x / 320 * 100, 4, 96);
+            pill.style.left = pct + '%';
+            let maxPct;
+            if (Math.abs(lb.dx) < 18) {
+              const placeLeft = pct > 55;
+              pill.style.top = '50%';
+              pill.style.transform = placeLeft ? 'translate(calc(-100% - 9px), -50%)' : 'translate(9px, -50%)';
+              maxPct = placeLeft ? pct - 6 : 94 - pct;
+            } else {
+              pill.style.top = labels.length > 1 ? ((lbIdx % 2) ? '74%' : '26%') : '24%';
+              pill.style.transform = 'translate(-50%, -50%)';
+              maxPct = 2 * Math.min(pct, 100 - pct) - 6;
+            }
+            pill.style.maxWidth = Math.max(20, Math.min(72, maxPct)) + '%';
+            connWrap.appendChild(pill);
+          });
+          col.appendChild(connWrap);
         }
         const rowEl = h('div', 'rk-flow-row');
         row.forEach((id) => rowEl.appendChild(item(id, 'rk-flow-row-item')));
@@ -3650,12 +3956,24 @@
         if (hidden) continue;
         const depth = graph.depths.get(id) || 0;
         const inset = Math.min(depth * 18, ctx.width * 0.35);
+        const incomingLabels = [];
+        for (const e of graph.incoming.get(id) || []) {
+          if (e.label != null && e.label.trim() !== '') {
+            const fromLabel = graph.nodes.get(e.from) ? graph.nodes.get(e.from).label : e.from;
+            incomingLabels.push(fromLabel + ' · ' + e.label);
+          }
+        }
+        if (incomingLabels.length > 0) {
+          const note = h('div', 'rk-flow-outline-edge', null, incomingLabels.join(' / '));
+          note.style.paddingLeft = px(depth > 0 ? Math.max(0, inset - 12) + 14 : inset);
+          col.appendChild(note);
+        }
         const row = h('div', 'rk-flow-outline');
-        row.style.paddingLeft = px(inset + 4);
+        row.style.paddingLeft = px(depth > 0 ? Math.max(0, inset - 12) : 0);
         if (depth > 0) {
-          const marker = h('span', 'rk-flow-branch', null, '↳');
-          marker.style.color = pathSet.has(id) ? ctx.palette.accent : ctx.palette.mutedForeground;
-          row.appendChild(marker);
+          const elbow = h('span', 'rk-flow-elbow');
+          elbow.style.color = pathSet.has(id) ? ctx.palette.accent : ctx.palette.mutedForeground;
+          row.appendChild(elbow);
         }
         row.appendChild(item(id, 'rk-flow-outline-item'));
         col.appendChild(row);
@@ -3729,7 +4047,7 @@
     const list = h('div', 'rk-seq-messages');
     messages.forEach((msg, i) => {
       const active = i === current;
-      const row = h('div', 'rk-seq-message' + (active ? ' active' : ''));
+      const row = h('div', 'rk-seq-message' + (active ? ' active' : '') + (lanes ? ' rk-seq-message-lanes' : ''));
       const fromIndex = model.laneIndices.get(msg.from);
       const toIndex = model.laneIndices.get(msg.to);
       const fromLabel = actors[fromIndex] ? actors[fromIndex].label : msg.from;
@@ -3739,16 +4057,25 @@
       row.setAttribute('aria-selected', active ? 'true' : 'false');
       if (!lanes) row.appendChild(h('div', 'rk-seq-route', null, route));
       const label = h('div', 'rk-seq-label', null, (i + 1) + '. ' + msg.label);
-      row.appendChild(label);
       if (lanes && fromIndex != null && toIndex != null && actors.length > 0) {
+        const ax = (fromIndex + 0.5) * 320 / actors.length;
+        const bx = (toIndex + 0.5) * 320 / actors.length;
+        const selfLoop = fromIndex === toIndex;
+        const labelCenter = selfLoop ? ax + 8 : (ax + bx) / 2;
+        const labelPct = clamp(labelCenter / 320 * 100, 0, 100);
+        label.style.position = 'absolute';
+        label.style.top = '2px';
+        label.style.left = labelPct + '%';
+        label.style.transform = 'translateX(-50%)';
+        label.style.maxWidth = Math.max(20, Math.min(96, 2 * Math.min(labelPct, 100 - labelPct) - 4)) + '%';
+        row.appendChild(label);
         const rowSvg = svgEl('svg', { class: 'rk-seq-arrow', viewBox: '0 0 320 40', preserveAspectRatio: 'none' });
         rowSvg.style.width = '100%';
         rowSvg.style.height = '40px';
-        const ax = (fromIndex + 0.5) * 320 / actors.length;
-        const bx = (toIndex + 0.5) * 320 / actors.length;
+        rowSvg.style.marginTop = '18px';
         const y = 28;
         const color = active ? ctx.palette.accent : ctx.palette.mutedForeground;
-        if (fromIndex === toIndex) {
+        if (selfLoop) {
           const corner = ax + 16;
           rowSvg.appendChild(svgEl('path', {
             d: 'M ' + ax + ' ' + y + ' H ' + corner + ' V ' + (y + 9) + ' H ' + (ax + 4),
@@ -3758,6 +4085,8 @@
           drawSvgArrow(rowSvg, ax, y, bx, y, color);
         }
         row.appendChild(rowSvg);
+      } else {
+        row.appendChild(label);
       }
       row.addEventListener('click', () => {
         st.index = i;
@@ -3795,7 +4124,10 @@
     const heightRaw = typeof props.height === 'number' && Number.isFinite(props.height) && Math.abs(props.height) <= 1e100 ? props.height : 192;
     const height = clamp(heightRaw, 100, 360);
     const col = h('div', 'rk-plot');
-    col.appendChild(h('div', 'rk-plot-top', null, 'y  ' + Plot.plotLabel(model.y.high)));
+    const meta = h('div', 'rk-plot-meta', null,
+      'x [' + Plot.plotLabel(model.x.low) + ', ' + Plot.plotLabel(model.x.high) + '] · y [' +
+      Plot.plotLabel(model.y.low) + ', ' + Plot.plotLabel(model.y.high) + ']');
+    col.appendChild(meta);
     const W = 320;
     const H = height;
     const svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, width: '100%', height, preserveAspectRatio: 'none' });
@@ -3853,15 +4185,15 @@
       });
     }
     col.appendChild(svg);
-    const foot = h('div', 'rk-plot-foot');
-    foot.appendChild(h('span', null, null, Plot.plotLabel(model.x.low) + '  /  y ' + Plot.plotLabel(model.y.low)));
-    foot.appendChild(h('span', null, null, 'x  ' + Plot.plotLabel(model.x.high)));
-    col.appendChild(foot);
     model.lines.forEach((line, i) => {
       const point = focusPoints[i];
-      const label = point == null ? line.label : line.label + '  (' + Plot.plotLabel(point.x) + ', ' + (point.y != null ? Plot.plotLabel(point.y) : '—') + ')';
-      const el = h('div', 'rk-plot-legend', null, label);
-      el.style.color = colors[i];
+      const rawLabel = line.label === 'y' ? '数据' : line.label;
+      const label = point == null ? rawLabel : rawLabel + '  (' + Plot.plotLabel(point.x) + ', ' + (point.y != null ? Plot.plotLabel(point.y) : '—') + ')';
+      const el = h('div', 'rk-plot-legend');
+      const dot = h('span', 'rk-plot-legend-dot');
+      dot.style.background = colors[i];
+      el.appendChild(dot);
+      el.appendChild(h('span', 'rk-plot-legend-text', null, label));
       col.appendChild(el);
     });
     return col;
@@ -3902,24 +4234,38 @@
     const frameRatio = DataBridge.mediaRatio(ratio) ||
       (direct && direct.aspect != null && Number.isFinite(direct.aspect) && direct.aspect > 0 ? direct.aspect : 4 / 3);
     const hasChildren = node.children.length > 0;
-    const side = hasChildren && DataBridge.mediaSideBySide(ctx.width, ctx.fontScale, direct && direct.aspect != null ? direct.aspect : null, field('layout'));
-    const imageWidth = side ? ctx.width * 0.38 : ctx.width;
-    const flow = h('div', 'rk-media');
-    flow.style.flexWrap = 'wrap';
+    const isThumb = node.name === 'image';
+    const side = !isThumb && hasChildren && DataBridge.mediaSideBySide(ctx.width, ctx.fontScale, direct && direct.aspect != null ? direct.aspect : null, field('layout'));
+    const thumbWidth = isThumb ? Math.min(ctx.width, 112) : null;
+    const imageWidth = side ? ctx.width * 0.38 : (isThumb ? thumbWidth : ctx.width);
+    const flow = h('div', 'rk-media' + (side ? ' rk-media-side' : '') + (isThumb ? ' rk-media-thumb-row' : ''));
+    flow.style.flexWrap = side ? 'nowrap' : 'wrap';
     flow.style.gap = '12px 12px';
     const mediaCol = h('div', 'rk-media-col');
-    mediaCol.style.width = px(imageWidth);
-    const frameHeight = clamp(imageWidth / frameRatio, 64, 320);
+    if (side) {
+      mediaCol.style.flex = '0 0 38%';
+      mediaCol.style.width = '38%';
+      mediaCol.style.maxWidth = '38%';
+    } else if (isThumb) {
+      mediaCol.style.flex = '0 0 auto';
+      mediaCol.style.width = px(thumbWidth);
+    } else {
+      mediaCol.style.flex = '0 0 auto';
+      mediaCol.style.width = '100%';
+    }
+    const frameHeight = isThumb
+      ? clamp(imageWidth / frameRatio, 64, 168)
+      : clamp(imageWidth / frameRatio, 64, 320);
     const box = h('div', 'rk-media-box');
     box.style.height = px(frameHeight);
     if (refCandidate || direct) {
       const placeholder = h('div', 'rk-media-placeholder');
-      placeholder.appendChild(iconElement('image', 26, ctx.palette.mutedForeground, 'line'));
+      placeholder.appendChild(iconElement('image', isThumb ? 20 : 26, ctx.palette.mutedForeground, 'line'));
       const label = alt || (refCandidate ? refCandidate.title : DataBridge.extractDomain(directUrl || ''));
       placeholder.appendChild(h('div', 'rk-media-alt', null, label || '图片'));
       if (search) placeholder.appendChild(h('div', 'rk-media-kind', null, 'SearchImage · ' + search.kind));
-      if (refCandidate) placeholder.appendChild(h('div', 'rk-media-kind', null, 'ref: ' + refId));
-      if (directUrl) placeholder.appendChild(h('div', 'rk-media-kind', null, '离线占位：' + (DataBridge.extractDomain(directUrl) || directUrl)));
+      if (!isThumb && refCandidate) placeholder.appendChild(h('div', 'rk-media-kind', null, 'ref: ' + refId));
+      if (!isThumb && directUrl) placeholder.appendChild(h('div', 'rk-media-kind', null, '离线占位：' + (DataBridge.extractDomain(directUrl) || directUrl)));
       box.appendChild(placeholder);
     } else if (!ready) {
       const ph = h('div', 'rk-media-placeholder');
@@ -3933,7 +4279,7 @@
       ph.appendChild(h('div', 'rk-media-alt', null, alt || '图片不可用'));
       const action = h('button', 'rk-text-btn', null, '加载图片（模拟）');
       action.type = 'button';
-      action.style.fontSize = '13px';
+      action.style.fontSize = fontSizePx(13, ctx);
       action.addEventListener('click', () => {
         if (ctx.instance.options.onEvent) ctx.instance.options.onEvent({ type: 'loadMedia', detail: { simulated: true, alt } });
         ctx.instance.showToast('离线模拟：不加载网络图片');
@@ -3950,21 +4296,30 @@
       renderInlineMathText(cap, caption, { wrap: 'span', style: { fontSize: fontSizePx(12, ctx), color: ctx.palette.mutedForeground } });
       mediaCol.appendChild(cap);
     }
-    if (refCandidate) {
+    if (!isThumb && refCandidate) {
       const credit = [refCandidate.author, refCandidate.license].filter(Boolean).join(' · ');
       if (credit) mediaCol.appendChild(h('div', 'rk-media-credit', null, credit));
-    } else if (directUrl) {
+    } else if (!isThumb && directUrl) {
       const domain = DataBridge.extractDomain(directUrl);
       if (domain) mediaCol.appendChild(h('div', 'rk-media-credit', null, domain));
     }
     flow.appendChild(mediaCol);
     if (hasChildren) {
       const contentCol = h('div', 'rk-media-content');
-      contentCol.style.width = px(side ? Math.max(0, ctx.width - imageWidth - 13) : ctx.width);
-      renderBlockSequence(contentCol, node.children, Object.assign({}, ctx, { inRow: false, width: Math.max(100, side ? ctx.width - imageWidth - 13 : ctx.width) }));
+      if (side) {
+        contentCol.style.flex = '1 1 0';
+        contentCol.style.minWidth = '0';
+        contentCol.style.width = 'auto';
+        contentCol.style.maxWidth = 'none';
+        renderBlockSequence(contentCol, node.children, Object.assign({}, ctx, { inRow: false, width: Math.max(100, ctx.width * 0.62 - 12) }));
+      } else {
+        contentCol.style.flex = '0 0 auto';
+        contentCol.style.width = '100%';
+        renderBlockSequence(contentCol, node.children, Object.assign({}, ctx, { inRow: false, width: Math.max(100, ctx.width) }));
+      }
       flow.appendChild(contentCol);
     }
-    const wrapper = h('div', 'rk-media-wrap');
+    const wrapper = h('div', 'rk-media-wrap' + (isThumb ? ' rk-media-wrap-thumb' : ''));
     wrapper.appendChild(flow);
     return wrapper;
   }

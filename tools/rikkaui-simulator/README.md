@@ -102,7 +102,8 @@ node tools/rikkaui-simulator/verify.mjs --out /tmp/rikkaui-verify-report.json
 
 - 宿主桥动作（`open`、`copy`、`toast`、`reply`、`intent`、`tool('get_time_info')`、`exportCard`、固定/持久化）只记录模拟事件与 Toast，不启动真实 Intent/通知/导出文件/磁盘 KV。
 - 图片/Media/SearchImage 不联网：直接 URL 显示离线占位框与域名，`ref` 使用 `samples.js` 的 mock 媒体引用（含标题/署名/比例），`SearchImage` 显示查询占位与 kind，不发生网络请求。
-- QRCode 为确定性伪矩阵视觉占位（**不可实际扫码**）；LaTeX 以保留原 TeX 的样式化文本展示（未集成本地 KaTeX 排版引擎）；旧版 HTML Widget 仅展示源码沙箱预览，不执行 HTML/CSS/JS。
+- QRCode 为确定性伪矩阵视觉占位（**不可实际扫码**）；LaTeX 使用内置轻量离线回退（隐藏 `$`/`\(` 定界符，支持上下标、`\frac`、`\sqrt` 与常用希腊字母/运算符，原 TeX 保留在 title/aria-label；未集成完整 KaTeX 排版引擎）；旧版 HTML Widget 仅展示源码沙箱预览，不执行 HTML/CSS/JS。
+- 手机内容区保持隐藏占宽滚动条以固定内容宽度（393 → 361px，360 → 328px）；长内容通过底部渐变滚动提示与右侧诊断面板定位，不依赖占宽滚动条。交互控件命中高度按移动端 44px 设计。
 - 图标库内置常用 Lucide 路径与 50 个彩色图标名称/配色；未逐一内嵌 Lucide 全部 1521 个路径，未收录名称按通用占位图标回退（不联网）。
 - 手机外壳为固定像素视口模拟（393×852 等），不是 Android WebView/Compose 像素级渲染；字体使用系统字体栈，颜色/间距/圆角/玻璃质感按当前 Compose 代码尺寸与配色近似。
 - 浏览器截图/视觉最终验收由独立视觉验收子代理执行；本目录仅提供可离线打开、可 URL 定位样例、可固定视口截图与可批量验证的模拟器与样例。

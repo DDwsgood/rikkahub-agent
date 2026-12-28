@@ -71,7 +71,7 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: bash -c 'adb shell rm -rf /sdcard/Pictures/RikkaHubBotEmu || true; adb shell settings put secure anr_show_background 0 || true; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true; test_rc=0; timeout 900 ./gradlew :app:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.data.db.migrations.Migration_32_33_Test,me.rerere.rikkahub.data.db.migrations.Migration_33_34_Test,me.rerere.rikkahub.data.db.Wave2DataLayerInstrumentedTest,me.rerere.rikkahub.data.sync.BackupManagerTest,me.rerere.rikkahub.bot.BotUiScreenshotTest,me.rerere.rikkahub.data.db.dao.MessageNodeStatsTest,me.rerere.rikkahub.data.db.ImportedDatabaseReconcilerTest,me.rerere.rikkahub.data.agentrun.AgentRunDaoTest,me.rerere.rikkahub.data.sync.DatabaseBackupTest,me.rerere.rikkahub.service.CronJobWorkerInstrumentedTest,me.rerere.rikkahub.service.CronBootRecoveryInstrumentedTest || test_rc=$?; timeout 900 ./gradlew :workspace:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.workspace.NativeSafeFilesInstrumentedTest || test_rc=$?; timeout 900 ./gradlew :llama-cpp:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.llamacpp.LlamaCppNativeSmokeTest || test_rc=$?; mkdir -p bot-emulator-screenshots; adb pull /sdcard/Pictures/RikkaHubBotEmu/. bot-emulator-screenshots/ || true; if [ "$test_rc" -ne 0 ]; then adb logcat -d -t 500 > bot-emulator-screenshots/logcat-tail.txt || true; fi; ls -la bot-emulator-screenshots/; exit "$test_rc"'
+          script: bash -c 'adb shell rm -rf /sdcard/Pictures/RikkaHubBotEmu || true; adb shell settings put secure anr_show_background 0 || true; adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true; test_rc=0; timeout 900 ./gradlew :app:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.data.db.migrations.Migration_32_33_Test,me.rerere.rikkahub.data.db.migrations.Migration_33_34_Test,me.rerere.rikkahub.data.db.Wave2DataLayerInstrumentedTest,me.rerere.rikkahub.data.sync.BackupManagerTest,me.rerere.rikkahub.bot.BotUiScreenshotTest,me.rerere.rikkahub.data.db.dao.MessageNodeStatsTest,me.rerere.rikkahub.data.db.ImportedDatabaseReconcilerTest,me.rerere.rikkahub.data.agentrun.AgentRunDaoTest,me.rerere.rikkahub.data.sync.DatabaseBackupTest,me.rerere.rikkahub.data.db.WebConversationIsolationInstrumentedTest,me.rerere.rikkahub.data.db.SQLiteConfigurationCorruptionTest,me.rerere.rikkahub.data.repository.SearchIndexRebuildCoverageTest,me.rerere.rikkahub.data.repository.MessageIndexCorruptionTest,me.rerere.rikkahub.service.CronJobWorkerInstrumentedTest,me.rerere.rikkahub.service.CronBootRecoveryInstrumentedTest || test_rc=$?; timeout 900 ./gradlew :workspace:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.workspace.NativeSafeFilesInstrumentedTest || test_rc=$?; timeout 900 ./gradlew :llama-cpp:connectedDebugAndroidTest --no-configuration-cache --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.llamacpp.LlamaCppNativeSmokeTest || test_rc=$?; mkdir -p bot-emulator-screenshots; adb pull /sdcard/Pictures/RikkaHubBotEmu/. bot-emulator-screenshots/ || true; if [ "$test_rc" -ne 0 ]; then adb logcat -d -t 500 > bot-emulator-screenshots/logcat-tail.txt || true; fi; ls -la bot-emulator-screenshots/; exit "$test_rc"'
 
       - name: Verify Room migration/data tests and captured PNG screenshots
         if: always()
@@ -100,6 +100,10 @@ jobs:
               'me.rerere.rikkahub.data.db.ImportedDatabaseReconcilerTest',
               'me.rerere.rikkahub.data.agentrun.AgentRunDaoTest',
               'me.rerere.rikkahub.data.sync.DatabaseBackupTest',
+              'me.rerere.rikkahub.data.db.WebConversationIsolationInstrumentedTest',
+              'me.rerere.rikkahub.data.db.SQLiteConfigurationCorruptionTest',
+              'me.rerere.rikkahub.data.repository.SearchIndexRebuildCoverageTest',
+              'me.rerere.rikkahub.data.repository.MessageIndexCorruptionTest',
               'me.rerere.rikkahub.service.CronJobWorkerInstrumentedTest',
               'me.rerere.rikkahub.service.CronBootRecoveryInstrumentedTest',
               'me.rerere.workspace.NativeSafeFilesInstrumentedTest',
@@ -108,7 +112,7 @@ jobs:
           observed_classes = {case.get('classname') for case in cases}
           missing_classes = sorted(expected_classes - observed_classes)
           assert not missing_classes, f"Missing instrumented test classes: {missing_classes}"
-          assert len(cases) >= 54, f"Expected >=54 instrumented test cases, got {len(cases)}"
+          assert len(cases) >= 88, f"Expected >=88 instrumented test cases, got {len(cases)}"
           assert all(c.find('skipped') is None and c.find('failure') is None and c.find('error') is None for c in cases)
           assert len(shots) >= 12, f"Expected >=12 real emulator screenshots, got {len(shots)}"
           PY

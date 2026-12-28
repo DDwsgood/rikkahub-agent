@@ -10,13 +10,18 @@ import me.rerere.rikkahub.data.credential.CredentialLoadResult
 import me.rerere.rikkahub.data.credential.CredentialStatus
 import me.rerere.rikkahub.data.credential.CredentialUnreadableException
 import me.rerere.rikkahub.data.credential.CredentialWriteException
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class GeminiAccountTest {
     private val json = Json { ignoreUnknownKeys = true }
@@ -121,6 +126,61 @@ class GeminiAccountTest {
         assertTrue(error is CredentialWriteException)
         assertTrue(repo.accounts.value.single().enabled)
         assertTrue((storage.load() as CredentialLoadResult.Loaded).state.accounts.single().enabled)
+    }
+
+    @Test
+    fun `rotation failure keeps refreshed token in memory and retries saving on next acquire`() = runBlocking {
+        val storage = InMemoryGeminiStorage(
+            GeminiAccountState(
+                accounts = listOf(
+                    account("a").copy(
+                        accessToken = "old-access",
+                        refreshToken = "old-refresh",
+                        expiresAt = 0L,
+                    )
+                )
+            )
+        )
+        val calls = AtomicInteger(0)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+        val repo = GeminiAccountRepository(storage, client, json)
+        storage.failWrites = true
+
+        val acquired = repo.acquireAccount()
+
+        assertEquals("new-access", acquired.accessToken)
+        assertEquals("new-refresh", acquired.refreshToken)
+        assertEquals(CredentialStatus.Degraded, repo.credentialStatus.value)
+        assertEquals("new-refresh", repo.accounts.value.single().refreshToken)
+        assertEquals(
+            "old-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+
+        storage.failWrites = false
+        val next = repo.acquireAccount()
+
+        assertEquals("new-access", next.accessToken)
+        assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+        assertEquals(
+            "new-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+        assertEquals(1, calls.get())
     }
 
     @Test

@@ -68,6 +68,30 @@ fun GeminiProviderConfigure(
     val context = LocalContext.current
     val canEnable = accounts.any { it.enabled && it.tokenStatus != GeminiTokenStatus.INVALID }
 
+    LaunchedEffect(repository) {
+        try {
+            repository.ensureLoaded()
+        } catch (e: CancellationException) {
+            throw e
+        }
+    }
+
+    fun launchCredentialAction(action: suspend () -> Unit) {
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GeminiProviderConfigure", "Credential action failed", e)
+                toaster.show(
+                    context.getString(R.string.provider_credential_update_failed),
+                    type = ToastType.Error,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(oauthStatus) {
         when (val status = oauthStatus) {
             is GeminiOAuthStatus.Success -> {
@@ -183,7 +207,9 @@ fun GeminiProviderConfigure(
                 style = MaterialTheme.typography.titleMedium,
             )
             OutlinedButton(
-                onClick = { scope.launch { repository.refreshAll() } },
+                onClick = {
+                    launchCredentialAction { repository.refreshAll() }
+                },
                 enabled = accounts.isNotEmpty(),
             ) {
                 Text(stringResource(R.string.gemini_check_status))
@@ -191,40 +217,19 @@ fun GeminiProviderConfigure(
         }
 
         if (accounts.isEmpty()) {
-            val unreadable = credentialStatus as? CredentialStatus.Unreadable
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (unreadable != null) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    },
-                ),
-            ) {
-                Text(
-                    text = if (unreadable != null) {
-                        stringResource(
-                            R.string.provider_credentials_unreadable,
-                            unreadable.failure.name.lowercase(),
-                        )
-                    } else {
-                        stringResource(R.string.gemini_no_accounts)
-                    },
-                    modifier = Modifier.padding(16.dp),
-                    color = if (unreadable != null) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
+            ProviderCredentialStatusCard(
+                status = credentialStatus,
+                noAccountsText = stringResource(R.string.gemini_no_accounts),
+            )
         } else {
+            if (credentialStatus is CredentialStatus.Degraded) {
+                ProviderCredentialPersistencePendingCard()
+            }
             accounts.forEach { account ->
                 GeminiAccountCard(
                     account = account,
                     onEnabledChange = { enabled ->
-                        scope.launch { repository.setEnabled(account.id, enabled) }
+                        launchCredentialAction { repository.setEnabled(account.id, enabled) }
                     },
                     onRefresh = {
                         scope.launch {
@@ -241,7 +246,7 @@ fun GeminiProviderConfigure(
                     },
                     onReauthenticate = oauthManager::startLogin,
                     onDelete = {
-                        scope.launch {
+                        launchCredentialAction {
                             repository.delete(account.id)
                             if (repository.accounts.value.isEmpty()) {
                                 onMutate { latest -> if (latest.enabled) latest.copy(enabled = false) else latest }

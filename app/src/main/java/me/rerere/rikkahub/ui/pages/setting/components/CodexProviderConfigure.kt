@@ -71,6 +71,30 @@ fun CodexProviderConfigure(
     val context = LocalContext.current
     val canEnable = accounts.any { it.enabled && it.tokenStatus != CodexTokenStatus.INVALID }
 
+    LaunchedEffect(repository) {
+        try {
+            repository.ensureLoaded()
+        } catch (e: CancellationException) {
+            throw e
+        }
+    }
+
+    fun launchCredentialAction(action: suspend () -> Unit) {
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("CodexProviderConfigure", "Credential action failed", e)
+                toaster.show(
+                    context.getString(R.string.provider_credential_update_failed),
+                    type = ToastType.Error,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(oauthStatus) {
         when (val status = oauthStatus) {
             is CodexOAuthStatus.Success -> {
@@ -163,7 +187,14 @@ fun CodexProviderConfigure(
             OutlinedButton(
                 onClick = {
                     scope.launch {
-                        repository.refreshAll()
+                        runCatching { repository.refreshAll() }.onFailure { error ->
+                            if (error is CancellationException) throw error
+                            Log.w("CodexProviderConfigure", "Failed to refresh Codex accounts", error)
+                            toaster.show(
+                                context.getString(R.string.provider_credential_update_failed),
+                                type = ToastType.Error,
+                            )
+                        }
                         runCatching {
                             providerManager.getProviderByType(provider).listModels(provider)
                         }.onSuccess { models ->
@@ -188,40 +219,19 @@ fun CodexProviderConfigure(
         }
 
         if (accounts.isEmpty()) {
-            val unreadable = credentialStatus as? CredentialStatus.Unreadable
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (unreadable != null) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    },
-                ),
-            ) {
-                Text(
-                    text = if (unreadable != null) {
-                        stringResource(
-                            R.string.provider_credentials_unreadable,
-                            unreadable.failure.name.lowercase(),
-                        )
-                    } else {
-                        stringResource(R.string.codex_no_accounts)
-                    },
-                    modifier = Modifier.padding(16.dp),
-                    color = if (unreadable != null) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
+            ProviderCredentialStatusCard(
+                status = credentialStatus,
+                noAccountsText = stringResource(R.string.codex_no_accounts),
+            )
         } else {
+            if (credentialStatus is CredentialStatus.Degraded) {
+                ProviderCredentialPersistencePendingCard()
+            }
             accounts.forEach { account ->
                 CodexAccountCard(
                     account = account,
                     onEnabledChange = { enabled ->
-                        scope.launch { repository.setEnabled(account.id, enabled) }
+                        launchCredentialAction { repository.setEnabled(account.id, enabled) }
                     },
                     onRefresh = {
                         scope.launch {
@@ -238,7 +248,7 @@ fun CodexProviderConfigure(
                     },
                     onReauthenticate = oauthManager::startLogin,
                     onDelete = {
-                        scope.launch {
+                        launchCredentialAction {
                             repository.delete(account.id)
                             if (repository.accounts.value.isEmpty()) {
                                 onMutate { latest -> if (latest.enabled) latest.copy(enabled = false) else latest }

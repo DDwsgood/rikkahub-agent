@@ -1402,6 +1402,14 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="codex_sign_in_required">사용 가능한 계정에 하나 이상 로그인하세요.</string>
   <string name="codex_accounts_count">계정 (%1$d)</string>
   <string name="codex_check_status">상태 확인</string>
+  <string name="provider_credentials_loading">저장된 계정을 불러오는 중...</string>
+  <string name="provider_credentials_unreadable">저장된 계정을 읽을 수 없습니다(%1$s). 원본 암호화된 자격 증명 파일은 보관되거나 격리되었습니다. 다시 로그인하여 교체하세요.</string>
+  <string name="provider_credentials_failure_corrupt">자격 증명 파일이 손상되었습니다</string>
+  <string name="provider_credentials_failure_key_unavailable">자격 증명 키를 사용할 수 없습니다</string>
+  <string name="provider_credentials_failure_io">자격 증명 파일을 읽는 중 I/O 오류가 발생했습니다</string>
+  <string name="provider_credentials_failure_unsupported_format">지원되지 않는 형식 버전의 자격 증명 파일입니다</string>
+  <string name="provider_credentials_save_pending">최근 계정 변경 사항이 아직 저장되지 않았습니다. 변경 사항은 메모리에 유지되며 자동으로 다시 시도됩니다. 저장이 완료되기 전에 앱을 다시 시작하면 다시 로그인해야 할 수 있습니다.</string>
+  <string name="provider_credential_update_failed">계정 변경 사항을 저장할 수 없습니다. 다시 시도하세요.</string>
   <string name="codex_no_accounts">로그인된 Codex 계정이 없습니다.</string>
   <string name="codex_oauth_success">OpenAI OAuth 로그인이 완료되었습니다</string>
   <string name="codex_refresh_failed">계정을 새로 고치지 못했습니다</string>

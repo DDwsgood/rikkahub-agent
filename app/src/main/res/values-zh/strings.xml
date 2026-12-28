@@ -1451,6 +1451,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="codex_sign_in_required">请先登录至少一个可用账号。</string>
   <string name="codex_accounts_count">账号（%1$d）</string>
   <string name="codex_check_status">检查状态</string>
+  <string name="provider_credentials_loading">正在加载已保存的账号...</string>
+  <string name="provider_credentials_unreadable">无法读取已保存的账号（%1$s）。原始加密凭证文件已保留或隔离；请重新登录以替换它。</string>
+  <string name="provider_credentials_failure_corrupt">凭证文件已损坏</string>
+  <string name="provider_credentials_failure_key_unavailable">凭证密钥不可用</string>
+  <string name="provider_credentials_failure_io">读取凭证文件时发生 I/O 错误</string>
+  <string name="provider_credentials_failure_unsupported_format">凭证文件来自不受支持的格式版本</string>
+  <string name="provider_credentials_save_pending">最近的账号更改尚未保存。更改已保留在内存中并将自动重试；如果保存成功前重启应用，可能需要重新登录。</string>
+  <string name="provider_credential_update_failed">无法保存账号更改，请重试。</string>
   <string name="codex_no_accounts">尚未登录 Codex 账号。</string>
   <string name="codex_oauth_success">OpenAI OAuth 登录完成</string>
   <string name="codex_refresh_failed">刷新账号失败</string>

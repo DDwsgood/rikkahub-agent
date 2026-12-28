@@ -49,6 +49,7 @@ class GeminiAccountRepository internal constructor(
     private val loadMutex = Mutex()
     @Volatile
     private var loaded = false
+    private var pendingPersistence = false
     private var state = GeminiAccountState()
     private val _accounts = MutableStateFlow<List<GeminiAccount>>(emptyList())
     val accounts: StateFlow<List<GeminiAccount>> = _accounts.asStateFlow()
@@ -183,6 +184,7 @@ class GeminiAccountRepository internal constructor(
     suspend fun acquireAccount(): GeminiAccount = mutex.withLock {
         ensureLoaded()
         ensureReadable()
+        retryPendingPersistenceLocked()
         if (state.accounts.isEmpty()) error("No Google account is signed in")
         repeat(state.accounts.size) {
             val index = selectGeminiAccountIndex(
@@ -291,7 +293,7 @@ class GeminiAccountRepository internal constructor(
                 ) * 1000,
             tokenStatus = GeminiTokenStatus.AVAILABLE,
         )
-        replaceAccount(account.id) { updated }
+        replaceAccount(account.id, allowDegradedCommitOnWriteFailure = true) { updated }
         return updated
     }
 
@@ -415,9 +417,31 @@ class GeminiAccountRepository internal constructor(
             ?: error("onboardUser finished without returning a project: $finished")
     }
 
+    private suspend fun retryPendingPersistenceLocked() {
+        if (!pendingPersistence) return
+        try {
+            store.save(state)
+            pendingPersistence = false
+            if (_credentialStatus.value !is CredentialStatus.Unreadable) {
+                _credentialStatus.value = CredentialStatus.Ready
+            }
+            CredentialLog.warn(TAG, "Persisted previously unsaved Gemini credential state")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CredentialLog.warn(TAG, "Retry of pending Gemini credential persistence failed", e)
+        }
+    }
+
+    private fun commitState(newState: GeminiAccountState) {
+        state = newState
+        _accounts.value = newState.accounts
+    }
+
     private suspend fun replaceAccount(
         accountId: String,
         critical: Boolean = true,
+        allowDegradedCommitOnWriteFailure: Boolean = false,
         transform: (GeminiAccount) -> GeminiAccount,
     ) {
         updateState(
@@ -427,6 +451,7 @@ class GeminiAccountRepository internal constructor(
                 }
             ),
             critical = critical,
+            allowDegradedCommitOnWriteFailure = allowDegradedCommitOnWriteFailure,
         )
     }
 
@@ -434,12 +459,16 @@ class GeminiAccountRepository internal constructor(
         newState: GeminiAccountState,
         critical: Boolean = true,
         replaceUnreadable: Boolean = false,
+        allowDegradedCommitOnWriteFailure: Boolean = false,
     ) {
         val status = _credentialStatus.value
         if (status is CredentialStatus.Unreadable && !replaceUnreadable) {
             throw CredentialUnreadableException(status.failure, "Gemini")
         }
-        if (newState == state && !replaceUnreadable) return
+        if (newState == state && !replaceUnreadable) {
+            retryPendingPersistenceLocked()
+            return
+        }
         try {
             if (replaceUnreadable) {
                 store.replaceAfterUnreadable(newState)
@@ -449,14 +478,27 @@ class GeminiAccountRepository internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (allowDegradedCommitOnWriteFailure) {
+                // A rotated refresh token has already been consumed server-side. Keep the new
+                // token in memory, mark persistence as degraded and retry saving on later calls.
+                commitState(newState)
+                pendingPersistence = true
+                _credentialStatus.value = CredentialStatus.Degraded
+                CredentialLog.warn(
+                    TAG,
+                    "Refreshed Gemini credentials kept in memory after persistence failure; retry pending",
+                    e,
+                )
+                return
+            }
             if (critical) {
                 throw CredentialWriteException("Failed to persist Gemini credentials", e)
             }
             CredentialLog.warn(TAG, "Failed to persist non-critical Gemini credential state", e)
             return
         }
-        state = newState
-        _accounts.value = newState.accounts
+        commitState(newState)
+        pendingPersistence = false
         _credentialStatus.value = CredentialStatus.Ready
     }
 

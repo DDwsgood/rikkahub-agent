@@ -1402,6 +1402,14 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="codex_sign_in_required">利用可能なアカウントを1つ以上サインインしてください。</string>
   <string name="codex_accounts_count">アカウント（%1$d）</string>
   <string name="codex_check_status">状態を確認</string>
+  <string name="provider_credentials_loading">保存されたアカウントを読み込み中...</string>
+  <string name="provider_credentials_unreadable">保存されたアカウントを読み込めませんでした（%1$s）。元の暗号化済み認証情報ファイルは保持または隔離されています。サインインし直して置き換えてください。</string>
+  <string name="provider_credentials_failure_corrupt">認証情報ファイルが破損しています</string>
+  <string name="provider_credentials_failure_key_unavailable">認証情報の鍵を利用できません</string>
+  <string name="provider_credentials_failure_io">認証情報ファイルの読み込み中に I/O エラーが発生しました</string>
+  <string name="provider_credentials_failure_unsupported_format">この認証情報ファイルは未対応のフォーマットバージョンです</string>
+  <string name="provider_credentials_save_pending">最新のアカウント変更はまだ保存されていません。変更はメモリ内に保持され、自動的に再試行されます。保存が完了する前にアプリを再起動すると、再度サインインが必要になる場合があります。</string>
+  <string name="provider_credential_update_failed">アカウントの変更を保存できませんでした。もう一度お試しください。</string>
   <string name="codex_no_accounts">Codex アカウントにサインインしていません。</string>
   <string name="codex_oauth_success">OpenAI OAuth サインインが完了しました</string>
   <string name="codex_refresh_failed">アカウントの更新に失敗しました</string>

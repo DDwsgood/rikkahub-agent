@@ -70,6 +70,30 @@ fun GrokProviderConfigure(
     val context = LocalContext.current
     val canEnable = accounts.any { it.enabled && it.tokenStatus != GrokTokenStatus.INVALID }
 
+    LaunchedEffect(repository) {
+        try {
+            repository.ensureLoaded()
+        } catch (e: CancellationException) {
+            throw e
+        }
+    }
+
+    fun launchCredentialAction(action: suspend () -> Unit) {
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GrokProviderConfigure", "Credential action failed", e)
+                toaster.show(
+                    context.getString(R.string.provider_credential_update_failed),
+                    type = ToastType.Error,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(oauthStatus) {
         when (val status = oauthStatus) {
             is GrokOAuthStatus.Success -> {
@@ -202,7 +226,9 @@ fun GrokProviderConfigure(
                 style = MaterialTheme.typography.titleMedium,
             )
             OutlinedButton(
-                onClick = { scope.launch { repository.refreshAll() } },
+                onClick = {
+                    launchCredentialAction { repository.refreshAll() }
+                },
                 enabled = accounts.isNotEmpty(),
             ) {
                 Text(stringResource(R.string.grok_check_status))
@@ -210,40 +236,19 @@ fun GrokProviderConfigure(
         }
 
         if (accounts.isEmpty()) {
-            val unreadable = credentialStatus as? CredentialStatus.Unreadable
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (unreadable != null) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    },
-                ),
-            ) {
-                Text(
-                    text = if (unreadable != null) {
-                        stringResource(
-                            R.string.provider_credentials_unreadable,
-                            unreadable.failure.name.lowercase(),
-                        )
-                    } else {
-                        stringResource(R.string.grok_no_accounts)
-                    },
-                    modifier = Modifier.padding(16.dp),
-                    color = if (unreadable != null) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
+            ProviderCredentialStatusCard(
+                status = credentialStatus,
+                noAccountsText = stringResource(R.string.grok_no_accounts),
+            )
         } else {
+            if (credentialStatus is CredentialStatus.Degraded) {
+                ProviderCredentialPersistencePendingCard()
+            }
             accounts.forEach { account ->
                 GrokAccountCard(
                     account = account,
                     onEnabledChange = { enabled ->
-                        scope.launch { repository.setEnabled(account.id, enabled) }
+                        launchCredentialAction { repository.setEnabled(account.id, enabled) }
                     },
                     onRefresh = {
                         scope.launch {
@@ -258,7 +263,7 @@ fun GrokProviderConfigure(
                     },
                     onReauthenticate = oauthManager::startLogin,
                     onDelete = {
-                        scope.launch {
+                        launchCredentialAction {
                             repository.delete(account.id)
                             if (repository.accounts.value.isEmpty()) {
                                 onMutate { latest -> if (latest.enabled) latest.copy(enabled = false) else latest }

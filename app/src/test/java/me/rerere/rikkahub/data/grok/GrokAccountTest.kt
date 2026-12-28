@@ -1,6 +1,13 @@
 package me.rerere.rikkahub.data.grok
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.data.credential.AccountStateStorage
 import me.rerere.rikkahub.data.credential.CredentialFailure
@@ -8,11 +15,16 @@ import me.rerere.rikkahub.data.credential.CredentialLoadResult
 import me.rerere.rikkahub.data.credential.CredentialStatus
 import me.rerere.rikkahub.data.credential.CredentialUnreadableException
 import me.rerere.rikkahub.data.credential.CredentialWriteException
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 
 class GrokAccountTest {
     private val json = Json { ignoreUnknownKeys = true }
@@ -80,6 +92,105 @@ class GrokAccountTest {
         assertEquals(1, storage.replaceCount)
         assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
         assertEquals(listOf("user-1"), repo.accounts.value.map { it.id })
+    }
+
+    @Test
+    fun `rotation failure keeps refreshed token in memory and retries saving on next acquire`() = runBlocking {
+        val storage = InMemoryGrokStorage(
+            GrokAccountState(
+                accounts = listOf(
+                    account("a").copy(
+                        accessToken = "old-access",
+                        refreshToken = "old-refresh",
+                        expiresAt = 0L,
+                    )
+                )
+            )
+        )
+        val calls = AtomicInteger(0)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+        val repo = GrokAccountRepository(storage, client, json)
+        storage.failWrites = true
+
+        val acquired = repo.acquireAccount()
+
+        assertEquals("new-access", acquired.accessToken)
+        assertEquals("new-refresh", acquired.refreshToken)
+        assertEquals(CredentialStatus.Degraded, repo.credentialStatus.value)
+        assertEquals("new-refresh", repo.accounts.value.single().refreshToken)
+        assertEquals(
+            "old-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+        assertEquals(1, calls.get())
+
+        storage.failWrites = false
+        val next = repo.acquireAccount()
+
+        assertEquals("new-access", next.accessToken)
+        assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+        assertEquals(
+            "new-refresh",
+            (storage.load() as CredentialLoadResult.Loaded).state.accounts.single().refreshToken,
+        )
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun `credential status stays Loading until initial async load completes`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val storage = object : AccountStateStorage<GrokAccountState> {
+            override suspend fun load(): CredentialLoadResult<GrokAccountState> {
+                started.complete(Unit)
+                release.await()
+                return CredentialLoadResult.Loaded(GrokAccountState(accounts = listOf(account("a"))))
+            }
+
+            override suspend fun save(state: GrokAccountState) = Unit
+            override suspend fun replaceAfterUnreadable(state: GrokAccountState) = Unit
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val repo = GrokAccountRepository(storage, OkHttpClient(), json, scope)
+            withTimeout(5_000) { started.await() }
+            assertEquals(CredentialStatus.Loading, repo.credentialStatus.value)
+            assertTrue(repo.accounts.value.isEmpty())
+            release.complete(Unit)
+            withTimeout(5_000) { repo.credentialStatus.first { it != CredentialStatus.Loading } }
+            assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+            assertEquals(listOf("a"), repo.accounts.value.map { it.id })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `ensureLoaded transitions a repository constructed without a scope`() = runBlocking {
+        val storage = InMemoryGrokStorage(
+            GrokAccountState(accounts = listOf(account("a")))
+        )
+        val repo = GrokAccountRepository(storage, OkHttpClient(), json)
+        assertEquals(CredentialStatus.Loading, repo.credentialStatus.value)
+
+        repo.ensureLoaded()
+
+        assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
+        assertEquals(listOf("a"), repo.accounts.value.map { it.id })
     }
 
     private class InMemoryGrokStorage(

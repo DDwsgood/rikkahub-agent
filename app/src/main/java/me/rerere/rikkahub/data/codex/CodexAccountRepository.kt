@@ -35,6 +35,7 @@ class CodexAccountRepository internal constructor(
     private val loadMutex = Mutex()
     @Volatile
     private var loaded = false
+    private var pendingPersistence = false
     private var state = CodexAccountState()
     private val _accounts = MutableStateFlow<List<CodexAccount>>(emptyList())
     val accounts: StateFlow<List<CodexAccount>> = _accounts.asStateFlow()
@@ -175,6 +176,7 @@ class CodexAccountRepository internal constructor(
     suspend fun acquireAccount(sessionId: String? = null): CodexAccount = mutex.withLock {
         ensureLoaded()
         ensureReadable()
+        retryPendingPersistenceLocked()
         if (state.accounts.isEmpty()) error("No Codex account is signed in")
         val stickyKey = sessionId?.trim()?.takeIf { it.isNotEmpty() }
         val attemptedIds = mutableSetOf<String>()
@@ -244,10 +246,10 @@ class CodexAccountRepository internal constructor(
     suspend fun setEnabled(accountId: String, enabled: Boolean) = mutex.withLock {
         ensureLoaded()
         ensureReadable()
+        replaceAccount(accountId) { it.copy(enabled = enabled) }
         if (!enabled) {
             sessionAccountAffinity.values.removeAll { it == accountId }
         }
-        replaceAccount(accountId) { it.copy(enabled = enabled) }
     }
 
     suspend fun markInvalid(accountId: String) = mutex.withLock {
@@ -259,13 +261,13 @@ class CodexAccountRepository internal constructor(
     suspend fun delete(accountId: String) = mutex.withLock {
         ensureLoaded()
         ensureReadable()
-        sessionAccountAffinity.values.removeAll { it == accountId }
         updateState(
             state.copy(
                 accounts = state.accounts.filterNot { it.id == accountId },
                 nextAccountIndex = 0,
             )
         )
+        sessionAccountAffinity.values.removeAll { it == accountId }
     }
 
     suspend fun refreshAccount(accountId: String): CodexAccount = mutex.withLock {
@@ -323,7 +325,7 @@ class CodexAccountRepository internal constructor(
                 ) * 1000,
             tokenStatus = CodexTokenStatus.AVAILABLE,
         )
-        replaceAccount(account.id) { updated }
+        replaceAccount(account.id, allowDegradedCommitOnWriteFailure = true) { updated }
         return updated
     }
 
@@ -360,13 +362,35 @@ class CodexAccountRepository internal constructor(
     }
 
     private suspend fun markInvalidLocked(accountId: String) {
-        sessionAccountAffinity.values.removeAll { it == accountId }
         replaceAccount(accountId) { it.copy(tokenStatus = CodexTokenStatus.INVALID) }
+        sessionAccountAffinity.values.removeAll { it == accountId }
+    }
+
+    private suspend fun retryPendingPersistenceLocked() {
+        if (!pendingPersistence) return
+        try {
+            store.save(state)
+            pendingPersistence = false
+            if (_credentialStatus.value !is CredentialStatus.Unreadable) {
+                _credentialStatus.value = CredentialStatus.Ready
+            }
+            CredentialLog.warn(TAG, "Persisted previously unsaved Codex credential state")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CredentialLog.warn(TAG, "Retry of pending Codex credential persistence failed", e)
+        }
+    }
+
+    private fun commitState(newState: CodexAccountState) {
+        state = newState
+        _accounts.value = newState.accounts
     }
 
     private suspend fun replaceAccount(
         accountId: String,
         critical: Boolean = true,
+        allowDegradedCommitOnWriteFailure: Boolean = false,
         transform: (CodexAccount) -> CodexAccount,
     ) {
         updateState(
@@ -376,6 +400,7 @@ class CodexAccountRepository internal constructor(
                 }
             ),
             critical = critical,
+            allowDegradedCommitOnWriteFailure = allowDegradedCommitOnWriteFailure,
         )
     }
 
@@ -383,12 +408,16 @@ class CodexAccountRepository internal constructor(
         newState: CodexAccountState,
         critical: Boolean = true,
         replaceUnreadable: Boolean = false,
+        allowDegradedCommitOnWriteFailure: Boolean = false,
     ) {
         val status = _credentialStatus.value
         if (status is CredentialStatus.Unreadable && !replaceUnreadable) {
             throw CredentialUnreadableException(status.failure, "Codex")
         }
-        if (newState == state && !replaceUnreadable) return
+        if (newState == state && !replaceUnreadable) {
+            retryPendingPersistenceLocked()
+            return
+        }
         try {
             if (replaceUnreadable) {
                 store.replaceAfterUnreadable(newState)
@@ -398,14 +427,27 @@ class CodexAccountRepository internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (allowDegradedCommitOnWriteFailure) {
+                // A rotated refresh token has already been consumed server-side. Keep the new
+                // token in memory, mark persistence as degraded and retry saving on later calls.
+                commitState(newState)
+                pendingPersistence = true
+                _credentialStatus.value = CredentialStatus.Degraded
+                CredentialLog.warn(
+                    TAG,
+                    "Refreshed Codex credentials kept in memory after persistence failure; retry pending",
+                    e,
+                )
+                return
+            }
             if (critical) {
                 throw CredentialWriteException("Failed to persist Codex credentials", e)
             }
             CredentialLog.warn(TAG, "Failed to persist non-critical Codex credential state", e)
             return
         }
-        state = newState
-        _accounts.value = newState.accounts
+        commitState(newState)
+        pendingPersistence = false
         _credentialStatus.value = CredentialStatus.Ready
     }
 

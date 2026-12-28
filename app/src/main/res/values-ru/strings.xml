@@ -1402,6 +1402,14 @@
   <string name="codex_sign_in_required">Сначала войдите хотя бы в один доступный аккаунт.</string>
   <string name="codex_accounts_count">Аккаунты (%1$d)</string>
   <string name="codex_check_status">Проверить статус</string>
+  <string name="provider_credentials_loading">Загрузка сохранённых аккаунтов...</string>
+  <string name="provider_credentials_unreadable">Не удалось прочитать сохранённые аккаунты (%1$s). Исходный зашифрованный файл учётных данных сохранён или изолирован; войдите снова, чтобы заменить его.</string>
+  <string name="provider_credentials_failure_corrupt">файл учётных данных повреждён</string>
+  <string name="provider_credentials_failure_key_unavailable">ключ учётных данных недоступен</string>
+  <string name="provider_credentials_failure_io">ошибка ввода-вывода при чтении файла учётных данных</string>
+  <string name="provider_credentials_failure_unsupported_format">неподдерживаемая версия формата файла учётных данных</string>
+  <string name="provider_credentials_save_pending">Последние изменения аккаунтов ещё не сохранены. Они остаются в памяти и будут сохранены повторно автоматически; если перезапустить приложение до успешного сохранения, может потребоваться повторный вход.</string>
+  <string name="provider_credential_update_failed">Не удалось сохранить изменения аккаунтов. Повторите попытку.</string>
   <string name="codex_no_accounts">Нет аккаунтов Codex с выполненным входом.</string>
   <string name="codex_oauth_success">Вход через OpenAI OAuth завершён</string>
   <string name="codex_refresh_failed">Не удалось обновить аккаунт</string>

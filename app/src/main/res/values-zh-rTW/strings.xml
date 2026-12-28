@@ -1406,6 +1406,14 @@
   <string name="codex_sign_in_required">請先登入至少一個可用帳號。</string>
   <string name="codex_accounts_count">帳號（%1$d）</string>
   <string name="codex_check_status">檢查狀態</string>
+  <string name="provider_credentials_loading">正在載入已儲存的帳號...</string>
+  <string name="provider_credentials_unreadable">無法讀取已儲存的帳號（%1$s）。原始加密憑證檔案已保留或隔離；請重新登入以取代它。</string>
+  <string name="provider_credentials_failure_corrupt">憑證檔案已損毀</string>
+  <string name="provider_credentials_failure_key_unavailable">憑證金鑰無法使用</string>
+  <string name="provider_credentials_failure_io">讀取憑證檔案時發生 I/O 錯誤</string>
+  <string name="provider_credentials_failure_unsupported_format">憑證檔案來自不受支援的格式版本</string>
+  <string name="provider_credentials_save_pending">最近的帳號變更尚未儲存。變更已保留在記憶體中並將自動重試；若在儲存成功前重新啟動應用程式，可能需要重新登入。</string>
+  <string name="provider_credential_update_failed">無法儲存帳號變更，請再試一次。</string>
   <string name="codex_no_accounts">尚未登入 Codex 帳號。</string>
   <string name="codex_oauth_success">OpenAI OAuth 登入完成</string>
   <string name="codex_refresh_failed">重新整理帳號失敗</string>

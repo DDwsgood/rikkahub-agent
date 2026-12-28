@@ -18,6 +18,7 @@ import java.util.UUID
 
 internal interface CredentialFileOps {
     fun exists(file: File): Boolean
+    fun listFiles(dir: File): List<File>
     fun readBytes(file: File): ByteArray
     fun writeAndSync(file: File, bytes: ByteArray)
     fun atomicReplace(source: File, target: File)
@@ -27,6 +28,8 @@ internal interface CredentialFileOps {
 
 internal open class RealCredentialFileOps : CredentialFileOps {
     override fun exists(file: File): Boolean = file.exists()
+
+    override fun listFiles(dir: File): List<File> = dir.listFiles()?.toList().orEmpty()
 
     override fun readBytes(file: File): ByteArray = file.readBytes()
 

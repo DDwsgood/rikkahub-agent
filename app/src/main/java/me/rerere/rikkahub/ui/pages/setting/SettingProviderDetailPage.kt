@@ -111,6 +111,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.codex.CodexAccountRepository
 import me.rerere.rikkahub.data.codex.CodexTokenStatus
+import me.rerere.rikkahub.data.credential.CredentialStatus
 import me.rerere.rikkahub.data.gemini.GeminiAccountRepository
 import me.rerere.rikkahub.data.gemini.GeminiTokenStatus
 import me.rerere.rikkahub.data.grok.GrokAccountRepository
@@ -639,9 +640,19 @@ private fun ModelList(
     val emptyCodexAccounts = remember { MutableStateFlow(emptyList<me.rerere.rikkahub.data.codex.CodexAccount>()) }
     val emptyGrokAccounts = remember { MutableStateFlow(emptyList<me.rerere.rikkahub.data.grok.GrokAccount>()) }
     val emptyGeminiAccounts = remember { MutableStateFlow(emptyList<me.rerere.rikkahub.data.gemini.GeminiAccount>()) }
+    val readyCredentialStatus = remember { MutableStateFlow<CredentialStatus>(CredentialStatus.Ready) }
     val codexAccounts by (codexRepo?.accounts ?: emptyCodexAccounts).collectAsStateWithLifecycle()
     val grokAccounts by (grokRepo?.accounts ?: emptyGrokAccounts).collectAsStateWithLifecycle()
     val geminiAccounts by (geminiRepo?.accounts ?: emptyGeminiAccounts).collectAsStateWithLifecycle()
+    val codexCredentialStatus by (codexRepo?.credentialStatus ?: readyCredentialStatus).collectAsStateWithLifecycle()
+    val grokCredentialStatus by (grokRepo?.credentialStatus ?: readyCredentialStatus).collectAsStateWithLifecycle()
+    val geminiCredentialStatus by (geminiRepo?.credentialStatus ?: readyCredentialStatus).collectAsStateWithLifecycle()
+    val oauthCredentialsLoading = when (providerSetting) {
+        is ProviderSetting.Codex -> codexRepo != null && codexCredentialStatus is CredentialStatus.Loading
+        is ProviderSetting.Grok -> grokRepo != null && grokCredentialStatus is CredentialStatus.Loading
+        is ProviderSetting.GeminiOAuth -> geminiRepo != null && geminiCredentialStatus is CredentialStatus.Loading
+        else -> false
+    }
     val oauthAccountKey = remember(providerSetting::class, codexAccounts, grokAccounts, geminiAccounts) {
         when (providerSetting) {
             is ProviderSetting.Codex -> codexAccounts
@@ -657,7 +668,15 @@ private fun ModelList(
         }
     }
     val cacheDir = LocalContext.current.cacheDir
-    val modelList by produceState<List<Model>>(emptyList(), connectionKey, oauthAccountKey) {
+    val modelList by produceState<List<Model>>(
+        emptyList(),
+        connectionKey,
+        oauthAccountKey,
+        oauthCredentialsLoading,
+    ) {
+        if (oauthAccountKey != null && oauthCredentialsLoading && oauthAccountKey.isEmpty()) {
+            return@produceState
+        }
         if (oauthAccountKey != null && oauthAccountKey.isEmpty()) {
             value = emptyList()
             return@produceState

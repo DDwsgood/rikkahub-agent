@@ -1546,7 +1546,14 @@
   <string name="codex_sign_in_required">Sign in with at least one available account first.</string>
   <string name="codex_accounts_count">Accounts (%1$d)</string>
   <string name="codex_check_status">Check status</string>
-  <string name="provider_credentials_unreadable">Saved accounts could not be read (%1$s). The encrypted credential file was preserved; sign in again to replace it.</string>
+  <string name="provider_credentials_loading">Loading saved accounts...</string>
+  <string name="provider_credentials_unreadable">Saved accounts could not be read (%1$s). The original encrypted credential file was preserved or quarantined; sign in again to replace it.</string>
+  <string name="provider_credentials_failure_corrupt">credential file is corrupt</string>
+  <string name="provider_credentials_failure_key_unavailable">credential key is unavailable</string>
+  <string name="provider_credentials_failure_io">I/O error reading the credential file</string>
+  <string name="provider_credentials_failure_unsupported_format">credential file uses an unsupported format version</string>
+  <string name="provider_credentials_save_pending">Recent account changes could not be saved yet. They are kept in memory and will be retried automatically; if the app restarts before saving succeeds, you may need to sign in again.</string>
+  <string name="provider_credential_update_failed">Could not save account changes. Please try again.</string>
   <string name="codex_no_accounts">No Codex accounts are signed in.</string>
   <string name="codex_oauth_success">OpenAI OAuth sign-in completed</string>
   <string name="codex_refresh_failed">Failed to refresh account</string>

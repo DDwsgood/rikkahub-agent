@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.credential
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -36,13 +37,17 @@ internal enum class CredentialFailure {
 
 internal enum class CredentialRecoverySource {
     BACKUP,
+    BACKUP_STAGING,
+    BACKUP_OLD,
     LEGACY_TMP,
     STAGING,
+    PRIMARY_OLD,
 }
 
 internal sealed interface CredentialStatus {
     data object Loading : CredentialStatus
     data object Ready : CredentialStatus
+    data object Degraded : CredentialStatus
     data class Unreadable(val failure: CredentialFailure) : CredentialStatus
 }
 
@@ -98,6 +103,12 @@ private data class CandidateFailure(
     val cause: Throwable?,
 )
 
+private data class RecoveryCandidate(
+    val file: File,
+    val source: CredentialRecoverySource,
+    val priority: Int,
+)
+
 internal class EncryptedCredentialStore<T>(
     baseFile: File,
     private val crypto: CredentialCrypto,
@@ -117,14 +128,27 @@ internal class EncryptedCredentialStore<T>(
     private val backupStagingFile = File(directory, "${primaryFile.name}.bak.new")
     private val legacyTmpFile = File(directory, "${primaryFile.name}.tmp")
     private val recoverFile = File(directory, "${primaryFile.name}.recover")
+    private val backupRepairFile = File(directory, "${primaryFile.name}.bak.repair")
     private val storeMutex: Mutex = lockFor(primaryFile)
 
     override suspend fun load(): CredentialLoadResult<T> = storeMutex.withLock {
         withContext(ioDispatcher) { loadLocked() }
     }
 
-    override suspend fun save(state: T) = storeMutex.withLock {
-        withContext(ioDispatcher) { saveLocked(state, quarantineUnreadablePrimary = true) }
+    override suspend fun save(state: T) {
+        var committed = false
+        try {
+            storeMutex.withLock {
+                withContext(NonCancellable + ioDispatcher) {
+                    saveLocked(state, quarantineUnreadablePrimary = true)
+                    committed = true
+                }
+            }
+        } catch (e: CancellationException) {
+            // Once the write has been committed to disk, report completion so the repository can
+            // commit the matching in-memory state. Cancellation is observed at the next suspension.
+            if (!committed) throw e
+        }
     }
 
     /**
@@ -132,37 +156,46 @@ internal class EncryptedCredentialStore<T>(
      * unreadable. The unreadable file is copied to a quarantine file before the atomic write, and
      * the previous valid backup is left untouched if the unreadable primary cannot be backed up.
      */
-    override suspend fun replaceAfterUnreadable(state: T) = storeMutex.withLock {
-        withContext(ioDispatcher) {
-            ensureDirectory()
-            val primary = primaryFile
-            if (fileOps.exists(primary)) {
-                val bytes = try {
-                    fileOps.readBytes(primary)
-                } catch (e: Exception) {
-                    throw CredentialWriteException(
-                        "Could not read unreadable credentials before replacing them",
-                        e,
-                    )
+    override suspend fun replaceAfterUnreadable(state: T) {
+        var committed = false
+        try {
+            storeMutex.withLock {
+                withContext(NonCancellable + ioDispatcher) {
+                    replaceAfterUnreadableLocked(state)
+                    committed = true
                 }
-                val quarantined = quarantinePrimary(primary, bytes)
-                    ?: throw CredentialWriteException(
-                        "Could not preserve unreadable credentials before replacing them",
-                    )
-                CredentialLog.warn(tag, "Preserved unreadable credentials at $quarantined before writing new state")
             }
-            saveLocked(state, quarantineUnreadablePrimary = false)
+        } catch (e: CancellationException) {
+            if (!committed) throw e
         }
+    }
+
+    private fun replaceAfterUnreadableLocked(state: T) {
+        ensureDirectory()
+        val primary = primaryFile
+        if (fileOps.exists(primary)) {
+            val bytes = try {
+                fileOps.readBytes(primary)
+            } catch (e: Exception) {
+                throw CredentialWriteException(
+                    "Could not read unreadable credentials before replacing them",
+                    e,
+                )
+            }
+            val quarantined = quarantinePrimary(primary, bytes)
+                ?: throw CredentialWriteException(
+                    "Could not preserve unreadable credentials before replacing them",
+                )
+            CredentialLog.warn(tag, "Preserved unreadable credentials at $quarantined before writing new state")
+        }
+        saveLocked(state, quarantineUnreadablePrimary = false)
     }
 
     private fun loadLocked(): CredentialLoadResult<T> {
         val primary = primaryFile
-        val backup = backupFile
-        val legacyTmp = legacyTmpFile
-        val staging = stagingFile
-        if (!fileOps.exists(primary) && !fileOps.exists(backup) &&
-            !fileOps.exists(legacyTmp) && !fileOps.exists(staging)
-        ) {
+        if (!hasAnyActiveFiles()) {
+            deleteQuietly(recoverFile)
+            deleteQuietly(backupRepairFile)
             return CredentialLoadResult.Absent
         }
 
@@ -170,10 +203,13 @@ internal class EncryptedCredentialStore<T>(
         val primaryExists = fileOps.exists(primary)
         if (primaryExists) {
             when (val candidate = readCandidate(primary)) {
-                is CandidateRead.Success -> return CredentialLoadResult.Loaded(
-                    state = candidate.state,
-                    legacyFormat = candidate.legacyFormat,
-                )
+                is CandidateRead.Success -> {
+                    cleanupAfterPrimaryValid()
+                    return CredentialLoadResult.Loaded(
+                        state = candidate.state,
+                        legacyFormat = candidate.legacyFormat,
+                    )
+                }
 
                 is CandidateRead.Failed -> {
                     lastFailure = CandidateFailure(candidate.failure, candidate.cause)
@@ -186,58 +222,69 @@ internal class EncryptedCredentialStore<T>(
             }
         }
 
-        // Preserve a corrupt/unreadable primary before any restoration overwrites its path.
-        // A missing key is not corruption of the ciphertext, so that path does not write anything
-        // on load; explicit sign-in quarantines it through replaceAfterUnreadable instead.
-        val quarantinedPath = if (
-            primaryExists && lastFailure?.failure != CredentialFailure.KEY_UNAVAILABLE
-        ) {
-            quarantinePrimary(primary)
-        } else {
-            null
+        var quarantinedPath: String? = null
+        if (primaryExists) {
+            val failure = requireNotNull(lastFailure)
+            // Only ciphertext corruption may be automatically recovered. Transient I/O or keystore
+            // failures and newer/unsupported formats must leave the primary untouched and must not
+            // fall back to an older backup (which could roll back valid state).
+            if (failure.failure != CredentialFailure.CORRUPT) {
+                return CredentialLoadResult.Unreadable(
+                    failure = failure.failure,
+                    cause = failure.cause,
+                    quarantinedPath = null,
+                )
+            }
+            quarantinedPath = quarantinePrimary(primary)
+            if (quarantinedPath == null) {
+                CredentialLog.warn(
+                    tag,
+                    "Unreadable primary could not be quarantined; refusing to restore over it",
+                )
+                return CredentialLoadResult.Unreadable(
+                    failure = CredentialFailure.CORRUPT,
+                    cause = failure.cause,
+                    quarantinedPath = null,
+                )
+            }
         }
 
-        var recovered: CredentialLoadResult.Loaded<T>? = null
-        fun tryCandidate(candidateFile: File, source: CredentialRecoverySource) {
-            if (recovered != null || !fileOps.exists(candidateFile)) return
-            when (val candidate = readCandidate(candidateFile)) {
+        for (candidate in recoveryCandidates()) {
+            when (val read = readCandidate(candidate.file)) {
                 is CandidateRead.Success -> {
-                    val canRestore = !primaryExists || quarantinedPath != null
-                    val restored = if (canRestore) {
-                        restorePrimary(candidate.rawBytes)
-                    } else {
-                        CredentialLog.warn(
-                            tag,
-                            "Skipping primary restore from $source because the unreadable primary could not be quarantined",
+                    val restoreError = restorePrimary(read.rawBytes)
+                    if (restoreError != null) {
+                        return CredentialLoadResult.Unreadable(
+                            failure = lastFailure?.failure ?: CredentialFailure.IO,
+                            cause = restoreError,
+                            quarantinedPath = quarantinedPath,
                         )
-                        false
                     }
-                    val suffix = buildString {
-                        if (quarantinedPath != null) append(", quarantined at $quarantinedPath")
-                        if (!restored) append(", primary left untouched")
+                    cleanupAfterPrimaryValid()
+                    val suffix = if (quarantinedPath != null) {
+                        ", quarantined at $quarantinedPath"
+                    } else {
+                        ""
                     }
-                    CredentialLog.warn(tag, "Recovered credentials from $source$suffix")
-                    recovered = CredentialLoadResult.Loaded(
-                        state = candidate.state,
-                        recoveredFrom = source,
-                        legacyFormat = candidate.legacyFormat,
+                    CredentialLog.warn(
+                        tag,
+                        "Recovered credentials from ${candidate.source}$suffix",
+                    )
+                    return CredentialLoadResult.Loaded(
+                        state = read.state,
+                        recoveredFrom = candidate.source,
+                        legacyFormat = read.legacyFormat,
                         quarantinedPath = quarantinedPath,
                     )
                 }
 
                 is CandidateRead.Failed -> {
                     if (lastFailure == null) {
-                        lastFailure = CandidateFailure(candidate.failure, candidate.cause)
+                        lastFailure = CandidateFailure(read.failure, read.cause)
                     }
                 }
             }
         }
-
-        tryCandidate(backup, CredentialRecoverySource.BACKUP)
-        // Old versions wrote a fixed `.tmp`; new versions only use `.new` for staging.
-        tryCandidate(legacyTmp, CredentialRecoverySource.LEGACY_TMP)
-        tryCandidate(staging, CredentialRecoverySource.STAGING)
-        recovered?.let { return it }
 
         val failure = lastFailure ?: CandidateFailure(CredentialFailure.IO, null)
         CredentialLog.warn(
@@ -250,6 +297,60 @@ internal class EncryptedCredentialStore<T>(
             cause = failure.cause,
             quarantinedPath = quarantinedPath,
         )
+    }
+
+    private fun hasAnyActiveFiles(): Boolean {
+        if (fileOps.exists(primaryFile) || fileOps.exists(backupFile) ||
+            fileOps.exists(stagingFile) || fileOps.exists(backupStagingFile) ||
+            fileOps.exists(legacyTmpFile)
+        ) {
+            return true
+        }
+        return primaryOldFiles().isNotEmpty() || backupOldFiles().isNotEmpty()
+    }
+
+    private fun recoveryCandidates(): List<RecoveryCandidate> {
+        val result = ArrayList<RecoveryCandidate>()
+        fun add(file: File, source: CredentialRecoverySource, priority: Int) {
+            if (fileOps.exists(file)) result += RecoveryCandidate(file, source, priority)
+        }
+        add(stagingFile, CredentialRecoverySource.STAGING, 0)
+        add(backupStagingFile, CredentialRecoverySource.BACKUP_STAGING, 1)
+        add(backupFile, CredentialRecoverySource.BACKUP, 2)
+        add(legacyTmpFile, CredentialRecoverySource.LEGACY_TMP, 3)
+        primaryOldFiles().forEach {
+            result += RecoveryCandidate(it, CredentialRecoverySource.PRIMARY_OLD, 4)
+        }
+        backupOldFiles().forEach {
+            result += RecoveryCandidate(it, CredentialRecoverySource.BACKUP_OLD, 5)
+        }
+        // An interrupted save's `.new` staging file is the newest uncommitted state and must win
+        // over the rotated backup, even though the backup may have been written a moment later.
+        // All other candidates are ordered by modification time, with deterministic tie-breaking
+        // that prefers committed backups over stale legacy temp files.
+        return result.sortedWith(
+            compareBy<RecoveryCandidate> {
+                if (it.source == CredentialRecoverySource.STAGING) 0 else 1
+            }
+                .thenByDescending { it.file.lastModified() }
+                .thenBy { it.priority }
+                .thenBy { it.file.name }
+        )
+    }
+
+    private fun primaryOldFiles(): List<File> {
+        val prefix = "${primaryFile.name}.old-"
+        return fileOps.listFiles(directory).filter { it.name.startsWith(prefix) }
+    }
+
+    private fun backupOldFiles(): List<File> {
+        val prefix = "${backupFile.name}.old-"
+        return fileOps.listFiles(directory).filter { it.name.startsWith(prefix) }
+    }
+
+    private fun quarantineFiles(): List<File> {
+        val prefix = "${primaryFile.name}.corrupt-"
+        return fileOps.listFiles(directory).filter { it.name.startsWith(prefix) }
     }
 
     private fun readCandidate(file: File): CandidateRead<T> {
@@ -325,18 +426,22 @@ internal class EncryptedCredentialStore<T>(
                     fileOps.syncDirectory(directory)
                 } else if (quarantineUnreadablePrimary) {
                     val quarantined = quarantinePrimary(primary, primaryBytes)
-                    if (quarantined != null) {
-                        CredentialLog.warn(
-                            tag,
-                            "Primary credentials were unreadable during save; quarantined at $quarantined",
+                        ?: throw CredentialWriteException(
+                            "Could not preserve unreadable credentials before replacing them",
                         )
-                    }
+                    CredentialLog.warn(
+                        tag,
+                        "Primary credentials were unreadable during save; quarantined at $quarantined",
+                    )
                 }
             }
 
             // 3) Atomically replace the primary and make the rename durable.
             fileOps.atomicReplace(staging, primary)
             fileOps.syncDirectory(directory)
+            // Post-commit cleanup is best-effort: the new state is already durable, so cleanup
+            // failures must never turn a committed save into a reported failure.
+            runCatching { cleanupAfterPrimaryValid() }
         } catch (e: CancellationException) {
             cleanupStaging(staging, backupStaging)
             throw e
@@ -347,6 +452,72 @@ internal class EncryptedCredentialStore<T>(
             cleanupStaging(staging, backupStaging)
             throw CredentialWriteException("Failed to persist credentials", e)
         }
+    }
+
+    private fun cleanupAfterPrimaryValid() {
+        normalizeBackup()
+        deleteQuietly(stagingFile)
+        deleteQuietly(legacyTmpFile)
+        deleteQuietly(recoverFile)
+        deleteQuietly(backupRepairFile)
+        primaryOldFiles().forEach { deleteQuietly(it) }
+        pruneQuarantines()
+    }
+
+    /**
+     * Ensures `.bak` is the best available valid backup before stale backup artifacts are deleted.
+     * If a fallback backup replacement crashed after moving `.bak` aside, promote the newest valid
+     * `.bak.new`/`.bak.old-*` copy back to `.bak` instead of deleting the only good backup.
+     */
+    private fun normalizeBackup() {
+        if (fileOps.exists(backupFile) && readCandidate(backupFile) is CandidateRead.Success) {
+            deleteBackupVariants()
+            return
+        }
+        val variants = buildList {
+            if (fileOps.exists(backupStagingFile)) {
+                add(RecoveryCandidate(backupStagingFile, CredentialRecoverySource.BACKUP_STAGING, 0))
+            }
+            backupOldFiles().forEach {
+                add(RecoveryCandidate(it, CredentialRecoverySource.BACKUP_OLD, 1))
+            }
+        }.sortedWith(
+            compareByDescending<RecoveryCandidate> { it.file.lastModified() }
+                .thenBy { it.priority }
+                .thenBy { it.file.name }
+        )
+        for (candidate in variants) {
+            val read = readCandidate(candidate.file)
+            if (read !is CandidateRead.Success) continue
+            val repaired = try {
+                fileOps.writeAndSync(backupRepairFile, read.rawBytes)
+                fileOps.atomicReplace(backupRepairFile, backupFile)
+                fileOps.syncDirectory(directory)
+                true
+            } catch (e: Exception) {
+                runCatching { fileOps.delete(backupRepairFile) }
+                CredentialLog.warn(
+                    tag,
+                    "Could not repair backup credential file from ${candidate.file.name}",
+                    e,
+                )
+                false
+            }
+            if (repaired) {
+                CredentialLog.warn(
+                    tag,
+                    "Repaired backup credential file from ${candidate.file.name}",
+                )
+                deleteBackupVariants()
+            }
+            return
+        }
+        deleteBackupVariants()
+    }
+
+    private fun deleteBackupVariants() {
+        deleteQuietly(backupStagingFile)
+        backupOldFiles().forEach { deleteQuietly(it) }
     }
 
     private fun ensureDirectory() {
@@ -360,12 +531,27 @@ internal class EncryptedCredentialStore<T>(
         runCatching { fileOps.delete(backupStaging) }
     }
 
+    private fun deleteQuietly(file: File) {
+        runCatching { fileOps.delete(file) }
+    }
+
     private fun quarantinePrimary(source: File, knownBytes: ByteArray? = null): String? {
         val bytes = try {
             knownBytes ?: fileOps.readBytes(source)
         } catch (e: Exception) {
             CredentialLog.warn(tag, "Could not read unreadable credential file for quarantine", e)
             return null
+        }
+        // Reuse an identical quarantine copy so repeated loads of the same unreadable file do not
+        // accumulate duplicate copies.
+        val existing = quarantineFiles().firstOrNull { file ->
+            runCatching {
+                fileOps.readBytes(file).contentEquals(bytes)
+            }.getOrDefault(false)
+        }
+        if (existing != null) {
+            pruneQuarantines(protected = existing)
+            return existing.path
         }
         val dest = File(
             directory,
@@ -374,6 +560,7 @@ internal class EncryptedCredentialStore<T>(
         return try {
             fileOps.writeAndSync(dest, bytes)
             fileOps.syncDirectory(directory)
+            pruneQuarantines(protected = dest)
             dest.path
         } catch (e: Exception) {
             runCatching { fileOps.delete(dest) }
@@ -382,21 +569,38 @@ internal class EncryptedCredentialStore<T>(
         }
     }
 
-    private fun restorePrimary(bytes: ByteArray): Boolean {
+    private fun pruneQuarantines(protected: File? = null) {
+        val files = quarantineFiles().sortedWith(
+            compareByDescending<File> { it.lastModified() }.thenByDescending { it.name }
+        )
+        if (files.size <= MAX_QUARANTINE_FILES) return
+        val keep = LinkedHashSet<String>()
+        protected?.let { keep += it.absolutePath }
+        for (file in files) {
+            if (keep.size >= MAX_QUARANTINE_FILES) break
+            keep += file.absolutePath
+        }
+        for (file in files) {
+            if (file.absolutePath !in keep) deleteQuietly(file)
+        }
+    }
+
+    private fun restorePrimary(bytes: ByteArray): Throwable? {
         val recover = recoverFile
         return try {
             fileOps.writeAndSync(recover, bytes)
             fileOps.atomicReplace(recover, primaryFile)
             fileOps.syncDirectory(directory)
-            true
+            null
         } catch (e: Exception) {
             runCatching { fileOps.delete(recover) }
             CredentialLog.warn(tag, "Could not restore credential primary file", e)
-            false
+            e
         }
     }
 
     private companion object {
+        const val MAX_QUARANTINE_FILES = 3
         val storeLocks = ConcurrentHashMap<String, Mutex>()
 
         fun lockFor(file: File): Mutex {

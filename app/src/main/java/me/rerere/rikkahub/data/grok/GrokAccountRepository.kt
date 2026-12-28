@@ -36,6 +36,7 @@ class GrokAccountRepository internal constructor(
     private val loadMutex = Mutex()
     @Volatile
     private var loaded = false
+    private var pendingPersistence = false
     private var state = GrokAccountState()
     private val _accounts = MutableStateFlow<List<GrokAccount>>(emptyList())
     val accounts: StateFlow<List<GrokAccount>> = _accounts.asStateFlow()
@@ -167,6 +168,7 @@ class GrokAccountRepository internal constructor(
     suspend fun acquireAccount(): GrokAccount = mutex.withLock {
         ensureLoaded()
         ensureReadable()
+        retryPendingPersistenceLocked()
         if (state.accounts.isEmpty()) error("No Grok account is signed in")
         repeat(state.accounts.size) {
             val index = selectGrokAccountIndex(
@@ -273,7 +275,7 @@ class GrokAccountRepository internal constructor(
                 ) * 1000,
             tokenStatus = GrokTokenStatus.AVAILABLE,
         )
-        replaceAccount(account.id) { updated }
+        replaceAccount(account.id, allowDegradedCommitOnWriteFailure = true) { updated }
         return updated
     }
 
@@ -319,9 +321,31 @@ class GrokAccountRepository internal constructor(
             .addHeader("Accept", "application/json")
     }
 
+    private suspend fun retryPendingPersistenceLocked() {
+        if (!pendingPersistence) return
+        try {
+            store.save(state)
+            pendingPersistence = false
+            if (_credentialStatus.value !is CredentialStatus.Unreadable) {
+                _credentialStatus.value = CredentialStatus.Ready
+            }
+            CredentialLog.warn(TAG, "Persisted previously unsaved Grok credential state")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CredentialLog.warn(TAG, "Retry of pending Grok credential persistence failed", e)
+        }
+    }
+
+    private fun commitState(newState: GrokAccountState) {
+        state = newState
+        _accounts.value = newState.accounts
+    }
+
     private suspend fun replaceAccount(
         accountId: String,
         critical: Boolean = true,
+        allowDegradedCommitOnWriteFailure: Boolean = false,
         transform: (GrokAccount) -> GrokAccount,
     ) {
         updateState(
@@ -331,6 +355,7 @@ class GrokAccountRepository internal constructor(
                 }
             ),
             critical = critical,
+            allowDegradedCommitOnWriteFailure = allowDegradedCommitOnWriteFailure,
         )
     }
 
@@ -338,12 +363,16 @@ class GrokAccountRepository internal constructor(
         newState: GrokAccountState,
         critical: Boolean = true,
         replaceUnreadable: Boolean = false,
+        allowDegradedCommitOnWriteFailure: Boolean = false,
     ) {
         val status = _credentialStatus.value
         if (status is CredentialStatus.Unreadable && !replaceUnreadable) {
             throw CredentialUnreadableException(status.failure, "Grok")
         }
-        if (newState == state && !replaceUnreadable) return
+        if (newState == state && !replaceUnreadable) {
+            retryPendingPersistenceLocked()
+            return
+        }
         try {
             if (replaceUnreadable) {
                 store.replaceAfterUnreadable(newState)
@@ -353,14 +382,27 @@ class GrokAccountRepository internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (allowDegradedCommitOnWriteFailure) {
+                // A rotated refresh token has already been consumed server-side. Keep the new
+                // token in memory, mark persistence as degraded and retry saving on later calls.
+                commitState(newState)
+                pendingPersistence = true
+                _credentialStatus.value = CredentialStatus.Degraded
+                CredentialLog.warn(
+                    TAG,
+                    "Refreshed Grok credentials kept in memory after persistence failure; retry pending",
+                    e,
+                )
+                return
+            }
             if (critical) {
                 throw CredentialWriteException("Failed to persist Grok credentials", e)
             }
             CredentialLog.warn(TAG, "Failed to persist non-critical Grok credential state", e)
             return
         }
-        state = newState
-        _accounts.value = newState.accounts
+        commitState(newState)
+        pendingPersistence = false
         _credentialStatus.value = CredentialStatus.Ready
     }
 

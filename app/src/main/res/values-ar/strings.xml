@@ -1785,6 +1785,14 @@
   <string name="codex_sign_in_required">سجل الدخول بحساب واحد متاح على الأقل أولًا.</string>
   <string name="codex_accounts_count">الحسابات (%1$d)</string>
   <string name="codex_check_status">التحقق من الحالة</string>
+  <string name="provider_credentials_loading">جارٍ تحميل الحسابات المحفوظة...</string>
+  <string name="provider_credentials_unreadable">تعذّرت قراءة الحسابات المحفوظة (%1$s). تم الاحتفاظ بملف بيانات الاعتماد المشفّر الأصلي أو عزله؛ سجّل الدخول مرة أخرى لاستبداله.</string>
+  <string name="provider_credentials_failure_corrupt">ملف بيانات الاعتماد تالف</string>
+  <string name="provider_credentials_failure_key_unavailable">مفتاح بيانات الاعتماد غير متاح</string>
+  <string name="provider_credentials_failure_io">حدث خطأ في الإدخال/الإخراج أثناء قراءة ملف بيانات الاعتماد</string>
+  <string name="provider_credentials_failure_unsupported_format">إصدار تنسيق ملف بيانات الاعتماد غير مدعوم</string>
+  <string name="provider_credentials_save_pending">لم يتم حفظ آخر تغييرات الحساب بعد. تم الاحتفاظ بها في الذاكرة وستتم إعادة المحاولة تلقائيًا؛ إذا أعدت تشغيل التطبيق قبل نجاح الحفظ فقد تحتاج إلى تسجيل الدخول مرة أخرى.</string>
+  <string name="provider_credential_update_failed">تعذّر حفظ تغييرات الحساب. يُرجى المحاولة مرة أخرى.</string>
   <string name="codex_no_accounts">لم يتم تسجيل الدخول بأي حسابات Codex.</string>
   <string name="codex_oauth_success">اكتمل تسجيل الدخول عبر OpenAI OAuth</string>
   <string name="codex_refresh_failed">فشل تحديث الحساب</string>

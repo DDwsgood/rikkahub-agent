@@ -341,6 +341,13 @@ class TaskShellContextAndArtifactEnhancementsTest {
             assertTrue(devRepair.repaired.contains("dev"))
             assertTrue(File(layout.devDir, "null").isFile)
 
+            // Guest chmod 000 on a bind root/permissions is repaired back to safe task-private modes.
+            Files.setPosixFilePermissions(layout.varDir.toPath(), PosixFilePermissions.fromString("---------"))
+            val chmodRepair = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(chmodRepair.repaired.contains("var"))
+            assertTrue(layout.varDir.isDirectory)
+            assertTrue(Files.isWritable(layout.varDir.toPath()))
+
             // A symlinked overlay source is unlinked/rebuilt; its target is never followed or
             // populated with task-private markers.
             val outside = File(tmpRoot, "outside-home").apply { mkdirs() }
@@ -371,6 +378,10 @@ class TaskShellContextAndArtifactEnhancementsTest {
             Files.setPosixFilePermissions(
                 outsideTarget.toPath(),
                 PosixFilePermissions.fromString("rwxr-xr-x"),
+            )
+            Files.setPosixFilePermissions(
+                cleanupLayout.denyDir.toPath(),
+                PosixFilePermissions.fromString("rwx------"),
             )
             cleanupLayout.denyDir.deleteRecursively()
             Files.createSymbolicLink(cleanupLayout.denyDir.toPath(), outsideTarget.toPath())

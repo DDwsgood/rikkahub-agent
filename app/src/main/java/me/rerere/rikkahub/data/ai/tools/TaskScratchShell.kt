@@ -7,6 +7,8 @@ import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
@@ -147,6 +149,9 @@ internal data class ScratchDirLayout(
             if (!isTopTreeValid(top, rels)) {
                 val topPath = baseDir.toPath().resolve(top)
                 val existed = Files.exists(topPath, LinkOption.NOFOLLOW_LINKS)
+                // Guest root may have chmodded the bind root (or nested dirs) to 000; make
+                // verified real directories writable via pinned FD traversal first, never symlinks.
+                makeTreeRemovableNoFollow(top)
                 val deleted = WorkspaceSafeFiles.deleteChildInRootNoFollow(
                     root = baseDir,
                     relPath = top,
@@ -178,14 +183,62 @@ internal data class ScratchDirLayout(
             )
         }.getOrNull()
         if (baseAttrs != null && baseAttrs.isDirectory && !baseAttrs.isSymbolicLink) {
-            val denyAttrs = runCatching {
-                WorkspaceSafeFiles.statEntryNoFollow(baseDir, "deny")
-            }.getOrNull()
-            if (denyAttrs != null && denyAttrs.isDirectory && !denyAttrs.isSymbolicLink) {
-                runCatching { chmodDirNoFollow("deny", "rwx------") }
+            // Only chmod verified real directories via pinned FD-relative traversal; symlinks
+            // (e.g. denyDir replaced by guest) are skipped and unlinked without following.
+            for ((top, _) in TOP_LEVEL_DIR_SPECS) {
+                makeTreeRemovableNoFollow(top)
             }
         }
         WorkspaceSafeFiles.deleteRecursivelyNoFollow(baseDir)
+    }
+
+    private fun makeTreeRemovableNoFollow(relPath: String) {
+        val segments = relPath.split('/')
+        if (segments.isEmpty()) return
+        val parentSegments = segments.dropLast(1)
+        val leaf = segments.last()
+        try {
+            WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
+                val leafName = dirPath.fileSystem.getPath(leaf)
+                val attrs = runCatching {
+                    sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                        .readAttributes()
+                }.getOrNull() ?: return@withPinnedDir
+                if (attrs.isSymbolicLink || !attrs.isDirectory) return@withPinnedDir
+                runCatching {
+                    sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                        .setPermissions(PosixFilePermissions.fromString("rwx------"))
+                }
+                runCatching {
+                    sds.newDirectoryStream(leafName, LinkOption.NOFOLLOW_LINKS).use { child ->
+                        makeEntriesRemovableNoFollow(child)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Missing/unopenable entries are handled by the subsequent no-follow deletion or fail closed.
+        }
+    }
+
+    private fun makeEntriesRemovableNoFollow(sds: SecureDirectoryStream<Path>) {
+        val names = mutableListOf<Path>()
+        runCatching { for (entry in sds) names.add(entry.fileName) }
+        for (name in names) {
+            val attrs = runCatching {
+                sds.getFileAttributeView(name, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    .readAttributes()
+            }.getOrNull() ?: continue
+            if (attrs.isSymbolicLink || !attrs.isDirectory) continue
+            runCatching {
+                sds.getFileAttributeView(name, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    .setPermissions(PosixFilePermissions.fromString("rwx------"))
+            }
+            runCatching {
+                sds.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS).use { child ->
+                    makeEntriesRemovableNoFollow(child)
+                }
+            }
+        }
     }
 
     private fun ensureBaseDirStrict() {

@@ -147,6 +147,25 @@ internal fun retryAfterMsFromFailure(failure: Throwable): Long? =
         .firstOrNull()
 
 /**
+ * Remaining server-mandated Retry-After delay after time already spent waiting (rollback,
+ * network-recovery wait). [HttpException.retryAfterMs] is relative to when the failed response
+ * was observed, so a retry must not restart the full delay after waiting. A backwards clock
+ * (negative elapsed) clamps to the full delay so we never wait longer than requested, and an
+ * overflowing monotonic subtraction saturates to zero because the delay has long elapsed.
+ */
+internal fun remainingRetryAfterMs(
+    retryAfterMs: Long,
+    failureObservedMonotonicMs: Long,
+    nowMonotonicMs: Long,
+): Long {
+    if (retryAfterMs <= 0L) return 0L
+    if (nowMonotonicMs <= failureObservedMonotonicMs) return retryAfterMs
+    val elapsedMs = nowMonotonicMs - failureObservedMonotonicMs
+    if (elapsedMs < 0L) return 0L
+    return (retryAfterMs - elapsedMs).coerceAtLeast(0L)
+}
+
+/**
  * A clean stream close only signals a transport failure worth retrying when NOTHING was ever
  * received. If at least one chunk arrived but none of them yielded parseable parts (e.g. every
  * part shape was unrecognized), that is a permanent condition - retrying the whole generation
@@ -503,6 +522,10 @@ internal suspend fun runTaskRetryableModelStep(
                 RetryWindowBudget.Expired -> null
             }
         } catch (attemptError: Throwable) {
+            // Retry-After is relative to when the failed response was observed, not to when the
+            // retry loop reaches its scheduling point. Record monotonic observation time before
+            // rollback or onBeforeRetry waits so that elapsed time is deducted from Retry-After.
+            val failureObservedAtMs = monotonicClockMs()
             currentCoroutineContext().ensureActive()
             val failure = if (attemptError is TimeoutCancellationException) {
                 IOException("Model request timed out", attemptError)
@@ -521,7 +544,7 @@ internal suspend fun runTaskRetryableModelStep(
                 throw failure
             }
             lastFailure = failure
-            val anchor = firstFailureMonotonicMs ?: monotonicClockMs().also { firstFailureMonotonicMs = it }
+            val anchor = firstFailureMonotonicMs ?: failureObservedAtMs.also { firstFailureMonotonicMs = it }
             val rollbackIds = currentAttemptMessages().map { it.id }
                 .filterTo(LinkedHashSet()) { it !in stepBaselineIds }
             // Steers are already in the transcript. Drain them at the next attempt so
@@ -531,27 +554,40 @@ internal suspend fun runTaskRetryableModelStep(
             val deadlineMs = anchor + retryWindowMs
             fun remainingBudgetMs(): Long = deadlineMs - monotonicClockMs()
 
-            var remainingWindowMs = remainingBudgetMs()
-            if (remainingWindowMs <= 0L) throw failure
             val serverRetryAfterMs = retryAfterMsFromFailure(failure)
+            val initialNowMs = monotonicClockMs()
+            val initialRemainingWindowMs = deadlineMs - initialNowMs
+            if (initialRemainingWindowMs <= 0L) throw failure
+            val initialRetryAfterRemainingMs = serverRetryAfterMs?.let {
+                remainingRetryAfterMs(it, failureObservedAtMs, initialNowMs)
+            }
             // Cannot honor the server's Retry-After delay inside the bounded retry window;
             // surface the original failure instead of violating it or sleeping past the budget.
-            if (serverRetryAfterMs != null && serverRetryAfterMs >= remainingWindowMs) throw failure
-            onBeforeRetry(remainingWindowMs)
+            if (initialRetryAfterRemainingMs != null &&
+                initialRetryAfterRemainingMs >= initialRemainingWindowMs
+            ) {
+                throw failure
+            }
+            onBeforeRetry(initialRemainingWindowMs)
             currentCoroutineContext().ensureActive()
-            // onBeforeRetry can wait for network recovery (up to 15s). Recompute the remaining
-            // budget and re-check Retry-After against it before scheduling any sleep.
-            remainingWindowMs = remainingBudgetMs()
+            // onBeforeRetry can wait for network recovery (up to 15s) and onRollback may have
+            // waited too. Use a single clock snapshot to recompute both the window budget and
+            // the Retry-After remainder after deducting everything already waited.
+            val nowMs = monotonicClockMs()
+            val remainingWindowMs = deadlineMs - nowMs
             if (remainingWindowMs <= 0L) throw failure
-            if (serverRetryAfterMs != null && serverRetryAfterMs >= remainingWindowMs) throw failure
+            val retryAfterRemainingMs = serverRetryAfterMs?.let {
+                remainingRetryAfterMs(it, failureObservedAtMs, nowMs)
+            }
+            if (retryAfterRemainingMs != null && retryAfterRemainingMs >= remainingWindowMs) throw failure
             val baseRetryDelayMs = computeTaskRetryDelayMs(
                 anchor,
-                monotonicClockMs(),
+                nowMs,
                 taskRetryAttempt,
                 maxRetries = maxRetries,
                 windowMs = retryWindowMs,
             ) ?: throw failure
-            val retryDelayMs = maxOf(baseRetryDelayMs, serverRetryAfterMs ?: 0L)
+            val retryDelayMs = maxOf(baseRetryDelayMs, retryAfterRemainingMs ?: 0L)
             // The sleep must leave time for the next attempt inside the window. If it cannot,
             // propagate the original failure rather than sleeping past the budget and later
             // replacing it with a generic "retry window exhausted" error.

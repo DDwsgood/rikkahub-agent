@@ -60,9 +60,11 @@ class TranslationHandler(
  * - [INCREMENTAL]: each chunk is a new fragment, concatenated losslessly.
  * - [SNAPSHOT]: each chunk is the complete translation so far and replaces the previous text.
  * - [AUTO]: incremental by default, but a gateway may ignore incremental streaming and send
- *   cumulative snapshots. Cumulative mode is only switched on after repeated prefix-chain
- *   evidence, so an ordinary delta chunk that merely shares a prefix with the previous text
- *   (for example "的" followed by "的确") is never dropped.
+ *   cumulative snapshots. The two contracts are inherently ambiguous from chunk text alone,
+ *   so cumulative mode is only switched on after two consecutive prefix-chain links with at
+ *   least one strict extension. A single overlap such as "的" followed by "的确" stays
+ *   lossless; a delta stream that happens to form two prefix links is treated as cumulative
+ *   (see [TranslationTextAccumulator]).
  */
 internal enum class TranslationAccumulationMode {
     INCREMENTAL,
@@ -158,12 +160,19 @@ internal fun isQwenMtIncrementalModel(modelId: String): Boolean {
  * In [TranslationAccumulationMode.SNAPSHOT] every chunk is the current complete translation,
  * so it replaces the previous text (including repeated final frames). In
  * [TranslationAccumulationMode.INCREMENTAL] every chunk is appended losslessly. In
- * [TranslationAccumulationMode.AUTO] chunks are appended until the stream proves it is
- * cumulative: at least two consecutive prefix-chain links between successive chunks, with at
- * least one strict extension. From that point on chunks replace the text as snapshots.
+ * [TranslationAccumulationMode.AUTO] chunks are appended until the heuristic detects
+ * cumulative snapshots: at least two consecutive prefix-chain links between successive chunks,
+ * with at least one strict extension. From that point on chunks replace the text as snapshots.
  *
  * A single prefix overlap (which is all an ordinary delta stream such as "的" + "的确"
- * produces) never switches modes, so incremental chunks are never lost.
+ * produces) never switches modes and is kept lossless. Two limitations remain because chunk
+ * text alone cannot distinguish delta fragments from cumulative snapshots:
+ * - A delta stream whose chunks form two consecutive prefix links (for example
+ *   ["的", "的确", "的确好"]) is misclassified as cumulative and later flushes only "的确好".
+ * - Two equal frames before any strict extension (for example ["你好", "你好"]) are ambiguous
+ *   with repeated delta tokens (["哈", "哈"]). AUTO keeps them lossless and flushes
+ *   "你好你好"; repeated frames are only deduplicated after a prefix chain confirms cumulative
+ *   mode.
  */
 internal class TranslationTextAccumulator(
     private val mode: TranslationAccumulationMode = TranslationAccumulationMode.AUTO,
@@ -214,6 +223,8 @@ internal class TranslationTextAccumulator(
         }
         previousIncoming = incoming
         if (prefixLinkCount >= CUMULATIVE_CONFIRMATION_LINKS && prefixChainHasStrictExtension) {
+            // Documented trade-off: a real delta chain with the same prefix links is
+            // indistinguishable from snapshots and is treated as cumulative from here on.
             cumulativeConfirmed = true
             return incoming
         }

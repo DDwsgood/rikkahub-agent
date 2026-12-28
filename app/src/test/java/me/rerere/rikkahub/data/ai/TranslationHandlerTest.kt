@@ -34,10 +34,14 @@ class TranslationHandlerTest {
 
     @Test
     fun `incremental mode tolerates a gateway returning cumulative snapshots`() {
+        // Until cumulative mode is confirmed the provisional text stays lossless (appended);
+        // collectors suppress emitting it, and confirmation switches to snapshot replacement.
         val accumulator = TranslationTextAccumulator(snapshotMode = false)
         assertEquals("你", accumulator.append("你"))
         assertEquals("你你好", accumulator.append("你好"))
+        assertTrue(accumulator.isProvisional)
         assertEquals("你好世界", accumulator.append("你好世界"))
+        assertFalse(accumulator.isProvisional)
     }
 
     @Test
@@ -66,10 +70,53 @@ class TranslationHandlerTest {
         val incremental = TranslationTextAccumulator(TranslationAccumulationMode.INCREMENTAL)
         assertEquals("哈", incremental.append("哈"))
         assertEquals("哈哈", incremental.append("哈"))
+        // This is why two identical AUTO frames cannot be assumed to be cumulative snapshots.
         val auto = TranslationTextAccumulator(snapshotMode = false)
         assertEquals("哈", auto.append("哈"))
         assertEquals("哈哈", auto.append("哈"))
         assertEquals("哈哈哈", auto.append("哈"))
+    }
+
+    @Test
+    fun `auto mode keeps unconfirmed equal cumulative frames lossless until stream end`() = runBlocking {
+        val accumulator = TranslationTextAccumulator(snapshotMode = false)
+        assertEquals("你好", accumulator.append("你好"))
+        assertEquals("你好你好", accumulator.append("你好"))
+        assertTrue(accumulator.isProvisional)
+
+        // Two equal frames are indistinguishable from repeated delta tokens such as ["哈", "哈"],
+        // so AUTO prefers the lossless interpretation and flushes the concatenation at stream end.
+        val chunks = flowOf(
+            StreamChunk.TextDelta("t", "你好"),
+            StreamChunk.TextDelta("t", "你好"),
+        )
+        val emitted = chunks.collectTranslatedText(snapshotMode = false).toList()
+        assertEquals(listOf("你好", "你好你好"), emitted)
+    }
+
+    @Test
+    fun `auto mode treats double prefix-chain deltas as cumulative snapshots`() = runBlocking {
+        // Documented ambiguity: from chunk text alone ["的", "的确", "的确好"] is identical to a
+        // cumulative snapshot stream, so AUTO converges to the latest snapshot and drops prefixes.
+        val accumulator = TranslationTextAccumulator(snapshotMode = false)
+        assertEquals("的", accumulator.append("的"))
+        assertEquals("的的的确", accumulator.append("的确"))
+        assertEquals("的确好", accumulator.append("的确好"))
+        assertFalse(accumulator.isProvisional)
+
+        val repeated = TranslationTextAccumulator(snapshotMode = false)
+        assertEquals("哈", repeated.append("哈"))
+        assertEquals("哈哈", repeated.append("哈"))
+        assertEquals("哈哈", repeated.append("哈哈"))
+        assertFalse(repeated.isProvisional)
+
+        val chunks = flowOf(
+            StreamChunk.TextDelta("t", "的"),
+            StreamChunk.TextDelta("t", "的确"),
+            StreamChunk.TextDelta("t", "的确好"),
+        )
+        val emitted = chunks.collectTranslatedText(snapshotMode = false).toList()
+        assertEquals(listOf("的", "的确好"), emitted)
     }
 
     @Test

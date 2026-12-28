@@ -9,7 +9,7 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 // Matches only a leading think block; a loop below consumes multiple consecutive leading
-// blocks while leaving literal  occurrences in the visible answer intact.
+// blocks while leaving literal <think> occurrences in the visible answer intact.
 private val THINKING_REGEX = Regex("\\A\\s*<think>([\\s\\S]*?)(</think>|$)")
 
 // 部分供应商不会返回reasoning parts, 所以需要这个transformer
@@ -102,5 +102,5 @@ internal fun List<UIMessage>.transformThinkTags(
 private fun String.hasLeadingThinkTag(): Boolean {
     var index = 0
     while (index < length && this[index].isWhitespace()) index++
-    return startsWith(" thinking", index)
+    return startsWith("<think>", index)
 }

@@ -6,7 +6,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * 客机临时目录约定的 argv 回归测试: proot 前缀里必须把 `<workspace>/tmp/guest` 绑定到客机
@@ -583,6 +588,187 @@ class ProotTempMountTest {
                 runner().buildCommand(selfAnchor, proot())
             }
         }
+    }
+
+    @Test
+    fun `restricted host device validation succeeds without opening dev directory fd`() {
+        val blockedDev = tempFolder.newFolder("blocked-dev-anchor")
+        val blockedSource = blockedDev.toPath().resolve("null")
+        val deviceAttrs = Files.readAttributes(
+            File("/dev/null").toPath(),
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        Files.setPosixFilePermissions(blockedDev.toPath(), PosixFilePermissions.fromString("---------"))
+        try {
+            // Opening a 000 directory as a SecureDirectoryStream fails (mirrors Android SELinux
+            // denying open/read on /dev), but NOFOLLOW attribute reads of the directory work.
+            org.junit.Assert.assertThrows(Throwable::class.java) {
+                WorkspaceSafeFiles.statEntryNoFollow(blockedDev, "null", "/dev/null")
+            }
+            var anchorReadCount = 0
+            val reader: (Path) -> BasicFileAttributes = { path ->
+                when (path) {
+                    blockedDev.toPath() -> {
+                        anchorReadCount++
+                        Files.readAttributes(
+                            blockedDev.toPath(),
+                            BasicFileAttributes::class.java,
+                            LinkOption.NOFOLLOW_LINKS,
+                        )
+                    }
+                    blockedSource -> deviceAttrs
+                    else -> throw AccessDeniedException(path.toString())
+                }
+            }
+            validateTrustedHostDeviceSourceNoFollow(
+                anchorPath = blockedDev.toPath(),
+                sourcePath = blockedSource,
+                target = "/dev/null",
+                readAttributes = reader,
+            )
+            assertEquals(1, anchorReadCount)
+        } finally {
+            Files.setPosixFilePermissions(blockedDev.toPath(), PosixFilePermissions.fromString("rwx------"))
+        }
+    }
+
+    @Test
+    fun `restricted host device validation rejects symlink wrong type and unreadable sources`() {
+        val anchor = tempFolder.newFolder("device-anchor-negative").toPath()
+        val source = anchor.resolve("null")
+        val regularFile = tempFolder.newFile("regular-device-standin")
+        val regularAttrs = Files.readAttributes(
+            regularFile.toPath(),
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            validateTrustedHostDeviceSourceNoFollow(anchor, source, "/dev/null") { regularAttrs }
+        }
+
+        val directoryAttrs = Files.readAttributes(
+            anchor,
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            validateTrustedHostDeviceSourceNoFollow(anchor, source, "/dev/null") { directoryAttrs }
+        }
+
+        val symlinkPath = anchor.resolve("linked")
+        Files.createSymbolicLink(symlinkPath, File("/dev/null").toPath())
+        val symlinkAttrs = Files.readAttributes(
+            symlinkPath,
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            validateTrustedHostDeviceSourceNoFollow(anchor, source, "/dev/null") { symlinkAttrs }
+        }
+
+        val linkedAnchor = tempFolder.newFolder("device-anchor-link-target").toPath()
+        val anchorLink = tempFolder.root.toPath().resolve("device-anchor-link")
+        Files.createSymbolicLink(anchorLink, linkedAnchor)
+        val anchorLinkAttrs = Files.readAttributes(
+            anchorLink,
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        val deviceAttrs = Files.readAttributes(
+            File("/dev/null").toPath(),
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            validateTrustedHostDeviceSourceNoFollow(
+                anchorLink,
+                anchorLink.resolve("null"),
+                "/dev/null",
+            ) { path -> if (path == anchorLink) anchorLinkAttrs else deviceAttrs }
+        }
+
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            validateTrustedHostDeviceSourceNoFollow(anchor, source, "/dev/null") {
+                throw AccessDeniedException("simulated SELinux denial")
+            }
+        }
+    }
+
+    @Test
+    fun `restricted launch supports unanchored safe devices and rejects non-dev anchor for devices`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-device-anchor")
+        val fixture = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+        val withoutZero = fixture.copy(
+            bindMounts = fixture.bindMounts.filterNot { it.target == "/dev/zero" } + WorkspaceBindMount(
+                source = File("/dev/zero"),
+                target = "/dev/zero",
+                noDerefGuestTarget = true,
+                required = true,
+                sourceMustBeDirectory = false,
+            ),
+        )
+        val command = runner().buildCommand(withoutZero, proot())
+        assertTrue(bindSpecs(command).contains("/dev/zero:/dev/zero!"))
+
+        val wrongDeviceAnchor = fixture.copy(
+            bindMounts = fixture.bindMounts + WorkspaceBindMount(
+                source = File("/dev/null"),
+                target = "/dev/null",
+                trustedAnchorRoot = File("/"),
+                anchorRelativePath = "dev/null",
+                noDerefGuestTarget = true,
+                required = true,
+                sourceMustBeDirectory = false,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(wrongDeviceAnchor, proot())
+        }
+
+        val wrongDeviceType = fixture.copy(
+            bindMounts = fixture.bindMounts + WorkspaceBindMount(
+                source = File("/proc"),
+                target = "/dev/null",
+                noDerefGuestTarget = true,
+                required = true,
+                sourceMustBeDirectory = false,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(wrongDeviceType, proot())
+        }
+    }
+
+    @Test
+    fun `restricted execute returns 126 when required task-private shadows are missing`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-missing-execute")
+        val denyDir = tempFolder.newFolder("deny-missing-execute")
+        val restricted = context.copy(
+            mountWorkspace = false,
+            guestTempDirOverride = taskTmp,
+            bindMounts = listOf(
+                WorkspaceBindMount(
+                    source = denyDir,
+                    target = "/workspace",
+                    noDerefGuestTarget = true,
+                    required = true,
+                ),
+            ),
+            allowedSourceRoot = tempFolder.root,
+        )
+        val linuxDir = restricted.linuxDir
+        File(linuxDir, "bin").mkdirs()
+        File(linuxDir, "bin/sh").writeText("#!/bin/sh\n")
+        val nativeDir = File(tempFolder.root, "native-lib-missing-shadows").apply { mkdirs() }
+        File(nativeDir, "libproot_exec.so").writeText("stub")
+        File(nativeDir, "libproot_loader.so").writeText("stub")
+        val result = ProotShellRunner(nativeDir, mountWorkspace = false).execute(restricted)
+        assertEquals(126, result.exitCode)
+        assertTrue(result.stderr, result.stderr.contains("missing task-private shadow mounts"))
+        assertTrue(result.stderr, result.stderr.contains("/proc"))
     }
 
     @Test

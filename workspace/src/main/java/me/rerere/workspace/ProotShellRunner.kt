@@ -4,6 +4,7 @@ import android.util.Log
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
 /** Thrown when a restricted shell cannot prove its safety invariants and must not start. */
@@ -229,8 +230,8 @@ class ProotShellRunner(
                         "Restricted shell refused: device bind source anchor must be /dev for $target",
                     )
                 }
-                validationRoot = deviceRootPath.toFile()
-                validationRelPath = relSegments.joinToString("/")
+                validateTrustedHostDeviceSourceNoFollow(deviceRootPath, sourceNormalized, target)
+                return
             } else {
                 if (!anchorPath.startsWith(allowedRootPath) ||
                     !sourceNormalized.startsWith(allowedRootPath) ||
@@ -277,11 +278,10 @@ class ProotShellRunner(
                 validationRelPath = (anchorRelativeSegments + relSegments).joinToString("/")
             }
         } else if (isSafeDevice) {
-            validationRoot = deviceRootPath.toFile()
-            validationRelPath = sourceNormalized.fileName?.toString()
-                ?: throw WorkspaceShellSecurityException(
-                    "Restricted shell refused: invalid device bind source for $target",
-                )
+            // Fixed trusted host /dev anchor: never open /dev as a directory FD (Android SELinux
+            // denies read/open on /dev for untrusted_app); validate via NOFOLLOW lstat instead.
+            validateTrustedHostDeviceSourceNoFollow(deviceRootPath, sourceNormalized, target)
+            return
         } else {
             if (!sourceNormalized.startsWith(allowedRootPath) || sourceNormalized == allowedRootPath) {
                 throw WorkspaceShellSecurityException(
@@ -298,6 +298,15 @@ class ProotShellRunner(
             validationRoot = allowedRootPath.toFile()
             validationRelPath = relSegments.joinToString("/")
         }
+        validatePinnedBindSourceNoFollow(validationRoot, validationRelPath, mount, target)
+    }
+
+    private fun validatePinnedBindSourceNoFollow(
+        validationRoot: File,
+        validationRelPath: String,
+        mount: WorkspaceBindMount,
+        target: String,
+    ) {
         val attrs = try {
             WorkspaceSafeFiles.statEntryNoFollow(validationRoot, validationRelPath, target)
         } catch (e: Throwable) {
@@ -707,6 +716,70 @@ class ProotShellRunner(
             "TMP=${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
             "XDG_CACHE_HOME=${WorkspaceTempDirs.GUEST_MOUNT_PATH}/${WorkspaceTempDirs.GUEST_CACHE_DIR}",
             "XDG_RUNTIME_DIR=${WorkspaceTempDirs.GUEST_MOUNT_PATH}/${WorkspaceTempDirs.GUEST_RUNTIME_DIR}",
+        )
+    }
+}
+
+private fun readHostPathAttributesNoFollow(path: Path): BasicFileAttributes =
+    Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+
+/**
+ * Validates a lexically whitelisted fixed host device bind source (`/dev/null`, `/dev/zero`,
+ * `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`) without opening `/dev` as a directory
+ * FD. Android SELinux denies `untrusted_app` read/open on the host `/dev` directory, which made
+ * `SecureDirectoryStream` traversal of `/dev` fail with EACCES/exit 126. The fixed host `/dev`
+ * anchor and the exact whitelisted device path are instead verified with NOFOLLOW attribute
+ * reads:
+ * - `/dev` itself must be a real directory (not a symlink)
+ * - the source must not be a symlink or directory, and must be a non-regular device node
+ *   (`BasicFileAttributes.isOther` on Linux/Android represents character/block devices)
+ *
+ * Callers must enforce the exact device-path lexical whitelist before invoking this helper;
+ * task-private/non-device bind sources still use FD-relative SecureDirectoryStream traversal.
+ */
+internal fun validateTrustedHostDeviceSourceNoFollow(
+    anchorPath: Path,
+    sourcePath: Path,
+    target: String,
+    readAttributes: (Path) -> BasicFileAttributes = ::readHostPathAttributesNoFollow,
+) {
+    if (sourcePath.parent != anchorPath) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: device bind source is outside the fixed /dev anchor for $target",
+        )
+    }
+    val anchorAttrs = try {
+        readAttributes(anchorPath)
+    } catch (e: Throwable) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: device anchor missing, symlinked, or unreadable for $target",
+        )
+    }
+    if (anchorAttrs.isSymbolicLink || !anchorAttrs.isDirectory) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: device anchor is not a real directory for $target",
+        )
+    }
+    val attrs = try {
+        readAttributes(sourcePath)
+    } catch (e: Throwable) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: bind source missing, symlinked, or unreadable for $target",
+        )
+    }
+    if (attrs.isSymbolicLink) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: bind source is a symlink for $target",
+        )
+    }
+    if (attrs.isDirectory) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: file/device bind source is a directory for $target",
+        )
+    }
+    if (attrs.isRegularFile || !attrs.isOther) {
+        throw WorkspaceShellSecurityException(
+            "Restricted shell refused: bind source is not a device for $target",
         )
     }
 }

@@ -199,4 +199,39 @@ class TelegramMessageFormatterRedactionTest {
         assertFalse(result.contains("supersecret"))
         assertTrue(result.contains("password"))
     }
+
+    @Test
+    fun `classifyToolOutput redacts full text before 80 char truncation`() {
+        val bearerSecret = "Bearer SUPERSECRETBEARER_1234567890"
+        val bearerRaw = "x".repeat(70) + " " + bearerSecret + " tail"
+        val (_, bearerHint) = classifyToolOutput(executed = true, raw = bearerRaw)
+        assertFalse("bearer token crossing the elide boundary leaked: $bearerHint", bearerHint.contains("SUPERSECRET"))
+        // elideTelegramDisplay appends an ellipsis after the 80-char body.
+        assertTrue("hint should stay bounded: ${bearerHint.length}", bearerHint.length <= 81)
+
+        val token = "123456789:" + "A".repeat(25)
+        val tokenRaw = "x".repeat(55) + " " + token
+        val (_, tokenHint) = classifyToolOutput(executed = true, raw = tokenRaw)
+        assertFalse("token crossing the elide boundary leaked: $tokenHint", tokenHint.contains("123456789:"))
+        assertFalse(tokenHint.contains("A".repeat(15)))
+
+        val assignmentRaw = "x".repeat(70) + " auth=boundary-secret-123"
+        val (_, assignmentHint) = classifyToolOutput(executed = true, raw = assignmentRaw)
+        assertFalse(assignmentHint.contains("boundary-secret-123"))
+    }
+
+    @Test
+    fun `redactTelegramDisplay covers auth sig signature bearer keys and empty username userinfo`() {
+        val json = """{"auth":"auth-secret","sig":"sig-secret","signature":"signature-secret","bearer":"bearer-secret","secretary":"keep-me"}"""
+        val result = formatArgsForDisplay(json)
+        assertFalse(result.contains("auth-secret"))
+        assertFalse(result.contains("sig-secret"))
+        assertFalse(result.contains("signature-secret"))
+        assertFalse(result.contains("bearer-secret"))
+        assertTrue("ordinary key secretary should not be redacted: $result", result.contains("keep-me"))
+
+        val url = formatArgsForDisplay("https://:urlpass-secret@example.com/api")
+        assertFalse("empty-username userinfo password must be redacted: $url", url.contains("urlpass-secret"))
+        assertTrue(url.contains("example.com"))
+    }
 }

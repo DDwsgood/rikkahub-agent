@@ -132,15 +132,23 @@ class TelegramFinalDeliveryFallbackTest {
 
     @Test
     fun `long reply is resent in bounded chunks without duplication`() = runBlocking {
-        val finalReply = "x".repeat(8000)
+        // Use non-repeating content so distinct chunks are byte-identical only if delivery
+        // actually duplicates a chunk (the old all-'x' input had naturally identical 3500-char
+        // chunks, which are not duplicate deliveries).
+        val finalReply = buildString(8000) {
+            for (index in 0 until 8000) {
+                append(('a'.code + (index % 26)).toChar())
+            }
+        }
         val fake = FakeDeliveryClient(editHandler = { null })
         val outcome = fake.deliver(77L, finalReply)
         assertEquals(TelegramFinalDeliveryOutcome.RESENT, outcome)
         assertEquals(listOf(finalReply), fake.sendChunkedCalls)
-        assertTrue("expected chunked delivery", fake.deliveredChunks.size >= 3)
+        assertEquals("8000 chars at 3500/chunk must be exactly 3 chunks", 3, fake.deliveredChunks.size)
+        assertEquals(listOf(3500, 3500, 1000), fake.deliveredChunks.map { it.length })
         assertTrue(fake.deliveredChunks.all { it.isNotBlank() && it.length <= 3500 })
         assertEquals(finalReply, fake.deliveredChunks.joinToString(""))
-        assertEquals(fake.deliveredChunks.size, fake.deliveredChunks.toSet().size)
+        assertEquals("no chunk content may be duplicated", fake.deliveredChunks.size, fake.deliveredChunks.toSet().size)
         assertEquals(listOf(77L), fake.deleted)
     }
 

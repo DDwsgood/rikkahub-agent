@@ -31,8 +31,9 @@ class TelegramGroupSenderRevocationTest {
             conversationId: Uuid,
             ownedJob: Job?,
             requestingTelegramChatId: Long,
-        ) {
+        ): Boolean {
             stopCalls += Triple(requestingTelegramChatId, conversationId, ownedJob)
+            return true
         }
     }
 

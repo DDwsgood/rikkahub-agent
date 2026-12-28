@@ -21,29 +21,34 @@ class TelegramShutdownCancellationTest {
         private val activeTurnOrigin: ChatService.TurnOrigin,
         private val activeTelegramChatId: Long?,
         private val currentJob: Job?,
+        private val activeTurnOwnerToken: String? = null,
     ) {
         val stopCalls = mutableListOf<Triple<Long, Uuid, Job?>>()
         var ownedStops = 0
+        var cancelledPhoneJob: Job? = null
 
         fun stopGenerationForOwnedTurn(
             conversationId: Uuid,
             ownedJob: Job?,
             requestingTelegramChatId: Long,
-        ) {
+        ): Boolean {
             stopCalls += Triple(requestingTelegramChatId, conversationId, ownedJob)
-            if (shouldStopOwnedConversation(
+            if (!shouldStopOwnedConversation(
                     conversationId = conversationId,
                     ownedJob = ownedJob,
                     currentJob = currentJob,
                     activeTurnOrigin = activeTurnOrigin,
                     activeTurnTelegramChatId = activeTelegramChatId,
                     requestingTelegramChatId = requestingTelegramChatId,
+                    activeTurnOwnerToken = activeTurnOwnerToken,
                 )
             ) {
-                ownedStops++
-                currentJob?.cancel()
-                ownedJob?.cancel()
+                return false
             }
+            ownedStops++
+            currentJob?.cancel()
+            ownedJob?.cancel()
+            return true
         }
     }
 
@@ -132,6 +137,165 @@ class TelegramShutdownCancellationTest {
     }
 
     @Test
+    fun `telegram owner token marks MAIN_BOT turn owned before activeTurnOrigin is set`() {
+        val chatId = 101L
+        val ownerToken = telegramTurnOwnerToken(chatId)
+        assertTrue(
+            "matching Telegram owner token must own the turn even while origin is still APP",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = Job(),
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = chatId,
+                activeTurnOwnerToken = ownerToken,
+            ),
+        )
+        assertFalse(
+            "another Telegram chat's token must not own this turn",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = Job(),
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = chatId,
+                activeTurnOwnerToken = telegramTurnOwnerToken(202L),
+            ),
+        )
+        assertFalse(
+            "a phone turn without Telegram token must remain protected",
+            shouldStopOwnedConversation(
+                conversationId = MAIN_BOT_CONVERSATION_ID,
+                ownedJob = null,
+                currentJob = Job(),
+                activeTurnOrigin = ChatService.TurnOrigin.APP,
+                activeTurnTelegramChatId = null,
+                requestingTelegramChatId = chatId,
+                activeTurnOwnerToken = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `shutdown stops a freshly launched MAIN_BOT generation before activeTurnOrigin is set`() = runBlocking {
+        val chatId = 101L
+        val resumedJob = Job()
+        val ownerToken = telegramTurnOwnerToken(chatId)
+        val fake = FakeChatService(
+            activeTurnOrigin = ChatService.TurnOrigin.APP,
+            activeTelegramChatId = null,
+            currentJob = resumedJob,
+            activeTurnOwnerToken = ownerToken,
+        )
+        val entries = listOf(TelegramTurnShutdownEntry(chatId, MAIN_BOT_CONVERSATION_ID, null))
+
+        val stopped = stopTelegramTurnShutdownEntries(
+            entries = entries,
+            stopOwnedTurn = { chat, conv, job ->
+                fake.stopGenerationForOwnedTurn(conv, job, chat)
+            },
+        )
+
+        assertEquals(1, stopped)
+        assertTrue("fresh generation must be cancelled by owner token", resumedJob.isCancelled)
+    }
+
+    @Test
+    fun `owned-turn stop helper stops approval-resumed generation and preserves phone turn`() = runBlocking {
+        val chatId = 101L
+        val initialCompletedJob = Job().apply { complete() }
+        val resumedJob = Job()
+        val activeJobs = ConcurrentHashMap<Long, Job>().apply { put(chatId, initialCompletedJob) }
+        val ownedConversations = ConcurrentHashMap<Long, Uuid>().apply {
+            put(chatId, MAIN_BOT_CONVERSATION_ID)
+        }
+        val fake = FakeChatService(
+            activeTurnOrigin = ChatService.TurnOrigin.TELEGRAM,
+            activeTelegramChatId = chatId,
+            currentJob = resumedJob,
+        )
+
+        val stopped = stopTelegramOwnedTurnForChat(
+            chatId = chatId,
+            fallbackConversationId = MAIN_BOT_CONVERSATION_ID,
+            activeGenerationJobsByChat = activeJobs,
+            ownedTurnConversationByChat = ownedConversations,
+        ) { chat, conv, job ->
+            fake.stopGenerationForOwnedTurn(conv, job, chat)
+        }
+
+        assertTrue(stopped)
+        assertTrue("approval-resumed appScope generation must be cancelled", resumedJob.isCancelled)
+        assertTrue("active job map must be cleared", activeJobs.isEmpty())
+        assertTrue("owned conversation map must be cleared", ownedConversations.isEmpty())
+        assertEquals(1, fake.stopCalls.size)
+    }
+
+    @Test
+    fun `owned-turn stop helper does not stop phone generation sharing MAIN_BOT`() = runBlocking {
+        val chatId = 101L
+        val phoneJob = Job()
+        val activeJobs = ConcurrentHashMap<Long, Job>()
+        val ownedConversations = ConcurrentHashMap<Long, Uuid>().apply {
+            put(chatId, MAIN_BOT_CONVERSATION_ID)
+        }
+        val fake = FakeChatService(
+            activeTurnOrigin = ChatService.TurnOrigin.APP,
+            activeTelegramChatId = null,
+            currentJob = phoneJob,
+            activeTurnOwnerToken = null,
+        )
+
+        val stopped = stopTelegramOwnedTurnForChat(
+            chatId = chatId,
+            fallbackConversationId = MAIN_BOT_CONVERSATION_ID,
+            activeGenerationJobsByChat = activeJobs,
+            ownedTurnConversationByChat = ownedConversations,
+        ) { chat, conv, job ->
+            fake.stopGenerationForOwnedTurn(conv, job, chat)
+        }
+
+        assertFalse(stopped)
+        assertTrue("phone turn must stay active", phoneJob.isActive)
+        assertEquals(0, fake.ownedStops)
+    }
+
+    @Test
+    fun `started Telegram turn aborts and cancels fresh job when shutdown or coroutine cancelled`() {
+        val shutdownJob = Job()
+        assertTrue(
+            cancelStartedTelegramTurnIfAborted(
+                shuttingDown = true,
+                coroutineActive = true,
+                job = shutdownJob,
+            ),
+        )
+        assertTrue(shutdownJob.isCancelled)
+
+        val cancelledJob = Job()
+        assertTrue(
+            cancelStartedTelegramTurnIfAborted(
+                shuttingDown = false,
+                coroutineActive = false,
+                job = cancelledJob,
+            ),
+        )
+        assertTrue(cancelledJob.isCancelled)
+
+        val liveJob = Job()
+        assertFalse(
+            cancelStartedTelegramTurnIfAborted(
+                shuttingDown = false,
+                coroutineActive = true,
+                job = liveJob,
+            ),
+        )
+        assertTrue(liveJob.isActive)
+    }
+
+    @Test
     fun `shutdown resolves conversation id via mapping fallback when owned map was missing`() = runBlocking {
         val chatId = 77L
         val convId = Uuid.random()
@@ -152,6 +316,35 @@ class TelegramShutdownCancellationTest {
 
         assertEquals(1, stopped)
         assertEquals(convId, fake.stopCalls.single().second)
+    }
+
+    @Test
+    fun `new reset and scratchpad commands stop owned turns instead of stale active job only`() {
+        val commandSource = repoFile("src/main/java/me/rerere/rikkahub/service/TelegramCommandHandlers.kt").readText()
+        val resetStart = commandSource.indexOf("internal suspend fun TelegramBotService.handleResetCommand(")
+        val resetEnd = commandSource.indexOf("internal fun Settings.telegramActiveAssistant", resetStart)
+        assertTrue("could not locate handleResetCommand", resetStart >= 0 && resetEnd > resetStart)
+        val resetBody = commandSource.substring(resetStart, resetEnd)
+        assertTrue("handleResetCommand must stop the owned turn", resetBody.contains("stopOwnedTelegramTurnForChat("))
+        assertFalse(
+            "handleResetCommand must not rely on stale activeGenerationJobsByChat.remove(...).cancel()",
+            resetBody.contains("activeGenerationJobsByChat.remove(chatId)?.cancel()"),
+        )
+
+        val serviceSource = repoFile("src/main/java/me/rerere/rikkahub/service/TelegramBotService.kt").readText()
+        val scratchStart = serviceSource.indexOf("private suspend fun handleNewScratchpadCommand(")
+        val scratchEnd = serviceSource.indexOf("private suspend fun handleReconnectMainCommand(", scratchStart)
+        assertTrue("could not locate handleNewScratchpadCommand", scratchStart >= 0 && scratchEnd > scratchStart)
+        val scratchBody = serviceSource.substring(scratchStart, scratchEnd)
+        assertTrue("handleNewScratchpadCommand must stop the owned turn", scratchBody.contains("stopOwnedTelegramTurnForChat("))
+        assertFalse(
+            "handleNewScratchpadCommand must not directly cancel only activeGenerationJobsByChat",
+            scratchBody.contains("activeGenerationJobsByChat.remove(chatId)?.cancel()"),
+        )
+        assertTrue(
+            "loop authorization revocation must stop owned turn",
+            serviceSource.contains("this.stopOwnedTelegramTurnForChat(m.chatId, convId)"),
+        )
     }
 
     @Test

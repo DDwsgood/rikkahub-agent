@@ -149,6 +149,9 @@ class TelegramBotService : Service() {
     // loop in onStartCommand, cancelled with the service scope.
     private var pollStallCheckerJob: Job? = null
     private var escalationBridgeJob: Job? = null
+    /** Set once onDestroy/disable starts; prevents an in-flight handler from starting a new
+     *  appScope generation after the shutdown snapshot has been captured. */
+    @Volatile private var shuttingDown: Boolean = false
 
     private data class ForwardedEscalation(
         val chatId: Long,
@@ -437,6 +440,7 @@ class TelegramBotService : Service() {
      * consumed atomically-ish via remove so repeated calls do not duplicate owned stops.
      */
     internal fun beginShutdownActiveTurns(reason: String): Int {
+        shuttingDown = true
         val entries = captureTelegramTurnShutdownEntries(
             activeGenerationJobsByChat = activeGenerationJobsByChat,
             turnJobs = turnJobs,
@@ -1076,25 +1080,8 @@ class TelegramBotService : Service() {
      * MAIN_BOT_CONVERSATION_ID is never stopped.
      */
     private suspend fun cancelActiveTelegramTurnForChat(chatId: Long, convId: Uuid?) {
-        val ownedJob = activeGenerationJobsByChat.remove(chatId)
-        ownedJob?.cancel()
         turnJobs.remove(chatId)?.let { job -> runCatching { job.cancel() } }
-        val ownedConvId = ownedTurnConversationByChat.remove(chatId) ?: convId
-        if (ownedConvId != null) {
-            // NonCancellable: revocation/disable cleanup must finish even when the service
-            // scope is being cancelled concurrently (onDestroy / prefs watcher race).
-            withContext(NonCancellable) {
-                me.rerere.rikkahub.utils.runSuspendCatching {
-                    chatService.stopGenerationForOwnedTurn(
-                        conversationId = ownedConvId,
-                        ownedJob = ownedJob,
-                        requestingTelegramChatId = chatId,
-                    )
-                }.onFailure { err ->
-                    android.util.Log.w(TAG, "config-unbind: failed to stop owned turn", err)
-                }
-            }
-        }
+        this.stopOwnedTelegramTurnForChat(chatId, convId)
         ApprovalPromptRegistry.clearChat(chatId)
         clearClarifyForChat(chatId)
         forgetForwardedEscalationsForChat(chatId)
@@ -1599,7 +1586,12 @@ class TelegramBotService : Service() {
         // before declaring it done.
         val baselineMessageCount = conversationRepo.getConversationById(convId)
             ?.currentMessages?.size ?: 0
-        if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+        if (!isActorStillAuthorizedForConversation(m, convId, epoch) ||
+            shouldAbortStartedTelegramTurn(
+                shuttingDown = shuttingDown,
+                coroutineActive = currentCoroutineContext()[Job]?.isActive != false,
+            )
+        ) {
             HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             return
         }
@@ -1613,6 +1605,7 @@ class TelegramBotService : Service() {
                 telegramChatId = m.chatId,
                 replyToMessageId = m.messageId,
                 systemAddendum = turnSystemAddendum,
+                turnOwnerToken = telegramTurnOwnerToken(m.chatId),
             )
         } catch (t: Throwable) {
             ownedTurnConversationByChat.remove(m.chatId, convId)
@@ -1620,6 +1613,21 @@ class TelegramBotService : Service() {
         }
         val anchorUserNodeId = turnHandle.userNodeId
         turnHandle.job?.let { activeGenerationJobsByChat[m.chatId] = it }
+        // P2-1 race: shutdown/disable may have snapshotted ownedTurnConversationByChat just
+        // before startMessageTurn published the job. If so (or if this handler was cancelled),
+        // immediately cancel the freshly-created appScope generation and clean up.
+        if (cancelStartedTelegramTurnIfAborted(
+                shuttingDown = shuttingDown,
+                coroutineActive = currentCoroutineContext()[Job]?.isActive != false,
+                job = turnHandle.job,
+            )
+        ) {
+            turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
+            ownedTurnConversationByChat.remove(m.chatId, convId)
+            chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
+            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+            return
+        }
 
         // Phase 24 — open a cross-pillar ledger row for THIS Telegram turn. kind=telegram,
         // domain_id=conversation id; one row per turn (a fresh row each inbound message).
@@ -1839,7 +1847,7 @@ class TelegramBotService : Service() {
 
                 // Enumerate any tool calls now sitting in Pending for THIS turn only.
                 if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
-                    activeGenerationJobsByChat[m.chatId]?.cancel()
+                    this.stopOwnedTelegramTurnForChat(m.chatId, convId)
                     turnCancelled = true
                     break
                 }
@@ -1850,7 +1858,7 @@ class TelegramBotService : Service() {
 
                 for (tool in pendingTools) {
                     if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
-                        activeGenerationJobsByChat[m.chatId]?.cancel()
+                        this.stopOwnedTelegramTurnForChat(m.chatId, convId)
                         turnCancelled = true
                         break
                     }
@@ -1912,6 +1920,7 @@ class TelegramBotService : Service() {
                     }
                     scope.launch { sendApprovalPrompt(m, convId, tool, epoch) }
                 }
+                if (turnCancelled) break
                 iteration++
                 // Loop back; the next first { it != null } waits indefinitely for the
                 // user's tap (which restarts generation via handleToolApproval).
@@ -1946,6 +1955,7 @@ class TelegramBotService : Service() {
                 removalJob
             }
             HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+            runCatching { turnHandle.job?.cancel() }
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
             ownedTurnConversationByChat.remove(m.chatId, convId)
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
@@ -2443,21 +2453,17 @@ class TelegramBotService : Service() {
 
     private suspend fun handleNewScratchpadCommand(chatId: Long) {
         val existing = chatRepo.getByChatId(chatId)
-        // P1-07: Cancel ONLY the generation job launched by THIS Telegram chat when mapped to
-        // shared MAIN_BOT_CONVERSATION_ID, never killing an unrelated phone user's active turn.
-        activeGenerationJobsByChat.remove(chatId)?.cancel()
-        if (existing != null) {
-            runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
-                if (convId != MAIN_BOT_CONVERSATION_ID) {
-                    runCatching { chatService.stopGeneration(convId) }
-                    me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
-                    me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(convId)
-                    chatService.dropSession(convId)
-                    runCatching {
-                        me.rerere.rikkahub.browser.BrowserController.unbindHeadless(convId.toString())
-                        me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(convId.toString())
-                    }
-                }
+        val existingConvId = existing?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        // P1-07/P1-1: stop the Telegram-owned turn (including an approval-resumed generation
+        // on shared MAIN_BOT) without killing an unrelated phone user's active turn.
+        this.stopOwnedTelegramTurnForChat(chatId, existingConvId)
+        if (existingConvId != null && existingConvId != MAIN_BOT_CONVERSATION_ID) {
+            me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(existingConvId)
+            me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(existingConvId)
+            chatService.dropSession(existingConvId)
+            runCatching {
+                me.rerere.rikkahub.browser.BrowserController.unbindHeadless(existingConvId.toString())
+                me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(existingConvId.toString())
             }
         }
         turnJobs.remove(chatId)?.cancelAndJoin()
@@ -2477,13 +2483,16 @@ class TelegramBotService : Service() {
     private suspend fun handleReconnectMainCommand(chatId: Long) {
         val settings = loadedSettingsOrNull() ?: return
         val existing = chatRepo.getByChatId(chatId)
-        if (existing != null) {
-            runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
-                if (convId != MAIN_BOT_CONVERSATION_ID) {
-                    runCatching { chatService.stopGeneration(convId) }
-                    me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
-                }
-            }
+        val existingConvId = existing?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        // /main only leaves an isolated scratchpad; when already on the unified thread keep
+        // the old behavior and do not cancel an active MAIN_BOT turn.
+        val stopConvId = existingConvId?.takeIf { it != MAIN_BOT_CONVERSATION_ID }
+            ?: ownedTurnConversationByChat[chatId]?.takeIf { it != MAIN_BOT_CONVERSATION_ID }
+        if (stopConvId != null) {
+            this.stopOwnedTelegramTurnForChat(chatId, stopConvId)
+        }
+        if (existingConvId != null && existingConvId != MAIN_BOT_CONVERSATION_ID) {
+            me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(existingConvId)
         }
         turnJobs.remove(chatId)?.cancelAndJoin()
         cancelStaleApprovalKeyboards(chatId, reason = "/main")
@@ -2831,11 +2840,10 @@ class TelegramBotService : Service() {
             "❓ <b>Question ${entry.currentIdx + 1}/${entry.questions.size}</b>\n\n" else "❓ "
         val body = header + TelegramHtmlRenderer.escape(q.text)
         val delivery = deliverTelegramPromptMessage {
+            entry.awaitingText = false
             if (q.options.isEmpty()) {
-                entry.awaitingText = true
                 client.sendMessage(entry.chatId, "$body\n\n<i>Reply with your answer.</i>", parseMode = PARSE_MODE_HTML)
             } else {
-                entry.awaitingText = false
                 client.sendMessage(
                     entry.chatId, body, parseMode = PARSE_MODE_HTML,
                     replyMarkup = buildClarifyKeyboard(entry.toolCallId, entry.currentIdx, q.options),
@@ -2844,7 +2852,16 @@ class TelegramBotService : Service() {
         }
         return when (delivery) {
             is TelegramPromptDelivery.Delivered -> {
+                if (!authorize()) {
+                    // Revocation raced the send: delete the orphan question/keyboard message
+                    // and fail the delivery instead of leaving an actionable-looking prompt.
+                    runCatching { client.deleteMessage(entry.chatId, delivery.messageId) }
+                    entry.questionMessageId = null
+                    entry.awaitingText = false
+                    return false
+                }
                 entry.questionMessageId = delivery.messageId
+                entry.awaitingText = q.options.isEmpty()
                 true
             }
             is TelegramPromptDelivery.Failed -> {
@@ -2867,14 +2884,18 @@ class TelegramBotService : Service() {
             return
         }
         val parsed = parseClarifyCallbackData(cq.data) ?: run {
-            client.answerCallbackQuery(cq.callbackQueryId, "question expired — ask again or send /new")
+            cleanupExpiredClarifyCallback(cq)
             return
         }
         val qIdx = parsed.qIdx
         val sel = parsed.sel
         val toolCallId = parsed.toolCallId
         val entry = clarifyPending[toolCallId]
-        if (entry == null) { client.answerCallbackQuery(cq.callbackQueryId, "question expired"); return }
+        if (entry == null) {
+            TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+            client.answerCallbackQuery(cq.callbackQueryId, "question expired")
+            return
+        }
         if (entry.chatId != cq.chatId) {
             client.answerCallbackQuery(cq.callbackQueryId, "question expired")
             return
@@ -2883,14 +2904,53 @@ class TelegramBotService : Service() {
         val q = entry.questions.getOrNull(entry.currentIdx)
             ?: run { client.answerCallbackQuery(cq.callbackQueryId, "done"); return }
         if (sel == "o") {
-            entry.awaitingText = true
-            client.answerCallbackQuery(cq.callbackQueryId, "Type your answer")
-            runCatching {
+            entry.awaitingText = false
+            val delivery = deliverTelegramPromptMessage {
                 client.sendMessage(
                     entry.chatId,
                     "✍️ Type your answer for: <i>${TelegramHtmlRenderer.escape(q.text)}</i>",
                     parseMode = PARSE_MODE_HTML,
                 )
+            }
+            when (delivery) {
+                is TelegramPromptDelivery.Delivered -> {
+                    if (authorizeCallbackNow(cq) == null) {
+                        runCatching { client.deleteMessage(entry.chatId, delivery.messageId) }
+                        clarifyPending.remove(entry.toolCallId, entry)
+                        TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
+                        runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
+                        return
+                    }
+                    entry.awaitingText = true
+                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Type your answer") }
+                }
+                is TelegramPromptDelivery.Failed -> {
+                    entry.awaitingText = false
+                    android.util.Log.w(
+                        TAG,
+                        "clarify text prompt send failed",
+                        delivery.error?.let { client.sanitizedThrowable(it) }
+                            ?: IllegalStateException("missing message_id"),
+                    )
+                    clarifyPending.remove(entry.toolCallId, entry)
+                    cleanupFailedInteractivePrompt(
+                        authorized = { authorizeCallbackNow(cq) != null },
+                        cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId) },
+                        notifyUser = {
+                            client.sendMessage(entry.chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
+                        },
+                        cancelPendingTool = {
+                            chatService.handleToolApproval(
+                                conversationId = entry.convId,
+                                toolCallId = entry.toolCallId,
+                                approved = false,
+                                reason = "ask_user text-answer prompt could not be delivered to Telegram.",
+                                toolName = "ask_user",
+                            )
+                        },
+                    )
+                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Could not send prompt — try again") }
+                }
             }
             return
         }
@@ -2898,6 +2958,100 @@ class TelegramBotService : Service() {
         if (chosen == null) { client.answerCallbackQuery(cq.callbackQueryId, "unknown option"); return }
         client.answerCallbackQuery(cq.callbackQueryId, "✓ ${chosen.take(28)}")
         recordAndAdvance(entry, q, chosen) { authorizeCallbackNow(cq) != null }
+    }
+
+    private fun extractApprovalCallbackRef(data: String): String? {
+        if (!callbackDataFits(data) || !data.startsWith(APPROVAL_CB_PREFIX)) return null
+        val parts = data.removePrefix(APPROVAL_CB_PREFIX).split(":", limit = 2)
+        if (parts.size != 2) return null
+        return parts[1].takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractClarifyCallbackRef(data: String): String? {
+        if (!callbackDataFits(data) || !data.startsWith(CLARIFY_CB_PREFIX)) return null
+        val parts = data.removePrefix(CLARIFY_CB_PREFIX).split(":", limit = 3)
+        if (parts.size != 3) return null
+        return parts[2].takeIf { it.isNotEmpty() }
+    }
+
+    private fun resolveCallbackRefForCleanup(ref: String?): String? {
+        if (ref.isNullOrBlank()) return null
+        if (!TelegramCallbackTokenRegistry.isTokenRef(ref)) return ref
+        return TelegramCallbackTokenRegistry.resolve(ref)
+            ?: TelegramCallbackTokenRegistry.resolveRetiredToolCallId(ref)
+    }
+
+    private suspend fun cleanupExpiredApprovalCallback(cq: TelegramCallbackQuery) {
+        val toolCallId = resolveCallbackRefForCleanup(extractApprovalCallbackRef(cq.data))
+        var cancelledPending = false
+        if (toolCallId != null) {
+            val mapping = me.rerere.rikkahub.utils.runSuspendCatching {
+                chatRepo.getByChatId(cq.chatId)
+            }.getOrNull()
+            val convId = mapping?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+            if (convId != null) {
+                chatService.ensureHydrated(convId)
+                val pendingTool = chatService.getConversationFlow(convId).value.currentMessages
+                    .flatMap { it.parts.filterIsInstance<UIMessagePart.Tool>() }
+                    .firstOrNull { it.toolCallId == toolCallId && it.isPending }
+                ApprovalPromptRegistry.clear(toolCallId)
+                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+                if (pendingTool != null) {
+                    chatService.handleToolApproval(
+                        conversationId = convId,
+                        toolCallId = toolCallId,
+                        approved = false,
+                        reason = "Telegram approval prompt expired before it was answered; ask again or send /new.",
+                        toolName = pendingTool.toolName,
+                    )
+                    cancelledPending = true
+                }
+            } else {
+                ApprovalPromptRegistry.clear(toolCallId)
+                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+            }
+        }
+        runCatching {
+            client.answerCallbackQuery(
+                cq.callbackQueryId,
+                if (cancelledPending) {
+                    "Approval prompt expired — cancelled pending tool; ask again or send /new"
+                } else {
+                    "approval prompt expired — try again or send /new"
+                },
+            )
+        }
+    }
+
+    private suspend fun cleanupExpiredClarifyCallback(cq: TelegramCallbackQuery) {
+        val toolCallId = resolveCallbackRefForCleanup(extractClarifyCallbackRef(cq.data))
+        var cancelledPending = false
+        val entry = toolCallId?.let { clarifyPending[it] }
+        if (entry != null && entry.chatId == cq.chatId) {
+            clarifyPending.remove(entry.toolCallId, entry)
+            TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
+            entry.awaitingText = false
+            chatService.handleToolApproval(
+                conversationId = entry.convId,
+                toolCallId = entry.toolCallId,
+                approved = false,
+                reason = "Telegram clarify prompt expired before it was answered; ask again or send /new.",
+                toolName = "ask_user",
+            )
+            cancelledPending = true
+        } else if (toolCallId != null) {
+            TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+        }
+        runCatching {
+            client.answerCallbackQuery(
+                cq.callbackQueryId,
+                if (cancelledPending) {
+                    "Question expired — cancelled pending prompt; ask again"
+                } else {
+                    "question expired — ask again or send /new"
+                },
+            )
+        }
     }
 
     /** Consume a free-form message as the answer to a clarify question awaiting text. Returns
@@ -2985,6 +3139,15 @@ class TelegramBotService : Service() {
         toRemove.forEach { entry ->
             clarifyPending.remove(entry.toolCallId, entry)
             TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
+            entry.awaitingText = false
+            // Best-effort remove the orphan question keyboard; never block cancellation.
+            entry.questionMessageId?.let { msgId ->
+                scope.launch {
+                    runCatching {
+                        client.editMessageText(entry.chatId, msgId, "❌ Question cancelled", parseMode = null)
+                    }
+                }
+            }
         }
     }
 
@@ -3356,7 +3519,7 @@ class TelegramBotService : Service() {
         // expired, or unknown references answer with an "expired" toast (clearing the
         // spinner) instead of leaving the pending tool/turn parked forever.
         val approvalData = parseApprovalCallbackData(cq.data) ?: run {
-            client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired — try again or send /new")
+            cleanupExpiredApprovalCallback(cq)
             return
         }
         val scopeChar = approvalData.scopeChar
@@ -3392,10 +3555,14 @@ class TelegramBotService : Service() {
                 .firstOrNull { it.toolCallId == toolCallId }
             val toolName = tool?.toolName ?: ""
             if (tool == null) {
+                ApprovalPromptRegistry.clear(toolCallId)
+                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
                 client.answerCallbackQuery(cq.callbackQueryId, "tool no longer active")
                 return@withLock
             }
             if (!tool.isPending) {
+                ApprovalPromptRegistry.clear(toolCallId)
+                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
                 client.answerCallbackQuery(cq.callbackQueryId, "already resolved")
                 return@withLock
             }
@@ -3487,6 +3654,7 @@ class TelegramBotService : Service() {
                 }
             }
             ApprovalPromptRegistry.clear(toolCallId)
+            TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
             // Drop the per-toolCallId mutex once we've acted on it. Successive taps would
             // hit the isPending early-out anyway, but no need to keep the entry around.
             approvalMutexes.remove(toolCallId)
@@ -3845,7 +4013,7 @@ internal fun captureTelegramTurnShutdownEntries(
 internal suspend fun stopTelegramTurnShutdownEntries(
     entries: List<TelegramTurnShutdownEntry>,
     resolveConversationId: suspend (Long) -> Uuid? = { null },
-    stopOwnedTurn: suspend (chatId: Long, conversationId: Uuid, ownedJob: Job?) -> Unit,
+    stopOwnedTurn: suspend (chatId: Long, conversationId: Uuid, ownedJob: Job?) -> Boolean,
     onChatShutdown: (Long) -> Unit = {},
 ): Int {
     var stopped = 0
@@ -3859,14 +4027,69 @@ internal suspend fun stopTelegramTurnShutdownEntries(
         val convId = resolvedConvId ?: continue
         withContext(NonCancellable) {
             try {
-                stopOwnedTurn(entry.chatId, convId, entry.ownedJob)
-                stopped++
+                if (stopOwnedTurn(entry.chatId, convId, entry.ownedJob)) {
+                    stopped++
+                }
             } catch (_: Throwable) {
                 // Best-effort: one failed chat stop must not skip the remaining chats.
             }
         }
     }
     return stopped
+}
+
+/**
+ * Cancels one Telegram-owned turn for [chatId] and asks ChatService to stop its owned
+ * generation. Removes the tracked maps synchronously first (so repeated /new, /reset and
+ * revocation paths cannot resurrect stale Jobs); ChatService owns the shared-MAIN_BOT
+ * decision and will leave an unrelated phone turn running.
+ */
+internal suspend fun stopTelegramOwnedTurnForChat(
+    chatId: Long,
+    fallbackConversationId: Uuid?,
+    activeGenerationJobsByChat: java.util.concurrent.ConcurrentHashMap<Long, Job>,
+    ownedTurnConversationByChat: java.util.concurrent.ConcurrentHashMap<Long, Uuid>,
+    stopOwnedTurn: suspend (chatId: Long, conversationId: Uuid, ownedJob: Job?) -> Boolean,
+): Boolean {
+    val ownedJob = activeGenerationJobsByChat.remove(chatId)
+    ownedJob?.cancel()
+    val convId = ownedTurnConversationByChat.remove(chatId) ?: fallbackConversationId ?: return false
+    return withContext(NonCancellable) {
+        me.rerere.rikkahub.utils.runSuspendCatching {
+            stopOwnedTurn(chatId, convId, ownedJob)
+        }.getOrDefault(false)
+    }
+}
+
+internal suspend fun TelegramBotService.stopOwnedTelegramTurnForChat(
+    chatId: Long,
+    fallbackConversationId: Uuid? = null,
+): Boolean = stopTelegramOwnedTurnForChat(
+    chatId = chatId,
+    fallbackConversationId = fallbackConversationId,
+    activeGenerationJobsByChat = activeGenerationJobsByChat,
+    ownedTurnConversationByChat = ownedTurnConversationByChat,
+) { chat, conv, ownedJob ->
+    chatService.stopGenerationForOwnedTurn(
+        conversationId = conv,
+        ownedJob = ownedJob,
+        requestingTelegramChatId = chat,
+    )
+}
+
+/** Whether a Telegram turn that just called startMessageTurn must be aborted immediately. */
+internal fun shouldAbortStartedTelegramTurn(shuttingDown: Boolean, coroutineActive: Boolean): Boolean =
+    shuttingDown || !coroutineActive
+
+/** Cancels the freshly-returned turnHandle.job when shutdown or coroutine cancellation won the race. */
+internal fun cancelStartedTelegramTurnIfAborted(
+    shuttingDown: Boolean,
+    coroutineActive: Boolean,
+    job: Job?,
+): Boolean {
+    if (!shouldAbortStartedTelegramTurn(shuttingDown, coroutineActive)) return false
+    runCatching { job?.cancel() }
+    return true
 }
 
 /** Process-lifetime cleanup scope for shutdown work that outlives the cancelled service scope. */

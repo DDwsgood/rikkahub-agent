@@ -126,4 +126,44 @@ class TelegramChunkerMarkdownTest {
         val input = "short reply"
         assertEquals(input, truncateForTelegramLiveEdit(input, 100))
     }
+
+    @Test
+    fun `long fence info line and marker never exceed requested chunk cap`() {
+        val longInfo = "```" + "x".repeat(120) + "\ncode line\n```"
+        for (n in listOf(20, 50, 100)) {
+            val chunks = chunkForTelegram(longInfo, n)
+            assertTrue(chunks.isNotEmpty())
+            assertTrue("n=$n produced over-cap chunk(s): ${chunks.map { it.length }}", chunks.all { it.length <= n })
+        }
+
+        val marker = "`".repeat(40)
+        val longMarker = "$marker\ncode\n$marker"
+        val chunks = chunkForTelegram(longMarker, 15)
+        assertTrue(chunks.isNotEmpty())
+        assertTrue("long marker chunks must respect cap: ${chunks.map { it.length }}", chunks.all { it.length <= 15 })
+        assertEquals(
+            "long-marker content must be preserved apart from trimmed newline boundaries",
+            longMarker.filter { it != '\n' },
+            chunks.joinToString("").filter { it != '\n' },
+        )
+    }
+
+    @Test
+    fun `four space indented fence line does not close code block`() {
+        val input = "```\nline1\n    ```\nline2\n" + "x".repeat(80) + "\n```"
+        val chunks = chunkForTelegram(input, 24)
+        assertTrue(chunks.isNotEmpty())
+        assertTrue("chunks must respect cap: ${chunks.map { it.length }}", chunks.all { it.length <= 24 })
+        assertTrue("indented fence line must stay inside fenced chunks", chunks.any { it.contains("    ```") })
+        assertTrue("fence must be reopened after crossing a chunk boundary", chunks.count { it.contains("```") } >= 2)
+    }
+
+    @Test
+    fun `n equals one with fences terminates within cap and preserves content`() {
+        val input = "```\nabc\n```"
+        val chunks = chunkForTelegram(input, 1)
+        assertTrue(chunks.isNotEmpty())
+        assertTrue(chunks.all { it.length <= 1 })
+        assertEquals(input, chunks.joinToString(""))
+    }
 }

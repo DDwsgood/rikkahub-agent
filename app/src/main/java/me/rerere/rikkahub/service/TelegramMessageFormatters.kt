@@ -33,8 +33,8 @@ import me.rerere.rikkahub.data.bot.ConversationRedactor
  */
 
 private val UNTERMINATED_PEM_REGEX = Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*""")
-private val TELEGRAM_BOT_TOKEN_REGEX = Regex("""(?<![A-Za-z0-9_-])\d{5,12}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])""")
-private val URL_USERINFO_REGEX = Regex("""(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@""")
+private val TELEGRAM_BOT_TOKEN_REGEX = Regex("""\d{5,12}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])""")
+private val URL_USERINFO_REGEX = Regex("""(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^@/\s]+)@""")
 private val URL_QUERY_SECRET_REGEX = Regex(
     """(?i)([?&](?:token|access_token|refresh_token|id_token|key|api_key|apikey|secret|signature|sig|password|auth)=)([^&#\s"']+)""",
 )
@@ -43,7 +43,7 @@ private val CLI_SECRET_FLAG_REGEX = Regex(
     """(?i)(--[a-z0-9-]*(?:token|password|passwd|passphrase|secret|api-?key|private-?key)[a-z0-9-]*\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)""",
 )
 private val SENSITIVE_ASSIGNMENT_REGEX = Regex(
-    """(?i)((?:["']?(?:authorization|proxy-authorization|www-authenticate|cookie|set-cookie|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|csrf[_-]?token|token|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|secret|password|passwd|pwd|passphrase|private[_-]?key|credentials?)["']?\s*[:=]\s*))(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\s,;}{\[\]\r\n]+)""",
+    """(?i)((?:["']?(?:authorization|proxy-authorization|www-authenticate|cookie|set-cookie|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|csrf[_-]?token|token|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|secret|password|passwd|pwd|passphrase|private[_-]?key|credentials?|auth|sig|signature|bearer)["']?\s*[:=]\s*))(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\s,;}{\[\]\r\n]+)""",
 )
 
 private val SENSITIVE_KEY_EXACT = setOf(
@@ -52,14 +52,21 @@ private val SENSITIVE_KEY_EXACT = setOf(
     "cookies", "privatekey", "apikey", "xapikey", "accesstoken", "refreshtoken",
     "idtoken", "authtoken", "bottoken", "sessiontoken", "csrftoken", "secretkey",
     "clientsecret", "webhooksecret", "credential", "credentials", "privatekeypem",
+    "auth", "sig", "signature", "bearer",
 )
 private val SENSITIVE_KEY_SUFFIXES = listOf(
     "token", "password", "passwd", "passphrase", "secret", "privatekey", "apikey",
-    "credential", "credentials", "cookie", "authorization",
+    "credential", "credentials", "cookie", "authorization", "auth", "signature",
 )
 private val SENSITIVE_KEY_CONTAINS = listOf(
-    "password", "passphrase", "privatekey", "apikey", "authorization", "cookie", "secret",
+    "password", "passphrase", "privatekey", "apikey", "authorization", "cookie",
 )
+private val SENSITIVE_KEY_WORDS = setOf(
+    "secret", "secrets", "token", "tokens", "password", "passwd", "passphrase",
+    "auth", "authorization", "sig", "signature", "bearer", "cookie", "apikey",
+    "credential", "credentials", "privatekey",
+)
+private val CAMEL_CASE_BOUNDARY_REGEX = Regex("""([a-z0-9])([A-Z])""")
 
 /**
  * Redact secrets from arbitrary tool args / output text before display to Telegram.
@@ -112,7 +119,14 @@ private fun isSensitiveTelegramKey(key: String): Boolean {
     if (normalized.isEmpty()) return false
     if (normalized in SENSITIVE_KEY_EXACT) return true
     if (SENSITIVE_KEY_SUFFIXES.any { normalized.endsWith(it) }) return true
-    return SENSITIVE_KEY_CONTAINS.any { normalized.contains(it) }
+    if (SENSITIVE_KEY_CONTAINS.any { normalized.contains(it) }) return true
+    // Whole-word matching avoids false positives such as "secretary" while still catching
+    // snake_case/kebab-case and camelCase variants like "db_secret_value" / "secretValue".
+    val words = CAMEL_CASE_BOUNDARY_REGEX.replace(key, "\$1 \$2")
+        .lowercase()
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.isNotEmpty() }
+    return words.any { it in SENSITIVE_KEY_WORDS }
 }
 
 private fun redactSensitiveText(raw: String): String {
@@ -308,11 +322,10 @@ internal fun classifyToolOutput(executed: Boolean, raw: String): Pair<String, St
     return runCatching {
         classifyToolOutputInternal(raw)
     }.getOrElse {
-        val preview = elideTelegramDisplay(
-            redactTelegramDisplay(raw.take(80).replace("\n", " ").trim()),
-            80,
-        )
-        "✅" to preview
+        // Redact the complete text FIRST so a secret crossing the 80-char elide boundary is
+        // still recognized and scrubbed as a whole before truncation.
+        val safe = redactTelegramDisplay(raw).replace('\n', ' ').trim()
+        "✅" to elideTelegramDisplay(safe, 80)
     }
 }
 
@@ -323,8 +336,8 @@ private fun classifyToolOutputInternal(raw: String): Pair<String, String> {
         Json.parseToJsonElement(raw).jsonObject
     }.getOrNull()
     if (obj == null) {
-        val preview = raw.take(80).replace("\n", " ").trim()
-        return "✅" to elideTelegramDisplay(redactTelegramDisplay(preview), 80)
+        val safe = redactTelegramDisplay(raw).replace('\n', ' ').trim()
+        return "✅" to elideTelegramDisplay(safe, 80)
     }
     // Error envelope wins: error key (primitive or structured) OR success:false.
     val errorElement = obj["error"]

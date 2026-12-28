@@ -243,6 +243,28 @@ class TelegramMalformedTokenRedactionTest {
         ) ?: ""
         assertFalse(noMethod.contains("defSECRET"))
         assertFalse(noMethod.contains("123:abc"))
+
+        val fileSlash = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123:abc/defSECRET/file.jpg",
+            emptyList(),
+        ) ?: ""
+        assertFalse(fileSlash.contains("defSECRET"))
+        assertFalse(fileSlash.contains("123:abc"))
+        assertTrue(fileSlash.contains("***REDACTED***"))
+
+        val fileSpace = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123:abc defSECRET/file.jpg",
+            emptyList(),
+        ) ?: ""
+        assertFalse(fileSpace.contains("defSECRET"))
+        assertFalse(fileSpace.contains("123:abc"))
+
+        val cleanFile = redactTelegramSecrets(
+            "https://api.telegram.org/file/bot123456:VALID_TOKEN_SECRET_ABCDEF/documents/file.bin",
+            emptyList(),
+        ) ?: ""
+        assertFalse(cleanFile.contains("VALID_TOKEN_SECRET"))
+        assertTrue(cleanFile.contains("/documents/file.bin"))
     }
 
     @Test

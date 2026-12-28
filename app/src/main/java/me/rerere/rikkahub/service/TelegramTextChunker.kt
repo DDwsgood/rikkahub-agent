@@ -15,8 +15,9 @@ package me.rerere.rikkahub.service
  * Fenced code blocks (``` or ~~~) that cross a chunk boundary are split into
  * independently-valid markdown chunks: the current chunk is closed with the fence
  * marker and the next chunk is prefixed with the original opening fence line (including
- * its language info string). This keeps TelegramHtmlRenderer from treating the rest of
- * the message as code or producing an orphaned/unclosed fence.
+ * its language info string). When an opening line/marker is too long to fit inside [n],
+ * the reopened fence degrades to the marker alone or plain chunks rather than exceeding
+ * the requested cap.
  *
  * Internal so the unit test in `:app`'s test source set can exercise it directly
  * — the production caller is `TelegramBotService.chunk`, which is a thin wrapper.
@@ -28,28 +29,96 @@ internal fun chunkForTelegram(s: String, n: Int): List<String> {
     var rem = s
     var openFence: MarkdownFenceSpec? = null
     var atLineStart = true
+    val decorateFences = n >= MIN_FENCE_DECORATION_WIDTH
     while (rem.isNotEmpty()) {
-        val prefix = openFence?.let { it.openLine + "\n" }.orEmpty()
-        val budget = (n - prefix.length).coerceAtLeast(1)
-        var rawCut = if (rem.length <= budget) rem.length else chooseChunkCut(rem, budget)
-        var nextState = scanFenceState(openFence, atLineStart, rem.substring(0, rawCut))
-        var closeSuffix = fenceClosingSuffix(nextState.open, rem.substring(0, rawCut))
-        var guard = 0
-        while (prefix.length + rawCut + closeSuffix.length > n && rawCut > 1 && guard++ < 8) {
-            val overflow = prefix.length + rawCut + closeSuffix.length - n
-            val reducedBudget = (rawCut - overflow).coerceAtLeast(1)
-            val newCut = if (rem.length <= reducedBudget) rem.length else chooseChunkCut(rem, reducedBudget)
-            rawCut = if (newCut >= rawCut && rawCut > 1) rawCut - 1 else newCut
-            nextState = scanFenceState(openFence, atLineStart, rem.substring(0, rawCut))
-            closeSuffix = fenceClosingSuffix(nextState.open, rem.substring(0, rawCut))
+        var prefix = ""
+        var activeOpenFence = if (decorateFences) openFence else null
+        if (decorateFences && activeOpenFence != null) {
+            val minCut = minimalSafeCut(rem)
+            val fullPrefix = activeOpenFence.openLine + "\n"
+            val markerPrefix = activeOpenFence.marker + "\n"
+            val maxClose = activeOpenFence.marker.length + 1
+            when {
+                canFitOverhead(fullPrefix.length, maxClose, minCut, n) -> prefix = fullPrefix
+                canFitOverhead(markerPrefix.length, maxClose, minCut, n) -> prefix = markerPrefix
+                else -> {
+                    // Decoration cannot fit inside n: degrade to plain chunks.
+                    activeOpenFence = null
+                    openFence = null
+                }
+            }
         }
+        if (!decorateFences) {
+            activeOpenFence = null
+            openFence = null
+        }
+
+        val budget = (n - prefix.length).coerceAtLeast(1)
+        var rawCut = chooseChunkCut(rem, budget)
+        var nextState = if (decorateFences) {
+            scanFenceState(activeOpenFence, atLineStart, rem.substring(0, rawCut))
+        } else {
+            FenceScanState(open = null, atLineStart = false)
+        }
+        var closeSuffix = if (decorateFences) {
+            fenceClosingSuffixForBudget(nextState.open, rem.substring(0, rawCut), n)
+        } else {
+            ""
+        }
+        if (decorateFences && nextState.open != null && !canDecorateFence(nextState.open, n)) {
+            nextState = FenceScanState(open = null, atLineStart = nextState.atLineStart)
+            closeSuffix = ""
+        }
+
+        // Enforce the cap using the actual prefix/closer that will be emitted. The loop
+        // always makes progress by shrinking rawCut, dropping the closer, or dropping the
+        // prefix; the only permitted over-cap chunk is a single surrogate pair when n == 1.
+        while (prefix.length + rawCut + closeSuffix.length > n) {
+            val excess = prefix.length + rawCut + closeSuffix.length - n
+            val targetBudget = (rawCut - excess).coerceAtLeast(1)
+            val newCut = chooseChunkCut(rem, targetBudget)
+            if (newCut < rawCut) {
+                rawCut = newCut
+                if (decorateFences) {
+                    nextState = scanFenceState(activeOpenFence, atLineStart, rem.substring(0, rawCut))
+                    closeSuffix = fenceClosingSuffixForBudget(
+                        nextState.open,
+                        rem.substring(0, rawCut),
+                        n,
+                    )
+                    if (nextState.open != null && !canDecorateFence(nextState.open, n)) {
+                        nextState = FenceScanState(open = null, atLineStart = nextState.atLineStart)
+                        closeSuffix = ""
+                    }
+                }
+                continue
+            }
+            if (closeSuffix.isNotEmpty()) {
+                closeSuffix = ""
+                nextState = FenceScanState(open = null, atLineStart = nextState.atLineStart)
+                continue
+            }
+            if (prefix.isNotEmpty()) {
+                prefix = ""
+                if (decorateFences) {
+                    nextState = scanFenceState(null, atLineStart, rem.substring(0, rawCut))
+                    closeSuffix = ""
+                }
+                continue
+            }
+            // A surrogate pair cannot be split, so n == 1 yields a 2-code-unit pair chunk.
+            break
+        }
+
         val rawSegment = rem.substring(0, rawCut)
         out.add(prefix + rawSegment + closeSuffix)
-        openFence = nextState.open
+        openFence = if (decorateFences) nextState.open else null
         var nextRem = rem.substring(rawCut)
         if (nextRem.isNotEmpty()) {
             if (openFence == null) {
-                val trimmed = nextRem.trimStart('\n')
+                // n == 1 must not discard a newline when the single-character cut stopped
+                // just before it; keep it as its own chunk so concatenation is lossless.
+                val trimmed = if (n == 1) nextRem else nextRem.trimStart('\n')
                 atLineStart = if (trimmed.length != nextRem.length) true else nextState.atLineStart
                 nextRem = trimmed
             } else {
@@ -68,6 +137,8 @@ internal fun chunkForTelegram(s: String, n: Int): List<String> {
     return out
 }
 
+private const val MIN_FENCE_DECORATION_WIDTH = 9
+
 private data class MarkdownFenceSpec(
     val marker: String,
     val openLine: String,
@@ -78,9 +149,26 @@ private data class FenceScanState(
     val atLineStart: Boolean,
 )
 
-private fun fenceClosingSuffix(open: MarkdownFenceSpec?, rawSegment: String): String {
-    if (open == null) return ""
-    return if (rawSegment.endsWith('\n')) open.marker else "\n" + open.marker
+private fun minimalSafeCut(rem: String): Int =
+    if (rem.length >= 2 && rem[0].isHighSurrogate() && rem[1].isLowSurrogate()) 2 else 1
+
+private fun canFitOverhead(prefixLength: Int, maxCloseLength: Int, minCut: Int, n: Int): Boolean =
+    prefixLength + maxCloseLength + minCut <= n
+
+private fun canDecorateFence(open: MarkdownFenceSpec?, n: Int): Boolean {
+    if (open == null) return true
+    // Marker-only reopen + newline, at least one content code unit, newline + close marker.
+    return open.marker.length * 2 + 3 <= n
+}
+
+private fun fenceClosingSuffixForBudget(
+    open: MarkdownFenceSpec?,
+    rawSegment: String,
+    n: Int,
+): String {
+    if (open == null || !canDecorateFence(open, n)) return ""
+    val suffix = if (rawSegment.endsWith('\n')) open.marker else "\n" + open.marker
+    return if (suffix.length <= n) suffix else ""
 }
 
 private fun parseOpeningFenceLine(line: String): MarkdownFenceSpec? {
@@ -100,11 +188,15 @@ private fun parseOpeningFenceLine(line: String): MarkdownFenceSpec? {
 }
 
 private fun isClosingFenceLine(line: String, open: MarkdownFenceSpec): Boolean {
-    val trimmed = line.trim()
-    if (trimmed.isEmpty()) return false
+    var indent = 0
+    while (indent < line.length && line[indent] == ' ') indent++
+    if (indent > 3 || indent >= line.length) return false
     val ch = open.marker[0]
-    val count = trimmed.takeWhile { it == ch }.length
-    return count >= open.marker.length && count == trimmed.length
+    val rest = line.substring(indent)
+    val count = rest.takeWhile { it == ch }.length
+    if (count < open.marker.length) return false
+    // CommonMark: a closing fence may only be followed by spaces/tabs (or CR).
+    return rest.substring(count).all { it == ' ' || it == '\t' || it == '\r' }
 }
 
 private fun scanFenceState(

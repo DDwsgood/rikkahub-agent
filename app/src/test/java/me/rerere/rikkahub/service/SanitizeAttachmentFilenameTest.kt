@@ -231,6 +231,30 @@ class SanitizeAttachmentFilenameTest {
     // ---- pruneInbox ----
 
     @Test
+    fun `leading whitespace or control characters cannot bypass hidden-file stripping`() {
+        assertEquals("hidden", sanitizeAttachmentFilename(" .hidden", "abc123", "bin"))
+        assertEquals("hidden", sanitizeAttachmentFilename("\u0001.hidden", "abc123", "bin"))
+        assertEquals("x", sanitizeAttachmentFilename(".. .x", "abc123", "bin"))
+    }
+
+    @Test
+    fun `fallback extension and file path extension are sanitized and bounded`() {
+        val rawExt = "p/df\u0001" + "x".repeat(40)
+        val fallback = sanitizeAttachmentFilename(null, "ABCDEFGH", rawExt)
+        assertTrue("fallback length=${fallback.length}", fallback.length <= 200)
+        assertFalse(fallback.contains('/'))
+        assertFalse(fallback.contains('\u0001'))
+        assertTrue(Regex("""\.[A-Za-z0-9]{1,16}$""").containsMatchIn(fallback))
+
+        assertEquals("bin", safeTelegramFileExtension("documents/file", "bin"))
+        assertEquals("jpg", safeTelegramFileExtension("photos/photo", "jpg"))
+        assertEquals("pdf", safeTelegramFileExtension("documents/a.pdf", "bin"))
+        val longExt = safeTelegramFileExtension("documents/a." + "x".repeat(100), "bin")
+        assertEquals(16, longExt.length)
+        assertTrue(longExt.all { it.isLetterOrDigit() })
+    }
+
+    @Test
     fun `pruneInbox removes files older than 24 hours and keeps fresh files and directories`() {
         val dir = Files.createTempDirectory("telegram-inbox-prune-test").toFile()
         try {

@@ -185,7 +185,7 @@ class TelegramKeyboardsTest {
         assertNull(parseClarifyCallbackData("clr:0:0:" + "x".repeat(58)))
         assertNull(parseApprovalCallbackData("apv:1:" + "😀".repeat(20)))
         assertNull(parseApprovalCallbackData("apv:1"))
-        assertNull(parseClarifyCallbackData("clr:0:0:~missing"))
+        assertNull(parseClarifyCallbackData("clr:0:0:~t999999"))
         assertNull(parseClarifyCallbackData("clr:bad:0:call-1"))
 
         val token = TelegramCallbackTokenRegistry.register("call-long", nowMs = 1_000L)
@@ -194,6 +194,89 @@ class TelegramKeyboardsTest {
             parseApprovalCallbackData("apv:1:$token", nowMs = 1_000L + TelegramCallbackTokenRegistry.TOKEN_TTL_MS + 1L),
         )
         assertEquals("call-long", resolveCallbackToolCallRef("call-long", nowMs = 1_000L))
-        assertNull(resolveCallbackToolCallRef("~unknown", nowMs = 1_000L))
+        assertNull(resolveCallbackToolCallRef("~t999999", nowMs = 1_000L))
+    }
+
+    @Test
+    fun `active prompt tokens are protected from TTL expiry and capacity eviction`() {
+        val now = 1_000L
+        val protectedId = "toolu_protected_" + "x".repeat(70)
+        val protectedToken = TelegramCallbackTokenRegistry.register(
+            protectedId,
+            nowMs = now,
+            protectActive = true,
+        )
+        assertTrue(TelegramCallbackTokenRegistry.isTokenRef(protectedToken))
+
+        // Protected active prompt never expires after the legacy 24h TTL.
+        assertEquals(
+            protectedId,
+            TelegramCallbackTokenRegistry.resolve(
+                protectedToken,
+                nowMs = now + TelegramCallbackTokenRegistry.TOKEN_TTL_MS + 1L,
+            ),
+        )
+
+        // Fill well past MAX_ENTRIES with unprotected tokens; the active token must survive.
+        repeat(TelegramCallbackTokenRegistry.MAX_ENTRIES + 10) { index ->
+            TelegramCallbackTokenRegistry.register("call-$index", nowMs = now + 10L + index)
+        }
+        assertEquals(
+            protectedId,
+            TelegramCallbackTokenRegistry.resolve(
+                protectedToken,
+                nowMs = now + TelegramCallbackTokenRegistry.TOKEN_TTL_MS + 2L,
+            ),
+        )
+    }
+
+    @Test
+    fun `expired token records retired tool id for pending cleanup`() {
+        val now = 1_000L
+        val token = TelegramCallbackTokenRegistry.register("call-expiring", nowMs = now)
+        assertNull(
+            TelegramCallbackTokenRegistry.resolve(
+                token,
+                nowMs = now + TelegramCallbackTokenRegistry.TOKEN_TTL_MS + 1L,
+            ),
+        )
+        assertEquals(
+            "call-expiring",
+            TelegramCallbackTokenRegistry.resolveRetiredToolCallId(token),
+        )
+        assertEquals(0, TelegramCallbackTokenRegistry.count())
+    }
+
+    @Test
+    fun `raw tool ids starting with tilde remain parseable alongside generated tokens`() {
+        val rawApproval = parseApprovalCallbackData("apv:1:~legacy-call")
+        assertEquals("~legacy-call", rawApproval?.toolCallId)
+        val rawApprovalLetters = parseApprovalCallbackData("apv:1:~legacycall")
+        assertEquals("~legacycall", rawApprovalLetters?.toolCallId)
+        val rawClarify = parseClarifyCallbackData("clr:0:0:~raw-call")
+        assertEquals("~raw-call", rawClarify?.toolCallId)
+
+        val longId = "toolu_" + "y".repeat(90)
+        val keyboard = buildClarifyKeyboard(longId, qIdx = 0, options = listOf("A"))
+        val token = collectCallbackData(keyboard)
+            .mapNotNull { parseClarifyCallbackData(it)?.toolCallId }
+            .firstOrNull { it == longId }
+        assertNotNull("generated short token must resolve", token)
+        assertFalse(TelegramCallbackTokenRegistry.isTokenRef("~missing"))
+        assertEquals(longId, resolveCallbackToolCallRef(TelegramCallbackTokenRegistry.register(longId).also {
+            assertTrue(TelegramCallbackTokenRegistry.isTokenRef(it))
+        }))
+    }
+
+    @Test
+    fun `successful removal clears token and pending registry count`() {
+        val longId = "toolu_remove_" + "z".repeat(80)
+        val token = TelegramCallbackTokenRegistry.register(longId, protectActive = true)
+        assertEquals(longId, parseApprovalCallbackData("apv:1:$token")?.toolCallId)
+        assertEquals(1, TelegramCallbackTokenRegistry.count())
+
+        TelegramCallbackTokenRegistry.removeForToolCall(longId)
+        assertEquals(0, TelegramCallbackTokenRegistry.count())
+        assertNull(parseApprovalCallbackData("apv:1:$token"))
     }
 }

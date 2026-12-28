@@ -63,51 +63,79 @@ internal fun requireCallbackDataFits(data: String): String {
 internal object TelegramCallbackTokenRegistry {
     const val TOKEN_TTL_MS: Long = 24L * 60 * 60 * 1000
     const val MAX_ENTRIES: Int = 256
-    private const val TOKEN_PREFIX = "~"
+    private const val RETIRED_MAX_ENTRIES: Int = 256
+    private const val TOKEN_PREFIX = "~t"
+    private val TOKEN_REF_REGEX = Regex("""^~t\d+$""")
 
     private data class Entry(
         val token: String,
         val toolCallId: String,
         val createdAtMs: Long,
+        val protected: Boolean = false,
     )
 
     private val byToolCallId = ConcurrentHashMap<String, Entry>()
     private val byToken = ConcurrentHashMap<String, Entry>()
+    // Recently expired/evicted token -> toolCallId, bounded. Lets callback handlers cancel a
+    // pending prompt instead of only showing "expired" while leaving the turn parked forever.
+    private val retiredByToken = LinkedHashMap<String, String>()
     private val nextToken = AtomicLong(0)
 
-    fun isTokenRef(ref: String): Boolean = ref.startsWith(TOKEN_PREFIX)
+    /** Generated short tokens are `~t<digits>`; raw toolCallIds starting with `~` stay raw. */
+    fun isTokenRef(ref: String): Boolean = TOKEN_REF_REGEX.matches(ref)
 
     @Synchronized
-    fun register(toolCallId: String, nowMs: Long = System.currentTimeMillis()): String {
+    fun register(
+        toolCallId: String,
+        nowMs: Long = System.currentTimeMillis(),
+        protectActive: Boolean = false,
+    ): String {
         pruneExpiredLocked(nowMs)
         val existing = byToolCallId[toolCallId]
-        if (existing != null && nowMs - existing.createdAtMs <= TOKEN_TTL_MS) {
+        if (existing != null && (existing.protected || nowMs - existing.createdAtMs <= TOKEN_TTL_MS)) {
+            if (protectActive && !existing.protected) {
+                val upgraded = existing.copy(protected = true)
+                byToolCallId[toolCallId] = upgraded
+                byToken[upgraded.token] = upgraded
+            }
             return existing.token
         }
-        if (existing != null) removeEntryLocked(existing)
+        if (existing != null) evictEntryLocked(existing)
         while (byToolCallId.size >= MAX_ENTRIES) {
-            val oldest = byToolCallId.values.minWithOrNull(
+            // Never evict an active/pending prompt token by LRU; only retired/unprotected
+            // entries are eviction candidates. If every entry is protected, allow growth
+            // instead of silently breaking a live approval keyboard.
+            val oldestEvictable = byToolCallId.values.filter { !it.protected }.minWithOrNull(
                 compareBy<Entry> { it.createdAtMs }.thenBy { it.token }
             ) ?: break
-            removeEntryLocked(oldest)
+            evictEntryLocked(oldestEvictable)
         }
-        val token = "$TOKEN_PREFIX${nextToken.incrementAndGet().toString(36)}"
-        val entry = Entry(token = token, toolCallId = toolCallId, createdAtMs = nowMs)
+        val token = "$TOKEN_PREFIX${nextToken.incrementAndGet()}"
+        val entry = Entry(
+            token = token,
+            toolCallId = toolCallId,
+            createdAtMs = nowMs,
+            protected = protectActive,
+        )
         byToolCallId[toolCallId] = entry
         byToken[token] = entry
         return token
     }
 
-    /** Non-consuming lookup. Expired/unknown tokens return null and are evicted when expired. */
+    /** Non-consuming lookup. Expired/unknown unprotected tokens return null and are evicted. */
     @Synchronized
     fun resolve(token: String, nowMs: Long = System.currentTimeMillis()): String? {
         val entry = byToken[token] ?: return null
-        if (nowMs - entry.createdAtMs > TOKEN_TTL_MS) {
-            removeEntryLocked(entry)
+        if (!entry.protected && nowMs - entry.createdAtMs > TOKEN_TTL_MS) {
+            evictEntryLocked(entry)
             return null
         }
         return entry.toolCallId
     }
+
+    /** Looks up the toolCallId of a recently expired/evicted short token for pending cleanup. */
+    @Synchronized
+    fun resolveRetiredToolCallId(token: String): String? = retiredByToken[token]
 
     @Synchronized
     fun remove(token: String) {
@@ -127,8 +155,20 @@ internal object TelegramCallbackTokenRegistry {
     }
 
     private fun pruneExpiredLocked(nowMs: Long) {
-        val expired = byToken.values.filter { nowMs - it.createdAtMs > TOKEN_TTL_MS }
-        expired.forEach { removeEntryLocked(it) }
+        val expired = byToken.values.filter {
+            !it.protected && nowMs - it.createdAtMs > TOKEN_TTL_MS
+        }
+        expired.forEach { evictEntryLocked(it) }
+    }
+
+    private fun evictEntryLocked(entry: Entry) {
+        removeEntryLocked(entry)
+        retiredByToken.remove(entry.token)
+        retiredByToken[entry.token] = entry.toolCallId
+        while (retiredByToken.size > RETIRED_MAX_ENTRIES) {
+            val oldestKey = retiredByToken.keys.firstOrNull() ?: break
+            retiredByToken.remove(oldestKey)
+        }
     }
 
     private fun removeEntryLocked(entry: Entry) {
@@ -143,6 +183,7 @@ internal object TelegramCallbackTokenRegistry {
     fun clear() {
         byToolCallId.clear()
         byToken.clear()
+        retiredByToken.clear()
     }
 }
 
@@ -514,7 +555,7 @@ internal fun buildApprovalKeyboard(
     val callbackRef = if (rawCallbackFits) {
         toolCallId
     } else {
-        TelegramCallbackTokenRegistry.register(toolCallId)
+        TelegramCallbackTokenRegistry.register(toolCallId, protectActive = true)
     }
     return buildJsonObject {
         val allowsStandingGrant = toolName == null ||
@@ -565,7 +606,7 @@ internal fun buildClarifyKeyboard(toolCallId: String, qIdx: Int, options: List<S
     val callbackRef = if (rawCallbackFits) {
         toolCallId
     } else {
-        TelegramCallbackTokenRegistry.register(toolCallId)
+        TelegramCallbackTokenRegistry.register(toolCallId, protectActive = true)
     }
     return buildJsonObject {
         put("inline_keyboard", buildJsonArray {

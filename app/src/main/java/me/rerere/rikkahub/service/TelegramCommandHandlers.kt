@@ -2,14 +2,17 @@ package me.rerere.rikkahub.service
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
@@ -156,34 +159,30 @@ internal suspend fun TelegramBotService.cancelStaleApprovalKeyboards(chatId: Lon
 
 internal suspend fun TelegramBotService.handleResetCommand(chatId: Long) {
     // Cancel any in-flight generation for the OLD conversation before unmapping it.
-    // Otherwise the stuck turn keeps burning tokens even after /new — the user thinks
-    // they got a clean slate while the model is still churning on the previous prompt.
+    // Use the owned-turn path so an approval-resumed generation on shared MAIN_BOT is
+    // stopped too, while an unrelated phone turn on the same conversation stays untouched.
     val existing = chatRepo.getByChatId(chatId)
-    activeGenerationJobsByChat.remove(chatId)?.cancel()
-    if (existing != null) {
-        runCatching { Uuid.parse(existing.conversationId) }.getOrNull()?.let { convId ->
-            if (convId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
-                runCatching { chatService.stopGeneration(convId) }
-                // /new also drops the old conversation's "Allow for this chat" grants so
-                // a fresh conversation starts with a clean approval slate. "Always Allow"
-                // grants persist (they live in DataStore, scoped globally — the user
-                // revokes them via Settings → Tool approvals).
-                me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(convId)
-                // Drop the system-prompt addendum too; the next inbound message rebuilds
-                // it with the firstTurnOfChat hint set, matching a true fresh chat.
-                me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(convId)
-                // Drop the in-memory ChatService session entry so a straggler can't
-                // resurrect the conversation by writing back via getOrCreateSession.
-                chatService.dropSession(convId)
-                // Release any headless browser session held for this conv — browser_done no
-                // longer auto-releases (so sessions persist across LLM turns), so /new is
-                // the user's explicit close signal. Releases ~30 MB and unbinds the
-                // BrowserController so the next browser_open starts fresh.
-                runCatching {
-                    me.rerere.rikkahub.browser.BrowserController.unbindHeadless(convId.toString())
-                    me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(convId.toString())
-                }
-            }
+    val existingConvId = existing?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+    this.stopOwnedTelegramTurnForChat(chatId, existingConvId)
+    if (existingConvId != null && existingConvId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
+        // /new also drops the old conversation's "Allow for this chat" grants so
+        // a fresh conversation starts with a clean approval slate. "Always Allow"
+        // grants persist (they live in DataStore, scoped globally — the user
+        // revokes them via Settings → Tool approvals).
+        me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(existingConvId)
+        // Drop the system-prompt addendum too; the next inbound message rebuilds
+        // it with the firstTurnOfChat hint set, matching a true fresh chat.
+        me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(existingConvId)
+        // Drop the in-memory ChatService session entry so a straggler can't
+        // resurrect the conversation by writing back via getOrCreateSession.
+        chatService.dropSession(existingConvId)
+        // Release any headless browser session held for this conv — browser_done no
+        // longer auto-releases (so sessions persist across LLM turns), so /new is
+        // the user's explicit close signal. Releases ~30 MB and unbinds the
+        // BrowserController so the next browser_open starts fresh.
+        runCatching {
+            me.rerere.rikkahub.browser.BrowserController.unbindHeadless(existingConvId.toString())
+            me.rerere.rikkahub.browser.HeadlessBrowserSessionPool.release(existingConvId.toString())
         }
     }
     // Cancel the parked handleLlmTurn coroutine if any so the per-chat mutex
@@ -218,13 +217,18 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
         try { client.sendMessage(chatId, "🛑 Nothing to stop — no active conversation in this chat.") } catch (_: Throwable) {}
         return
     }
-    val convId = try { Uuid.parse(mapping.conversationId) } catch (_: Throwable) {
+    val mappedConvId = try { Uuid.parse(mapping.conversationId) } catch (_: Throwable) {
         try { client.sendMessage(chatId, "🛑 Could not resolve the conversation id. Try /new.") } catch (_: Throwable) {}
         return
     }
+    val convId = ownedTurnConversationByChat.remove(chatId) ?: mappedConvId
     val ownedJob = activeGenerationJobsByChat.remove(chatId)
     ownedJob?.cancel()
-    chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
+    withContext(NonCancellable) {
+        me.rerere.rikkahub.utils.runSuspendCatching {
+            chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
+        }
+    }
     // ALSO cancel the handleLlmTurn coroutine if it's parked waiting for a new
     // generation that won't come (typical when /stop is sent during the gap between
     // approval iterations). Without this, the per-chat mutex stays held forever.
@@ -545,10 +549,15 @@ internal suspend fun TelegramBotService.hasInFlightApprovedTool(chatId: Long): B
  */
 internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
     val mapping = chatRepo.getByChatId(chatId) ?: return
-    val convId = runCatching { Uuid.parse(mapping.conversationId) }.getOrNull() ?: return
+    val mappedConvId = runCatching { Uuid.parse(mapping.conversationId) }.getOrNull() ?: return
+    val convId = ownedTurnConversationByChat.remove(chatId) ?: mappedConvId
     val ownedJob = activeGenerationJobsByChat.remove(chatId)
     ownedJob?.cancel()
-    chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
+    withContext(NonCancellable) {
+        me.rerere.rikkahub.utils.runSuspendCatching {
+            chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
+        }
+    }
     turnJobs.remove(chatId)?.let { runCatching { it.cancelAndJoin() } }
     cancelStaleApprovalKeyboards(chatId, reason = "auto-cancelled by new message")
     runCatching {
@@ -563,6 +572,11 @@ internal data class TelegramRescueImageTarget(
     val file: java.io.File,
     val caption: String,
 )
+
+private val TELEGRAM_RESCUE_IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+
+private fun JsonElement?.telegramPrimitiveContentOrNull(): String? =
+    (this as? JsonPrimitive)?.contentOrNull
 
 /**
  * Pure selection/allowlist stage for the empty-final-reply image rescue. Tool output paths
@@ -590,15 +604,15 @@ internal fun findTelegramRescueImageTarget(
                 as? kotlinx.serialization.json.JsonObject
         }.getOrNull() ?: continue
         // Tools emit success either as a JSON boolean (`put("success", true)`) or
-        // a quoted-string boolean. JsonPrimitive.booleanOrNull handles the boolean
-        // case; toBooleanStrictOrNull catches the string case. Either path = ok.
-        val ok = parsed["success"]?.jsonPrimitive?.let { p ->
+        // a quoted-string boolean. Handle non-primitive JSON values without throwing.
+        val successValue = parsed["success"] as? JsonPrimitive
+        val ok = successValue?.let { p ->
             p.booleanOrNull ?: p.contentOrNull?.toBooleanStrictOrNull()
         } == true
         if (!ok) continue
         val candidatePaths = buildList<String> {
             for (key in listOf("gallery_path", "file_path", "path")) {
-                parsed[key]?.jsonPrimitive?.contentOrNull
+                parsed[key].telegramPrimitiveContentOrNull()
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() && !it.startsWith("(") }
                     ?.let(::add)
@@ -613,7 +627,8 @@ internal fun findTelegramRescueImageTarget(
         }
         val file = candidatePaths.asSequence()
             .mapNotNull { resolveLocalArtifactFile(it, allowedRoots) }
-            .firstOrNull() ?: continue
+            .firstOrNull { it.extension.lowercase() in TELEGRAM_RESCUE_IMAGE_EXTENSIONS }
+            ?: continue
         val caption = when (tool.toolName) {
             "take_photo" ->
                 "📸 (rescued — model captured the photo but didn't reply with a description)"
@@ -634,7 +649,13 @@ internal suspend fun rescueTelegramImageFromTools(
     sendPhoto: suspend (java.io.File, String) -> Unit,
 ): Boolean {
     if (!authorize()) return false
-    val target = findTelegramRescueImageTarget(tools, allowedRoots) ?: return false
+    val target = try {
+        findTelegramRescueImageTarget(tools, allowedRoots)
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        null
+    } ?: return false
     if (!authorize()) return false
     return try {
         sendPhoto(target.file, target.caption)
@@ -667,34 +688,40 @@ internal suspend fun TelegramBotService.tryRescueImageFromTurn(
     chatId: Long,
     authorize: suspend () -> Boolean = { true },
 ): Boolean {
-    if (!authorize()) return false
-    val lastAssistant = runCatching {
-        val conv = chatService.getConversationFlow(convId).value
-        conv.currentMessages.drop(baselineMessageCount)
-            .lastOrNull { it.role == MessageRole.ASSISTANT }
-    }.getOrNull() ?: return false
-    val tools = lastAssistant.parts.filterIsInstance<UIMessagePart.Tool>()
-    if (tools.isEmpty()) return false
-    val allowedRoots = telegramOutboundMediaRoots(
-        filesDir = applicationContext.filesDir,
-        cacheDir = applicationContext.cacheDir,
-    )
-    return rescueTelegramImageFromTools(
-        tools = tools,
-        allowedRoots = allowedRoots,
-        authorize = authorize,
-        sendPhoto = { file, caption ->
-            try {
-                client.sendPhoto(chatId, file, caption)
-                Log.i(TAG, "tryRescueImageFromTurn: sent rescued artifact")
-            } catch (c: CancellationException) {
-                throw c
-            } catch (t: Throwable) {
-                Log.w(TAG, "tryRescueImageFromTurn: sendPhoto failed", t)
-                throw t
-            }
-        },
-    )
+    return try {
+        if (!authorize()) return false
+        val lastAssistant = runCatching {
+            val conv = chatService.getConversationFlow(convId).value
+            conv.currentMessages.drop(baselineMessageCount)
+                .lastOrNull { it.role == MessageRole.ASSISTANT }
+        }.getOrNull() ?: return false
+        val tools = lastAssistant.parts.filterIsInstance<UIMessagePart.Tool>()
+        if (tools.isEmpty()) return false
+        val allowedRoots = telegramOutboundMediaRoots(
+            filesDir = applicationContext.filesDir,
+            cacheDir = applicationContext.cacheDir,
+        )
+        rescueTelegramImageFromTools(
+            tools = tools,
+            allowedRoots = allowedRoots,
+            authorize = authorize,
+            sendPhoto = { file, caption ->
+                try {
+                    client.sendPhoto(chatId, file, caption)
+                    Log.i(TAG, "tryRescueImageFromTurn: sent rescued artifact")
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    Log.w(TAG, "tryRescueImageFromTurn: sendPhoto failed", t)
+                    throw t
+                }
+            },
+        )
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        false
+    }
 }
 
 /**

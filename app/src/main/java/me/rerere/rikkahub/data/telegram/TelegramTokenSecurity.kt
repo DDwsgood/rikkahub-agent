@@ -32,6 +32,24 @@ private val TELEGRAM_VALID_TOKEN_PREFIX = Regex("""^\d+:[A-Za-z0-9_-]+""")
 private val TELEGRAM_URL_HARD_TERMINATORS = charArrayOf('"', '\'', '<', '>', '`')
 private val TELEGRAM_URL_SEGMENT_DELIMITERS = charArrayOf('/', '?', '#', ' ', '\t', '\n', '\r')
 
+// Telegram Bot API getFile paths start with one of these directories. Keeping the path only
+// when it has a recognizable file-path prefix avoids preserving a malformed token suffix such
+// as `file/bot123:abc/defSECRET/file.jpg` after the first slash.
+private val TELEGRAM_FILE_PATH_CATEGORIES: Set<String> = setOf(
+    "photos", "documents", "videos", "video_notes", "music", "voice", "animations",
+    "stickers", "profile_photos", "thumbnails", "files", "passport", "certificates", "temp",
+)
+
+private fun isSafeTelegramFilePath(afterLeadingSlash: String): Boolean {
+    if (afterLeadingSlash.isEmpty() || afterLeadingSlash.length > 1024) return false
+    if (afterLeadingSlash.any { it.isWhitespace() }) return false
+    val firstSegment = afterLeadingSlash
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+    return firstSegment in TELEGRAM_FILE_PATH_CATEGORIES
+}
+
 // Methods called by TelegramBotClient (plus common Bot API methods). Used only to locate the
 // "/method" boundary after a malformed token so a malformed URL can keep its readable endpoint.
 private val TELEGRAM_BOT_METHODS: Set<String> = setOf(
@@ -135,7 +153,8 @@ private fun redactTelegramBotUrls(input: String): String {
             val afterMarker = region.removePrefix(TELEGRAM_REDACTED)
             val cleanSuffix = afterMarker.isEmpty() ||
                 afterMarker[0] in charArrayOf('?', '#') ||
-                (isFileUrl && afterMarker[0] == '/' && afterMarker.none { it.isWhitespace() })
+                (isFileUrl && afterMarker[0] == '/' &&
+                    isSafeTelegramFilePath(afterMarker.substring(1)))
             out.append(TELEGRAM_REDACTED)
             if (cleanSuffix) out.append(afterMarker)
             cursor = hardEnd
@@ -148,7 +167,8 @@ private fun redactTelegramBotUrls(input: String): String {
         } else {
             tokenEndRel == region.length ||
                 region[tokenEndRel] in charArrayOf('?', '#') ||
-                (isFileUrl && region[tokenEndRel] == '/' && region.none { it.isWhitespace() })
+                (isFileUrl && region[tokenEndRel] == '/' &&
+                    isSafeTelegramFilePath(region.substring(tokenEndRel + 1)))
         }
         if (tokenEndRel != null && cleanTokenBoundary) {
             out.append(TELEGRAM_REDACTED)

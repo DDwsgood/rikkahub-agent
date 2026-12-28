@@ -96,9 +96,10 @@ internal suspend fun downloadInboundPhotos(
                 Log.w(TAG, "downloadInboundPhotos: getFile returned no file_path for id=$fileId")
                 continue
             }
-            val ext = filePath.substringAfterLast('.', "jpg")
+            val ext = safeTelegramFileExtension(filePath, "jpg")
             // fileId suffix keeps two photos in the same message unique even within one ms.
-            val dest = uniqueFile(inboxDir, "photo_${System.currentTimeMillis()}_${fileId.takeLast(6)}.$ext")
+            val safeFileId = sanitizeFileIdSuffix(fileId.takeLast(6))
+            val dest = uniqueFile(inboxDir, "photo_${System.currentTimeMillis()}_$safeFileId.$ext")
             client.downloadFile(filePath, dest)
             images.add(UIMessagePart.Image(url = "file://${dest.absolutePath}"))
             paths.add(dest.absolutePath)
@@ -146,7 +147,7 @@ internal suspend fun downloadInboundAttachments(
                 Log.w(TAG, "downloadInboundAttachments: no file_path for ${att.fileId}")
                 continue
             }
-            val ext = filePath.substringAfterLast('.', "bin")
+            val ext = safeTelegramFileExtension(filePath, "bin")
             val safeName = sanitizeAttachmentFilename(att.originalFileName, att.fileId, ext)
             val dest = uniqueFile(inboxDir, safeName)
             client.downloadFile(filePath, dest)
@@ -233,12 +234,12 @@ internal fun buildPhotoNote(paths: List<String>): String {
  * Sanitize a Telegram-provided filename before using it as the on-disk filename in the
  * per-chat inbox. Cleans:
  * 1. Strip directory separators (use last path component only).
- * 2. Strip leading dots to avoid hidden-file names.
- * 3. Remove ASCII control characters (0x00–0x1F) and DEL (0x7F).
- * 4. Trim whitespace from both ends.
- * 5. Truncate to 200 chars preserving the file extension when the extension itself fits;
+ * 2. Remove ASCII control characters (0x00–0x1F) and DEL (0x7F).
+ * 3. Repeatedly trim whitespace and strip leading dots to avoid hidden-file names.
+ * 4. Truncate to 200 chars preserving the file extension when the extension itself fits;
  *    never produce a negative length or split a UTF-16 surrogate pair.
- * 6. If the result is empty after sanitization, fall back to `tg-<timestamp>-<fileIdSuffix>.<ext>`.
+ * 5. If the result is empty after sanitization, fall back to
+ *    `tg-<timestamp>-<sanitizedFileIdSuffix>.<sanitizedExt>` (ext alphanumeric, <=16 chars).
  */
 internal fun sanitizeAttachmentFilename(
     raw: String?,
@@ -248,13 +249,16 @@ internal fun sanitizeAttachmentFilename(
     if (!raw.isNullOrBlank()) {
         // 1. Take the last path component only (strip directory separators).
         var name = raw.replace('\\', '/').substringAfterLast('/')
-        // 2. Strip leading dots.
-        name = name.trimStart('.')
-        // 3. Remove control characters (including DEL).
+        // 2. Remove control characters (including DEL) before trimming/dot stripping so a
+        //    leading control char or space cannot hide a dot and yield a hidden filename.
         name = name.filter { it.code > 0x1F && it.code != 0x7F }
-        // 4. Trim whitespace.
-        name = name.trim()
-        // 5. Truncate to 200 chars, preserving extension when there is a reasonable one.
+        // 3. Repeatedly trim whitespace and leading dots until stable (handles ".. .x").
+        while (true) {
+            val next = name.trim().trimStart('.')
+            if (next == name) break
+            name = next
+        }
+        // 4. Truncate to 200 chars, preserving extension when there is a reasonable one.
         val maxLength = 200
         if (name.length > maxLength) {
             val lastDot = name.lastIndexOf('.')
@@ -278,8 +282,31 @@ internal fun sanitizeAttachmentFilename(
         }
         if (name.isNotEmpty()) return name
     }
-    // 6. Fallback.
-    return "tg-${System.currentTimeMillis()}-${fileId.takeLast(8)}.$fallbackExt"
+    // 5. Fallback with a sanitized, bounded extension and file-id suffix.
+    val safeExt = sanitizeFallbackExtension(fallbackExt)
+    val safeFileId = sanitizeFileIdSuffix(fileId.takeLast(8))
+    return "tg-${System.currentTimeMillis()}-$safeFileId.$safeExt"
+}
+
+/** Extracts a bounded alphanumeric extension from a Telegram getFile path. */
+internal fun safeTelegramFileExtension(filePath: String, defaultExt: String): String {
+    val fileName = filePath.substringAfterLast('/')
+    val rawExt = if ('.' in fileName) fileName.substringAfterLast('.') else defaultExt
+    return sanitizeFallbackExtension(rawExt.ifBlank { defaultExt })
+}
+
+internal fun sanitizeFallbackExtension(raw: String): String {
+    val cleaned = raw.filter { ch ->
+        ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
+    }.take(16)
+    return cleaned.ifEmpty { "bin" }
+}
+
+private fun sanitizeFileIdSuffix(raw: String): String {
+    val cleaned = raw.filter { ch ->
+        ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-'
+    }
+    return cleaned.ifEmpty { "file" }
 }
 
 private fun truncateFilenamePreservingSurrogates(s: String, maxLength: Int): String {

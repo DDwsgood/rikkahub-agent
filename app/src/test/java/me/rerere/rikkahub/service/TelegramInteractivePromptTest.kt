@@ -130,4 +130,52 @@ class TelegramInteractivePromptTest {
         assertNull(TelegramCallbackTokenRegistry.resolve(tokenRef))
         assertNull("stale button must resolve as expired", parseApprovalCallbackData("apv:1:$tokenRef"))
     }
+
+    @Test
+    fun `clarify and approval handlers clean tokens cancel expired prompts and rollback text mode`() {
+        val source = listOf(
+            java.io.File("src/main/java/me/rerere/rikkahub/service/TelegramBotService.kt"),
+            java.io.File("app/src/main/java/me/rerere/rikkahub/service/TelegramBotService.kt"),
+        ).firstOrNull { it.isFile }?.readText() ?: error("could not locate TelegramBotService.kt")
+
+        val clarifyStart = source.indexOf("private suspend fun handleClarifyCallback(")
+        val clarifyEnd = source.indexOf("private fun extractApprovalCallbackRef", clarifyStart)
+        assertTrue("could not locate handleClarifyCallback", clarifyStart >= 0 && clarifyEnd > clarifyStart)
+        val clarifyBody = source.substring(clarifyStart, clarifyEnd)
+        assertTrue("expired clarify callbacks must clean pending", clarifyBody.contains("cleanupExpiredClarifyCallback(cq)"))
+        assertTrue("clarify text prompt must use delivery result", clarifyBody.contains("deliverTelegramPromptMessage"))
+        assertTrue("clarify text mode must reset awaitingText before send", clarifyBody.contains("entry.awaitingText = false"))
+        assertTrue("clarify text mode sets awaitingText only after delivery", clarifyBody.contains("entry.awaitingText = true"))
+        assertTrue("failed clarify delivery must cancel pending tool", clarifyBody.contains("cancelPendingTool ="))
+
+        val cleanupStart = source.indexOf("private suspend fun cleanupExpiredClarifyCallback(")
+        val cleanupEnd = source.indexOf("private suspend fun tryResolveClarifyText", cleanupStart)
+        assertTrue("could not locate cleanupExpiredClarifyCallback", cleanupStart >= 0 && cleanupEnd > cleanupStart)
+        val cleanupBody = source.substring(cleanupStart, cleanupEnd)
+        assertTrue(cleanupBody.contains("chatService.handleToolApproval("))
+        assertTrue(cleanupBody.contains("TelegramCallbackTokenRegistry.removeForToolCall"))
+
+        val sendStart = source.indexOf("private suspend fun sendClarifyQuestion(")
+        val sendEnd = source.indexOf("private suspend fun handleClarifyCallback", sendStart)
+        assertTrue("could not locate sendClarifyQuestion", sendStart >= 0 && sendEnd > sendStart)
+        val sendBody = source.substring(sendStart, sendEnd)
+        assertTrue(
+            "clarify delivery must delete orphan message if revoked",
+            sendBody.contains("client.deleteMessage(entry.chatId, delivery.messageId)"),
+        )
+
+        val callbackStart = source.indexOf("private suspend fun handleCallbackQuery(")
+        val callbackEnd = source.indexOf("companion object", callbackStart)
+        assertTrue("could not locate handleCallbackQuery", callbackStart >= 0 && callbackEnd > callbackStart)
+        val callbackBody = source.substring(callbackStart, callbackEnd)
+        assertTrue(callbackBody.contains("cleanupExpiredApprovalCallback(cq)"))
+        assertTrue(callbackBody.contains("TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)"))
+
+        val approvalCleanupStart = source.indexOf("private suspend fun cleanupExpiredApprovalCallback(")
+        val approvalCleanupEnd = source.indexOf("private suspend fun cleanupExpiredClarifyCallback", approvalCleanupStart)
+        assertTrue(approvalCleanupStart >= 0 && approvalCleanupEnd > approvalCleanupStart)
+        assertTrue(
+            source.substring(approvalCleanupStart, approvalCleanupEnd).contains("chatService.handleToolApproval("),
+        )
+    }
 }

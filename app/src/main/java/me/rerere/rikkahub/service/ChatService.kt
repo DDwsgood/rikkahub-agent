@@ -661,6 +661,23 @@ internal fun shouldStopGenerationForOwner(
  * generation job created after the initial job completed), and an idle Telegram-owned turn waiting
  * for tool approval is ours too so its pending tools get cleaned up.
  */
+private const val TELEGRAM_TURN_OWNER_TOKEN_PREFIX = "telegram:"
+
+/** Builds the per-turn ownership token stamped by Telegram turns on shared/isolated conversations. */
+internal fun telegramTurnOwnerToken(chatId: Long): String =
+    "$TELEGRAM_TURN_OWNER_TOKEN_PREFIX$chatId:${Uuid.random()}"
+
+/** Extracts the originating Telegram chat id from a Telegram turn ownership token, if any. */
+internal fun telegramTurnOwnerTokenChatId(token: String?): Long? {
+    if (token == null || !token.startsWith(TELEGRAM_TURN_OWNER_TOKEN_PREFIX)) return null
+    val rest = token.removePrefix(TELEGRAM_TURN_OWNER_TOKEN_PREFIX)
+    val idPart = rest.substringBefore(':')
+    return idPart.toLongOrNull()
+}
+
+internal fun isTelegramTurnOwnerTokenForChat(token: String?, chatId: Long): Boolean =
+    telegramTurnOwnerTokenChatId(token) == chatId
+
 internal fun shouldStopOwnedConversation(
     conversationId: Uuid,
     ownedJob: Job?,
@@ -668,9 +685,19 @@ internal fun shouldStopOwnedConversation(
     activeTurnOrigin: ChatService.TurnOrigin,
     activeTurnTelegramChatId: Long?,
     requestingTelegramChatId: Long?,
+    activeTurnOwnerToken: String? = null,
 ): Boolean {
     if (conversationId != MAIN_BOT_CONVERSATION_ID) return true
     if (ownedJob != null && currentJob === ownedJob) return true
+    // The Telegram ownership token is stamped synchronously when startMessageTurn launches the
+    // turn, before the job body sets activeTurnOrigin=TELEGRAM. Recognizing it closes the
+    // shutdown/revocation race window where the job exists but the origin is still the default
+    // APP value. Phone turns have no Telegram token, so they remain protected.
+    if (requestingTelegramChatId != null &&
+        isTelegramTurnOwnerTokenForChat(activeTurnOwnerToken, requestingTelegramChatId)
+    ) {
+        return true
+    }
     if (activeTurnOrigin != ChatService.TurnOrigin.TELEGRAM) return false
     return requestingTelegramChatId == null ||
         activeTurnTelegramChatId == null ||
@@ -7158,6 +7185,7 @@ class ChatService(
                 activeTurnOrigin = session.activeTurnOrigin,
                 activeTurnTelegramChatId = session.activeTurnTelegramChatId,
                 requestingTelegramChatId = requestingTelegramChatId,
+                activeTurnOwnerToken = session.activeTurnOwnerToken,
             )
         ) {
             ownedJob?.cancel()

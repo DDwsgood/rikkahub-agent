@@ -174,6 +174,50 @@ class TelegramRescueImageGuardTest {
     }
 
     @Test
+    fun `non-primitive JSON fields do not throw and non-image files are rejected`() = runBlocking {
+        val filesDir = tempFolder.newFolder("files")
+        val cacheDir = tempFolder.newFolder("cache")
+        val imageFile = File(cacheDir, "photos/shot.png").apply {
+            parentFile?.mkdirs()
+            writeText("png")
+        }
+        val textFile = File(cacheDir, "notes.txt").apply { writeText("not an image") }
+        val sent = mutableListOf<File>()
+        val roots = rootsFor(filesDir, cacheDir)
+
+        val objects = listOf(
+            toolPart(
+                "show_image",
+                """{"success":{"value":true},"path":"${imageFile.absolutePath}"}""",
+            ),
+            toolPart(
+                "take_photo",
+                """{"success":true,"path":{"x":1},"gallery_path":["x"]}""",
+            ),
+            toolPart(
+                "show_image",
+                """{"success":true,"path":["${imageFile.absolutePath}"]}""",
+            ),
+            toolPart(
+                "show_image",
+                """{"success":true,"path":"${textFile.absolutePath}"}""",
+            ),
+        )
+        for (tool in objects) {
+            val rescued = runCatching {
+                rescueTelegramImageFromTools(
+                    tools = listOf(tool),
+                    allowedRoots = roots,
+                    authorize = { true },
+                    sendPhoto = { file, _ -> sent += file },
+                )
+            }.getOrThrow()
+            assertFalse("must not rescue $tool", rescued)
+        }
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
     fun `unsuccessful tool output and missing tools are not rescued`() = runBlocking {
         val filesDir = tempFolder.newFolder("files")
         val cacheDir = tempFolder.newFolder("cache")

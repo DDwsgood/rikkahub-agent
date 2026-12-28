@@ -178,7 +178,7 @@ class TelegramMalformedTokenRedactionTest {
         assertTrue(safe is TelegramApiException)
         val apiSafe = safe as TelegramApiException
         assertEquals(500, apiSafe.errorCode)
-        assertEquals(3, apiSafe.retryAfterSec)
+        assertEquals(3, apiSafe.retryAfterSec ?: -1)
         assertFalse(apiSafe.description.contains(token))
         assertFalse(apiSafe.message.orEmpty().contains(token))
         assertFalse(apiSafe.message.orEmpty().contains("SUPERSECRET"))

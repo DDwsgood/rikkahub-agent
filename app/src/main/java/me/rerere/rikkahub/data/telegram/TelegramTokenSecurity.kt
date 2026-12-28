@@ -35,8 +35,9 @@ internal fun isValidTelegramBotToken(token: String): Boolean =
  * Longest secrets are replaced first so a shorter token cannot partially mask a longer one.
  */
 internal fun redactTelegramSecrets(text: String?, secrets: Collection<String>): String? {
-    if (text.isNullOrEmpty()) return text
-    var out = text
+    val initial = text ?: return null
+    if (initial.isEmpty()) return initial
+    var out: String = initial
     for (secret in secrets.asSequence().filter { it.isNotBlank() }.distinct().sortedByDescending { it.length }) {
         out = out.replace(secret, TELEGRAM_REDACTED)
     }

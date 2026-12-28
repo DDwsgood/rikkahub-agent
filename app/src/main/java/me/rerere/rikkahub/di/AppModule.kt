@@ -58,7 +58,9 @@ val appModule = module {
     single { CronJobScheduler(get(), get(), get(), get()) }
     single { SshHostRepository(get<me.rerere.rikkahub.data.db.AppDatabase>().sshHostDao()) }
     single { TelegramChatRepository(get<me.rerere.rikkahub.data.db.AppDatabase>().telegramChatDao()) }
-    single { TelegramBotPreferences(get()) }
+    single<TelegramBotPreferences> {
+        TelegramBotPreferences(context = get<android.content.Context>())
+    }
     single { me.rerere.rikkahub.browser.BrowserPreferences(get()) }
     single { me.rerere.rikkahub.data.preferences.TermuxPreferences(get()) }
 

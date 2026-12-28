@@ -4,6 +4,7 @@ import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetSocketAddress
@@ -167,8 +168,8 @@ class TelegramClientRebuildTest {
     fun `default factory without proxy leaves direct connection and defaults`() {
         val clients = createTelegramHttpClients(TelegramBotConfig())
         try {
-            assertEquals(null, clients.shortClient.proxy)
-            assertEquals(null, clients.pollClient.proxy)
+            assertNull(clients.shortClient.proxy)
+            assertNull(clients.pollClient.proxy)
             assertEquals(30_000, clients.shortClient.readTimeoutMillis)
             assertEquals(60_000, clients.pollClient.readTimeoutMillis)
         } finally {

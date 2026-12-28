@@ -139,6 +139,9 @@ internal fun prepareScratchStaticOverlay(
             "https://dl-cdn.alpinelinux.org/alpine/v$alpineVersion/main\n" +
                 "https://dl-cdn.alpinelinux.org/alpine/v$alpineVersion/community\n",
         )
+        readSafeAlpineArch(sourceRootfs)?.let { arch ->
+            writeScratchEtcText(layout, "apk/arch", "$arch\n")
+        }
     }
     // Provide /etc/os-release when the workspace rootfs has the standard /usr/lib/os-release.
     val osRelease = File(layout.etcDir, "os-release")
@@ -349,22 +352,24 @@ private fun writeScratchOverlayMarker(rootDir: File, marker: String, displayPath
     }
 }
 
+private fun readSafeAlpineArch(sourceRootfs: File): String? = runCatching {
+    val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
+    if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > 64L) return@runCatching null
+    val content = WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
+        .use { input ->
+            val buf = ByteArray(64)
+            val n = input.read(buf).coerceAtLeast(0)
+            String(buf, 0, n, Charsets.UTF_8).trim()
+        }
+    content.takeIf { SCRATCH_APK_ARCH.matches(it) }
+}.getOrNull()
+
 private fun copySafeAlpinePublicKeys(
     sourceRootfs: File,
     layout: ScratchDirLayout,
     warnings: MutableList<String>,
 ) {
-    val arch = runCatching {
-        val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
-        if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > 64L) return@runCatching null
-        val content = WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
-            .use { input ->
-                val buf = ByteArray(64)
-                val n = input.read(buf).coerceAtLeast(0)
-                String(buf, 0, n, Charsets.UTF_8).trim()
-            }
-        content.takeIf { SCRATCH_APK_ARCH.matches(it) }
-    }.getOrNull()
+    val arch = readSafeAlpineArch(sourceRootfs)
     val sourceDirs = buildList {
         add("etc/apk/keys")
         add("usr/share/apk/keys")

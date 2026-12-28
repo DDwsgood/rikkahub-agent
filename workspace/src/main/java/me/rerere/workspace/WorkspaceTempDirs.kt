@@ -64,7 +64,6 @@ object WorkspaceTempDirs {
         createDirsInside(guestDir, listOf(GUEST_CACHE_DIR))
         createDirsInside(guestDir, listOf(GUEST_RUNTIME_DIR), ownerOnly = true)
         return guestDir
-
     }
 
     private fun createDirsInside(

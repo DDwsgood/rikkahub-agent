@@ -238,6 +238,7 @@ class TaskShellContextAndArtifactEnhancementsTest {
                 "ARCH-PUBLIC-KEY",
                 layout.etcDir.resolve("apk/keys/arch-key.rsa.pub").readText(),
             )
+            assertEquals("x86_64\n", layout.etcDir.resolve("apk/arch").readText())
             assertFalse(layout.etcDir.resolve("apk/keys/private.key").exists())
             assertFalse(layout.etcDir.resolve("apk/keys/secret.pem").exists())
             assertFalse(layout.etcDir.resolve("apk/keys/backup.pub.bak").exists())

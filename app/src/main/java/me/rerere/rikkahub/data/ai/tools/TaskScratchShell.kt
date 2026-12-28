@@ -14,6 +14,8 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -542,6 +544,8 @@ internal class TaskScratchShell(
     )
     private val prepLock = Any()
     private val closeGate = ScratchShellCloseGate()
+    /** Serializes scratch commands so one guest process cannot mutate bind sources during another launch. */
+    private val commandMutex = Mutex()
     private var overlayWarnings: List<String> = emptyList()
 
     private fun ensurePrepared() {
@@ -585,6 +589,80 @@ internal class TaskScratchShell(
         }
     }
 
+    private suspend fun executeCommandLocked(
+        command: String,
+        timeoutMillis: Long,
+    ): List<UIMessagePart> {
+        val linuxDir = runCatching {
+            workspaceRepository.scratchWorkspaceRootfsDir(workspaceId)
+        }.getOrNull()
+        if (linuxDir == null) {
+            return listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "scratch_rootfs_unavailable")
+                put(
+                    "detail",
+                    "Bound workspace rootfs is missing, not READY, or has no usable /bin/sh; " +
+                        "scratch shell refused to start.",
+                )
+            }.toString()))
+        }
+        try {
+            runInterruptible(Dispatchers.IO) {
+                synchronized(prepLock) {
+                    check(!closeGate.isClosed) { "Temporary shell closed" }
+                    val dnsServers = activeNetworkDnsServers(context)
+                    if (dnsServers.isEmpty()) {
+                        Log.w(
+                            TAG,
+                            "No active network DNS for scratch shell; preserving custom DNS or using defaults",
+                        )
+                    }
+                    val prep = prepareScratchOverlayForCommand(linuxDir, layout, dnsServers)
+                    prep.repaired.forEach { top ->
+                        Log.w(TAG, "Scratch overlay source validated/rebuilt before launch: $top")
+                    }
+                    if (prep.reseeded) {
+                        overlayWarnings = prep.warnings.orEmpty()
+                        overlayWarnings.forEach { warning -> Log.w(TAG, warning) }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Throwable) {
+            Log.w(TAG, "Scratch overlay preparation failed", error)
+            return listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "scratch_overlay_failed")
+                put("detail", "Failed to prepare task-private scratch overlay: ${error.message}")
+            }.toString()))
+        }
+        val plan = buildScratchRunPlan(layout, linuxDir)
+            ?: return listOf(UIMessagePart.Text(buildJsonObject {
+                put("error", "scratch_rootfs_unavailable")
+                put("detail", "Bound workspace rootfs disappeared before scratch launch.")
+            }.toString()))
+        val result = workspaceRepository.executeRestrictedCommand(
+            id = workspaceId,
+            command = command,
+            guestTempDir = layout.guestTempDir,
+            prootTempDir = layout.prootTempDir,
+            bindMounts = plan.bindMounts,
+            timeoutMillis = timeoutMillis,
+            shellCompatibilityMode = compatibilityMode,
+        )
+        val warnings = overlayWarnings
+        return listOf(UIMessagePart.Text(buildJsonObject {
+            put("exitCode", result.exitCode)
+            put("stdout", result.stdout)
+            put("stderr", result.stderr)
+            put("timedOut", result.timedOut)
+            if (result.truncated) put("truncated", true)
+            if (warnings.isNotEmpty()) {
+                put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
+            }
+        }.toString()))
+    }
+
     fun tool(authorized: suspend () -> Boolean) = Tool(
         name = SCRATCH_SHELL,
         description = SCRATCH_SHELL_DESCRIPTION,
@@ -608,85 +686,20 @@ internal class TaskScratchShell(
             val command = obj["command"]?.jsonPrimitive?.contentOrNull ?: error("command is required")
             WorkspacePathGuard.checkRestrictedShellCommand(command)?.let { error(it) }
             check(authorized()) { "Temporary shell unavailable" }
+            val configuredDefaultMs = TermuxRuntime.commandTimeoutMs.coerceAtLeast(1_000L)
+            val timeoutMillis = obj["timeout"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?.let { sec ->
+                    val clamped = sec.coerceIn(1L, TermuxDefaults.MAX_COMMAND_TIMEOUT_SECONDS.toLong())
+                    TermuxDefaults.clampCommandTimeoutMs(clamped * 1_000L)
+                }
+                ?: configuredDefaultMs
             closeGate.beginOperation()
             try {
-                val linuxDir = runCatching {
-                    workspaceRepository.scratchWorkspaceRootfsDir(workspaceId)
-                }.getOrNull()
-                if (linuxDir == null) {
-                    return@Tool listOf(UIMessagePart.Text(buildJsonObject {
-                        put("error", "scratch_rootfs_unavailable")
-                        put(
-                            "detail",
-                            "Bound workspace rootfs is missing, not READY, or has no usable /bin/sh; " +
-                                "scratch shell refused to start.",
-                        )
-                    }.toString()))
+                commandMutex.withLock {
+                    check(authorized()) { "Temporary shell authorization changed" }
+                    executeCommandLocked(command, timeoutMillis)
                 }
-                val configuredDefaultMs = TermuxRuntime.commandTimeoutMs.coerceAtLeast(1_000L)
-                val timeoutMillis = obj["timeout"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                    ?.takeIf { it > 0L }
-                    ?.let { sec ->
-                        val clamped = sec.coerceIn(1L, TermuxDefaults.MAX_COMMAND_TIMEOUT_SECONDS.toLong())
-                        TermuxDefaults.clampCommandTimeoutMs(clamped * 1_000L)
-                    }
-                    ?: configuredDefaultMs
-                check(authorized()) { "Temporary shell authorization changed" }
-                try {
-                    runInterruptible(Dispatchers.IO) {
-                        synchronized(prepLock) {
-                            check(!closeGate.isClosed) { "Temporary shell closed" }
-                            val dnsServers = activeNetworkDnsServers(context)
-                            if (dnsServers.isEmpty()) {
-                                Log.w(
-                                    TAG,
-                                    "No active network DNS for scratch shell; preserving custom DNS or using defaults",
-                                )
-                            }
-                            val prep = prepareScratchOverlayForCommand(linuxDir, layout, dnsServers)
-                            prep.repaired.forEach { top ->
-                                Log.w(TAG, "Scratch overlay source validated/rebuilt before launch: $top")
-                            }
-                            if (prep.reseeded) {
-                                overlayWarnings = prep.warnings.orEmpty()
-                                overlayWarnings.forEach { warning -> Log.w(TAG, warning) }
-                            }
-                        }
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (error: Throwable) {
-                    Log.w(TAG, "Scratch overlay preparation failed", error)
-                    return@Tool listOf(UIMessagePart.Text(buildJsonObject {
-                        put("error", "scratch_overlay_failed")
-                        put("detail", "Failed to prepare task-private scratch overlay: ${error.message}")
-                    }.toString()))
-                }
-                val plan = buildScratchRunPlan(layout, linuxDir)
-                    ?: return@Tool listOf(UIMessagePart.Text(buildJsonObject {
-                        put("error", "scratch_rootfs_unavailable")
-                        put("detail", "Bound workspace rootfs disappeared before scratch launch.")
-                    }.toString()))
-                val result = workspaceRepository.executeRestrictedCommand(
-                    id = workspaceId,
-                    command = command,
-                    guestTempDir = layout.guestTempDir,
-                    prootTempDir = layout.prootTempDir,
-                    bindMounts = plan.bindMounts,
-                    timeoutMillis = timeoutMillis,
-                    shellCompatibilityMode = compatibilityMode,
-                )
-                val warnings = overlayWarnings
-                listOf(UIMessagePart.Text(buildJsonObject {
-                    put("exitCode", result.exitCode)
-                    put("stdout", result.stdout)
-                    put("stderr", result.stderr)
-                    put("timedOut", result.timedOut)
-                    if (result.truncated) put("truncated", true)
-                    if (warnings.isNotEmpty()) {
-                        put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
-                    }
-                }.toString()))
             } finally {
                 if (closeGate.endOperation()) cleanupResources()
             }

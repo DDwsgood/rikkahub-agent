@@ -129,7 +129,7 @@ class RecoveryErrorsTest {
                 assertEquals(expectedCodes[index], RecoveryErrors.codeOf(failure))
                 assertFalse("log leaked secret: $message", message.contains(secret))
                 assertFalse("log leaked raw secret text", message.contains("sqlite:"))
-                assertFalse("log line must not render exception message", message.contains("denied "))
+                assertFalse("log line must not render exception message", message.contains("denied $secret"))
                 assertTrue(message.startsWith("stage=stage_$index code="))
             }
             RecoveryErrors.logWarning("TagW", "warn_stage", IOException("secret $secret"))

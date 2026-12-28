@@ -454,11 +454,38 @@ internal object DebugConfigImporter {
                 telegramSummary?.let { put("telegram", it) }
                 putJsonArray("warnings") { warnings.forEach { add(it) } }
             }
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            val hadSource = sourceFile != null
+            val deleted = finalizeSourceDeletion()
+            val warningSnapshot = mutableListOf<String>()
+            if (hadSource && deleteSource && !deleted) warningSnapshot += "source_delete_failed"
+            val errorCode: String
+            val errorDetail: String?
+            if (t is DebugBridgeException) {
+                errorCode = t.code
+                errorDetail = t.message?.takeIf { it != t.code }?.take(300)
+            } else {
+                errorCode = "internal_error"
+                errorDetail = t::class.java.simpleName.ifBlank { "unknown" }
+            }
+            return DebugBridgeSupport.report(
+                action = DebugBridgeReceiver.ACTION_IMPORT_CONFIG,
+                requestId = requestId,
+                startedAtMs = startedAt,
+                ok = false,
+            ) {
+                put("error", errorCode)
+                errorDetail?.takeIf { it.isNotBlank() }?.let { put("detail", it) }
+                put("sourceDeleted", deleted)
+                put("sourceRetained", !deleteSource)
+                putJsonArray("warnings") { warningSnapshot.forEach { add(it) } }
+            }
         } finally {
             val pendingSource = sourceFile
             if (deleteSource && !sourceDeleteAttempted && pendingSource != null) {
                 sourceDeleteAttempted = true
-                val deleted = runCatching { pendingSource.delete() }.getOrDefault(false)
+                val deleted = deleteSourceWithRetry(pendingSource)
                 if (deleted || !pendingSource.exists()) {
                     sourceDeleted = true
                     sourceFile = null

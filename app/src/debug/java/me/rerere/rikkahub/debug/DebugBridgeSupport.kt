@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +78,9 @@ internal object DebugBridgeSupport {
             File(rawPath).isAbsolute -> File(rawPath)
             else -> File(base, rawPath)
         }
+        // NOTE: canonicalization is the policy check; a narrow local symlink-swap TOCTOU between
+        // this check and readFileBounded's FileInputStream(file) is accepted for this debug-only,
+        // DUMP-protected bridge (same trust boundary as adb shell). Reads stay size-bounded.
         val canonical = runCatching { candidate.canonicalFile }.getOrNull()
             ?: throw DebugBridgeException("config_path_invalid")
         val roots = allowedConfigRoots(context)
@@ -143,13 +148,34 @@ internal object DebugBridgeSupport {
             val temp = File.createTempFile(".tmp-${file.name}-", ".tmp", dir)
             tmp = temp
             temp.writeText(text, Charsets.UTF_8)
-            if (temp.renameTo(file)) {
-                true
-            } else if (file.delete()) {
-                temp.renameTo(file)
-            } else {
-                false
+            var moved = false
+            try {
+                Files.move(
+                    temp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                moved = true
+            } catch (_: Exception) {
+                moved = false
             }
+            if (!moved) {
+                moved = runCatching {
+                    Files.move(
+                        temp.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }.isSuccess
+            }
+            if (!moved) {
+                moved = temp.renameTo(file) || (file.delete() && temp.renameTo(file))
+            }
+            if (!moved) {
+                Log.w(TAG, "Failed to atomically replace report file=${file.name}")
+            }
+            moved
         } catch (t: Throwable) {
             Log.w(TAG, "Report temp write failed action=${file.name} type=${t::class.java.simpleName}")
             false

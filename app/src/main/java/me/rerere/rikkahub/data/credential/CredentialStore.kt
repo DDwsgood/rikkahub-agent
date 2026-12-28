@@ -496,6 +496,12 @@ internal class EncryptedCredentialStore<T>(
      * could not be classified deterministically are likewise never deleted. When `.bak` is valid
      * but a newer valid `.bak.new`/`.bak.old-*` exists (for example after a crash mid backup
      * rotation), the newer copy is promoted before stale variants are cleaned up.
+     *
+     * Promotion moves the chosen candidate file itself into place instead of rewriting its bytes
+     * through a temporary repair file. The rename preserves the candidate's modification time, so
+     * a newer candidate that failed transiently during an earlier load is still recognized as newer
+     * after an older candidate was promoted. Rewriting `.bak` with a fresh timestamp would make the
+     * newer candidate look stale and cause it to be deleted on the next load.
      */
     private fun normalizeBackup() {
         val backupRead = if (fileOps.exists(backupFile)) readCandidate(backupFile) else null
@@ -544,29 +550,35 @@ internal class EncryptedCredentialStore<T>(
         val currentBackup = backupRead as? CandidateRead.Success<T>
         val replacement = if (currentBackup == null) {
             // `.bak` is missing or deterministically corrupt: promote the newest valid variant.
-            validVariants.firstOrNull()?.second
+            validVariants.firstOrNull()
         } else {
-            // `.bak` is valid: only promote a variant that is at least as new as `.bak` and has
-            // different bytes, so a stale `.bak.old-*` copy can never downgrade a valid backup.
+            // `.bak` is valid: consider only the newest valid variant so an older variant can never
+            // be promoted past a newer copy, and require it to be at least as new as `.bak`.
+            val newest = validVariants.firstOrNull()
             val backupMtime = backupFile.lastModified()
-            validVariants.firstOrNull { (candidate, read) ->
-                !read.rawBytes.contentEquals(currentBackup.rawBytes) && (
-                    (candidate.source == CredentialRecoverySource.BACKUP_STAGING &&
-                        candidate.file.lastModified() >= backupMtime) ||
-                        candidate.file.lastModified() > backupMtime
-                    )
-            }?.second
+            newest?.takeIf { (candidate, _) ->
+                if (candidate.source == CredentialRecoverySource.BACKUP_STAGING) {
+                    candidate.file.lastModified() >= backupMtime
+                } else {
+                    candidate.file.lastModified() > backupMtime
+                }
+            }
         }
 
         if (replacement != null) {
+            val (candidate, _) = replacement
             val repaired = try {
-                fileOps.writeAndSync(backupRepairFile, replacement.rawBytes)
-                fileOps.atomicReplace(backupRepairFile, backupFile)
+                // Move the candidate itself so `.bak` keeps the candidate's source mtime.
+                fileOps.atomicReplace(candidate.file, backupFile)
                 fileOps.syncDirectory(directory)
                 true
             } catch (e: Exception) {
                 runCatching { fileOps.delete(backupRepairFile) }
-                CredentialLog.warn(tag, "Could not repair backup credential file", e)
+                CredentialLog.warn(
+                    tag,
+                    "Could not repair backup credential file from ${candidate.file.name}",
+                    e,
+                )
                 false
             }
             if (!repaired) {
@@ -574,7 +586,7 @@ internal class EncryptedCredentialStore<T>(
                 // be the only complete copy left.
                 return
             }
-            CredentialLog.warn(tag, "Repaired backup credential file")
+            CredentialLog.warn(tag, "Repaired backup credential file from ${candidate.file.name}")
         }
 
         if (!hadIndeterminateFailure) {

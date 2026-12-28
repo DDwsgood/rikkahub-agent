@@ -819,6 +819,94 @@ class EncryptedCredentialStoreTest {
     }
 
     @Test
+    fun `promoting older backup variant preserves mtime so newer candidate survives next load`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        store.save("v2")
+        store.save("v3")
+        val now = System.currentTimeMillis()
+        val backupMtime = now - 300_000
+        val olderMtime = now - 200_000
+        val newerMtime = now - 100_000
+        backup(dir).setLastModified(backupMtime)
+        val older = File(dir, "creds.enc.bak.old-1111").apply {
+            writeBytes(crypto.encrypt("older-backup".toByteArray()))
+            setLastModified(olderMtime)
+        }
+        val newer = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("newer-backup".toByteArray()))
+            setLastModified(newerMtime)
+        }
+        val newerBytes = newer.readBytes()
+        ops.failReadsWhen = { it.name == "creds.enc.bak.new" }
+
+        val first = store.load() as CredentialLoadResult.Loaded
+        assertEquals("v3", first.state)
+        assertEquals("older-backup", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertEquals(olderMtime, backup(dir).lastModified())
+        assertTrue(newer.exists())
+        assertArrayEquals(newerBytes, newer.readBytes())
+
+        ops.failReadsWhen = { false }
+        val second = store.load() as CredentialLoadResult.Loaded
+        assertEquals("v3", second.state)
+        assertEquals("newer-backup", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertEquals(newerMtime, backup(dir).lastModified())
+        assertFalse(newer.exists())
+        assertFalse(older.exists())
+        assertTrue(dir.listFiles().orEmpty().none { it.name.contains(".old-") })
+
+        primary(dir).writeBytes(primary(dir).readBytes().copyOf(10))
+        val recovered = store.load() as CredentialLoadResult.Loaded
+        assertEquals("newer-backup", recovered.state)
+        assertEquals(CredentialRecoverySource.BACKUP, recovered.recoveredFrom)
+    }
+
+    @Test
+    fun `missing backup promotes older variant with its mtime and preserves newer candidate for next load`() = runBlocking {
+        val dir = newDir()
+        val keys = TestKeyProvider()
+        val crypto = AesGcmCredentialCrypto("test_alias", keys)
+        val ops = FaultyFileOps()
+        val store = newStore(primary(dir), keys, fileOps = ops)
+        store.save("v1")
+        store.save("v2")
+        backup(dir).delete()
+        val now = System.currentTimeMillis()
+        val olderMtime = now - 200_000
+        val newerMtime = now - 100_000
+        val older = File(dir, "creds.enc.bak.old-2222").apply {
+            writeBytes(crypto.encrypt("older-backup".toByteArray()))
+            setLastModified(olderMtime)
+        }
+        val newer = File(dir, "creds.enc.bak.new").apply {
+            writeBytes(crypto.encrypt("newer-backup".toByteArray()))
+            setLastModified(newerMtime)
+        }
+        val newerBytes = newer.readBytes()
+        ops.failReadsWhen = { it.name == "creds.enc.bak.new" }
+
+        val first = store.load() as CredentialLoadResult.Loaded
+        assertEquals("v2", first.state)
+        assertEquals("older-backup", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertEquals(olderMtime, backup(dir).lastModified())
+        assertTrue(newer.exists())
+        assertArrayEquals(newerBytes, newer.readBytes())
+
+        ops.failReadsWhen = { false }
+        val second = store.load() as CredentialLoadResult.Loaded
+        assertEquals("v2", second.state)
+        assertEquals("newer-backup", crypto.decrypt(backup(dir).readBytes()).plaintext.decodeToString())
+        assertEquals(newerMtime, backup(dir).lastModified())
+        assertFalse(newer.exists())
+        assertFalse(older.exists())
+    }
+
+    @Test
     fun `missing backup is repaired from valid backup staging and cleaned`() = runBlocking {
         val dir = newDir()
         val keys = TestKeyProvider()

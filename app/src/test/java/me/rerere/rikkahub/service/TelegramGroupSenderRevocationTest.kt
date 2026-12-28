@@ -118,7 +118,7 @@ class TelegramGroupSenderRevocationTest {
         assertEquals(groupId, fakeChatService.stopCalls.single().first)
         assertEquals(convId, fakeChatService.stopCalls.single().second)
         assertEquals(activeJob, fakeChatService.stopCalls.single().third)
-        assertTrue("group mapping survives while whitelist is non-empty", groupId in mappings)
+        assertTrue("group mapping survives while whitelist is non-empty", mappings.containsKey(groupId))
         assertEquals(setOf(remainingSender), tracker.sendersFor(groupId))
     }
 
@@ -161,7 +161,7 @@ class TelegramGroupSenderRevocationTest {
 
         assertTrue(groupId in revoked)
         assertTrue(activeJob.isCancelled)
-        assertTrue("empty whitelist drops group mapping", groupId !in mappings)
+        assertTrue("empty whitelist drops group mapping", !mappings.containsKey(groupId))
         assertEquals(1, fakeChatService.stopCalls.size)
         assertTrue(tracker.sendersFor(groupId).isEmpty())
     }

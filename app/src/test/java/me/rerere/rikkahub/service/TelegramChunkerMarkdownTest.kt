@@ -89,8 +89,9 @@ class TelegramChunkerMarkdownTest {
             assertFalse(chunk.startsWith("\uDE00"))
             assertEquals(0, chunk.count { it.isHighSurrogate() } - chunk.count { it.isLowSurrogate() })
         }
-        val codeChars = chunks.flatMap { it.filter { ch -> ch == '😀' } }
-        assertTrue(codeChars.isNotEmpty())
+        val emojiRegex = Regex("😀")
+        val emojiCount = chunks.sumOf { chunk -> emojiRegex.findAll(chunk).count() }
+        assertEquals("all emojis must be preserved across chunks", 1000, emojiCount)
     }
 
     @Test

@@ -2658,6 +2658,9 @@
 
   // ===================== DataTable / SourceList =====================
 
+  // Android runtime bounds Compose rows/columns (100-row pages, max 500 rows x 20 columns)
+  // and keeps full sorted rows for CSV export; this simulator renders small sample datasets
+  // directly in DOM and deliberately does not emulate Compose SubcomposeLayout cost.
   function renderDataTable(props, ctx) {
     const rawRows = (Array.isArray(props.data) ? props.data : []).filter((r) => r && typeof r === 'object' && !Array.isArray(r));
     let rawCols = null;

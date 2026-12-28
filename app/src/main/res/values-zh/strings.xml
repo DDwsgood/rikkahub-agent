@@ -3450,6 +3450,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="rikka_send_failed">卡片回复发送失败</string>
   <string name="drawer_pending_count">%1$d 项待审批</string>
   <string name="rikka_ui_export_csv">导出 CSV</string>
+  <string name="rikka_ui_table_total_rows">共 %1$d 行</string>
+  <string name="rikka_ui_table_rows_capped">最多显示前 %1$d 行（共 %2$d 行）</string>
+  <string name="rikka_ui_table_show_more">显示更多（剩余 %1$d 行）</string>
+  <string name="rikka_ui_table_columns_capped">仅显示前 %1$d / %2$d 列</string>
   <string name="rikka_ui_export_success">已生成，可分享</string>
   <string name="rikka_ui_export_failed">导出失败</string>
   <string name="rikka_ui_pin_widget">固定到抽屉小工具</string>

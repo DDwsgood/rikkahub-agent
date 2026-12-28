@@ -3464,6 +3464,10 @@
   <string name="rikka_send_failed">Could not send the card reply</string>
   <string name="drawer_pending_count">%1$d awaiting approval</string>
   <string name="rikka_ui_export_csv">Export CSV</string>
+  <string name="rikka_ui_table_total_rows">%1$d rows</string>
+  <string name="rikka_ui_table_rows_capped">Showing up to the first %1$d of %2$d rows</string>
+  <string name="rikka_ui_table_show_more">Show more (%1$d remaining)</string>
+  <string name="rikka_ui_table_columns_capped">Showing the first %1$d of %2$d columns</string>
   <string name="rikka_ui_export_success">Ready to share</string>
   <string name="rikka_ui_export_failed">Export failed</string>
   <string name="rikka_ui_pin_widget">Pin to drawer</string>

@@ -2784,36 +2784,36 @@ private fun RenderStat(props: Map<String, Any?>, ctx: RenderCtx) {
 
 @Composable
 private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
-    val rawRows = (props["data"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
-    val rawCols = (props["columns"] as? List<*>)?.mapNotNull { c ->
-        when (c) {
-            is String -> c to c
-            is Map<*, *> -> {
-                val k = c["key"]?.toString() ?: return@mapNotNull null
-                k to (c["label"]?.toString() ?: k)
-            }
-            else -> null
-        }
-    } ?: rawRows.firstOrNull()?.keys?.map { it.toString() to it.toString() }.orEmpty()
-
+    val dataProp = props["data"]
+    val columnsProp = props["columns"]
+    val rawRows = remember(dataProp) { RikkaUiDataTablePolicy.parseRows(dataProp) }
+    val rawCols = remember(rawRows, columnsProp) {
+        RikkaUiDataTablePolicy.parseColumns(rawRows, columnsProp)
+    }
     if (rawCols.isEmpty()) return
 
     val sortable = props["sortable"] == null || RikkaUiExpr.isTruthy(props["sortable"])
     var sortKey by remember { mutableStateOf<String?>(null) }
     var sortDesc by remember { mutableStateOf(false) }
 
+    // Keep the full sorted dataset for CSV export, but only materialize bounded pages for Compose.
     val sortedRows = remember(rawRows, sortKey, sortDesc) {
-        val k = sortKey ?: return@remember rawRows
-        RikkaUiOrdering.sortedByKey(rawRows, descending = sortDesc) { it[k] }
+        RikkaUiDataTablePolicy.sortRows(rawRows, sortKey, sortDesc)
+    }
+    var visibleCount by remember(rawRows, sortKey, sortDesc) {
+        mutableStateOf(RikkaUiDataTablePolicy.PAGE_SIZE)
+    }
+    val window = remember(sortedRows, rawCols, visibleCount) {
+        RikkaUiDataTablePolicy.window(sortedRows, rawCols, visibleCount)
     }
 
-    val headers: List<@Composable () -> Unit> = rawCols.map { (key, label) ->
+    val headers: List<@Composable () -> Unit> = window.columns.map { column ->
         @Composable {
             Row(
                 modifier = if (sortable) {
                     Modifier
                         .clickable {
-                            if (sortKey == key) {
+                            if (sortKey == column.key) {
                                 if (sortDesc) {
                                     sortKey = null
                                     sortDesc = false
@@ -2821,7 +2821,7 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
                                     sortDesc = true
                                 }
                             } else {
-                                sortKey = key
+                                sortKey = column.key
                                 sortDesc = false
                             }
                         }
@@ -2831,22 +2831,23 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 InlineMathText(
-                    text = label,
+                    text = column.label,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (sortable && sortKey == key) {
+                if (sortable && sortKey == column.key) {
                     Text(text = if (sortDesc) "↓" else "↑", fontSize = 11.sp, color = ctx.palette.accent)
                 }
             }
         }
     }
 
-    val bodyRows: List<List<@Composable () -> Unit>> = sortedRows.map { row ->
-        rawCols.map { (key, _) ->
+    // Only create composable lambdas for the currently visible page (<= PAGE_SIZE rows initially).
+    val bodyRows: List<List<@Composable () -> Unit>> = window.rows.map { row ->
+        window.columns.map { column ->
             @Composable {
-                val cell = RikkaUiExpr.displayValue(row[key]) ?: row[key]?.toString().orEmpty()
+                val cell = RikkaUiDataTablePolicy.cellText(row, column.key)
                 InlineMathText(
                     text = cell,
                     fontSize = 12.5.sp,
@@ -2873,7 +2874,12 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
                         .clip(RoundedCornerShape(999.dp))
                         .background(acrylicSubSurfaceTint())
                         .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(999.dp))
-                        .clickable { ctx.onExportCsv.invoke(sortedRows, rawCols) }
+                        .clickable {
+                            ctx.onExportCsv.invoke(
+                                sortedRows,
+                                RikkaUiDataTablePolicy.exportColumns(rawCols),
+                            )
+                        }
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2897,11 +2903,62 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
             headers = headers,
             rows = bodyRows,
             cellPadding = 6.dp,
-            columnMinWidths = List(rawCols.size) { 78.dp },
-            columnMaxWidths = List(rawCols.size) { 210.dp },
+            columnMinWidths = List(window.columns.size) { 78.dp },
+            columnMaxWidths = List(window.columns.size) { 210.dp },
             shape = RoundedCornerShape(14.dp),
             outerBorder = BorderStroke(1.dp, acrylicDividerColor()),
         )
+        if (window.columnsCapped) {
+            Text(
+                text = stringResource(
+                    R.string.rikka_ui_table_columns_capped,
+                    window.columns.size,
+                    window.totalColumns,
+                ),
+                fontSize = 11.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (window.totalRows > RikkaUiDataTablePolicy.PAGE_SIZE || window.rowsCapped) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (window.rowsCapped) {
+                        stringResource(
+                            R.string.rikka_ui_table_rows_capped,
+                            window.rowLimit,
+                            window.totalRows,
+                        )
+                    } else {
+                        stringResource(R.string.rikka_ui_table_total_rows, window.totalRows)
+                    },
+                    modifier = Modifier.weight(1f),
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (window.hasMoreRows) {
+                    TextButton(
+                        onClick = {
+                            visibleCount = RikkaUiDataTablePolicy.nextVisibleCount(
+                                visibleCount,
+                                window.totalRows,
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.rikka_ui_table_show_more,
+                                window.remainingRows,
+                            ),
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

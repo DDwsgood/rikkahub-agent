@@ -74,7 +74,7 @@ class ThinkTagTransformerTest {
 
     @Test
     fun `leading whitespace before think tag still parses`() {
-        val result = transform("\n   thinkingreason</think>answer")
+        val result = transform("\n   <think>reason</think>answer")
 
         assertEquals("reason", result.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning)
         assertEquals("answer", result.parts.filterIsInstance<UIMessagePart.Text>().single().text)

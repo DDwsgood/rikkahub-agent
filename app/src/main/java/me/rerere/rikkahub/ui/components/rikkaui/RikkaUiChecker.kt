@@ -24,6 +24,7 @@ internal object RikkaUiChecker {
     val REPAIR_FATAL_CODES: Set<String> = setOf(
         "blocked-html", "blocked-style", "unclosed-element", "unclosed-tag",
         "unknown-tag", "unknown-component", "bad-expression", "invalid-range",
+        "missing-prop", "wrong-type", "unknown-value", "too-many", "unexpected-children",
     )
 
     private val BLOCKED_URL_SCHEMES = Regex("""^\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:?""", RegexOption.IGNORE_CASE)
@@ -147,6 +148,9 @@ internal object RikkaUiChecker {
                                     if (v !is RikkaAttrValue.ExprVal) {
                                         add("bad-expression", DiagnosticSeverity.ERROR, "<derive> \"${a.name}\" must be an expression in braces", node.pos)
                                     } else {
+                                        if (deriveDecls.containsKey(a.name)) {
+                                            add("duplicate-name", DiagnosticSeverity.WARNING, "\"${a.name}\" is declared twice", node.pos)
+                                        }
                                         deriveDecls[a.name] = v.expr to node.pos
                                     }
                                 }
@@ -163,6 +167,15 @@ internal object RikkaUiChecker {
             }
         }
         collectDecls(doc.children)
+        for ((name, pos) in clockDecls) {
+            val collides = stateDecls.containsKey(name) || deriveDecls.containsKey(name)
+            if (collides) add("duplicate-name", DiagnosticSeverity.WARNING, "Clock \"$name\" collides with another declaration", pos)
+        }
+        for ((name, pair) in deriveDecls) {
+            if (stateDecls.containsKey(name)) {
+                add("duplicate-name", DiagnosticSeverity.WARNING, "Derived value \"$name\" collides with a state name", pair.second)
+            }
+        }
 
         // 2. Detect circular <derive> dependencies
         val deriveDeps = deriveDecls.mapValues { (_, pair) ->
@@ -306,20 +319,125 @@ internal object RikkaUiChecker {
                             }
                         }
 
-                        // Static numeric range/step diagnostics (dynamic values are validated and clamped at runtime)
-                        if (tag == "Plot" && node.attrs.none { it.name == "..." }) {
-                            for (axis in listOf("domain", "range")) {
-                                val attr = effectivePropAttr(node, axis) as? RikkaAttrValue.ExprVal ?: continue
-                                val pair = (attr.expr as? RikkaExpr.ArrayLit)?.items ?: continue
-                                if (pair.any { it is RikkaArg.Spread }) continue
-                                val bounds = pair.map { staticExprNumber((it as RikkaArg.Value).expr) }
-                                val low = bounds.getOrNull(0)
-                                val high = bounds.getOrNull(1)
-                                if (bounds.size != 2 || low != null && high != null &&
-                                    (!low.isFinite() || !high.isFinite() || low >= high)
-                                ) add("invalid-range", DiagnosticSeverity.ERROR, "Plot $axis needs [minimum, maximum] in increasing order", node.pos)
+                        val structuralIssue: (String, DiagnosticSeverity, String) -> Unit = { code, severity, message ->
+                            add(code, severity, message, node.pos)
+                        }
+                        fun requireNonBlankStaticProperty(prop: String) {
+                            val attr = effectivePropAttr(node, prop) ?: return
+                            val value = staticAttrValue(attr)
+                            if (value === DYNAMIC_STATIC) return
+                            val text = when (value) {
+                                is String -> value.trim()
+                                is Number -> value.toDouble().takeIf { it.isFinite() }?.let { RikkaUiExpr.displayValue(value) }?.trim().orEmpty()
+                                else -> ""
+                            }
+                            if (text.isEmpty()) {
+                                add("missing-prop", DiagnosticSeverity.ERROR, "<$tag> \"$prop\" must not be empty", node.pos)
                             }
                         }
+
+                        if (!node.svg && node.attrs.none { it.name == "..." }) {
+                            when (tag) {
+                                "Flow", "Tree" -> {
+                                    val nodesAttr = effectivePropAttr(node, "nodes")
+                                    if (nodesAttr != null) {
+                                        val ids = validateDiagramNodeList(
+                                            tag, "nodes", staticAttrValue(nodesAttr), validateParent = true, issue = structuralIssue,
+                                        )
+                                        val edgesAttr = effectivePropAttr(node, "edges")
+                                        if (edgesAttr != null) {
+                                            validateDiagramEdgeList(
+                                                tag, "edges", staticAttrValue(edgesAttr), ids, requireNonEmpty = false, issue = structuralIssue,
+                                            )
+                                        }
+                                    }
+                                    if (hasMeaningfulChildren(node.children)) {
+                                        add("unexpected-children", DiagnosticSeverity.ERROR,
+                                            "<$tag> ignores child content; place text outside the diagram or use alt", node.pos)
+                                    }
+                                }
+                                "Sequence" -> {
+                                    val participantsAttr = effectivePropAttr(node, "participants")
+                                    val ids = if (participantsAttr != null) {
+                                        validateDiagramNodeList(
+                                            tag, "participants", staticAttrValue(participantsAttr),
+                                            validateParent = false, issue = structuralIssue,
+                                        )
+                                    } else null
+                                    val messagesAttr = effectivePropAttr(node, "messages")
+                                    if (messagesAttr != null) {
+                                        validateDiagramEdgeList(
+                                            tag, "messages", staticAttrValue(messagesAttr), ids,
+                                            requireNonEmpty = true, issue = structuralIssue,
+                                        )
+                                    }
+                                    if (hasMeaningfulChildren(node.children)) {
+                                        add("unexpected-children", DiagnosticSeverity.ERROR,
+                                            "<$tag> ignores child content; place text outside the diagram or use alt", node.pos)
+                                    }
+                                }
+                                "Plot" -> {
+                                    val fnAttr = effectivePropAttr(node, "fn")
+                                    if (fnAttr != null) {
+                                        val fnExpr = (fnAttr as? RikkaAttrValue.ExprVal)?.expr
+                                        if (fnExpr != null) {
+                                            validatePlotCallableExpr(fnExpr, "Plot fn", structuralIssue)
+                                        } else {
+                                            val value = staticAttrValue(fnAttr)
+                                            if (value !== DYNAMIC_STATIC) {
+                                                add("wrong-type", DiagnosticSeverity.ERROR, "Plot fn must be a pure arrow function", node.pos)
+                                            }
+                                        }
+                                    }
+                                    val functionsAttr = effectivePropAttr(node, "functions")
+                                    val functions = if (functionsAttr != null) {
+                                        validatePlotFunctions(functionsAttr, structuralIssue)
+                                    } else null
+                                    val hasFunctions = fnAttr != null || (functionsAttr != null && (functions == null || functions > 0))
+                                    val dataAttr = effectivePropAttr(node, "data")
+                                    if (dataAttr != null) {
+                                        validatePlotData(dataAttr, hasFunctions, structuralIssue)
+                                    }
+                                    for (axis in listOf("domain", "range")) {
+                                        val attr = effectivePropAttr(node, axis) ?: continue
+                                        val value = staticAttrValue(attr)
+                                        if (value === DYNAMIC_STATIC) continue
+                                        if (value !is List<*>) {
+                                            add("wrong-type", DiagnosticSeverity.ERROR, "Plot $axis needs [minimum, maximum]", node.pos)
+                                            continue
+                                        }
+                                        if (value.size != 2) {
+                                            add("invalid-range", DiagnosticSeverity.ERROR, "Plot $axis needs [minimum, maximum] in increasing order", node.pos)
+                                            continue
+                                        }
+                                        val low = value[0]
+                                        val high = value[1]
+                                        if (low !== DYNAMIC_STATIC && high !== DYNAMIC_STATIC) {
+                                            val lo = (low as? Number)?.toDouble() ?: Double.NaN
+                                            val hi = (high as? Number)?.toDouble() ?: Double.NaN
+                                            if (!lo.isFinite() || !hi.isFinite() || lo >= hi) {
+                                                add("invalid-range", DiagnosticSeverity.ERROR, "Plot $axis needs [minimum, maximum] in increasing order", node.pos)
+                                            }
+                                        }
+                                    }
+                                    if (hasMeaningfulChildren(node.children)) {
+                                        add("unexpected-children", DiagnosticSeverity.ERROR,
+                                            "<$tag> ignores child content; place text outside the plot or use alt", node.pos)
+                                    }
+                                }
+                                "Media", "image" -> {
+                                    if (effectivePropAttr(node, "ref") != null) {
+                                        requireNonBlankStaticProperty("ref")
+                                    } else {
+                                        requireNonBlankStaticProperty("src")
+                                    }
+                                }
+                                "SearchImage" -> requireNonBlankStaticProperty("query")
+                                else -> {}
+                            }
+                        }
+
+                        // Static numeric range/step diagnostics (dynamic values are validated and clamped at runtime)
                         if (tag in setOf("Stepper", "Slider", "Gauge") && node.attrs.none { it.name == "..." }) {
                             // Mirror evalPropsMap: `prop` and `bind:prop` write the same key, last attribute wins.
                             val rawMinAttr = effectivePropAttr(node, "min")
@@ -509,6 +627,483 @@ internal object RikkaUiChecker {
         }
         walk(doc.children)
         return sb.toString().replace(Regex("""\n{3,}"""), "\n\n").trim()
+    }
+
+    private val DYNAMIC_STATIC: Any = Any()
+
+    /** Conservative static literal evaluation; returns [DYNAMIC_STATIC] when runtime-only values are involved. */
+    private fun staticExprValue(expr: RikkaExpr): Any? = when (expr) {
+        is RikkaExpr.Literal -> expr.value
+        is RikkaExpr.TemplateStr -> if (expr.exprs.isEmpty()) expr.quasis.joinToString("") else DYNAMIC_STATIC
+        is RikkaExpr.Unary -> when (expr.op) {
+            "+", "-" -> {
+                val inner = staticExprValue(expr.arg)
+                if (inner === DYNAMIC_STATIC) {
+                    DYNAMIC_STATIC
+                } else {
+                    val number = when (inner) {
+                        null -> 0.0
+                        is Number -> inner.toDouble()
+                        is Boolean -> if (inner) 1.0 else 0.0
+                        is String -> inner.trim().let { if (it.isEmpty()) 0.0 else it.toDoubleOrNull() ?: Double.NaN }
+                        else -> Double.NaN
+                    }
+                    if (expr.op == "-") -number else number
+                }
+            }
+            else -> DYNAMIC_STATIC
+        }
+        is RikkaExpr.ArrayLit -> {
+            val out = mutableListOf<Any?>()
+            var dynamic = false
+            for (item in expr.items) {
+                when (item) {
+                    is RikkaArg.Value -> out.add(staticExprValue(item.expr))
+                    is RikkaArg.Spread -> {
+                        val spread = staticExprValue(item.arg)
+                        if (spread is List<*>) {
+                            for (entry in spread) out.add(entry)
+                        } else {
+                            dynamic = true
+                            break
+                        }
+                    }
+                }
+            }
+            if (dynamic) DYNAMIC_STATIC else out
+        }
+        is RikkaExpr.ObjectLit -> {
+            val map = LinkedHashMap<String, Any?>()
+            var dynamic = false
+            for (prop in expr.props) {
+                when (prop) {
+                    is RikkaObjProp.Spread -> {
+                        val spread = staticExprValue(prop.arg)
+                        if (spread is Map<*, *>) {
+                            spread.forEach { (k, v) -> if (k != null) map[k.toString()] = v }
+                        } else {
+                            dynamic = true
+                            break
+                        }
+                    }
+                    is RikkaObjProp.Prop -> {
+                        val key = if (prop.computed) {
+                            val kv = prop.keyExpr?.let { staticExprValue(it) }
+                            if (kv === DYNAMIC_STATIC || kv == null) {
+                                dynamic = true
+                                break
+                            }
+                            RikkaUiExpr.displayValue(kv) ?: kv.toString()
+                        } else {
+                            prop.key
+                        }
+                        if (key != null) map[key] = staticExprValue(prop.value)
+                    }
+                }
+            }
+            if (dynamic) DYNAMIC_STATIC else map
+        }
+        else -> DYNAMIC_STATIC
+    }
+
+    private fun staticAttrValue(attr: RikkaAttrValue?): Any? = when (attr) {
+        null -> DYNAMIC_STATIC
+        is RikkaAttrValue.Static -> attr.value
+        is RikkaAttrValue.ExprVal -> staticExprValue(attr.expr)
+        is RikkaAttrValue.TemplateVal -> if (attr.parts.none { it is TemplatePart.Dyn }) {
+            attr.parts.joinToString("") { (it as TemplatePart.Lit).text }
+        } else {
+            DYNAMIC_STATIC
+        }
+    }
+
+    private fun diagramScalarText(value: Any?): String? = when (value) {
+        is String -> value.trim().take(200).takeIf { it.isNotEmpty() }
+        is Number -> {
+            val d = value.toDouble()
+            if (!d.isFinite()) null else RikkaUiExpr.displayValue(value)?.trim()?.take(200)?.takeIf { it.isNotEmpty() }
+        }
+        else -> null
+    }
+
+    private fun isPlotCoordinate(value: Any?): Boolean {
+        val d = (value as? Number)?.toDouble() ?: return false
+        return d.isFinite() && kotlin.math.abs(d) <= 1e100
+    }
+
+    private fun validateDiagramNodeList(
+        tag: String,
+        attrName: String,
+        value: Any?,
+        validateParent: Boolean,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ): Set<String>? {
+        if (value === DYNAMIC_STATIC) return null
+        if (value !is List<*>) {
+            issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName must be a list of ids or objects")
+            return null
+        }
+        if (value.isEmpty()) {
+            issue("missing-prop", DiagnosticSeverity.ERROR, "<$tag> $attrName must contain at least one item")
+            return emptySet()
+        }
+        if (value.size > 64) {
+            issue("too-many", DiagnosticSeverity.ERROR, "<$tag> supports at most 64 $attrName entries")
+        }
+        var allStatic = true
+        val ids = linkedSetOf<String>()
+        val seen = hashSetOf<String>()
+        val parents = mutableListOf<Pair<String, String>>()
+        value.forEachIndexed { index, item ->
+            if (item === DYNAMIC_STATIC) {
+                allStatic = false
+                return@forEachIndexed
+            }
+            if (item is Map<*, *>) {
+                if (!item.containsKey("id")) {
+                    issue("missing-prop", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} needs an id")
+                    return@forEachIndexed
+                }
+                val idVal = item["id"]
+                if (idVal === DYNAMIC_STATIC) {
+                    allStatic = false
+                    return@forEachIndexed
+                }
+                val id = diagramScalarText(idVal)
+                if (id == null) {
+                    issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} id must be a non-empty string or finite number")
+                    return@forEachIndexed
+                }
+                if (!seen.add(id)) {
+                    issue("duplicate-name", DiagnosticSeverity.WARNING, "<$tag> $attrName declares \"$id\" more than once")
+                } else {
+                    ids.add(id)
+                }
+                if (validateParent && item.containsKey("parent")) {
+                    val parentVal = item["parent"]
+                    if (parentVal === DYNAMIC_STATIC) {
+                        allStatic = false
+                    } else if (parentVal != null) {
+                        val parent = diagramScalarText(parentVal)
+                        if (parent == null) {
+                            issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} parent must be a non-empty string or finite number")
+                        } else if (id != parent) {
+                            parents.add(id to parent)
+                        }
+                    }
+                }
+            } else {
+                val id = diagramScalarText(item)
+                if (id == null) {
+                    issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} must be a non-empty string, finite number or object with id")
+                    return@forEachIndexed
+                }
+                if (!seen.add(id)) {
+                    issue("duplicate-name", DiagnosticSeverity.WARNING, "<$tag> $attrName declares \"$id\" more than once")
+                } else {
+                    ids.add(id)
+                }
+            }
+        }
+        if (validateParent && allStatic) {
+            for ((child, parent) in parents) {
+                if (parent !in ids) {
+                    issue("unknown-value", DiagnosticSeverity.ERROR, "<$tag> node \"$child\" references unknown parent \"$parent\"")
+                }
+            }
+        }
+        return if (allStatic) ids else null
+    }
+
+    private fun validateDiagramEdgeList(
+        tag: String,
+        attrName: String,
+        value: Any?,
+        ids: Set<String>?,
+        requireNonEmpty: Boolean,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        if (value === DYNAMIC_STATIC) return
+        if (value !is List<*>) {
+            issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName must be a list of {{ from, to }} objects")
+            return
+        }
+        if (value.isEmpty()) {
+            if (requireNonEmpty) {
+                issue("missing-prop", DiagnosticSeverity.ERROR, "<$tag> $attrName must contain at least one item")
+            }
+            return
+        }
+        if (value.size > 128) {
+            issue("too-many", DiagnosticSeverity.ERROR, "<$tag> supports at most 128 $attrName entries")
+        }
+        value.forEachIndexed { index, item ->
+            if (item === DYNAMIC_STATIC) return@forEachIndexed
+            if (item !is Map<*, *>) {
+                issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} must be an object with from and to")
+                return@forEachIndexed
+            }
+            val hasFrom = item.containsKey("from")
+            val hasTo = item.containsKey("to")
+            val fromVal = item["from"]
+            val toVal = item["to"]
+            if (!hasFrom || !hasTo || fromVal == null || toVal == null) {
+                issue("missing-prop", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} needs from and to ids")
+                return@forEachIndexed
+            }
+            if (fromVal === DYNAMIC_STATIC || toVal === DYNAMIC_STATIC) return@forEachIndexed
+            val from = diagramScalarText(fromVal)
+            val to = diagramScalarText(toVal)
+            if (from == null || to == null) {
+                issue("wrong-type", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} from/to must be non-empty strings or finite numbers")
+                return@forEachIndexed
+            }
+            if (ids != null) {
+                if (from !in ids) {
+                    issue("unknown-value", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} references unknown source \"$from\"")
+                }
+                if (to !in ids) {
+                    issue("unknown-value", DiagnosticSeverity.ERROR, "<$tag> $attrName entry ${index + 1} references unknown target \"$to\"")
+                }
+            }
+        }
+    }
+
+    private fun containsImpureOperation(expr: RikkaExpr): Boolean = when (expr) {
+        is RikkaExpr.Assign, is RikkaExpr.Update -> true
+        is RikkaExpr.Literal, is RikkaExpr.Ident -> false
+        is RikkaExpr.Member -> containsImpureOperation(expr.obj) ||
+            (expr.computed && expr.propExpr?.let { containsImpureOperation(it) } == true)
+        is RikkaExpr.Call -> {
+            val callee = expr.callee
+            val mutator = if (callee is RikkaExpr.Member) {
+                val key = if (callee.computed) {
+                    callee.propExpr?.let { staticExprValue(it) }?.takeIf { it !== DYNAMIC_STATIC }
+                        ?.let { RikkaUiExpr.displayValue(it) ?: it.toString() }
+                } else {
+                    callee.propName
+                }
+                key in setOf("push", "pop", "shift", "unshift", "splice")
+            } else false
+            mutator || containsImpureOperation(callee) ||
+                expr.args.any { arg ->
+                    containsImpureOperation(if (arg is RikkaArg.Spread) arg.arg else (arg as RikkaArg.Value).expr)
+                }
+        }
+        is RikkaExpr.Unary -> containsImpureOperation(expr.arg)
+        is RikkaExpr.Binary -> containsImpureOperation(expr.left) || containsImpureOperation(expr.right)
+        is RikkaExpr.Logical -> containsImpureOperation(expr.left) || containsImpureOperation(expr.right)
+        is RikkaExpr.Cond -> containsImpureOperation(expr.test) ||
+            containsImpureOperation(expr.thenBranch) || containsImpureOperation(expr.elseBranch)
+        is RikkaExpr.ArrayLit -> expr.items.any { arg ->
+            containsImpureOperation(if (arg is RikkaArg.Spread) arg.arg else (arg as RikkaArg.Value).expr)
+        }
+        is RikkaExpr.ObjectLit -> expr.props.any { prop ->
+            when (prop) {
+                is RikkaObjProp.Spread -> containsImpureOperation(prop.arg)
+                is RikkaObjProp.Prop -> (prop.computed && prop.keyExpr?.let { containsImpureOperation(it) } == true) ||
+                    containsImpureOperation(prop.value)
+            }
+        }
+        is RikkaExpr.TemplateStr -> expr.exprs.any { containsImpureOperation(it) }
+        is RikkaExpr.Arrow -> containsImpureOperation(expr.body)
+        is RikkaExpr.Block -> expr.body.any { containsImpureOperation(it) }
+        is RikkaExpr.IfStmt -> containsImpureOperation(expr.test) ||
+            containsImpureOperation(expr.thenBranch) || (expr.elseBranch?.let { containsImpureOperation(it) } == true)
+        is RikkaExpr.ReturnStmt -> expr.arg?.let { containsImpureOperation(it) } == true
+        is RikkaExpr.LetStmt -> expr.init?.let { containsImpureOperation(it) } == true
+    }
+
+    private fun validatePlotCallableExpr(
+        expr: RikkaExpr,
+        label: String,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ): Boolean? {
+        if (expr is RikkaExpr.Arrow) {
+            if (containsImpureOperation(expr.body)) {
+                issue("bad-expression", DiagnosticSeverity.ERROR, "$label must be pure and cannot modify state")
+                return false
+            }
+            return true
+        }
+        val value = staticExprValue(expr)
+        if (value === DYNAMIC_STATIC) return null
+        issue("wrong-type", DiagnosticSeverity.ERROR, "$label must be a pure arrow function")
+        return false
+    }
+
+    private fun validatePlotFunctionExpr(
+        expr: RikkaExpr,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ): Boolean? = when (expr) {
+        is RikkaExpr.Arrow -> true
+        is RikkaExpr.ObjectLit -> {
+            var fnExpr: RikkaExpr? = null
+            var ambiguous = false
+            for (prop in expr.props) {
+                when (prop) {
+                    is RikkaObjProp.Spread -> ambiguous = true
+                    is RikkaObjProp.Prop -> {
+                        val key = if (prop.computed) {
+                            val kv = prop.keyExpr?.let { staticExprValue(it) }
+                            if (kv === DYNAMIC_STATIC) {
+                                ambiguous = true
+                                null
+                            } else {
+                                kv?.let { RikkaUiExpr.displayValue(it) ?: it.toString() }
+                            }
+                        } else {
+                            prop.key
+                        }
+                        if (key == "fn") fnExpr = prop.value
+                    }
+                }
+            }
+            val fn = fnExpr
+            when {
+                fn != null -> validatePlotCallableExpr(fn, "Plot functions fn", issue)
+                ambiguous -> null
+                else -> {
+                    issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions entries need an fn function")
+                    false
+                }
+            }
+        }
+        else -> validatePlotCallableExpr(expr, "Plot functions entries", issue)
+    }
+
+    private fun validatePlotFunctions(
+        attr: RikkaAttrValue,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ): Int? {
+        val expr = (attr as? RikkaAttrValue.ExprVal)?.expr
+        if (expr is RikkaExpr.ArrayLit) {
+            if (expr.items.isEmpty()) {
+                issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions must contain at least one function")
+                return 0
+            }
+            if (expr.items.size > 4) {
+                issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 4 functions")
+            }
+            if (expr.items.any { it is RikkaArg.Spread }) return null
+            var dynamic = false
+            var valid = 0
+            for (item in expr.items) {
+                val valueExpr = (item as? RikkaArg.Value)?.expr ?: continue
+                when (validatePlotFunctionExpr(valueExpr, issue)) {
+                    true -> valid++
+                    false -> {}
+                    null -> dynamic = true
+                }
+            }
+            return if (dynamic) null else valid
+        }
+        val static = staticAttrValue(attr)
+        if (static === DYNAMIC_STATIC) return null
+        if (static !is List<*>) {
+            issue("wrong-type", DiagnosticSeverity.ERROR, "Plot functions must be a list of functions")
+            return 0
+        }
+        if (static.isEmpty()) {
+            issue("missing-prop", DiagnosticSeverity.ERROR, "Plot functions must contain at least one function")
+            return 0
+        }
+        if (static.size > 4) {
+            issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 4 functions")
+        }
+        return 0
+    }
+
+    private fun validatePlotPoint(
+        value: Any?,
+        index: Int,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        when (value) {
+            is Map<*, *> -> {
+                val hasX = value.containsKey("x")
+                val x = value["x"]
+                when {
+                    !hasX || x == null -> issue("missing-prop", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} needs a numeric x")
+                    x === DYNAMIC_STATIC -> {}
+                    !isPlotCoordinate(x) -> issue("wrong-type", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} x must be a finite number")
+                }
+                if (value.containsKey("y")) {
+                    val y = value["y"]
+                    if (y != null && y !== DYNAMIC_STATIC && !isPlotCoordinate(y)) {
+                        issue("wrong-type", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} y must be a finite number or null")
+                    }
+                }
+            }
+            is List<*> -> {
+                val x = value.getOrNull(0)
+                when {
+                    value.isEmpty() || x == null -> issue("missing-prop", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} needs a numeric x")
+                    x === DYNAMIC_STATIC -> {}
+                    !isPlotCoordinate(x) -> issue("wrong-type", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} x must be a finite number")
+                }
+                if (value.size >= 2) {
+                    val y = value[1]
+                    if (y != null && y !== DYNAMIC_STATIC && !isPlotCoordinate(y)) {
+                        issue("wrong-type", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} y must be a finite number or null")
+                    }
+                }
+            }
+            else -> issue("wrong-type", DiagnosticSeverity.ERROR, "Plot data point ${index + 1} must be [x, y] or { x, y }")
+        }
+    }
+
+    private fun validatePlotData(
+        attr: RikkaAttrValue,
+        hasFunctions: Boolean,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        val expr = (attr as? RikkaAttrValue.ExprVal)?.expr
+        if (expr is RikkaExpr.ArrayLit) {
+            if (expr.items.any { it is RikkaArg.Spread }) return
+            if (expr.items.isEmpty()) {
+                if (!hasFunctions) issue("missing-prop", DiagnosticSeverity.ERROR, "Plot data must contain at least one point")
+                return
+            }
+            if (expr.items.size > 1024) {
+                issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 1024 data points")
+            }
+            expr.items.forEachIndexed { index, item ->
+                val valueExpr = (item as? RikkaArg.Value)?.expr ?: return@forEachIndexed
+                val value = staticExprValue(valueExpr)
+                if (value !== DYNAMIC_STATIC) validatePlotPoint(value, index, issue)
+            }
+            return
+        }
+        val static = staticAttrValue(attr)
+        if (static === DYNAMIC_STATIC) return
+        if (static !is List<*>) {
+            issue("wrong-type", DiagnosticSeverity.ERROR, "Plot data must be a list of [x, y] points")
+            return
+        }
+        if (static.isEmpty()) {
+            if (!hasFunctions) issue("missing-prop", DiagnosticSeverity.ERROR, "Plot data must contain at least one point")
+            return
+        }
+        if (static.size > 1024) {
+            issue("too-many", DiagnosticSeverity.ERROR, "Plot supports at most 1024 data points")
+        }
+        static.forEachIndexed { index, item ->
+            if (item !== DYNAMIC_STATIC) validatePlotPoint(item, index, issue)
+        }
+    }
+
+    private fun hasMeaningfulChildren(nodes: List<RikkaNode>): Boolean = nodes.any { node ->
+        when (node) {
+            is RikkaNode.Markdown -> node.text.isNotBlank()
+            is RikkaNode.Text -> node.value.isNotBlank()
+            is RikkaNode.ExprNode, is RikkaNode.ArtifactRef, is RikkaNode.LegacyBlock, is RikkaNode.LegacyHtmlWidget -> true
+            is RikkaNode.ConstNode -> false
+            is RikkaNode.Scoped -> hasMeaningfulChildren(node.children)
+            is RikkaNode.IfNode -> node.branches.any { hasMeaningfulChildren(it.children) }
+            is RikkaNode.EachNode -> hasMeaningfulChildren(node.children)
+            is RikkaNode.ElementNode -> node.name !in RikkaUiTags.DECLARATION_TAGS
+        }
     }
 
     /**

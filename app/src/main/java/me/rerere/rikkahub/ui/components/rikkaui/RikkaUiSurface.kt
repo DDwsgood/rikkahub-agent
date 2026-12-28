@@ -75,7 +75,6 @@ internal class RikkaUiSurface(
     private val loadedPersistKeys = HashMap<RikkaPersistKey, Map<String, Any?>>()
     private var handlerScope: RikkaUiExpr.RikkaScope? = null
     private val initialMemorySnapshot: Map<String, Any?> = initialSnapshot.orEmpty()
-    private var appliedMemorySnapshot = false
 
     var queries: List<RikkaQueryDecl> = emptyList()
         private set
@@ -334,7 +333,7 @@ internal class RikkaUiSurface(
                                         if (!state.containsKey(attr.name)) {
                                             val restored = when {
                                                 persistedMap != null && persistedMap.containsKey(attr.name) -> persistedMap[attr.name]
-                                                !appliedMemorySnapshot && initialMemorySnapshot.containsKey(attr.name) -> initialMemorySnapshot[attr.name]
+                                                initialMemorySnapshot.containsKey(attr.name) -> initialMemorySnapshot[attr.name]
                                                 else -> initVal
                                             }
                                             state[attr.name] = restored
@@ -400,7 +399,6 @@ internal class RikkaUiSurface(
             }
         }
         visit(doc.children)
-        appliedMemorySnapshot = true
         derived = nextDerived
         templates = nextTemplates
         queries = nextQueries

@@ -314,11 +314,11 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
         if (RikkaUiChecker.isBlockedUrl(src)) null else directImageUrl(src)
     }
     var attempt by remember(src, query, ratio) { mutableIntStateOf(0) }
-    var directFailed by remember(src) { mutableStateOf(false) }
+    var directFailed by remember(src, attempt) { mutableStateOf(false) }
     var queryResult by remember(src, query, ratio) { mutableStateOf<LoadedMedia?>(null) }
     var queryFinished by remember(src, query, ratio) { mutableStateOf(false) }
     var queryImageFailed by remember(src, query, ratio, attempt) { mutableStateOf(false) }
-    var rejected by remember(src, query, ratio) { mutableStateOf(emptySet<String>()) }
+    var rejected by remember(src, query, ratio, attempt) { mutableStateOf(emptySet<String>()) }
     var loading by remember(src, query, ratio) { mutableStateOf(false) }
     val canNetwork = allowNetwork || attempt > 0
     val shouldResolveQuery = directUrl == null || directFailed
@@ -352,26 +352,33 @@ private fun rememberLegacyImage(src: String, query: String, ratio: String, allow
     val model = directModel ?: queryModel
     val queryItemUrl = queryResult?.item?.url
     val item = if (directModel == null) queryResult?.item else null
-    val canRequest = model == null && !loading && (directUrl != null || query.isNotBlank())
+    // Show the loading state immediately while the LaunchedEffect is about to resolve, so a
+    // retry/load button never flashes for one frame on a static/auto request.
+    val resolving = shouldResolveQuery && query.isNotBlank() && !queryFinished
+    val effectiveLoading = loading || resolving
+    val canRequest = model == null && !effectiveLoading && (directUrl != null || query.isNotBlank())
     val retrying = attempt > 0 || (directFailed && query.isBlank()) ||
         (allowNetwork && queryFinished && query.isNotBlank())
     return LegacyImageUi(
         model = model,
         item = item,
-        loading = loading,
+        loading = effectiveLoading,
         canRequest = canRequest,
         retrying = retrying,
-        onRequest = {
-            if (directFailed && query.isBlank()) directFailed = false
-            attempt++
-        },
+        onRequest = { attempt++ },
         onError = {
             if (directModel != null) {
                 directFailed = true
             } else if (queryModel != null) {
                 queryImageFailed = true
                 queryResult = null
-                queryItemUrl?.let { rejected = rejected + it }
+                val failedUrl = queryItemUrl
+                if (failedUrl != null && failedUrl !in rejected) {
+                    rejected = rejected + failedUrl
+                    queryFinished = false
+                } else {
+                    queryFinished = true
+                }
             }
         },
     )
@@ -431,28 +438,30 @@ private fun GlassMediaCard(
             .padding(vertical = 4.dp)
     }
 
+    val showPlaceholder = !hasImage && (image.loading || image.canRequest)
+
+    @Composable
+    fun PlaceholderBox(modifier: Modifier) {
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(glassSubSurfaceColor(dark))
+                .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
+        ) {
+            LegacyImagePlaceholder(
+                loading = image.loading,
+                canRequest = image.canRequest,
+                retrying = image.retrying,
+                onRequest = image.onRequest,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+
     Column(
         modifier = containerModifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (!hasImage && (image.loading || image.canRequest)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(aspectRatio.coerceAtLeast(1.2f))
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(glassSubSurfaceColor(dark))
-                    .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
-            ) {
-                LegacyImagePlaceholder(
-                    loading = image.loading,
-                    canRequest = image.canRequest,
-                    retrying = image.retrying,
-                    onRequest = image.onRequest,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-        }
         if (isHeroBanner) {
             // Wide 16:9 hero banner on top
             Box(
@@ -479,32 +488,41 @@ private fun GlassMediaCard(
             )
         } else {
             androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val stackOnNarrow = hasImage && maxWidth < 252.dp
+                val hasSlot = hasImage || showPlaceholder
+                val stackOnNarrow = hasSlot && maxWidth < 252.dp
                 if (stackOnNarrow) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(aspectRatio.coerceAtLeast(1.2f))
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(glassSubSurfaceColor(dark))
-                                .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
-                        ) {
-                            AsyncImage(
-                                model = guardedImageModel(context, resolvedImg),
-                                contentDescription = card.title.takeIf { it.isNotEmpty() },
+                        if (hasImage) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .clickable {
-                                        if (card.href.isNotEmpty()) context.openUrl(card.href)
+                                    .fillMaxWidth()
+                                    .aspectRatio(aspectRatio.coerceAtLeast(1.2f))
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(glassSubSurfaceColor(dark))
+                                    .border(0.75.dp, glassBorderColor(dark), RoundedCornerShape(12.dp)),
+                            ) {
+                                AsyncImage(
+                                    model = guardedImageModel(context, resolvedImg),
+                                    contentDescription = card.title.takeIf { it.isNotEmpty() },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable {
+                                            if (card.href.isNotEmpty()) context.openUrl(card.href)
+                                        },
+                                    contentScale = ContentScale.Fit,
+                                    onState = { state ->
+                                        if (state is AsyncImagePainter.State.Error) image.onError()
                                     },
-                                contentScale = ContentScale.Fit,
-                                onState = { state ->
-                                    if (state is AsyncImagePainter.State.Error) image.onError()
-                                },
+                                )
+                            }
+                        } else if (showPlaceholder) {
+                            PlaceholderBox(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(aspectRatio.coerceAtLeast(1.2f)),
                             )
                         }
                         MediaCardTextColumn(
@@ -546,6 +564,13 @@ private fun GlassMediaCard(
                                     },
                                 )
                             }
+                        } else if (showPlaceholder) {
+                            val imgWidth = if (isPortrait) 118.dp else 120.dp
+                            PlaceholderBox(
+                                Modifier
+                                    .width(imgWidth)
+                                    .aspectRatio(aspectRatio),
+                            )
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             MediaCardTextColumn(

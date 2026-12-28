@@ -22,13 +22,26 @@ internal val LocalMediaReferences = compositionLocalOf<Map<String, MediaCandidat
 
 internal fun mediaSideBySide(widthDp: Float, fontScale: Float, aspect: Float?, layout: String): Boolean {
     val available = widthDp / fontScale.coerceAtLeast(1f)
+    if (!available.isFinite() || available <= 0f) return false
+    val safeAspect = aspect?.takeIf { it.isFinite() && it > 0f }
     return when {
         layout == "stack" || available < 300 -> false
         layout == "side" -> true
-        aspect == null -> false
-        aspect < .95f -> true
-        aspect <= 1.2f -> available >= 400
+        safeAspect == null -> false
+        safeAspect < .95f -> true
+        safeAspect <= 1.2f -> available >= 400
         else -> available >= 600
+    }
+}
+
+private fun isStaticMediaAttr(value: RikkaAttrValue): Boolean = when (value) {
+    is RikkaAttrValue.Static -> true
+    is RikkaAttrValue.TemplateVal -> value.parts.none { it is TemplatePart.Dyn }
+    is RikkaAttrValue.ExprVal -> when (val expr = value.expr) {
+        is RikkaExpr.Literal -> true
+        is RikkaExpr.TemplateStr -> expr.exprs.isEmpty()
+        is RikkaExpr.Unary -> expr.op in setOf("+", "-") && expr.arg is RikkaExpr.Literal
+        else -> false
     }
 }
 
@@ -36,7 +49,7 @@ internal fun mediaSideBySide(widthDp: Float, fontScale: Float, aspect: Float?, l
 internal fun staticMediaRequest(node: RikkaNode.ElementNode): Boolean = node.attrs.none { attr ->
     val name = attr.name.removePrefix("bind:")
     name == "..." || (name in setOf("src", "query", "kind", "context", "entity", "canonical", "language", "ratio", "ref") &&
-        attr.value !is RikkaAttrValue.Static && (attr.value as? RikkaAttrValue.ExprVal)?.expr !is RikkaExpr.Literal)
+        !isStaticMediaAttr(attr.value))
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -62,7 +75,9 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     val direct = if (search != null) null else refCandidate ?: directUrl?.let { MediaCandidate(it) }
     val alt = field("alt").ifBlank { search?.query ?: direct?.title.orEmpty() }
     val caption = props["caption"]?.toString().orEmpty()
-    val ready = node.closed && (canSearch || refCandidate != null || directUrl != null)
+    // Parser only emits a node after its attributes are complete; streaming children/captions must
+    // not block image loading until the closing tag arrives.
+    val ready = canSearch || refCandidate != null || directUrl != null
     val fixed = staticMediaRequest(node)
     val auto = when {
         !ready -> false
@@ -71,17 +86,18 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
         directUrl != null -> fixed
         else -> false
     }
-    var attempt by remember(search, directUrl, refCandidate?.url, ctx.allowMediaNetwork) { mutableIntStateOf(0) }
+    val requestKey = listOf(search, directUrl, refCandidate, ctx.allowMediaNetwork)
+    var attempt by remember(requestKey) { mutableIntStateOf(0) }
     val online = auto || attempt > 0
-    var rejected by remember(search, directUrl, refCandidate?.url, attempt) { mutableStateOf(emptySet<String>()) }
-    var loaded by remember(search, directUrl, refCandidate?.url, attempt) { mutableStateOf<LoadedMedia?>(null) }
+    var rejected by remember(requestKey, attempt) { mutableStateOf(emptySet<String>()) }
+    var loaded by remember(requestKey, attempt) { mutableStateOf<LoadedMedia?>(null) }
     var directFailed by remember(directUrl, attempt) { mutableStateOf(false) }
-    var pending by remember(search, directUrl, refCandidate?.url, attempt) {
+    var pending by remember(requestKey, attempt, ready) {
         mutableStateOf(ready && (search != null || refCandidate != null))
     }
-    var aspect by remember(search, directUrl, refCandidate?.url) { mutableStateOf(direct?.aspect) }
-    var source by remember(search, directUrl, refCandidate?.url) { mutableStateOf(direct) }
-    LaunchedEffect(ctx.mediaOwner, search, directUrl, refCandidate?.url, ready, online, attempt, rejected) {
+    var aspect by remember(search, direct, refCandidate) { mutableStateOf(direct?.aspect) }
+    var source by remember(search, direct, refCandidate) { mutableStateOf(direct) }
+    LaunchedEffect(ctx.mediaOwner, search, directUrl, refCandidate, ready, online, attempt, rejected) {
         if (!ready) {
             pending = false
             loaded = null
@@ -119,8 +135,11 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
     }
     val palette = ctx.palette
     val scale = LocalDensity.current.fontScale
-    val frameRatio = mediaRatio(ratio) ?: aspect ?: 4f / 3
-    val loadedModel = loaded?.let { media ->
+    val frameRatio = (mediaRatio(ratio) ?: aspect?.takeIf { it.isFinite() && it > 0f } ?: 4f / 3)
+    val loadedNow = loaded
+    val mediaAttempt = attempt
+    val failedLoadedUrl = loadedNow?.item?.url
+    val loadedModel = loadedNow?.let { media ->
         media.localUri.ifBlank { publicImageUrl(media.item.url).orEmpty() }
     }.orEmpty()
     val directModel = directUrl?.takeIf { online && !directFailed }.orEmpty()
@@ -148,12 +167,13 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
                             ZoomableAsyncImage(displayModel, alt, Modifier.fillMaxSize(),
                                 contentScale = if (props["fit"] == "cover") ContentScale.Crop else ContentScale.Fit,
                                 onError = {
-                                    val current = loaded
-                                    if (current != null) {
-                                        if (current.item.url !in rejected) rejected = rejected + current.item.url
-                                        loaded = null
-                                    } else if (directUrl != null) {
-                                        directFailed = true
+                                    if (mediaAttempt == attempt) {
+                                        if (failedLoadedUrl != null) {
+                                            if (failedLoadedUrl !in rejected) rejected = rejected + failedLoadedUrl
+                                            if (loaded?.item?.url == failedLoadedUrl) loaded = null
+                                        } else if (directUrl != null) {
+                                            directFailed = true
+                                        }
                                     }
                                 })
                         }
@@ -169,7 +189,7 @@ internal fun RenderMedia(node: RikkaNode.ElementNode, props: Map<String, Any?>, 
                     }
                 }
                 if (caption.isNotEmpty()) InlineMathText(text = caption, fontSize = 12.sp, color = palette.mutedForeground)
-                if (!isPending) (loaded?.item ?: source)?.let { MediaCredit(it) }
+                if (!isPending) (loadedNow?.item ?: source)?.let { MediaCredit(it) }
             }
             if (node.children.isNotEmpty()) {
                 Column(Modifier.width(if (side) width - imageWidth - 13.dp else width),

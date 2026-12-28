@@ -803,13 +803,34 @@ internal object RikkaUiExpr {
 
     private data class ReturnBox(val value: Any?)
 
+    // Recursion depth must cover calls across independently budgeted function closures.
+    private val arrowCallDepth = ThreadLocal<Int>()
+
+    private data class PureArrowSignature(
+        val expr: RikkaExpr.Arrow,
+        val dependencies: Map<String, Any?>,
+    )
+
+    private data class HostFunctionDependency(val name: String)
+    private data object UndefinedDependency
+
+    private class StablePureArrow(
+        private val signature: PureArrowSignature,
+        private val invoke: (List<Any?>) -> Any?,
+    ) : PureArrow {
+        override fun call(args: List<Any?>): Any? = invoke(args)
+        override fun equals(other: Any?): Boolean =
+            other is StablePureArrow && other.signature == signature
+        override fun hashCode(): Int = signature.hashCode()
+    }
+
     private class EvalEnv(
         val host: RikkaEvalHost,
         val actionMode: Boolean,
         var steps: Int = 0,
-        var depth: Int = 0,
     ) {
         var actionActive = actionMode
+        var arrowDepth: Int = 0
 
         fun tick() {
             if (++steps > MAX_STEPS) throw ExprRuntimeError("Expression step limit exceeded")
@@ -1127,26 +1148,20 @@ internal object RikkaUiExpr {
             }
             is RikkaExpr.Arrow -> {
                 val captured = scope
-                val fn = SafeCallable { args ->
-                    if (env.actionMode && !env.actionActive) return@SafeCallable null
-                    if (env.depth >= MAX_DEPTH) throw ExprRuntimeError("Too much recursion")
-                    env.depth++
-                    try {
-                        val inner = captured.child()
-                        node.params.forEachIndexed { idx, pat ->
-                            bindPattern(pat, args.getOrNull(idx), inner)
-                        }
-                        val res = if (node.body is RikkaExpr.Block) {
-                            evalBlock(node.body.body, inner, env)
-                        } else {
-                            evalNode(node.body, inner, env)
-                        }
-                        unwrapReturn(res)
-                    } finally {
-                        env.depth--
+                if (env.actionMode) {
+                    SafeCallable { args ->
+                        if (!env.actionActive) null else invokeArrow(node, captured, args, env)
+                    }
+                } else {
+                    // Independent top-level function values get isolated step budgets so one heavy
+                    // sibling cannot exhaust the plot sampler budget for every other function.
+                    // Callbacks created while executing an arrow share their caller's budget.
+                    val arrowEnv = if (env.arrowDepth > 0) env else EvalEnv(env.host, actionMode = false)
+                    val dependencies = captureArrowDependencies(node, captured, arrowEnv.host)
+                    StablePureArrow(PureArrowSignature(node, dependencies)) { args ->
+                        invokeArrow(node, captured, args, arrowEnv)
                     }
                 }
-                if (env.actionMode) fn else PureArrow { fn.call(it) }
             }
             is RikkaExpr.Assign -> {
                 when (node.op) {
@@ -1208,6 +1223,146 @@ internal object RikkaUiExpr {
                 null
             }
         }
+    }
+
+    private fun invokeArrow(
+        node: RikkaExpr.Arrow,
+        captured: RikkaScope,
+        args: List<Any?>,
+        env: EvalEnv,
+    ): Any? {
+        if (env.actionMode && !env.actionActive) return null
+        val depth = arrowCallDepth.get() ?: 0
+        if (depth >= MAX_DEPTH) throw ExprRuntimeError("Too much recursion")
+        arrowCallDepth.set(depth + 1)
+        env.arrowDepth++
+        try {
+            val inner = captured.child()
+            node.params.forEachIndexed { idx, pat -> bindPattern(pat, args.getOrNull(idx), inner) }
+            val res = if (node.body is RikkaExpr.Block) {
+                evalBlock(node.body.body, inner, env)
+            } else {
+                evalNode(node.body, inner, env)
+            }
+            return unwrapReturn(res)
+        } finally {
+            env.arrowDepth--
+            if (depth == 0) arrowCallDepth.remove() else arrowCallDepth.set(depth)
+        }
+    }
+
+    /**
+     * Snapshots the current values of free identifiers referenced by an arrow. Two arrows created
+     * from the same expression with identical captured dependencies are semantically identical and
+     * compare equal, so Plot can memoize its model without rebuilding on every clock/timer tick.
+     */
+    private fun captureArrowDependencies(
+        node: RikkaExpr.Arrow,
+        scope: RikkaScope,
+        host: RikkaEvalHost,
+    ): Map<String, Any?> {
+        val names = freeIdentifiers(node)
+        if (names.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, Any?>(names.size)
+        for (name in names) {
+            val owner = scope.owner(name)
+            if (owner != null) {
+                out[name] = owner.read(name)
+                continue
+            }
+            val (found, value) = host.lookup(name)
+            if (found) {
+                out[name] = value
+            } else if (host.functions.containsKey(name)) {
+                out[name] = HostFunctionDependency(name)
+            } else {
+                out[name] = UndefinedDependency
+            }
+        }
+        return out
+    }
+
+    private fun patternNames(pattern: RikkaPattern): List<String> = when (pattern) {
+        is RikkaPattern.Ident -> listOf(pattern.name)
+        is RikkaPattern.ObjectPattern -> pattern.names
+        is RikkaPattern.ArrayPattern -> pattern.names
+    }
+
+    private fun freeIdentifiers(expr: RikkaExpr): Set<String> {
+        val out = LinkedHashSet<String>()
+        fun walk(e: RikkaExpr, shadowed: Set<String>) {
+            when (e) {
+                is RikkaExpr.Literal -> {}
+                is RikkaExpr.Ident -> if (e.name !in shadowed) out.add(e.name)
+                is RikkaExpr.Member -> {
+                    walk(e.obj, shadowed)
+                    if (e.computed && e.propExpr != null) walk(e.propExpr, shadowed)
+                }
+                is RikkaExpr.Call -> {
+                    walk(e.callee, shadowed)
+                    e.args.forEach { arg ->
+                        walk(if (arg is RikkaArg.Spread) arg.arg else (arg as RikkaArg.Value).expr, shadowed)
+                    }
+                }
+                is RikkaExpr.Unary -> walk(e.arg, shadowed)
+                is RikkaExpr.Binary -> {
+                    walk(e.left, shadowed)
+                    walk(e.right, shadowed)
+                }
+                is RikkaExpr.Logical -> {
+                    walk(e.left, shadowed)
+                    walk(e.right, shadowed)
+                }
+                is RikkaExpr.Cond -> {
+                    walk(e.test, shadowed)
+                    walk(e.thenBranch, shadowed)
+                    walk(e.elseBranch, shadowed)
+                }
+                is RikkaExpr.ArrayLit -> e.items.forEach { arg ->
+                    walk(if (arg is RikkaArg.Spread) arg.arg else (arg as RikkaArg.Value).expr, shadowed)
+                }
+                is RikkaExpr.ObjectLit -> e.props.forEach { prop ->
+                    when (prop) {
+                        is RikkaObjProp.Spread -> walk(prop.arg, shadowed)
+                        is RikkaObjProp.Prop -> {
+                            if (prop.computed && prop.keyExpr != null) walk(prop.keyExpr, shadowed)
+                            walk(prop.value, shadowed)
+                        }
+                    }
+                }
+                is RikkaExpr.TemplateStr -> e.exprs.forEach { walk(it, shadowed) }
+                is RikkaExpr.Arrow -> {
+                    val next = shadowed.toMutableSet()
+                    e.params.forEach { next.addAll(patternNames(it)) }
+                    walk(e.body, next)
+                }
+                is RikkaExpr.Block -> {
+                    val next = shadowed.toMutableSet()
+                    e.body.forEach { stmt ->
+                        if (stmt is RikkaExpr.LetStmt) {
+                            stmt.init?.let { walk(it, next) }
+                            next.addAll(patternNames(stmt.pattern))
+                        } else {
+                            walk(stmt, next)
+                        }
+                    }
+                }
+                is RikkaExpr.IfStmt -> {
+                    walk(e.test, shadowed)
+                    walk(e.thenBranch, shadowed)
+                    e.elseBranch?.let { walk(it, shadowed) }
+                }
+                is RikkaExpr.ReturnStmt -> e.arg?.let { walk(it, shadowed) }
+                is RikkaExpr.Assign -> {
+                    walk(e.target, shadowed)
+                    walk(e.value, shadowed)
+                }
+                is RikkaExpr.Update -> walk(e.target, shadowed)
+                is RikkaExpr.LetStmt -> e.init?.let { walk(it, shadowed) }
+            }
+        }
+        walk(expr, emptySet())
+        return out
     }
 
     private fun evalCall(node: RikkaExpr.Call, scope: RikkaScope, env: EvalEnv): Any? {

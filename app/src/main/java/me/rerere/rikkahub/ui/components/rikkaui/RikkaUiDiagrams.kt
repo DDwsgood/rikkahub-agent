@@ -65,6 +65,9 @@ internal class FlowDiagram(rawNodes: Any?, rawEdges: Any?) {
     val parent = mutableMapOf<String, DiagramEdge>()
     val order = mutableListOf<String>()
     val depths = mutableMapOf<String, Int>()
+    private val ancestorCache = HashMap<String, Set<String>>()
+    private val layersCache = HashMap<Int, List<List<String>>>()
+    private val failedLayers = HashSet<Int>()
 
     init {
         fun visit(id: String, via: DiagramEdge?, depth: Int) {
@@ -78,21 +81,47 @@ internal class FlowDiagram(rawNodes: Any?, rawEdges: Any?) {
         nodes.keys.forEach { visit(it, null, 0) }
     }
 
-    fun ancestors(id: String): Set<String> = generateSequence(parent[id]?.from) { parent[it]?.from }.toSet()
+    fun ancestors(id: String): Set<String> = ancestorCache.getOrPut(id) {
+        generateSequence(parent[id]?.from) { parent[it]?.from }.toSet()
+    }
 
     /** Only use a layered diagram when every arrow can be routed between adjacent rows. */
     fun layers(maxColumns: Int): List<List<String>>? {
+        layersCache[maxColumns]?.let { return it }
+        if (maxColumns in failedLayers) return null
         val remaining = nodes.keys.toMutableSet()
         val result = mutableListOf<List<String>>()
         while (remaining.isNotEmpty()) {
             val row = remaining.filter { id -> incoming[id].orEmpty().none { it.from in remaining } }
-            if (row.isEmpty() || row.size > maxColumns) return null
-            if (result.isNotEmpty() && row.any { id -> incoming[id].orEmpty().any { it.from !in result.last() } }) return null
+            if (row.isEmpty() || row.size > maxColumns) {
+                failedLayers.add(maxColumns)
+                return null
+            }
+            if (result.isNotEmpty() && row.any { id -> incoming[id].orEmpty().any { it.from !in result.last() } }) {
+                failedLayers.add(maxColumns)
+                return null
+            }
             result.add(row)
             remaining.removeAll(row.toSet())
         }
+        layersCache[maxColumns] = result
         return result
     }
+}
+
+internal data class SequenceModel(
+    val actors: List<DiagramNode>,
+    val messages: List<DiagramEdge>,
+    val laneIndices: Map<String, Int>,
+)
+
+internal fun buildSequence(participants: Any?, messages: Any?): SequenceModel {
+    val actors = diagramNodes(participants)
+    val ids = actors.mapTo(HashSet<String>()) { it.id }
+    val edges = diagramEdges(messages, ids)
+    val lanes = LinkedHashMap<String, Int>(actors.size)
+    actors.forEachIndexed { index, actor -> lanes[actor.id] = index }
+    return SequenceModel(actors, edges, lanes)
 }
 
 internal fun emitDiagramValue(node: RikkaNode.ElementNode, ctx: RenderCtx, name: String, value: Any) {
@@ -125,7 +154,8 @@ internal fun RenderFlow(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
     val tree = node.name == "Tree" || props["layout"] == "tree"
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     BoxWithConstraints(Modifier.fillBlockWidth(ctx)) {
-        val layers = if (tree) null else graph.layers((maxWidth.value / (108 * scale)).toInt().coerceIn(1, 4))
+        val maxColumns = (maxWidth.value / (108 * scale)).toInt().coerceIn(1, 4)
+        val layers = remember(graph, tree, maxColumns) { if (tree) null else graph.layers(maxColumns) }
         @Composable
         fun item(id: String, modifier: Modifier) {
             val shape = RoundedCornerShape(12.dp)
@@ -204,19 +234,22 @@ internal fun RenderFlow(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
 
 @Composable
 internal fun RenderSequence(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
-    val actors = diagramNodes(props["participants"]).associateBy { it.id }
-    val messages = diagramEdges(props["messages"], actors.keys)
+    val model = remember(props["participants"], props["messages"]) {
+        buildSequence(props["participants"], props["messages"])
+    }
+    val actors = model.actors
+    val messages = model.messages
     if (messages.isEmpty()) return DiagramFallback(props, ctx)
-    val keys = actors.keys.toList()
     val palette = ctx.palette
     var index by remember(node.pos) { mutableIntStateOf(-1) }
-    val current = (props["step"] as? Number)?.toInt() ?: index
+    val current = (props["step"] as? Number)?.toDouble()?.takeIf { it.isFinite() }?.toInt() ?: index
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     var expanded by remember(node.pos) { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillBlockWidth(ctx)) {
-        val laneWidth = (keys.size * 78 * scale).dp
+        val laneWidth = (actors.size * 78 * scale).dp
         val narrow = maxWidth < laneWidth
         val lanes = !narrow || expanded
+        val lanesCount = actors.size
         Column(Modifier.fillMaxWidth()) {
             if (narrow) {
                 Text(stringResource(if (expanded) R.string.rikka_ui_sequence_list else R.string.rikka_ui_sequence_diagram),
@@ -227,45 +260,61 @@ internal fun RenderSequence(node: RikkaNode.ElementNode, props: Map<String, Any?
                 else Modifier.fillMaxWidth()
             Column(panel) {
                 if (lanes) Row(Modifier.fillMaxWidth()) {
-                    actors.values.forEach {
+                    actors.forEach {
                         Text(it.label, Modifier.weight(1f).padding(4.dp), fontSize = 13.sp, textAlign = TextAlign.Center,
                             color = palette.foreground, fontWeight = FontWeight.SemiBold)
                     }
                 }
-                messages.forEachIndexed { i, message ->
-                    val active = i == current
-                    val color = if (active) palette.accent else palette.mutedForeground
-                    val route = "${actors[message.from]?.label} → ${actors[message.to]?.label}"
-                    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).drawBehind {
-                        if (active) drawRect(color.copy(alpha = .1f))
-                        if (lanes) {
-                            val w = size.width / keys.size
-                            keys.indices.forEach { k ->
-                                val x = w * (k + .5f)
-                                drawLine(palette.border, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                // Draw the vertical participant guide lines once for the whole sequence, not once
+                // per message row (avoids O(messages * actors) draw calls on large diagrams).
+                Box(
+                    Modifier.fillMaxWidth().then(
+                        if (lanes && lanesCount > 0) Modifier.drawBehind {
+                            if (size.width > 0f) {
+                                val w = size.width / lanesCount
+                                for (k in 0 until lanesCount) {
+                                    val x = w * (k + .5f)
+                                    drawLine(palette.border, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                                }
                             }
-                            val a = Offset(w * (keys.indexOf(message.from) + .5f), size.height - 14.dp.toPx())
-                            val b = Offset(w * (keys.indexOf(message.to) + .5f), a.y)
-                            if (a == b) {
-                                val corner = a + Offset(18.dp.toPx(), 0f)
-                                val lower = corner + Offset(0f, 9.dp.toPx())
-                                fun mirror(p: Offset) = if (layoutDirection == LayoutDirection.Rtl) Offset(size.width - p.x, p.y) else p
-                                drawLine(color, mirror(a), mirror(corner), 1.5.dp.toPx())
-                                drawLine(color, mirror(corner), mirror(lower), 1.5.dp.toPx())
-                                arrow(lower, Offset(a.x, lower.y), color)
-                            } else arrow(a, b, color)
+                        } else Modifier
+                    )
+                ) {
+                    Column(Modifier.fillMaxWidth()) {
+                        messages.forEachIndexed { i, message ->
+                            val active = i == current
+                            val color = if (active) palette.accent else palette.mutedForeground
+                            val fromIndex = model.laneIndices[message.from]
+                            val toIndex = model.laneIndices[message.to]
+                            val route = "${actors.getOrNull(fromIndex ?: -1)?.label ?: message.from} → ${actors.getOrNull(toIndex ?: -1)?.label ?: message.to}"
+                            Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).drawBehind {
+                                if (active) drawRect(color.copy(alpha = .1f))
+                                if (lanes && lanesCount > 0 && fromIndex != null && toIndex != null && size.width > 0f) {
+                                    val w = size.width / lanesCount
+                                    val a = Offset(w * (fromIndex + .5f), size.height - 14.dp.toPx())
+                                    val b = Offset(w * (toIndex + .5f), a.y)
+                                    if (a == b) {
+                                        val corner = a + Offset(18.dp.toPx(), 0f)
+                                        val lower = corner + Offset(0f, 9.dp.toPx())
+                                        fun mirror(p: Offset) = if (layoutDirection == LayoutDirection.Rtl) Offset(size.width - p.x, p.y) else p
+                                        drawLine(color, mirror(a), mirror(corner), 1.5.dp.toPx())
+                                        drawLine(color, mirror(corner), mirror(lower), 1.5.dp.toPx())
+                                        arrow(lower, Offset(a.x, lower.y), color)
+                                    } else arrow(a, b, color)
+                                }
+                            }.semantics {
+                                contentDescription = "$route: ${message.label}"
+                                selected = active
+                            }.clickable {
+                                index = i
+                                emitDiagramValue(node, ctx, "step", i.toDouble())
+                            }.padding(horizontal = 6.dp, vertical = 5.dp), horizontalAlignment = if (lanes) Alignment.CenterHorizontally else Alignment.Start) {
+                                if (!lanes) Text(route, fontSize = 12.sp, color = color)
+                                Text("${i + 1}. ${message.label}", Modifier.background(palette.surface, RoundedCornerShape(5.dp)).padding(horizontal = 5.dp),
+                                    fontSize = 13.sp, color = if (active) color else palette.foreground)
+                                if (lanes) Spacer(Modifier.height(18.dp))
+                            }
                         }
-                    }.semantics {
-                        contentDescription = "$route: ${message.label}"
-                        selected = active
-                    }.clickable {
-                        index = i
-                        emitDiagramValue(node, ctx, "step", i.toDouble())
-                    }.padding(horizontal = 6.dp, vertical = 5.dp), horizontalAlignment = if (lanes) Alignment.CenterHorizontally else Alignment.Start) {
-                        if (!lanes) Text(route, fontSize = 12.sp, color = color)
-                        Text("${i + 1}. ${message.label}", Modifier.background(palette.surface, RoundedCornerShape(5.dp)).padding(horizontal = 5.dp),
-                            fontSize = 13.sp, color = if (active) color else palette.foreground)
-                        if (lanes) Spacer(Modifier.height(18.dp))
                     }
                 }
             }

@@ -18,8 +18,19 @@ import kotlin.math.abs
 internal data class PlotPoint(val x: Double, val y: Double?)
 internal data class PlotLine(val label: String, val color: Any?, val points: List<PlotPoint>)
 internal data class PlotRange(val low: Double, val high: Double) {
-    fun fraction(v: Double) = ((v - low) / (high - low)).coerceIn(-10.0, 11.0).toFloat()
-    fun value(fraction: Float) = low + fraction * (high - low)
+    fun fraction(v: Double): Float {
+        val span = high - low
+        if (!v.isFinite() || !span.isFinite() || span <= 0.0) return 0f
+        val raw = (v - low) / span
+        if (!raw.isFinite()) return 0f
+        return raw.coerceIn(-10.0, 11.0).toFloat()
+    }
+
+    fun value(fraction: Float): Double {
+        if (!fraction.isFinite()) return low
+        val v = low + fraction * (high - low)
+        return if (v.isFinite()) v else low
+    }
 }
 internal data class PlotModel(val x: PlotRange, val y: PlotRange, val lines: List<PlotLine>)
 
@@ -53,7 +64,7 @@ internal fun buildPlot(props: Map<String, Any?>): PlotModel? {
     if (points.isNotEmpty()) lines += PlotLine(props["label"]?.toString() ?: "y", props["color"], points)
     val domain = props["domain"].plotRange() ?: points.map { it.x }.bounds()
     val functions = props["functions"] as? List<*> ?: listOfNotNull(props["fn"])
-    // All inline arrows share the expression evaluator's step budget. Limit work even for trivial functions.
+    // Each inline arrow has an isolated expression budget; limit function count for bounded work.
     for ((index, entry) in functions.take(4).withIndex()) {
         val options = entry as? Map<*, *>
         val fn = (options?.get("fn") ?: entry) as? RikkaUiExpr.PureArrow ?: continue
@@ -72,6 +83,7 @@ internal fun buildPlot(props: Map<String, Any?>): PlotModel? {
                 samples += PlotPoint(x, y)
             }
         } catch (_: Exception) {
+            // Each function has its own budget; a failed function is skipped without hiding siblings.
             continue
         }
         lines += PlotLine(options?.get("label")?.toString() ?: "f${index + 1}(x)", options?.get("color"), samples)
@@ -81,17 +93,22 @@ internal fun buildPlot(props: Map<String, Any?>): PlotModel? {
     return PlotModel(domain, props["range"].plotRange() ?: values.bounds(), lines)
 }
 
-private fun plotLabel(value: Double) = if (value != 0.0 && (abs(value) < .001 || abs(value) >= 1e6)) {
+private fun plotLabel(value: Double) = if (!value.isFinite()) "—" else if (value != 0.0 && (abs(value) < .001 || abs(value) >= 1e6)) {
     String.format(java.util.Locale.ROOT, "%.2g", value)
 } else RikkaUiExpr.formatNum(kotlin.math.round(value * 1000) / 1000)
 
 @Composable
 internal fun RenderPlot(node: RikkaNode.ElementNode, props: Map<String, Any?>, ctx: RenderCtx) {
-    val model = remember(props, ctx.surface.version.intValue) { buildPlot(props) } ?: return DiagramFallback(props, ctx)
+    // PureArrow values compare by expression + captured dependency values, so unrelated state or
+    // timer/clock ticks preserve props equality and skip re-sampling all functions.
+    val model = remember(props) { buildPlot(props) } ?: return DiagramFallback(props, ctx)
     val palette = ctx.palette
     val colors = model.lines.mapIndexed { i, line -> toneColor(line.color, palette, palette.chartColors[i % palette.chartColors.size]) }
     var probe by remember(node.pos) { mutableStateOf<Double?>(null) }
     val selected = (props["x"].coordinate() ?: probe)?.coerceIn(model.x.low, model.x.high)
+    val focusPoints = remember(model, selected) {
+        model.lines.map { line -> selected?.let { x -> line.points.minByOrNull { abs(it.x - x) } } }
+    }
     val interactive = props["interactive"] != false
     val height = (props["height"].coordinate() ?: 192.0).coerceIn(100.0, 360.0).toFloat()
     Column(Modifier.fillBlockWidth(ctx), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -119,7 +136,7 @@ internal fun RenderPlot(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
                 if (selected != null) drawLine(palette.mutedForeground, Offset(px(selected), 0f), Offset(px(selected), size.height), 1.dp.toPx())
                 model.lines.forEachIndexed { i, line ->
                     var previous: Offset? = null
-                    val focus = selected?.let { x -> line.points.minByOrNull { abs(it.x - x) } }
+                    val focus = focusPoints.getOrNull(i)
                     for (p in line.points) {
                         val point = p.y?.let { Offset(px(p.x), py(it)) }
                         if (point != null) {
@@ -138,7 +155,7 @@ internal fun RenderPlot(node: RikkaNode.ElementNode, props: Map<String, Any?>, c
             Text("x  ${plotLabel(model.x.high)}", fontSize = 12.sp, color = palette.mutedForeground)
         }
         model.lines.forEachIndexed { i, line ->
-            val point = selected?.let { x -> line.points.minByOrNull { abs(it.x - x) } }
+            val point = focusPoints.getOrNull(i)
             val label = if (point == null) line.label else "${line.label}  (${plotLabel(point.x)}, ${point.y?.let(::plotLabel) ?: "—"})"
             Text(label, color = colors[i], fontSize = 13.sp)
         }

@@ -1751,7 +1751,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="doctor_detail_db_integrity_result">完整性检查返回：%1$s</string>
   <string name="doctor_detail_db_integrity_timeout">完整性检查超时或失败。</string>
   <string name="doctor_detail_db_search_index_ok">没有等待重建的搜索索引。</string>
-  <string name="doctor_detail_db_search_index_pending">搜索索引重建尚未完成；下次启动会自动继续，也可以现在重建。</string>
+  <string name="doctor_detail_db_search_index_pending">搜索索引重建尚未完成；请先处理数据库完整性错误，完整性正常时会在下次启动自动继续，也可以现在重建。</string>
   <string name="doctor_detail_db_version_ok">v%1$d — 迁移已完成，架构一致。</string>
   <string name="doctor_detail_dns_ok">dns.google 在 2.5 秒内完成解析。</string>
   <string name="doctor_detail_granted">已授予。</string>

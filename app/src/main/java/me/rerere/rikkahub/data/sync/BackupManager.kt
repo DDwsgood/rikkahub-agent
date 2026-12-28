@@ -418,8 +418,14 @@ class BackupManager(
             pendingRestore(context).apply(
                 beforeCommit = {
                     // Any restored database may lack FTS tables (upstream backups) or need
-                    // their derived indexes rebuilt from authoritative rows.
-                    FtsRecoveryMarker.write(context, FtsRecoveryPhase.REBUILD)
+                    // their derived indexes rebuilt from authoritative rows. Refuse to commit
+                    // the restore without a durable marker; the pending journal remains on disk
+                    // so the next launch retries the installation deterministically.
+                    if (!FtsRecoveryMarker.write(context, FtsRecoveryPhase.REBUILD)) {
+                        throw RestoreRecoveryRequiredException(
+                            "Backup restore could not persist the FTS recovery marker; the next launch will retry recovery",
+                        )
+                    }
                 },
                 restoreSettings = { settingsJson ->
                     SettingsStore.restoreBeforeInitialization(

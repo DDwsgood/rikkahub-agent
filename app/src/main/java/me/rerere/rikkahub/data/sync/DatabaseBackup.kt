@@ -22,8 +22,10 @@ internal object DatabaseBackup {
 
     /**
      * Log only: never throw from the error handler (requery's open cleanup only catches
-     * SQLiteException) and never let the framework delete the staged copy. The subsequent
-     * integrity_check or open failure still rejects the backup while preserving diagnostics.
+     * SQLiteException) and never let the framework delete the staged copy's main database file.
+     * SQLite itself may remove adjacent stale -wal/-shm sidecars when a failed open closes its
+     * pager, so only the main file is guaranteed to remain for diagnostics. The subsequent
+     * integrity_check or open failure still rejects the backup.
      */
     private val keepFilesOnCorruption = DatabaseErrorHandler { database ->
         Log.e(

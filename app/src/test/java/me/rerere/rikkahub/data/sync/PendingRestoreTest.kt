@@ -82,6 +82,30 @@ class PendingRestoreTest {
         assertEquals(1, hookCalls)
     }
 
+    @Test fun beforeCommitFailureKeepsPendingJournalAndRetriesDeterministically() = runBlocking {
+        write(database(), "old database")
+        stage(restore())
+        var attempts = 0
+        try {
+            restore().apply(beforeCommit = {
+                attempts++
+                throw IllegalStateException("marker commit failed")
+            }) { }
+            error("Expected beforeCommit failure")
+        } catch (e: IllegalStateException) {
+            assertEquals("marker commit failed", e.message)
+        }
+        assertTrue("failed beforeCommit must keep pending journal for retry",
+            File(temporary.root, "restore/pending").isDirectory)
+        assertEquals("new database", database().readText())
+        assertEquals(1, attempts)
+
+        restore().apply(beforeCommit = { attempts++ }) { }
+        assertEquals(2, attempts)
+        assertFalse(File(temporary.root, "restore/pending").exists())
+        assertEquals("new database", database().readText())
+    }
+
     @Test fun failedSettingsWriteRestoresOriginalDatabaseAndSidecarsAndCanRetry() = runBlocking {
         write(database(), "old database")
         write(File(database().path + "-wal"), "old wal")

@@ -1745,7 +1745,7 @@
   <string name="doctor_detail_db_integrity_result">完整性檢查傳回：%1$s</string>
   <string name="doctor_detail_db_integrity_timeout">完整性檢查逾時或失敗。</string>
   <string name="doctor_detail_db_search_index_ok">沒有等待重建的搜尋索引。</string>
-  <string name="doctor_detail_db_search_index_pending">搜尋索引重建尚未完成；下次啟動會自動繼續，也可以現在重建。</string>
+  <string name="doctor_detail_db_search_index_pending">搜尋索引重建尚未完成；請先處理資料庫完整性錯誤，完整性正常時會在下次啟動自動繼續，也可以現在重建。</string>
   <string name="doctor_detail_db_version_ok">v%1$d — 遷移已完成，結構一致。</string>
   <string name="doctor_detail_dns_ok">dns.google 在 2.5 秒內完成解析。</string>
   <string name="doctor_detail_granted">已授予。</string>

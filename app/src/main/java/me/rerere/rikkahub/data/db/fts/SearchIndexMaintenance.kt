@@ -2,9 +2,11 @@ package me.rerere.rikkahub.data.db.fts
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabaseCorruptException
+import android.database.sqlite.SQLiteException
 import android.util.Log
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -18,13 +20,14 @@ import me.rerere.rikkahub.data.db.dao.FavoriteDAO
 import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkahub.data.repository.conversationEntityToConversationModel
 import me.rerere.rikkahub.data.repository.loadMessageNodesLocked
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "SearchIndexMaintenance"
 
 internal const val FTS_RECOVERY_PREFS = "fts_index_recovery"
-private const val KEY_RECOVERY_PHASE = "recovery_phase"
+internal const val KEY_RECOVERY_PHASE = "recovery_phase"
+internal const val LEGACY_KEY_REBUILD_PENDING = "rebuild_pending"
 
 internal enum class FtsRecoveryPhase(val wire: String) {
     NONE("none"),
@@ -35,31 +38,46 @@ internal enum class FtsRecoveryPhase(val wire: String) {
 /**
  * Durable recovery state persisted in SharedPreferences with synchronous commit(). The marker
  * is always written before a destructive FTS transaction so process death or cancellation can
- * resume the same state machine on the next launch.
+ * resume the same state machine on the next launch. Unknown/corrupt marker values fail closed
+ * as [FtsRecoveryPhase.RESET_AND_REBUILD] instead of silently disabling recovery.
  */
 internal object FtsRecoveryMarker {
-    // Compatibility with the earlier boolean marker from the same feature branch.
-    private const val LEGACY_KEY_REBUILD_PENDING = "rebuild_pending"
+    internal fun decodePhase(wire: String?): FtsRecoveryPhase? =
+        FtsRecoveryPhase.entries.firstOrNull { it.wire == wire }
 
     fun read(context: Context): FtsRecoveryPhase {
         val prefs = context.getSharedPreferences(FTS_RECOVERY_PREFS, Context.MODE_PRIVATE)
         if (prefs.contains(KEY_RECOVERY_PHASE)) {
-            val wire = prefs.getString(KEY_RECOVERY_PHASE, null)
-            return FtsRecoveryPhase.entries.firstOrNull { it.wire == wire } ?: FtsRecoveryPhase.NONE
+            val wire = try {
+                prefs.getString(KEY_RECOVERY_PHASE, null)
+            } catch (e: ClassCastException) {
+                Log.e(TAG, "FtsRecoveryMarker: malformed recovery phase entry; failing closed", e)
+                return FtsRecoveryPhase.RESET_AND_REBUILD
+            }
+            val decoded = decodePhase(wire)
+            if (decoded != null) return decoded
+            Log.e(TAG, "FtsRecoveryMarker: unknown recovery phase '$wire'; failing closed as RESET_AND_REBUILD")
+            return FtsRecoveryPhase.RESET_AND_REBUILD
         }
-        return if (prefs.getBoolean(LEGACY_KEY_REBUILD_PENDING, false)) {
-            FtsRecoveryPhase.REBUILD
-        } else {
-            FtsRecoveryPhase.NONE
+        val legacyPending = try {
+            prefs.getBoolean(LEGACY_KEY_REBUILD_PENDING, false)
+        } catch (e: ClassCastException) {
+            Log.e(TAG, "FtsRecoveryMarker: malformed legacy marker; treating as pending", e)
+            true
         }
+        return if (legacyPending) FtsRecoveryPhase.REBUILD else FtsRecoveryPhase.NONE
     }
 
-    fun write(context: Context, phase: FtsRecoveryPhase) {
+    /** @return true only when the phase was durably committed. */
+    fun write(context: Context, phase: FtsRecoveryPhase): Boolean = try {
         context.getSharedPreferences(FTS_RECOVERY_PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_RECOVERY_PHASE, phase.wire)
             .remove(LEGACY_KEY_REBUILD_PENDING)
             .commit()
+    } catch (e: Exception) {
+        Log.e(TAG, "FtsRecoveryMarker: failed to persist phase=$phase", e)
+        false
     }
 }
 
@@ -69,21 +87,28 @@ internal object FtsRecoveryMarker {
  *
  * Derived search tables share the live SQLite file with authoritative user data. When SQLite
  * reports corruption on an index operation:
- *  - if a full PRAGMA integrity_check proves every problem is an FTS5 malformed inverted index
- *    for message_fts/memory_fts, both FTS tables are dropped and recreated in one transaction,
- *    a durable pending-rebuild marker is persisted before the destructive transaction, and a
- *    background rebuild is scheduled;
+ *  - if a full PRAGMA integrity_check(1000) proves every problem is an FTS5 malformed inverted
+ *    index for message_fts/memory_fts, both FTS tables are dropped and recreated in one
+ *    transaction, a durable pending-rebuild marker is persisted before the destructive
+ *    transaction, and a background rebuild is scheduled;
  *  - any other problem (main database damage, mixed errors, unknown error text, integrity_check
  *    failure) is fail-closed: nothing is written and the original
  *    SQLiteDatabaseCorruptException is rethrown to the caller.
  *
  * Recovery marker phases:
- *  - RESET_AND_REBUILD: written before the DROP/CREATE transaction. On startup the database is
- *    re-validated; only FTS-only corruption (or an already healthy database) advances to REBUILD.
- *  - REBUILD: the tables are known to be safe to recreate; every rebuild path (background,
- *    startup resume, manual and Doctor repair) unconditionally DROP/CREATEs both FTS tables
- *    before re-indexing, so a pending marker always implies fresh tables and is cleared only
- *    after the complete rebuild succeeds.
+ *  - RESET_AND_REBUILD: written before the DROP/CREATE transaction. Unknown marker values map
+ *    here fail-closed. The scheduled worker re-validates integrity and advances to REBUILD.
+ *  - REBUILD: the tables are known safe to recreate; every rebuild path (background, startup
+ *    resume, manual and Doctor repair) unconditionally DROP/CREATEs both FTS tables before
+ *    re-indexing, so a pending marker always implies fresh tables and is cleared only after the
+ *    complete rebuild succeeds.
+ *
+ * All marker transitions and destructive operations are serialized by [maintenanceMutex], and
+ * every destructive DROP/CREATE first requires a durably committed non-NONE marker. A scheduled
+ * background worker re-reads the marker under the mutex and skips itself when a manual rebuild
+ * has already completed (marker NONE), so a stale queued job can never run destructive work
+ * without a marker. A marker write that cannot commit refuses destructive work (fail closed);
+ * cancellation or process death leaves the pending marker for the next launch.
  */
 class SearchIndexMaintenance(
     private val context: Context,
@@ -93,18 +118,29 @@ class SearchIndexMaintenance(
     private val messageNodeDAO: MessageNodeDAO,
     private val favoriteDAO: FavoriteDAO,
     private val appScope: AppScope,
+    private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    private val rebuildMutex = Mutex()
-    private val recoveryMutex = Mutex()
-    private val rebuildScheduled = AtomicBoolean(false)
+    private val maintenanceMutex = Mutex()
+    private val scheduledRebuild = AtomicReference<Any?>(null)
     private val resetEpoch = AtomicLong(0L)
 
     fun hasPendingRebuild(): Boolean = FtsRecoveryMarker.read(context) != FtsRecoveryPhase.NONE
 
-    private fun setPhase(phase: FtsRecoveryPhase) {
-        // commit() so the marker is durable before any DROP/CREATE transaction can commit.
-        FtsRecoveryMarker.write(context, phase)
-    }
+    /** Visible for tests/diagnostics: whether a scheduled background rebuild has not finished yet. */
+    internal fun hasScheduledRebuild(): Boolean = scheduledRebuild.get() != null
+
+    /**
+     * Persists a marker phase off the main thread and outside caller cancellation. Returns false
+     * when commit() failed; callers must not perform destructive FTS work in that case.
+     */
+    private suspend fun persistPhase(phase: FtsRecoveryPhase): Boolean =
+        withContext(NonCancellable + Dispatchers.IO) {
+            FtsRecoveryMarker.write(context, phase).also { persisted ->
+                if (!persisted) {
+                    Log.e(TAG, "persistPhase: could not durably persist phase=$phase")
+                }
+            }
+        }
 
     /**
      * Runs an FTS read/write operation with automatic index-only recovery. The block must only
@@ -128,86 +164,161 @@ class SearchIndexMaintenance(
     /**
      * Runs inside NonCancellable so cancellation of a caller (for example a debounced search
      * using collectLatest) cannot leave freshly dropped tables without a scheduled rebuild.
+     * Every wait is performed under the single maintenance mutex so an epoch change is only
+     * trusted after re-running integrity_check (a concurrent main-database corruption must not
+     * be swallowed as a stale FTS exception).
      */
     private suspend fun recoverFromCorruption(epochBefore: Long): Boolean =
         withContext(NonCancellable + Dispatchers.IO) {
-            recoveryMutex.withLock recoveryLock@{
-                if (resetEpoch.get() != epochBefore) {
-                    // A concurrent repair already reset both tables and scheduled the full
-                    // rebuild; this operation observes the same repair.
-                    return@recoveryLock true
-                }
-                rebuildMutex.withLock rebuildLock@{
-                    if (resetEpoch.get() != epochBefore) {
-                        return@rebuildLock true
-                    }
-                    when (val state = messageFtsManager.checkIntegrity()) {
-                        is FtsIntegrityState.OnlyFtsCorrupt -> {
-                            val phaseBefore = FtsRecoveryMarker.read(context)
-                            // Persist the reset phase before the destructive transaction.
-                            setPhase(FtsRecoveryPhase.RESET_AND_REBUILD)
-                            val reset = try {
-                                messageFtsManager.dropAndRecreate()
-                                true
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Log.e(TAG, "recoverFromCorruption: drop/recreate failed; file preserved", e)
-                                false
-                            }
-                            if (!reset) {
-                                // Rolled back / not written: restore the previous marker state.
-                                setPhase(phaseBefore)
-                                return@rebuildLock false
-                            }
-                            resetEpoch.incrementAndGet()
-                            setPhase(FtsRecoveryPhase.REBUILD)
-                            scheduleRebuildLocked()
-                            true
+            maintenanceMutex.withLock recovery@{
+                when (val state = messageFtsManager.checkIntegrity()) {
+                    is FtsIntegrityState.OnlyFtsCorrupt -> {
+                        val phaseBefore = FtsRecoveryMarker.read(context)
+                        // Persist the reset phase before the destructive transaction.
+                        if (!persistPhase(FtsRecoveryPhase.RESET_AND_REBUILD)) {
+                            Log.e(
+                                TAG,
+                                "recoverFromCorruption: could not persist RESET_AND_REBUILD marker; refusing to drop tables",
+                            )
+                            return@recovery false
                         }
+                        val reset = try {
+                            messageFtsManager.dropAndRecreate()
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "recoverFromCorruption: drop/recreate failed; file preserved", e)
+                            false
+                        }
+                        if (!reset) {
+                            // Rolled back / not written: restore the previous marker state.
+                            if (!persistPhase(phaseBefore)) {
+                                Log.e(TAG, "recoverFromCorruption: reset failed and marker restore failed")
+                            }
+                            return@recovery false
+                        }
+                        resetEpoch.incrementAndGet()
+                        if (!persistPhase(FtsRecoveryPhase.REBUILD)) {
+                            // The previous RESET_AND_REBUILD marker is still durable; a later
+                            // resume/background pass will retry the transition before dropping.
+                            Log.e(
+                                TAG,
+                                "recoverFromCorruption: reset committed but REBUILD marker could not be persisted",
+                            )
+                        }
+                        scheduleRebuildLocked()
+                        true
+                    }
 
-                        FtsIntegrityState.Healthy -> {
+                    FtsIntegrityState.Healthy -> {
+                        if (resetEpoch.get() != epochBefore) {
+                            // A concurrent repair already reset/rebuilt both tables and this
+                            // operation observed a stale FTS corruption exception.
+                            Log.w(TAG, "recoverFromCorruption: stale corruption after concurrent repair")
+                            true
+                        } else {
                             Log.e(TAG, "recoverFromCorruption: integrity_check reported ok after corruption")
                             false
                         }
+                    }
 
-                        is FtsIntegrityState.Unsafe -> {
-                            Log.e(TAG, "recoverFromCorruption: not FTS-only corruption, fail-closed: ${state.problems}")
-                            false
-                        }
+                    is FtsIntegrityState.Unsafe -> {
+                        Log.e(TAG, "recoverFromCorruption: not FTS-only corruption, fail-closed: ${state.problems}")
+                        false
+                    }
 
-                        is FtsIntegrityState.CheckFailed -> {
-                            Log.e(TAG, "recoverFromCorruption: integrity_check failed, fail-closed", state.cause)
-                            false
-                        }
+                    is FtsIntegrityState.CheckFailed -> {
+                        Log.e(TAG, "recoverFromCorruption: integrity_check failed, fail-closed", state.cause)
+                        false
                     }
                 }
             }
         }
 
-    /** Only called while [recoveryMutex] (and [rebuildMutex] where noted) is held. */
+    /**
+     * Schedules one background worker. Must be called while holding [maintenanceMutex]. The
+     * worker re-reads the marker under the same mutex before doing anything destructive; if the
+     * marker is NONE (for example a queued worker outlived a completed manual rebuild) it exits
+     * without touching the tables.
+     */
     private fun scheduleRebuildLocked() {
-        if (!rebuildScheduled.compareAndSet(false, true)) return
-        appScope.launch(Dispatchers.IO) {
+        if (scheduledRebuild.get() != null) return
+        val token = Any()
+        scheduledRebuild.set(token)
+        val job = appScope.launch(backgroundDispatcher) {
             try {
-                rebuildMutex.withLock {
+                maintenanceMutex.withLock {
                     try {
-                        rebuildAllRowsLocked()
-                        resetEpoch.incrementAndGet()
-                        setPhase(FtsRecoveryPhase.NONE)
+                        runPendingRebuildLocked()
                     } finally {
-                        // Clear under the mutex so a reset waiting to acquire it always sees the
-                        // scheduler idle and cannot have its new rebuild silently skipped.
-                        rebuildScheduled.set(false)
+                        // Clear while still holding the mutex so a newly scheduled reset always
+                        // observes the scheduler idle and cannot be silently skipped.
+                        scheduledRebuild.compareAndSet(token, null)
                     }
                 }
             } catch (e: CancellationException) {
-                rebuildScheduled.set(false)
+                scheduledRebuild.compareAndSet(token, null)
+                Log.w(TAG, "background FTS rebuild cancelled; pending marker retained")
                 throw e
             } catch (t: Throwable) {
-                rebuildScheduled.set(false)
-                // Pending marker is retained so startup/manual rebuild can retry.
+                scheduledRebuild.compareAndSet(token, null)
                 Log.e(TAG, "background FTS rebuild failed; pending marker retained", t)
+            }
+        }
+        job.invokeOnCompletion {
+            // Covers cancellation/failure before the coroutine could acquire the mutex.
+            scheduledRebuild.compareAndSet(token, null)
+        }
+    }
+
+    /**
+     * Single background state-machine step, always executed while holding [maintenanceMutex].
+     * The marker is the source of truth for whether work is still pending.
+     */
+    private suspend fun runPendingRebuildLocked() {
+        val phase = FtsRecoveryMarker.read(context)
+        if (phase == FtsRecoveryPhase.NONE) {
+            Log.i(TAG, "scheduled FTS rebuild skipped: no pending marker (already completed)")
+            return
+        }
+        when (val state = messageFtsManager.checkIntegrity()) {
+            FtsIntegrityState.Healthy,
+            is FtsIntegrityState.OnlyFtsCorrupt,
+            -> {
+                // Re-validate and require a successful durable commit immediately before any
+                // DROP/CREATE. Committing even when the marker already reads REBUILD avoids
+                // trusting an in-memory value left by a previously failed commit.
+                if (!persistPhase(FtsRecoveryPhase.REBUILD)) {
+                    Log.e(
+                        TAG,
+                        "scheduled FTS rebuild: could not persist REBUILD marker; refusing to drop tables",
+                    )
+                    return
+                }
+                rebuildAllRowsLocked()
+                resetEpoch.incrementAndGet()
+                if (!persistPhase(FtsRecoveryPhase.NONE)) {
+                    Log.e(
+                        TAG,
+                        "scheduled FTS rebuild finished but could not clear pending marker; next launch will retry",
+                    )
+                }
+            }
+
+            is FtsIntegrityState.Unsafe -> {
+                Log.e(
+                    TAG,
+                    "scheduled FTS rebuild: not FTS-only corruption; preserving files and marker: ${state.problems}",
+                )
+            }
+
+            is FtsIntegrityState.CheckFailed -> {
+                Log.e(
+                    TAG,
+                    "scheduled FTS rebuild: integrity_check failed; preserving files and marker",
+                    state.cause,
+                )
             }
         }
     }
@@ -216,87 +327,29 @@ class SearchIndexMaintenance(
     suspend fun resumePendingRebuildIfNeeded() {
         if (!hasPendingRebuild()) return
         withContext(NonCancellable + Dispatchers.IO) {
-            recoveryMutex.withLock {
-                when (FtsRecoveryMarker.read(context)) {
-                    FtsRecoveryPhase.NONE -> Unit
+            maintenanceMutex.withLock {
+                val phase = FtsRecoveryMarker.read(context)
+                if (phase == FtsRecoveryPhase.NONE) return@withLock
+                when (val state = messageFtsManager.checkIntegrity()) {
+                    // Healthy or FTS-only damage is safe: the scheduled worker re-validates
+                    // and unconditionally DROP/CREATEs both derived tables before re-indexing.
+                    FtsIntegrityState.Healthy,
+                    is FtsIntegrityState.OnlyFtsCorrupt,
+                    -> scheduleRebuildLocked()
 
-                    FtsRecoveryPhase.REBUILD -> {
-                        rebuildMutex.withLock rebuildLock@{
-                            if (FtsRecoveryMarker.read(context) != FtsRecoveryPhase.REBUILD) {
-                                return@rebuildLock
-                            }
-                            when (val state = messageFtsManager.checkIntegrity()) {
-                                // Healthy or FTS-only damage is safe: the rebuild always
-                                // DROP/CREATEs both derived tables before re-indexing.
-                                FtsIntegrityState.Healthy,
-                                is FtsIntegrityState.OnlyFtsCorrupt,
-                                -> scheduleRebuildLocked()
-
-                                is FtsIntegrityState.Unsafe -> {
-                                    Log.e(
-                                        TAG,
-                                        "resumePendingRebuildIfNeeded: not FTS-only, preserving files: ${state.problems}",
-                                    )
-                                }
-
-                                is FtsIntegrityState.CheckFailed -> {
-                                    Log.e(
-                                        TAG,
-                                        "resumePendingRebuildIfNeeded: integrity_check failed; keeping marker",
-                                        state.cause,
-                                    )
-                                }
-                            }
-                        }
+                    is FtsIntegrityState.Unsafe -> {
+                        Log.e(
+                            TAG,
+                            "resumePendingRebuildIfNeeded: not FTS-only, preserving files and marker: ${state.problems}",
+                        )
                     }
 
-                    FtsRecoveryPhase.RESET_AND_REBUILD -> {
-                        rebuildMutex.withLock recoveryLock@{
-                            if (FtsRecoveryMarker.read(context) != FtsRecoveryPhase.RESET_AND_REBUILD) {
-                                return@recoveryLock
-                            }
-                            when (val state = messageFtsManager.checkIntegrity()) {
-                                FtsIntegrityState.Healthy -> {
-                                    // The reset transaction committed before process death.
-                                    setPhase(FtsRecoveryPhase.REBUILD)
-                                    scheduleRebuildLocked()
-                                }
-
-                                is FtsIntegrityState.OnlyFtsCorrupt -> {
-                                    val reset = try {
-                                        messageFtsManager.dropAndRecreate()
-                                        true
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "resumePendingRebuildIfNeeded: drop/recreate failed", e)
-                                        false
-                                    }
-                                    if (reset) {
-                                        resetEpoch.incrementAndGet()
-                                        setPhase(FtsRecoveryPhase.REBUILD)
-                                        scheduleRebuildLocked()
-                                    }
-                                }
-
-                                is FtsIntegrityState.Unsafe -> {
-                                    // Main/mixed corruption: fail closed, keep the marker for
-                                    // diagnostics/Doctor and perform no writes.
-                                    Log.e(
-                                        TAG,
-                                        "resumePendingRebuildIfNeeded: not FTS-only, preserving files: ${state.problems}",
-                                    )
-                                }
-
-                                is FtsIntegrityState.CheckFailed -> {
-                                    Log.e(
-                                        TAG,
-                                        "resumePendingRebuildIfNeeded: integrity_check failed; keeping marker",
-                                        state.cause,
-                                    )
-                                }
-                            }
-                        }
+                    is FtsIntegrityState.CheckFailed -> {
+                        Log.e(
+                            TAG,
+                            "resumePendingRebuildIfNeeded: integrity_check failed; keeping marker",
+                            state.cause,
+                        )
                     }
                 }
             }
@@ -308,7 +361,8 @@ class SearchIndexMaintenance(
      * tables are dropped/recreated so a latent malformed inverted index is repaired too, and the
      * durable pending marker is set before the destructive step and cleared only on success.
      * Runs in NonCancellable so caller cancellation cannot leave partial/empty indexes; process
-     * death is recovered from the durable marker on next startup.
+     * death is recovered from the durable marker on next startup. Refuses to write anything
+     * when integrity_check cannot prove the database is healthy or only FTS-damaged.
      */
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
         rebuildWithRecoveryLock(onProgress)
@@ -317,7 +371,8 @@ class SearchIndexMaintenance(
     /**
      * Drops and recreates both FTS tables, then rebuilds all rows. Used by Doctor and manual
      * repair; reuses the same mutex/transaction/orphan+memory sync logic as [rebuildAllIndexes].
-     * Returns the number of conversation rows indexed.
+     * Refuses destructive work on main/mixed corruption or a failed integrity check.
+     * Returns the number of conversation rows processed.
      */
     suspend fun repairAndRebuildIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int {
         return rebuildWithRecoveryLock(onProgress)
@@ -326,16 +381,46 @@ class SearchIndexMaintenance(
     private suspend fun rebuildWithRecoveryLock(
         onProgress: (current: Int, total: Int) -> Unit,
     ): Int = withContext(NonCancellable) {
-        // Same lock order as recoverFromCorruption (recoveryMutex -> rebuildMutex) so a stale
-        // corruption handler can never observe an in-progress manual repair and re-reset it.
-        recoveryMutex.withLock {
-            rebuildMutex.withLock {
-                // Durable marker must exist before DROP/CREATE can commit.
-                setPhase(FtsRecoveryPhase.REBUILD)
-                val count = rebuildAllRowsLocked(onProgress)
-                resetEpoch.incrementAndGet()
-                setPhase(FtsRecoveryPhase.NONE)
-                count
+        maintenanceMutex.withLock {
+            when (val state = messageFtsManager.checkIntegrity()) {
+                FtsIntegrityState.Healthy,
+                is FtsIntegrityState.OnlyFtsCorrupt,
+                -> {
+                    // Require a successful durable commit immediately before DROP/CREATE. Always
+                    // committing (even if the marker already reads REBUILD) guarantees we never
+                    // trust a stale in-memory value after a failed commit, and refuses
+                    // destructive work when the marker cannot be persisted.
+                    if (!persistPhase(FtsRecoveryPhase.REBUILD)) {
+                        throw IllegalStateException(
+                            "Could not persist FTS recovery marker; refusing to rebuild search index",
+                        )
+                    }
+                    val count = rebuildAllRowsLocked(onProgress)
+                    resetEpoch.incrementAndGet()
+                    if (!persistPhase(FtsRecoveryPhase.NONE)) {
+                        Log.e(
+                            TAG,
+                            "manual FTS rebuild finished but could not clear pending marker; it will be retried",
+                        )
+                    }
+                    count
+                }
+
+                is FtsIntegrityState.Unsafe -> {
+                    Log.e(TAG, "manual FTS rebuild refused: non-FTS corruption: ${state.problems}")
+                    throw IllegalStateException(
+                        "Refusing to rebuild search index: database integrity check reported non-FTS problems: " +
+                            state.problems.take(5).joinToString("; "),
+                    )
+                }
+
+                is FtsIntegrityState.CheckFailed -> {
+                    Log.e(TAG, "manual FTS rebuild refused: integrity_check failed", state.cause)
+                    throw IllegalStateException(
+                        "Refusing to rebuild search index: database integrity check failed",
+                        state.cause,
+                    )
+                }
             }
         }
     }
@@ -352,20 +437,37 @@ class SearchIndexMaintenance(
         val allIds = conversationDAO.getAllIds()
         val indexedIds = HashSet<String>(allIds.size)
         val total = allIds.size + 1
+        var skipped = 0
         allIds.forEachIndexed { index, id ->
-            database.withTransaction {
-                val entity = conversationDAO.getConversationById(id) ?: return@withTransaction
-                val nodes = loadMessageNodesLocked(id, messageNodeDAO, favoriteDAO)
-                val conversation = conversationEntityToConversationModel(entity, nodes)
-                // Transaction-inner write: do not switch dispatchers (see MessageFtsManager).
-                messageFtsManager.indexConversationLocked(conversation)
-                indexedIds += entity.id
+            try {
+                database.withTransaction {
+                    val entity = conversationDAO.getConversationById(id) ?: return@withTransaction
+                    val nodes = loadMessageNodesLocked(id, messageNodeDAO, favoriteDAO)
+                    val conversation = conversationEntityToConversationModel(entity, nodes)
+                    // Transaction-inner write: do not switch dispatchers (see MessageFtsManager).
+                    messageFtsManager.indexConversationLocked(conversation)
+                    indexedIds += entity.id
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SQLiteException) {
+                // SQLite/disk failures abort the rebuild and retain the pending marker.
+                throw e
+            } catch (e: Exception) {
+                // A single unreadable row (for example malformed JSON/UUID metadata) must not
+                // permanently poison the whole rebuild. Authoritative data stays untouched.
+                skipped++
+                indexedIds += id
+                Log.e(TAG, "rebuildAllRowsLocked: skipping unreadable conversation id=$id", e)
             }
             onProgress(index + 1, total)
         }
         messageFtsManager.syncOrphanTaskSessions(indexedIds)
         messageFtsManager.syncAllMemories()
         onProgress(total, total)
+        if (skipped > 0) {
+            Log.w(TAG, "rebuildAllRowsLocked: skipped $skipped unreadable conversation(s)")
+        }
         return allIds.size
     }
 }

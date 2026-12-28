@@ -78,4 +78,13 @@ class FtsCorruptionClassifierTest {
             )
         )
     }
+
+    @Test
+    fun `recovery phase wire values decode strictly`() {
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.decodePhase("none"))
+        assertEquals(FtsRecoveryPhase.RESET_AND_REBUILD, FtsRecoveryMarker.decodePhase("reset_and_rebuild"))
+        assertEquals(FtsRecoveryPhase.REBUILD, FtsRecoveryMarker.decodePhase("rebuild"))
+        assertNull(FtsRecoveryMarker.decodePhase("unknown"))
+        assertNull(FtsRecoveryMarker.decodePhase(null))
+    }
 }

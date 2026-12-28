@@ -1148,13 +1148,17 @@ class DoctorChecks(
         )
         // Integrity check: collect every row, never just the first; FTS5 may report multiple
         // malformed-index rows and a main-database error may appear after them.
-        val integrityProblems: List<String>? = runCatching {
+        val integrityProblems: List<String>? = try {
             withTimeoutOrNull(5_000L) {
                 database.openHelper.readableDatabase
-                    .query("PRAGMA integrity_check;")
+                    .query("PRAGMA integrity_check(1000)")
                     .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         val integrityOk = integrityProblems == listOf("ok")
         val onlyFtsCorrupt = integrityProblems
             ?.let { classifyOnlyFtsCorruption(it) }

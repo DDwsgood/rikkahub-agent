@@ -1,12 +1,17 @@
 package me.rerere.rikkahub.data.repository
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabaseCorruptException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -18,9 +23,12 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
+import me.rerere.rikkahub.data.db.fts.FTS_RECOVERY_PREFS
 import me.rerere.rikkahub.data.db.fts.FtsIntegrityState
 import me.rerere.rikkahub.data.db.fts.FtsRecoveryMarker
 import me.rerere.rikkahub.data.db.fts.FtsRecoveryPhase
+import me.rerere.rikkahub.data.db.fts.KEY_RECOVERY_PHASE
+import me.rerere.rikkahub.data.db.fts.LEGACY_KEY_REBUILD_PENDING
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchScope
@@ -40,6 +48,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
 
 /** FTS index corruption must keep the database file and only rebuild the derived index. */
@@ -83,18 +94,22 @@ class MessageIndexCorruptionTest {
         )
     }
 
-    private fun rebuildBindings() {
-        fts = MessageFtsManager(database)
-        maintenance = SearchIndexMaintenance(
-            context = context,
-            database = database,
-            messageFtsManager = fts,
-            conversationDAO = database.conversationDao(),
-            messageNodeDAO = database.messageNodeDao(),
-            favoriteDAO = database.favoriteDao(),
-            appScope = appScope,
-        )
-        repository = ConversationRepository(
+    private fun createMaintenance(
+        maintenanceContext: Context = context,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): SearchIndexMaintenance = SearchIndexMaintenance(
+        context = maintenanceContext,
+        database = database,
+        messageFtsManager = fts,
+        conversationDAO = database.conversationDao(),
+        messageNodeDAO = database.messageNodeDao(),
+        favoriteDAO = database.favoriteDao(),
+        appScope = appScope,
+        backgroundDispatcher = dispatcher,
+    )
+
+    private fun createRepository(ownerMaintenance: SearchIndexMaintenance): ConversationRepository =
+        ConversationRepository(
             conversationDAO = database.conversationDao(),
             conversationCompactionDAO = database.conversationCompactionDao(),
             messageNodeDAO = database.messageNodeDao(),
@@ -102,8 +117,19 @@ class MessageIndexCorruptionTest {
             database = database,
             filesManager = FilesManager(context, FilesRepository(database.managedFileDao()), appScope),
             messageFtsManager = fts,
-            searchIndexMaintenance = maintenance,
+            searchIndexMaintenance = ownerMaintenance,
         )
+
+    private fun rebuildBindings() {
+        fts = MessageFtsManager(database)
+        maintenance = createMaintenance()
+        repository = createRepository(maintenance)
+    }
+
+    private suspend fun awaitBackgroundIdle(target: SearchIndexMaintenance) {
+        withTimeout(10_000) {
+            while (target.hasScheduledRebuild()) delay(20)
+        }
     }
 
     @After
@@ -209,14 +235,13 @@ class MessageIndexCorruptionTest {
         assertTrue(databaseFile.exists())
     }
 
-    @Test
-    fun mixedFtsAndOrdinaryIndexCorruptionIsFailClosedWithoutWrites() = runBlocking {
+    private suspend fun seedMixedCorruption(token: String): Conversation {
         val conversation = Conversation.ofId(
             Uuid.random(),
-            messages = listOf(MessageNode.of(UIMessage.user("mixedcorruptiontoken"))),
+            messages = listOf(MessageNode.of(UIMessage.user(token))),
         )
         repository.insertConversation(conversation)
-        assertEquals(1, repository.searchMessages("mixedcorruptiontoken", assistantId = conversation.assistantId).size)
+        assertEquals(1, repository.searchMessages(token, assistantId = conversation.assistantId).size)
 
         val db = database.openHelper.writableDatabase
         val pageSize = db.query("PRAGMA page_size").use { c -> assertTrue(c.moveToFirst()); c.getInt(0) }
@@ -246,6 +271,12 @@ class MessageIndexCorruptionTest {
 
         database = AppDatabaseFactory.create(context, databaseFile.path)
         rebuildBindings()
+        return conversation
+    }
+
+    @Test
+    fun mixedFtsAndOrdinaryIndexCorruptionIsFailClosedWithoutWrites() = runBlocking {
+        val conversation = seedMixedCorruption("mixedcorruptiontoken")
 
         val openDb = database.openHelper.writableDatabase
         val quickProblems = openDb.query("PRAGMA quick_check").use { c ->
@@ -440,5 +471,332 @@ class MessageIndexCorruptionTest {
         assertTrue("stale handler must observe epoch change and return fallback", result.isEmpty())
         assertFalse("stale handler must not leave a pending marker", maintenance.hasPendingRebuild())
         assertEquals(1, repository.searchMessages("staleepochtoken", assistantId = conversation.assistantId).size)
+    }
+
+    @Test
+    fun epochChangeDoesNotSwallowIntegrityCheckFailure() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("epochprobealpha"))),
+        )
+        repository.insertConversation(conversation)
+        assertEquals(1, repository.searchMessages("epochprobealpha", assistantId = conversation.assistantId).size)
+
+        val entered = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        val stale = async(start = CoroutineStart.UNDISPATCHED) {
+            maintenance.withIndexRecovery(emptyList<MessageSearchResult>()) {
+                entered.complete(Unit)
+                proceed.await()
+                throw SQLiteDatabaseCorruptException("corruption after concurrent repair")
+            }
+        }
+        entered.await()
+        maintenance.repairAndRebuildIndexes()
+
+        // Non-whitelisted FTS corruption is an Unsafe integrity result while the DB stays open.
+        val db = database.openHelper.writableDatabase
+        db.execSQL("CREATE VIRTUAL TABLE corruption_probe_fts USING fts5(text)")
+        db.execSQL("INSERT INTO corruption_probe_fts(text) VALUES ('probe')")
+        db.execSQL("DELETE FROM corruption_probe_fts_data WHERE id > 10")
+
+        proceed.complete(Unit)
+        val failure = runCatching { stale.await() }.exceptionOrNull()
+        assertTrue(
+            "epoch change must re-check integrity and rethrow when unsafe, got $failure",
+            failure is SQLiteDatabaseCorruptException,
+        )
+        assertFalse("unsafe epoch re-check must not create a pending marker", maintenance.hasPendingRebuild())
+        val state = fts.checkIntegrity()
+        assertTrue("probe corruption must remain visible: $state", state is FtsIntegrityState.Unsafe)
+    }
+
+    @Test
+    fun manualRebuildRefusesMixedCorruptionWithoutWrites() = runBlocking {
+        seedMixedCorruption("manualmixedtoken")
+
+        val rebuildFailure = runCatching { maintenance.rebuildAllIndexes() }.exceptionOrNull()
+        val repairFailure = runCatching { maintenance.repairAndRebuildIndexes() }.exceptionOrNull()
+        assertTrue("manual rebuild must fail closed, got $rebuildFailure", rebuildFailure is IllegalStateException)
+        assertTrue("repair must fail closed, got $repairFailure", repairFailure is IllegalStateException)
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(context))
+        assertFalse(maintenance.hasPendingRebuild())
+        val state = fts.checkIntegrity()
+        assertTrue("mixed corruption must still be present: $state", state is FtsIntegrityState.Unsafe)
+        val problems = (state as FtsIntegrityState.Unsafe).problems
+        assertTrue(problems.any { it.contains("malformed inverted index for FTS5 table main.message_fts") })
+        assertTrue(problems.any { it.contains("missing from index idx_probe_value") })
+        assertTrue(databaseFile.exists())
+    }
+
+    @Test
+    fun resumePendingMarkerPreservesMarkerOnMixedCorruption() = runBlocking {
+        seedMixedCorruption("resumemixedtoken")
+        for (phase in listOf(FtsRecoveryPhase.RESET_AND_REBUILD, FtsRecoveryPhase.REBUILD)) {
+            assertTrue(FtsRecoveryMarker.write(context, phase))
+            maintenance.resumePendingRebuildIfNeeded()
+            awaitBackgroundIdle(maintenance)
+            assertEquals("unsafe resume must keep the $phase marker", phase, FtsRecoveryMarker.read(context))
+            val state = fts.checkIntegrity()
+            assertTrue("mixed corruption must remain: $state", state is FtsIntegrityState.Unsafe)
+            val problems = (state as FtsIntegrityState.Unsafe).problems
+            assertTrue(problems.any { it.contains("malformed inverted index for FTS5 table main.message_fts") })
+        }
+        assertTrue(databaseFile.exists())
+    }
+
+    @Test
+    fun staleQueuedBackgroundRebuildSkipsAfterManualRebuildClearsMarker() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("staleracealpha"))),
+        )
+        repository.insertConversation(conversation)
+        assertEquals(1, repository.searchMessages("staleracealpha", assistantId = conversation.assistantId).size)
+
+        val queuedDispatcher = QueuedDispatcher()
+        val queuedMaintenance = createMaintenance(dispatcher = queuedDispatcher.dispatcher)
+        val queuedRepository = createRepository(queuedMaintenance)
+        try {
+            database.openHelper.writableDatabase.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+            assertTrue(
+                queuedRepository.searchMessages("staleracealpha", assistantId = conversation.assistantId).isEmpty()
+            )
+            assertTrue(queuedMaintenance.hasPendingRebuild())
+            assertTrue(queuedMaintenance.hasScheduledRebuild())
+
+            // Manual rebuild completes while the scheduled background job is still queued.
+            queuedMaintenance.rebuildAllIndexes()
+            assertFalse(queuedMaintenance.hasPendingRebuild())
+            assertEquals(
+                1,
+                queuedRepository.searchMessages("staleracealpha", assistantId = conversation.assistantId).size,
+            )
+
+            // If the stale queued job ran destructively it would drop/recreate and skip this
+            // now-unreadable row, leaving the search index empty. It must instead see marker
+            // NONE under the mutex and leave the completed manual index untouched.
+            database.openHelper.writableDatabase.execSQL(
+                "UPDATE ConversationEntity SET suggestions = 'not-json' WHERE id = ?",
+                arrayOf(conversation.id.toString()),
+            )
+            queuedDispatcher.release()
+            awaitBackgroundIdle(queuedMaintenance)
+            assertEquals(
+                1,
+                queuedRepository.searchMessages("staleracealpha", assistantId = conversation.assistantId).size,
+            )
+            assertFalse(queuedMaintenance.hasPendingRebuild())
+            assertTrue(fts.checkIntegrity() == FtsIntegrityState.Healthy)
+        } finally {
+            queuedDispatcher.close()
+        }
+    }
+
+    @Test
+    fun backgroundRebuildFailureRetainsDurableMarker() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("backgroundfailtoken"))),
+        )
+        repository.insertConversation(conversation)
+        fts.dropAndRecreate()
+        assertTrue(FtsRecoveryMarker.write(context, FtsRecoveryPhase.REBUILD))
+
+        val queuedDispatcher = QueuedDispatcher()
+        val queuedMaintenance = createMaintenance(dispatcher = queuedDispatcher.dispatcher)
+        try {
+            queuedMaintenance.resumePendingRebuildIfNeeded()
+            assertTrue(queuedMaintenance.hasScheduledRebuild())
+            // Force a SQLite failure during the rebuild after the background worker starts.
+            database.openHelper.writableDatabase.execSQL("DROP TABLE task_artifacts")
+            queuedDispatcher.release()
+            awaitBackgroundIdle(queuedMaintenance)
+
+            assertTrue("failed background rebuild must keep pending marker", queuedMaintenance.hasPendingRebuild())
+            assertEquals(FtsRecoveryPhase.REBUILD, FtsRecoveryMarker.read(context))
+            assertTrue(fts.checkIntegrity() == FtsIntegrityState.Healthy)
+        } finally {
+            queuedDispatcher.close()
+        }
+    }
+
+    @Test
+    fun unknownMarkerPhaseFailsClosedAndResumes() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("unknownphasetoken"))),
+        )
+        repository.insertConversation(conversation)
+        val prefs = context.getSharedPreferences(FTS_RECOVERY_PREFS, Context.MODE_PRIVATE)
+        assertTrue(
+            prefs.edit()
+                .clear()
+                .putString(KEY_RECOVERY_PHASE, "future_unknown_phase")
+                .commit()
+        )
+        assertEquals(FtsRecoveryPhase.RESET_AND_REBUILD, FtsRecoveryMarker.read(context))
+        assertTrue(maintenance.hasPendingRebuild())
+
+        maintenance.resumePendingRebuildIfNeeded()
+        withTimeout(10_000) {
+            while (maintenance.hasPendingRebuild() || maintenance.hasScheduledRebuild()) delay(20)
+        }
+        assertEquals(1, repository.searchMessages("unknownphasetoken", assistantId = conversation.assistantId).size)
+        assertEquals(FtsRecoveryPhase.NONE, FtsRecoveryMarker.read(context))
+    }
+
+    @Test
+    fun legacyBooleanMarkerMigratesAndClears() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("legacymarkerToken"))),
+        )
+        repository.insertConversation(conversation)
+        val prefs = context.getSharedPreferences(FTS_RECOVERY_PREFS, Context.MODE_PRIVATE)
+        assertTrue(
+            prefs.edit()
+                .clear()
+                .putBoolean(LEGACY_KEY_REBUILD_PENDING, true)
+                .commit()
+        )
+        assertFalse(prefs.contains(KEY_RECOVERY_PHASE))
+        assertEquals(FtsRecoveryPhase.REBUILD, FtsRecoveryMarker.read(context))
+        assertTrue(maintenance.hasPendingRebuild())
+
+        maintenance.resumePendingRebuildIfNeeded()
+        withTimeout(10_000) {
+            while (maintenance.hasPendingRebuild() || maintenance.hasScheduledRebuild()) delay(20)
+        }
+        assertEquals(1, repository.searchMessages("legacymarkerToken", assistantId = conversation.assistantId).size)
+        assertFalse(maintenance.hasPendingRebuild())
+        assertFalse("legacy marker must be removed on write", prefs.contains(LEGACY_KEY_REBUILD_PENDING))
+    }
+
+    @Test
+    fun markerCommitFailureRefusesDestructiveRecoveryAndRebuild() = runBlocking {
+        val conversation = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("markercommitmanualtoken"))),
+        )
+        repository.insertConversation(conversation)
+        val failingMaintenance = createMaintenance(maintenanceContext = FailingMarkerContext(context))
+
+        val manualFailure = runCatching { failingMaintenance.rebuildAllIndexes() }.exceptionOrNull()
+        assertTrue("manual rebuild must fail when marker cannot be committed, got $manualFailure", manualFailure is IllegalStateException)
+        assertEquals(
+            1,
+            repository.searchMessages("markercommitmanualtoken", assistantId = conversation.assistantId).size,
+        )
+
+        database.openHelper.writableDatabase.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+        var caught: Throwable? = null
+        try {
+            failingMaintenance.withIndexRecovery(emptyList<MessageSearchResult>()) {
+                fts.search("markercommitmanualtoken", assistantId = conversation.assistantId.toString())
+            }
+        } catch (t: Throwable) {
+            caught = t
+        }
+        assertTrue(
+            "automatic recovery must rethrow original corruption when marker cannot commit, got $caught",
+            caught is SQLiteDatabaseCorruptException,
+        )
+        val state = fts.checkIntegrity()
+        assertTrue(
+            "FTS tables must not be dropped/recreated when marker commit fails: $state",
+            state is FtsIntegrityState.OnlyFtsCorrupt,
+        )
+        assertTrue(databaseFile.exists())
+    }
+
+    @Test
+    fun unreadableConversationRowDoesNotPoisonRebuild() = runBlocking {
+        val good = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("goodrebuildtoken"))),
+        )
+        val bad = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(MessageNode.of(UIMessage.user("badrebuildtoken"))),
+        )
+        repository.insertConversation(good)
+        repository.insertConversation(bad)
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE ConversationEntity SET suggestions = 'not-json' WHERE id = ?",
+            arrayOf(bad.id.toString()),
+        )
+
+        maintenance.rebuildAllIndexes()
+
+        assertFalse(maintenance.hasPendingRebuild())
+        assertTrue(fts.checkIntegrity() == FtsIntegrityState.Healthy)
+        assertEquals(1, repository.searchMessages("goodrebuildtoken", assistantId = good.assistantId).size)
+        assertTrue(
+            "unreadable conversation must be skipped, not abort the whole rebuild",
+            repository.searchMessages("badrebuildtoken", assistantId = bad.assistantId).isEmpty(),
+        )
+        assertNotNull(database.conversationDao().getConversationById(bad.id.toString()))
+    }
+
+    private class QueuedDispatcher : AutoCloseable {
+        private val executor = Executors.newSingleThreadExecutor()
+        private val gate = CountDownLatch(1)
+        private val started = CountDownLatch(1)
+        private val executorDispatcher = executor.asCoroutineDispatcher()
+        val dispatcher: CoroutineDispatcher get() = executorDispatcher
+
+        init {
+            executor.submit(Runnable {
+                started.countDown()
+                gate.await()
+            })
+            check(started.await(5, TimeUnit.SECONDS)) { "blocker did not start" }
+        }
+
+        fun release() {
+            gate.countDown()
+        }
+
+        override fun close() {
+            gate.countDown()
+            executorDispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    /** Fake SharedPreferences whose edit().commit() always fails, to test fail-closed marker writes. */
+    private class FailingMarkerContext(base: Context) : ContextWrapper(base) {
+        private val prefs = object : SharedPreferences {
+            override fun getAll(): MutableMap<String, *> = mutableMapOf<String, Any>()
+            override fun getString(key: String?, defValue: String?): String? = defValue
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+            override fun getInt(key: String?, defValue: Int): Int = defValue
+            override fun getLong(key: String?, defValue: Long): Long = defValue
+            override fun getFloat(key: String?, defValue: Float): Float = defValue
+            override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
+            override fun contains(key: String?): Boolean = false
+            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+                override fun putString(key: String?, value: String?): SharedPreferences.Editor = this
+                override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = this
+                override fun putInt(key: String?, value: Int): SharedPreferences.Editor = this
+                override fun putLong(key: String?, value: Long): SharedPreferences.Editor = this
+                override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = this
+                override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = this
+                override fun remove(key: String?): SharedPreferences.Editor = this
+                override fun clear(): SharedPreferences.Editor = this
+                override fun commit(): Boolean = false
+                override fun apply() = Unit
+            }
+            override fun registerOnSharedPreferenceChangeListener(
+                listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+            ) = Unit
+            override fun unregisterOnSharedPreferenceChangeListener(
+                listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+            ) = Unit
+        }
+
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        override fun getApplicationContext(): Context = this
     }
 }

@@ -93,8 +93,11 @@ class DatabaseBackupTest {
             "Corruption handler must not throw IllegalStateException through requery cleanup",
             failure?.message == "Backup database is corrupt",
         )
-        assertTrue("Corrupt backup file must be preserved for diagnostics", file.isFile)
-        assertTrue("Corrupt backup sidecars must be preserved for diagnostics", File(file.path + "-wal").isFile)
+        // The main file is the preserved diagnostic evidence. SQLite may remove adjacent
+        // stale -wal/-shm sidecars when the failed open closes its pager, so those are not
+        // asserted here (the dummy WAL is intentionally present to reproduce that case).
+        assertTrue("Corrupt backup main file must be preserved for diagnostics", file.isFile)
+        assertEquals("not a SQLite database", file.readText())
     }
 
     @Test fun mixedOrdinaryIndexAndFtsCorruptionBackupIsRejected() {
@@ -134,6 +137,42 @@ class DatabaseBackupTest {
         }
         assertTrue("Mixed FTS + index corruption backup must be rejected", failure != null)
         assertTrue("Rejected backup file must be preserved", file.isFile)
+    }
+
+    @Test fun ftsOnlyCorruptBackupWithWalIsAcceptedAndReset() {
+        val source = File(directory, "source-fts-wal")
+        val staged = File(directory, "staged-fts-wal")
+        val db = open(source).apply {
+            enableWriteAheadLogging()
+            query("PRAGMA wal_autocheckpoint=0").use { assertTrue(it.moveToFirst()) }
+            execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
+            execSQL(MESSAGE_FTS_CREATE_SQL.trimIndent())
+            execSQL("INSERT INTO messages(text) VALUES ('keep authoritative wal row')")
+            execSQL(
+                "INSERT INTO message_fts(text, node_id, message_id, conversation_id, title, update_at) " +
+                    "VALUES ('repairable wal row', 'n1', 'm1', 'c1', 'title', '1')"
+            )
+            query("PRAGMA wal_checkpoint(TRUNCATE)").use { assertTrue(it.moveToFirst()) }
+            // Corrupt the derived inverted index in WAL only (autocheckpoint disabled).
+            execSQL("DELETE FROM message_fts_data WHERE id > 10")
+            assertTrue(File(source.path + "-wal").length() > 0)
+            source.copyTo(staged, overwrite = true)
+            File(source.path + "-wal").copyTo(File(staged.path + "-wal"), overwrite = true)
+        }
+        db.close()
+
+        DatabaseBackup.normalize(context, staged)
+        assertFalse(File(staged.path + "-wal").exists())
+        assertFalse(File(staged.path + "-shm").exists())
+        open(staged).use { normalized ->
+            normalized.query("PRAGMA integrity_check(1000)").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("ok", cursor.getString(0))
+                assertFalse(cursor.moveToNext())
+            }
+            assertEquals(1L, normalized.longForQuery("SELECT count(*) FROM messages", null))
+            assertEquals(0L, normalized.longForQuery("SELECT count(*) FROM message_fts", null))
+        }
     }
 
     @Test fun ftsOnlyCorruptBackupIsAcceptedAndReset() {

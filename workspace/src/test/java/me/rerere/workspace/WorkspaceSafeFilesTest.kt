@@ -605,4 +605,119 @@ class WorkspaceSafeFilesTest {
             baseDir.listFiles().orEmpty().none { it.name.startsWith(".rk_move_old_") },
         )
     }
+
+    @Test
+    fun replaceFileNoFollowWithMetaClearsRestrictedModeDirectoriesSafely() {
+        val root = tempFolder.newFolder("replace_restricted_dirs")
+        Files.createDirectories(File(root, "etc").toPath())
+        val leaf = File(root, "etc/profile")
+        val perms = PosixFilePermissions.fromString("rw-r--r--")
+        val outside = tempFolder.newFile("outside_restricted_target").apply { writeText("OUTSIDE") }
+        val outsideMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(outside.toPath()))
+
+        fun setMode(file: File, mode: String) {
+            Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString(mode))
+        }
+
+        // 000 empty directory leaf: rmdir fast path removes it without chmodding externally.
+        assertTrue(leaf.mkdir())
+        setMode(leaf, "---------")
+        WorkspaceSafeFiles.replaceFileNoFollowWithMeta(
+            root,
+            "etc/profile",
+            "EMPTY-DIR".toByteArray(),
+            "/etc/profile",
+            perms,
+        )
+        assertTrue(leaf.isFile)
+        assertEquals("EMPTY-DIR", leaf.readText())
+        assertEquals(perms, Files.getPosixFilePermissions(leaf.toPath()))
+
+        // 000 non-empty directory with a nested 000 subdirectory and an internal symlink.
+        Files.delete(leaf.toPath())
+        assertTrue(leaf.mkdir())
+        File(leaf, "nested.txt").writeText("NESTED")
+        val nested000 = File(leaf, "nested-000").apply { mkdir() }
+        File(nested000, "deep.txt").writeText("DEEP")
+        Files.createSymbolicLink(File(leaf, "escape").toPath(), outside.toPath())
+        setMode(nested000, "---------")
+        setMode(leaf, "---------")
+        WorkspaceSafeFiles.replaceFileNoFollowWithMeta(
+            root,
+            "etc/profile",
+            "NESTED-DIR".toByteArray(),
+            "/etc/profile",
+            perms,
+        )
+        assertTrue(leaf.isFile)
+        assertEquals("NESTED-DIR", leaf.readText())
+        assertEquals(perms, Files.getPosixFilePermissions(leaf.toPath()))
+        assertEquals("OUTSIDE", outside.readText())
+        assertEquals(outsideMode, PosixFilePermissions.toString(Files.getPosixFilePermissions(outside.toPath())))
+
+        // 555 non-empty directory leaf with a nested restricted directory.
+        Files.delete(leaf.toPath())
+        assertTrue(leaf.mkdir())
+        File(leaf, "file.txt").writeText("FILE")
+        val nested555 = File(leaf, "nested-555").apply { mkdir() }
+        File(nested555, "inner.txt").writeText("INNER")
+        setMode(nested555, "r-xr-xr-x")
+        setMode(leaf, "r-xr-xr-x")
+        WorkspaceSafeFiles.replaceFileNoFollowWithMeta(
+            root,
+            "etc/profile",
+            "RO-DIR".toByteArray(),
+            "/etc/profile",
+            perms,
+        )
+        assertTrue(leaf.isFile)
+        assertEquals("RO-DIR", leaf.readText())
+        assertEquals(perms, Files.getPosixFilePermissions(leaf.toPath()))
+        assertEquals("OUTSIDE", outside.readText())
+        assertTrue(
+            "replacement must not leave staging temp files",
+            File(root, "etc").listFiles().orEmpty().none { it.name.startsWith(".rk_replace_") },
+        )
+    }
+
+    @Test
+    fun replaceFailureLeavesExistingTargetAndNoStagingTemps() {
+        val root = tempFolder.newFolder("replace_failure_cleanup")
+        Files.createDirectories(File(root, "etc").toPath())
+        val leaf = File(root, "etc/profile").apply { writeText("ORIGINAL") }
+        val perms = PosixFilePermissions.fromString("rw-r--r--")
+
+        assertThrows(IOException::class.java) {
+            WorkspaceSafeFiles.replaceFileNoFollowWithMetaInternal(
+                root = root,
+                relPath = "etc/profile",
+                bytes = "NEW".toByteArray(),
+                displayPath = "/etc/profile",
+                permissions = perms,
+                setPermissions = { _, _ -> throw IOException("injected permission failure") },
+            )
+        }
+        assertEquals("ORIGINAL", leaf.readText())
+        assertTrue(
+            "permission failure must clean up its temp file",
+            File(root, "etc").listFiles().orEmpty().none { it.name.startsWith(".rk_replace_") },
+        )
+
+        val streamLeaf = File(root, "etc/services").apply { writeText("ORIGINAL-SERVICES") }
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceSafeFiles.replaceStreamNoFollowWithMeta(
+                root = root,
+                relPath = "etc/services",
+                inputStream = "TOO-LONG".byteInputStream(),
+                maxBytes = 4L,
+                displayPath = "/etc/services",
+                permissions = perms,
+            )
+        }
+        assertEquals("ORIGINAL-SERVICES", streamLeaf.readText())
+        assertTrue(
+            "stream size failure must clean up its temp file",
+            File(root, "etc").listFiles().orEmpty().none { it.name.startsWith(".rk_replace_") },
+        )
+    }
 }

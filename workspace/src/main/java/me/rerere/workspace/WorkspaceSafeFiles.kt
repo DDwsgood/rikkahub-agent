@@ -7,6 +7,7 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.channels.SeekableByteChannel
+import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -19,6 +20,7 @@ import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 
 /**
@@ -581,14 +583,16 @@ object WorkspaceSafeFiles {
 
     /**
      * Overlay-only replacement helper: writes [bytes] to [relPath] under pinned [root] by
-     * unlinking/replacing any existing leaf entry (regular file including chmod 000, symbolic
-     * link, or directory) strictly through the pinned parent [SecureDirectoryStream], then
-     * creating a new file with `CREATE_NEW | NOFOLLOW_LINKS`. Ancestors are still traversed with
-     * FD-relative `NOFOLLOW` and fail closed on symlinks/non-directories.
+     * writing a temp file in the pinned parent, then atomically `renameat`-replacing any existing
+     * non-directory leaf (regular file including chmod 000, symbolic link, FIFO, ...). Existing
+     * directory leaves (including chmod 000/555 and nested restricted directories) are safely
+     * verified via pinned NOFOLLOW traversal, permission-restored, recursively cleared without
+     * following internal symlinks, and deleted before the rename. Ancestors are still traversed
+     * with FD-relative `NOFOLLOW` and fail closed on symlinks/non-directories.
      *
      * This is intentionally separate from [writeBytesNoFollowWithMeta] so normal workspace
      * writes keep rejecting existing symlinks and never replace arbitrary entries. Use only for
-     * generated task-private overlay files that must self-heal (markers/profile).
+     * generated task-private overlay files that must self-heal (markers/profile/patched config).
      */
     fun replaceFileNoFollowWithMeta(
         root: File,
@@ -596,45 +600,400 @@ object WorkspaceSafeFiles {
         bytes: ByteArray,
         displayPath: String = relPath,
         permissions: Set<PosixFilePermission>? = null,
+    ): WriteResult = replaceFileNoFollowWithMetaInternal(
+        root = root,
+        relPath = relPath,
+        bytes = bytes,
+        displayPath = displayPath,
+        permissions = permissions,
+        setPermissions = { view, expected -> view.setPermissions(expected) },
+    )
+
+    internal fun replaceFileNoFollowWithMetaInternal(
+        root: File,
+        relPath: String,
+        bytes: ByteArray,
+        displayPath: String = relPath,
+        permissions: Set<PosixFilePermission>? = null,
+        setPermissions: (PosixFileAttributeView, Set<PosixFilePermission>) -> Unit,
+    ): WriteResult = replaceEntryNoFollowWithMeta(
+        root = root,
+        relPath = relPath,
+        displayPath = displayPath,
+        permissions = permissions,
+        setPermissions = setPermissions,
+        writeContent = { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                channel.write(buffer)
+            }
+        },
+    )
+
+    /**
+     * Stream variant of [replaceFileNoFollowWithMeta] for generated/rebuildable overlay files
+     * (allowlisted rootfs config copies, uv executable). Streams up to [maxBytes] into a temp
+     * file in the pinned parent before replacing any existing leaf, so source/size/permission
+     * failures leave the previous entry untouched.
+     */
+    fun replaceStreamNoFollowWithMeta(
+        root: File,
+        relPath: String,
+        inputStream: InputStream,
+        maxBytes: Long,
+        displayPath: String = relPath,
+        permissions: Set<PosixFilePermission>? = null,
+    ): WriteResult = replaceEntryNoFollowWithMeta(
+        root = root,
+        relPath = relPath,
+        displayPath = displayPath,
+        permissions = permissions,
+        setPermissions = { view, expected -> view.setPermissions(expected) },
+        writeContent = { channel ->
+            inputStream.use { input ->
+                val buffer = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    require(total <= maxBytes) {
+                        "File is too large to import: more than $maxBytes bytes"
+                    }
+                    val slice = ByteBuffer.wrap(buffer, 0, read)
+                    while (slice.hasRemaining()) {
+                        channel.write(slice)
+                    }
+                }
+            }
+        },
+    )
+
+    private fun replaceEntryNoFollowWithMeta(
+        root: File,
+        relPath: String,
+        displayPath: String,
+        permissions: Set<PosixFilePermission>?,
+        writeContent: (SeekableByteChannel) -> Unit,
+        setPermissions: (PosixFileAttributeView, Set<PosixFilePermission>) -> Unit,
     ): WriteResult {
         val segments = parseRelativeSegments(relPath)
         require(segments.isNotEmpty()) { "Path is not a file: $displayPath" }
         val dirSegments = segments.dropLast(1)
         val leaf = segments.last()
         return withPinnedDir(root, dirSegments, createMissing = true) { sds, dirPath ->
-            val leafName = dirPath.fileSystem.getPath(leaf)
-            val existingAttrs = runCatching {
+            val fs = dirPath.fileSystem
+            val leafName = fs.getPath(leaf)
+            var tempName: Path? = null
+            var moved = false
+            try {
+                val tempOptions: Set<OpenOption> = setOf(
+                    StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                var temp: Path? = null
+                var channel: SeekableByteChannel? = null
+                while (channel == null) {
+                    val candidate = fs.getPath(".rk_replace_${UUID.randomUUID()}")
+                    try {
+                        channel = sds.newByteChannel(candidate, tempOptions)
+                        temp = candidate
+                    } catch (_: FileAlreadyExistsException) {
+                        // Retry with a new random staging name.
+                    }
+                }
+                val tempPath = temp!!
+                val openChannel = channel!!
+                tempName = tempPath
+                val writtenSize: Long
+                try {
+                    writeContent(openChannel)
+                    writtenSize = openChannel.size()
+                } finally {
+                    runCatching { openChannel.close() }
+                }
+                if (permissions != null) {
+                    val posixView = sds.getFileAttributeView(
+                        tempPath,
+                        PosixFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                    setPermissions(posixView, permissions)
+                    require(posixView.readAttributes().permissions() == permissions) {
+                        "Failed to apply file permissions: $displayPath"
+                    }
+                }
+
+                val existingAttrs = runCatching {
+                    sds.getFileAttributeView(
+                        leafName,
+                        BasicFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ).readAttributes()
+                }.getOrNull()
+                if (existingAttrs != null && existingAttrs.isDirectory && !existingAttrs.isSymbolicLink) {
+                    removeExistingDirectoryEntry(sds, dirPath, leafName, displayPath)
+                }
+                sds.move(tempPath, sds, leafName)
+                moved = true
+
+                val placedAttrs = sds.getFileAttributeView(
+                    leafName,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+                if (placedAttrs.isSymbolicLink || !placedAttrs.isRegularFile) {
+                    throw IOException("Replaced entry is not a regular file: $displayPath")
+                }
+                if (permissions != null) {
+                    val placedPermissions = sds.getFileAttributeView(
+                        leafName,
+                        PosixFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ).readAttributes().permissions()
+                    require(placedPermissions == permissions) {
+                        "Failed to apply file permissions: $displayPath"
+                    }
+                }
+                WriteResult(
+                    file = dirPath.resolve(leaf).toFile(),
+                    leafName = leaf,
+                    sizeBytes = if (placedAttrs.size() != writtenSize) placedAttrs.size() else writtenSize,
+                    lastModifiedMs = runCatching { placedAttrs.lastModifiedTime().toMillis() }
+                        .getOrElse { System.currentTimeMillis() },
+                )
+            } catch (failure: Throwable) {
+                if (tempName != null && !moved) {
+                    val cleanupFailure = runCatching { sds.deleteFile(tempName!!) }.exceptionOrNull()
+                    if (cleanupFailure != null) {
+                        failure.addSuppressed(cleanupFailure)
+                    }
+                }
+                if (moved) {
+                    val cleanupFailure = runCatching { sds.deleteFile(leafName) }.exceptionOrNull()
+                    if (cleanupFailure != null) {
+                        failure.addSuppressed(cleanupFailure)
+                    }
+                }
+                throw failure
+            }
+        }
+    }
+
+    /**
+     * Removes an existing leaf entry strictly inside pinned [sds]/[dirPath] without following
+     * symlinks. Real directories (including restricted 000/555/nested directories) are cleared
+     * through FD-relative traversal with permission restoration first; symlinks are unlinked
+     * directly without touching their targets.
+     */
+    fun deleteEntryInPinnedDirNoFollow(
+        sds: SecureDirectoryStream<Path>,
+        dirPath: Path,
+        entryName: String,
+        displayPath: String = entryName,
+    ) {
+        require(
+            entryName.isNotEmpty() &&
+                entryName != "." &&
+                entryName != ".." &&
+                !entryName.contains('/') &&
+                !entryName.contains('\\') &&
+                !entryName.contains('\u0000')
+        ) { "Invalid entry name: $entryName" }
+        val leafName = dirPath.fileSystem.getPath(entryName)
+        val attrs = try {
+            sds.getFileAttributeView(
+                leafName,
+                BasicFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            ).readAttributes()
+        } catch (_: NoSuchFileException) {
+            return
+        }
+        if (attrs.isSymbolicLink || !attrs.isDirectory) {
+            sds.deleteFile(leafName)
+        } else {
+            removeExistingDirectoryEntry(sds, dirPath, leafName, displayPath)
+        }
+    }
+
+    private fun removeExistingDirectoryEntry(
+        sds: SecureDirectoryStream<Path>,
+        dirPath: Path,
+        leafName: Path,
+        displayPath: String,
+    ) {
+        // Fast path: rmdir on an empty directory only needs write+search on the parent, so an
+        // empty 000/555 directory is removed without touching its own mode. Non-empty or
+        // otherwise failing directories restore owner rwx and clear children strictly FD-relative.
+        val removedDirectly = try {
+            sds.deleteDirectory(leafName)
+            true
+        } catch (_: NoSuchFileException) {
+            true
+        } catch (_: DirectoryNotEmptyException) {
+            false
+        } catch (_: IOException) {
+            false
+        }
+        if (removedDirectly) return
+        if (!restoreDirectoryPermissionsNoFollow(sds, dirPath, leafName)) {
+            throw IOException("Failed to clear existing directory entry: $displayPath")
+        }
+        val leafPath = dirPath.resolve(leafName)
+        try {
+            sds.newDirectoryStream(leafName, LinkOption.NOFOLLOW_LINKS).use { childSds ->
+                val childNames = mutableListOf<Path>()
+                for (entry in childSds) {
+                    childNames.add(entry.fileName)
+                }
+                for (name in childNames) {
+                    val attrs = try {
+                        childSds.getFileAttributeView(
+                            name,
+                            BasicFileAttributeView::class.java,
+                            LinkOption.NOFOLLOW_LINKS,
+                        ).readAttributes()
+                    } catch (_: NoSuchFileException) {
+                        continue
+                    }
+                    if (attrs.isSymbolicLink || !attrs.isDirectory) {
+                        if (!runCatching { childSds.deleteFile(name); true }.getOrDefault(false)) {
+                            throw IOException("Failed to clear existing directory entry: $displayPath")
+                        }
+                    } else {
+                        removeExistingDirectoryEntry(childSds, leafPath, name, displayPath)
+                    }
+                }
+            }
+            try {
+                sds.deleteDirectory(leafName)
+            } catch (_: NoSuchFileException) {
+                // Already removed; treat as success.
+            }
+        } catch (failure: Throwable) {
+            if (failure is IOException &&
+                failure.message == "Failed to clear existing directory entry: $displayPath"
+            ) {
+                throw failure
+            }
+            throw IOException("Failed to clear existing directory entry: $displayPath", failure)
+        }
+    }
+
+    /**
+     * Restores owner rwx (or [mode]) on a verified real directory, never chmodding through a
+     * symlink. Prefers the FD-relative [SecureDirectoryStream] view, but older OpenJDK/Android
+     * implementations implement setPermissions via openat(O_RDONLY)+fchmod (JDK-8357425), which
+     * fails EACCES on 000 directories. In that case, after re-verifying the leaf via pinned
+     * NOFOLLOW attributes, leaf inode identity, and parent directory inode identity, it falls
+     * back to path-based chmod on the verified real directory.
+     *
+     * The fallback uses Java's path-based setPosixFilePermissions (no NOFOLLOW option available)
+     * and therefore retains a narrow check-to-chmod TOCTOU window. Callers rely on serialized
+     * guest commands (TaskScratchShell command lock / --kill-on-exit, no concurrent guest) plus
+     * the pinned leaf and parent identity checks above to bound it; do not call it concurrently
+     * with an untrusted writer.
+     */
+    fun restoreDirectoryPermissionsNoFollow(
+        sds: SecureDirectoryStream<Path>,
+        dirPath: Path,
+        leafName: Path,
+        mode: String = "rwx------",
+    ): Boolean {
+        val expected = runCatching { PosixFilePermissions.fromString(mode) }.getOrNull() ?: return false
+        val before = runCatching {
+            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: return false
+        if (before.isSymbolicLink || !before.isDirectory) return false
+        val beforeKey = before.fileKey()
+        val dirAbs = dirPath.toAbsolutePath()
+        val fallbackPath = dirAbs.resolve(leafName)
+        if (readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected) return true
+
+        val secureUpdated = runCatching {
+            sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .setPermissions(expected)
+            true
+        }.getOrDefault(false)
+        if (secureUpdated) {
+            val afterSecure = runCatching {
                 sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
                     .readAttributes()
             }.getOrNull()
-            if (existingAttrs != null) {
-                if (existingAttrs.isDirectory && !existingAttrs.isSymbolicLink) {
-                    val cleared = try {
-                        sds.newDirectoryStream(leafName, LinkOption.NOFOLLOW_LINKS).use { childSds ->
-                            clearSecureDirectory(childSds)
-                        }
-                    } catch (_: NoSuchFileException) {
-                        false
-                    }
-                    if (!cleared) {
-                        throw IOException("Failed to clear existing directory entry: $displayPath")
-                    }
-                    sds.deleteDirectory(leafName)
-                } else {
-                    sds.deleteFile(leafName)
-                }
+            val secureKey = afterSecure?.fileKey()
+            if (afterSecure != null &&
+                !afterSecure.isSymbolicLink &&
+                afterSecure.isDirectory &&
+                (beforeKey == null || secureKey == null || secureKey == beforeKey) &&
+                readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected
+            ) {
+                return true
             }
-            writeBytesInPinnedDir(
-                sds = sds,
-                dirPath = dirPath,
-                leaf = leaf,
-                bytes = bytes,
-                overwrite = false,
-                displayPath = displayPath,
-                permissions = permissions,
-                setPermissions = { view, expected -> view.setPermissions(expected) },
-            )
         }
+
+        val recheck = runCatching {
+            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: return false
+        if (recheck.isSymbolicLink || !recheck.isDirectory) return false
+        val recheckKey = recheck.fileKey()
+        if (beforeKey != null && recheckKey != null && beforeKey != recheckKey) return false
+
+        val parentStreamKey = runCatching {
+            sds.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes().fileKey()
+        }.getOrNull()
+        val parentPathKey = runCatching {
+            Files.readAttributes(
+                dirAbs,
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            ).fileKey()
+        }.getOrNull()
+        if (parentStreamKey != null && parentPathKey != null && parentStreamKey != parentPathKey) {
+            return false
+        }
+        // Narrow the path-based fallback window: verify the leaf path itself still resolves to
+        // the same real directory inode right before calling setPosixFilePermissions.
+        val fallbackAttrs = runCatching {
+            Files.readAttributes(
+                fallbackPath,
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        }.getOrNull() ?: return false
+        if (fallbackAttrs.isSymbolicLink || !fallbackAttrs.isDirectory) return false
+        val fallbackKey = fallbackAttrs.fileKey()
+        if (beforeKey != null && fallbackKey != null && beforeKey != fallbackKey) return false
+
+        runCatching {
+            Files.setPosixFilePermissions(fallbackPath, expected)
+        }
+        val after = runCatching {
+            sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+        }.getOrNull() ?: return false
+        if (after.isSymbolicLink || !after.isDirectory) return false
+        val afterKey = after.fileKey()
+        if (beforeKey != null && afterKey != null && afterKey != beforeKey) return false
+        return readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected
+    }
+
+    private fun readPosixPermissionsNoFollow(
+        sds: SecureDirectoryStream<Path>,
+        leafName: Path,
+        fallbackPath: Path,
+    ): Set<PosixFilePermission>? {
+        runCatching {
+            sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+                .permissions()
+        }.getOrNull()?.let { return it }
+        return runCatching {
+            Files.getPosixFilePermissions(fallbackPath, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull()
     }
 
     private fun writeBytesInPinnedDir(

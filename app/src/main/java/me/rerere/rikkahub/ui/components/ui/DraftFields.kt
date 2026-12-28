@@ -89,18 +89,78 @@ internal fun resolveMaxTokensDraft(rawText: String, externalValue: Int?): MaxTok
     )
 }
 
+/**
+ * Parse a user-entered decimal number, accepting both '.' and ',' as the decimal separator.
+ *
+ * Input is trimmed at both ends. Only an optional leading sign, ASCII digits and at most one
+ * decimal separator are accepted, so grouped input such as "1,234,567" or "1 234" is rejected
+ * instead of being misread as a thousands-separated number. A single comma is always treated
+ * as the decimal separator (e.g. "1,234" means 1.234), matching comma-decimal keyboard layouts.
+ * Returns null for empty, malformed or non-finite input.
+ */
+internal fun parseDecimalOrNull(raw: String): Float? {
+    val normalized = normalizeDecimal(raw) ?: return null
+    return normalized.toFloatOrNull()?.takeIf { it.isFinite() }
+}
+
+/** Double counterpart of [parseDecimalOrNull], for higher-precision decimal settings. */
+internal fun parseDecimalDoubleOrNull(raw: String): Double? {
+    val normalized = normalizeDecimal(raw) ?: return null
+    return normalized.toDoubleOrNull()?.takeIf { it.isFinite() }
+}
+
+private fun normalizeDecimal(raw: String): String? {
+    val text = raw.trim { it.isWhitespace() || Character.isSpaceChar(it) }
+    if (text.isEmpty()) return null
+
+    var index = 0
+    var negative = false
+    when (text[0]) {
+        '+' -> index = 1
+        '-' -> {
+            negative = true
+            index = 1
+        }
+    }
+    if (index >= text.length) return null
+
+    val result = StringBuilder(text.length + 2)
+    if (negative) result.append('-')
+    var seenSeparator = false
+    var digits = 0
+    for (i in index until text.length) {
+        val c = text[i]
+        when {
+            c in '0'..'9' -> {
+                result.append(c)
+                digits++
+            }
+            (c == '.' || c == ',') && !seenSeparator -> {
+                seenSeparator = true
+                if (digits == 0) result.append('0')
+                result.append('.')
+            }
+            else -> return null
+        }
+    }
+    if (digits == 0) return null
+    if (result[result.length - 1] == '.') result.append('0')
+    return result.toString()
+}
+
 internal data class DecimalDraftResolution(val text: String, val commit: Float?)
 
 /**
- * Normalize a decimal draft on focus loss. Non-finite/invalid input reverts, values clamp into
- * [range], and no commit is emitted when the clamped value already matches [externalValue].
+ * Normalize a decimal draft on focus loss. Comma and dot decimal separators are accepted.
+ * Non-finite/invalid input reverts, values clamp into [range], and no commit is emitted when
+ * the clamped value already matches [externalValue].
  */
 internal fun resolveDecimalDraft(
     rawText: String,
     externalValue: Float,
     range: ClosedFloatingPointRange<Float>,
 ): DecimalDraftResolution {
-    val raw = rawText.toFloatOrNull()
+    val raw = parseDecimalOrNull(rawText)
     if (raw == null || !raw.isFinite()) {
         return DecimalDraftResolution(externalValue.toString(), null)
     }

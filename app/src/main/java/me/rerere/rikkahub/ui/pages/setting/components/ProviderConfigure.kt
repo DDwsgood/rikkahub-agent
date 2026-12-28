@@ -71,6 +71,7 @@ import me.rerere.rikkahub.data.api.HuggingFaceModelSearch
 import me.rerere.rikkahub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
+import me.rerere.rikkahub.ui.components.ui.parseDecimalDoubleOrNull
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.setting.locallm.SettingLocalLlmViewModel
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
@@ -572,7 +573,7 @@ private fun OpenRouterRoutingSection(
             value = promptPriceText,
             onValueChange = {
                 promptPriceText = it
-                onChange(routing.copy(maxPricePrompt = it.toDoubleOrNull()))
+                onChange(routing.copy(maxPricePrompt = parseDecimalDoubleOrNull(it)))
             },
             label = { Text(stringResource(R.string.provider_openrouter_max_price_prompt)) },
             singleLine = true,
@@ -592,7 +593,7 @@ private fun OpenRouterRoutingSection(
             value = completionPriceText,
             onValueChange = {
                 completionPriceText = it
-                onChange(routing.copy(maxPriceCompletion = it.toDoubleOrNull()))
+                onChange(routing.copy(maxPriceCompletion = parseDecimalDoubleOrNull(it)))
             },
             label = { Text(stringResource(R.string.provider_openrouter_max_price_completion)) },
             singleLine = true,

@@ -51,6 +51,7 @@ import me.rerere.rikkahub.ui.components.ui.DraftTextState
 import me.rerere.rikkahub.ui.components.ui.ExtensionSelector
 import me.rerere.rikkahub.ui.components.ui.FormItem
 import me.rerere.rikkahub.ui.components.ui.filterMaxTokensInput
+import me.rerere.rikkahub.ui.components.ui.parseDecimalOrNull
 import me.rerere.rikkahub.ui.components.ui.parseMaxTokensInput
 import me.rerere.rikkahub.ui.components.ui.resolveDecimalDraft
 import me.rerere.rikkahub.ui.components.ui.resolveIntDraft
@@ -369,12 +370,12 @@ private fun DecimalField(
         draft = draft.syncExternal(external)
     }
     val focusManager = LocalFocusManager.current
-    val parsed = draft.text.toFloatOrNull()
+    val parsed = parseDecimalOrNull(draft.text)
     OutlinedTextField(
         value = draft.text,
         onValueChange = { text ->
             draft = draft.onEdit(text)
-            text.toFloatOrNull()?.takeIf { it.isFinite() && it in range }?.let(onCommit)
+            parseDecimalOrNull(text)?.takeIf { it in range }?.let(onCommit)
         },
         modifier = Modifier
             .fillMaxWidth()

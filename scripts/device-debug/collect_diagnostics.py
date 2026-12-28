@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Collect redacted device diagnostics into an output directory.
 
-Secrets from ~/.env (or --redact-env), additional secret files/config JSON, and env vars are
-loaded into host memory and replaced with *** in every text artifact before it is written.
-Each secret is matched as raw, URL-encoded, JSON-escaped, and (for long values) case variants.
-Secret values are never printed or stored.
+Secrets from ~/.env (or --redact-env), additional secret files/config JSON, and all secret-named
+environment variables are loaded into host memory and replaced with *** in every text artifact
+before it is written. Each secret is matched as raw, URL-encoded (including lowercase percent
+hex), JSON-escaped, Base64 (for long values), and case variants. Secret values are never printed
+or stored.
 
 Screenshots are binary and cannot be redacted, so capture is skipped by default; pass
 --allow-screenshot only on a clean device screen without credentials.
@@ -33,6 +34,7 @@ from _common import (
     require_device,
     run_adb,
     validate_package,
+    write_private_bytes,
     write_private_text,
 )
 
@@ -163,12 +165,7 @@ def main() -> int:
         proc = run_adb(args.serial, ["exec-out", "screencap", "-p"], check=False, timeout=30)
         png = proc.stdout
         if png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) > 1000:
-            path = out_dir / "screencap.png"
-            path.write_bytes(png)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            write_private_bytes(out_dir / "screencap.png", png)
             files_written.append("screencap.png")
             screenshot_captured = True
         else:

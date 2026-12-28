@@ -27,15 +27,17 @@ Options:
   --apk PATH             debug APK path (default: app/build/outputs/apk/debug/*universal*.apk)
   --skip-install         do not install an APK
   --no-grants            only install/start; skip permission and service grants
-  --dry-run              print commands without running them or writing state/device changes
+  --dry-run              print commands without running them or writing state/device changes;
+                         when a device is connected, still validates its adb serial read-only
   --revert               restore the pre-setup state saved on this host and exit
   --state-file PATH      override the saved state file path
-                         (default: $DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<serial-or-default>.state)
+                         (default: $DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<actual-adb-serial>.state)
   --help                 show this help
 
 No secrets are read or printed by this script. Before install/grants the relevant pre-setup
-secure settings, deviceidle whitelist membership, appops modes, and known permission grants
-are recorded in a 0600 host-side state file (override output root with DEVICE_DEBUG_OUTPUT_ROOT).
+secure settings, deviceidle whitelist membership, appops presence/modes, and known permission
+grants are recorded in a 0600 host-side state file keyed by the actual adb serial (validated on
+setup/revert/dry-run; override output root with DEVICE_DEBUG_OUTPUT_ROOT).
 EOF
 }
 
@@ -55,12 +57,8 @@ done
 
 STATE_ROOT="${DEVICE_DEBUG_OUTPUT_ROOT:-/home/ddwsgood/swarm-research/device-debug}"
 STATE_DIR="$STATE_ROOT/device-state"
-if [[ -n "$STATE_FILE_OVERRIDE" ]]; then
-  STATE_FILE="$STATE_FILE_OVERRIDE"
-else
-  SERIAL_SAFE="$(printf '%s' "${SERIAL:-default}" | tr -c 'A-Za-z0-9._-' '_')"
-  STATE_FILE="$STATE_DIR/setup-${SERIAL_SAFE}.state"
-fi
+STATE_FILE=""
+DEVICE_SERIAL=""
 
 ADB=(adb)
 if [[ -n "$SERIAL" ]]; then
@@ -105,13 +103,26 @@ adb_restore() {
 }
 
 check_adb_device() {
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    say "[dry-run] adb get-state"
-    return 0
-  fi
   if ! command -v adb >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      say "[dry-run] adb get-state (adb not found; serial check skipped)"
+      return 0
+    fi
     echo "adb was not found in PATH" >&2
     exit 1
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    say "[dry-run] adb get-state"
+    local dry_serial
+    dry_serial="$("${ADB[@]}" get-serialno 2>/dev/null | tr -d '\r\n' || true)"
+    case "$dry_serial" in
+      ""|unknown|*"error"*|*"not found"*) ;;
+      *)
+        DEVICE_SERIAL="$dry_serial"
+        say "[dry-run] connected device serial: $DEVICE_SERIAL"
+        ;;
+    esac
+    return 0
   fi
   local state
   state="$("${ADB[@]}" get-state 2>/dev/null | tr -d '\r' || true)"
@@ -119,6 +130,17 @@ check_adb_device() {
     echo "No adb device in 'device' state (got '${state:-none}'). Run 'adb devices' and authorize USB debugging." >&2
     exit 1
   fi
+  local serial
+  serial="$("${ADB[@]}" get-serialno 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -z "$serial" || "$serial" == "unknown" ]]; then
+    echo "Could not determine connected device serial via adb get-serialno" >&2
+    exit 1
+  fi
+  if [[ -n "$SERIAL" && "$serial" != "$SERIAL" ]]; then
+    echo "Requested --serial '$SERIAL' but adb reports connected device serial '$serial'." >&2
+    exit 1
+  fi
+  DEVICE_SERIAL="$serial"
 }
 
 get_secure_setting_raw() {
@@ -194,14 +216,55 @@ appops_mode_from_raw() {
   mode="$(printf '%s\n' "$raw" | sed -n 's/^[[:space:]]*[A-Za-z_]*: *\([a-z][a-z]*\).*/\1/p' | head -n 1)"
   case "$mode" in
     allow|deny|ignore|foreground|default) printf '%s' "$mode" ;;
-    *) printf 'default' ;;
+    *) printf '' ;;
   esac
+}
+
+appops_get_raw() {
+  local op="$1"
+  "${ADB[@]}" shell appops get "$PKG" "$op" 2>/dev/null | tr -d '\r' || true
+}
+
+state_file_serial() {
+  read_state_value "serial"
+}
+
+validate_state_file_serial() {
+  local action="$1"
+  [[ -f "$STATE_FILE" ]] || return 0
+  local recorded
+  if ! recorded="$(state_file_serial 2>/dev/null)"; then
+    if [[ "$action" == "revert" ]]; then
+      say "Warning: state file $STATE_FILE has no readable device serial; ignoring it and using surgical fallback."
+      return 2
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      say "Warning: state file $STATE_FILE has no readable device serial; serial check skipped in dry-run."
+      return 0
+    fi
+    echo "Refusing: state file $STATE_FILE has no readable device serial. Remove it or pass --state-file." >&2
+    return 1
+  fi
+  if [[ -z "$DEVICE_SERIAL" ]]; then
+    say "Warning: cannot verify state file serial '$recorded' against current device (no adb serial available in dry-run)."
+    return 0
+  fi
+  if [[ "$recorded" != "$DEVICE_SERIAL" ]]; then
+    echo "Refusing: state file $STATE_FILE belongs to device '$recorded', but connected device is '$DEVICE_SERIAL'." >&2
+    echo "Connect the matching device, pass the matching --state-file, or remove the stale state file." >&2
+    return 1
+  fi
+  return 0
 }
 
 save_state() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     say "[dry-run] would save pre-setup device state to $STATE_FILE (0600, no secrets)"
     return 0
+  fi
+  if [[ -z "$DEVICE_SERIAL" ]]; then
+    echo "Cannot determine connected device serial; refusing to save state file." >&2
+    exit 1
   fi
   if [[ -f "$STATE_FILE" ]]; then
     chmod 600 "$STATE_FILE" 2>/dev/null || true
@@ -210,19 +273,25 @@ save_state() {
   fi
   mkdir -p "$STATE_DIR" "$(dirname "$STATE_FILE")"
   chmod 700 "$STATE_ROOT" "$STATE_DIR" 2>/dev/null || true
-  local old_umask tmp
+  local old_umask tmp op op_raw op_mode op_present
   old_umask="$(umask)"
   umask 077
   tmp="${STATE_FILE}.tmp.$$"
   {
     state_write "version" "1"
-    state_write "serial" "${SERIAL:-default}"
+    state_write "serial" "$DEVICE_SERIAL"
     state_write "package" "$PKG"
     state_write "secure.enabled_accessibility_services" "$(get_secure_setting_raw enabled_accessibility_services)"
     state_write "secure.enabled_notification_listeners" "$(get_secure_setting_raw enabled_notification_listeners)"
     state_write "secure.accessibility_enabled" "$(get_secure_setting_raw accessibility_enabled)"
-    state_write "appops.MANAGE_EXTERNAL_STORAGE" "$("${ADB[@]}" shell appops get "$PKG" MANAGE_EXTERNAL_STORAGE 2>/dev/null | tr -d '\r' || true)"
-    state_write "appops.SYSTEM_ALERT_WINDOW" "$("${ADB[@]}" shell appops get "$PKG" SYSTEM_ALERT_WINDOW 2>/dev/null | tr -d '\r' || true)"
+    for op in MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW; do
+      op_raw="$(appops_get_raw "$op")"
+      op_mode="$(appops_mode_from_raw "$op_raw")"
+      if [[ -n "$op_mode" ]]; then op_present=1; else op_present=0; fi
+      state_write "appops.$op" "$op_raw"
+      state_write "appops.$op.present" "$op_present"
+      state_write "appops.$op.mode" "$op_mode"
+    done
     state_write "permission.POST_NOTIFICATIONS" "$(permission_granted POST_NOTIFICATIONS && echo 1 || echo 0)"
     state_write "permission.MANAGE_EXTERNAL_STORAGE" "$(permission_granted MANAGE_EXTERNAL_STORAGE && echo 1 || echo 0)"
     state_write "deviceidle_whitelisted" "$(deviceidle_whitelisted && echo 1 || echo 0)"
@@ -322,12 +391,99 @@ find_apk() {
   APK="${candidates[0]}"
 }
 
+restore_appops_from_state() {
+  local ops=(MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW)
+  local idx op present mode raw after
+  local present_flags=() modes=()
+  for idx in 0 1; do
+    op="${ops[$idx]}"
+    present=""
+    mode=""
+    raw=""
+    if present="$(read_state_value "appops.$op.present" 2>/dev/null)"; then
+      if [[ "$present" == "1" ]]; then
+        mode="$(read_state_value "appops.$op.mode" 2>/dev/null || true)"
+        if [[ -z "$mode" ]] && raw="$(read_state_value "appops.$op" 2>/dev/null)"; then
+          mode="$(appops_mode_from_raw "$raw")"
+        fi
+      fi
+    elif raw="$(read_state_value "appops.$op" 2>/dev/null)"; then
+      mode="$(appops_mode_from_raw "$raw")"
+      if [[ -n "$mode" ]]; then present="1"; else present="0"; fi
+    else
+      present="0"
+    fi
+    if [[ "$present" != "1" || -z "$mode" ]]; then
+      present="0"
+      mode=""
+    fi
+    present_flags[$idx]="$present"
+    modes[$idx]="$mode"
+  done
+
+  # Prefer the narrow per-op reset form; AOSP currently only implements package-wide reset
+  # (rejecting a second argument), so verify the result and fall back to appops reset <pkg>,
+  # restoring any originally-present tracked ops afterwards.
+  for idx in 0 1; do
+    op="${ops[$idx]}"
+    if [[ "${present_flags[$idx]}" == "1" ]]; then continue; fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      quote_cmd "${ADB[@]}" shell appops reset "$PKG" "$op"
+    else
+      "${ADB[@]}" shell appops reset "$PKG" "$op" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    local need_package_reset=0
+    for idx in 0 1; do
+      if [[ "${present_flags[$idx]}" == "1" ]]; then continue; fi
+      op="${ops[$idx]}"
+      after="$(appops_get_raw "$op")"
+      if [[ -n "$(appops_mode_from_raw "$after")" ]]; then
+        need_package_reset=1
+      fi
+    done
+    if [[ "$need_package_reset" -eq 1 ]]; then
+      adb_restore shell appops reset "$PKG"
+    fi
+  fi
+  for idx in 0 1; do
+    op="${ops[$idx]}"
+    if [[ "${present_flags[$idx]}" == "1" ]]; then
+      adb_restore shell appops set "$PKG" "$op" "${modes[$idx]}"
+    fi
+  done
+}
+
+reset_appops_fallback() {
+  local ops=(MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW)
+  local op after need_package_reset=0
+  for op in "${ops[@]}"; do
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      quote_cmd "${ADB[@]}" shell appops reset "$PKG" "$op"
+    else
+      "${ADB[@]}" shell appops reset "$PKG" "$op" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    for op in "${ops[@]}"; do
+      after="$(appops_get_raw "$op")"
+      if [[ -n "$(appops_mode_from_raw "$after")" ]]; then
+        need_package_reset=1
+      fi
+    done
+    if [[ "$need_package_reset" -eq 1 ]]; then
+      adb_restore shell appops reset "$PKG"
+    fi
+  fi
+}
+
 revert_grants() {
-  check_adb_device
+  local usable="${1:-0}"
   say "Reverting debug bridge permission/service grants for $PKG"
-  if [[ -f "$STATE_FILE" ]]; then
+  if [[ "$usable" -eq 1 ]]; then
     say "Restoring pre-setup state from $STATE_FILE"
-    local orig op raw perm granted was present remaining
+    local orig perm granted was present remaining
     if orig="$(read_state_value "secure.enabled_accessibility_services")"; then
       restore_secure_setting "enabled_accessibility_services" "$orig"
     else
@@ -347,13 +503,7 @@ revert_grants() {
       fi
     fi
 
-    for op in MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW; do
-      if raw="$(read_state_value "appops.$op")"; then
-        adb_restore shell appops set "$PKG" "$op" "$(appops_mode_from_raw "$raw")"
-      else
-        adb_restore shell appops set "$PKG" "$op" default
-      fi
-    done
+    restore_appops_from_state
 
     for perm in POST_NOTIFICATIONS MANAGE_EXTERNAL_STORAGE; do
       if granted="$(read_state_value "permission.$perm")" && [[ "$granted" == "1" ]]; then
@@ -376,13 +526,16 @@ revert_grants() {
       adb_restore shell cmd notification disallow_listener "$NOTIFICATION_COMP"
     fi
   else
-    say "Warning: no saved state file at $STATE_FILE; using fallback surgical removal."
+    if [[ -f "$STATE_FILE" ]]; then
+      say "Warning: state file $STATE_FILE exists but could not be trusted/validated; using fallback surgical removal."
+    else
+      say "Warning: no saved state file at $STATE_FILE; using fallback surgical removal."
+    fi
     say "Pre-existing package-level grants may be revoked in fallback mode."
     remove_secure_component "enabled_accessibility_services" "$ACCESSIBILITY_COMP"
     remove_secure_component "enabled_notification_listeners" "$NOTIFICATION_COMP"
     adb_restore shell cmd notification disallow_listener "$NOTIFICATION_COMP"
-    adb_restore shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE default
-    adb_restore shell appops set "$PKG" SYSTEM_ALERT_WINDOW default
+    reset_appops_fallback
     adb_restore shell dumpsys deviceidle whitelist "-$PKG"
     adb_restore shell cmd deviceidle whitelist "-$PKG"
     adb_restore shell pm revoke "$PKG" android.permission.POST_NOTIFICATIONS
@@ -396,12 +549,33 @@ revert_grants() {
   say "Restored service/appop/battery/permission state where recorded. If a toggle remains in OEM Settings, turn it off manually."
 }
 
+check_adb_device
+
+if [[ -n "$STATE_FILE_OVERRIDE" ]]; then
+  STATE_FILE="$STATE_FILE_OVERRIDE"
+else
+  SERIAL_SAFE="$(printf '%s' "${DEVICE_SERIAL:-${SERIAL:-default}}" | tr -c 'A-Za-z0-9._-' '_')"
+  STATE_FILE="$STATE_DIR/setup-${SERIAL_SAFE}.state"
+fi
+
 if [[ "$REVERT" -eq 1 ]]; then
-  revert_grants
+  STATE_FILE_USABLE=0
+  if [[ -f "$STATE_FILE" ]]; then
+    rc=0
+    validate_state_file_serial revert || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      STATE_FILE_USABLE=1
+    elif [[ "$rc" -eq 2 ]]; then
+      STATE_FILE_USABLE=0
+    else
+      exit 1
+    fi
+  fi
+  revert_grants "$STATE_FILE_USABLE"
   exit 0
 fi
 
-check_adb_device
+validate_state_file_serial setup || exit 1
 
 if [[ "$NO_GRANTS" -eq 0 ]]; then
   save_state

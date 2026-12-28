@@ -29,6 +29,7 @@ from _common import (
     internal_config_path,
     load_env_value,
     redact_json,
+    redact_text,
     require_device,
     run_adb,
     broadcast_and_wait,
@@ -291,6 +292,8 @@ def print_report_summary(report: Dict[str, Any]) -> None:
             print(f"  rolledBackFields: {', '.join(report.get('rolledBackFields', []))}")
         if report.get("warnings"):
             print(f"  warnings: {report.get('warnings')}")
+        if "sourceDeleted" in report:
+            print(f"  sourceDeleted: {report.get('sourceDeleted')} sourceRetained: {report.get('sourceRetained')}")
         return
     print(f"  sourceDeleted: {report.get('sourceDeleted')} sourceRetained: {report.get('sourceRetained')}")
     for provider in report.get("providers", []):
@@ -506,6 +509,13 @@ def safe_config_summary(config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[st
     if unknown_keys:
         summary["unknownKeys"] = sorted(set(unknown_keys))
     return summary, sorted(set(unknown_keys))
+
+
+def redact_dry_run_json(value: Any) -> str:
+    """Serialize a dry-run summary through redact_text to strip URL credentials/query secrets."""
+    text = json.dumps(value, indent=2, ensure_ascii=False)
+    redacted, _ = redact_text(text, [])
+    return redacted
 
 
 class StagingCleanup:
@@ -724,7 +734,7 @@ def main() -> int:
         print("Dry run: config summary (secrets redacted, nothing pushed):")
         if args.config_json:
             summary, unknown_keys = safe_config_summary(config)
-            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            print(redact_dry_run_json(summary))
             if unknown_keys:
                 print(
                     "Warning: --config-json contains keys outside the known schema; unknown field values "
@@ -733,7 +743,7 @@ def main() -> int:
                     file=sys.stderr,
                 )
         else:
-            print(json.dumps(redact_json(config), indent=2, ensure_ascii=False))
+            print(redact_dry_run_json(redact_json(config)))
         print(command_code_note)
         return 0
 

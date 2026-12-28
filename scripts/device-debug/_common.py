@@ -5,6 +5,7 @@ environment variables); nothing here prints or persists secret values.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -41,7 +42,30 @@ SECRET_ENV_NAMES = (
     "COMMAND_CODE_API_KEY",
     "TELEGRAM_BOT_TOKEN",
 )
-SECRET_ENV_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.IGNORECASE)
+SECRET_ENV_NAME_RE = re.compile(
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTHORIZATION)",
+    re.IGNORECASE,
+)
+NON_SECRET_VALUES = {
+    "true",
+    "false",
+    "yes",
+    "no",
+    "on",
+    "off",
+    "none",
+    "auto",
+    "null",
+    "debug",
+    "info",
+    "warn",
+    "warning",
+    "error",
+    "trace",
+    "utf-8",
+    "1",
+    "0",
+}
 SECRET_JSON_KEYS = {
     "apikey",
     "api_key",
@@ -316,14 +340,24 @@ def load_env_value(name: str, env_file: Optional[Path]) -> Optional[str]:
     return value if value else None
 
 
+def _valid_secret(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if value.lower() in NON_SECRET_VALUES:
+        return False
+    if len(value) >= 4:
+        return True
+    # Short values are still redacted when they contain a letter (e.g. an abbreviated
+    # credential/password), while avoiding single/double-character over-redaction.
+    return len(value) >= 3 and any(ch.isalpha() for ch in value)
+
+
 def _add_secret_value(values: set, value: Any) -> None:
     if not isinstance(value, str):
         return
-    if len(value) >= 4:
-        values.add(value)
-    stripped = value.strip()
-    if stripped and stripped != value and len(stripped) >= 4:
-        values.add(stripped)
+    for candidate in (value, value.strip()):
+        if candidate and _valid_secret(candidate):
+            values.add(candidate)
 
 
 def load_redaction_secrets(
@@ -334,21 +368,23 @@ def load_redaction_secrets(
 ) -> List[str]:
     values: set = set()
     env_names = set(SECRET_ENV_NAMES) | set(extra_env_names or [])
-    env_values: Dict[str, str] = {}
     if env_file and env_file.is_file():
-        env_values = parse_env_file(env_file)
-        for name, value in env_values.items():
-            if (SECRET_ENV_NAME_RE.search(name) or name in env_names) and value and len(value) >= 4:
+        for name, value in parse_env_file(env_file).items():
+            if SECRET_ENV_NAME_RE.search(name) or name in env_names:
                 _add_secret_value(values, value)
-    for name in env_names:
-        value = os.environ.get(name)
-        if value and len(value) >= 4:
+    # Default to every environment variable with a secret-looking name (e.g. OPENAI_API_KEY,
+    # ANTHROPIC_API_KEY, GITHUB_TOKEN), while retaining explicit names for compatibility.
+    for name, value in os.environ.items():
+        if name in env_names or SECRET_ENV_NAME_RE.search(name):
             _add_secret_value(values, value)
-        elif env_values.get(name):
-            _add_secret_value(values, env_values[name])
     for secret in extra_secrets or []:
         _add_secret_value(values, secret)
     return sorted(values, key=len, reverse=True)
+
+
+def _is_secret_json_key(key: Any) -> bool:
+    key_text = str(key)
+    return key_text.lower() in SECRET_JSON_KEYS or SECRET_ENV_NAME_RE.search(key_text) is not None
 
 
 def extract_json_secrets(value: Any) -> List[str]:
@@ -358,8 +394,7 @@ def extract_json_secrets(value: Any) -> List[str]:
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             for key, item in node.items():
-                key_text = str(key)
-                if (key_text.lower() in SECRET_JSON_KEYS or SECRET_ENV_NAME_RE.search(key_text)) and isinstance(item, str):
+                if _is_secret_json_key(key) and isinstance(item, str):
                     if item:
                         found.append(item)
                 else:
@@ -379,44 +414,71 @@ def read_secret_file_values(path: Path) -> List[str]:
     except OSError as exc:
         raise RuntimeError(f"Cannot read secret file {path}: {exc.strerror or type(exc).__name__}") from exc
     values: List[str] = []
+
+    def add(candidate: str) -> None:
+        if _valid_secret(candidate):
+            values.append(candidate)
+        stripped_candidate = candidate.strip()
+        if stripped_candidate and stripped_candidate != candidate and _valid_secret(stripped_candidate):
+            values.append(stripped_candidate)
+
     if text:
-        if len(text) >= 4:
-            values.append(text)
-        stripped = text.strip()
-        if stripped and stripped != text and len(stripped) >= 4:
-            values.append(stripped)
-        elif stripped and len(stripped) >= 4 and not values:
-            values.append(stripped)
+        add(text)
         for line in text.splitlines():
-            candidate = line.strip()
-            if len(candidate) >= 4:
-                values.append(candidate)
-    return values
+            add(line)
+    return list(dict.fromkeys(values))
+
+
+def _lower_percent_hex(encoded: str) -> str:
+    return re.sub(r"%[0-9A-Fa-f]{2}", lambda match: match.group(0).lower(), encoded)
+
+
+def _upper_unicode_hex(escaped: str) -> str:
+    return re.sub(
+        r"\\u[0-9a-f]{4}",
+        lambda match: "\\u" + match.group(0)[2:].upper(),
+        escaped,
+    )
 
 
 def _add_secret_forms(variants: set, value: str) -> None:
     if not value:
         return
-    for form in (
-        value,
-        quote(value, safe=""),
-        quote_plus(value),
-        json.dumps(value)[1:-1],
+    forms = {value}
+    for encoded in (quote(value, safe=""), quote_plus(value)):
+        forms.add(encoded)
+        forms.add(_lower_percent_hex(encoded))
+    for escaped in (
+        json.dumps(value, ensure_ascii=True)[1:-1],
+        json.dumps(value, ensure_ascii=False)[1:-1],
+        json.dumps(value, ensure_ascii=True)[1:-1].replace("/", "\\/"),
     ):
-        if len(form) >= 4:
+        forms.add(escaped)
+        forms.add(_upper_unicode_hex(escaped))
+    if len(value) >= 12:
+        raw_bytes = value.encode("utf-8")
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        urlsafe_b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
+        for encoded_b64 in (b64, urlsafe_b64):
+            forms.add(encoded_b64)
+            unpadded = encoded_b64.rstrip("=")
+            if len(unpadded) >= 8:
+                forms.add(unpadded)
+    for form in forms:
+        if form and len(form) >= 3:
             variants.add(form)
 
 
 def build_redaction_variants(secrets: Iterable[str]) -> List[str]:
-    """Expand raw secrets to raw/URL-encoded/JSON-escaped/case variants, longest first."""
+    """Expand raw secrets to raw/URL-encoded/JSON-escaped/case/Base64 variants, longest first."""
     variants: set = set()
     for secret in secrets:
-        if not secret or len(secret) < 4:
+        if not _valid_secret(secret):
             continue
         _add_secret_forms(variants, secret)
-        # Case-fold only reasonably long, non-numeric values so short/ordinary words are
-        # not over-redacted in unrelated diagnostic text.
-        if len(secret) >= 8 and not secret.isdigit() and any(ch.isalpha() for ch in secret):
+        # Case-fold any accepted length >= 4 letter-containing secret (including short ones),
+        # avoiding only length 3 short secrets where case matching would be too aggressive.
+        if len(secret) >= 4 and any(ch.isalpha() for ch in secret):
             for case_value in (secret.lower(), secret.upper()):
                 if case_value != secret:
                     _add_secret_forms(variants, case_value)
@@ -425,6 +487,11 @@ def build_redaction_variants(secrets: Iterable[str]) -> List[str]:
 
 BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/?#\s@]+)@")
+URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|auth|credential)"
+    r"[A-Za-z0-9_.-]*)=)([^&#\s]+)"
+)
 
 
 def redact_text(text: str, secrets: Iterable[str]) -> Tuple[str, int]:
@@ -436,15 +503,20 @@ def redact_text(text: str, secrets: Iterable[str]) -> Tuple[str, int]:
             text = text.replace(variant, "***")
     text, n1 = BEARER_RE.subn(r"\1***", text)
     text, n2 = SK_RE.subn("sk-***", text)
-    return text, count + n1 + n2
+    text, n3 = URL_USERINFO_RE.subn(r"\1***@", text)
+    text, n4 = URL_QUERY_SECRET_RE.subn(r"\1***", text)
+    return text, count + n1 + n2 + n3 + n4
 
 
 def redact_json(value: Any) -> Any:
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if str(key).lower() in SECRET_JSON_KEYS:
-                if isinstance(item, str) and item:
+            if _is_secret_json_key(key):
+                if isinstance(item, bool):
+                    # Presence flags such as hasApiKey/tokenSet are not secret values.
+                    result[key] = item
+                elif isinstance(item, str) and item:
                     result[key] = "<set>"
                 elif item in (None, ""):
                     result[key] = "<empty>"

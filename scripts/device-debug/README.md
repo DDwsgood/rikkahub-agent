@@ -41,11 +41,14 @@ abort; individual grant commands are best-effort because OEM/Android versions ma
 
 - **Before install/grants** (unless `--dry-run` or `--no-grants`), records the pre-setup
   `enabled_accessibility_services`, `enabled_notification_listeners`, `accessibility_enabled`,
-  battery-whitelist membership, appops modes for `MANAGE_EXTERNAL_STORAGE` /
+  battery-whitelist membership, appops presence/modes for `MANAGE_EXTERNAL_STORAGE` /
   `SYSTEM_ALERT_WINDOW`, and known permission grant states to a 0600 host state file (no secrets):
-  `$DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<serial-or-default>.state`
+  `$DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<actual-adb-serial>.state`
   (default output root `/home/ddwsgood/swarm-research/device-debug`; override with `--state-file`).
-  Existing state files are reused so a second setup run preserves the true pre-setup baseline.
+  The file records the actual serial returned by `adb get-serialno`; setup, `--revert`, and
+  `--dry-run` (when a device is reachable) validate it against the currently connected device
+  and refuse on mismatch so state from device A is not reused/restored on device B. Existing
+  matching state files are reused so a second setup run preserves the true pre-setup baseline.
 - installs/updates the debug APK (`adb install -r -t`),
 - grants `POST_NOTIFICATIONS` and `MANAGE_EXTERNAL_STORAGE` (appops `allow`) plus overlay appop,
 - appends the RikkaHub debug components to `enabled_accessibility_services` and
@@ -62,12 +65,20 @@ scripts/device-debug/setup_device.sh --revert
 
 `--revert` restores the recorded pre-setup secure settings (removing only this app's components
 while preserving original other entries), restores `accessibility_enabled` to its recorded value
-(or deletes it if originally unset), restores appops/permission/whitelist membership, and only
-disallows the notification listener if it was not allowed before setup. If the state file is
-missing (for example, grants were applied by an older script), it falls back to surgical removal
-and warns that pre-existing package-level grants may be revoked. Any entries added to the same
-recorded secure-setting keys *after* setup are overwritten by the saved snapshot. `--dry-run`
-prints commands and the state path without writing state files or changing the device.
+(or deletes it if originally unset), restores appops presence/modes, permission/whitelist
+membership, and only disallows the notification listener if it was not allowed before setup.
+For appops recorded as originally absent (`No operations`/empty), revert requests
+`appops reset <pkg> <op>`; because current AOSP only implements package-wide
+`appops reset <pkg>` (rejecting a second argument), the script verifies the result and falls
+back to package-wide reset, then re-applies any originally-present tracked appops (other
+appops of the dedicated debug package may therefore be reset). If the state file is missing (for
+example, grants were applied by an older script) or its serial is unreadable during revert, it
+falls back to surgical removal with appops reset and warns that pre-existing package-level grants
+may be revoked. A state file for a different device serial is refused rather than reused. Any
+entries added to the same recorded secure-setting keys *after* setup are overwritten by the
+saved snapshot. `--dry-run` prints commands and the state path without writing state files or
+changing the device (it only performs the read-only serial check when adb/device is available;
+mismatch with a saved state file is refused).
 
 Manual equivalents are documented at the end of this file. No port forwarding is required for
 the bridge; the existing `DeviceSmokeTest` manages its own `adb reverse` when used.
@@ -134,10 +145,13 @@ for concurrent scripts prefer the per-request file name or use the host scripts.
 - Max size 512 KiB, enforced with a bounded stream read (no read-all-then-check TOCTOU); JSON
   must be an object; unknown top-level keys are ignored.
 - `deleteSource` boolean extra defaults to `true`: the receiver deletes the source config file
-  even on validation failure (the host script also removes it in `finally` and cleanup handlers).
-  Keep it `true` unless actively debugging a config file you own. `sourceDeleted` reflects the
-  final retry result (two immediate attempts before reporting); if deletion still fails the
-  result contains `warnings: ["source_delete_failed"]`.
+  even when JSON parsing, validation, workspace resolution, or persistence fails (the host script
+  also removes it in `finally` and cleanup handlers). This fail-safe cleanup prevents a rejected
+  key-bearing file from lingering, but means a failed import cannot be retried with the same
+  source file — re-push it if needed, or pass `deleteSource=false` only while debugging a config
+  file you own. Error results include `sourceDeleted`/`sourceRetained` (and
+  `warnings: ["source_delete_failed"]` if the final two-attempt retry still failed); success
+  results report the final retry result as well. Error details never echo secret values.
 - `assistant.workspaceId`/`workspaceName` are validated against `WorkspaceRepository`; if the
   repository is unavailable the result is `invalid_state` (an unverified UUID is never accepted).
 - Explicit model `id` values are respected; previous-model metadata is reused only when the
@@ -396,9 +410,11 @@ Useful options: `--base-url`, `--chat-path`, `--responses-api`, `--model-key-env
 `--telegram-chat-id ID`, `--telegram-no-start`, `--no-telegram-screenshots`,
 `--allow-external-fallback`. `--search auto` prefers Exa when `EXA_API_KEY` is set, else Ollama
 search with the Ollama key. Generated-config dry-run prints a redacted JSON summary (secrets
-become `<set>`). `--config-json --dry-run` prints a **whitelist-only summary** (never unknown
-fields/secret values; unknown key names are warned on stderr and omitted) so arbitrary extra
-fields cannot leak through dry-run.
+become `<set>`, and the serialized summary is also passed through `redact_text` so URL userinfo
+and secret-looking query parameters in `baseUrl` are replaced with `***`). `--config-json
+--dry-run` prints a **whitelist-only summary** (never unknown fields/secret values; unknown key
+names are warned on stderr and omitted), also passed through the same URL-credential redaction,
+so arbitrary extra fields cannot leak through dry-run.
 
 ### `collect_diagnostics.py`
 
@@ -415,14 +431,23 @@ Collects `status.json` (triggers `STATUS`), recent `logcat.txt`, `device_info.tx
 `app_private_listing.txt` (metadata only via `run-as`), optionally `screencap.png`, and
 `collection_summary.txt`. `screencap.png` is **skipped by default**; `--allow-screenshot` prints a
 warning immediately before capture (`--skip-screencap` is kept as a deprecated no-op alias).
-Redaction loads secret values named like KEY/TOKEN/SECRET/PASSWORD from `--redact-env` (default
-`~/.env`) plus known env vars, optional `--redact-env-name VAR`, `--redact-secret-file PATH`,
-`--telegram-token-file PATH`, and secret-key values from `--config-json PATH` into host memory
-only. For each secret it replaces raw, URL-encoded (`quote`/`quote_plus`), JSON-escaped, and (for
-values >=8 chars with letters, case variants) forms, longest-first with occurrence counts, plus
-`Bearer ...`/`sk-...` patterns in **every text artifact** before writing. It never prints secret
-values. Run the synthetic-value self-test with
-`python3 scripts/device-debug/_selftest_redaction.py`. Options: `--output`, `--skip-status`,
+Redaction loads secret values named like KEY/TOKEN/SECRET/PASSWORD/AUTHORIZATION from
+`--redact-env` (default `~/.env`) and **all matching process environment variables by default**
+(e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`), plus explicit
+`--redact-env-name VAR` compatibility, `--redact-secret-file PATH`, `--telegram-token-file PATH`,
+and secret-key values from `--config-json PATH` into host memory only. Short values are handled
+with a heuristic (3-char values containing letters, longer values except common boolean/log
+words; <3-char values skipped to avoid destroying logs). For each secret it replaces raw,
+URL-encoded (`quote`/`quote_plus`, including lowercase percent-hex), JSON-escaped (ASCII/non-ASCII,
+slash-escaped, uppercase unicode-hex), Base64/urlsafe-Base64 (for secrets >=12 chars), and case
+variants (>=4 chars containing letters) longest-first with occurrence counts, plus `Bearer ...`/
+`sk-...` patterns and URL userinfo/secret-query fallbacks in **every text artifact** before
+writing. `redact_json` matches secret-looking key substrings/regex (including `proxyPassword`,
+`telegramToken`, `authorization`, `apiKey`, etc.) while preserving boolean presence flags such as
+`hasApiKey`/`tokenSet`. Screenshot PNGs are written through `os.open(..., 0o600)`/fchmod so the
+file is never briefly world-readable. It never prints secret values. Run the synthetic-value
+self-test with `PYTHONDONTWRITEBYTECODE=1 python3 -B
+scripts/device-debug/_selftest_redaction.py`. Options: `--output`, `--skip-status`,
 `--skip-logcat`, `--logcat-lines`, `--redact-env`, plus the redaction sources and screenshot flag
 above.
 
@@ -611,15 +636,18 @@ rm -f /home/ddwsgood/swarm-research/device-debug/device-state/setup-*.state
 ```
 
 `setup_device.sh --revert` restores the recorded pre-setup values from the host state file
-(secure component lists including `accessibility_enabled`, appops modes, `POST_NOTIFICATIONS`/
-`MANAGE_EXTERNAL_STORAGE` grant state, deviceidle whitelist membership, and notification-listener
-allow state). Without a state file, it falls back to removing only this app's components from
-secure settings, resetting its two appops to `default`, removing it from the deviceidle
-whitelist, revoking known permissions, and clearing `accessibility_enabled` when no accessibility
-components remain, but warns that pre-existing package-level grants may be revoked. If a toggle
-remains in Android Settings (OEM differences), turn it off in Settings → Accessibility /
-Notification access / App info manually. `collect_diagnostics.py` outputs may contain
-test-device data; delete the output directory when no longer needed.
+(secure component lists including `accessibility_enabled`, appops presence/modes,
+`POST_NOTIFICATIONS`/`MANAGE_EXTERNAL_STORAGE` grant state, deviceidle whitelist membership, and
+notification-listener allow state) only after validating that the state file's recorded adb
+serial matches the current device. Without a state file (or with an unreadable serial during
+revert), it falls back to removing only this app's components from secure settings, resetting its
+two appops via `appops reset` (with package-wide reset fallback where per-op reset is rejected),
+removing it from the deviceidle whitelist, revoking known permissions, and clearing
+`accessibility_enabled` when no accessibility components remain, but warns that pre-existing
+package-level grants may be revoked. If a toggle remains in Android Settings (OEM differences),
+turn it off in Settings → Accessibility / Notification access / App info manually.
+`collect_diagnostics.py` outputs may contain test-device data; delete the output directory when
+no longer needed.
 
 ## 6. Known limitations / residual risks
 
@@ -635,9 +663,25 @@ test-device data; delete the output directory when no longer needed.
   can invoke it (same trust boundary as adb itself). It only exposes the five fixed actions
   above; there is no arbitrary shell or arbitrary file read/write action.
 - Config import accepts only app-local external/internal files and Download; source config is
-  deleted by default. If you pass `deleteSource=false`, or a push process is killed before its
-  cleanup runs, you are responsible for removing the key-bearing file from the test device
-  (section 5 lists the external/internal paths).
+  deleted by default, including on parse/validation/persistence failures (fail-safe key cleanup;
+  `deleteSource=false` retains it for debugging). If you pass `deleteSource=false`, or a push
+  process is killed before its cleanup runs, you are responsible for removing the key-bearing
+  file from the test device (section 5 lists the external/internal paths). Config path
+  canonicalization is the security check; a narrow local symlink-swap TOCTOU between
+  canonicalization and the bounded `FileInputStream` read is accepted for this debug-only,
+  DUMP-protected bridge (same trust boundary as adb shell), while reads remain size-bounded.
+- Report files use unique temp names and NIO `ATOMIC_MOVE`/`REPLACE_EXISTING` with a non-atomic
+  move and legacy rename fallback for filesystems that reject atomic moves; the fallback is only
+  a last-resort compatibility path (same-action requests are already serialized).
+- Setup state is keyed and validated by actual adb serial; older state files named
+  `setup-default.state` are not automatically reused (remove them or pass `--state-file` if they
+  truly belong to the current device, and the serial check still applies). Where Android rejects
+  per-op `appops reset <pkg> <op>`, revert falls back to package-wide reset for the dedicated
+  debug package and restores tracked originally-present appops; unrelated appops configured on
+  that debug package may be reset.
+- Redaction skips values shorter than 3 chars and common boolean/log words to avoid destroying
+  logs; it cannot cover arbitrary unlisted encodings (e.g. compressed/encrypted/split secrets) or
+  binaries such as screenshots.
 - `SHELL_PROBE` needs an already-READY workspace rootfs; it follows the latest scratch overlay
   contract: task-private minimal safe `/etc`, `/opt`, `/usr/local` (with `uv`/`fd` shims),
   `/srv`, `/mnt`, `/media`, `/root`, `/home`, `/tmp`, `/var` (writable log/cache/tmp/lib/run),

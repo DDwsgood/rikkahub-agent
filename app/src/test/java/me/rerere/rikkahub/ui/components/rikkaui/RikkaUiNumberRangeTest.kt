@@ -297,4 +297,110 @@ class RikkaUiNumberRangeTest {
         assertTrue(outOfRange.ok)
         assertTrue(outOfRange.issues.any { it.code == "value-out-of-range" && it.severity == DiagnosticSeverity.WARNING })
     }
+
+    @Test
+    fun `checker treats bind value as dynamic and matches component numeric defaults`() {
+        val boundNegative = RikkaUiChecker.check(
+            """<state v={-10}/><Stepper bind:value={v} max={-5} />""",
+        )
+        assertTrue("Bound negative value should inherit min=-10: ${boundNegative.issues}", boundNegative.ok)
+        assertTrue(boundNegative.issues.none { it.code in setOf("invalid-range", "value-out-of-range") })
+
+        val dynamicValueNegative = RikkaUiChecker.check(
+            """<state v={-10}/><Stepper value={v} max={-5} />""",
+        )
+        assertTrue("Dynamic value should match bind:value handling: ${dynamicValueNegative.issues}", dynamicValueNegative.ok)
+        assertTrue(dynamicValueNegative.issues.none { it.code in setOf("invalid-range", "value-out-of-range") })
+
+        val boundReversed = RikkaUiChecker.check(
+            """<state v={-10}/><Stepper bind:value={v} min={10} max={5} />""",
+        )
+        assertFalse(boundReversed.ok)
+        assertTrue(boundReversed.issues.any { it.code == "invalid-range" && it.severity == DiagnosticSeverity.ERROR })
+
+        val boundHighMin = RikkaUiChecker.check(
+            """<state v={-10}/><Stepper bind:value={v} min={100} />""",
+        )
+        assertFalse(boundHighMin.ok)
+        assertTrue(boundHighMin.issues.any { it.code == "invalid-range" })
+
+        val boundSliderNegative = RikkaUiChecker.check(
+            """<state v={-10}/><Slider bind:value={v} min={-20} max={-5} />""",
+        )
+        assertTrue("Bound negative slider range should be valid: ${boundSliderNegative.issues}", boundSliderNegative.ok)
+        assertTrue(boundSliderNegative.issues.none { it.code in setOf("invalid-range", "value-out-of-range") })
+
+        val boundGaugeNegative = RikkaUiChecker.check(
+            """<state v={-10}/><Gauge bind:value={v} min={-20} max={-5} />""",
+        )
+        assertTrue("Bound negative gauge range should be valid: ${boundGaugeNegative.issues}", boundGaugeNegative.ok)
+        assertTrue(boundGaugeNegative.issues.none { it.code in setOf("invalid-range", "value-out-of-range") })
+
+        val gaugeDefaultMax = RikkaUiChecker.check("""<Gauge value={150} />""")
+        assertTrue(gaugeDefaultMax.ok)
+        assertTrue(gaugeDefaultMax.issues.any { it.code == "value-out-of-range" && it.severity == DiagnosticSeverity.WARNING })
+
+        val gaugeDefaultMinConflict = RikkaUiChecker.check("""<Gauge value={-10} max={-5} />""")
+        assertFalse(gaugeDefaultMinConflict.ok)
+        assertTrue(gaugeDefaultMinConflict.issues.any { it.code == "invalid-range" })
+    }
+
+    @Test
+    fun `checker resolves duplicate numeric attributes with last-write-wins semantics`() {
+        val duplicateMinValid = RikkaUiChecker.check("""<Stepper value={1} min={10} min={0} max={5} />""")
+        assertTrue("Last duplicate min should win: ${duplicateMinValid.issues}", duplicateMinValid.ok)
+        assertTrue(duplicateMinValid.issues.none { it.code == "invalid-range" })
+
+        val duplicateMinInvalid = RikkaUiChecker.check("""<Stepper value={1} min={0} min={10} max={5} />""")
+        assertFalse(duplicateMinInvalid.ok)
+        assertTrue(duplicateMinInvalid.issues.any { it.code == "invalid-range" })
+
+        val duplicateMaxValid = RikkaUiChecker.check("""<Stepper value={1} min={0} max={-5} max={5} />""")
+        assertTrue("Last duplicate max should win: ${duplicateMaxValid.issues}", duplicateMaxValid.ok)
+        assertTrue(duplicateMaxValid.issues.none { it.code == "invalid-range" })
+
+        val duplicateMaxInvalid = RikkaUiChecker.check("""<Stepper value={1} min={0} max={5} max={-5} />""")
+        assertFalse(duplicateMaxInvalid.ok)
+        assertTrue(duplicateMaxInvalid.issues.any { it.code == "invalid-range" })
+
+        val duplicateValueLastValid = RikkaUiChecker.check("""<Stepper value={150} value={1} min={0} max={10} />""")
+        assertTrue(duplicateValueLastValid.ok)
+        assertTrue(duplicateValueLastValid.issues.none { it.code == "value-out-of-range" })
+
+        val duplicateValueLastInvalid = RikkaUiChecker.check("""<Stepper value={1} value={150} min={0} max={10} />""")
+        assertTrue(duplicateValueLastInvalid.ok)
+        assertTrue(duplicateValueLastInvalid.issues.any { it.code == "value-out-of-range" && it.severity == DiagnosticSeverity.WARNING })
+
+        val boundThenValue = RikkaUiChecker.check(
+            """<state v={-10}/><Stepper bind:value={v} value={-10} max={-5} />""",
+        )
+        assertTrue("Later static value should override bind:value: ${boundThenValue.issues}", boundThenValue.ok)
+        assertTrue(boundThenValue.issues.none { it.code in setOf("invalid-range", "value-out-of-range") })
+
+        val valueThenBound = RikkaUiChecker.check(
+            """<state v={-10}/><Stepper value={-10} bind:value={v} max={-5} />""",
+        )
+        assertTrue("Later bind:value should make value dynamic: ${valueThenBound.issues}", valueThenBound.ok)
+        assertTrue(valueThenBound.issues.none { it.code in setOf("invalid-range", "value-out-of-range") })
+
+        val bindMinLast = RikkaUiChecker.check(
+            """<state m={0}/><Stepper value={1} min={10} bind:min={m} max={5} />""",
+        )
+        assertTrue("Later bind:min should supersede earlier min: ${bindMinLast.issues}", bindMinLast.ok)
+        assertTrue(bindMinLast.issues.none { it.code == "invalid-range" })
+
+        val plainMinLastInvalid = RikkaUiChecker.check(
+            """<state m={0}/><Stepper value={1} bind:min={m} min={10} max={5} />""",
+        )
+        assertFalse(plainMinLastInvalid.ok)
+        assertTrue(plainMinLastInvalid.issues.any { it.code == "invalid-range" })
+
+        val duplicateStepValid = RikkaUiChecker.check("""<Stepper value={1} min={0} max={10} step={0} step={1} />""")
+        assertTrue(duplicateStepValid.ok)
+        assertTrue(duplicateStepValid.issues.none { it.code == "invalid-step" })
+
+        val duplicateStepInvalid = RikkaUiChecker.check("""<Stepper value={1} min={0} max={10} step={1} step={0} />""")
+        assertTrue(duplicateStepInvalid.ok)
+        assertTrue(duplicateStepInvalid.issues.any { it.code == "invalid-step" && it.severity == DiagnosticSeverity.WARNING })
+    }
 }

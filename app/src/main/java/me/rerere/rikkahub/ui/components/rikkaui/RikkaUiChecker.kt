@@ -268,19 +268,25 @@ internal object RikkaUiChecker {
 
                         // Static numeric range/step diagnostics (dynamic values are validated and clamped at runtime)
                         if (tag in setOf("Stepper", "Slider", "Gauge") && node.attrs.none { it.name == "..." }) {
-                            val rawMinAttr = node.attrs.firstOrNull { it.name == "min" }?.value
-                            val rawMaxAttr = node.attrs.firstOrNull { it.name == "max" }?.value
-                            val rawValueAttr = node.attrs.firstOrNull { it.name == "value" }?.value
-                            val rawStepAttr = node.attrs.firstOrNull { it.name == "step" }?.value
+                            // Mirror evalPropsMap: `prop` and `bind:prop` write the same key, last attribute wins.
+                            val rawMinAttr = effectivePropAttr(node, "min")
+                            val rawMaxAttr = effectivePropAttr(node, "max")
+                            val rawValueAttr = effectivePropAttr(node, "value")
+                            val rawStepAttr = effectivePropAttr(node, "step")
                             val staticValueAttr = staticNumber(rawValueAttr)
                             val rawCur = if (rawValueAttr == null) 0.0 else staticValueAttr
                             val stepperMinDefault = if (rawCur != null && rawCur.isFinite() && rawCur < 1.0) minOf(0.0, rawCur) else 0.0
                             val minStatic = staticNumber(rawMinAttr)
                             val maxStatic = staticNumber(rawMaxAttr)
+                            fun fallbackMin(): Double? = if (tag == "Stepper") {
+                                if (rawCur == null) null else stepperMinDefault
+                            } else {
+                                0.0
+                            }
                             val effectiveMin: Double? = when {
-                                rawMinAttr == null -> if (tag == "Stepper" && rawCur == null) null else if (tag == "Stepper") stepperMinDefault else 0.0
+                                rawMinAttr == null -> fallbackMin()
                                 minStatic == null -> null
-                                !minStatic.isFinite() -> if (tag == "Stepper" && rawCur == null) null else if (tag == "Stepper") stepperMinDefault else 0.0
+                                !minStatic.isFinite() -> fallbackMin()
                                 else -> minStatic
                             }
                             val effectiveMax: Double? = when {
@@ -443,6 +449,19 @@ internal object RikkaUiChecker {
         }
         walk(doc.children)
         return sb.toString().replace(Regex("""\n{3,}"""), "\n\n").trim()
+    }
+
+    /**
+     * Resolve the attribute that wins for [prop] at runtime in `evalPropsMap`:
+     * plain `prop` and `bind:prop` target the same key, and the last matching attribute overwrites earlier ones.
+     * Returns null only when neither form is present.
+     */
+    private fun effectivePropAttr(node: RikkaNode.ElementNode, prop: String): RikkaAttrValue? {
+        var resolved: RikkaAttrValue? = null
+        for (attr in node.attrs) {
+            if (attr.name == prop || attr.name == "bind:$prop") resolved = attr.value
+        }
+        return resolved
     }
 
     private fun staticValueNumber(value: Any?): Double? = when (value) {

@@ -368,7 +368,8 @@ internal object DebugShellProbe {
         val denyBoundaryOk = missingDenyPaths.isEmpty() && unsafeDenyPaths.isEmpty()
 
         val distroValue = distro ?: "unknown"
-        val distroOk = distroValue == "alpine" || distroValue == "debian" || distroValue == "unknown"
+        val distroOk = distro != null &&
+            (distroValue == "alpine" || distroValue == "debian" || distroValue == "unknown")
         val missingOverlayChecks =
             (markerOverlayChecks + forbiddenOverlayChecks).filterNot { it in overlayChecks }
         val unsafeOverlayChecks = overlayChecks.filter { (name, info) ->

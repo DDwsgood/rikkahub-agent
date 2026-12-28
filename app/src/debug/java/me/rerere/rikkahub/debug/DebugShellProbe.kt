@@ -217,6 +217,7 @@ internal object DebugShellProbe {
                 bindMounts = bindMounts,
                 timeoutMillis = PROBE_TIMEOUT_MS,
                 shellCompatibilityMode = workspace.shellCompatibilityMode,
+                allowedSourceRoot = layout.baseDir,
             )
             val artifactFile = File(layout.guestTempDir, "rikka_probe_artifact.txt")
             if (artifactFile.isFile) {

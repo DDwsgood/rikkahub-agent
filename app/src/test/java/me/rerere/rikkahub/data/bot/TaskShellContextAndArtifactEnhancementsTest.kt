@@ -59,6 +59,39 @@ class TaskShellContextAndArtifactEnhancementsTest {
 
             val mounts = buildRestrictedScratchBindMounts(layout, linuxDir)
             val byTarget = mounts.associateBy { it.target }
+            val basePath = layout.baseDir.toPath().toAbsolutePath().normalize()
+            for (mount in mounts) {
+                val sourcePath = mount.source.toPath().toAbsolutePath().normalize()
+                if (sourcePath.startsWith(basePath)) {
+                    assertEquals(
+                        "private mount anchor for ${mount.target}",
+                        layout.baseDir,
+                        mount.trustedAnchorRoot,
+                    )
+                    val expectedRel = basePath.relativize(sourcePath).joinToString("/") { it.toString() }
+                    assertEquals(
+                        "private mount anchorRelativePath for ${mount.target}",
+                        expectedRel,
+                        mount.anchorRelativePath,
+                    )
+                    assertTrue(
+                        "anchorRelativePath must be non-empty for ${mount.target}",
+                        mount.anchorRelativePath.isNotEmpty() && mount.anchorRelativePath != ".",
+                    )
+                } else {
+                    assertEquals("device anchor for ${mount.target}", File("/dev"), mount.trustedAnchorRoot)
+                    assertEquals(mount.source.name, mount.anchorRelativePath)
+                }
+            }
+            assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(layout.homeDir.toPath())))
+            assertEquals(
+                "rwx------",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(layout.homeDir.resolve(".local").toPath())),
+            )
+            assertEquals(
+                "rwx------",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(layout.homeDir.resolve(".local/bin").toPath())),
+            )
 
             // Workspace and user-storage stubs are shadowed with inaccessible denyDir.
             assertEquals(layout.denyDir, byTarget["/workspace"]?.source)
@@ -441,6 +474,33 @@ class TaskShellContextAndArtifactEnhancementsTest {
             assertTrue(largeWarnings.any { it.contains("exceeds", ignoreCase = true) })
             assertFalse(largeLayout.homeDir.resolve(".local/bin/uv").exists())
             assertFalse(Files.exists(largeLayout.usrLocalDir.resolve("bin/uv").toPath()))
+
+            val badDestRootfs = File(tmpRoot, "bad-dest-rootfs").apply { mkdirs() }
+            val badDestUv = File(badDestRootfs, "root/.local/bin/uv").apply {
+                parentFile?.mkdirs()
+                writeText("UV-BINARY")
+            }
+            Files.setPosixFilePermissions(
+                badDestUv.toPath(),
+                PosixFilePermissions.fromString("rwxr-xr-x"),
+            )
+            val badDestLayout = ScratchDirLayout.under(File(tmpRoot, "bad-dest-task")).apply { ensurePrepared() }
+            val badOutside = File(tmpRoot, "bad-dest-outside").apply { writeText("OUTSIDE-UV") }
+            Files.createSymbolicLink(
+                badDestLayout.homeDir.resolve(".local/bin/uv").toPath(),
+                badOutside.toPath(),
+            )
+            val badDestWarnings = prepareScratchToolchainOverlay(badDestRootfs, badDestLayout)
+            assertTrue(
+                "expected existing destination warning: $badDestWarnings",
+                badDestWarnings.any {
+                    it.contains("uv (/root/.local/bin/uv)") && it.contains("existing destination")
+                },
+            )
+            assertEquals("OUTSIDE-UV", badOutside.readText())
+            assertFalse(
+                Files.exists(badDestLayout.usrLocalDir.resolve("bin/uv").toPath(), LinkOption.NOFOLLOW_LINKS),
+            )
         } finally {
             tmpRoot.deleteRecursively()
         }

@@ -138,8 +138,10 @@ internal data class ScratchDirLayout(
 
     /**
      * Validates every bind-source tree before each restricted launch, inside the caller's lock.
-     * Missing entries are created safely; any missing/symlink/wrong-type top-level tree is
-     * deleted without following links and rebuilt from scratch. Returns repaired top-level
+     * Missing/symlink/wrong-type top-level trees are deleted without following links and rebuilt
+     * from scratch. Type-valid trees with permission drift are first restored in place (parent
+     * before child) so contents such as guest `/tmp` artifacts survive `chmod 555/000`; only if
+     * in-place restoration fails is the tree deleted and rebuilt. Returns repaired top-level
      * names so the caller reseeds the static overlay (never silently falling back to rootfs).
      */
     fun ensurePreparedForLaunch(): List<String> {
@@ -150,12 +152,15 @@ internal data class ScratchDirLayout(
                 repairTopTreeNoFollow(top, rels)
                 repaired += top
             } else {
-                // Re-assert safe task-private permissions even when the tree type was valid. If
-                // mode restoration fails on a type-valid tree (e.g. chmod 000 on old JDK secure
-                // directory streams), rebuild the tree safely instead of silently continuing.
+                // Type is valid: try to restore missing owner access in place before rebuilding.
+                // applyTopModes walks TOP_LEVEL_DIR_SPECS order (parent before child), so it can
+                // restore a 000 directory and then its children without deleting any contents.
+                val ownerAccessMissing = !hasRequiredOwnerAccessForTop(rels)
                 val modesApplied = runCatching { applyTopModes(rels) }.isSuccess
                 if (!modesApplied) {
                     repairTopTreeNoFollow(top, rels)
+                    repaired += top
+                } else if (ownerAccessMissing) {
                     repaired += top
                 }
             }
@@ -352,11 +357,6 @@ internal data class ScratchDirLayout(
             val attrs = runCatching { WorkspaceSafeFiles.statEntryNoFollow(baseDir, rel) }.getOrNull()
                 ?: return false
             if (attrs.isSymbolicLink || !attrs.isDirectory) return false
-            // Deny dirs are intentionally mode 000; all other overlay dirs must keep at least
-            // the owner access required by their expected mode so chmod 000 triggers rebuild.
-            if (rel != "deny" && !hasRequiredOwnerAccess(rel, DIR_MODES[rel] ?: DEFAULT_DIR_MODE)) {
-                return false
-            }
         }
         if (top == "dev") {
             for (name in SCRATCH_SAFE_DEVICE_NAMES) {
@@ -364,6 +364,22 @@ internal data class ScratchDirLayout(
                     WorkspaceSafeFiles.statEntryNoFollow(baseDir, "dev/$name")
                 }.getOrNull() ?: return false
                 if (attrs.isSymbolicLink || !attrs.isRegularFile) return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Reports whether every writable tree directory still has the owner access required by its
+     * expected mode (deny dirs are intentionally 000 and skipped). A false result after in-place
+     * mode restoration marks the tree as repaired so the overlay is reseeded, matching the
+     * previous access-failure semantics without deleting contents.
+     */
+    private fun hasRequiredOwnerAccessForTop(rels: List<String>): Boolean {
+        for (rel in rels) {
+            if (rel == "deny") continue
+            if (!hasRequiredOwnerAccess(rel, DIR_MODES[rel] ?: DEFAULT_DIR_MODE)) {
+                return false
             }
         }
         return true
@@ -482,6 +498,7 @@ internal data class ScratchDirLayout(
             "etc-root" to listOf(
                 "etc-root",
                 "etc-root/etc",
+                "etc-root/etc/default",
                 "etc-root/etc/ssl",
                 "etc-root/etc/ssl/certs",
                 "etc-root/etc/apk",
@@ -514,6 +531,8 @@ internal data class ScratchDirLayout(
 
         private val DIR_MODES: Map<String, String> = mapOf(
             "home" to "rwx------",
+            "home/.local" to "rwx------",
+            "home/.local/bin" to "rwx------",
             "guest-tmp/.runtime" to "rwx------",
             "deny" to "---------",
             "proc" to "r-xr-xr-x",
@@ -732,6 +751,28 @@ internal class ScratchShellCloseGate {
 }
 
 /**
+ * Serializes scratch operations with a consistent lock order so preparation/export can never
+ * race a running guest command's destructive repair. All callers acquire [withCommand] before
+ * [withPrep]; cleanup only takes [withPrep] and never waits for [withCommand], so there is no
+ * lock-order cycle.
+ */
+internal class ScratchShellLocks {
+    private val prepLock = Any()
+    private val commandMutex = Mutex()
+
+    suspend fun <T> withCommand(block: suspend () -> T): T {
+        commandMutex.lock()
+        try {
+            return block()
+        } finally {
+            commandMutex.unlock()
+        }
+    }
+
+    fun <T> withPrep(block: () -> T): T = synchronized(prepLock) { block() }
+}
+
+/**
  * Task-only temporary scratch shell. It reuses the bound READY workspace's installed PRoot
  * rootfs/toolchain (so `bash`, `python3`, `node`, `git`, `rg`, `fd`, `jq`, `curl`, `ssh`,
  * `zip`, `uv`, etc. are available exactly like workspace_shell), while mounting task-private
@@ -757,21 +798,20 @@ internal class TaskScratchShell(
     private val layout = ScratchDirLayout.under(
         File(File(context.cacheDir, "task-shells"), Uuid.random().toString()),
     )
-    private val prepLock = Any()
+    /** Serializes scratch commands/export so one guest process cannot mutate bind sources during another launch. */
+    private val locks = ScratchShellLocks()
     private val closeGate = ScratchShellCloseGate()
-    /** Serializes scratch commands so one guest process cannot mutate bind sources during another launch. */
-    private val commandMutex = Mutex()
     private var overlayWarnings: List<String> = emptyList()
 
     private fun ensurePrepared() {
-        synchronized(prepLock) {
+        locks.withPrep {
             check(!closeGate.isClosed) { "Temporary shell closed" }
             layout.ensurePreparedForLaunch()
         }
     }
 
     private fun cleanupResources() {
-        synchronized(prepLock) {
+        locks.withPrep {
             overlayWarnings = emptyList()
             runCatching { layout.cleanup() }
         }
@@ -780,8 +820,10 @@ internal class TaskScratchShell(
     /**
      * Symlink-safe export of a file inside this task's isolated `/tmp` directory so
      * `task_register_artifact` can stage `/tmp/...` deliverables without the `workspace` pack.
+     * Serialized with command execution via [ScratchShellLocks.withCommand] so preparation
+     * cannot destructively repair/rebuild `/tmp` while a guest command is still running.
      */
-    fun exportGuestTmpFile(rootfsPath: String, outputStream: OutputStream) {
+    suspend fun exportGuestTmpFile(rootfsPath: String, outputStream: OutputStream) {
         val normalized = me.rerere.rikkahub.data.files.WorkspacePublicExport.normalizeRootfsPath(rootfsPath)
         require(normalized.startsWith("/tmp/")) {
             "Scratch shell artifact export only allows /tmp/... paths: $rootfsPath"
@@ -790,14 +832,16 @@ internal class TaskScratchShell(
         require(relPath.isNotEmpty()) { "Empty /tmp artifact path: $rootfsPath" }
         closeGate.beginOperation()
         try {
-            synchronized(prepLock) {
-                ensurePrepared()
-                WorkspaceSafeFiles.exportFileNoFollow(
-                    root = layout.guestTempDir,
-                    relPath = relPath,
-                    outputStream = outputStream,
-                    displayPath = rootfsPath,
-                )
+            locks.withCommand {
+                locks.withPrep {
+                    ensurePrepared()
+                    WorkspaceSafeFiles.exportFileNoFollow(
+                        root = layout.guestTempDir,
+                        relPath = relPath,
+                        outputStream = outputStream,
+                        displayPath = rootfsPath,
+                    )
+                }
             }
         } finally {
             if (closeGate.endOperation()) cleanupResources()
@@ -823,7 +867,7 @@ internal class TaskScratchShell(
         }
         try {
             runInterruptible(Dispatchers.IO) {
-                synchronized(prepLock) {
+                locks.withPrep {
                     check(!closeGate.isClosed) { "Temporary shell closed" }
                     val dnsServers = activeNetworkDnsServers(context)
                     if (dnsServers.isEmpty()) {
@@ -912,12 +956,9 @@ internal class TaskScratchShell(
                 ?: configuredDefaultMs
             closeGate.beginOperation()
             try {
-                commandMutex.lock()
-                try {
+                locks.withCommand {
                     check(authorized()) { "Temporary shell authorization changed" }
                     executeCommandLocked(command, timeoutMillis)
-                } finally {
-                    commandMutex.unlock()
                 }
             } finally {
                 if (closeGate.endOperation()) cleanupResources()

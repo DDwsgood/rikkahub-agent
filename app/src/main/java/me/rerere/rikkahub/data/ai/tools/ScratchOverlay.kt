@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai.tools
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
@@ -79,7 +80,9 @@ shadow: files
 hosts: files dns
 """
 
-private enum class CopyOutcome { MISSING, COPIED, FAILED }
+private enum class CopyOutcome { MISSING, COPIED, ALREADY_PRESENT, FAILED }
+
+private enum class ExistingExecutableDestination { MISSING, VALID, INVALID }
 
 /**
  * Builds the task-private static overlay before the first scratch command:
@@ -135,13 +138,31 @@ internal fun prepareScratchStaticOverlay(
         ).isRegularFile
     }.getOrDefault(false)
     if (certBundlePresent) {
-        createScratchSymlink(
-            root = layout.etcRootDir,
-            relPath = "etc/ssl/cert.pem",
-            target = "certs/ca-certificates.crt",
-            warnings = warnings,
-            label = "etc/ssl/cert.pem",
-        )
+        // Mirror os-release handling: when the workspace rootfs supplies a regular allowlisted
+        // cert.pem (copied above), keep that regular file and skip symlink creation silently.
+        val sourceRegularCertPem = runCatching {
+            val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(
+                sourceRootfs,
+                "etc/ssl/cert.pem",
+                "etc/ssl/cert.pem",
+            )
+            attrs.isRegularFile && attrs.size() > 0L && attrs.size() <= 4L * 1024 * 1024
+        }.getOrDefault(false)
+        val existingCertPem = runCatching { entryAttrsNoFollow(layout.etcRootDir, "etc/ssl/cert.pem") }
+            .getOrNull()
+        val copiedRegularCertPem = sourceRegularCertPem &&
+            existingCertPem != null &&
+            !existingCertPem.isSymbolicLink &&
+            existingCertPem.isRegularFile
+        if (!copiedRegularCertPem) {
+            createScratchSymlink(
+                root = layout.etcRootDir,
+                relPath = "etc/ssl/cert.pem",
+                target = "certs/ca-certificates.crt",
+                warnings = warnings,
+                label = "etc/ssl/cert.pem",
+            )
+        }
     }
     // Synthesize official Alpine repositories from the release version instead of copying
     // user-controlled /etc/apk/repositories (which may contain private mirror credentials).
@@ -247,7 +268,7 @@ internal fun prepareScratchToolchainOverlay(
             warnings = warnings,
             label = "uv (/usr/local/bin/uv)",
         )
-        if (localUv != CopyOutcome.COPIED) {
+        if (localUv != CopyOutcome.COPIED && localUv != CopyOutcome.ALREADY_PRESENT) {
             val homeUv = copyExecutableFileNoFollow(
                 sourceRootfs = sourceRootfs,
                 sourceRel = "root/.local/bin/uv",
@@ -257,7 +278,7 @@ internal fun prepareScratchToolchainOverlay(
                 warnings = warnings,
                 label = "uv (/root/.local/bin/uv)",
             )
-            if (homeUv == CopyOutcome.COPIED) {
+            if (homeUv == CopyOutcome.COPIED || homeUv == CopyOutcome.ALREADY_PRESENT) {
                 val linked = createScratchSymlink(
                     root = layout.usrLocalDir,
                     relPath = "bin/uv",
@@ -342,6 +363,7 @@ internal fun prepareScratchOverlayForCommand(
 
 /** True only when the generated profile marker and all task-private overlay content markers match. */
 internal fun scratchOverlayMarkersValid(layout: ScratchDirLayout): Boolean {
+    if (!hasOwnerReadAccessNoFollow(layout.etcRootDir, "etc/profile")) return false
     val profile = readScratchSmallFileNoFollow(layout.etcRootDir, "etc/profile", 64L * 1024) ?: return false
     if (profile.lineSequence().none { it.trim() == SCRATCH_ETC_PROFILE_MARKER_LINE }) return false
     return markerMatches(layout.etcDir, SCRATCH_ETC_OVERLAY_MARKER) &&
@@ -352,8 +374,44 @@ internal fun scratchOverlayMarkersValid(layout: ScratchDirLayout): Boolean {
 }
 
 private fun markerMatches(root: File, expected: String): Boolean {
+    if (!hasOwnerReadAccessNoFollow(root, SCRATCH_OVERLAY_MARKER_FILE)) return false
     val content = readScratchSmallFileNoFollow(root, SCRATCH_OVERLAY_MARKER_FILE, 4096) ?: return false
     return content.trim() == expected
+}
+
+/**
+ * Generated marker/profile files must keep owner read permission to be considered valid, so a
+ * guest `chmod 000` is detected even when tests/processes with elevated host privileges could
+ * still open the file.
+ */
+private fun hasOwnerReadAccessNoFollow(root: File, relPath: String): Boolean {
+    val segments = try {
+        WorkspaceSafeFiles.parseRelativeSegments(relPath)
+    } catch (_: Throwable) {
+        return false
+    }
+    if (segments.isEmpty()) return false
+    val parentSegments = segments.dropLast(1)
+    val leaf = segments.last()
+    return try {
+        WorkspaceSafeFiles.withPinnedDir(root, parentSegments, createMissing = false) { sds, dirPath ->
+            val leafName = dirPath.fileSystem.getPath(leaf)
+            val attrs = sds.getFileAttributeView(
+                leafName,
+                BasicFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            ).readAttributes()
+            if (attrs.isSymbolicLink || !attrs.isRegularFile) return@withPinnedDir false
+            val permissions = sds.getFileAttributeView(
+                leafName,
+                PosixFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            ).readAttributes().permissions()
+            PosixFilePermission.OWNER_READ in permissions
+        }
+    } catch (_: Throwable) {
+        false
+    }
 }
 
 private fun readScratchSmallFileNoFollow(root: File, relPath: String, maxBytes: Long): String? {
@@ -379,11 +437,12 @@ private fun readScratchSmallFileNoFollow(root: File, relPath: String, maxBytes: 
 }
 
 private fun writeScratchOverlayMarker(rootDir: File, marker: String, displayPath: String) {
-    WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+    // Generated overlay markers are replaceable: heal chmod 000/symlink/directory tampering via
+    // pinned FD-relative unlink+CREATE_NEW without following any symlink.
+    WorkspaceSafeFiles.replaceFileNoFollowWithMeta(
         root = rootDir,
         relPath = SCRATCH_OVERLAY_MARKER_FILE,
         bytes = (marker + "\n").toByteArray(Charsets.UTF_8),
-        overwrite = true,
         displayPath = displayPath,
         permissions = PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE),
     )
@@ -392,23 +451,25 @@ private fun writeScratchOverlayMarker(rootDir: File, marker: String, displayPath
 private fun readSafeAlpineArch(sourceRootfs: File): String? = runCatching {
     val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
     if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > 64L) return@runCatching null
-    val content = WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
-        .use { input ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(64)
-            var total = 0
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                total += n
-                if (total > 64) return@runCatching null
-                out.write(buf, 0, n)
-            }
-            if (total <= 0) return@runCatching null
-            String(out.toByteArray(), Charsets.UTF_8).trim()
-        }
-    content.takeIf { SCRATCH_APK_ARCH.matches(it) }
+    WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
+        .use { input -> readScratchAlpineArchFromStream(input) }
 }.getOrNull()
+
+internal fun readScratchAlpineArchFromStream(input: InputStream, maxBytes: Int = 64): String? {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(64)
+    var total = 0
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        if (n == 0) continue
+        total += n
+        if (total > maxBytes) return null
+        out.write(buf, 0, n)
+    }
+    if (total <= 0) return null
+    return String(out.toByteArray(), Charsets.UTF_8).trim().takeIf { SCRATCH_APK_ARCH.matches(it) }
+}
 
 private fun copySafeAlpinePublicKeys(
     sourceRootfs: File,
@@ -469,11 +530,12 @@ private fun copySafeAlpinePublicKeys(
 }
 
 private fun writeScratchEtcText(layout: ScratchDirLayout, relPath: String, content: String) {
-    WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+    // Generated /etc files (profile/passwd/group/nsswitch/apk metadata) must self-heal from
+    // chmod 000, symlink, or directory tampering; ancestors remain pinned NOFOLLOW.
+    WorkspaceSafeFiles.replaceFileNoFollowWithMeta(
         root = layout.etcRootDir,
         relPath = "etc/$relPath",
         bytes = content.toByteArray(Charsets.UTF_8),
-        overwrite = true,
         displayPath = "/etc/$relPath",
         permissions = PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE),
     )
@@ -537,8 +599,14 @@ private fun copyExecutableFileNoFollow(
         return CopyOutcome.FAILED
     }
     return runCatching {
-        if (entryExistsNoFollow(destRoot, destRel)) {
-            return@runCatching CopyOutcome.FAILED
+        when (existingExecutableDestinationState(destRoot, destRel)) {
+            ExistingExecutableDestination.VALID -> return@runCatching CopyOutcome.ALREADY_PRESENT
+            ExistingExecutableDestination.INVALID -> {
+                warnings += "$label rejected: existing destination is not a regular executable " +
+                    "with expected permissions"
+                return@runCatching CopyOutcome.FAILED
+            }
+            ExistingExecutableDestination.MISSING -> Unit
         }
         WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, sourceRel, sourceRel).use { input ->
             WorkspaceSafeFiles.importStreamNoFollowWithMeta(
@@ -553,6 +621,49 @@ private fun copyExecutableFileNoFollow(
     }.getOrElse { error ->
         warnings += "$label copy failed: ${error.message}"
         CopyOutcome.FAILED
+    }
+}
+
+private fun existingExecutableDestinationState(
+    root: File,
+    relPath: String,
+): ExistingExecutableDestination {
+    val segments = try {
+        WorkspaceSafeFiles.parseRelativeSegments(relPath)
+    } catch (_: Throwable) {
+        return ExistingExecutableDestination.INVALID
+    }
+    if (segments.isEmpty()) return ExistingExecutableDestination.INVALID
+    val parentSegments = segments.dropLast(1)
+    val leaf = segments.last()
+    return try {
+        WorkspaceSafeFiles.withPinnedDir(root, parentSegments, createMissing = false) { sds, dirPath ->
+            val leafName = dirPath.fileSystem.getPath(leaf)
+            val attrs = try {
+                sds.getFileAttributeView(
+                    leafName,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+            } catch (_: NoSuchFileException) {
+                return@withPinnedDir ExistingExecutableDestination.MISSING
+            }
+            if (attrs.isSymbolicLink || !attrs.isRegularFile || attrs.size() <= 0L) {
+                return@withPinnedDir ExistingExecutableDestination.INVALID
+            }
+            val permissions = sds.getFileAttributeView(
+                leafName,
+                PosixFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            ).readAttributes().permissions()
+            if (permissions == PosixFilePermissions.fromString(SCRATCH_EXECUTABLE_MODE)) {
+                ExistingExecutableDestination.VALID
+            } else {
+                ExistingExecutableDestination.INVALID
+            }
+        }
+    } catch (_: NoSuchFileException) {
+        ExistingExecutableDestination.MISSING
     }
 }
 

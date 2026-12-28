@@ -16,7 +16,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 
 class GuardedImageNetworkTest {
@@ -64,7 +63,7 @@ class GuardedImageNetworkTest {
     private fun assertRedirectRejected(from: okhttp3.HttpUrl, location: String, expectedMessage: String) {
         val error = try {
             GuardedImageNetwork.redirectTarget(from, location)
-            fail("expected redirect rejection for $location")
+            throw AssertionError("expected redirect rejection for $location")
         } catch (e: IOException) {
             e
         }
@@ -206,7 +205,7 @@ class GuardedImageNetworkTest {
     ) {
         val error = try {
             GuardedImageNetwork.downloadToFile(url, target, maxBytes = maxBytes, client = client)
-            fail("expected download rejection for ${target.name}")
+            throw AssertionError("expected download rejection for ${target.name}")
         } catch (e: IOException) {
             e
         }

@@ -1445,7 +1445,7 @@ class EncryptedCredentialStoreTest {
     ): CredentialWriteException {
         try {
             block()
-            fail("expected CredentialWriteException")
+            throw AssertionError("expected CredentialWriteException")
         } catch (e: CredentialWriteException) {
             assertEquals(expectedMessage, e.message)
             return e

@@ -203,7 +203,7 @@ class SearchEgressGuardTest {
         )) {
             val error = try {
                 client.newCall(Request.Builder().url(url).build()).execute()
-                fail("expected literal private block for $url")
+                throw AssertionError("expected literal private block for $url")
             } catch (e: UnknownHostException) {
                 e
             }
@@ -250,7 +250,7 @@ class SearchEgressGuardTest {
                 .withEgressGuard()
             val error = try {
                 client.newCall(Request.Builder().url("http://example.test/start").build()).execute()
-                fail("expected redirect to private literal to be blocked")
+                throw AssertionError("expected redirect to private literal to be blocked")
             } catch (e: IOException) {
                 e
             }

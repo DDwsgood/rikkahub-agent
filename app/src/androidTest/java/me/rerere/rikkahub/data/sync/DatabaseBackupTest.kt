@@ -11,7 +11,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -86,7 +85,7 @@ class DatabaseBackupTest {
         File(file.path + "-wal").writeText("dummy wal")
         val failure = try {
             DatabaseBackup.normalize(context, file)
-            fail("Corrupt backup must not be published")
+            throw AssertionError("Corrupt backup must not be published")
         } catch (e: SQLiteException) {
             e
         }
@@ -132,7 +131,7 @@ class DatabaseBackupTest {
 
         val failure = try {
             DatabaseBackup.normalize(context, file)
-            fail("Mixed FTS + index corruption backup must be rejected")
+            throw AssertionError("Mixed FTS + index corruption backup must be rejected")
         } catch (e: IllegalStateException) {
             e
         }

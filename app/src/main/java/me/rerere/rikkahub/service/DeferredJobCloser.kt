@@ -20,8 +20,8 @@ import kotlinx.coroutines.withContext
  */
 internal class DeferredJobCloser<T>(
     private val scope: CoroutineScope,
-    private val close: suspend (T) -> Unit,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val close: suspend (T) -> Unit,
 ) {
     /**
      * @return true if [target] was closed before returning, false if cleanup was scheduled

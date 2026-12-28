@@ -9,7 +9,6 @@ import me.rerere.rikkahub.AppStartupGate
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -76,7 +75,7 @@ class SQLiteConfigurationCorruptionTest {
             )
         val failure = try {
             helper.writableDatabase
-            fail("corrupt database open must fail closed instead of succeeding")
+            throw AssertionError("corrupt database open must fail closed instead of succeeding")
         } catch (e: SQLiteException) {
             e
         } finally {

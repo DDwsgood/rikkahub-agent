@@ -26,7 +26,7 @@ class DeferredJobCloserTest {
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         try {
             val closed = mutableListOf<String>()
-            val closer = DeferredJobCloser<String>(scope, { closed += it }, dispatcher)
+            val closer = DeferredJobCloser<String>(scope = scope, dispatcher = dispatcher) { closed += it }
             val didCloseNow = closer.closeNowOrAfter("shell", emptyList())
             assertTrue(didCloseNow)
             assertEquals(listOf("shell"), closed)
@@ -44,7 +44,7 @@ class DeferredJobCloserTest {
             val job = scope.launch { gate.await() }
             runCurrent()
             val closed = mutableListOf<String>()
-            val closer = DeferredJobCloser<String>(scope, { closed += it }, dispatcher)
+            val closer = DeferredJobCloser<String>(scope = scope, dispatcher = dispatcher) { closed += it }
 
             val didCloseNow = closer.closeNowOrAfter("shell", listOf(job))
             assertFalse(didCloseNow)
@@ -74,13 +74,27 @@ class DeferredJobCloserTest {
             assertFalse("cancelled job still suspended in NonCancellable must be treated as live", job.isCompleted)
 
             val closed = mutableListOf<String>()
-            val closer = DeferredJobCloser<String>(scope, { closed += it }, dispatcher)
+            val closer = DeferredJobCloser<String>(scope = scope, dispatcher = dispatcher) { closed += it }
             assertFalse(closer.closeNowOrAfter("shell", listOf(job)))
             runCurrent()
             assertTrue("resource must not be closed just because job.isActive became false", closed.isEmpty())
 
             gate.complete(Unit)
             advanceUntilIdle()
+            assertEquals(listOf("shell"), closed)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `single trailing lambda binds to close with default dispatcher`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val closed = mutableListOf<String>()
+            val closer = DeferredJobCloser<String>(scope) { closed += it }
+            assertTrue(closer.closeNowOrAfter("shell", emptyList()))
             assertEquals(listOf("shell"), closed)
         } finally {
             scope.cancel()
@@ -96,7 +110,7 @@ class DeferredJobCloserTest {
             runCurrent()
             assertTrue(job.isCompleted)
             val closed = mutableListOf<String>()
-            val closer = DeferredJobCloser<String>(scope, { closed += it }, dispatcher)
+            val closer = DeferredJobCloser<String>(scope = scope, dispatcher = dispatcher) { closed += it }
             assertTrue(closer.closeNowOrAfter("shell", listOf(job)))
             assertEquals(listOf("shell"), closed)
         } finally {

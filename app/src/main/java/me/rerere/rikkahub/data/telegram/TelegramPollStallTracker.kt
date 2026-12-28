@@ -14,9 +14,11 @@ import java.util.concurrent.atomic.AtomicLong
  * One instance per [me.rerere.rikkahub.service.TelegramBotService] lifecycle. Thread-safe:
  * the poll loop and the checker run on different coroutines.
  */
-class TelegramPollStallTracker {
+class TelegramPollStallTracker(
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+) {
 
-    private val lastUpdateAtMs = AtomicLong(System.currentTimeMillis())
+    private val lastUpdateAtMs = AtomicLong(nowMillis())
 
     /**
      * Number of times the stall checker has recycled the poll loop. Telemetry only — read
@@ -29,11 +31,11 @@ class TelegramPollStallTracker {
 
     /** Called on every successful `getUpdates` round-trip — success or empty result. */
     fun markUpdate() {
-        lastUpdateAtMs.set(System.currentTimeMillis())
+        lastUpdateAtMs.set(nowMillis())
     }
 
     /** Milliseconds since the last successful `getUpdates`. */
-    fun millisSinceLastUpdate(): Long = System.currentTimeMillis() - lastUpdateAtMs.get()
+    fun millisSinceLastUpdate(): Long = nowMillis() - lastUpdateAtMs.get()
 
     /**
      * True when the poll loop has been silent longer than [thresholdMs].

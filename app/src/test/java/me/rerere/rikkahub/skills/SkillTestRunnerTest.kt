@@ -1,8 +1,14 @@
 package me.rerere.rikkahub.skills
 
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.files.readSkillBodyInRoot
@@ -36,11 +42,12 @@ class SkillTestRunnerTest {
         private val harvestImages: List<String> = emptyList(),
         private val throwOnSend: Throwable? = null,
         private val throwOnCurrentAssistantId: Throwable? = null,
-        private val sleepBeforeFinishMs: Long = 0,
+        private val blockUntilTimeout: Boolean = false,
     ) : SkillTestRunner.Driver {
         var sentParts: List<UIMessagePart>? = null
         var startCalled = false
         var cleanupCalled = false
+        var awaitCancelled = false
 
         override suspend fun currentAssistantId(): Uuid {
             throwOnCurrentAssistantId?.let { throw it }
@@ -57,14 +64,17 @@ class SkillTestRunnerTest {
         }
 
         override suspend fun awaitGenerationDone(conversationId: Uuid, timeoutMs: Long): Boolean {
-            if (sleepBeforeFinishMs > 0) {
-                // Honour the caller's timeoutMs — same contract as the production driver
-                // (which wraps the wait in withTimeoutOrNull). If sleepBeforeFinishMs is
-                // longer than the timeout, return false (timed out); otherwise sleep
-                // through and return finishImmediately.
-                val effective = minOf(sleepBeforeFinishMs, timeoutMs)
-                delay(effective)
-                if (sleepBeforeFinishMs > timeoutMs) return false
+            if (blockUntilTimeout) {
+                // Mirror the production driver: block until timeoutMs expires, then report
+                // timeout so the runner must surface tester_timeout and still clean up.
+                val completed: Unit? = withTimeoutOrNull(timeoutMs) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        awaitCancelled = true
+                    }
+                }
+                return completed != null
             }
             return finishImmediately
         }
@@ -98,10 +108,8 @@ class SkillTestRunnerTest {
 
     // 2) Timeout path
     @Test
-    fun `timeout emits Running then Error tester_timeout`() = runBlocking {
-        // 100ms timeout; driver sleeps 250ms then would return true. Runner should give
-        // up at 100ms and surface tester_timeout.
-        val driver = FakeDriver(finishImmediately = true, sleepBeforeFinishMs = 250)
+    fun `timeout emits Running then Error tester_timeout`() = runTest {
+        val driver = FakeDriver(blockUntilTimeout = true)
         val runner = SkillTestRunner(
             driver = driver,
             skillBodyReader = reader,
@@ -112,7 +120,46 @@ class SkillTestRunnerTest {
         assertTrue(states[0] is SkillTestRunner.TestRunState.Running)
         val err = states[1] as SkillTestRunner.TestRunState.Error
         assertEquals("tester_timeout", err.error)
+        assertTrue("generation wait should be cancelled at the timeout", driver.awaitCancelled)
         assertTrue("cleanup should still run on timeout", driver.cleanupCalled)
+        assertEquals(100L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun `caller cancellation while awaiting generation propagates and cleans up`() = runTest {
+        val started = CompletableDeferred<Unit>()
+        var cleanupCalled = false
+        val driver = object : SkillTestRunner.Driver {
+            override suspend fun currentAssistantId(): Uuid = Uuid.random()
+            override suspend fun startConversation(conv: Conversation) = Unit
+            override fun send(conv: Conversation, parts: List<UIMessagePart>) = Unit
+            override suspend fun awaitGenerationDone(conversationId: Uuid, timeoutMs: Long): Boolean {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+            override suspend fun harvest(conversationId: Uuid) =
+                SkillTestRunner.HarvestResult("", emptyList())
+            override suspend fun cleanup(conv: Conversation) {
+                cleanupCalled = true
+            }
+        }
+        val runner = SkillTestRunner(driver = driver, skillBodyReader = reader)
+        val states = mutableListOf<SkillTestRunner.TestRunState>()
+        var cancelled = false
+        val job = launch {
+            try {
+                runner.runOnce("happy-skill", "do something").collect { states += it }
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
+            }
+        }
+        started.await()
+        job.cancelAndJoin()
+
+        assertTrue("cancellation must propagate", cancelled)
+        assertTrue("cleanup must still run on cancellation", cleanupCalled)
+        assertEquals(listOf(SkillTestRunner.TestRunState.Running(0L)), states)
     }
 
     // 3) Driver-throws path — error envelope forwarded to caller.

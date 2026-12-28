@@ -35,6 +35,7 @@ class TelegramPollStallChecker(
     private val onEscalate: () -> Unit,
     private val checkIntervalMs: Long = CHECK_INTERVAL_MS,
     private val stallThresholdMs: Long = TelegramPollStallTracker.DEFAULT_STALL_THRESHOLD_MS,
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
 ) {
 
     /** What the checker should do on a given tick. */
@@ -66,11 +67,11 @@ class TelegramPollStallChecker(
      */
     suspend fun monitor() {
         logSafe { Log.i(TAG, "monitor: starting (interval=${checkIntervalMs}ms threshold=${stallThresholdMs}ms)") }
-        var windowStartMs = System.currentTimeMillis()
+        var windowStartMs = nowMillis()
         var restartsInWindow = 0
         while (coroutineContext.isActive) {
             delay(checkIntervalMs)
-            val nowMs = System.currentTimeMillis()
+            val nowMs = nowMillis()
             // Slide the flap window forward; reset the in-window counter when it expires.
             if (nowMs - windowStartMs > TelegramPollStallTracker.FLAP_WINDOW_MS) {
                 windowStartMs = nowMs

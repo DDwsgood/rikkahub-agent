@@ -1,10 +1,15 @@
 package me.rerere.search
 
+import java.io.IOException
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
-import me.rerere.search.extract.ExtractMode
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -89,26 +94,72 @@ class DuckDuckGoSearchServiceTest {
     }
 
     @Test
-    fun `search transport is cancelled promptly while reading a stalled response`() {
-        runBlocking {
+    fun `search transport cancellation closes the stalled response connection`() = runBlocking {
         val server = ServerSocket(0)
-        thread(isDaemon = true) {
-            runCatching {
-                server.accept().use {
-                    Thread.sleep(5_000)
+        val requestReceived = CountDownLatch(1)
+        val partialBodySent = CountDownLatch(1)
+        val clientClosedConnection = CountDownLatch(1)
+        val serverThread = thread(isDaemon = true, name = "ddg-stalled-server") {
+            try {
+                server.accept().use { socket ->
+                    socket.soTimeout = 10_000
+                    val input = socket.getInputStream()
+                    val reader = input.bufferedReader(Charsets.ISO_8859_1)
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    requestReceived.countDown()
+                    val out = socket.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/html\r\n" +
+                            "Content-Length: 100000\r\n\r\n").toByteArray(),
+                    )
+                    out.write("<html><body>".toByteArray())
+                    out.flush()
+                    partialBodySent.countDown()
+                    try {
+                        while (reader.read() != -1) {
+                            // Wait for the client to cancel and close the stalled socket.
+                        }
+                    } catch (_: IOException) {
+                        // Socket reset is expected when OkHttp cancels the call.
+                    } finally {
+                        clientClosedConnection.countDown()
+                    }
                 }
+            } catch (_: IOException) {
+                // Server socket closed during teardown.
             }
         }
-        val client = OkHttpClient.Builder().readTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
+        val client = OkHttpClient.Builder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
         val url = "http://127.0.0.1:${server.localPort}/stall"
-        val started = System.nanoTime()
-        val outcome = withTimeoutOrNull(250) {
-            executeDuckDuckGoSearch(client, url, "en-US,en", 10)
-        }
-        val elapsedMs = (System.nanoTime() - started) / 1_000_000
-        assertEquals(null, outcome)
-        assertTrue("cancellation took ${elapsedMs}ms", elapsedMs < 2_000)
-        runCatching { server.close() }
+        val caught = AtomicReference<Throwable?>(null)
+        try {
+            val job = launch {
+                try {
+                    executeDuckDuckGoSearch(client, url, "en-US,en", 10)
+                } catch (e: CancellationException) {
+                    caught.set(e)
+                    throw e
+                }
+            }
+            assertTrue("server must receive the search request", requestReceived.await(5, TimeUnit.SECONDS))
+            assertTrue("stalled response must start before cancellation", partialBodySent.await(5, TimeUnit.SECONDS))
+            job.cancel()
+            withTimeout(5_000) { job.join() }
+
+            assertTrue("cancellation must propagate", caught.get() is CancellationException)
+            assertTrue(
+                "cancellation must close the stalled upstream connection",
+                clientClosedConnection.await(5, TimeUnit.SECONDS),
+            )
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1_000)
         }
     }
 }

@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +21,7 @@ import kotlinx.coroutines.withContext
 internal class DeferredJobCloser<T>(
     private val scope: CoroutineScope,
     private val close: suspend (T) -> Unit,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     /**
      * @return true if [target] was closed before returning, false if cleanup was scheduled
@@ -33,7 +35,7 @@ internal class DeferredJobCloser<T>(
             withContext(NonCancellable) { close(target) }
             return true
         }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(dispatcher) {
             for (job in active) {
                 withContext(NonCancellable) {
                     try {

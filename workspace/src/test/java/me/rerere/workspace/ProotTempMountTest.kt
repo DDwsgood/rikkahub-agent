@@ -37,26 +37,37 @@ class ProotTempMountTest {
 
     private fun proot() = File(tempFolder.root, "native-lib/libproot_exec.so")
 
-    private fun restrictedContext(
+    private data class RestrictedShellFixture(
+        val context: WorkspaceShellContext,
+        val procDir: File,
+        val sysDir: File,
+        val devDir: File,
+    )
+
+    private fun restrictedFixture(
         context: WorkspaceShellContext,
         extraMounts: List<WorkspaceBindMount> = emptyList(),
-    ): WorkspaceShellContext {
+    ): RestrictedShellFixture {
         if (context.guestTempDirOverride == null) {
             File(context.tempDir, WorkspaceTempDirs.GUEST_DIR).mkdirs()
         }
         val procDir = tempFolder.newFolder("shadow-proc-${System.nanoTime()}")
         val sysDir = tempFolder.newFolder("shadow-sys-${System.nanoTime()}")
         val devDir = tempFolder.newFolder("shadow-dev-${System.nanoTime()}")
+        // Mirror production ScratchDirLayout: allowed host device nodes are the only host
+        // sources permitted in restricted mode; all other sources are task-private dirs.
         val deviceMounts = listOf("null", "zero", "random", "urandom").map { name ->
+            val source = File("/dev", name)
+            check(source.exists()) { "Test host must provide ${source.absolutePath}" }
             WorkspaceBindMount(
-                source = tempFolder.newFile("shadow-dev-$name-${System.nanoTime()}"),
+                source = source,
                 target = "/dev/$name",
                 noDerefGuestTarget = true,
                 required = true,
                 sourceMustBeDirectory = false,
             )
         }
-        return context.copy(
+        val restricted = context.copy(
             mountWorkspace = false,
             bindMounts = listOf(
                 WorkspaceBindMount(procDir, "/proc", noDerefGuestTarget = true, required = true),
@@ -64,7 +75,18 @@ class ProotTempMountTest {
                 WorkspaceBindMount(devDir, "/dev", noDerefGuestTarget = true, required = true),
             ) + deviceMounts + extraMounts,
         )
+        return RestrictedShellFixture(
+            context = restricted,
+            procDir = procDir,
+            sysDir = sysDir,
+            devDir = devDir,
+        )
     }
+
+    private fun restrictedContext(
+        context: WorkspaceShellContext,
+        extraMounts: List<WorkspaceBindMount> = emptyList(),
+    ): WorkspaceShellContext = restrictedFixture(context, extraMounts).context
 
     private fun bindSpecs(command: List<String>): List<String> =
         command.windowed(2).filter { it[0] == "-b" }.map { it[1] }
@@ -211,7 +233,7 @@ class ProotTempMountTest {
         val context = newContext()
         val taskTmp = tempFolder.newFolder("task-guest-tmp-nd")
         val denyDir = tempFolder.newFolder("task-deny-nd")
-        val restricted = restrictedContext(
+        val fixture = restrictedFixture(
             context.copy(guestTempDirOverride = taskTmp),
             extraMounts = listOf(
                 WorkspaceBindMount(
@@ -221,11 +243,43 @@ class ProotTempMountTest {
                 ),
             ),
         )
-        val command = runner().buildCommand(restricted, proot())
+        val command = runner().buildCommand(fixture.context, proot())
+        val specs = bindSpecs(command)
         assertTrue(command.contains("${taskTmp.absolutePath}:/tmp!"))
         assertTrue(command.contains("${denyDir.absolutePath}:/workspace!"))
-        assertTrue(command.contains(":/dev/null!"))
-        assertTrue(command.contains(":/proc!"))
+        assertTrue(
+            "expected task-private /proc shadow bind in $specs",
+            specs.contains("${fixture.procDir.absolutePath}:/proc!"),
+        )
+        assertTrue(
+            "expected task-private /sys shadow bind in $specs",
+            specs.contains("${fixture.sysDir.absolutePath}:/sys!"),
+        )
+        assertTrue(
+            "expected task-private /dev shadow bind in $specs",
+            specs.contains("${fixture.devDir.absolutePath}:/dev!"),
+        )
+        for (name in listOf("null", "zero", "random", "urandom")) {
+            assertTrue(
+                "expected allowed safe device file-bind /dev/$name in $specs",
+                specs.contains("/dev/$name:/dev/$name!"),
+            )
+        }
+        assertTrue(
+            "restricted shell must not bind host /proc,/sys,/dev dirs: $specs",
+            specs.none {
+                it == "/proc" || it.startsWith("/proc:") ||
+                    it == "/sys" || it.startsWith("/sys:") ||
+                    it == "/dev" || it == "/dev:/dev!" || it.startsWith("/dev:/")
+            },
+        )
+        assertTrue(
+            "all restricted bind targets must be noDeref-suffixed with bang: $specs",
+            specs.all { spec ->
+                val target = spec.substringAfter(':', "")
+                target.isNotEmpty() && target.endsWith("!")
+            },
+        )
     }
 
     @Test

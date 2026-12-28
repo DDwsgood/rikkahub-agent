@@ -133,7 +133,7 @@ class ConversationWriteGuardTest {
         val streamingLive = dbSnapshot.copy(
             revision = 9L,
             title = "Live title",
-            nodes = listOf(imageNode(oldAttachment), imageNode(newAttachment)),
+            messageNodes = listOf(imageNode(oldAttachment), imageNode(newAttachment)),
             modeInjectionIds = setOf(Uuid.random()),
         )
 

@@ -110,16 +110,14 @@ class StreamUpdatesTest {
         val applied = mutableListOf<StreamChunk>()
         val batchSizes = mutableListOf<Int>()
         val snapshots = mutableListOf<String>()
-        flow {
-            chunks.asFlow().collectStreamBatchedUpdates(
-                mergeBatch = { batch ->
-                    batchSizes += batch.size
-                    applied += batch
-                    snapshots += applied.joinToString("") { (it as StreamChunk.TextDelta).text }
-                },
-                nowMs = { 0L },
-            ) {}
-        }.collect()
+        chunks.asFlow().collectStreamBatchedUpdates(
+            mergeBatch = { batch ->
+                batchSizes += batch.size
+                applied += batch
+                snapshots += applied.joinToString("") { (it as StreamChunk.TextDelta).text }
+            },
+            nowMs = { 0L },
+        ) {}
 
         assertEquals(chunks, applied)
         assertEquals(chunks.joinToString("") { it.text }, snapshots.last())

@@ -192,7 +192,7 @@ internal object RichContentParser {
             return if (cleaned.isEmpty()) emptyList() else listOf(RichBlock.Markdown(cleaned))
         }
 
-        val lines = cleaned.split("\n")
+        val lines = cleaned.split("\n").toMutableList()
         val blocks = mutableListOf<RichBlock>()
         val mdBuf = StringBuilder()
 
@@ -243,6 +243,12 @@ internal object RichContentParser {
         }
 
         var idx = 0
+        fun insertRemaining(remaining: String?) {
+            if (remaining.isNullOrBlank()) return
+            val text = remaining.trim()
+            if (text.isNotEmpty()) lines.add(idx, text)
+        }
+
         while (idx < lines.size) {
             val line = lines[idx]
             val trimmed = line.trim()
@@ -305,6 +311,11 @@ internal object RichContentParser {
                     val closePos = tail.indexOf(closingTag, ignoreCase = true)
                     val hasInlineClose = closePos >= 0
                     var extraIdx = idx + 1
+                    var remaining: String? = when {
+                        selfClosing -> tail
+                        hasInlineClose -> tail.substring(closePos + closingTag.length)
+                        else -> null
+                    }
                     if (!selfClosing && !hasInlineClose && (tag == "link-card" || tag == "video-card" || tag == "artifact")) {
                         // Consume optional closing tag on next line (skipping blank lines for paired <artifact>)
                         var probeIdx = extraIdx
@@ -313,8 +324,12 @@ internal object RichContentParser {
                                 probeIdx++
                             }
                         }
-                        if (probeIdx < lines.size && lines[probeIdx].trim().equals(closingTag, ignoreCase = true)) {
-                            extraIdx = probeIdx + 1
+                        if (probeIdx < lines.size) {
+                            val probeLine = lines[probeIdx].trim()
+                            if (probeLine.startsWith(closingTag, ignoreCase = true)) {
+                                remaining = probeLine.substring(closingTag.length)
+                                extraIdx = probeIdx + 1
+                            }
                         }
                     }
                     val block = when (tag) {
@@ -326,17 +341,8 @@ internal object RichContentParser {
                     if (block != null) {
                         flushMarkdown()
                         blocks.add(block)
-                        if (tag == "artifact") {
-                            val remainingTail = when {
-                                selfClosing -> tail
-                                hasInlineClose -> tail.substring(closePos + closingTag.length)
-                                else -> ""
-                            }
-                            if (remainingTail.isNotBlank()) {
-                                appendLineWithInlineArtifacts(remainingTail.trimStart())
-                            }
-                        }
                         idx = extraIdx
+                        insertRemaining(remaining)
                         continue
                     }
                 } else {
@@ -346,9 +352,11 @@ internal object RichContentParser {
                     val innerBuf = StringBuilder()
                     var closed = false
                     var nextIdx = idx + 1
+                    var remaining: String? = null
 
                     if (closePosInline >= 0) {
                         innerBuf.append(tail.substring(0, closePosInline))
+                        remaining = tail.substring(closePosInline + closeToken.length)
                         closed = true
                     } else {
                         if (tail.isNotEmpty()) innerBuf.append(tail).append('\n')
@@ -357,6 +365,7 @@ internal object RichContentParser {
                             val pos = cur.indexOf(closeToken, ignoreCase = true)
                             if (pos >= 0) {
                                 innerBuf.append(cur.substring(0, pos))
+                                remaining = cur.substring(pos + closeToken.length)
                                 closed = true
                                 nextIdx++
                                 break
@@ -383,6 +392,7 @@ internal object RichContentParser {
                         flushMarkdown()
                         blocks.add(parsedBlock)
                         idx = nextIdx
+                        insertRemaining(remaining)
                         continue
                     }
                 }

@@ -904,39 +904,49 @@
     for (let i = 0; i + 1 < nums.length; i += 2) out.push({ x: nums[i], y: nums[i + 1] });
     return out;
   }
-  function collectSvgGradients(nodes, ctx, scope, palette) {
-    const map = new Map();
-    function walk(list, sc) {
-      for (const n of list || []) {
-        if (n.t === 'Scoped') { walk(n.children, n.scope); continue; }
-        if (n.t !== 'Element') continue;
-        if (n.name === 'defs' || n.name === 'g') {
-          walk(n.children, sc);
-        } else if (n.name === 'linearGradient' || n.name === 'radialGradient') {
-          const idAttr = n.attrs.find((a) => a.name === 'id');
-          const id = idAttr ? ctx.surface.evalAttr(idAttr.value, sc) : null;
-          if (id == null || String(id).trim() === '') continue;
-          const x1 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name === 'x1') || {}).value, sc), 0);
-          const y1 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name === 'y1') || {}).value, sc), 0);
-          const x2 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name === 'x2') || {}).value, sc), 1);
-          const y2 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name === 'y2') || {}).value, sc), 0);
-          const stops = [];
-          for (const c of n.children || []) {
-            if (c.t !== 'Element' || c.name !== 'stop') continue;
-            const offAttr = c.attrs.find((a) => a.name === 'offset');
-            const off = clamp(parsePercentOrFloatAttr(ctx.surface.evalAttr(offAttr ? offAttr.value : null, sc), 0), 0, 1);
-            const colorAttr = c.attrs.find((a) => a.name.toLowerCase() === 'stop-color' || a.name === 'stopColor');
-            const colStr = colorAttr ? ctx.surface.evalAttr(colorAttr.value, sc) : null;
-            const opAttr = c.attrs.find((a) => a.name.toLowerCase() === 'stop-opacity' || a.name === 'stopOpacity');
-            const op = clamp(parseFloatAttr(ctx.surface.evalAttr(opAttr ? opAttr.value : null, sc), 1), 0, 1);
-            const color = resolveSvgColor(colStr == null ? null : String(colStr), palette) || palette.accent;
-            stops.push({ off, color: withAlpha(color, op) });
-          }
-          if (stops.length >= 2) map.set(String(id), { isRadial: n.name === 'radialGradient', x1, y1, x2, y2, stops });
-        }
+  function walkSvgElements(nodes, ctx, parentScope, visit) {
+    let scope = parentScope;
+    for (const n of nodes || []) {
+      if (n.t === 'ConstNode') {
+        if (scope === parentScope) scope = parentScope.child();
+        Expr.declarePattern(scope, n.pattern, ctx.surface.evalExpr(n.expr, scope));
+      } else if (n.t === 'Scoped') {
+        walkSvgElements(n.children, ctx, n.scope, visit);
+      } else if (n.t === 'Element') {
+        visit(n, scope);
+        walkSvgElements(n.children, ctx, scope, visit);
       }
     }
-    walk(nodes, scope);
+  }
+  function collectSvgGradients(nodes, ctx, scope, palette) {
+    const map = new Map();
+    walkSvgElements(nodes, ctx, scope, (n, sc) => {
+      if (n.name !== 'linearGradient' && n.name !== 'radialGradient') return;
+      const idAttr = n.attrs.find((a) => a.name.toLowerCase() === 'id');
+      const id = idAttr ? ctx.surface.evalAttr(idAttr.value, sc) : null;
+      if (id == null || String(id).trim() === '') return;
+      const idKey = String(id).trim();
+      const x1 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name.toLowerCase() === 'x1') || {}).value, sc), 0);
+      const y1 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name.toLowerCase() === 'y1') || {}).value, sc), 0);
+      const x2 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name.toLowerCase() === 'x2') || {}).value, sc), 1);
+      const y2 = parsePercentOrFloatAttr(ctx.surface.evalAttr((n.attrs.find((a) => a.name.toLowerCase() === 'y2') || {}).value, sc), 0);
+      const stops = [];
+      walkSvgElements(n.children, ctx, sc, (c, stScope) => {
+        if (c.name !== 'stop') return;
+        const offAttr = c.attrs.find((a) => a.name.toLowerCase() === 'offset');
+        const off = clamp(parsePercentOrFloatAttr(ctx.surface.evalAttr(offAttr ? offAttr.value : null, stScope), 0), 0, 1);
+        const colorAttr = c.attrs.find((a) => a.name.toLowerCase() === 'stop-color' || a.name === 'stopColor');
+        const colStr = colorAttr ? ctx.surface.evalAttr(colorAttr.value, stScope) : null;
+        const opAttr = c.attrs.find((a) => a.name.toLowerCase() === 'stop-opacity' || a.name === 'stopOpacity');
+        const op = clamp(parseFloatAttr(ctx.surface.evalAttr(opAttr ? opAttr.value : null, stScope), 1), 0, 1);
+        const color = resolveSvgColor(colStr == null ? null : String(colStr), palette) || palette.accent;
+        stops.push({ off, color: withAlpha(color, op) });
+      });
+      // Duplicate ids resolve to the first valid definition in document order.
+      if (stops.length >= 2 && !map.has(idKey)) {
+        map.set(idKey, { isRadial: n.name === 'radialGradient', x1, y1, x2, y2, stops });
+      }
+    });
     return map;
   }
   function svgStyleState() {
@@ -991,9 +1001,9 @@
   function resolveSvgFill(fillRaw, opacity, fillOpacity, palette, gradients, gradPrefix) {
     const raw = fillRaw == null ? '' : String(fillRaw).trim();
     if (raw === '' || raw.toLowerCase() === 'none' || raw.toLowerCase() === 'transparent') return null;
-    const m = /^url\(#([^)]+)\)$/.exec(raw);
+    const m = /^url\(\s*['"]?#([^)'"]+)['"]?\s*\)$/i.exec(raw);
     if (m) {
-      const gid = m[1];
+      const gid = m[1].trim();
       if (!gradients.has(gid)) return null;
       return { type: 'url', value: 'url(#' + gradPrefix + gid + ')' };
     }
@@ -1001,9 +1011,21 @@
     if (!col) return null;
     return { type: 'color', value: withAlpha(col, clamp(opacity * fillOpacity, 0, 1)) };
   }
-  function resolveSvgStroke(style, palette) {
+  function resolveSvgStroke(style, palette, gradients, gradPrefix) {
     const raw = style.stroke == null ? '' : String(style.stroke).trim();
     if (raw === '' || raw.toLowerCase() === 'none' || raw.toLowerCase() === 'transparent') return null;
+    const m = /^url\(\s*['"]?#([^)'"]+)['"]?\s*\)$/i.exec(raw);
+    if (m) {
+      const gid = m[1].trim();
+      if (!gradients.has(gid)) return null;
+      return {
+        color: 'url(#' + gradPrefix + gid + ')',
+        width: clamp(style.strokeWidth, 0.25, 32),
+        linecap: style.linecap,
+        linejoin: style.linejoin,
+        dashArray: style.dashArray,
+      };
+    }
     const base = resolveSvgColor(raw, palette);
     if (!base) return null;
     return {
@@ -4575,7 +4597,7 @@
           const x2 = parseFloatAttr(attrs.x2, 0);
           const y2 = parseFloatAttr(attrs.y2, 0);
           el = svgEl('line', { x1, y1, x2, y2 });
-          const stroke = resolveSvgStroke(style, palette);
+          const stroke = resolveSvgStroke(style, palette, gradients, gradPrefix);
           if (stroke) applySvgStroke(el, stroke);
         } else if (n.name === 'polyline' || n.name === 'polygon') {
           const pts = parsePointsAttr(attrs.points);
@@ -4665,7 +4687,7 @@
     } else {
       el.setAttribute('fill', 'none');
     }
-    const stroke = resolveSvgStroke(style, palette);
+    const stroke = resolveSvgStroke(style, palette, gradients, gradPrefix);
     if (stroke) applySvgStroke(el, stroke);
   }
   function applySvgStroke(el, stroke) {

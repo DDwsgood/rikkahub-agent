@@ -1448,6 +1448,10 @@
     }
 
     let idx = 0;
+    function insertRemaining(remaining) {
+      const text = remaining == null ? '' : String(remaining).trim();
+      if (text !== '') lines.splice(idx, 0, text);
+    }
     while (idx < lines.length) {
       const line = lines[idx];
       const trimmed = line.trim();
@@ -1501,13 +1505,18 @@
           const closePos = tail.toLowerCase().indexOf(closingTag);
           const hasInlineClose = closePos >= 0;
           let extraIdx = idx + 1;
+          let remaining = selfClosing ? tail : (hasInlineClose ? tail.substring(closePos + closingTag.length) : '');
           if (!selfClosing && !hasInlineClose && (tag === 'link-card' || tag === 'video-card' || tag === 'artifact')) {
             let probeIdx = extraIdx;
             if (tag === 'artifact') {
               while (probeIdx < lines.length && lines[probeIdx].trim() === '') probeIdx++;
             }
-            if (probeIdx < lines.length && lines[probeIdx].trim().toLowerCase() === closingTag) {
-              extraIdx = probeIdx + 1;
+            if (probeIdx < lines.length) {
+              const probeTrimmed = lines[probeIdx].trim();
+              if (probeTrimmed.toLowerCase().startsWith(closingTag)) {
+                remaining = probeTrimmed.substring(closingTag.length);
+                extraIdx = probeIdx + 1;
+              }
             }
           }
           let block = null;
@@ -1517,23 +1526,20 @@
           if (block != null) {
             flushMarkdown();
             blocks.push(block);
-            if (tag === 'artifact') {
-              let remainingTail = '';
-              if (selfClosing) remainingTail = tail;
-              else if (hasInlineClose) remainingTail = tail.substring(closePos + closingTag.length);
-              if (remainingTail.trim() !== '') appendLineWithInlineArtifacts(remainingTail.trimStart());
-            }
             idx = extraIdx;
+            insertRemaining(remaining);
             continue;
           }
         } else {
           const closeToken = '</' + tag + '>';
           const closePosInline = tail.toLowerCase().indexOf(closeToken);
           let innerBuf = '';
+          let remaining = '';
           let closed = false;
           let nextIdx = idx + 1;
           if (closePosInline >= 0) {
             innerBuf += tail.substring(0, closePosInline);
+            remaining = tail.substring(closePosInline + closeToken.length);
             closed = true;
           } else {
             if (tail !== '') innerBuf += tail + '\n';
@@ -1542,6 +1548,7 @@
               const pos = cur.toLowerCase().indexOf(closeToken);
               if (pos >= 0) {
                 innerBuf += cur.substring(0, pos);
+                remaining = cur.substring(pos + closeToken.length);
                 closed = true;
                 nextIdx++;
                 break;
@@ -1563,6 +1570,7 @@
             flushMarkdown();
             blocks.push(parsedBlock);
             idx = nextIdx;
+            insertRemaining(remaining);
             continue;
           }
         }

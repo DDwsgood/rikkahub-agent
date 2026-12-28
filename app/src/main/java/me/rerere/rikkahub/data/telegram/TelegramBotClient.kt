@@ -88,6 +88,18 @@ private fun safeProxyConfig(provider: () -> TelegramBotConfig): TelegramBotConfi
     runCatching { provider() }.getOrDefault(TelegramBotConfig())
 
 /**
+ * Structured outcome of an editMessageText attempt. The streaming path only needs to know
+ * whether an edit was applied, while final delivery must distinguish “already showing the
+ * exact text” (not modified — success, do NOT resend) from a soft refusal that needs a
+ * delete + chunked resend fallback.
+ */
+sealed interface TelegramEditOutcome {
+    data class Edited(val message: JsonObject) : TelegramEditOutcome
+    data object NotModified : TelegramEditOutcome
+    data object SoftFailed : TelegramEditOutcome
+}
+
+/**
  * Build the pair of OkHttp clients for [cfg]. Extracted as a top-level factory so tests can
  * substitute a fake factory and observe rebuilds / stale-client cleanup without networking.
  */
@@ -353,6 +365,43 @@ class TelegramBotClient internal constructor(
         call(shortClient, "deleteMyCommands", buildJsonObject {}).jsonPrimitive.boolean
 
     /**
+     * Edit a message and preserve the difference between success, “message is not modified”
+     * (the requested text is already displayed), and soft failures like message_too_long /
+     * rate-limit. Fatal API errors (403 blocked, 401 revoked, 5xx, network) still throw so
+     * callers can decide whether to fall back to sending a fresh message.
+     */
+    suspend fun editMessageTextOutcome(
+        chatId: Long,
+        messageId: Long,
+        text: String,
+        parseMode: String? = null,
+        replyMarkup: JsonObject? = null,
+    ): TelegramEditOutcome = try {
+        val message = call(shortClient, "editMessageText", buildJsonObject {
+            put("chat_id", chatId)
+            put("message_id", messageId)
+            put("text", text)
+            if (parseMode != null) put("parse_mode", parseMode)
+            if (replyMarkup != null) put("reply_markup", replyMarkup)
+        }).jsonObject
+        TelegramEditOutcome.Edited(message)
+    } catch (e: TelegramApiException) {
+        // Soft failures:
+        //   * "message is not modified" — the rendered text equals the previous chunk.
+        //   * "message_too_long" / "MESSAGE_TOO_LONG" — chunk overflow.
+        // Anything else (403 bot was blocked / kicked, 401 token revoked, 429 flood, 5xx)
+        // is re-thrown so the caller can fall back to delete + resend / plain text.
+        val desc = e.description.lowercase()
+        when {
+            e.errorCode == 400 && desc.contains("not modified") -> TelegramEditOutcome.NotModified
+            e.errorCode == 400 && (
+                desc.contains("message_too_long") || desc.contains("message is too long")
+            ) -> TelegramEditOutcome.SoftFailed
+            else -> throw e
+        }
+    }
+
+    /**
      * Edit the text of a previously sent bot message in place. Returns the message object on
      * success. Treats Telegram's "message is not modified" error as a benign no-op — that
      * happens during streaming when the latest chunk equals the previously rendered text.
@@ -365,30 +414,15 @@ class TelegramBotClient internal constructor(
         text: String,
         parseMode: String? = null,
         replyMarkup: JsonObject? = null,
-    ): JsonObject? = try {
-        call(shortClient, "editMessageText", buildJsonObject {
-            put("chat_id", chatId)
-            put("message_id", messageId)
-            put("text", text)
-            if (parseMode != null) put("parse_mode", parseMode)
-            if (replyMarkup != null) put("reply_markup", replyMarkup)
-        }).jsonObject
-    } catch (e: TelegramApiException) {
-        // Soft failures the streaming consumer should treat as "skip this edit":
-        //   * "message is not modified" — the rendered text equals the previous chunk;
-        //     happens constantly during streaming and is the whole reason this method
-        //     returns null instead of throwing.
-        //   * "message_too_long" / "MESSAGE_TOO_LONG" — chunk overflow; caller falls
-        //     back to deleting + re-sending as multiple shorter messages.
-        // Anything else (403 bot was blocked / kicked, 401 token revoked, 5xx upstream)
-        // is genuinely fatal: re-throw so the streaming pipeline tears down cleanly
-        // instead of silently looping on every chunk.
-        val desc = e.description.lowercase()
-        val soft = e.errorCode == 400 && (
-            desc.contains("not modified") || desc.contains("message_too_long") ||
-                desc.contains("message is too long")
-        )
-        if (soft) null else throw e
+    ): JsonObject? = when (val outcome = editMessageTextOutcome(
+        chatId = chatId,
+        messageId = messageId,
+        text = text,
+        parseMode = parseMode,
+        replyMarkup = replyMarkup,
+    )) {
+        is TelegramEditOutcome.Edited -> outcome.message
+        TelegramEditOutcome.NotModified, TelegramEditOutcome.SoftFailed -> null
     }
 
     suspend fun deleteMessage(chatId: Long, messageId: Long): Boolean = try {

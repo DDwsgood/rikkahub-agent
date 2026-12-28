@@ -79,6 +79,7 @@ import me.rerere.rikkahub.data.telegram.TelegramBotConfig
 import me.rerere.rikkahub.data.telegram.TelegramBotPreferences
 import me.rerere.rikkahub.data.telegram.TelegramCallbackQuery
 import me.rerere.rikkahub.data.telegram.TelegramChatType
+import me.rerere.rikkahub.data.telegram.TelegramEditOutcome
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
 import me.rerere.rikkahub.data.telegram.TelegramIncomingMessage
 import me.rerere.rikkahub.data.telegram.TelegramMyChatMember
@@ -413,6 +414,7 @@ class TelegramBotService : Service() {
         escalationBridgeJob = null
         forwardedEscalations.clear()
         EscalationPickRegistry.clear()
+        TelegramCallbackTokenRegistry.clear()
         scope.cancel()
         super.onDestroy()
     }
@@ -1664,7 +1666,9 @@ class TelegramBotService : Service() {
                             while (sliceWaitedMs < STREAM_EDIT_INTERVAL_MS) {
                                 delay(pollSliceMs)
                                 sliceWaitedMs += pollSliceMs
-                                val peek = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
+                                val peek = me.rerere.rikkahub.utils.runSuspendCatching {
+                                    renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
+                                }.getOrNull().orEmpty()
                                 val grew = peek.length - lastSent.length
                                 if (grew >= STREAM_EDIT_BURST_THRESHOLD_CHARS) {
                                     val sinceLast = System.currentTimeMillis() - lastEditAtMs
@@ -1672,7 +1676,9 @@ class TelegramBotService : Service() {
                                 }
                             }
                             if (!isActorStillAuthorizedForConversation(m, convId, epoch)) break
-                            val rendered = renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
+                            val rendered = me.rerere.rikkahub.utils.runSuspendCatching {
+                                renderAssistantStream(convId, finalizing = false, baselineMessageCount, anchorUserNodeId)
+                            }.getOrNull().orEmpty()
                             if (rendered.isBlank() || rendered == lastSent) continue
                             val cappedRaw = truncateForLiveEdit(rendered, MAX_CHARS)
                             val capped = TelegramHtmlRenderer.render(cappedRaw)
@@ -1851,7 +1857,12 @@ class TelegramBotService : Service() {
             return
         }
 
-        val rawFinalReply = renderAssistantStream(convId, finalizing = true, baselineMessageCount, anchorUserNodeId)
+        val rawFinalReply = me.rerere.rikkahub.utils.runSuspendCatching {
+            renderAssistantStream(convId, finalizing = true, baselineMessageCount, anchorUserNodeId)
+        }.getOrElse { err ->
+            android.util.Log.w(TAG, "handleIncoming: final render failed; using plain fallback", err)
+            renderAssistantStreamFallback(convId, baselineMessageCount, anchorUserNodeId)
+        }
         val preparedFinal = if (rawFinalReply.isNotBlank()) {
             prepareTelegramReplyWithArtifacts(
                 rawText = rawFinalReply,
@@ -1907,9 +1918,17 @@ class TelegramBotService : Service() {
                     }
                     val fallback = rawGenerationFailure?.let(::formatTelegramGenerationFailureMessage)
                         ?: "(model called tools but didn't reply — try saying \"continue\", switch model with /model, or reset with /new)"
-                    if (placeholderId != null) {
-                        try { client.editMessageText(m.chatId, placeholderId, fallback) } catch (_: Throwable) {}
+                    val fallbackEdited = if (placeholderId != null) {
+                        val outcome = try {
+                            client.editMessageTextOutcome(m.chatId, placeholderId, fallback)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        outcome is TelegramEditOutcome.Edited || outcome == TelegramEditOutcome.NotModified
                     } else {
+                        false
+                    }
+                    if (!fallbackEdited) {
                         try { client.sendMessage(m.chatId, fallback) } catch (_: Throwable) {}
                     }
                 } else if (placeholderId != null) {
@@ -1921,8 +1940,10 @@ class TelegramBotService : Service() {
             placeholderId != null && finalReply.length <= MAX_CHARS &&
                 me.rerere.rikkahub.data.telegram.TelegramStreamSignal.count(convId.toString()) == 0 -> {
                 // Final fits in one message AND no screenshots streamed this turn; just edit
-                // the placeholder one last time (it's still the newest message).
-                editPlaceholderHtmlWithFallback(m.chatId, placeholderId, finalReply)
+                // the placeholder one last time (it's still the newest message). If editing
+                // fails (deleted placeholder, 48h edit window, 403/429, ...), the helper
+                // deletes the placeholder and resends via sendChunked instead of losing the reply.
+                editPlaceholderHtmlWithFallback(m.chatId, placeholderId, finalReply, replyToMessageId = m.messageId)
             }
             else -> {
                 // Either the reply overflowed one message, OR screenshots were auto-streamed
@@ -2077,12 +2098,20 @@ class TelegramBotService : Service() {
         // converts it to Telegram-flavoured HTML. Stripping markdown locally would defeat
         // bold / italic / code rendering.
         val text = assistantTextOf(lastAssistant).trim()
-        val toolSummary = assistantToolSummary(lastAssistant)
+        val toolSummary = runCatching { assistantToolSummary(lastAssistant) }
+            .getOrElse { err ->
+                android.util.Log.w(TAG, "renderAssistantStream: tool summary failed; using plain fallback", err)
+                plainAssistantToolSummary(lastAssistant)
+            }
         val streamMarker = if (!finalizing && text.isNotEmpty()) " $STREAM_TICK" else ""
-        val tokenFooter = if (finalizing) tokenUsageFooter(
-            lastAssistant,
-            settingsStore.settingsFlow.value.takeIf { !it.init }?.displaySetting?.showTokenUsage ?: false,
-        ) else ""
+        val tokenFooter = if (finalizing) {
+            runCatching {
+                tokenUsageFooter(
+                    lastAssistant,
+                    settingsStore.settingsFlow.value.takeIf { !it.init }?.displaySetting?.showTokenUsage ?: false,
+                )
+            }.getOrDefault("")
+        } else ""
         return buildString {
             if (toolSummary.isNotEmpty()) {
                 append(toolSummary)
@@ -2096,6 +2125,26 @@ class TelegramBotService : Service() {
             }
         }.trimEnd()
     }
+
+    /** Minimal text-only render used if the structured stream render throws unexpectedly. */
+    private fun renderAssistantStreamFallback(
+        convId: kotlin.uuid.Uuid,
+        baselineMessageCount: Int,
+        anchorUserNodeId: kotlin.uuid.Uuid?,
+    ): String = runCatching {
+        val turnMessages = turnMessagesForAnchor(convId, baselineMessageCount, anchorUserNodeId)
+        val lastAssistant = turnMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
+            ?: return@runCatching ""
+        val text = assistantTextOf(lastAssistant).trim()
+        val toolSummary = plainAssistantToolSummary(lastAssistant)
+        buildString {
+            if (toolSummary.isNotEmpty()) {
+                append(toolSummary)
+                if (text.isNotEmpty()) append("\n\n")
+            }
+            if (text.isNotEmpty()) append(text)
+        }.trimEnd()
+    }.getOrDefault("")
 
     /** Returns (conversationId, wasCreated). wasCreated=true means the LLM hasn't seen
      *  the Telegram context preamble yet for this chat. Returns null without creating a
@@ -2397,19 +2446,21 @@ class TelegramBotService : Service() {
     private fun assistantTextOf(m: UIMessage): String =
         m.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
 
-    /** Telegram caps a single sendMessage at 4096 chars; split on newlines where possible. */
-    internal suspend fun sendChunked(chatId: Long, text: String, replyTo: Long?) {
+    /** Telegram caps a single sendMessage at 4096 chars; split on newlines where possible.
+     *  Returns true when every chunk (or the document fallback) was delivered. */
+    internal suspend fun sendChunked(chatId: Long, text: String, replyTo: Long?): Boolean {
         val chunks = chunk(text, MAX_CHARS)
         // A very long reply (e.g. a full audit report) becomes dozens of back-to-back
         // messages, which trips Telegram's per-chat flood limit (429: retry after N) and
         // buries the content. Above MAX_INLINE_CHUNKS, upload the whole thing as a .md
         // document with a short inline preview instead. Falls through to chunked send only
         // if the document upload itself fails.
-        if (chunks.size > MAX_INLINE_CHUNKS && trySendReplyAsDocument(chatId, text, replyTo)) return
+        if (chunks.size > MAX_INLINE_CHUNKS && trySendReplyAsDocument(chatId, text, replyTo)) return true
         // Track delivery so we can surface a single user-visible error if every fallback
         // for some chunk fails. Silent drops were the root cause of the "model wrote a
         // long reply but Telegram never received it" bug — diagnosing it required
         // pulling logcat instead of seeing the failure in chat.
+        var deliveredAny = false
         var anyChunkFailed = false
         var lastFailure: Throwable? = null
         for ((idx, chunk) in chunks.withIndex()) {
@@ -2435,7 +2486,11 @@ class TelegramBotService : Service() {
                     )
                     anyChunkFailed = true
                     lastFailure = err
+                } else {
+                    deliveredAny = true
                 }
+            } else {
+                deliveredAny = true
             }
             // Pace subsequent chunks so a multi-message reply stays under Telegram's per-chat
             // send rate instead of bursting into a 429.
@@ -2457,6 +2512,7 @@ class TelegramBotService : Service() {
                 android.util.Log.w(TAG, "sendChunked: even the failure notice failed to deliver", it)
             }
         }
+        return deliveredAny && !anyChunkFailed
     }
 
     /**
@@ -2477,12 +2533,16 @@ class TelegramBotService : Service() {
             if (e.errorCode != 429 || e.retryAfterSec == null) return e
             android.util.Log.w(TAG, "sendWithFloodRetry: 429 flood-wait ${e.retryAfterSec}s; backing off then retrying once")
             delay(e.retryAfterSec * 1000L + 250L)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             return t
         }
         return try {
             client.sendMessage(chatId = chatId, text = text, parseMode = parseMode, replyToMessageId = replyToMessageId)
             null
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) { t }
     }
 
@@ -2505,6 +2565,8 @@ class TelegramBotService : Service() {
             )
             client.sendDocument(chatId, file, caption = "Full reply (${text.length} chars)")
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             android.util.Log.w(TAG, "trySendReplyAsDocument: failed, falling back to chunked send", t)
             false
@@ -2513,41 +2575,31 @@ class TelegramBotService : Service() {
         }
     }
 
-    /** Final-edit helper that mirrors the live edit's HTML-with-fallback behaviour. */
-    private suspend fun editPlaceholderHtmlWithFallback(chatId: Long, placeholderId: Long, finalReply: String) {
-        val html = TelegramHtmlRenderer.render(finalReply)
-        val ok = try {
-            client.editMessageText(chatId, placeholderId, html, parseMode = PARSE_MODE_HTML) != null
-        } catch (_: Throwable) { false }
-        if (!ok) {
-            try {
-                client.editMessageText(chatId, placeholderId, TelegramHtmlRenderer.stripHtml(html).ifBlank { finalReply }, parseMode = null)
-            } catch (_: Throwable) { /* best effort */ }
-        }
-    }
+    /**
+     * Final-edit helper that returns the delivery outcome and falls back to delete + chunked
+     * resend when both HTML and plain edits fail. "message is not modified" counts as success
+     * so we never duplicate an already-displayed final reply.
+     */
+    private suspend fun editPlaceholderHtmlWithFallback(
+        chatId: Long,
+        placeholderId: Long,
+        finalReply: String,
+        replyToMessageId: Long? = null,
+    ): TelegramFinalDeliveryOutcome = deliverFinalReplyWithPlaceholderFallback(
+        placeholderId = placeholderId,
+        finalReply = finalReply,
+        editMessage = { messageId, text, parseMode ->
+            client.editMessageTextOutcome(chatId, messageId, text, parseMode)
+        },
+        deleteMessage = { messageId -> client.deleteMessage(chatId, messageId) },
+        sendChunked = { text -> sendChunked(chatId, text, replyTo = replyToMessageId) },
+    )
 
     /**
-     * Truncate a streaming render to fit Telegram's per-message char cap, while keeping the
-     * markdown well-formed enough for the HTML renderer downstream:
-     *  - Prefer cutting at the last newline within the trailing 400 chars before the cap,
-     *    so we don't slice through a word or a tag.
-     *  - If the cut leaves an odd number of triple-backtick fences, append "\n```" to close
-     *    the open fence — otherwise the renderer treats the rest of the message as a code
-     *    block, which then falls back to plain text on Telegram's parse.
-     *  - Always append "…" to signal truncation to the user.
+     * Truncate a streaming render to fit Telegram's per-message char cap, keeping markdown
+     * well-formed enough for the HTML renderer downstream and never splitting a surrogate pair.
      */
-    private fun truncateForLiveEdit(s: String, max: Int): String {
-        if (s.length <= max) return s
-        val window = 400
-        val hardCut = max - 4   // headroom for "…" and a possible "\n```"
-        val searchFrom = (hardCut - window).coerceAtLeast(0)
-        val nl = s.lastIndexOf('\n', hardCut).let { if (it >= searchFrom) it else hardCut }
-        var sub = s.substring(0, nl)
-        // If we sit inside an unclosed ``` fence, close it so HTML render stays valid.
-        val fenceCount = Regex("```").findAll(sub).count()
-        if (fenceCount % 2 == 1) sub += "\n```"
-        return "$sub\n…"
-    }
+    private fun truncateForLiveEdit(s: String, max: Int): String = truncateForTelegramLiveEdit(s, max)
 
     internal fun chunk(s: String, n: Int): List<String> = chunkForTelegram(s, n)
 
@@ -2629,11 +2681,27 @@ class TelegramBotService : Service() {
         val sent = sendClarifyQuestion(entry) { isActorStillAuthorizedForConversation(m, convId, epoch) }
         if (!sent) {
             clarifyPending.remove(tool.toolCallId, entry)
+            cleanupFailedInteractivePrompt(
+                authorized = { isActorStillAuthorizedForConversation(m, convId, epoch) },
+                cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(tool.toolCallId) },
+                notifyUser = {
+                    client.sendMessage(chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
+                },
+                cancelPendingTool = {
+                    chatService.handleToolApproval(
+                        conversationId = convId,
+                        toolCallId = tool.toolCallId,
+                        approved = false,
+                        reason = "ask_user prompt could not be delivered to Telegram.",
+                        toolName = "ask_user",
+                    )
+                },
+            )
         }
     }
 
     /** Returns true when the question was sent (or no send was needed); false when the
-     *  authorization callback denied delivery. */
+     *  authorization callback denied delivery or Telegram rejected the message. */
     private suspend fun sendClarifyQuestion(
         entry: ClarifyPending,
         authorize: suspend () -> Boolean = { true },
@@ -2643,22 +2711,35 @@ class TelegramBotService : Service() {
         val header = if (entry.questions.size > 1)
             "❓ <b>Question ${entry.currentIdx + 1}/${entry.questions.size}</b>\n\n" else "❓ "
         val body = header + TelegramHtmlRenderer.escape(q.text)
-        val res = if (q.options.isEmpty()) {
-            entry.awaitingText = true
-            runCatching {
+        val delivery = deliverTelegramPromptMessage {
+            if (q.options.isEmpty()) {
+                entry.awaitingText = true
                 client.sendMessage(entry.chatId, "$body\n\n<i>Reply with your answer.</i>", parseMode = PARSE_MODE_HTML)
-            }.getOrNull()
-        } else {
-            entry.awaitingText = false
-            runCatching {
+            } else {
+                entry.awaitingText = false
                 client.sendMessage(
                     entry.chatId, body, parseMode = PARSE_MODE_HTML,
                     replyMarkup = buildClarifyKeyboard(entry.toolCallId, entry.currentIdx, q.options),
                 )
-            }.getOrNull()
+            }
         }
-        entry.questionMessageId = res?.get("message_id")?.jsonPrimitive?.longOrNull
-        return true
+        return when (delivery) {
+            is TelegramPromptDelivery.Delivered -> {
+                entry.questionMessageId = delivery.messageId
+                true
+            }
+            is TelegramPromptDelivery.Failed -> {
+                entry.questionMessageId = null
+                entry.awaitingText = false
+                android.util.Log.w(
+                    TAG,
+                    "clarify question send failed",
+                    delivery.error?.let { client.sanitizedThrowable(it) }
+                        ?: IllegalStateException("missing message_id"),
+                )
+                false
+            }
+        }
     }
 
     private suspend fun handleClarifyCallback(cq: TelegramCallbackQuery) {
@@ -2666,11 +2747,13 @@ class TelegramBotService : Service() {
             runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
             return
         }
-        val parts = cq.data.removePrefix(CLARIFY_CB_PREFIX).split(":", limit = 3)
-        if (parts.size != 3) { client.answerCallbackQuery(cq.callbackQueryId, "malformed"); return }
-        val qIdx = parts[0].toIntOrNull()
-        val sel = parts[1]
-        val toolCallId = parts[2]
+        val parsed = parseClarifyCallbackData(cq.data) ?: run {
+            client.answerCallbackQuery(cq.callbackQueryId, "question expired — ask again or send /new")
+            return
+        }
+        val qIdx = parsed.qIdx
+        val sel = parsed.sel
+        val toolCallId = parsed.toolCallId
         val entry = clarifyPending[toolCallId]
         if (entry == null) { client.answerCallbackQuery(cq.callbackQueryId, "question expired"); return }
         if (entry.chatId != cq.chatId) {
@@ -2733,7 +2816,26 @@ class TelegramBotService : Service() {
         entry.currentIdx++
         if (!authorize()) return
         if (entry.currentIdx < entry.questions.size) {
-            sendClarifyQuestion(entry, authorize)
+            val sent = sendClarifyQuestion(entry, authorize)
+            if (!sent) {
+                clarifyPending.remove(entry.toolCallId, entry)
+                cleanupFailedInteractivePrompt(
+                    authorized = authorize,
+                    cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId) },
+                    notifyUser = {
+                        client.sendMessage(entry.chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
+                    },
+                    cancelPendingTool = {
+                        chatService.handleToolApproval(
+                            conversationId = entry.convId,
+                            toolCallId = entry.toolCallId,
+                            approved = false,
+                            reason = "ask_user follow-up question could not be delivered to Telegram.",
+                            toolName = "ask_user",
+                        )
+                    },
+                )
+            }
         } else {
             finalizeClarify(entry)
         }
@@ -2741,6 +2843,7 @@ class TelegramBotService : Service() {
 
     private fun finalizeClarify(entry: ClarifyPending) {
         clarifyPending.remove(entry.toolCallId)
+        TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
         val answerJson = buildJsonObject {
             put("answers", buildJsonObject {
                 entry.questions.forEach { q ->
@@ -2759,7 +2862,11 @@ class TelegramBotService : Service() {
 
     /** Drop any pending clarify prompts for a chat — the user moved on or cancelled the turn. */
     internal fun clearClarifyForChat(chatId: Long) {
-        clarifyPending.values.removeAll { it.chatId == chatId }
+        val toRemove = clarifyPending.values.filter { it.chatId == chatId }
+        toRemove.forEach { entry ->
+            clarifyPending.remove(entry.toolCallId, entry)
+            TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
+        }
     }
 
     private suspend fun sendApprovalPrompt(
@@ -2795,6 +2902,8 @@ class TelegramBotService : Service() {
                 )
             } else null
         }.getOrNull()
+        // Dedicated renderers already redact their own content; keep their existing format
+        // intact and only redact the generic JSON-args fallback (plus schedule_job extras below).
         val argsPreview = workflowRendered
             ?: mcpRendered
             ?: formatArgsForDisplay(tool.input).ifEmpty { "(no args)" }
@@ -2825,20 +2934,22 @@ class TelegramBotService : Service() {
                     kotlinx.serialization.json.Json.parseToJsonElement(tool.input.ifBlank { "{}" })
                         .jsonObject
                 }.getOrNull()
-                val mode = jobInput?.get("mode")?.jsonPrimitive?.contentOrNull
+                val mode = (jobInput?.get("mode") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
                 when (mode) {
                     "direct" -> {
                         // Inside this branch jobInput is smart-cast to non-null
                         // (mode being non-null implies the jobInput?.get(...) chain succeeded).
                         val actions = runCatching {
-                            (jobInput.get("actions") as? kotlinx.serialization.json.JsonArray)
+                            (jobInput?.get("actions") as? kotlinx.serialization.json.JsonArray)
                         }.getOrNull()
                         if (actions != null && actions.isNotEmpty()) {
                             append("\n\n<b>Actions:</b>")
                             actions.forEachIndexed { i, el ->
                                 val obj = el as? JsonObject
-                                val toolName = obj?.get("tool")?.jsonPrimitive?.contentOrNull ?: "?"
-                                val args = obj?.get("args")?.toString().orEmpty()
+                                val toolName = (obj?.get("tool") as? kotlinx.serialization.json.JsonPrimitive)
+                                    ?.contentOrNull ?: "?"
+                                val rawArgs = obj?.get("args")?.toString().orEmpty()
+                                val args = redactTelegramDisplay(rawArgs)
                                 val truncatedArgs = if (args.length > 120) args.take(120) + "…" else args
                                 append("\n  ${i + 1}. <code>")
                                 append(TelegramHtmlRenderer.escape(toolName))
@@ -2848,9 +2959,11 @@ class TelegramBotService : Service() {
                         }
                     }
                     "llm" -> {
-                        val prompt = jobInput.get("prompt")?.jsonPrimitive?.contentOrNull ?: ""
+                        val prompt = (jobInput?.get("prompt") as? kotlinx.serialization.json.JsonPrimitive)
+                            ?.contentOrNull ?: ""
                         if (prompt.isNotEmpty()) {
-                            val truncatedPrompt = if (prompt.length > 200) prompt.take(200) + "…" else prompt
+                            val safePrompt = redactTelegramDisplay(prompt)
+                            val truncatedPrompt = if (safePrompt.length > 200) safePrompt.take(200) + "…" else safePrompt
                             append("\n\n<b>Prompt:</b> ")
                             append(TelegramHtmlRenderer.escape(truncatedPrompt))
                         }
@@ -2859,20 +2972,52 @@ class TelegramBotService : Service() {
             }
         }
         if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
-        val res = try {
+        val delivery = deliverTelegramPromptMessage {
             client.sendMessage(
                 chatId = chatId,
                 text = text,
                 parseMode = PARSE_MODE_HTML,
                 replyMarkup = buildApprovalKeyboard(tool.toolCallId, tool.toolName, m.chatType),
             )
-        } catch (e: Throwable) {
-            android.util.Log.w(TAG, "approval prompt send failed", e)
-            null
         }
-        val msgId = res?.get("message_id")?.jsonPrimitive?.longOrNull
-        if (msgId != null) {
-            ApprovalPromptRegistry.register(tool.toolCallId, chatId, msgId)
+        when (delivery) {
+            is TelegramPromptDelivery.Delivered -> {
+                if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
+                    // The turn was stopped/revoked while the prompt was in flight: remove the
+                    // orphan keyboard message and never register a dead approval entry.
+                    runCatching { client.deleteMessage(chatId, delivery.messageId) }
+                    TelegramCallbackTokenRegistry.removeForToolCall(tool.toolCallId)
+                    return
+                }
+                ApprovalPromptRegistry.register(tool.toolCallId, chatId, delivery.messageId)
+            }
+            is TelegramPromptDelivery.Failed -> {
+                android.util.Log.w(
+                    TAG,
+                    "approval prompt send failed",
+                    delivery.error?.let { client.sanitizedThrowable(it) }
+                        ?: IllegalStateException("missing message_id"),
+                )
+                cleanupFailedInteractivePrompt(
+                    authorized = { isActorStillAuthorizedForConversation(m, convId, epoch) },
+                    cleanupToken = {
+                        ApprovalPromptRegistry.clear(tool.toolCallId)
+                        TelegramCallbackTokenRegistry.removeForToolCall(tool.toolCallId)
+                    },
+                    notifyUser = {
+                        client.sendMessage(chatId, APPROVAL_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
+                    },
+                    cancelPendingTool = {
+                        chatService.handleToolApproval(
+                            conversationId = convId,
+                            toolCallId = tool.toolCallId,
+                            approved = false,
+                            reason = "Approval prompt could not be delivered to Telegram.",
+                            toolName = tool.toolName,
+                        )
+                    },
+                )
+            }
         }
     }
 
@@ -3087,14 +3232,16 @@ class TelegramBotService : Service() {
                 return
             }
         }
-        // Parse "apv:<scope>:<toolCallId>"
-        val parts = cq.data.split(":", limit = 3)
-        if (parts.size != 3) {
-            client.answerCallbackQuery(cq.callbackQueryId, "malformed approval callback")
+        // Parse "apv:<scope>:<toolCallId-or-short-token>". Old messages with a raw
+        // toolCallId whose callback_data fits 64 UTF-8 bytes stay compatible; overlong,
+        // expired, or unknown references answer with an "expired" toast (clearing the
+        // spinner) instead of leaving the pending tool/turn parked forever.
+        val approvalData = parseApprovalCallbackData(cq.data) ?: run {
+            client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired — try again or send /new")
             return
         }
-        val scopeChar = parts[1]
-        val toolCallId = parts[2]
+        val scopeChar = approvalData.scopeChar
+        val toolCallId = approvalData.toolCallId
 
         // Find the active conversation for this chat.
         val mapping = chatRepo.getByChatId(cq.chatId) ?: run {
@@ -3362,6 +3509,7 @@ class TelegramBotService : Service() {
                 if (byCallId.remove(toolCallId) != null) {
                     insertionOrder.remove(toolCallId)
                 }
+                TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
             }
             /** Drop every prompt we registered for [chatId]. Called on /new so a reset
              *  conversation doesn't leave stale (toolCallId → messageId) lookups behind. */
@@ -3373,6 +3521,7 @@ class TelegramBotService : Service() {
                 for (k in toRemove) {
                     byCallId.remove(k)
                     insertionOrder.remove(k)
+                    TelegramCallbackTokenRegistry.removeForToolCall(k)
                 }
             }
 

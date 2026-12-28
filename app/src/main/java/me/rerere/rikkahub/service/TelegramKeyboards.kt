@@ -36,6 +36,165 @@ const val APPROVAL_CB_CHAT: String = "2"
 const val APPROVAL_CB_ALWAYS: String = "3"
 const val APPROVAL_CB_DENY: String = "4"
 
+/** Telegram Bot API hard cap for inline-keyboard callback_data, measured in UTF-8 bytes. */
+internal const val MAX_CALLBACK_DATA_BYTES: Int = 64
+
+internal fun callbackDataByteLength(data: String): Int = data.toByteArray(Charsets.UTF_8).size
+
+internal fun callbackDataFits(data: String): Boolean =
+    callbackDataByteLength(data) <= MAX_CALLBACK_DATA_BYTES
+
+internal fun requireCallbackDataFits(data: String): String {
+    require(callbackDataFits(data)) {
+        "Telegram callback_data exceeds $MAX_CALLBACK_DATA_BYTES bytes"
+    }
+    return data
+}
+
+/**
+ * Process-scoped registry mapping opaque toolCallIds to short callback_data tokens for
+ * approval/clarify keyboards whose raw id would exceed Telegram's 64-byte callback_data cap.
+ * Unlike [EscalationPickRegistry] lookups are non-consuming because one prompt keyboard has
+ * multiple buttons (and a multi-question clarify keyboard reuses the same id across questions);
+ * callers explicitly remove entries when the prompt is resolved/cancelled, plus TTL and size
+ * bounds prevent unbounded growth even if a callback is never cleared.
+ */
+internal object TelegramCallbackTokenRegistry {
+    const val TOKEN_TTL_MS: Long = 24L * 60 * 60 * 1000
+    const val MAX_ENTRIES: Int = 256
+    private const val TOKEN_PREFIX = "~"
+
+    private data class Entry(
+        val token: String,
+        val toolCallId: String,
+        val createdAtMs: Long,
+    )
+
+    private val byToolCallId = ConcurrentHashMap<String, Entry>()
+    private val byToken = ConcurrentHashMap<String, Entry>()
+    private val nextToken = AtomicLong(0)
+
+    fun isTokenRef(ref: String): Boolean = ref.startsWith(TOKEN_PREFIX)
+
+    @Synchronized
+    fun register(toolCallId: String, nowMs: Long = System.currentTimeMillis()): String {
+        pruneExpiredLocked(nowMs)
+        val existing = byToolCallId[toolCallId]
+        if (existing != null && nowMs - existing.createdAtMs <= TOKEN_TTL_MS) {
+            return existing.token
+        }
+        if (existing != null) removeEntryLocked(existing)
+        while (byToolCallId.size >= MAX_ENTRIES) {
+            val oldest = byToolCallId.values.minWithOrNull(
+                compareBy<Entry> { it.createdAtMs }.thenBy { it.token }
+            ) ?: break
+            removeEntryLocked(oldest)
+        }
+        val token = "$TOKEN_PREFIX${nextToken.incrementAndGet().toString(36)}"
+        val entry = Entry(token = token, toolCallId = toolCallId, createdAtMs = nowMs)
+        byToolCallId[toolCallId] = entry
+        byToken[token] = entry
+        return token
+    }
+
+    /** Non-consuming lookup. Expired/unknown tokens return null and are evicted when expired. */
+    @Synchronized
+    fun resolve(token: String, nowMs: Long = System.currentTimeMillis()): String? {
+        val entry = byToken[token] ?: return null
+        if (nowMs - entry.createdAtMs > TOKEN_TTL_MS) {
+            removeEntryLocked(entry)
+            return null
+        }
+        return entry.toolCallId
+    }
+
+    @Synchronized
+    fun remove(token: String) {
+        val entry = byToken.remove(token) ?: return
+        byToolCallId.remove(entry.toolCallId, entry)
+    }
+
+    @Synchronized
+    fun removeForToolCall(toolCallId: String) {
+        val entry = byToolCallId.remove(toolCallId) ?: return
+        byToken.remove(entry.token, entry)
+    }
+
+    @Synchronized
+    fun pruneExpired(nowMs: Long = System.currentTimeMillis()) {
+        pruneExpiredLocked(nowMs)
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val expired = byToken.values.filter { nowMs - it.createdAtMs > TOKEN_TTL_MS }
+        expired.forEach { removeEntryLocked(it) }
+    }
+
+    private fun removeEntryLocked(entry: Entry) {
+        byToolCallId.remove(entry.toolCallId, entry)
+        byToken.remove(entry.token, entry)
+    }
+
+    @Synchronized
+    fun count(): Int = byToolCallId.size
+
+    @Synchronized
+    fun clear() {
+        byToolCallId.clear()
+        byToken.clear()
+    }
+}
+
+/** Resolve the callback_data tool-call reference: short token if token-shaped, else legacy raw id. */
+internal fun resolveCallbackToolCallRef(
+    ref: String,
+    nowMs: Long = System.currentTimeMillis(),
+): String? {
+    if (ref.isBlank()) return null
+    if (TelegramCallbackTokenRegistry.isTokenRef(ref)) {
+        return TelegramCallbackTokenRegistry.resolve(ref, nowMs)
+    }
+    return ref
+}
+
+internal data class TelegramApprovalCallbackData(
+    val scopeChar: String,
+    val toolCallId: String,
+)
+
+internal fun parseApprovalCallbackData(
+    data: String,
+    nowMs: Long = System.currentTimeMillis(),
+): TelegramApprovalCallbackData? {
+    if (!callbackDataFits(data)) return null
+    if (!data.startsWith(APPROVAL_CB_PREFIX)) return null
+    val parts = data.split(":", limit = 3)
+    if (parts.size != 3) return null
+    val scope = parts[1].takeIf { it.isNotEmpty() } ?: return null
+    val toolCallId = resolveCallbackToolCallRef(parts[2], nowMs) ?: return null
+    return TelegramApprovalCallbackData(scope, toolCallId)
+}
+
+internal data class TelegramClarifyCallbackData(
+    val qIdx: Int,
+    val sel: String,
+    val toolCallId: String,
+)
+
+internal fun parseClarifyCallbackData(
+    data: String,
+    nowMs: Long = System.currentTimeMillis(),
+): TelegramClarifyCallbackData? {
+    if (!callbackDataFits(data)) return null
+    if (!data.startsWith(CLARIFY_CB_PREFIX)) return null
+    val parts = data.removePrefix(CLARIFY_CB_PREFIX).split(":", limit = 3)
+    if (parts.size != 3) return null
+    val qIdx = parts[0].toIntOrNull() ?: return null
+    val sel = parts[1].takeIf { it.isNotEmpty() } ?: return null
+    val toolCallId = resolveCallbackToolCallRef(parts[2], nowMs) ?: return null
+    return TelegramClarifyCallbackData(qIdx, sel, toolCallId)
+}
+
 /** Inline-keyboard prefix for background TaskSession escalation prompts (tool approval /
  *  capability request / clarification). callback_data is "esc:<short-token>:<action>".
  *  Telegram caps callback_data at 64 bytes; the numeric token keeps this well under. */
@@ -137,11 +296,11 @@ internal fun buildEscalationApprovalKeyboard(
             addJsonArray {
                 addJsonObject {
                     put("text", "✅ Allow once")
-                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_ONCE")
+                    put("callback_data", requireCallbackDataFits("$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_ONCE"))
                 }
                 addJsonObject {
                     put("text", "❌ Deny")
-                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_DENY")
+                    put("callback_data", requireCallbackDataFits("$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_DENY"))
                 }
             }
         })
@@ -151,15 +310,15 @@ internal fun buildEscalationApprovalKeyboard(
             addJsonArray {
                 addJsonObject {
                     put("text", "✅ Allow once")
-                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_ONCE")
+                    put("callback_data", requireCallbackDataFits("$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_ONCE"))
                 }
                 addJsonObject {
                     put("text", "🌐 Allow globally")
-                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_GLOBAL")
+                    put("callback_data", requireCallbackDataFits("$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_ALLOW_GLOBAL"))
                 }
                 addJsonObject {
                     put("text", "❌ Deny")
-                    put("callback_data", "$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_DENY")
+                    put("callback_data", requireCallbackDataFits("$ESCALATION_CB_PREFIX$token:$ESCALATION_ACTION_DENY"))
                 }
             }
         })
@@ -172,7 +331,10 @@ internal fun buildEscalationApprovalKeyboard(
                     addJsonArray {
                         addJsonObject {
                             put("text", clampForButton(opt))
-                            put("callback_data", "$ESCALATION_CB_PREFIX$token:${ESCALATION_ACTION_OPTION_PREFIX}$idx")
+                            put(
+                                "callback_data",
+                                requireCallbackDataFits("$ESCALATION_CB_PREFIX$token:${ESCALATION_ACTION_OPTION_PREFIX}$idx"),
+                            )
                         }
                     }
                 }
@@ -271,39 +433,49 @@ internal fun buildApprovalKeyboard(
     toolCallId: String,
     toolName: String? = null,
     chatType: TelegramChatType = TelegramChatType.PRIVATE,
-): JsonObject = buildJsonObject {
-    val allowsStandingGrant = toolName == null ||
-        me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.allowsAlwaysAllow(toolName)
-    val allowAlways = chatType == TelegramChatType.PRIVATE && allowsStandingGrant
-    val allowConversation = chatType == TelegramChatType.PRIVATE && allowsStandingGrant
-    put("inline_keyboard", buildJsonArray {
-        // Row 1: positive scopes
-        addJsonArray {
-            addJsonObject {
-                put("text", "✅ Allow")
-                put("callback_data", "$APPROVAL_CB_PREFIX${APPROVAL_CB_ONCE}:$toolCallId")
-            }
-            if (allowAlways) {
+): JsonObject {
+    val allScopes = listOf(APPROVAL_CB_ONCE, APPROVAL_CB_CHAT, APPROVAL_CB_ALWAYS, APPROVAL_CB_DENY)
+    val rawCallbackFits = !TelegramCallbackTokenRegistry.isTokenRef(toolCallId) &&
+        allScopes.all { scope -> callbackDataFits("$APPROVAL_CB_PREFIX$scope:$toolCallId") }
+    val callbackRef = if (rawCallbackFits) {
+        toolCallId
+    } else {
+        TelegramCallbackTokenRegistry.register(toolCallId)
+    }
+    return buildJsonObject {
+        val allowsStandingGrant = toolName == null ||
+            me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.allowsAlwaysAllow(toolName)
+        val allowAlways = chatType == TelegramChatType.PRIVATE && allowsStandingGrant
+        val allowConversation = chatType == TelegramChatType.PRIVATE && allowsStandingGrant
+        put("inline_keyboard", buildJsonArray {
+            // Row 1: positive scopes
+            addJsonArray {
                 addJsonObject {
-                    put("text", "∞ Always Allow")
-                    put("callback_data", "$APPROVAL_CB_PREFIX${APPROVAL_CB_ALWAYS}:$toolCallId")
+                    put("text", "✅ Allow")
+                    put("callback_data", requireCallbackDataFits("$APPROVAL_CB_PREFIX${APPROVAL_CB_ONCE}:$callbackRef"))
+                }
+                if (allowAlways) {
+                    addJsonObject {
+                        put("text", "∞ Always Allow")
+                        put("callback_data", requireCallbackDataFits("$APPROVAL_CB_PREFIX${APPROVAL_CB_ALWAYS}:$callbackRef"))
+                    }
                 }
             }
-        }
-        // Row 2: conversation-scope (private only) + deny
-        addJsonArray {
-            if (allowConversation) {
+            // Row 2: conversation-scope (private only) + deny
+            addJsonArray {
+                if (allowConversation) {
+                    addJsonObject {
+                        put("text", "💬 Allow for this conversation")
+                        put("callback_data", requireCallbackDataFits("$APPROVAL_CB_PREFIX${APPROVAL_CB_CHAT}:$callbackRef"))
+                    }
+                }
                 addJsonObject {
-                    put("text", "💬 Allow for this conversation")
-                    put("callback_data", "$APPROVAL_CB_PREFIX${APPROVAL_CB_CHAT}:$toolCallId")
+                    put("text", "❌ Deny")
+                    put("callback_data", requireCallbackDataFits("$APPROVAL_CB_PREFIX${APPROVAL_CB_DENY}:$callbackRef"))
                 }
             }
-            addJsonObject {
-                put("text", "❌ Deny")
-                put("callback_data", "$APPROVAL_CB_PREFIX${APPROVAL_CB_DENY}:$toolCallId")
-            }
-        }
-    })
+        })
+    }
 }
 
 /**
@@ -312,25 +484,34 @@ internal fun buildApprovalKeyboard(
  * "type your own answer" button (sel = "o") that flips the entry into text-capture mode. Open-
  * ended questions (no options) skip this keyboard entirely and just await the next message.
  */
-internal fun buildClarifyKeyboard(toolCallId: String, qIdx: Int, options: List<String>): JsonObject =
-    buildJsonObject {
+internal fun buildClarifyKeyboard(toolCallId: String, qIdx: Int, options: List<String>): JsonObject {
+    val rawCallbackFits = !TelegramCallbackTokenRegistry.isTokenRef(toolCallId) &&
+        options.indices.all { i -> callbackDataFits("$CLARIFY_CB_PREFIX$qIdx:$i:$toolCallId") } &&
+        callbackDataFits("$CLARIFY_CB_PREFIX$qIdx:o:$toolCallId")
+    val callbackRef = if (rawCallbackFits) {
+        toolCallId
+    } else {
+        TelegramCallbackTokenRegistry.register(toolCallId)
+    }
+    return buildJsonObject {
         put("inline_keyboard", buildJsonArray {
             options.forEachIndexed { i, opt ->
                 addJsonArray {
                     addJsonObject {
                         put("text", clampForButton(opt))
-                        put("callback_data", "$CLARIFY_CB_PREFIX$qIdx:$i:$toolCallId")
+                        put("callback_data", requireCallbackDataFits("$CLARIFY_CB_PREFIX$qIdx:$i:$callbackRef"))
                     }
                 }
             }
             addJsonArray {
                 addJsonObject {
                     put("text", "✍️ Other (type a reply)")
-                    put("callback_data", "$CLARIFY_CB_PREFIX$qIdx:o:$toolCallId")
+                    put("callback_data", requireCallbackDataFits("$CLARIFY_CB_PREFIX$qIdx:o:$callbackRef"))
                 }
             }
         })
     }
+}
 
 /**
  * Build the inline keyboard for the /model interactive picker — step 2 of the
@@ -367,7 +548,7 @@ internal fun buildModelKeyboard(
                 addJsonArray {
                     addJsonObject {
                         put("text", "$marker $name")
-                        put("callback_data", "$MODEL_CB_PREFIX$token")
+                        put("callback_data", requireCallbackDataFits("$MODEL_CB_PREFIX$token"))
                     }
                 }
             }
@@ -379,13 +560,13 @@ internal fun buildModelKeyboard(
                     if (hasPrev) {
                         addJsonObject {
                             put("text", "← Prev")
-                            put("callback_data", "$PROVIDER_CB_PREFIX$providerToken:${page - 1}")
+                            put("callback_data", requireCallbackDataFits("$PROVIDER_CB_PREFIX$providerToken:${page - 1}"))
                         }
                     }
                     if (hasNext) {
                         addJsonObject {
                             put("text", "Next →")
-                            put("callback_data", "$PROVIDER_CB_PREFIX$providerToken:${page + 1}")
+                            put("callback_data", requireCallbackDataFits("$PROVIDER_CB_PREFIX$providerToken:${page + 1}"))
                         }
                     }
                 }
@@ -454,7 +635,7 @@ internal fun buildProviderKeyboard(
                 addJsonArray {
                     addJsonObject {
                         put("text", "$marker $clampedName ($chatModelCount)")
-                        put("callback_data", "$PROVIDER_CB_PREFIX$token")
+                        put("callback_data", requireCallbackDataFits("$PROVIDER_CB_PREFIX$token"))
                     }
                 }
             }

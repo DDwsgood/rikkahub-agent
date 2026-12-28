@@ -655,11 +655,11 @@ internal fun shouldStopGenerationForOwner(
 
 /**
  * Whether stopping [conversationId] on behalf of a Telegram chat owns the whole shared session.
- * For MAIN_BOT_CONVERSATION_ID, a foreign active job (phone or another Telegram chat) or a
- * phone-owned pending approval must be left untouched. A different current job still belongs to
- * this Telegram chat when the active turn origin/chat id match (for example the approval-resume
- * generation job created after the initial job completed), and an idle Telegram-owned turn waiting
- * for tool approval is ours too so its pending tools get cleaned up.
+ * For MAIN_BOT_CONVERSATION_ID, ownership is anchored on the per-turn Telegram owner token
+ * (stamped synchronously with the job) so a phone/other-chat turn can never be mistaken for a
+ * Telegram turn because `activeTurnOrigin`/`activeTurnTelegramChatId` are stale. An idle
+ * Telegram-owned turn waiting for tool approval (no current job) still falls back to the
+ * origin/chat id pair so pending tools get cleaned up.
  */
 private const val TELEGRAM_TURN_OWNER_TOKEN_PREFIX = "telegram:"
 
@@ -678,6 +678,11 @@ internal fun telegramTurnOwnerTokenChatId(token: String?): Long? {
 internal fun isTelegramTurnOwnerTokenForChat(token: String?, chatId: Long): Boolean =
     telegramTurnOwnerTokenChatId(token) == chatId
 
+data class TelegramOwnedTurnStopRequest(
+    val requestingTelegramChatId: Long?,
+    val ownedJob: Job?,
+)
+
 internal fun shouldStopOwnedConversation(
     conversationId: Uuid,
     ownedJob: Job?,
@@ -693,15 +698,150 @@ internal fun shouldStopOwnedConversation(
     // turn, before the job body sets activeTurnOrigin=TELEGRAM. Recognizing it closes the
     // shutdown/revocation race window where the job exists but the origin is still the default
     // APP value. Phone turns have no Telegram token, so they remain protected.
-    if (requestingTelegramChatId != null &&
-        isTelegramTurnOwnerTokenForChat(activeTurnOwnerToken, requestingTelegramChatId)
-    ) {
-        return true
+    if (requestingTelegramChatId != null) {
+        if (isTelegramTurnOwnerTokenForChat(activeTurnOwnerToken, requestingTelegramChatId)) {
+            return true
+        }
+        if (activeTurnOwnerToken != null) return false
+        // A live job with no Telegram owner token is a phone/task/foreign turn. Never trust a
+        // possibly stale activeTurnOrigin/activeTurnTelegramChatId pair from an older Telegram
+        // turn to cancel it.
+        if (currentJob != null) return false
+        if (activeTurnOrigin != ChatService.TurnOrigin.TELEGRAM) return false
+        return activeTurnTelegramChatId == null || activeTurnTelegramChatId == requestingTelegramChatId
     }
-    if (activeTurnOrigin != ChatService.TurnOrigin.TELEGRAM) return false
-    return requestingTelegramChatId == null ||
-        activeTurnTelegramChatId == null ||
-        activeTurnTelegramChatId == requestingTelegramChatId
+    // No requesting chat context (legacy untargeted call): only stop when the session is
+    // genuinely Telegram-owned or idle on a Telegram origin.
+    if (activeTurnOwnerToken != null) return telegramTurnOwnerTokenChatId(activeTurnOwnerToken) != null
+    if (currentJob != null) return false
+    return activeTurnOrigin == ChatService.TurnOrigin.TELEGRAM
+}
+
+/**
+ * Testable core of owner-scoped generation stopping. Performs the initial snapshot + cancel,
+ * joins snapshot jobs, then re-validates ownership under [convMutex] and cancels any jobs that
+ * registered after the snapshot (e.g. an approval-resume job that called `session.setJob`
+ * while the stop was joining/awaiting the mutex). [cleanupPendingTools] runs under [convMutex]
+ * only while ownership still holds, so a phone/other-chat turn's pending tools are untouched.
+ */
+internal data class StopGenerationCoreOutcome(
+    val ownershipDenied: Boolean,
+    val allJoined: Boolean,
+)
+
+internal suspend fun stopGenerationCore(
+    session: ConversationSession,
+    conversationId: Uuid,
+    convMutex: Mutex,
+    expectedTurnOwnerToken: String? = null,
+    telegramOwnedStop: TelegramOwnedTurnStopRequest? = null,
+    timeoutMillis: Long = DEFAULT_STOP_GENERATION_TIMEOUT_MS,
+    activeSession: () -> ConversationSession? = { session },
+    onOwnershipDenied: () -> Unit = {},
+    cleanupPendingTools: suspend (ConversationSession) -> Unit,
+): StopGenerationCoreOutcome {
+    val ownerScoped = expectedTurnOwnerToken != null || telegramOwnedStop != null
+    val (stoppedGeneration, jobs) = synchronized(session) {
+        if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
+            return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
+        }
+        if (telegramOwnedStop != null && !shouldStopOwnedConversation(
+                conversationId = conversationId,
+                ownedJob = telegramOwnedStop.ownedJob,
+                currentJob = session.getJob(),
+                activeTurnOrigin = session.activeTurnOrigin,
+                activeTurnTelegramChatId = session.activeTurnTelegramChatId,
+                requestingTelegramChatId = telegramOwnedStop.requestingTelegramChatId,
+                activeTurnOwnerToken = session.activeTurnOwnerToken,
+            )
+        ) {
+            return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
+        }
+        session.messageQueue.pause()
+        session.generationNumber to session.cancelJobs()
+    }
+    var allJoined = true
+    if (jobs.isNotEmpty()) {
+        allJoined = if (timeoutMillis > 0L) {
+            withTimeoutOrNull(timeoutMillis) { jobs.joinAll() } != null
+        } else {
+            jobs.joinAll()
+            true
+        }
+        if (!allJoined) {
+            Log.w(
+                TAG,
+                "stopGeneration timed out after ${timeoutMillis}ms waiting for " +
+                    "${jobs.count { !it.isCompleted }} generation job(s) in $conversationId",
+            )
+        }
+    }
+
+    var ownershipDenied = false
+    var lateJobs: List<Job> = emptyList()
+    convMutex.withLock {
+        val active = activeSession() ?: return@withLock
+        val ownedNow = synchronized(active) {
+            when {
+                telegramOwnedStop != null -> shouldStopOwnedConversation(
+                    conversationId = conversationId,
+                    ownedJob = telegramOwnedStop.ownedJob,
+                    currentJob = active.getJob(),
+                    activeTurnOrigin = active.activeTurnOrigin,
+                    activeTurnTelegramChatId = active.activeTurnTelegramChatId,
+                    requestingTelegramChatId = telegramOwnedStop.requestingTelegramChatId,
+                    activeTurnOwnerToken = active.activeTurnOwnerToken,
+                )
+                expectedTurnOwnerToken != null ->
+                    shouldStopGenerationForOwner(expectedTurnOwnerToken, active.activeTurnOwnerToken)
+                else -> true
+            }
+        }
+        if (!ownedNow) {
+            ownershipDenied = true
+            onOwnershipDenied()
+            return@withLock
+        }
+        if (!ownerScoped && (active !== session || active.generationNumber != stoppedGeneration)) {
+            // An untargeted stop must not cancel a brand-new turn started after Stop was tapped.
+            return@withLock
+        }
+        if (ownerScoped) {
+            val cancelledNow = synchronized(active) { active.cancelJobs() }
+            lateJobs = cancelledNow.filter { it !in jobs && !it.isCompleted }
+        }
+        cleanupPendingTools(active)
+    }
+    if (lateJobs.isNotEmpty()) {
+        val lateJoined = if (timeoutMillis > 0L) {
+            withTimeoutOrNull(timeoutMillis) { lateJobs.joinAll() } != null
+        } else {
+            lateJobs.joinAll()
+            true
+        }
+        if (!lateJoined) {
+            Log.w(
+                TAG,
+                "stopGeneration timed out after ${timeoutMillis}ms waiting for late " +
+                    "${lateJobs.count { !it.isCompleted }} generation job(s) in $conversationId",
+            )
+        }
+        allJoined = allJoined && lateJoined
+    }
+    return StopGenerationCoreOutcome(ownershipDenied = ownershipDenied, allJoined = allJoined)
+}
+
+/**
+ * Cancels a just-registered approval-resume job when the caller became disallowed (service
+ * shutdown, revocation/epoch bump) between creating the job and publishing it via setJob.
+ */
+internal fun cancelResumeJobWhenDisallowed(
+    job: Job,
+    isResumeStillAllowed: () -> Boolean,
+): Boolean {
+    if (isResumeStillAllowed()) return false
+    runCatching { job.cancel() }
+    return true
 }
 
 internal enum class SteerMessageDecision {
@@ -1891,10 +2031,14 @@ class ChatService(
         // BEFORE starting, eliminating duplicate parallel launches.
         synchronized(session) {
             previousJob = session.getJob()
-            // Stamp turn ownership under the same monitor that publishes the job, so an
-            // owner-scoped stop either observes the old owner (and refuses) or the new owner
-            // atomically with the replacing job — never a half-swapped turn.
+            // Stamp turn ownership AND origin/chat routing under the same monitor that publishes
+            // the job, so an owner-scoped stop either observes the old owner (and refuses) or
+            // the new owner atomically with the replacing job — never a half-swapped turn, and
+            // a new phone turn can never be misclassified as a stale Telegram turn.
             session.activeTurnOwnerToken = turnOwnerToken
+            session.activeTurnOrigin = origin
+            session.activeTurnTelegramChatId = telegramChatId
+            session.activeTurnReplyToMessageId = replyToMessageId
             session.setJob(job)
         }
         job.start()
@@ -2441,8 +2585,12 @@ class ChatService(
         // racing it against the regenerate.
         auxJobs.cancelAll(conversationId)
         synchronized(session) {
-            // A manual regenerate is not owned by any task turn.
+            // A manual regenerate is not owned by any task/Telegram turn and must not inherit
+            // stale routing/origin from an earlier Telegram turn.
             session.activeTurnOwnerToken = null
+            session.activeTurnOrigin = TurnOrigin.APP
+            session.activeTurnTelegramChatId = null
+            session.activeTurnReplyToMessageId = null
             session.setJob(job)
         }
     }
@@ -2462,7 +2610,11 @@ class ChatService(
         answer: String? = null,
         scope: ApprovalScope = ApprovalScope.Once,
         toolName: String? = null,
+        isResumeStillAllowed: () -> Boolean = { true },
     ) {
+        // Callback/expiry paths may race service shutdown, disable or authorization revocation.
+        // Never create a resume job after the caller was invalidated.
+        if (!isResumeStillAllowed()) return
         val session = getOrCreateSession(conversationId)
         // Resuming a pending tool continues the main turn; stale aux output must not race its save.
         auxJobs.cancelAll(conversationId)
@@ -2485,7 +2637,12 @@ class ChatService(
             try {
                 var approvalGrantJob: Job? = null
                 var approvalApplied = false
+                var resumeAborted = false
                 convMutex.withLock {
+                    if (!isResumeStillAllowed()) {
+                        resumeAborted = true
+                        return@withLock
+                    }
                     // Hydrate from disk if the in-memory session is empty (post-restart
                     // path). Without this, the snapshot read below sees an empty
                     // Conversation and the saveConversation downstream OVERWRITES the
@@ -2493,6 +2650,7 @@ class ChatService(
                     ensureHydrated(conversationId)
 
                     afterPreviousGeneration(priorGenerationJob) {
+                        if (!isResumeStillAllowed()) return@afterPreviousGeneration
                         val conversation = session.state.value
                         // Ignore double taps, stale approvals for completed/cancelled tools,
                         // and forged tool names. The actual pending tool is the source of
@@ -2548,8 +2706,10 @@ class ChatService(
                         approvalApplied = true
                     }
                 }
+                if (resumeAborted) return@launchGenerationJob
                 approvalGrantJob?.join()
                 if (!approvalApplied) return@launchGenerationJob
+                if (!isResumeStillAllowed()) return@launchGenerationJob
                 // Outside the mutex: check whether other tools in this turn are still awaiting
                 // approval. For background Task Sessions, atomically rotate the escalation to the
                 // next pending tool (zero pause flicker) or clear it WHILE this active generation
@@ -2620,6 +2780,9 @@ class ChatService(
             turnResumes?.recordFinished(resumeFailure ?: cause?.let { "cancelled: ${it.message}" })
         }
         session.setJob(job, cancelPrevious = false)
+        // The callback may have been invalidated (shutdown/disable/revocation) while the job
+        // was being created; cancel the just-published job so it cannot resume generation.
+        cancelResumeJobWhenDisallowed(job, isResumeStillAllowed)
     }
 
     /** Outcome of [rerunTool]. [Failure.message] is a short, non-localized diagnostic
@@ -7080,7 +7243,25 @@ class ChatService(
         conversationId: Uuid,
         expectedTurnOwnerToken: String? = null,
         timeoutMillis: Long = DEFAULT_STOP_GENERATION_TIMEOUT_MS,
-    ): Boolean {
+        telegramOwnedStop: TelegramOwnedTurnStopRequest? = null,
+    ): Boolean = stopGenerationOutcome(
+        conversationId = conversationId,
+        expectedTurnOwnerToken = expectedTurnOwnerToken,
+        timeoutMillis = timeoutMillis,
+        telegramOwnedStop = telegramOwnedStop,
+    ).let { outcome ->
+        // Telegram owned-stop callers need to distinguish "ownership was lost to a phone/other
+        // turn" (false: nothing of ours to stop) from "join timed out after cancelling" (true:
+        // cancellation was issued). Generic/task callers keep the historical join-result bool.
+        if (telegramOwnedStop != null) !outcome.ownershipDenied else outcome.allJoined
+    }
+
+    private suspend fun stopGenerationOutcome(
+        conversationId: Uuid,
+        expectedTurnOwnerToken: String? = null,
+        timeoutMillis: Long = DEFAULT_STOP_GENERATION_TIMEOUT_MS,
+        telegramOwnedStop: TelegramOwnedTurnStopRequest? = null,
+    ): StopGenerationCoreOutcome {
         // Cancel BEFORE the mutex so the cancelled coroutines can drain their own writes
         // (which may try to acquire the same mutex via their save path). Also pause the
         // message queue so nothing auto-dispatches into the conversation we're stopping.
@@ -7089,87 +7270,79 @@ class ChatService(
             // Owner-scoped stop (Task Sessions): resolve ownership before creating a session
             // so a stale cancellation for a newer/superseded turn cannot leak an unreferenced
             // idle session.
-            if (existingSession == null) return true
+            if (existingSession == null) return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
             if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, existingSession.activeTurnOwnerToken)) {
-                return true
+                return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
             }
+        }
+        if (telegramOwnedStop != null && existingSession != null) {
+            val owned = synchronized(existingSession) {
+                shouldStopOwnedConversation(
+                    conversationId = conversationId,
+                    ownedJob = telegramOwnedStop.ownedJob,
+                    currentJob = existingSession.getJob(),
+                    activeTurnOrigin = existingSession.activeTurnOrigin,
+                    activeTurnTelegramChatId = existingSession.activeTurnTelegramChatId,
+                    requestingTelegramChatId = telegramOwnedStop.requestingTelegramChatId,
+                    activeTurnOwnerToken = existingSession.activeTurnOwnerToken,
+                )
+            }
+            if (!owned) return StopGenerationCoreOutcome(ownershipDenied = true, allJoined = true)
         }
         val session = existingSession ?: getOrCreateSession(conversationId)
         val createdSession = existingSession == null
-        val (stoppedGeneration, jobs) = synchronized(session) {
-            // Re-check owner under the session monitor: a newer turn may have claimed the
-            // session between the pre-check and here.
-            if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
-                return true
-            }
-            session.messageQueue.pause()
-            session.generationNumber to session.cancelJobs()
-        }
-        var allJoined = true
-        if (jobs.isNotEmpty()) {
-            allJoined = if (timeoutMillis > 0L) {
-                withTimeoutOrNull(timeoutMillis) { jobs.joinAll() } != null
-            } else {
-                jobs.joinAll()
-                true
-            }
-            if (!allJoined) {
-                Log.w(
-                    TAG,
-                    "stopGeneration timed out after ${timeoutMillis}ms waiting for " +
-                        "${jobs.count { !it.isCompleted }} generation job(s) in $conversationId",
-                )
-            }
-        }
+        val outcome = stopGenerationCore(
+            session = session,
+            conversationId = conversationId,
+            convMutex = mutexFor(conversationId),
+            expectedTurnOwnerToken = expectedTurnOwnerToken,
+            telegramOwnedStop = telegramOwnedStop,
+            timeoutMillis = timeoutMillis,
+            activeSession = { sessions[conversationId] },
+            cleanupPendingTools = { activeSession ->
+                // Hydrate from disk so we mark Pending tools cancelled even when the user
+                // hits /stop after a process restart (sessions map is empty post-restart;
+                // the old code returned early on the !sessions[id]?.getJob() check, leaving
+                // the persisted Pending tool stranded forever).
+                ensureHydrated(conversationId)
 
-        val convMutex = mutexFor(conversationId)
-        convMutex.withLock {
-            // A new send can start as soon as Stop is tapped. It owns its own tool calls.
-            if (sessions[conversationId] !== session || session.generationNumber != stoppedGeneration) return@withLock
-            if (!shouldStopGenerationForOwner(expectedTurnOwnerToken, session.activeTurnOwnerToken)) {
-                return@withLock
+                var changed = false
+                // Walk EVERY node, not just the last — Pending tools can appear on a non-last
+                // node after branching / regenerate. finishPendingTools is now scoped to
+                // tools that are NOT already in a terminal state, so a hardline-blocked
+                // Denied tool keeps its original reason rather than being relabeled as
+                // "cancelled by user".
+                val transition = transitionSessionState(activeSession) { currentConversation ->
+                    val updatedConversation = cancelPendingToolsByUser(currentConversation)
+                    changed = updatedConversation !== currentConversation
+                    updatedConversation
+                }
+                if (changed && transition != null) {
+                    saveConversation(conversationId, getConversationFlow(conversationId).value)
+                }
+            },
+        )
+        if (!outcome.ownershipDenied) {
+            me.rerere.rikkahub.data.ai.config.AppConfigSession.clearSetupTurn(conversationId)
+            if (createdSession && sessions[conversationId] === session && !session.isInUse) {
+                // Restart cancellation (e.g. persisted AWAITING_APPROVAL) may have briefly
+                // created a session only to clear pending tools; drop it again so it cannot
+                // linger until the next idle sweep that was never scheduled.
+                removeSession(conversationId)
             }
-            // Hydrate from disk so we mark Pending tools cancelled even when the user
-            // hits /stop after a process restart (sessions map is empty post-restart;
-            // the old code returned early on the !sessions[id]?.getJob() check, leaving
-            // the persisted Pending tool stranded forever).
-            ensureHydrated(conversationId)
-
-            var changed = false
-            // Walk EVERY node, not just the last — Pending tools can appear on a non-last
-            // node after branching / regenerate. finishPendingTools is now scoped to
-            // tools that are NOT already in a terminal state, so a hardline-blocked
-            // Denied tool keeps its original reason rather than being relabeled as
-            // "cancelled by user".
-            val transition = transitionSessionState(session) { currentConversation ->
-                val updatedConversation = cancelPendingToolsByUser(currentConversation)
-                changed = updatedConversation !== currentConversation
-                updatedConversation
-            }
-            if (!changed || transition == null) return@withLock
-
-            saveConversation(conversationId, getConversationFlow(conversationId).value)
         }
-        me.rerere.rikkahub.data.ai.config.AppConfigSession.clearSetupTurn(conversationId)
-        if (createdSession && sessions[conversationId] === session && !session.isInUse) {
-            // Restart cancellation (e.g. persisted AWAITING_APPROVAL) may have briefly created
-            // a session only to clear pending tools; drop it again so it cannot linger until
-            // the next idle sweep that was never scheduled.
-            removeSession(conversationId)
-        }
-        return allJoined
+        return outcome
     }
 
     /**
      * Stops only the generation turn owned by a specific surface (e.g. Telegram chat) without
      * cancelling an unrelated phone/other-chat turn sharing MAIN_BOT_CONVERSATION_ID. Ownership
-     * is decided from the session's active turn origin/chat id, NOT by comparing the possibly
-     * stale [ownedJob] with the current job: after an approval resumes generation, [ownedJob]
-     * is the already-completed initial job while the current job is the resumed one owned by
-     * the same Telegram chat, which must be stopped. Only a foreign current job on MAIN_BOT
-     * leaves it running and cancels just [ownedJob]; non-MAIN conversations and an idle
-     * Telegram-owned pending approval delegate to [stopGeneration] so pending tools/queue are
-     * cleaned up too.
+     * is decided from the session's active turn owner token/origin (not by comparing the
+     * possibly stale [ownedJob] with the current job: after an approval resumes generation,
+     * [ownedJob] is the already-completed initial job while the current job is the resumed one
+     * owned by the same Telegram chat). The full [TelegramOwnedTurnStopRequest] is handed to
+     * [stopGeneration] so ownership is re-validated inside the conversation mutex, closing the
+     * TOCTOU where a phone turn starts between the decision and the actual stop.
      */
     suspend fun stopGenerationForOwnedTurn(
         conversationId: Uuid,
@@ -7177,22 +7350,69 @@ class ChatService(
         requestingTelegramChatId: Long? = null,
     ): Boolean {
         val session = getOrCreateSession(conversationId)
-        val currentJob = session.getJob()
-        if (!shouldStopOwnedConversation(
+        val owned = synchronized(session) {
+            shouldStopOwnedConversation(
                 conversationId = conversationId,
                 ownedJob = ownedJob,
+                currentJob = session.getJob(),
+                activeTurnOrigin = session.activeTurnOrigin,
+                activeTurnTelegramChatId = session.activeTurnTelegramChatId,
+                requestingTelegramChatId = requestingTelegramChatId,
+                activeTurnOwnerToken = session.activeTurnOwnerToken,
+            )
+        }
+        if (!owned) {
+            ownedJob?.cancel()
+            return false
+        }
+        val stopped = stopGeneration(
+            conversationId = conversationId,
+            telegramOwnedStop = TelegramOwnedTurnStopRequest(
+                requestingTelegramChatId = requestingTelegramChatId,
+                ownedJob = ownedJob,
+            ),
+        )
+        if (!stopped) ownedJob?.cancel()
+        return stopped
+    }
+
+    /**
+     * Shutdown re-check helper: true when [conversationId] currently has an active generation
+     * job owned by [requestingTelegramChatId]. Used by [stopTelegramTurnShutdownEntries] to
+     * detect an approval-resume job that appeared after the first stop pass without matching a
+     * phone/other-chat turn.
+     */
+    internal fun hasActiveOwnedTelegramTurn(
+        conversationId: Uuid,
+        requestingTelegramChatId: Long?,
+    ): Boolean {
+        val session = sessions[conversationId] ?: return false
+        return synchronized(session) {
+            val currentJob = session.getJob()
+            val owned = shouldStopOwnedConversation(
+                conversationId = conversationId,
+                ownedJob = null,
                 currentJob = currentJob,
                 activeTurnOrigin = session.activeTurnOrigin,
                 activeTurnTelegramChatId = session.activeTurnTelegramChatId,
                 requestingTelegramChatId = requestingTelegramChatId,
                 activeTurnOwnerToken = session.activeTurnOwnerToken,
             )
-        ) {
-            ownedJob?.cancel()
-            return false
+            owned && (
+                currentJob?.isActive == true ||
+                    session.activeGenerationJobs().any { it.isActive }
+                )
         }
-        stopGeneration(conversationId)
-        return true
+    }
+
+    /** True when [toolCallId] is still Pending in [conversationId] (no session creation). */
+    internal fun isToolPending(conversationId: Uuid, toolCallId: String): Boolean {
+        val session = sessions[conversationId] ?: return false
+        return session.state.value.currentMessages.any { message ->
+            message.parts.any { part ->
+                part is UIMessagePart.Tool && part.toolCallId == toolCallId && part.isPending
+            }
+        }
     }
 }
 

@@ -19,6 +19,7 @@ import me.rerere.rikkahub.data.sync.RecoveryErrors
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 
 class SettingsFieldDecodeLoggingTest {
     private class StaticDataStore(private val prefs: Preferences) : DataStore<Preferences> {
@@ -29,8 +30,9 @@ class SettingsFieldDecodeLoggingTest {
     }
 
     private class CapturingSink : RecoveryErrors.LogSink {
-        val errors = mutableListOf<String>()
-        val warnings = mutableListOf<String>()
+        // The store collector and the direct flow reader can decode concurrently on IO threads.
+        val errors = CopyOnWriteArrayList<String>()
+        val warnings = CopyOnWriteArrayList<String>()
         override fun error(tag: String, message: String) {
             errors += "$tag:$message"
         }
@@ -85,7 +87,8 @@ class SettingsFieldDecodeLoggingTest {
             ).apply { onSettingsEmitted = {} }
             withTimeout(5_000L) { store.settingsFlowRaw.first() }
 
-            assertTrue("decode failures must be logged safely: ${sink.warnings}", sink.warnings.isNotEmpty())
+            val warningsSnapshot = sink.warnings.toList()
+            assertTrue("decode failures must be logged safely: $warningsSnapshot", warningsSnapshot.isNotEmpty())
             for (expectedStage in listOf(
                 "decode_webDavConfig",
                 "decode_s3Config",
@@ -97,11 +100,11 @@ class SettingsFieldDecodeLoggingTest {
                 "decode_provider_entry",
             )) {
                 assertTrue(
-                    "missing safe decode log for $expectedStage: ${sink.warnings}",
-                    sink.warnings.any { it.contains(expectedStage) },
+                    "missing safe decode log for $expectedStage: $warningsSnapshot",
+                    warningsSnapshot.any { it.contains(expectedStage) },
                 )
             }
-            val allLogs = sink.errors + sink.warnings
+            val allLogs = sink.errors.toList() + warningsSnapshot
             for (line in allLogs) {
                 assertFalse("log line leaked synthetic secret: $line", line.contains(secret))
                 assertFalse("log line leaked raw JSON input: $line", line.contains("JSON input"))

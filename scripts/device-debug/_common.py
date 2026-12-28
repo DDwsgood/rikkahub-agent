@@ -11,7 +11,9 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -340,6 +342,11 @@ def _parse_env_value(raw: str) -> str:
         if closed:
             # Anything after the closing quote should be whitespace and/or a # comment.
             return "".join(chars)
+        # Unterminated quote: return the parsed literal characters instead of dropping them or
+        # keeping the opening quote, preserving unknown escapes and a trailing backslash.
+        if quote_char == '"' and escaped:
+            chars.append("\\")
+        return "".join(chars)
     return re.split(r"\s+#", raw, maxsplit=1)[0].strip()
 
 
@@ -545,7 +552,7 @@ def redact_text(text: str, secrets: Iterable[str]) -> Tuple[str, int]:
 
 
 def redact_json_values(value: Any, secrets: Iterable[str]) -> Tuple[Any, int]:
-    """Recursively redact every string value before JSON serialization (keeps JSON valid)."""
+    """Recursively redact every string key/value before JSON serialization (keeps JSON valid)."""
     count = 0
 
     def walk(node: Any) -> Any:
@@ -555,7 +562,15 @@ def redact_json_values(value: Any, secrets: Iterable[str]) -> Tuple[Any, int]:
             count += n
             return redacted
         if isinstance(node, dict):
-            return {key: walk(item) for key, item in node.items()}
+            result = {}
+            for key, item in node.items():
+                if isinstance(key, str):
+                    redacted_key, n = redact_text(key, secrets)
+                    count += n
+                    result[redacted_key] = walk(item)
+                else:
+                    result[key] = walk(item)
+            return result
         if isinstance(node, list):
             return [walk(item) for item in node]
         return node
@@ -563,8 +578,15 @@ def redact_json_values(value: Any, secrets: Iterable[str]) -> Tuple[Any, int]:
     return walk(value), count
 
 
+def redact_json_document(value: Any, secrets: Iterable[str], *, indent: int = 2) -> Tuple[str, int]:
+    """Mask secret-key fields and redact keys/values, returning valid serialized JSON."""
+    redacted_obj = redact_json(value)
+    redacted_obj, count = redact_json_values(redacted_obj, secrets)
+    return json.dumps(redacted_obj, indent=indent, ensure_ascii=False), count
+
+
 def redact_json_text(value: Any, secrets: Iterable[str], *, indent: int = 2) -> Tuple[str, int]:
-    """Return valid JSON with string values redacted (never applies regexes to JSON syntax)."""
+    """Return valid JSON with string keys/values redacted (never applies regexes to JSON syntax)."""
     sanitized, count = redact_json_values(value, secrets)
     return json.dumps(sanitized, indent=indent, ensure_ascii=False), count
 
@@ -616,37 +638,52 @@ def _ensure_private_parent(path: Path) -> None:
 
 
 def write_private_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Atomically write a private file via a same-directory temp file + os.replace.
+
+    Parent symlinks and symlink targets are refused; the temp file is created with O_EXCL,
+    fchmod'ed to [mode], fsynced, and renamed atomically so an existing target is never left
+    truncated if writing fails.
+    """
     path = Path(os.path.abspath(str(path)))
     _ensure_private_parent(path)
-    existed_before = os.path.lexists(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(path), flags, mode)
-    created_new = not existed_before
     try:
+        existing = os.lstat(str(path))
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and stat.S_ISLNK(existing.st_mode):
+        raise OSError(f"Refusing symbolic link target: {path}")
+    fd = -1
+    tmp_path: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         try:
-            os.fchmod(fd, mode)
-            with os.fdopen(fd, "wb") as handle:
-                fd = -1
-                handle.write(data)
-        except BaseException:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                fd = -1
-            if created_new:
-                try:
-                    os.unlink(str(path))
-                except OSError:
-                    pass
-            raise
+            current = os.lstat(str(path))
+        except FileNotFoundError:
+            current = None
+        if current is not None and stat.S_ISLNK(current.st_mode):
+            raise OSError(f"Refusing symbolic link target: {path}")
+        os.replace(str(tmp_path), str(path))
+        tmp_path = None
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(str(tmp_path))
             except OSError:
                 pass
 

@@ -28,7 +28,8 @@ Options:
   --skip-install         do not install an APK
   --no-grants            only install/start; skip permission and service grants
   --dry-run              print commands without running them or writing state/device changes;
-                         when a device is connected, still validates its adb serial read-only
+                         verifies --serial via read-only adb -s SERIAL get-state, or otherwise reads
+                         the reachable device serial with get-serialno
   --revert               restore the pre-setup state saved on this host and exit
   --state-file PATH      override the saved state file path
                          (default: $DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<actual-adb-serial>.state)
@@ -121,6 +122,13 @@ adb_restore() {
   fi
 }
 
+adb_output_has_error() {
+  local out="${1//$'\r'/}"
+  [[ -n "${out//[[:space:]]/}" ]] || return 1
+  printf '%s\n' "$out" | grep -Eiq \
+    '^[[:space:]]*(error|exception|java\.|android\.os\.|securityexception|permission denial|can.t find service|unknown command|usage:|failed|failure|not found|no such file)'
+}
+
 check_adb_device() {
   if ! command -v adb >/dev/null 2>&1; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -132,6 +140,29 @@ check_adb_device() {
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     say "[dry-run] adb get-state"
+    if [[ -n "$SERIAL" ]]; then
+      # Verify the explicitly selected serial actually exists via a read-only query.
+      local dry_state
+      dry_state="$("${ADB[@]}" get-state 2>/dev/null | tr -d '\r' || true)"
+      if [[ "$dry_state" != "device" ]]; then
+        echo "Requested --serial '$SERIAL' is not an available adb device in 'device' state (got '${dry_state:-none}')." >&2
+        exit 1
+      fi
+      local dry_requested_serial
+      dry_requested_serial="$("${ADB[@]}" get-serialno 2>/dev/null | tr -d '\r\n' || true)"
+      case "$dry_requested_serial" in
+        ""|unknown|*"error"*|*"not found"*) ;;
+        *)
+          if [[ "$dry_requested_serial" != "$SERIAL" ]]; then
+            echo "Requested --serial '$SERIAL' but adb reports connected device serial '$dry_requested_serial'." >&2
+            exit 1
+          fi
+          ;;
+      esac
+      DEVICE_SERIAL="$SERIAL"
+      say "[dry-run] connected device serial: $DEVICE_SERIAL"
+      return 0
+    fi
     local dry_serial
     dry_serial="$("${ADB[@]}" get-serialno 2>/dev/null | tr -d '\r\n' || true)"
     case "$dry_serial" in
@@ -139,10 +170,6 @@ check_adb_device() {
       *)
         DEVICE_SERIAL="$dry_serial"
         say "[dry-run] connected device serial: $DEVICE_SERIAL"
-        if [[ -n "$SERIAL" && "$DEVICE_SERIAL" != "$SERIAL" ]]; then
-          echo "Requested --serial '$SERIAL' but adb reports connected device serial '$DEVICE_SERIAL'." >&2
-          exit 1
-        fi
         ;;
     esac
     return 0
@@ -257,6 +284,13 @@ appops_mode_from_raw() {
   return 0
 }
 
+appops_output_is_no_operations() {
+  local trimmed="${1//$'\r'/}"
+  trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  [[ "$trimmed" == "No operations." ]]
+}
+
 appops_get_raw() {
   local op="$1" out
   if ! out="$("${ADB[@]}" shell appops get "$PKG" "$op" 2>/dev/null)"; then
@@ -276,6 +310,10 @@ appops_get_raw_snapshot() {
     echo "Empty appops output for $op from $DEVICE_SERIAL; aborting state snapshot." >&2
     return 1
   fi
+  if adb_output_has_error "$out"; then
+    echo "Error reading appops $op from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
   printf '%s' "$out"
 }
 
@@ -286,8 +324,12 @@ get_secure_setting_snapshot() {
     return 1
   fi
   value="${value//$'\r'/}"
-  if [[ -z "$value" ]]; then
+  if [[ -z "${value//[[:space:]]/}" ]]; then
     echo "Empty secure setting output for $key from $DEVICE_SERIAL; aborting state snapshot." >&2
+    return 1
+  fi
+  if adb_output_has_error "$value"; then
+    echo "Error reading secure setting $key from $DEVICE_SERIAL; aborting state snapshot." >&2
     return 1
   fi
   printf '%s' "$value"
@@ -308,7 +350,7 @@ permission_state_snapshot() {
     printf '0'
     return 0
   fi
-  if printf '%s\n' "$out" | grep -Eiq '^[[:space:]]*(error|exception|java\.|android\.os\.|securityexception|permission denial|can.t find service|unknown command|usage:)'; then
+  if adb_output_has_error "$out"; then
     echo "Error reading package permissions for $PKG from $DEVICE_SERIAL; aborting state snapshot." >&2
     return 1
   fi
@@ -334,7 +376,7 @@ deviceidle_whitelisted_snapshot() {
     echo "Empty deviceidle whitelist output from $DEVICE_SERIAL; aborting state snapshot." >&2
     return 1
   fi
-  if printf '%s\n' "$out" | grep -Eiq '^[[:space:]]*(error|exception|java\.|android\.os\.|securityexception|permission denial|can.t find service|unknown command|usage:)'; then
+  if adb_output_has_error "$out"; then
     echo "Error reading deviceidle whitelist from $DEVICE_SERIAL; aborting state snapshot." >&2
     return 1
   fi
@@ -346,14 +388,52 @@ deviceidle_whitelisted_snapshot() {
   fi
 }
 
+normalize_path_lexical() {
+  local raw="$1"
+  if [[ -z "$raw" ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -ms -- "$raw"
+    return 0
+  fi
+  local path="$raw"
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  local -a parts out_parts=()
+  local IFS='/'
+  read -r -a parts <<< "$path"
+  local part
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ""|".") continue ;;
+      "..")
+        if [[ "${#out_parts[@]}" -gt 0 ]]; then
+          unset 'out_parts[${#out_parts[@]}-1]'
+        fi
+        ;;
+      *) out_parts+=("$part") ;;
+    esac
+  done
+  local result=""
+  for part in "${out_parts[@]}"; do
+    result="${result}/${part}"
+  done
+  [[ -n "$result" ]] || result="/"
+  printf '%s' "$result"
+}
+
 validate_path_no_symlink_ancestors() {
   local raw="$1" label="$2"
-  local path="$raw" current="" part
-  [[ "$path" == /* ]] || path="$PWD/$path"
+  local normalized raw_abs current="" part
+  normalized="$(normalize_path_lexical "$raw")"
+  # First walk the raw components so a symlink before a ".." segment is still rejected.
+  raw_abs="$raw"
+  [[ "$raw_abs" == /* ]] || raw_abs="$PWD/$raw_abs"
   local IFS='/'
-  local -a parts
-  read -r -a parts <<< "$path"
-  for part in "${parts[@]}"; do
+  local -a raw_parts
+  read -r -a raw_parts <<< "$raw_abs"
+  for part in "${raw_parts[@]}"; do
     if [[ -z "$part" || "$part" == "." ]]; then
       continue
     fi
@@ -366,7 +446,29 @@ validate_path_no_symlink_ancestors() {
       echo "Refusing $label path with a symlink ancestor: $current" >&2
       return 1
     fi
-    if [[ "$current" != "$path" && -e "$current" && ! -d "$current" ]]; then
+  done
+  # Then walk the lexically normalized path, identifying the final segment by index so paths
+  # containing ".", ".." or repeated slashes do not misclassify the final file as an ancestor.
+  local -a parts
+  read -r -a parts <<< "$normalized"
+  current=""
+  local index last_index=-1
+  for ((index=0; index<${#parts[@]}; index++)); do
+    if [[ -n "${parts[$index]}" && "${parts[$index]}" != "." ]]; then
+      last_index=$index
+    fi
+  done
+  for ((index=0; index<${#parts[@]}; index++)); do
+    part="${parts[$index]}"
+    if [[ -z "$part" || "$part" == "." ]]; then
+      continue
+    fi
+    current="${current}/${part}"
+    if [[ -L "$current" ]]; then
+      echo "Refusing $label path with a symlink ancestor: $current" >&2
+      return 1
+    fi
+    if [[ "$index" -ne "$last_index" && -e "$current" && ! -d "$current" ]]; then
       echo "Refusing $label path with a non-directory ancestor: $current" >&2
       return 1
     fi
@@ -374,6 +476,17 @@ validate_path_no_symlink_ancestors() {
 }
 
 validate_state_file_path() {
+  # Check the raw path (including any symlink before "..") before lexically normalizing it.
+  if ! validate_path_no_symlink_ancestors "$STATE_FILE" "--state-file"; then
+    exit 1
+  fi
+  local normalized
+  normalized="$(normalize_path_lexical "$STATE_FILE")"
+  if [[ -z "$normalized" || "$normalized" != /* ]]; then
+    echo "Refusing invalid --state-file path: $STATE_FILE" >&2
+    exit 1
+  fi
+  STATE_FILE="$normalized"
   if [[ -L "$STATE_FILE" ]]; then
     echo "Refusing --state-file path that is a symlink: $STATE_FILE" >&2
     exit 1
@@ -386,9 +499,6 @@ validate_state_file_path() {
     echo "Refusing --state-file path that is not a regular file: $STATE_FILE" >&2
     exit 1
   fi
-  if ! validate_path_no_symlink_ancestors "$STATE_FILE" "--state-file"; then
-    exit 1
-  fi
   local parent
   parent="$(dirname "$STATE_FILE")"
   if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
@@ -397,9 +507,47 @@ validate_state_file_path() {
   fi
 }
 
+state_file_corrupt() {
+  local action="$1" reason="$2"
+  if [[ "$action" == "revert" ]]; then
+    say "Warning: state file $STATE_FILE $reason; ignoring it and using surgical fallback."
+    return 2
+  fi
+  echo "Refusing: state file $STATE_FILE $reason." >&2
+  return 1
+}
+
+state_value_in_set() {
+  local value="$1"
+  shift
+  local candidate
+  for candidate in "$@"; do
+    if [[ "$value" == "$candidate" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 validate_state_file_integrity() {
   local action="$1"
   [[ -f "$STATE_FILE" ]] || return 0
+  local line seen_key key
+  local -A seen_keys=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+    if [[ "$line" != *$'\t'* ]]; then
+      state_file_corrupt "$action" "contains a malformed line" || return $?
+    fi
+    seen_key="${line%%$'\t'*}"
+    if [[ -z "$seen_key" ]]; then
+      state_file_corrupt "$action" "contains an empty field name" || return $?
+    fi
+    if [[ -n "${seen_keys[$seen_key]+x}" ]]; then
+      state_file_corrupt "$action" "contains duplicate field '$seen_key'" || return $?
+    fi
+    seen_keys[$seen_key]=1
+  done < "$STATE_FILE"
   local version
   if ! version="$(read_state_value "version" 2>/dev/null)" || [[ "$version" != "1" ]]; then
     if [[ "$action" == "revert" ]]; then
@@ -409,7 +557,6 @@ validate_state_file_integrity() {
     echo "Refusing: state file $STATE_FILE has missing or unsupported version (expected version=1)." >&2
     return 1
   fi
-  local key
   for key in "${STATE_REQUIRED_KEYS[@]}"; do
     if ! read_state_value "$key" >/dev/null 2>&1; then
       if [[ "$action" == "revert" ]]; then
@@ -418,6 +565,56 @@ validate_state_file_integrity() {
       fi
       echo "Refusing: state file $STATE_FILE is missing required field '$key'." >&2
       return 1
+    fi
+  done
+  local package serial secure_value op raw present mode perm perm_value
+  package="$(read_state_value "package" 2>/dev/null || true)"
+  if [[ "$package" != "$PKG" ]]; then
+    state_file_corrupt "$action" "has unexpected package field" || return $?
+  fi
+  serial="$(read_state_value "serial" 2>/dev/null || true)"
+  if [[ -z "$serial" ]]; then
+    state_file_corrupt "$action" "has an empty serial field" || return $?
+  fi
+  for key in \
+    secure.enabled_accessibility_services \
+    secure.enabled_notification_listeners \
+    secure.accessibility_enabled; do
+    secure_value="$(read_state_value "$key" 2>/dev/null || true)"
+    if [[ -z "$secure_value" ]]; then
+      state_file_corrupt "$action" "has an empty field '$key'" || return $?
+    fi
+  done
+  for op in MANAGE_EXTERNAL_STORAGE SYSTEM_ALERT_WINDOW; do
+    raw="$(read_state_value "appops.$op" 2>/dev/null || true)"
+    if [[ -z "${raw//[[:space:]]/}" ]]; then
+      state_file_corrupt "$action" "has an empty appops snapshot for $op" || return $?
+    fi
+    present="$(read_state_value "appops.$op.present" 2>/dev/null || true)"
+    if ! state_value_in_set "$present" "0" "1"; then
+      state_file_corrupt "$action" "has invalid appops presence for $op" || return $?
+    fi
+    mode="$(read_state_value "appops.$op.mode" 2>/dev/null || true)"
+    if ! state_value_in_set "$mode" "" "allow" "deny" "ignore" "foreground" "default"; then
+      state_file_corrupt "$action" "has invalid appops mode for $op" || return $?
+    fi
+    if [[ "$present" == "1" && -z "$mode" ]]; then
+      state_file_corrupt "$action" "has missing appops mode for $op" || return $?
+    fi
+  done
+  for perm in POST_NOTIFICATIONS MANAGE_EXTERNAL_STORAGE; do
+    perm_value="$(read_state_value "permission.$perm" 2>/dev/null || true)"
+    if ! state_value_in_set "$perm_value" "0" "1"; then
+      state_file_corrupt "$action" "has invalid permission state for $perm" || return $?
+    fi
+  done
+  for key in \
+    deviceidle_whitelisted \
+    notification_listener_component_present \
+    accessibility_component_present; do
+    secure_value="$(read_state_value "$key" 2>/dev/null || true)"
+    if ! state_value_in_set "$secure_value" "0" "1"; then
+      state_file_corrupt "$action" "has invalid flag field '$key'" || return $?
     fi
   done
   return 0
@@ -701,7 +898,7 @@ restore_appops_from_state() {
       after_mode="$(appops_mode_from_raw "$after")"
       if [[ -n "$after_mode" ]]; then
         need_package_reset=1
-      elif [[ -n "${after//[[:space:]]/}" && "$after" != *"No operations."* ]]; then
+      elif ! appops_output_is_no_operations "$after"; then
         echo "Warning: unexpected appops verification output for $op; using package-wide reset fallback." >&2
         need_package_reset=1
       fi
@@ -739,7 +936,7 @@ reset_appops_fallback() {
       after_mode="$(appops_mode_from_raw "$after")"
       if [[ -n "$after_mode" ]]; then
         need_package_reset=1
-      elif [[ -n "${after//[[:space:]]/}" && "$after" != *"No operations."* ]]; then
+      elif ! appops_output_is_no_operations "$after"; then
         echo "Warning: unexpected appops verification output for $op; using package-wide reset fallback." >&2
         need_package_reset=1
       fi

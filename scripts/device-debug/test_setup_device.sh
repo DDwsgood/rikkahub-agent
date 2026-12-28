@@ -22,7 +22,16 @@ cat > "$TMP/bin/adb" <<'ADB'
 set -euo pipefail
 log="${FAKE_ADB_LOG:?FAKE_ADB_LOG missing}"
 printf '%s\n' "$*" >> "$log"
-if [[ "${1:-}" == "-s" ]]; then shift 2; fi
+requested_serial=""
+if [[ "${1:-}" == "-s" ]]; then
+  requested_serial="${2:-}"
+  shift 2
+fi
+connected_serial="${FAKE_ADB_SERIAL:-FAKESERIAL}"
+if [[ -n "$requested_serial" && "$requested_serial" != "$connected_serial" ]]; then
+  printf "adb: device '%s' not found\n" "$requested_serial" >&2
+  exit 1
+fi
 cmd="${1:-}"; shift || true
 case "$cmd" in
   get-state)
@@ -37,6 +46,10 @@ case "$cmd" in
       "settings get secure "*)
         key="${joined##* }"
         if [[ "${FAKE_FAIL_READ:-}" == "settings" ]]; then exit 1; fi
+        if [[ -n "${FAKE_SECURE_ERROR:-}" ]]; then
+          printf '%s\n' "$FAKE_SECURE_ERROR"
+          exit 0
+        fi
         case "$key" in
           enabled_accessibility_services) printf '%s\n' "${FAKE_SECURE_ACCESSIBILITY:-null}" ;;
           enabled_notification_listeners) printf '%s\n' "${FAKE_SECURE_NOTIFICATION:-null}" ;;
@@ -49,12 +62,19 @@ case "$cmd" in
         if [[ "${FAKE_FAIL_READ:-}" == "appops" || "${FAKE_FAIL_READ:-}" == "appops:$op" ]]; then
           exit 1
         fi
+        if [[ -n "${FAKE_APOPS_ERROR:-}" ]]; then
+          printf '%s\n' "$FAKE_APOPS_ERROR"
+          exit 0
+        fi
         if [[ -n "${FAKE_APOPS_RESET_DIR:-}" && -f "$FAKE_APOPS_RESET_DIR/reset_$op" ]]; then
           if [[ "${FAKE_APOPS_VERIFY_FAIL:-}" == "1" ]]; then
             exit 1
           fi
           if [[ -n "${FAKE_APOPS_GET_OVERFLOW:-}" ]]; then
             printf '%s\n' "$FAKE_APOPS_GET_OVERFLOW"
+            exit 0
+          fi
+          if [[ "${FAKE_APOPS_GET_EMPTY:-}" == "1" ]]; then
             exit 0
           fi
           printf 'No operations.\n'
@@ -212,6 +232,16 @@ write_complete_state() {
     state_write "notification_listener_component_present" "0"
     state_write "accessibility_component_present" "0"
   } > "$file"
+  chmod 600 "$file"
+}
+
+replace_state_value() {
+  local file="$1" key="$2" value="$3"
+  local encoded tmp
+  encoded="$(printf '%s' "$value" | base64 | tr -d '\n')"
+  tmp="${file}.tmp.$$"
+  awk -F '\t' -v k="$key" -v v="$encoded" 'BEGIN { OFS="\t" } $1 == k { print k, v; next } { print }' "$file" > "$tmp"
+  mv "$tmp" "$file"
   chmod 600 "$file"
 }
 
@@ -448,5 +478,148 @@ if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/fail-out" \
 fi
 [[ ! -e "$ERR_IDLE_STATE" ]] || fail "state file created after deviceidle error text"
 grep -q "aborting state snapshot" "$TMP/logs/fail-idle-error.out" || fail "missing deviceidle error-text abort message"
+
+# --- P3-8: existing state paths containing ./, ../ or // validate and revert normally ---
+for variant in \
+  "$TMP/state/./complete.state" \
+  "$TMP/state/../state/complete.state" \
+  "$TMP//state//complete.state"; do
+  SAFE_VARIANT="$(printf '%s' "$variant" | tr -c 'A-Za-z0-9' '_')"
+  if ! PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/pathnorm-out" \
+    FAKE_ADB_LOG="$TMP/logs/pathnorm-setup-${SAFE_VARIANT}.log" FAKE_ADB_SERIAL="DEVICE-A" \
+    bash "$SETUP" --skip-install --no-grants --serial DEVICE-A --state-file "$variant" \
+    >"$TMP/logs/pathnorm-setup-${SAFE_VARIANT}.out" 2>&1; then
+    fail "setup rejected existing state path variant: $variant"
+  fi
+  if grep -q "Refusing" "$TMP/logs/pathnorm-setup-${SAFE_VARIANT}.out"; then
+    fail "setup refused existing state path variant: $variant"
+  fi
+  if ! PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/pathnorm-out" \
+    FAKE_ADB_LOG="$TMP/logs/pathnorm-revert-${SAFE_VARIANT}.log" FAKE_ADB_SERIAL="DEVICE-A" \
+    bash "$SETUP" --revert --serial DEVICE-A --state-file "$variant" \
+    >"$TMP/logs/pathnorm-revert-${SAFE_VARIANT}.out" 2>&1; then
+    fail "revert rejected existing state path variant: $variant"
+  fi
+done
+
+# --- P3-10: state integrity validates values, enums, package and duplicate keys ---
+DUP_STATE="$TMP/state/duplicate.state"
+write_complete_state "$DUP_STATE" "DEVICE-A"
+printf 'package\t%s\n' "$(printf '%s' "$PKG" | base64 | tr -d '\n')" >> "$DUP_STATE"
+chmod 600 "$DUP_STATE"
+STATE_FILE="$DUP_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/dup-setup.out" 2>&1; then
+  fail "duplicate state key accepted for setup"
+fi
+grep -q "duplicate field" "$TMP/logs/dup-setup.out" || fail "duplicate field refusal missing"
+rc=0
+validate_state_file_integrity revert >"$TMP/logs/dup-revert.out" 2>&1 || rc=$?
+check_eq "$rc" "2" "duplicate field revert fallback code"
+
+EMPTY_SERIAL_STATE="$TMP/state/empty-serial.state"
+write_complete_state "$EMPTY_SERIAL_STATE" "DEVICE-A"
+replace_state_value "$EMPTY_SERIAL_STATE" "serial" ""
+STATE_FILE="$EMPTY_SERIAL_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/empty-serial-setup.out" 2>&1; then
+  fail "empty serial state accepted for setup"
+fi
+grep -q "empty serial" "$TMP/logs/empty-serial-setup.out" || fail "empty serial refusal missing"
+
+BAD_PACKAGE_STATE="$TMP/state/bad-package.state"
+write_complete_state "$BAD_PACKAGE_STATE" "DEVICE-A"
+replace_state_value "$BAD_PACKAGE_STATE" "package" "wrong.package"
+STATE_FILE="$BAD_PACKAGE_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/bad-package-setup.out" 2>&1; then
+  fail "wrong package state accepted for setup"
+fi
+grep -q "package field" "$TMP/logs/bad-package-setup.out" || fail "package refusal missing"
+
+BAD_PERMISSION_STATE="$TMP/state/bad-permission.state"
+write_complete_state "$BAD_PERMISSION_STATE" "DEVICE-A"
+replace_state_value "$BAD_PERMISSION_STATE" "permission.POST_NOTIFICATIONS" "2"
+STATE_FILE="$BAD_PERMISSION_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/bad-permission-setup.out" 2>&1; then
+  fail "invalid permission state accepted for setup"
+fi
+grep -q "invalid permission" "$TMP/logs/bad-permission-setup.out" || fail "invalid permission refusal missing"
+
+BAD_APPOPS_STATE="$TMP/state/bad-appops.state"
+write_complete_state "$BAD_APPOPS_STATE" "DEVICE-A"
+replace_state_value "$BAD_APPOPS_STATE" "appops.MANAGE_EXTERNAL_STORAGE.present" "1"
+replace_state_value "$BAD_APPOPS_STATE" "appops.MANAGE_EXTERNAL_STORAGE.mode" ""
+STATE_FILE="$BAD_APPOPS_STATE"
+if validate_state_file_integrity setup >"$TMP/logs/bad-appops-setup.out" 2>&1; then
+  fail "missing appops mode accepted for setup"
+fi
+grep -q "missing appops mode" "$TMP/logs/bad-appops-setup.out" || fail "missing appops mode refusal missing"
+
+BAD_FLAG_STATE="$TMP/state/bad-flag.state"
+write_complete_state "$BAD_FLAG_STATE" "DEVICE-A"
+replace_state_value "$BAD_FLAG_STATE" "deviceidle_whitelisted" "yes"
+STATE_FILE="$BAD_FLAG_STATE"
+rc=0
+validate_state_file_integrity revert >"$TMP/logs/bad-flag-revert.out" 2>&1 || rc=$?
+check_eq "$rc" "2" "invalid flag revert fallback code"
+grep -q "invalid flag" "$TMP/logs/bad-flag-revert.out" || fail "invalid flag refusal missing"
+
+# --- P3-10: appops verification requires exact trimmed "No operations." ---
+export FAKE_APOPS_RESET_EFFECTIVE=1
+export FAKE_APOPS_RESET_DIR="$TMP/reset-state"
+mkdir -p "$FAKE_APOPS_RESET_DIR"
+export FAKE_APOPS_MANAGE="MANAGE_EXTERNAL_STORAGE: allow"
+export FAKE_APOPS_ALERT="SYSTEM_ALERT_WINDOW: allow"
+for mode in empty error-no-ops; do
+  STATE_FILE="$TMP/state/restore.state"
+  make_restore_state "$STATE_FILE"
+  rm -f "$FAKE_APOPS_RESET_DIR"/reset_*
+  unset FAKE_APOPS_GET_EMPTY FAKE_APOPS_GET_OVERFLOW
+  if [[ "$mode" == "empty" ]]; then
+    export FAKE_APOPS_GET_EMPTY=1
+  else
+    export FAKE_APOPS_GET_OVERFLOW="Error: No operations."
+  fi
+  export FAKE_ADB_LOG="$TMP/logs/restore-verify-${mode}.log"
+  restore_appops_from_state >"$TMP/logs/restore-verify-${mode}.out" 2>&1
+  grep -q 'shell appops reset excp.rikkahub.bot.debug$' "$FAKE_ADB_LOG" \
+    || fail "appops verification '$mode' did not trigger package-wide reset"
+  grep -q "unexpected appops verification output" "$TMP/logs/restore-verify-${mode}.out" \
+    || fail "appops verification '$mode' warning missing"
+done
+unset FAKE_APOPS_GET_EMPTY FAKE_APOPS_GET_OVERFLOW
+
+# --- P3-10: exit-0 error text in secure/appops snapshots aborts before state write ---
+ERR_SECURE_STATE="$TMP/state/fail-secure-error-text.state"
+if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/fail-out" \
+  FAKE_ADB_LOG="$TMP/logs/fail-secure-error.log" FAKE_ADB_SERIAL="FAILSERIAL" \
+  FAKE_SECURE_ERROR="Error: settings provider unavailable" \
+  bash "$SETUP" --skip-install --state-file "$ERR_SECURE_STATE" >"$TMP/logs/fail-secure-error.out" 2>&1; then
+  fail "setup accepted exit-0 error text for secure setting snapshot"
+fi
+[[ ! -e "$ERR_SECURE_STATE" ]] || fail "state file created after secure error text"
+grep -q "aborting state snapshot" "$TMP/logs/fail-secure-error.out" \
+  || fail "missing secure error-text abort message"
+
+ERR_APPOPS_STATE="$TMP/state/fail-appops-error-text.state"
+if PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/fail-out" \
+  FAKE_ADB_LOG="$TMP/logs/fail-appops-error.log" FAKE_ADB_SERIAL="FAILSERIAL" \
+  FAKE_APOPS_ERROR="Error: appops service unavailable" \
+  bash "$SETUP" --skip-install --state-file "$ERR_APPOPS_STATE" >"$TMP/logs/fail-appops-error.out" 2>&1; then
+  fail "setup accepted exit-0 error text for appops snapshot"
+fi
+[[ ! -e "$ERR_APPOPS_STATE" ]] || fail "state file created after appops error text"
+grep -q "aborting state snapshot" "$TMP/logs/fail-appops-error.out" \
+  || fail "missing appops error-text abort message"
+
+# --- P3-9: dry-run --serial verifies the selected device exists via adb -s get-state ---
+if ! PATH="$TMP/bin:$PATH" DEVICE_DEBUG_OUTPUT_ROOT="$TMP/dry-out" \
+  FAKE_ADB_LOG="$TMP/logs/dry-serial-ok.log" FAKE_ADB_SERIAL="DRYSERIAL" \
+  bash "$SETUP" --dry-run --skip-install --no-grants --serial DRYSERIAL \
+  >"$TMP/logs/dry-serial-ok.out" 2>&1; then
+  fail "dry-run rejected a matching connected --serial"
+fi
+grep -q -- '-s DRYSERIAL get-state' "$TMP/logs/dry-serial-ok.log" \
+  || fail "dry-run did not verify selected serial with adb -s get-state"
+grep -q "connected device serial: DRYSERIAL" "$TMP/logs/dry-serial-ok.out" \
+  || fail "dry-run matching serial output missing"
 
 echo "setup_device fake-adb selftest OK"

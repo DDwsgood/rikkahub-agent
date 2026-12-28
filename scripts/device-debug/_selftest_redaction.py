@@ -22,6 +22,7 @@ from _common import (
     load_redaction_secrets,
     parse_env_file,
     redact_json,
+    redact_json_document,
     redact_json_text,
     redact_text,
     request_id_slug,
@@ -250,6 +251,9 @@ def run() -> None:
             "SYNTHETIC_QUOTED_COMMENT_TOKEN=\"quoted-comment-secret-789\" # trailing comment\n"
             "SYNTHETIC_SINGLE_QUOTED_TOKEN='single-quoted-secret-012' # another comment\n"
             "SYNTHETIC_ESCAPED_QUOTED_TOKEN=\"escaped-\\\"quote-secret-345\" # comment\n"
+            "SYNTHETIC_UNKNOWN_ESCAPE_TOKEN=\"a\\qb\"\n"
+            "SYNTHETIC_TRAILING_BACKSLASH_TOKEN=\"abc\\\n"
+            "SYNTHETIC_UNTERMINATED_TOKEN=\"unterminated-secret\n"
             "PLAIN_VAR=plain-value\n",
             encoding="utf-8",
         )
@@ -264,6 +268,12 @@ def run() -> None:
               "env-file single-quoted value with trailing comment parsing failed")
         check(parsed_env.get("SYNTHETIC_ESCAPED_QUOTED_TOKEN") == 'escaped-"quote-secret-345',
               "env-file escaped quote parsing failed")
+        check(parsed_env.get("SYNTHETIC_UNKNOWN_ESCAPE_TOKEN") == "a\\qb",
+              "env-file unknown escape did not preserve backslash+character")
+        check(parsed_env.get("SYNTHETIC_TRAILING_BACKSLASH_TOKEN") == "abc\\",
+              "env-file trailing backslash inside quotes was dropped")
+        check(parsed_env.get("SYNTHETIC_UNTERMINATED_TOKEN") == "unterminated-secret",
+              "env-file unterminated quote handling changed unexpectedly")
         quoted_comment_value = parsed_env.get("SYNTHETIC_QUOTED_COMMENT_TOKEN") or ""
         check(" #" not in quoted_comment_value and not quoted_comment_value.endswith("comment"),
               "env-file trailing comment leaked into quoted value")
@@ -408,6 +418,27 @@ def run() -> None:
     check("part2" in parsed_structured["url"], "structured JSON redaction corrupted URL suffix")
     check(parsed_structured["apiKey"] == "<set>", "structured JSON redaction lost key masking")
 
+    # collect_diagnostics.save_json equivalent: secret-named fields + keys/values are redacted and
+    # the serialized document still parses directly with json.loads.
+    diag_secret = "DIAGNOSTIC_ALPHA_12345"
+    document_text, document_count = redact_json_document(
+        {
+            "apiKey": "raw-doc-secret",
+            f"note-{diag_secret}": f"value {diag_secret}",
+            "nested": [{"token": "raw-nested-secret"}],
+        },
+        [diag_secret],
+    )
+    document = json.loads(document_text)
+    check(document_count >= 2, "redact_json_document did not count key/value redactions")
+    check(diag_secret not in document_text, "redact_json_document leaked secret in key/value")
+    check("raw-doc-secret" not in document_text and "raw-nested-secret" not in document_text,
+          "redact_json_document leaked secret-key field")
+    check(document["apiKey"] == "<set>" and "note-***" in document,
+          "redact_json_document did not mask key or redact dict key")
+    check(document["note-***"] == "value ***", "redact_json_document value redaction mismatch")
+    check(document["nested"][0]["token"] == "<set>", "redact_json_document nested token mismatch")
+
     # Request ID file-slug helper stays filesystem-safe.
     simple_uuid = "0123456789abcdef0123456789abcdef"
     check(request_id_slug(simple_uuid) == simple_uuid, "plain UUID slug changed")
@@ -470,6 +501,36 @@ def run() -> None:
             os.fchmod = real_fchmod
         check(not cleanup_target.exists(),
               "write_private_bytes left a newly created file after fchmod failure")
+
+        # Existing files are replaced atomically: a mid-write failure preserves old content/mode
+        # and cleans the temporary file, while a successful overwrite enforces mode 0600.
+        existing_target = Path(tmp) / "existing.bin"
+        existing_target.write_bytes(b"old-bytes")
+        os.chmod(existing_target, 0o644)
+        real_fsync = os.fsync
+        try:
+            def failing_fsync(fd):
+                raise OSError("injected fsync failure")
+
+            os.fsync = failing_fsync
+            try:
+                write_private_bytes(existing_target, b"new-bytes")
+                raise AssertionError("write_private_bytes ignored fsync failure")
+            except OSError:
+                pass
+        finally:
+            os.fsync = real_fsync
+        check(existing_target.read_bytes() == b"old-bytes",
+              "failed atomic overwrite truncated or changed existing target")
+        check((existing_target.stat().st_mode & 0o777) == 0o644,
+              "failed atomic overwrite changed existing target mode")
+        leftovers = [p.name for p in Path(tmp).iterdir() if p.name.startswith(".existing.bin.")]
+        check(not leftovers, f"failed atomic overwrite left temp file(s): {leftovers}")
+        write_private_bytes(existing_target, b"new-bytes")
+        check(existing_target.read_bytes() == b"new-bytes",
+              "atomic overwrite did not replace existing target content")
+        check((existing_target.stat().st_mode & 0o777) == 0o600,
+              "atomic overwrite did not enforce 0600 mode")
 
     # --config-json dry-run warning must redact secret-looking unknown key names.
     with tempfile.TemporaryDirectory(prefix="rikkahub-warn-selftest-") as tmp:

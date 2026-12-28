@@ -29,8 +29,7 @@ from _common import (
     load_redaction_secrets,
     new_output_dir,
     read_secret_file_values,
-    redact_json,
-    redact_json_values,
+    redact_json_document,
     redact_text,
     require_device,
     run_adb,
@@ -129,11 +128,9 @@ def main() -> int:
 
     def save_json(name: str, obj: Any) -> None:
         nonlocal redaction_total
-        # Redact object string values before serialization so URL/secret fallback redaction
-        # cannot corrupt JSON syntax (e.g. escaped quotes inside query values).
-        redacted_obj = redact_json(obj)
-        redacted_obj, count = redact_json_values(redacted_obj, secrets)
-        text = json.dumps(redacted_obj, indent=2, ensure_ascii=False)
+        # Mask secret-key fields and redact object string keys/values before serialization so
+        # URL/secret fallback redaction cannot corrupt JSON syntax (e.g. escaped quotes).
+        text, count = redact_json_document(obj, secrets)
         redaction_total += count
         path = out_dir / name
         write_private_text(path, text)

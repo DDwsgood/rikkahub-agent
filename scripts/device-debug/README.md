@@ -46,17 +46,21 @@ abort; individual grant commands are best-effort because OEM/Android versions ma
   `SYSTEM_ALERT_WINDOW`, and known permission grant states to a 0600 host state file (no secrets):
   `$DEVICE_DEBUG_OUTPUT_ROOT/device-state/setup-<actual-adb-serial>.state`
   (default output root `/home/ddwsgood/swarm-research/device-debug`; override with `--state-file`,
-  which rejects state paths whose final component or any ancestor is a symlink, as well as
-  directory/non-regular targets). The file records the actual serial returned by
-  `adb get-serialno` and must carry `version=1` plus all required fields; setup refuses an
-  existing incomplete/corrupt state file, while `--revert` warns and falls back to surgical
-  removal. Setup, `--revert`, and `--dry-run` (when a device is reachable) validate the serial
-  against the currently connected device and refuse on mismatch so state from device A is not
-  reused/restored on device B; `--dry-run --serial X` also refuses when the reachable device
-  reports a different serial. Critical settings/appops/permission/whitelist reads use strict
-  error checks: adb failure, empty output, or non-empty error text (exit code 0) aborts before
-  any state file is written, avoiding incomplete snapshots. Appops parsing accepts Android
-  15/16 `Uid mode:`/`Default mode:` lines and dual-line output, but only the first valid
+  which lexically normalizes `.`/`..`/repeated slashes before validation and rejects state paths
+  whose final component or any ancestor is a symlink, as well as directory/non-regular targets).
+  The file records the actual serial returned by `adb get-serialno` and must carry `version=1`
+  plus all required fields with non-empty values, `package` equal to the debug package, valid
+  `0|1` flags/permissions, and valid appops presence/modes; duplicate keys or malformed lines are
+  also rejected. Setup refuses an existing incomplete/corrupt state file, while `--revert` warns
+  and falls back to surgical removal. Setup, `--revert`, and `--dry-run` (when a device is
+  reachable) validate the serial against the currently connected device and refuse on mismatch
+  so state from device A is not reused/restored on device B. `--dry-run --serial X` performs the
+  read-only `adb -s X get-state` check and refuses if X is not connected (or if adb reports a
+  different serial); without `--serial` it queries the reachable device serial via
+  `get-serialno`. Critical settings/appops/permission/whitelist reads use strict error checks:
+  adb failure, empty output, or non-empty error text (exit code 0) aborts before any state file
+  is written, avoiding incomplete snapshots. Appops parsing accepts Android 15/16
+  `Uid mode:`/`Default mode:` lines and dual-line output, but only the first valid
   `allow|deny|ignore|foreground|default` mode is recorded/restored (separate Uid vs package
   modes are not preserved). Existing matching state files are reused so a second setup run
   preserves the true pre-setup baseline. The state file is written via a private temp directory
@@ -83,15 +87,18 @@ For appops recorded as originally absent (`No operations`/empty), revert request
 `appops reset <pkg> <op>`; because current AOSP only implements package-wide
 `appops reset <pkg>` (rejecting a second argument), the script verifies the result and falls
 back to package-wide reset when a mode remains, when the verification read fails, or when it
-returns unexpected non-`No operations.` text; it then re-applies any originally-present tracked
-appops (other appops of the dedicated debug package may therefore be reset). If the state file is missing (for
+returns empty or anything other than the exact trimmed `No operations.` text; it then re-applies
+any originally-present tracked appops (other appops of the dedicated debug package may therefore
+be reset). If the state file is missing (for
 example, grants were applied by an older script) or its serial is unreadable during revert, it
 falls back to surgical removal with appops reset and warns that pre-existing package-level grants
 may be revoked. A state file for a different device serial is refused rather than reused. Any
 entries added to the same recorded secure-setting keys *after* setup are overwritten by the
 saved snapshot. `--dry-run` prints commands and the state path without writing state files or
 changing the device (it only performs the read-only serial check when adb/device is available;
-mismatch with `--serial` or a saved state file is refused).
+without `--serial` it compares a saved state file with the reachable `get-serialno`, and with
+`--serial X` it verifies `adb -s X get-state` is `device`; unknown/mismatched serials are
+refused).
 
 Manual equivalents are documented at the end of this file. No port forwarding is required for
 the bridge; the existing `DeviceSmokeTest` manages its own `adb reverse` when used.
@@ -461,12 +468,15 @@ variants (>=4 chars containing letters) longest-first with occurrence counts, pl
 `sk-...` patterns and URL userinfo/secret-query fallbacks in **every text artifact** before
 writing. `redact_json` matches secret-looking key substrings/regex (including `proxyPassword`,
 `telegramToken`, `authorization`, `apiKey`, etc.) while preserving boolean presence flags such as
-`hasApiKey`/`tokenSet`. Screenshot/private output files are written through
-`os.open(O_NOFOLLOW, ..., 0o600)`/fchmod, so pre-existing symlink targets are refused and files
-are never briefly world-readable. It never prints secret values. Dry-run summaries are
-redacted per string value (including URL userinfo/escaped-slash/protocol-relative URLs and
+`hasApiKey`/`tokenSet`; `save_json` also redacts JSON string keys and values through
+`redact_json_document` before `json.dumps`. Screenshot/private output files are written to a
+same-directory temp file created with `O_EXCL`, `fchmod` 0600, fsynced, and atomically installed
+with `os.replace`, while symlink targets and parent symlinks are refused; an existing target is
+never left truncated if writing fails. It never prints secret values. Dry-run summaries are
+redacted per string key/value (including URL userinfo/escaped-slash/protocol-relative URLs and
 secret query values) before JSON serialization with loaded env-file/env-var secrets, so
-`json.loads` still succeeds. Run the synthetic-value self-tests with
+`json.loads` still succeeds. Env parsing preserves unknown escapes and deterministically handles
+unterminated quotes. Run the synthetic-value self-tests with
 `PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/device-debug/_selftest_redaction.py` and
 `PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/device-debug/test_debug_consistency.py`. Options:
 `--output`, `--skip-status`, `--skip-logcat`, `--logcat-lines`, `--redact-env`, plus the

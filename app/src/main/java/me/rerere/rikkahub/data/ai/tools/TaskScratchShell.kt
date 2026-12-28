@@ -148,21 +148,25 @@ internal data class ScratchDirLayout(
         ensureBaseDirStrict()
         val repaired = mutableListOf<String>()
         for ((top, rels) in TOP_LEVEL_DIR_SPECS) {
-            if (!isTopTreeValid(top, rels)) {
+            val topAttrs = runCatching { WorkspaceSafeFiles.statEntryNoFollow(baseDir, top) }.getOrNull()
+            val topTypeValid = topAttrs != null && !topAttrs.isSymbolicLink && topAttrs.isDirectory
+            if (!topTypeValid) {
                 repairTopTreeNoFollow(top, rels)
                 repaired += top
-            } else {
-                // Type is valid: try to restore missing owner access in place before rebuilding.
-                // applyTopModes walks TOP_LEVEL_DIR_SPECS order (parent before child), so it can
-                // restore a 000 directory and then its children without deleting any contents.
-                val ownerAccessMissing = !hasRequiredOwnerAccessForTop(rels)
-                val modesApplied = runCatching { applyTopModes(rels) }.isSuccess
-                if (!modesApplied) {
-                    repairTopTreeNoFollow(top, rels)
-                    repaired += top
-                } else if (ownerAccessMissing) {
-                    repaired += top
-                }
+                continue
+            }
+            // The top-level directory is a real directory. Restore modes in place (parent before
+            // child) BEFORE validating nested entries: a 000 parent cannot be opened to stat its
+            // children, and that must be treated as permission drift, not as a missing/symlink tree
+            // that would delete guest contents such as /tmp artifacts.
+            val ownerAccessMissing = !hasRequiredOwnerAccessForTop(rels)
+            val modesApplied = runCatching { applyTopModes(rels) }.isSuccess
+            val treeValidAfterModes = modesApplied && isTopTreeValid(top, rels)
+            if (!treeValidAfterModes) {
+                repairTopTreeNoFollow(top, rels)
+                repaired += top
+            } else if (ownerAccessMissing) {
+                repaired += top
             }
         }
         return repaired

@@ -309,12 +309,12 @@ class OwnedTurnStopDecisionTest {
         )
 
         val chatServiceSource = repoFile("src/main/java/me/rerere/rikkahub/service/ChatService.kt").readText()
-        val stopStart = chatServiceSource.indexOf("suspend fun stopGeneration(")
-        val stopEnd = chatServiceSource.indexOf("suspend fun stopGenerationForOwnedTurn(", stopStart)
-        assertTrue(stopStart >= 0 && stopEnd > stopStart)
-        val stopBody = chatServiceSource.substring(stopStart, stopEnd)
+        val chatStopStart = chatServiceSource.indexOf("suspend fun stopGeneration(")
+        val chatStopEnd = chatServiceSource.indexOf("suspend fun stopGenerationForOwnedTurn(", chatStopStart)
+        assertTrue(chatStopStart >= 0 && chatStopEnd > chatStopStart)
+        val stopBody = chatServiceSource.substring(chatStopStart, chatStopEnd)
         assertTrue("stopGeneration must cancel pending tools", stopBody.contains("cancelPendingToolsByUser("))
-        val ownedStopBody = chatServiceSource.substring(stopEnd)
+        val ownedStopBody = chatServiceSource.substring(chatStopEnd)
         assertTrue(
             "stopGenerationForOwnedTurn must use the ownership decision",
             ownedStopBody.contains("shouldStopOwnedConversation("),

@@ -61,6 +61,27 @@ class PendingRestoreTest {
         assertEquals("subsequent user changes", database().readText())
     }
 
+    @Test fun beforeCommitRunsOnlyAfterInstallAndNotOnRollback() = runBlocking {
+        write(database(), "old database")
+        write(File(database().path + "-wal"), "old wal")
+        stage(restore())
+        var hookCalls = 0
+        try {
+            restore().apply(beforeCommit = { hookCalls++ }) { throw IOException("Disk full") }
+            error("Expected failure")
+        } catch (_: RestoreFailedException) {
+            assertEquals(0, hookCalls)
+            assertEquals("old database", database().readText())
+        }
+        stage(restore())
+        restore().apply(beforeCommit = {
+            hookCalls++
+            // Live files are already installed when the hook runs, before the journal commits.
+            assertEquals("new database", database().readText())
+        }) { }
+        assertEquals(1, hookCalls)
+    }
+
     @Test fun failedSettingsWriteRestoresOriginalDatabaseAndSidecarsAndCanRetry() = runBlocking {
         write(database(), "old database")
         write(File(database().path + "-wal"), "old wal")

@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.db.fts
 
 import android.database.sqlite.SQLiteDatabaseCorruptException
+import android.database.sqlite.SQLiteException
 import android.util.Log
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
@@ -141,12 +142,22 @@ internal fun classifyOnlyFtsCorruption(problems: List<String>): Set<FtsTable>? {
     return tables.takeIf { it.isNotEmpty() }
 }
 
-/** Best-effort source read: returns fallback on ordinary failures, never hides corruption. */
+/** Result of a full `PRAGMA integrity_check` used before any destructive recovery write. */
+internal sealed interface FtsIntegrityState {
+    data object Healthy : FtsIntegrityState
+    data class OnlyFtsCorrupt(val tables: Set<FtsTable>) : FtsIntegrityState
+    data class Unsafe(val problems: List<String>) : FtsIntegrityState
+    data class CheckFailed(val cause: Throwable) : FtsIntegrityState
+}
+
+/** Best-effort source read: returns fallback on ordinary failures, never hides SQLite errors. */
 private suspend fun <T> bestEffortRead(fallback: T, block: suspend () -> T): T = try {
     block()
 } catch (e: CancellationException) {
     throw e
 } catch (e: SQLiteDatabaseCorruptException) {
+    throw e
+} catch (e: SQLiteException) {
     throw e
 } catch (_: Exception) {
     fallback
@@ -173,39 +184,53 @@ class MessageFtsManager(private val database: AppDatabase) {
     }
 
     /**
-     * Called after an index operation throws SQLITE_CORRUPT. Runs PRAGMA quick_check and only
-     * when every reported problem is an FTS5 malformed-inverted-index error for message_fts /
-     * memory_fts drops and recreates both derived FTS tables in one transaction (FTS5 xDestroy
-     * removes the shadow tables). Returns null when the main database itself may be corrupt or
-     * the check/DDL fails: the caller must rethrow and must not perform extra writes.
+     * Runs a full `PRAGMA integrity_check` (not `quick_check`, which skips index/UNIQUE
+     * consistency checks and can hide mixed main-database corruption) and classifies it with
+     * the strict FTS-only allow-list. The explicit 1000-row limit still fails closed because
+     * FTS5 reports at most one xIntegrity message per virtual table; a truncated result can
+     * therefore never consist solely of allowed FTS rows.
      */
-    suspend fun resetIfOnlyIndexCorrupt(): FtsResetResult? = withContext(Dispatchers.IO) {
+    internal suspend fun checkIntegrity(): FtsIntegrityState = withContext(Dispatchers.IO) {
         val problems = try {
-            db.query("PRAGMA quick_check").use { cursor ->
+            db.query("PRAGMA integrity_check(1000)").use { cursor ->
                 buildList<String> { while (cursor.moveToNext()) add(cursor.getString(0)) }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "resetIfOnlyIndexCorrupt: quick_check failed", e)
-            return@withContext null
+            Log.e(TAG, "checkIntegrity: integrity_check failed", e)
+            return@withContext FtsIntegrityState.CheckFailed(e)
         }
-        val tables = classifyOnlyFtsCorruption(problems) ?: run {
-            Log.e(TAG, "resetIfOnlyIndexCorrupt: not an index-only corruption, quick_check=$problems")
-            return@withContext null
+        if (problems == listOf("ok")) return@withContext FtsIntegrityState.Healthy
+        val tables = classifyOnlyFtsCorruption(problems)
+            ?: return@withContext FtsIntegrityState.Unsafe(problems)
+        FtsIntegrityState.OnlyFtsCorrupt(tables)
+    }
+
+    /**
+     * Called after an index operation throws SQLITE_CORRUPT. Runs full PRAGMA integrity_check
+     * and only when every reported problem is an FTS5 malformed-inverted-index error for
+     * message_fts / memory_fts drops and recreates both derived FTS tables in one transaction
+     * (FTS5 xDestroy removes the shadow tables). Returns null when the main database itself may
+     * be corrupt or the check/DDL fails: the caller must rethrow and must not perform extra
+     * writes.
+     */
+    suspend fun resetIfOnlyIndexCorrupt(): FtsResetResult? {
+        val state = checkIntegrity()
+        val onlyFts = state as? FtsIntegrityState.OnlyFtsCorrupt ?: run {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: not an FTS-only corruption: $state")
+            return null
         }
         try {
-            database.withTransaction {
-                dropAndRecreateFtsTablesLocked()
-            }
+            dropAndRecreate()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "resetIfOnlyIndexCorrupt: drop/recreate failed; file preserved", e)
-            return@withContext null
+            return null
         }
-        Log.w(TAG, "resetIfOnlyIndexCorrupt: recreated FTS tables=$tables")
-        FtsResetResult(tables)
+        Log.w(TAG, "resetIfOnlyIndexCorrupt: recreated FTS tables=${onlyFts.tables}")
+        return FtsResetResult(onlyFts.tables)
     }
 
     suspend fun indexConversation(conversation: Conversation) =

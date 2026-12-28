@@ -1724,6 +1724,8 @@
   <string name="doctor_detail_db_integrity_ok">PRAGMA integrity_check returned ok.</string>
   <string name="doctor_detail_db_integrity_result">Integrity check returned: %1$s</string>
   <string name="doctor_detail_db_integrity_timeout">Integrity check timed out or failed.</string>
+  <string name="doctor_detail_db_search_index_ok">No pending search-index rebuild.</string>
+  <string name="doctor_detail_db_search_index_pending">Search-index rebuild is pending. It resumes on next launch or can be rebuilt now.</string>
   <string name="doctor_detail_db_version_ok">v%1$d — migrations completed, schema is consistent.</string>
   <string name="doctor_detail_dns_ok">dns.google resolved within 2.5 s.</string>
   <string name="doctor_detail_granted">Granted.</string>
@@ -2453,6 +2455,7 @@
   <string name="doctor_check_files">Files</string>
   <string name="doctor_check_db_version">Database schema version</string>
   <string name="doctor_check_db_integrity">DB integrity_check</string>
+  <string name="doctor_check_db_search_index">Search index rebuild</string>
   <string name="doctor_check_workflows">Workflows</string>
   <string name="doctor_check_scheduled_jobs">Scheduled jobs</string>
   <string name="doctor_check_stranded_runs">Stranded scheduled-job runs</string>

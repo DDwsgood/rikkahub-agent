@@ -6,6 +6,7 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import androidx.annotation.StringRes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -25,6 +26,7 @@ import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.AppDatabase
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -183,6 +185,8 @@ class DoctorChecks(
     private val skillManager: SkillManager? = null,
     // Doctor refresh: backs the service.mcp_servers row. Nullable + defaulted same as the others.
     private val mcpManager: McpManager? = null,
+    // Durable FTS recovery marker; nullable for legacy test construction paths.
+    private val searchIndexMaintenance: SearchIndexMaintenance? = null,
 ) {
     private fun str(@StringRes id: Int, vararg args: Any): String = context.getString(id, *args)
 
@@ -1110,6 +1114,23 @@ class DoctorChecks(
 
     // ----- Database --------------------------------------------------------------------
 
+    /** Never reports success when repair is queued/deferred or fails; cancellation propagates. */
+    private suspend fun rebuildSearchIndexForDoctor(): AutoFixResult = try {
+        val n = conversationRepository.repairAndRebuildIndexes()
+        AutoFixResult(ok = true, message = context.getString(R.string.doctor_fix_db_rebuilt, n))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        AutoFixResult(
+            ok = false,
+            message = context.getString(
+                R.string.doctor_fix_db_repair_failed,
+                t::class.simpleName ?: "?",
+                t.message ?: "?",
+            ),
+        )
+    }
+
     private suspend fun databaseChecks(enabled: Set<LocalToolOption>): List<DoctorCheck> = buildList {
         // Migration version
         val version = runCatching { database.openHelper.readableDatabase.version }.getOrDefault(-1)
@@ -1158,17 +1179,25 @@ class DoctorChecks(
                 severity = if (integrityOk) Severity.OK else Severity.FAIL,
                 fix = if (onlyFtsCorrupt) FixAction.AutoFix(
                     label = context.getString(R.string.doctor_fix_rebuild_index),
-                    run = {
-                        runCatching {
-                            val n = conversationRepository.repairAndRebuildIndexes()
-                            AutoFixResult(ok = true, message = context.getString(R.string.doctor_fix_db_rebuilt, n))
-                        }.getOrElse {
-                            AutoFixResult(
-                                ok = false,
-                                message = context.getString(R.string.doctor_fix_db_repair_failed, it::class.simpleName ?: "?", it.message ?: "?"),
-                            )
-                        }
-                    },
+                    run = { rebuildSearchIndexForDoctor() },
+                ) else null,
+            )
+        )
+        val indexRebuildPending = searchIndexMaintenance?.hasPendingRebuild() == true
+        add(
+            DoctorCheck(
+                id = "db.search_index",
+                category = DoctorCategory.Database,
+                label = context.getString(R.string.doctor_check_db_search_index),
+                detail = if (indexRebuildPending) {
+                    context.getString(R.string.doctor_detail_db_search_index_pending)
+                } else {
+                    context.getString(R.string.doctor_detail_db_search_index_ok)
+                },
+                severity = if (indexRebuildPending) Severity.WARN else Severity.OK,
+                fix = if (indexRebuildPending && integrityOk) FixAction.AutoFix(
+                    label = context.getString(R.string.doctor_fix_rebuild_index),
+                    run = { rebuildSearchIndexForDoctor() },
                 ) else null,
             )
         )

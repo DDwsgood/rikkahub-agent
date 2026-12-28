@@ -4,10 +4,18 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
+import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -32,6 +40,7 @@ class BackupManagerTest {
 
     @Before fun setUp() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
+        app.getSharedPreferences("fts_index_recovery", Context.MODE_PRIVATE).edit().clear().commit()
         directory = Files.createTempDirectory(app.cacheDir.toPath(), "backup-manager-test-").toFile()
         context = object : ContextWrapper(app) {
             override fun getApplicationContext(): Context = this
@@ -50,6 +59,128 @@ class BackupManagerTest {
     @After fun tearDown() {
         liveDatabase.close()
         directory.deleteRecursively()
+        InstrumentationRegistry.getInstrumentation().targetContext
+            .getSharedPreferences("fts_index_recovery", Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
+    @Test fun restoreUpstreamBackupWithoutFtsRebuildsSearchIndex() = runBlocking {
+        val archive = File(directory, "upstream-missing-fts.zip")
+        writeSourceArchive(archive, corruptFts = false, dropFts = true)
+
+        manager.stageRestore(archive, includeDatabase = true, includeFiles = false, includeSettings = false)
+        liveDatabase.close()
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+
+        liveDatabase = AppDatabaseFactory.create(context)
+        val appScope = AppScope()
+        try {
+            val fts = MessageFtsManager(liveDatabase)
+            val maintenance = SearchIndexMaintenance(
+                context = context,
+                database = liveDatabase,
+                messageFtsManager = fts,
+                conversationDAO = liveDatabase.conversationDao(),
+                messageNodeDAO = liveDatabase.messageNodeDao(),
+                favoriteDAO = liveDatabase.favoriteDao(),
+                appScope = appScope,
+            )
+            assertTrue("restore must schedule a full FTS rebuild", maintenance.hasPendingRebuild())
+            assertTrue("restored upstream backup initially has empty FTS", fts.search("restoretoken").isEmpty())
+
+            maintenance.resumePendingRebuildIfNeeded()
+            withTimeout(10_000) {
+                while (maintenance.hasPendingRebuild() || fts.search("restoretoken").isEmpty()) {
+                    delay(50)
+                }
+            }
+            assertEquals(1, fts.search("restoretoken").size)
+            assertFalse(maintenance.hasPendingRebuild())
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test fun restoreFtsOnlyCorruptBackupIsAcceptedAndRebuilt() = runBlocking {
+        val archive = File(directory, "fts-corrupt.zip")
+        writeSourceArchive(archive, corruptFts = true, dropFts = false)
+
+        manager.stageRestore(archive, includeDatabase = true, includeFiles = false, includeSettings = false)
+        liveDatabase.close()
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+
+        liveDatabase = AppDatabaseFactory.create(context)
+        val appScope = AppScope()
+        try {
+            val fts = MessageFtsManager(liveDatabase)
+            val maintenance = SearchIndexMaintenance(
+                context = context,
+                database = liveDatabase,
+                messageFtsManager = fts,
+                conversationDAO = liveDatabase.conversationDao(),
+                messageNodeDAO = liveDatabase.messageNodeDao(),
+                favoriteDAO = liveDatabase.favoriteDao(),
+                appScope = appScope,
+            )
+            assertTrue("restore must schedule a full FTS rebuild", maintenance.hasPendingRebuild())
+
+            maintenance.resumePendingRebuildIfNeeded()
+            withTimeout(10_000) {
+                while (maintenance.hasPendingRebuild() || fts.search("restoretoken").isEmpty()) {
+                    delay(50)
+                }
+            }
+            assertEquals(1, fts.search("restoretoken").size)
+            assertFalse(maintenance.hasPendingRebuild())
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    private suspend fun writeSourceArchive(archive: File, corruptFts: Boolean, dropFts: Boolean) {
+        val source = File(directory, "source-${archive.nameWithoutExtension}")
+        val room = AppDatabaseFactory.create(context, source.path)
+        try {
+            val db = room.openHelper.writableDatabase
+            val conversationId = java.util.UUID.randomUUID().toString()
+            val nodeId = java.util.UUID.randomUUID().toString()
+            room.conversationDao().insert(
+                me.rerere.rikkahub.data.db.entity.ConversationEntity(
+                    id = conversationId,
+                    assistantId = DEFAULT_ASSISTANT_ID.toString(),
+                    title = "Restored",
+                    nodes = "[]",
+                    createAt = 1,
+                    updateAt = 2,
+                    chatSuggestions = "[]",
+                    isPinned = false,
+                )
+            )
+            room.messageNodeDao().insert(
+                me.rerere.rikkahub.data.db.entity.MessageNodeEntity(
+                    id = nodeId,
+                    conversationId = conversationId,
+                    nodeIndex = 0,
+                    messages = JsonInstant.encodeToString(listOf(UIMessage.user("restoretoken"))),
+                    selectIndex = 0,
+                )
+            )
+            if (corruptFts) {
+                db.execSQL(
+                    "INSERT INTO message_fts(text, node_id, message_id, conversation_id, title, update_at) " +
+                        "VALUES ('restoretoken', ?, ?, ?, 'Restored', '2')",
+                    arrayOf(nodeId, nodeId, conversationId),
+                )
+                db.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+            }
+            if (dropFts) {
+                db.execSQL("DROP TABLE IF EXISTS message_fts")
+                db.execSQL("DROP TABLE IF EXISTS memory_fts")
+            }
+            DatabaseBackup.checkpoint(db)
+        } finally {
+            room.close()
+        }
+        ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source) }
     }
 
     @Test fun oldArchiveIgnoresShmAndLeavesLiveDatabaseUntouchedUntilStartup() = runBlocking {

@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.setting.doctor
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,8 +29,13 @@ class DoctorViewModel(
         if (_state.value.running) return
         viewModelScope.launch {
             _state.value = _state.value.copy(running = true)
-            val results = runCatching { checks.runAll() }
-                .getOrElse { t -> listOf(checks.errorRow(t)) }
+            val results = try {
+                checks.runAll()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                listOf(checks.errorRow(t))
+            }
             _state.value = State(
                 results = results,
                 running = false,
@@ -38,13 +44,18 @@ class DoctorViewModel(
         }
     }
 
-    suspend fun applyAutoFix(fix: FixAction.AutoFix): AutoFixResult =
-        runCatching { fix.run() }.getOrElse {
-            AutoFixResult(ok = false, message = "${it::class.simpleName}: ${it.message.orEmpty()}")
-        }.also {
-            // Re-run all checks so the fix's effect shows up.
-            runAll()
+    suspend fun applyAutoFix(fix: FixAction.AutoFix): AutoFixResult {
+        val result = try {
+            fix.run()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            AutoFixResult(ok = false, message = "${t::class.simpleName}: ${t.message.orEmpty()}")
         }
+        // Re-run all checks so the fix's effect (including any pending-rebuild state) shows up.
+        runAll()
+        return result
+    }
 
     /** Plain-text dump suitable for copying to a support chat. Shared formatter. */
     fun buildReport(): String = DoctorReport.format(app, _state.value.results)

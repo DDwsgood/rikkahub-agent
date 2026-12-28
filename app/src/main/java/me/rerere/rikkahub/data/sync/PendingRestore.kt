@@ -54,7 +54,10 @@ internal class PendingRestore(
         }
     }
 
-    suspend fun apply(restoreSettings: suspend (String) -> Unit): Boolean {
+    suspend fun apply(
+        beforeCommit: () -> Unit = {},
+        restoreSettings: suspend (String) -> Unit,
+    ): Boolean {
         // Completed/failed remnants must never be replayed; stale failed isolation dirs are purged.
         cleanupAbandoned()
         if (!pending.isDirectory) return false
@@ -127,6 +130,12 @@ internal class PendingRestore(
             throw RestoreFailedException(e)
         }
 
+        // Persist any post-database-restore recovery state before the pending journal is
+        // committed away. If the process dies after this hook or the commit move fails, the
+        // next launch retries the restore deterministically and the pending marker remains set.
+        if (entries.any { it.install && it.path == "database/${databaseFile.name}" }) {
+            beforeCommit()
+        }
         // Commit by removing the pending name atomically before any live connection can be opened.
         // If this move fails, startup must block: the files are installed but the pending journal
         // remains, so the next launch can retry the same installation deterministically.

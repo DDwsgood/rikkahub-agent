@@ -1,17 +1,37 @@
 package me.rerere.rikkahub.data.sync
 
 import android.content.Context
+import android.util.Log
 import androidx.sqlite.db.SupportSQLiteDatabase
+import io.requery.android.database.DatabaseErrorHandler
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
+import me.rerere.rikkahub.data.db.fts.MEMORY_FTS_CREATE_SQL
+import me.rerere.rikkahub.data.db.fts.MESSAGE_FTS_CREATE_SQL
+import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.FileFolders
 import java.io.File
+
+private const val TAG = "DatabaseBackup"
 
 internal object DatabaseBackup {
     const val ARCHIVE_DATABASE = "rikka_hub.db"
     const val WAL = "rikka_hub-wal"
     const val SHM = "rikka_hub-shm"
+
+    /**
+     * Log only: never throw from the error handler (requery's open cleanup only catches
+     * SQLiteException) and never let the framework delete the staged copy. The subsequent
+     * integrity_check or open failure still rejects the backup while preserving diagnostics.
+     */
+    private val keepFilesOnCorruption = DatabaseErrorHandler { database ->
+        Log.e(
+            TAG,
+            "normalize: corruption reported on staged database; preserving file: " +
+                runCatching { database.path }.getOrNull(),
+        )
+    }
 
     /** VACUUM INTO includes committed WAL contents in a consistent, standalone snapshot. */
     fun createSnapshot(database: SupportSQLiteDatabase, destination: File) {
@@ -26,18 +46,45 @@ internal object DatabaseBackup {
             context,
             SQLiteDatabaseConfiguration(databaseFile.absolutePath, SQLiteDatabase.OPEN_READWRITE)
         )
-        SQLiteDatabase.openDatabase(configuration, null) {
-            error("Backup database is corrupt")
-        }.use { database ->
+        SQLiteDatabase.openDatabase(configuration, null, keepFilesOnCorruption).use { database ->
             checkpoint(database)
-            database.query("PRAGMA integrity_check").use { cursor ->
-                check(cursor.moveToFirst() && cursor.getString(0) == "ok" && !cursor.moveToNext()) {
-                    "Backup database failed its integrity check"
+            val problems = readIntegrityProblems(database)
+            when {
+                problems == listOf("ok") -> Unit
+                classifyOnlyFtsCorruption(problems) != null -> {
+                    // Main data is intact; only the derived FTS inverted index is damaged.
+                    // Reset both virtual tables (xDestroy drops their shadow tables) so the
+                    // staged copy passes validation; the post-restore rebuild repopulates them.
+                    try {
+                        database.beginTransaction()
+                        try {
+                            database.execSQL("DROP TABLE IF EXISTS message_fts")
+                            database.execSQL("DROP TABLE IF EXISTS memory_fts")
+                            database.execSQL(MESSAGE_FTS_CREATE_SQL.trimIndent())
+                            database.execSQL(MEMORY_FTS_CREATE_SQL.trimIndent())
+                            database.setTransactionSuccessful()
+                        } finally {
+                            database.endTransaction()
+                        }
+                    } catch (e: Exception) {
+                        throw IllegalStateException("Backup database FTS reset failed", e)
+                    }
+                    check(readIntegrityProblems(database) == listOf("ok")) {
+                        "Backup database failed its integrity check after FTS reset"
+                    }
+                    // Flush the reset DDL so removeSidecars can delete the empty WAL.
+                    checkpoint(database)
                 }
+                else -> error("Backup database failed its integrity check: ${problems.take(5)}")
             }
         }
         removeSidecars(databaseFile)
     }
+
+    private fun readIntegrityProblems(database: SQLiteDatabase): List<String> =
+        database.query("PRAGMA integrity_check(1000)").use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        }
 
     fun checkpoint(database: SupportSQLiteDatabase) {
         database.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->

@@ -384,6 +384,8 @@ val appModule = module {
             // Doctor refresh: skills.* and service.mcp_servers rows.
             skillManager = get(),
             mcpManager = get(),
+            // Show durable FTS recovery/rebuild state and avoid reporting deferred repair as done.
+            searchIndexMaintenance = get(),
         )
     }
 }

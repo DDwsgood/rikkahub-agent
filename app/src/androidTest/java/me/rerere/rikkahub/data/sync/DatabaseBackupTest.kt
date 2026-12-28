@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
+import me.rerere.rikkahub.data.db.fts.MESSAGE_FTS_CREATE_SQL
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -80,13 +81,92 @@ class DatabaseBackupTest {
     @Test fun corruptDatabaseIsRejected() {
         val file = File(directory, "invalid")
         file.writeText("not a SQLite database")
-        var failed = false
+        File(file.path + "-wal").writeText("dummy wal")
+        var failure: Throwable? = null
         try {
             DatabaseBackup.normalize(context, file)
-        } catch (_: Exception) {
-            failed = true
+        } catch (e: Throwable) {
+            failure = e
         }
-        assertTrue("Corrupt backup must not be published", failed)
+        assertTrue("Corrupt backup must not be published", failure != null)
+        assertFalse(
+            "Corruption handler must not throw IllegalStateException through requery cleanup",
+            failure?.message == "Backup database is corrupt",
+        )
         assertTrue("Corrupt backup file must be preserved for diagnostics", file.isFile)
+        assertTrue("Corrupt backup sidecars must be preserved for diagnostics", File(file.path + "-wal").isFile)
+    }
+
+    @Test fun mixedOrdinaryIndexAndFtsCorruptionBackupIsRejected() {
+        val file = File(directory, "mixed-corrupt")
+        val db = open(file)
+        val pageSize = db.query("PRAGMA page_size").use { c -> assertTrue(c.moveToFirst()); c.getInt(0) }
+        db.execSQL("CREATE TABLE probe (id INTEGER PRIMARY KEY, value TEXT)")
+        db.execSQL("CREATE INDEX idx_probe_value ON probe(value)")
+        db.execSQL("INSERT INTO probe(id, value) VALUES (1, 'probe_value_aaaa')")
+        val rootPage = db.query(
+            "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_probe_value'"
+        ).use { c -> assertTrue(c.moveToFirst()); c.getInt(0) }
+        db.execSQL("CREATE VIRTUAL TABLE message_fts USING fts5(text)")
+        db.execSQL("INSERT INTO message_fts(text) VALUES ('mixed corrupt')")
+        db.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+        db.query("PRAGMA quick_check").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertTrue(cursor.getString(0).contains("malformed inverted index for FTS5 table main.message_fts"))
+        }
+        db.close()
+
+        val bytes = file.readBytes()
+        val pageStart = (rootPage - 1) * pageSize
+        val pageEnd = minOf(bytes.size, pageStart + pageSize)
+        val needle = "probe_value_aaaa"
+        val pageText = String(bytes, pageStart, pageEnd - pageStart, Charsets.ISO_8859_1)
+        val inPage = pageText.indexOf(needle)
+        assertTrue("probe index key must be in its leaf page", inPage >= 0)
+        bytes[pageStart + inPage + needle.length - 1] = 'b'.code.toByte()
+        file.writeBytes(bytes)
+
+        var failure: Throwable? = null
+        try {
+            DatabaseBackup.normalize(context, file)
+        } catch (e: Throwable) {
+            failure = e
+        }
+        assertTrue("Mixed FTS + index corruption backup must be rejected", failure != null)
+        assertTrue("Rejected backup file must be preserved", file.isFile)
+    }
+
+    @Test fun ftsOnlyCorruptBackupIsAcceptedAndReset() {
+        val file = File(directory, "fts-corrupt")
+        open(file).use { db ->
+            db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
+            db.execSQL(MESSAGE_FTS_CREATE_SQL.trimIndent())
+            db.execSQL("INSERT INTO messages(text) VALUES ('keep authoritative row')")
+            db.execSQL(
+                "INSERT INTO message_fts(text, node_id, message_id, conversation_id, title, update_at) " +
+                    "VALUES ('repairable index row', 'n1', 'm1', 'c1', 'title', '1')"
+            )
+            // Corrupt only the derived FTS5 inverted index.
+            db.execSQL("DELETE FROM message_fts_data WHERE id > 10")
+            db.query("PRAGMA quick_check").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertTrue(
+                    cursor.getString(0).contains("malformed inverted index for FTS5 table main.message_fts")
+                )
+            }
+        }
+        DatabaseBackup.normalize(context, file)
+        assertTrue("Accepted FTS-corrupt backup must still exist", file.isFile)
+        open(file).use { db ->
+            db.query("PRAGMA integrity_check").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("ok", cursor.getString(0))
+                assertFalse(cursor.moveToNext())
+            }
+            // Main data survives; the damaged derived table was recreated empty for the
+            // post-restore full rebuild to repopulate.
+            assertEquals(1L, db.longForQuery("SELECT count(*) FROM messages", null))
+            assertEquals(0L, db.longForQuery("SELECT count(*) FROM message_fts", null))
+        }
     }
 }

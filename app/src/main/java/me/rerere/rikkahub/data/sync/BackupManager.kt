@@ -16,6 +16,8 @@ import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.ImportedDatabaseReconciler
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
+import me.rerere.rikkahub.data.db.fts.FtsRecoveryMarker
+import me.rerere.rikkahub.data.db.fts.FtsRecoveryPhase
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.ByteArrayInputStream
@@ -413,12 +415,19 @@ class BackupManager(
          * until it completes so the main thread never blocks.
          */
         suspend fun applyPendingRestore(context: Context, json: Json): Boolean = withContext(Dispatchers.IO) {
-            pendingRestore(context).apply { settingsJson ->
-                SettingsStore.restoreBeforeInitialization(
-                    context,
-                    SettingsStore.parseValidatedRestoreSettings(json, settingsJson),
-                )
-            }
+            pendingRestore(context).apply(
+                beforeCommit = {
+                    // Any restored database may lack FTS tables (upstream backups) or need
+                    // their derived indexes rebuilt from authoritative rows.
+                    FtsRecoveryMarker.write(context, FtsRecoveryPhase.REBUILD)
+                },
+                restoreSettings = { settingsJson ->
+                    SettingsStore.restoreBeforeInitialization(
+                        context,
+                        SettingsStore.parseValidatedRestoreSettings(json, settingsJson),
+                    )
+                },
+            )
         }
     }
 }

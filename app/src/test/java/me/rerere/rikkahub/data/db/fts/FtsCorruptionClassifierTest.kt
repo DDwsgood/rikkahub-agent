@@ -50,6 +50,21 @@ class FtsCorruptionClassifierTest {
     }
 
     @Test
+    fun `mixed ordinary index corruption and fts errors are rejected`() {
+        assertNull(
+            classifyOnlyFtsCorruption(
+                listOf(messageProblem, "row 101 missing from index idx_probe_value"),
+            )
+        )
+        assertNull(classifyOnlyFtsCorruption(listOf("row 101 missing from index idx_probe_value")))
+        assertNull(
+            classifyOnlyFtsCorruption(
+                listOf(memoryProblem, "UNIQUE constraint failed: probe.value"),
+            )
+        )
+    }
+
+    @Test
     fun `unknown table names or suffixes are rejected`() {
         assertNull(classifyOnlyFtsCorruption(listOf("malformed inverted index for FTS5 table main.other_fts")))
         assertNull(classifyOnlyFtsCorruption(listOf("${messageProblem}_extra")))

@@ -44,12 +44,7 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,9 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.highlight.HighlightTextColorPalette
-import me.rerere.highlight.buildHighlightText
 import me.rerere.highlight.CodeHighlightText
-import me.rerere.highlight.CodeHighlighter
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
@@ -609,38 +602,4 @@ private fun insertAfterFirstMatch(regex: Regex, input: String, insertion: String
     val match = regex.find(input) ?: return input
     val end = match.range.last + 1
     return input.substring(0, end) + insertion + input.substring(end)
-}
-
-class HighlightCodeVisualTransformation(
-    val language: String,
-    val highlighter: CodeHighlighter,
-    val darkMode: Boolean
-) : VisualTransformation {
-    companion object {
-        // 大段 Custom JS / JSON 脚本在主线程做全量正则高亮与海量 Span 排版会导致 ANR (#2436)
-        private const val MAX_INPUT_HIGHLIGHT_LENGTH = 8_000
-    }
-    override fun filter(text: AnnotatedString): TransformedText {
-        val annotatedString = try {
-            val colorPalette = if (darkMode) AtomOneDarkPalette else AtomOneLightPalette
-            if (text.text.isEmpty() || text.text.length > MAX_INPUT_HIGHLIGHT_LENGTH) {
-                AnnotatedString(text.text)
-            } else {
-                val tokens = highlighter.highlight(text.text, language)
-                buildAnnotatedString {
-                    tokens.forEach { token ->
-                        buildHighlightText(token, colorPalette)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "HighlightCodeVisualTransformation: failed to highlight code", e)
-            AnnotatedString(text.text)
-        }
-
-        return TransformedText(
-            text = annotatedString,
-            offsetMapping = OffsetMapping.Identity
-        )
-    }
 }

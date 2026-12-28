@@ -10,10 +10,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -34,16 +34,13 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.CustomHeader
-import me.rerere.highlight.LocalCodeHighlighter
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.DraftTextState
-import me.rerere.rikkahub.ui.components.richtext.HighlightCodeVisualTransformation
-import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import me.rerere.rikkahub.ui.components.richtext.CodeTextField
 import me.rerere.rikkahub.ui.pages.setting.McpValueError
 import me.rerere.rikkahub.ui.pages.setting.validateMcpEnvEntries
 import me.rerere.rikkahub.ui.pages.setting.validateMcpHeaderEntries
-import me.rerere.rikkahub.ui.theme.LocalDarkMode
 
 private val jsonLenient = Json {
     ignoreUnknownKeys = true
@@ -224,7 +221,7 @@ fun CustomBodies(
                                     isError = body.key.isBlank(),
                                     modifier = Modifier.fillMaxWidth()
                                 )
-                                OutlinedTextField(
+                                CodeTextField(
                                     value = draft.text,
                                     onValueChange = { newString ->
                                         draft = draft.onEdit(newString)
@@ -244,6 +241,7 @@ fun CustomBodies(
                                                 )
                                         }
                                     },
+                                    language = "json",
                                     label = { Text(stringResource(R.string.assistant_page_body_value)) },
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -256,14 +254,10 @@ fun CustomBodies(
                                             Text(jsonParseError!!)
                                         }
                                     },
-                                    minLines = 3,
-                                    maxLines = 5,
-                                    visualTransformation = HighlightCodeVisualTransformation(
-                                        language = "json",
-                                        highlighter = LocalCodeHighlighter.current,
-                                        darkMode = LocalDarkMode.current
+                                    lineLimits = TextFieldLineLimits.MultiLine(
+                                        minHeightInLines = 3,
+                                        maxHeightInLines = 5,
                                     ),
-                                    textStyle = LocalTextStyle.current.merge(fontFamily = JetbrainsMono),
                                 )
                             }
                         },

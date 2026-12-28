@@ -189,6 +189,63 @@ class TelegramMalformedTokenRedactionTest {
     }
 
     @Test
+    fun `redactTelegramThrowable recurses through suppressed exceptions preserving types and cause`() {
+        val token = "1234567890:SUPPRESSED_SECRET_TOKEN_abcdef"
+        val cause = IllegalArgumentException("cause $token")
+        val suppressedIo = IOException("suppressed io $token")
+        val suppressedRoot = IllegalStateException("suppressed root $token")
+        suppressedIo.addSuppressed(suppressedRoot)
+        val original = IOException("outer $token", cause)
+        original.addSuppressed(suppressedIo)
+
+        val safe = redactTelegramThrowable(original, listOf(token))
+        assertTrue(safe is IOException)
+        assertFalse(safe.message.orEmpty().contains("SUPPRESSED_SECRET"))
+        assertTrue(safe.cause is IllegalArgumentException)
+        assertTrue("suppressed exception must be copied", safe.suppressed.isNotEmpty())
+        val safeSuppressed = safe.suppressed.single()
+        assertTrue("suppressed IOException type preserved", safeSuppressed is IOException)
+        assertFalse(safeSuppressed.message.orEmpty().contains("SUPPRESSED_SECRET"))
+        assertTrue("nested suppressed cause preserved", safeSuppressed.suppressed.single() is IllegalStateException)
+        assertFalse(safeSuppressed.suppressed.single().message.orEmpty().contains("SUPPRESSED_SECRET"))
+        assertTrue(safe.suppressed.none { it === suppressedIo })
+    }
+
+    @Test
+    fun `redactTelegramSecrets scrubs malformed urls with spaces slashes and unicode tails`() {
+        val spaced = redactTelegramSecrets(
+            "unexpected url: https://api.telegram.org/bot123:abc defSECRET/getMe",
+            emptyList(),
+        ) ?: ""
+        assertFalse(spaced.contains("123:abc"))
+        assertFalse(spaced.contains("defSECRET"))
+        assertTrue(spaced.contains("https://api.telegram.org/bot***REDACTED***/getMe"))
+
+        val slashed = redactTelegramSecrets(
+            "https://api.telegram.org/bot123:abc/defSECRET/getMe",
+            emptyList(),
+        ) ?: ""
+        assertFalse(slashed.contains("abc/defSECRET"))
+        assertFalse(slashed.contains("defSECRET"))
+        assertTrue(slashed.contains("/getMe"))
+
+        val unicode = redactTelegramSecrets(
+            "https://api.telegram.org/bot123:abc\u00e9SECRET/sendMessage",
+            emptyList(),
+        ) ?: ""
+        assertFalse(unicode.contains("abc\u00e9SECRET"))
+        assertFalse(unicode.contains("SECRET"))
+        assertTrue(unicode.contains("/sendMessage"))
+
+        val noMethod = redactTelegramSecrets(
+            "https://api.telegram.org/bot123:abc defSECRET",
+            emptyList(),
+        ) ?: ""
+        assertFalse(noMethod.contains("defSECRET"))
+        assertFalse(noMethod.contains("123:abc"))
+    }
+
+    @Test
     fun `redactTelegramThrowable preserves IOException type and scrubs known token`() {
         val token = "1234567890:SECRET_TOKEN_1234567890"
         val original = IOException("failed $token", IllegalArgumentException("arg $token"))

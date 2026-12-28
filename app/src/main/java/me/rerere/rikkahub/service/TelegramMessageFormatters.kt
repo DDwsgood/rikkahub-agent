@@ -94,7 +94,7 @@ private fun redactJsonElement(element: JsonElement, parentKeySensitive: Boolean)
         JsonObject(element.mapValues { (key, value) ->
             val childSensitive = parentKeySensitive || isSensitiveTelegramKey(key) ||
                 (key.equals("value", ignoreCase = true) && nameSensitive)
-            key to redactJsonElement(value, childSensitive)
+            redactJsonElement(value, childSensitive)
         })
     }
     is JsonArray -> JsonArray(element.map { value ->

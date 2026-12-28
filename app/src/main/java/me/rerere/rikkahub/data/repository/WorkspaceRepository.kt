@@ -1158,24 +1158,13 @@ class WorkspaceRepository(
                         if (workspace.shellStatus != WorkspaceShellStatus.READY.name) {
                             error("Workspace rootfs is not READY for workspace: $id")
                         }
-                        // Keep the reused rootfs DNS aligned with the active device network
-                        // before every restricted/scratch shell launch. RootfsPatcher preserves
-                        // user-customized resolv.conf and only replaces app-generated/default DNS.
-                        val restrictedDnsServers = context?.let { activeNetworkDnsServers(it) }.orEmpty()
-                        if (context != null && restrictedDnsServers.isEmpty()) {
-                            Log.w(
-                                TAG,
-                                "No active network DNS for restricted shell; preserving custom DNS or using defaults",
-                            )
+                        if (!manager.hasRootfs(workspace.root)) {
+                            error("Workspace rootfs is not installed for workspace: $id")
                         }
-                        runCatching {
-                            me.rerere.workspace.RootfsPatcher().patch(
-                                manager.linuxDir(workspace.root),
-                                me.rerere.workspace.RootfsPatchOptions(nameservers = restrictedDnsServers),
-                            )
-                        }.onFailure { error ->
-                            Log.w(TAG, "Restricted shell rootfs DNS patch failed: ${error.message}")
-                        }
+                        // Do NOT patch the shared workspace rootfs here: the caller overlays and
+                        // patches a task-private /etc copy so scratch cannot mutate workspace DNS
+                        // or config files (ProotShellRunner also skips shared-rootfs patching for
+                        // restricted contexts).
                         tracked = manager.startTrackedRestrictedCommand(
                             root = workspace.root,
                             command = command,
@@ -1192,6 +1181,7 @@ class WorkspaceRepository(
                 if (
                     msg.startsWith("Rootfs is not installed") ||
                     msg.startsWith("Workspace rootfs is not READY") ||
+                    msg.startsWith("Workspace rootfs is not installed") ||
                     msg.startsWith("proot executable not found") ||
                     msg.startsWith("proot loader not found")
                 ) {

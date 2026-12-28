@@ -4,9 +4,6 @@ import android.content.Context
 import android.content.Intent
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -16,7 +13,10 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.rikkahub.data.ai.tools.ScratchDirLayout
+import me.rerere.rikkahub.data.ai.tools.applyScratchDnsPatch
 import me.rerere.rikkahub.data.ai.tools.buildRestrictedScratchBindMounts
+import me.rerere.rikkahub.data.ai.tools.prepareScratchStaticOverlay
+import me.rerere.rikkahub.data.network.activeNetworkDnsServers
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
@@ -96,9 +96,11 @@ internal object DebugShellProbe {
         var artifactExported = false
         var artifactBytes = 0
         var artifactMatches = false
+        var overlayWarnings: List<String> = emptyList()
         try {
             layout.ensurePrepared()
-            seedUserToolchain(linuxDir, layout)
+            overlayWarnings = prepareScratchStaticOverlay(linuxDir, layout)
+            applyScratchDnsPatch(layout, activeNetworkDnsServers(context))
             val bindMounts = buildRestrictedScratchBindMounts(layout, linuxDir)
             result = workspaceRepository.executeRestrictedCommand(
                 id = workspace.id,
@@ -281,55 +283,12 @@ internal object DebugShellProbe {
                 put("contentMatches", artifactMatches)
             }
             put("cleanupVerified", cleanupVerified)
+            if (overlayWarnings.isNotEmpty()) {
+                putJsonArray("overlayWarnings") { overlayWarnings.forEach { add(it) } }
+            }
             envLine?.let { put("environment", it) }
             idLine?.let { put("id", it) }
             result?.stderr?.takeIf { it.isNotBlank() }?.let { put("stderrTail", it.takeLast(2000)) }
-        }
-    }
-
-    /**
-     * Mirrors TaskScratchShell.seedUserToolchain so a `/usr/local/bin/uv` symlink pointing at
-     * `/root/.local/bin/uv` resolves inside the task-private HOME overlay. No workspace /root
-     * config/state is exposed; only the uv executable is copied.
-     */
-    private fun seedUserToolchain(linuxDir: File, layout: ScratchDirLayout) {
-        val destination = File(File(layout.homeDir, ".local"), "bin/uv")
-        if (Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) return
-        val sourceExists = runCatching {
-            WorkspaceSafeFiles.withPinnedDir(
-                linuxDir,
-                listOf("root", ".local", "bin"),
-                createMissing = false,
-            ) { sds, dirPath ->
-                val leaf = dirPath.fileSystem.getPath("uv")
-                val attrs = runCatching {
-                    sds.getFileAttributeView(
-                        leaf,
-                        java.nio.file.attribute.BasicFileAttributeView::class.java,
-                        LinkOption.NOFOLLOW_LINKS,
-                    ).readAttributes()
-                }.getOrNull()
-                attrs != null && !attrs.isSymbolicLink && attrs.isRegularFile
-            }
-        }.getOrDefault(false)
-        if (!sourceExists) return
-        runCatching {
-            WorkspaceSafeFiles.withPinnedDir(
-                layout.homeDir,
-                listOf(".local", "bin"),
-                createMissing = true,
-            ) { _, _ -> }
-            WorkspaceSafeFiles.copyInRootNoFollow(
-                srcRoot = linuxDir,
-                srcRelPath = "root/.local/bin/uv",
-                dstRoot = layout.homeDir,
-                dstParentRelPath = ".local/bin",
-                requestedName = "uv",
-                allocateUniqueName = false,
-            )
-            runCatching {
-                Files.setPosixFilePermissions(destination.toPath(), PosixFilePermissions.fromString("rwx------"))
-            }
         }
     }
 }

@@ -2869,7 +2869,7 @@
   <string name="setting_bot_profile_models_compaction_desc">管理主力 / 輕量 / 深度三檔模型與長對話自動整理閾值</string>
   <string name="setting_cap_pack_workspace_title">Workspace 沙箱工作區</string>
   <string name="setting_cap_pack_workspace_desc">持久化 PRoot Linux 工作區（/workspace）、檔案讀寫，以及完整的 Python / Node / Shell 工具鏈（bash、git、rg、fd、jq、curl、ssh、zip、uv 等）</string>
-  <string name="setting_cap_pack_workspace_scratch_hint">未啟用此包時，任務 worker 僅在綁定工作區已就緒時可能取得臨時 shell：它具備相同的完整 workspace 工具鏈，但只能在隔離的 /tmp 中使用，不能存取 /workspace 或 /sdcard 資料。</string>
+  <string name="setting_cap_pack_workspace_scratch_hint">未啟用此包時，任務 worker 僅在綁定工作區已就緒時可能取得臨時 shell：具備相同的完整 workspace 工具鏈，/etc、/opt、/usr/local、/var、/tmp、/root、/home 等為任務私有，不能存取 /workspace 或 /sdcard 資料（/usr、/bin、/lib 等系統工具鏈目錄沿用綁定工作區）。</string>
   <string name="setting_cap_pack_browser_title">瀏覽器深度互動</string>
   <string name="setting_cap_pack_browser_desc">共享登入態 WebView 點擊、輸入、表單送出、頁面 JS 執行與視口控制（唯讀瀏覽已在基線常駐）</string>
   <string name="setting_cap_pack_phone_title">手機日常與本地工具</string>

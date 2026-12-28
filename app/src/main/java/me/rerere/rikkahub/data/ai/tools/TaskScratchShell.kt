@@ -5,11 +5,13 @@ import android.util.Log
 import java.io.File
 import java.io.OutputStream
 import java.nio.file.Files
-import java.nio.file.LinkOption
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -18,6 +20,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.network.activeNetworkDnsServers
 import me.rerere.rikkahub.data.preferences.TermuxDefaults
 import me.rerere.rikkahub.data.preferences.TermuxRuntime
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -29,12 +32,15 @@ internal const val SCRATCH_SHELL = "workspace_scratch_shell"
 
 internal const val SCRATCH_SHELL_DESCRIPTION =
     "Run a foreground shell command using the bound workspace's full toolchain (bash, python3, node, git, " +
-        "rg, fd, jq, curl, ssh, zip, uv, etc.) in an isolated temporary environment starting in /tmp. " +
-        "/workspace, /sdcard, and other user storage are inaccessible; /root, /home, /tmp, /var, /run, and " +
-        "/dev/shm are task-private writable dirs. Store scratch files and outputs under /tmp (writable runtime, " +
-        "log, cache, and lib dirs are provided). Files under /tmp survive across calls in this task turn and CAN " +
-        "be registered as deliverables via task_register_artifact before the turn ends; temporary files and " +
-        "task-private HOME/var state are cleaned up after the turn. Request the workspace pack only if files " +
+        "rg, fd, jq, curl, ssh, zip, uv, etc.) in a temporary environment starting in /tmp. " +
+        "/workspace, /sdcard, and other user storage are inaccessible. /etc, /opt, /usr/local, /root, /home, " +
+        "/tmp, /var, /run, /srv, /mnt, /media, and /dev/shm are task-private and cleaned up after the turn. " +
+        "The system toolchain directories (/usr, /bin, /sbin, /lib, /lib64) are reused read/write from the bound " +
+        "workspace rootfs so those tools are available; do not modify them. Task-private /var keeps log/cache/tmp/lib " +
+        "writable; Alpine apk db or Debian dpkg status is seeded per task (apt lists stay empty), and package " +
+        "installs into shared system dirs are not isolated — avoid package-manager changes. Store scratch files " +
+        "and outputs under /tmp. Files under /tmp survive across calls in this task turn and CAN be registered as " +
+        "deliverables via task_register_artifact before the turn ends. Request the workspace pack only if files " +
         "must persist in /workspace."
 
 /** User-storage targets inside the reused workspace rootfs that the scratch shell must never expose. */
@@ -55,6 +61,19 @@ internal data class ScratchDirLayout(
     val varLogDir: File,
     val varCacheDir: File,
     val varLibDir: File,
+    /** Root containing the task-private `etc/` directory; RootfsPatcher patches this root only. */
+    val etcRootDir: File,
+    /** Task-private guest `/etc` (synthesized minimal safe copy; never workspace `/etc`). */
+    val etcDir: File,
+    /** Task-private empty guest `/opt` (hides user `/opt` data). */
+    val optDir: File,
+    /** Task-private guest `/usr/local` (hides user `/usr/local`; seeded with fd/uv shims). */
+    val usrLocalDir: File,
+    val srvDir: File,
+    val mntDir: File,
+    val mediaDir: File,
+    /** Task-private copy of Alpine `/lib/apk/db` data when present. */
+    val apkDbDir: File,
     /** Task-private guest `/root` (never the workspace rootfs `/root`). */
     val homeDir: File,
     /** Task-private guest `/home` (never the workspace rootfs `/home`). */
@@ -69,16 +88,28 @@ internal data class ScratchDirLayout(
         WorkspaceTempDirs.ensureGuestTempSubdirs(guestTempDir)
         varDir.mkdirs()
         listOf(varTmpDir, varLogDir, varCacheDir, varLibDir, File(varDir, "run")).forEach { it.mkdirs() }
+        etcRootDir.mkdirs()
+        etcDir.mkdirs()
+        optDir.mkdirs()
+        usrLocalDir.mkdirs()
+        File(usrLocalDir, "bin").mkdirs()
+        srvDir.mkdirs()
+        mntDir.mkdirs()
+        mediaDir.mkdirs()
+        apkDbDir.mkdirs()
         homeDir.mkdirs()
         usersHomeDir.mkdirs()
         runCatching { Files.setPosixFilePermissions(homeDir.toPath(), PosixFilePermissions.fromString("rwx------")) }
         runCatching {
             Files.setPosixFilePermissions(usersHomeDir.toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
         }
-        // Make the task-private runtime/var directories writable by the app UID (the
+        // Make the task-private runtime/var/overlay directories writable by the app UID (the
         // PRoot guest root maps to that UID) so tools writing logs/caches/lib state do not
         // fail with EACCES.
-        listOf(varDir, varTmpDir, varLogDir, varCacheDir, varLibDir, File(varDir, "run")).forEach { dir ->
+        listOf(
+            varDir, varTmpDir, varLogDir, varCacheDir, varLibDir, File(varDir, "run"),
+            etcDir, optDir, usrLocalDir, srvDir, mntDir, mediaDir, apkDbDir,
+        ).forEach { dir ->
             runCatching { Files.setPosixFilePermissions(dir.toPath(), PosixFilePermissions.fromString("rwxr-xr-x")) }
         }
         runDir.mkdirs()
@@ -104,6 +135,7 @@ internal data class ScratchDirLayout(
     companion object {
         fun under(rootDir: File): ScratchDirLayout {
             val varDir = File(rootDir, "var")
+            val etcRootDir = File(rootDir, "etc-root")
             return ScratchDirLayout(
                 baseDir = rootDir,
                 prootTempDir = File(rootDir, "proot-tmp"),
@@ -113,6 +145,14 @@ internal data class ScratchDirLayout(
                 varLogDir = File(varDir, "log"),
                 varCacheDir = File(varDir, "cache"),
                 varLibDir = File(varDir, "lib"),
+                etcRootDir = etcRootDir,
+                etcDir = File(etcRootDir, "etc"),
+                optDir = File(rootDir, "opt"),
+                usrLocalDir = File(rootDir, "usr-local"),
+                srvDir = File(rootDir, "srv"),
+                mntDir = File(rootDir, "mnt"),
+                mediaDir = File(rootDir, "media"),
+                apkDbDir = File(rootDir, "apk-db"),
                 homeDir = File(rootDir, "home"),
                 usersHomeDir = File(rootDir, "users-home"),
                 runDir = File(rootDir, "run"),
@@ -128,36 +168,73 @@ internal data class ScratchDirLayout(
  * workspace's installed toolchain rootfs:
  * - Always shadows `/workspace` with an inaccessible empty directory (`denyDir`, `0000`).
  * - Shadows any pre-existing restricted mountpoint stubs inside [linuxDir] (`/sdcard`, `/shared`,
- *   `/upload`, `/tool_outputs`, `/skills`) with `denyDir`; `/home` is overlaid privately instead.
- * - Overlays task-private writable dirs for `/root` (`HOME`), `/home`, `/var` (so `/var/log`,
- *   `/var/cache`, `/var/tmp`, `/var/lib`, `/var/run` are writable), `/run`, and `/dev/shm`.
- *   `/tmp` is bound by `ProotShellRunner` to the task-private guest temp directory.
- * - Never exposes the workspace rootfs `/root`, `/home`, `/var`, `/run`, or `/dev/shm` state.
+ *   `/upload`, `/tool_outputs`, `/skills`) with `denyDir`.
+ * - Overlays task-private `/etc` (minimal synthesized safe copy), `/opt`, `/usr/local`, `/srv`,
+ *   `/mnt`, `/media`, `/root`, `/home`, `/var`, `/run`, `/dev/shm`, and `/tmp`.
+ * - Binds task-private `/lib/apk/db` when the workspace rootfs has an Alpine apk database.
+ * - All overlay targets use PRoot `!` no-dereference so symlinks planted in the workspace rootfs
+ *   cannot redirect a private/deny mount.
+ *
+ * System toolchain directories (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) remain shared with the
+ * workspace rootfs because PRoot has no native read-only bind; `/usr/local` and `/opt` are hidden.
  */
 internal fun buildRestrictedScratchBindMounts(
     layout: ScratchDirLayout,
-    linuxDir: File?,
-): List<WorkspaceBindMount> = buildList {
-    add(WorkspaceBindMount(source = layout.denyDir, target = "/workspace"))
-    add(WorkspaceBindMount(source = layout.homeDir, target = "/root"))
-    add(WorkspaceBindMount(source = layout.usersHomeDir, target = "/home"))
-    add(WorkspaceBindMount(source = layout.varDir, target = "/var"))
-    add(WorkspaceBindMount(source = layout.runDir, target = "/run"))
-    add(WorkspaceBindMount(source = layout.shmDir, target = "/dev/shm"))
-    // ProotShellRunner binds the same guestTempDir to /tmp explicitly and skips duplicate
-    // explicit targets; including it here keeps the table self-documenting and testable.
-    add(WorkspaceBindMount(source = layout.guestTempDir, target = "/tmp"))
+    linuxDir: File,
+): List<WorkspaceBindMount> {
+    fun privateMount(source: File, target: String): WorkspaceBindMount =
+        WorkspaceBindMount(source = source, target = target, noDerefGuestTarget = true)
 
-    if (linuxDir != null) {
+    return buildList {
+        add(privateMount(layout.denyDir, "/workspace"))
+        add(privateMount(layout.etcDir, "/etc"))
+        add(privateMount(layout.homeDir, "/root"))
+        add(privateMount(layout.usersHomeDir, "/home"))
+        add(privateMount(layout.varDir, "/var"))
+        add(privateMount(layout.runDir, "/run"))
+        add(privateMount(layout.shmDir, "/dev/shm"))
+        add(privateMount(layout.optDir, "/opt"))
+        add(privateMount(layout.usrLocalDir, "/usr/local"))
+        add(privateMount(layout.srvDir, "/srv"))
+        add(privateMount(layout.mntDir, "/mnt"))
+        add(privateMount(layout.mediaDir, "/media"))
+        // ProotShellRunner binds the same guestTempDir to /tmp explicitly (also with `!`) and
+        // skips duplicate explicit targets; keeping it here documents the private /tmp overlay.
+        add(privateMount(layout.guestTempDir, "/tmp"))
+
+        val apkDbPresent = runCatching {
+            WorkspaceSafeFiles.statEntryNoFollow(linuxDir, "lib/apk/db").isDirectory
+        }.getOrDefault(false)
+        if (apkDbPresent) {
+            add(privateMount(layout.apkDbDir, "/lib/apk/db"))
+        }
+
         for (target in RESTRICTED_DENY_TARGETS) {
             val rel = target.trimStart('/')
             val entryPath = File(linuxDir, rel).toPath()
-            if (Files.exists(entryPath, LinkOption.NOFOLLOW_LINKS)) {
-                add(WorkspaceBindMount(source = layout.denyDir, target = target))
+            if (Files.exists(entryPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                add(privateMount(layout.denyDir, target))
             }
         }
     }
 }
+
+/** Fail-closed run plan for a scratch command; null when the bound workspace rootfs is unusable. */
+internal fun buildScratchRunPlan(
+    layout: ScratchDirLayout,
+    linuxDir: File?,
+): ScratchRunPlan? {
+    if (linuxDir == null) return null
+    return ScratchRunPlan(
+        linuxDir = linuxDir,
+        bindMounts = buildRestrictedScratchBindMounts(layout, linuxDir),
+    )
+}
+
+internal data class ScratchRunPlan(
+    val linuxDir: File,
+    val bindMounts: List<WorkspaceBindMount>,
+)
 
 /**
  * Tracks in-flight scratch-shell operations so [TaskScratchShell.close] never deletes the
@@ -210,13 +287,16 @@ internal class ScratchShellCloseGate {
  * Task-only temporary scratch shell. It reuses the bound READY workspace's installed PRoot
  * rootfs/toolchain (so `bash`, `python3`, `node`, `git`, `rg`, `fd`, `jq`, `curl`, `ssh`,
  * `zip`, `uv`, etc. are available exactly like workspace_shell), while mounting task-private
- * writable dirs over `/root`, `/home`, `/tmp`, `/var`, `/run`, `/dev/shm` and denying
- * `/workspace` plus user-storage targets (`/sdcard`, `/shared`, `/upload`, `/tool_outputs`,
- * `/skills`). Only the task's isolated cache folder is deleted on close; the user's workspace
- * `/workspace` files are never mounted and the shared toolchain rootfs is never deleted.
- * Note: reusing the workspace rootfs shares its system dirs (`/usr`, `/bin`, `/lib`, `/etc`)
- * with the workspace toolchain; user config/state under `/root`, `/home`, `/var`, `/run`, and
- * `/dev/shm` is isolated by the task-private overlays below.
+ * dirs over `/etc` (minimal safe synthesized copy), `/opt`, `/usr/local`, `/srv`, `/mnt`,
+ * `/media`, `/root`, `/home`, `/tmp`, `/var`, `/run`, `/dev/shm` and denying `/workspace`
+ * plus user-storage targets (`/sdcard`, `/shared`, `/upload`, `/tool_outputs`, `/skills`).
+ * `/lib/apk/db` and Debian dpkg status are copied task-private when present.
+ *
+ * PRoot has no native read-only bind, so the shared system toolchain directories (`/usr`,
+ * `/bin`, `/sbin`, `/lib`, `/lib64`) are still reused from the workspace rootfs and are
+ * writable; `/usr/local` and `/opt` are hidden. Only the task's isolated cache folder is
+ * deleted on close; the user's workspace `/workspace` files are never mounted and the shared
+ * toolchain rootfs is never deleted.
  */
 internal class TaskScratchShell(
     private val context: Context,
@@ -230,6 +310,8 @@ internal class TaskScratchShell(
     private val prepLock = Any()
     private val closeGate = ScratchShellCloseGate()
     private var prepared = false
+    private var overlaySeeded = false
+    private var overlayWarnings: List<String> = emptyList()
 
     private fun ensurePrepared() {
         synchronized(prepLock) {
@@ -243,57 +325,9 @@ internal class TaskScratchShell(
     private fun cleanupResources() {
         synchronized(prepLock) {
             prepared = false
+            overlaySeeded = false
+            overlayWarnings = emptyList()
             runCatching { layout.cleanup() }
-        }
-    }
-
-    /**
-     * Copies the standalone `uv` executable out of the workspace rootfs `/root/.local/bin/uv`
-     * (when uv was installed there with a `/usr/local/bin/uv` symlink) into the task-private
-     * HOME. Because `/root` is shadowed by a private dir, the symlink would otherwise dangle;
-     * copying only this executable preserves the workspace toolchain contract without
-     * exposing the workspace `/root` config/cache/secrets. NOFOLLOW prevents symlink games.
-     */
-    private fun seedUserToolchain(linuxDir: File) {
-        val destination = File(File(layout.homeDir, ".local"), "bin/uv")
-        if (Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) return
-        val sourceExists = runCatching {
-            WorkspaceSafeFiles.withPinnedDir(
-                linuxDir,
-                listOf("root", ".local", "bin"),
-                createMissing = false,
-            ) { sds, dirPath ->
-                val leaf = dirPath.fileSystem.getPath("uv")
-                val attrs = runCatching {
-                    sds.getFileAttributeView(
-                        leaf,
-                        java.nio.file.attribute.BasicFileAttributeView::class.java,
-                        LinkOption.NOFOLLOW_LINKS,
-                    ).readAttributes()
-                }.getOrNull()
-                attrs != null && !attrs.isSymbolicLink && attrs.isRegularFile
-            }
-        }.getOrDefault(false)
-        if (!sourceExists) return
-        runCatching {
-            WorkspaceSafeFiles.withPinnedDir(
-                layout.homeDir,
-                listOf(".local", "bin"),
-                createMissing = true,
-            ) { _, _ -> }
-            WorkspaceSafeFiles.copyInRootNoFollow(
-                srcRoot = linuxDir,
-                srcRelPath = "root/.local/bin/uv",
-                dstRoot = layout.homeDir,
-                dstParentRelPath = ".local/bin",
-                requestedName = "uv",
-                allocateUniqueName = false,
-            )
-            runCatching {
-                Files.setPosixFilePermissions(destination.toPath(), PosixFilePermissions.fromString("rwx------"))
-            }
-        }.onFailure { error ->
-            Log.d(TAG, "Scratch uv seed skipped: ${error.message}")
         }
     }
 
@@ -349,10 +383,18 @@ internal class TaskScratchShell(
             check(authorized()) { "Temporary shell unavailable" }
             closeGate.beginOperation()
             try {
-                runInterruptible(Dispatchers.IO) {
-                    synchronized(prepLock) {
-                        ensurePrepared()
-                    }
+                val linuxDir = runCatching {
+                    workspaceRepository.scratchWorkspaceRootfsDir(workspaceId)
+                }.getOrNull()
+                if (linuxDir == null) {
+                    return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                        put("error", "scratch_rootfs_unavailable")
+                        put(
+                            "detail",
+                            "Bound workspace rootfs is missing, not READY, or has no usable /bin/sh; " +
+                                "scratch shell refused to start.",
+                        )
+                    }.toString()))
                 }
                 val configuredDefaultMs = TermuxRuntime.commandTimeoutMs.coerceAtLeast(1_000L)
                 val timeoutMillis = obj["timeout"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
@@ -363,32 +405,59 @@ internal class TaskScratchShell(
                     }
                     ?: configuredDefaultMs
                 check(authorized()) { "Temporary shell authorization changed" }
-                val linuxDir: File? = runCatching {
-                    workspaceRepository.scratchWorkspaceRootfsDir(workspaceId)
-                }.getOrNull()
-                runInterruptible(Dispatchers.IO) {
-                    synchronized(prepLock) {
-                        ensurePrepared()
-                        if (linuxDir != null) {
-                            runCatching { seedUserToolchain(linuxDir) }
+                try {
+                    runInterruptible(Dispatchers.IO) {
+                        synchronized(prepLock) {
+                            ensurePrepared()
+                            if (!overlaySeeded) {
+                                val warnings = prepareScratchStaticOverlay(linuxDir, layout)
+                                overlayWarnings = warnings
+                                overlaySeeded = true
+                                warnings.forEach { warning -> Log.w(TAG, warning) }
+                            }
+                            val dnsServers = activeNetworkDnsServers(context)
+                            if (dnsServers.isEmpty()) {
+                                Log.w(
+                                    TAG,
+                                    "No active network DNS for scratch shell; preserving custom DNS or using defaults",
+                                )
+                            }
+                            applyScratchDnsPatch(layout, dnsServers)
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (error: Throwable) {
+                    Log.w(TAG, "Scratch overlay preparation failed", error)
+                    return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                        put("error", "scratch_overlay_failed")
+                        put("detail", "Failed to prepare task-private scratch overlay: ${error.message}")
+                    }.toString()))
                 }
+                val plan = buildScratchRunPlan(layout, linuxDir)
+                    ?: return@Tool listOf(UIMessagePart.Text(buildJsonObject {
+                        put("error", "scratch_rootfs_unavailable")
+                        put("detail", "Bound workspace rootfs disappeared before scratch launch.")
+                    }.toString()))
                 val result = workspaceRepository.executeRestrictedCommand(
                     id = workspaceId,
                     command = command,
                     guestTempDir = layout.guestTempDir,
                     prootTempDir = layout.prootTempDir,
-                    bindMounts = buildRestrictedScratchBindMounts(layout, linuxDir),
+                    bindMounts = plan.bindMounts,
                     timeoutMillis = timeoutMillis,
                     shellCompatibilityMode = compatibilityMode,
                 )
+                val warnings = overlayWarnings
                 listOf(UIMessagePart.Text(buildJsonObject {
                     put("exitCode", result.exitCode)
                     put("stdout", result.stdout)
                     put("stderr", result.stderr)
                     put("timedOut", result.timedOut)
                     if (result.truncated) put("truncated", true)
+                    if (warnings.isNotEmpty()) {
+                        put("warnings", buildJsonArray { warnings.forEach { add(JsonPrimitive(it)) } })
+                    }
                 }.toString()))
             } finally {
                 if (closeGate.endOperation()) cleanupResources()

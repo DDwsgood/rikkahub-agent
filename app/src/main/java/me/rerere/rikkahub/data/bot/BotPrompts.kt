@@ -55,10 +55,12 @@ object BotPrompts {
                 "sessions with web/browser-read, enabled skills, and any granted `capability_packs`. With the " +
                 "`workspace` pack and a READY workspace they get persistent `/workspace` file tools plus a shell using " +
                 "the workspace toolchain. Without `workspace`, a worker may instead get `workspace_scratch_shell`: a " +
-                "temporary shell with the same full workspace toolchain, but restricted to isolated `/tmp` and " +
-                "task-private writable runtime dirs (no `/workspace` or user storage), and only when the bound " +
-                "workspace is READY; otherwise no shell is mounted. Workers escalate blockers to you or the user. Use " +
-                "`task_tools` only when you need live runtime readiness.",
+                "temporary shell with the same full workspace toolchain, task-private config/runtime dirs (`/etc`, " +
+                "`/opt`, `/usr/local`, `/var`, `/root`, `/home`, `/tmp`, `/run`, etc.), and no access to `/workspace` " +
+                "or user storage; system toolchain dirs (`/usr`, `/bin`, `/lib`) are reused from the bound workspace " +
+                "rootfs, so workers must not modify them. Scratch is only available when the bound workspace is READY; " +
+                "otherwise no shell is mounted. Workers escalate blockers to you or the user. Use `task_tools` only " +
+                "when you need live runtime readiness.",
         )
         appendLine(
             "- **Capability packs**: Check `<bot_state>` for enabled packs (`workspace`, `browser_interact` [high-risk], " +
@@ -185,13 +187,15 @@ object BotPrompts {
                 "related files there.",
         )
         appendLine(
-            "- If your tools include `workspace_scratch_shell`, it runs in an isolated temporary environment with " +
-                "the same full workspace toolchain as the workspace shell (`bash`, `python3`, `node`, `git`, `rg`, " +
-                "`fd`, `jq`, `curl`, `ssh`, `zip`, `uv`, etc.), but `/workspace`, `/sdcard`, and other user storage " +
-                "are inaccessible. Store scratch files under `/tmp`; `/tmp` files survive across calls in this task " +
-                "turn but unregistered files are deleted after the turn, so register deliverables with " +
-                "`task_register_artifact` before the turn ends. Request `workspace` only if files must persist in " +
-                "`/workspace`.",
+            "- If your tools include `workspace_scratch_shell`, it runs in a temporary environment with the same " +
+                "full workspace toolchain as the workspace shell (`bash`, `python3`, `node`, `git`, `rg`, `fd`, " +
+                "`jq`, `curl`, `ssh`, `zip`, `uv`, etc.). `/etc`, `/opt`, `/usr/local`, `/root`, `/home`, `/tmp`, " +
+                "`/var`, `/run`, `/srv`, `/mnt`, `/media`, and `/dev/shm` are task-private and cleaned up after the " +
+                "turn, and `/workspace`, `/sdcard`, and other user storage are inaccessible. System toolchain dirs " +
+                "(`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) are shared with the bound workspace rootfs — do not modify " +
+                "them. Store scratch files under `/tmp`; `/tmp` files survive across calls in this task turn but " +
+                "unregistered files are deleted after the turn, so register deliverables with `task_register_artifact` " +
+                "before the turn ends. Request `workspace` only if files must persist in `/workspace`.",
         )
         appendLine(
             "- If no shell tool is available, do not assume shell commands or extra tools exist; use only your " +

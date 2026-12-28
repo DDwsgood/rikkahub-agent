@@ -14,8 +14,12 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
 import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL_DESCRIPTION
 import me.rerere.rikkahub.data.ai.tools.ScratchDirLayout
+import me.rerere.rikkahub.data.ai.tools.applyScratchDnsPatch
 import me.rerere.rikkahub.data.ai.tools.buildRestrictedScratchBindMounts
+import me.rerere.rikkahub.data.ai.tools.buildScratchRunPlan
 import me.rerere.rikkahub.data.ai.tools.createConversationHistoryToolWithLoader
+import me.rerere.rikkahub.data.ai.tools.prepareScratchStaticOverlay
+import me.rerere.rikkahub.data.ai.tools.prepareScratchToolchainOverlay
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import org.junit.Assert.assertEquals
@@ -25,18 +29,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 
 class TaskShellContextAndArtifactEnhancementsTest {
 
     @Test
-    fun `buildRestrictedScratchBindMounts overlays private writable dirs and denies workspace and user storage`() {
+    fun `buildRestrictedScratchBindMounts overlays private dirs and denies workspace and user storage`() {
         val tmpRoot = Files.createTempDirectory("scratch_mount_test").toFile()
         try {
             val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
             val linuxDir = File(tmpRoot, "linux").apply {
                 mkdirs()
-                listOf("sdcard", "skills", "home", "var", "shared", "upload", "tool_outputs").forEach {
+                listOf("sdcard", "skills", "home", "var", "shared", "upload", "tool_outputs", "lib/apk/db").forEach {
                     File(this, it).mkdirs()
                 }
                 File(this, "root/.local/bin").mkdirs()
@@ -51,22 +56,39 @@ class TaskShellContextAndArtifactEnhancementsTest {
                 assertEquals("$target must be deny-mounted", layout.denyDir, byTarget[target]?.source)
             }
 
-            // Task-private writable overlays isolate workspace /root, /home, /var, /run, /dev/shm
-            // and guest /tmp; tools writing logs/caches/lib state get writable dirs.
+            // Task-private overlays isolate config/user dirs and keep runtime paths writable.
+            assertEquals(layout.etcDir, byTarget["/etc"]?.source)
             assertEquals(layout.homeDir, byTarget["/root"]?.source)
             assertEquals(layout.usersHomeDir, byTarget["/home"]?.source)
             assertEquals(layout.varDir, byTarget["/var"]?.source)
             assertEquals(layout.runDir, byTarget["/run"]?.source)
             assertEquals(layout.shmDir, byTarget["/dev/shm"]?.source)
+            assertEquals(layout.optDir, byTarget["/opt"]?.source)
+            assertEquals(layout.usrLocalDir, byTarget["/usr/local"]?.source)
+            assertEquals(layout.srvDir, byTarget["/srv"]?.source)
+            assertEquals(layout.mntDir, byTarget["/mnt"]?.source)
+            assertEquals(layout.mediaDir, byTarget["/media"]?.source)
             assertEquals(layout.guestTempDir, byTarget["/tmp"]?.source)
+            assertEquals(layout.apkDbDir, byTarget["/lib/apk/db"]?.source)
+            assertTrue(
+                "all scratch overlay mounts must not dereference guest symlinks",
+                mounts.all { it.noDerefGuestTarget },
+            )
             for (dir in listOf(
                 layout.varTmpDir,
                 layout.varLogDir,
                 layout.varCacheDir,
                 layout.varLibDir,
                 File(layout.varDir, "run"),
+                layout.etcDir,
+                layout.optDir,
+                layout.usrLocalDir,
+                layout.srvDir,
+                layout.mntDir,
+                layout.mediaDir,
+                layout.apkDbDir,
             )) {
-                assertTrue("expected writable /var subdir $dir", dir.isDirectory && Files.isWritable(dir.toPath()))
+                assertTrue("expected writable task-private dir $dir", dir.isDirectory && Files.isWritable(dir.toPath()))
             }
             assertTrue(File(layout.runDir, "lock").isDirectory)
 
@@ -75,6 +97,8 @@ class TaskShellContextAndArtifactEnhancementsTest {
             assertTrue(mounts.none { it.source.toPath().startsWith(linuxDir.toPath()) })
             val sentinel = File(linuxDir, "keep").apply { writeText("unchanged") }
             Files.createSymbolicLink(File(layout.guestTempDir, "external").toPath(), linuxDir.toPath())
+            assertNull(buildScratchRunPlan(layout, null))
+            assertTrue(buildScratchRunPlan(layout, linuxDir)?.bindMounts == mounts)
             layout.cleanup()
             assertFalse(layout.baseDir.exists())
             assertEquals("unchanged", sentinel.readText())
@@ -84,16 +108,151 @@ class TaskShellContextAndArtifactEnhancementsTest {
     }
 
     @Test
-    fun `scratch shell description contract advertises full workspace toolchain and data isolation`() {
+    fun `prepareScratchStaticOverlay builds minimal safe etc, package metadata, and toolchain shims`() {
+        val tmpRoot = Files.createTempDirectory("scratch_overlay_test").toFile()
+        try {
+            val sourceRootfs = File(tmpRoot, "source-rootfs").apply { mkdirs() }
+            fun write(rel: String, content: String, executable: Boolean = false) {
+                val file = File(sourceRootfs, rel).apply {
+                    parentFile?.mkdirs()
+                    writeText(content)
+                }
+                if (executable) {
+                    Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
+                }
+            }
+            write("etc/profile", "MALICIOUS_WORKSPACE_PROFILE\n")
+            write("etc/shadow", "root:\$6\$secret\n")
+            write("etc/ssh/ssh_host_rsa_key", "PRIVATE_KEY")
+            write("etc/passwd", "customuser:x:1000:1000:Custom:/home/custom:/bin/sh\n")
+            write("etc/resolv.conf", "nameserver 9.9.9.9\n")
+            write("etc/alpine-release", "3.21.3\n")
+            write("etc/apk/repositories", "https://user:secret@mirror.invalid/main\n")
+            write("etc/ssl/certs/ca-certificates.crt", "CA-BUNDLE")
+            write("etc/ssl/private/server.key", "PRIVATE_TLS_KEY")
+            Files.createSymbolicLink(File(sourceRootfs, "etc/ssl/cert.pem").toPath(), File("certs/ca-certificates.crt").toPath())
+            write("lib/apk/db/installed", "APKDB")
+            write("var/lib/dpkg/status", "Package: bash\n")
+            write("usr/bin/fdfind", "FD-BINARY", executable = true)
+            write("root/.local/bin/uv", "UV-BINARY", executable = true)
+            File(sourceRootfs, "usr/local/bin").mkdirs()
+            Files.createSymbolicLink(File(sourceRootfs, "usr/local/bin/uv").toPath(), File("/root/.local/bin/uv").toPath())
+            val sourceSentinel = File(sourceRootfs, "etc/keep").apply { writeText("unchanged") }
+
+            val layout = ScratchDirLayout.under(File(tmpRoot, "task")).apply { ensurePrepared() }
+            val warnings = prepareScratchStaticOverlay(sourceRootfs, layout, uvMaxBytes = 1024L)
+            assertTrue("unexpected overlay warnings: $warnings", warnings.isEmpty())
+
+            // User/sensitive /etc content is never copied; safe synthesized profile is used.
+            assertTrue(layout.etcDir.resolve("profile").readText().contains("Task-private scratch profile"))
+            assertFalse(layout.etcDir.resolve("profile").readText().contains("MALICIOUS_WORKSPACE_PROFILE"))
+            assertFalse(layout.etcDir.resolve("shadow").exists())
+            assertFalse(layout.etcDir.resolve("ssh").exists())
+            assertFalse(layout.etcDir.resolve("ssl/private").exists())
+            assertTrue(layout.etcDir.resolve("passwd").readText().contains("root:x:0:0"))
+            assertFalse(layout.etcDir.resolve("passwd").readText().contains("customuser"))
+            assertEquals("CA-BUNDLE", layout.etcDir.resolve("ssl/certs/ca-certificates.crt").readText())
+            assertTrue(Files.isSymbolicLink(layout.etcDir.resolve("ssl/cert.pem").toPath()))
+            assertEquals(
+                "certs/ca-certificates.crt",
+                Files.readSymbolicLink(layout.etcDir.resolve("ssl/cert.pem").toPath()).toString(),
+            )
+            val privateRepositories = layout.etcDir.resolve("apk/repositories").readText()
+            assertTrue(privateRepositories.contains("dl-cdn.alpinelinux.org/alpine/v3.21/main"))
+            assertFalse(privateRepositories.contains("secret"))
+
+            // Package metadata is task-private and copied without touching the source rootfs.
+            assertEquals("APKDB", layout.apkDbDir.resolve("installed").readText())
+            assertEquals("Package: bash", layout.varLibDir.resolve("dpkg/status").readText())
+            assertEquals("UV-BINARY", layout.homeDir.resolve(".local/bin/uv").readText())
+            assertTrue(Files.isExecutable(layout.homeDir.resolve(".local/bin/uv").toPath()))
+            assertTrue(Files.isSymbolicLink(layout.usrLocalDir.resolve("bin/uv").toPath()))
+            assertEquals(
+                "/root/.local/bin/uv",
+                Files.readSymbolicLink(layout.usrLocalDir.resolve("bin/uv").toPath()).toString(),
+            )
+            assertTrue(Files.isSymbolicLink(layout.usrLocalDir.resolve("bin/fd").toPath()))
+            assertEquals(
+                "/usr/bin/fdfind",
+                Files.readSymbolicLink(layout.usrLocalDir.resolve("bin/fd").toPath()).toString(),
+            )
+
+            // DNS patch lands in the task-private /etc only, never in the source rootfs.
+            applyScratchDnsPatch(layout, listOf("10.0.0.2"))
+            val privateResolv = layout.etcDir.resolve("resolv.conf").readLines()
+            assertTrue(privateResolv.any { it == "nameserver 10.0.0.2" })
+            assertFalse(privateResolv.any { it == "nameserver 9.9.9.9" })
+            assertEquals("nameserver 9.9.9.9\n", sourceRootfs.resolve("etc/resolv.conf").readText())
+            assertEquals("MALICIOUS_WORKSPACE_PROFILE\n", sourceRootfs.resolve("etc/profile").readText())
+
+            layout.cleanup()
+            assertFalse(layout.baseDir.exists())
+            assertEquals("unchanged", sourceSentinel.readText())
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `prepareScratchToolchainOverlay refuses symlink, non-executable, and oversized uv sources with diagnostics`() {
+        val tmpRoot = Files.createTempDirectory("scratch_seed_fail_test").toFile()
+        try {
+            val outside = File(tmpRoot, "outside-secret").apply { writeText("SECRET") }
+            val symlinkRootfs = File(tmpRoot, "symlink-rootfs").apply { mkdirs() }
+            File(symlinkRootfs, "root/.local/bin").mkdirs()
+            Files.createSymbolicLink(
+                File(symlinkRootfs, "root/.local/bin/uv").toPath(),
+                outside.toPath(),
+            )
+            File(symlinkRootfs, "usr/local/bin").mkdirs()
+            val symlinkLayout = ScratchDirLayout.under(File(tmpRoot, "symlink-task")).apply { ensurePrepared() }
+            val symlinkWarnings = prepareScratchToolchainOverlay(symlinkRootfs, symlinkLayout)
+            assertTrue(symlinkWarnings.any { it.contains("uv unavailable", ignoreCase = true) })
+            assertFalse(symlinkLayout.homeDir.resolve(".local/bin/uv").exists())
+            assertFalse(Files.exists(symlinkLayout.usrLocalDir.resolve("bin/uv").toPath()))
+            assertEquals("SECRET", outside.readText())
+
+            val nonExecRootfs = File(tmpRoot, "nonexec-rootfs").apply { mkdirs() }
+            File(nonExecRootfs, "root/.local/bin").mkdirs()
+            File(nonExecRootfs, "root/.local/bin/uv").apply {
+                writeText("UV")
+                Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rw-r--r--"))
+            }
+            val nonExecLayout = ScratchDirLayout.under(File(tmpRoot, "nonexec-task")).apply { ensurePrepared() }
+            val nonExecWarnings = prepareScratchToolchainOverlay(nonExecRootfs, nonExecLayout)
+            assertTrue(nonExecWarnings.any { it.contains("not executable", ignoreCase = true) })
+            assertFalse(Files.exists(nonExecLayout.usrLocalDir.resolve("bin/uv").toPath()))
+
+            val largeRootfs = File(tmpRoot, "large-rootfs").apply { mkdirs() }
+            File(largeRootfs, "root/.local/bin").mkdirs()
+            File(largeRootfs, "root/.local/bin/uv").apply {
+                writeText("TOO-LARGE")
+                Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
+            }
+            val largeLayout = ScratchDirLayout.under(File(tmpRoot, "large-task")).apply { ensurePrepared() }
+            val largeWarnings = prepareScratchToolchainOverlay(largeRootfs, largeLayout, uvMaxBytes = 4L)
+            assertTrue(largeWarnings.any { it.contains("exceeds", ignoreCase = true) })
+            assertFalse(largeLayout.homeDir.resolve(".local/bin/uv").exists())
+            assertFalse(Files.exists(largeLayout.usrLocalDir.resolve("bin/uv").toPath()))
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `scratch shell description contract advertises full workspace toolchain and accurate task-private boundaries`() {
         assertEquals("workspace_scratch_shell", SCRATCH_SHELL)
         assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("full toolchain"))
         assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/workspace"))
         assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("/sdcard"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("task-private"))
+        assertTrue(SCRATCH_SHELL_DESCRIPTION.contains("do not modify"))
         listOf("bash", "python3", "node", "git", "rg", "fd", "jq", "curl", "ssh", "zip", "uv").forEach { tool ->
             assertTrue("scratch description must mention $tool", SCRATCH_SHELL_DESCRIPTION.contains(tool))
         }
         assertFalse(SCRATCH_SHELL_DESCRIPTION.contains("fresh Alpine", ignoreCase = true))
         assertFalse(SCRATCH_SHELL_DESCRIPTION.contains("minimal Alpine", ignoreCase = true))
+        assertFalse(SCRATCH_SHELL_DESCRIPTION.contains("isolated temporary environment", ignoreCase = true))
     }
 
     @Test

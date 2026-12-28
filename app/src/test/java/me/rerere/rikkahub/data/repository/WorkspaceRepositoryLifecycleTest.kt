@@ -573,6 +573,10 @@ class WorkspaceRepositoryLifecycleTest {
                 linuxDir.canonicalPath,
                 repo.scratchWorkspaceRootfsDir(entity.id)?.canonicalPath,
             )
+            val rootfsSentinel = File(linuxDir, "etc/sentinel").apply {
+                parentFile?.mkdirs()
+                writeText("unchanged")
+            }
             val result = repo.executeRestrictedCommand(
                 id = entity.id,
                 command = "echo ok",
@@ -595,11 +599,27 @@ class WorkspaceRepositoryLifecycleTest {
             assertEquals(prootTemp.canonicalPath, ctx.tempDir.canonicalPath)
             assertEquals(bindMounts, ctx.bindMounts)
             assertTrue(ctx.shellCompatibilityMode)
+            assertTrue("restricted commands must not patch shared rootfs", ctx.skipRootfsPatch)
+            assertTrue("restricted /tmp bind must not dereference rootfs symlinks", ctx.noDerefGuestTempBind)
             assertTrue("workspace rootfs must remain intact", manager.hasRootfs(entity.root))
+            assertEquals("unchanged", rootfsSentinel.readText())
 
-            // Removing the usable rootfs makes the source lookup fail closed.
+            // Removing the usable rootfs makes both source lookup and execution fail closed.
             File(linuxDir, "bin/sh").delete()
             assertNull(repo.scratchWorkspaceRootfsDir(entity.id))
+            captured.set(null)
+            val failClosed = repo.executeRestrictedCommand(
+                id = entity.id,
+                command = "echo should-not-run",
+                guestTempDir = guestTemp,
+                prootTempDir = prootTemp,
+                bindMounts = bindMounts,
+                timeoutMillis = 5_000L,
+                shellCompatibilityMode = true,
+            )
+            assertEquals(127, failClosed.exitCode)
+            assertTrue(failClosed.stderr.contains("not installed"))
+            assertNull("fake runner must not be invoked when rootfs is unusable", captured.get())
         } finally {
             scope.cancel()
         }

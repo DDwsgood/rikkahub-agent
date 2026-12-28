@@ -1,9 +1,9 @@
 # Fixed read-only-ish probe for the debug-only SHELL_PROBE broadcast action.
 # Runs inside the existing READY workspace rootfs via the same restricted/scratch
-# bind-mount layout as TaskScratchShell: task-private /root /home /tmp /var /run
-# /dev/shm and 0000 deny overlays for /workspace /sdcard /skills /shared /upload
-# /tool_outputs. It only writes a throwaway file under task-private /tmp and tests
-# writable directories by creating and removing a private marker file.
+# bind-mount layout as TaskScratchShell: task-private /etc /opt /usr/local /root /home
+# /tmp /var /run /srv /mnt /media /dev/shm and 0000 deny overlays for /workspace /sdcard
+# /skills /shared /upload /tool_outputs. It only writes throwaway marker files under
+# task-private dirs and /tmp.
 echo '===RIKKA_PROBE_BEGIN==='
 
 for bin in sh bash python3 node git rg fd jq curl ssh zip uv; do
@@ -59,7 +59,7 @@ print_version ssh ssh -V
 print_version zip zip -v
 print_version uv uv --version
 
-for d in /root /home /tmp /var/log /var/cache /var/tmp /var/lib /run /dev/shm; do
+for d in /etc /opt /usr/local /root /home /tmp /var/log /var/cache /var/tmp /var/lib /run /dev/shm; do
   f="$d/.rikka_probe_write_test"
   if err="$( ( : > "$f" ) 2>&1 )"; then
     rm -f "$f" 2>/dev/null

@@ -63,7 +63,7 @@ object TelegramStreamSignal {
  * Every step is best-effort: exceptions are logged and swallowed. A missed screenshot
  * does NOT fail the originating tool.
  */
-class TelegramInteractiveToolStreamer(
+class TelegramInteractiveToolStreamer internal constructor(
     private val context: Context,
     private val client: TelegramBotClient,
     private val chatRepo: TelegramChatRepository,

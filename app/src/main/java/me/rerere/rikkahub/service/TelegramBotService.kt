@@ -3851,11 +3851,12 @@ internal suspend fun stopTelegramTurnShutdownEntries(
     var stopped = 0
     for (entry in entries) {
         onChatShutdown(entry.chatId)
-        val convId = entry.conversationId ?: try {
+        val resolvedConvId = entry.conversationId ?: try {
             resolveConversationId(entry.chatId)
         } catch (_: Throwable) {
             null
-        } ?: continue
+        }
+        val convId = resolvedConvId ?: continue
         withContext(NonCancellable) {
             try {
                 stopOwnedTurn(entry.chatId, convId, entry.ownedJob)

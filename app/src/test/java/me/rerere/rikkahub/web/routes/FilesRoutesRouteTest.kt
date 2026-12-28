@@ -27,6 +27,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -43,6 +44,14 @@ import kotlin.uuid.Uuid
 class FilesRoutesRouteTest {
     @get:Rule
     val tmp = TemporaryFolder()
+
+    @Before
+    fun setUp() {
+        // The app ships slf4j-android for logcat routing; its first SLF4J lookup on a plain
+        // JVM fails (android.util.Log is unavailable), after which SLF4J remains usable in
+        // substitute mode. Absorb that one-time lookup before Ktor CIO starts.
+        runCatching { org.slf4j.LoggerFactory.getILoggerFactory() }
+    }
 
     private class FakeDao : ManagedFileDAO {
         val rows = linkedMapOf<Long, ManagedFileEntity>()
@@ -220,7 +229,7 @@ class FilesRoutesRouteTest {
             assertEquals("File not found", errorMessage(hiddenPath.second))
             assertEquals("File not found", errorMessage(hiddenId.second))
 
-            val (deleteCode, _) = f.delete("/api/files/id/${entity.id}")
+            val (deleteCode, _) = f.delete("/api/files/${entity.id}")
             assertEquals(200, deleteCode)
             assertFalse(File(f.filesDir, entity.relativePath).exists())
             assertTrue(f.dao.rows.isEmpty())

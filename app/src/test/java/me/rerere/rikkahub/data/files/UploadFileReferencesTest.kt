@@ -40,8 +40,14 @@ class UploadFileReferencesTest {
         assertNull(localUploadPathFromReference("upload/a b!~ 文件.png", filesDir))
         assertNull(localUploadPathFromReference("https://example.com/files/$relative", filesDir))
         assertNull(localUploadPathFromReference("file:///other/path/$relative", filesDir))
-        assertNull(localUploadPathFromReference("file://$absolute.bak", filesDir))
+        // `.bak` is a different legal leaf filename, not a prefix match for the original file.
+        val backupRelative = "upload/a b!~ 文件.png.bak"
+        assertEquals(backupRelative, localUploadPathFromReference("file://$absolute.bak", filesDir))
+        assertTrue(urlReferencesUploadPath("file://$absolute.bak", backupRelative, filesDir))
+        assertFalse(urlReferencesUploadPath("file://$absolute.bak", relative, filesDir))
+        assertFalse(textReferencesUploadPath("file://$absolute.bak", relative, filesDir))
         assertNull(localUploadPathFromReference("file://$absolute/extra", filesDir))
+        assertNull(localUploadPathFromReference("file://$absolute%2fextra", filesDir))
         assertNull(localUploadPathFromReference("file://${filesDir.path}/upload/%2e%2e/secret", filesDir))
         assertNull(localUploadPathFromReference("file://${filesDir.path}/upload/%252e%252e/secret", filesDir))
         assertNull(localUploadPathFromReference("file://localhost$absolute", filesDir))
@@ -65,6 +71,11 @@ class UploadFileReferencesTest {
 
         val bodyOnly = JsonArray(listOf(JsonPrimitive("""{"text":"upload/a b!.png"}"""))).toString()
         assertFalse(messageJsonReferencesUploadPath(bodyOnly, relative, filesDir, selectedIndex = null))
+
+        val backupLeafOnly = JsonArray(
+            listOf(JsonPrimitive("""{"url":"${uri}.bak"}"""))
+        ).toString()
+        assertFalse(messageJsonReferencesUploadPath(backupLeafOnly, relative, filesDir, selectedIndex = null))
 
         val encodedUri = appFileUri("upload/a b!.png")
         val escapedToolInput = JsonArray(

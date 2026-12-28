@@ -39,6 +39,7 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.generateTextFromStream
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -181,7 +182,7 @@ fun ProviderConnectionTester(
                                         description = "Get the current date and time.",
                                         execute = { emptyList() }
                                     )
-                                    val result = provider.generateText(
+                                    val result = provider.generateTextFromStream(
                                         providerSetting = providerSetting,
                                         messages = listOf(
                                             UIMessage.system("You are a helpful assistant"),

@@ -27,6 +27,7 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.collectTextGenerationResult
 import me.rerere.ai.provider.providers.openai.ResponseAPI
 import me.rerere.ai.ui.ImageGenerationItem
 import me.rerere.ai.ui.StreamChunk
@@ -66,24 +67,18 @@ class CodexProvider(
             parseCodexModels(response.body.string(), json, providerSetting)
         }
 
+    /**
+     * Compatibility aggregate for callers that need a single result. The Codex backend's
+     * `/responses` endpoint is an SSE API (the official Codex client always sends
+     * `stream: true`), so this must collect the streaming response rather than issuing a
+     * non-streaming request.
+     */
     override suspend fun generateText(
         providerSetting: ProviderSetting.Codex,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): TextGenerationResult {
-        val account = repository.acquireAccount(params.sessionId)
-        val turnState = turnStateStore.prepareAndGet(
-            sessionId = params.sessionId,
-            turnId = params.turnId,
-            accountId = account.id,
-            modelId = params.model.modelId,
-        )
-        return responseApiFor(account, params).generateText(
-            providerSetting = syntheticSetting(providerSetting, account),
-            messages = withDefaultInstructions(messages),
-            params = withCodexParams(params, account, stream = false, turnState = turnState),
-        )
-    }
+    ): TextGenerationResult = streamText(providerSetting, messages, params)
+        .collectTextGenerationResult(params.model)
 
     override suspend fun streamText(
         providerSetting: ProviderSetting.Codex,
@@ -101,7 +96,7 @@ class CodexProvider(
             responseApiFor(account, params).streamText(
                 providerSetting = syntheticSetting(providerSetting, account),
                 messages = withDefaultInstructions(messages),
-                params = withCodexParams(params, account, stream = true, turnState = turnState),
+                params = withCodexParams(params, account, turnState = turnState),
             )
         )
     }
@@ -148,7 +143,6 @@ class CodexProvider(
     private fun withCodexParams(
         params: TextGenerationParams,
         account: CodexAccount,
-        stream: Boolean,
         turnState: String?,
     ): TextGenerationParams {
         // ResponseAPI resolves the catalog and serializes the effort exactly once.
@@ -161,7 +155,7 @@ class CodexProvider(
                 add(CustomHeader("OpenAI-Beta", "responses=experimental"))
                 add(CustomHeader("originator", "codex_cli_rs"))
                 add(CustomHeader("User-Agent", CODEX_USER_AGENT))
-                if (stream) add(CustomHeader("Accept", "text/event-stream"))
+                add(CustomHeader("Accept", "text/event-stream"))
                 if (!turnState.isNullOrBlank()) add(CustomHeader(CODEX_TURN_STATE_HEADER, turnState))
             },
         )

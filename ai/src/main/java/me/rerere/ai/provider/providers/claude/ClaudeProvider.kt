@@ -346,7 +346,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): TextGenerationResult {
-        val requestBody = buildMessageRequest(providerSetting, messages, params)
+        val requestBody = buildMessageRequest(providerSetting, messages, params, stream = false)
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}/messages")
             .headers(params.customHeaders.toHeaders())
@@ -453,17 +453,22 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 var exception = t
 
-                Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
-
-                val bodyRaw = response?.body?.stringSafe()
+                // See ResponseAPI.streamText: close() must run even if logging or error-body
+                // parsing throws, otherwise the collector waits on an unclosed callbackFlow.
                 try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        logResponseContent(TAG) { "Error response: $bodyElement" }
-                        exception = bodyElement.parseErrorDetail()
+                    runCatching {
+                        Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
                     }
-                } catch (e: Throwable) {
-                    logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
+                    val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
+                    if (!bodyRaw.isNullOrBlank()) {
+                        try {
+                            val bodyElement = Json.parseToJsonElement(bodyRaw)
+                            runCatching { logResponseContent(TAG) { "Error response: $bodyElement" } }
+                            exception = bodyElement.parseErrorDetail()
+                        } catch (e: Throwable) {
+                            runCatching { logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" } }
+                        }
+                    }
                 } finally {
                     close(exception)
                 }
@@ -489,7 +494,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         providerSetting: ProviderSetting.Claude,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-        stream: Boolean = false
+        stream: Boolean
     ): JsonObject {
         return buildJsonObject {
             put("model", params.model.modelId)

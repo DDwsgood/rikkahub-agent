@@ -56,6 +56,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.generateTextFromStream
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -4617,7 +4618,7 @@ class ChatService(
             }
 
             val providerHandler = providerManager.getProviderByType(provider)
-            val result = providerHandler.generateText(
+            val result = providerHandler.generateTextFromStream(
                 providerSetting = provider,
                 messages = listOf(
                     UIMessage.user(
@@ -4677,7 +4678,7 @@ class ChatService(
             }
 
             val providerHandler = providerManager.getProviderByType(provider)
-            val result = providerHandler.generateText(
+            val result = providerHandler.generateTextFromStream(
                 providerSetting = provider,
                 messages = listOf(
                     UIMessage.user(
@@ -5443,7 +5444,7 @@ class ChatService(
             }
 
             val result = withTimeout(COMPACTION_REQUEST_TIMEOUT_MS) {
-                providerHandler.generateText(
+                providerHandler.generateTextFromStream(
                     providerSetting = provider,
                     messages = listOf(UIMessage.user(prompt)),
                     params = backgroundTextGenerationParams(model).copy(
@@ -5640,7 +5641,7 @@ class ChatService(
                     targetTokens = targetTokens,
                 )
                 val providerHandler = providerManager.getProviderByType(provider)
-                val response = providerHandler.generateText(
+                val response = providerHandler.generateTextFromStream(
                     providerSetting = provider,
                     messages = listOf(UIMessage.user(prompt)),
                     params = backgroundTextGenerationParams(compressionModel).copy(

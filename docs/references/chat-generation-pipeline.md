@@ -39,7 +39,7 @@ ChatService.sendMessage()
             │       ├── 构建 TextGenerationParams
             │       └── 调用 Provider
             │               ├── stream=true → providerImpl.streamText() 逐 chunk emit
-            │               └── stream=false → providerImpl.generateText() 一次返回
+            │               └── stream=false → providerImpl.streamText() 缓冲汇总后一次返回（仅关闭增量 UI）
             │
             ├─ 每次收到 chunk → OutputTransformers.transforms() (实时)
             │                  → OutputTransformers.visualTransforms() → emit GenerationChunk

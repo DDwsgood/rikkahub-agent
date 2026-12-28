@@ -36,57 +36,49 @@ class TranslationHandler(
 
         val providerHandler = providerManager.getProviderByType(provider)
 
-        if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
+        val (initialMessages, params) = if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
             // Use regular translation with prompt
             val prompt = settings.translatePrompt.applyPlaceholders(
                 "source_text" to sourceText,
                 "target_lang" to targetLanguage.toString(),
             )
-
-            var messages = listOf(UIMessage.user(prompt))
-            val streamChunkHandler = StreamChunkHandler(model)
-
-            providerHandler.streamText(
-                providerSetting = provider,
-                messages = messages,
-                params = TextGenerationParams(
-                    model = model,
-                    reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
-                ),
-            ).collect { chunk ->
-                messages = streamChunkHandler.handle(messages, chunk)
-                val translatedText = messages.lastOrNull()?.toText() ?: ""
-
-                if (translatedText.isNotBlank()) {
-                    onStreamUpdate?.invoke(translatedText)
-                    emit(translatedText)
-                }
-            }
+            listOf(UIMessage.user(prompt)) to TextGenerationParams(
+                model = model,
+                reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
+            )
         } else {
-            // Use Qwen MT model with special translation options
-            val messages = listOf(UIMessage.user(sourceText))
-            val result = providerHandler.generateText(
-                providerSetting = provider,
-                messages = messages,
-                params = TextGenerationParams(
-                    model = model,
-                    temperature = 0.3f,
-                    topP = 0.95f,
-                    customBody = listOf(
-                        CustomBody(
-                            key = "translation_options",
-                            value = buildJsonObject {
-                                put("source_lang", JsonPrimitive("auto"))
-                                put(
-                                    "target_lang",
-                                    JsonPrimitive(targetLanguage.getDisplayLanguage(Locale.ENGLISH)),
-                                )
-                            },
-                        )
-                    ),
+            // Use Qwen MT model with special translation options. Stream it like the regular
+            // prompt path: streaming is the shared transport across providers and lets the
+            // translation UI show incremental output here too.
+            listOf(UIMessage.user(sourceText)) to TextGenerationParams(
+                model = model,
+                temperature = 0.3f,
+                topP = 0.95f,
+                customBody = listOf(
+                    CustomBody(
+                        key = "translation_options",
+                        value = buildJsonObject {
+                            put("source_lang", JsonPrimitive("auto"))
+                            put(
+                                "target_lang",
+                                JsonPrimitive(targetLanguage.getDisplayLanguage(Locale.ENGLISH)),
+                            )
+                        },
+                    )
                 ),
             )
-            val translatedText = result.message.toText()
+        }
+
+        var messages = initialMessages
+        val streamChunkHandler = StreamChunkHandler(model)
+
+        providerHandler.streamText(
+            providerSetting = provider,
+            messages = messages,
+            params = params,
+        ).collect { chunk ->
+            messages = streamChunkHandler.handle(messages, chunk)
+            val translatedText = messages.lastOrNull()?.toText() ?: ""
 
             if (translatedText.isNotBlank()) {
                 onStreamUpdate?.invoke(translatedText)

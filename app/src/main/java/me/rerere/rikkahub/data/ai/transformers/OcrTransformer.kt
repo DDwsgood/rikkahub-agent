@@ -13,6 +13,7 @@ import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.generateTextFromStream
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.cache.LruCache
@@ -200,7 +201,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
         }
         val result = try {
             withTimeoutOrNull(OCR_TIMEOUT_MS) {
-                provider.generateText(
+                provider.generateTextFromStream(
                     providerSetting = providerSetting,
                     messages = listOf(
                         UIMessage.system(settings.ocrPrompt),

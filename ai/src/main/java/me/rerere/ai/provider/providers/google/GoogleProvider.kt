@@ -324,14 +324,15 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             ) {
                 var exception = t
 
-                Log.w(TAG, "onFailure: ${t?.message}", t)
-
+                // See ResponseAPI.streamText: close() must run even if logging or error-body
+                // parsing throws, otherwise the collector waits on an unclosed callbackFlow.
                 try {
+                    runCatching { Log.w(TAG, "onFailure: ${t?.message}", t) }
                     if (t == null && response != null) {
-                        val bodyStr = response.body.stringSafe()
+                        val bodyStr = runCatching { response.body.stringSafe() }.getOrNull()
                         if (!bodyStr.isNullOrEmpty()) {
                             val bodyElement = json.parseToJsonElement(bodyStr)
-                            logResponseContent(TAG) { "onFailure: error body $bodyElement" }
+                            runCatching { logResponseContent(TAG) { "onFailure: error body $bodyElement" } }
                             if (bodyElement is JsonObject) {
                                 exception = Exception(
                                     bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
@@ -343,7 +344,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         }
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse error body", e)
+                    runCatching { Log.w(TAG, "onFailure: failed to parse error body", e) }
                     exception = e
                 } finally {
                     close(exception ?: Exception("Stream failed"))

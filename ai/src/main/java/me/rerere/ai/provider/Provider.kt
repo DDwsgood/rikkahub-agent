@@ -20,6 +20,11 @@ interface Provider<T : ProviderSetting> {
         return "TODO"
     }
 
+    /**
+     * Non-streaming transport API. Production generation and auxiliary tasks use [streamText]
+     * (see `generateTextFromStream` for callers that only need the final aggregate); this method
+     * remains for explicit provider diagnostics and provider-level tests.
+     */
     suspend fun generateText(
         providerSetting: T,
         messages: List<UIMessage>,

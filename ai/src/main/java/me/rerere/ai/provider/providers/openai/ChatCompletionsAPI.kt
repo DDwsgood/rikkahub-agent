@@ -105,7 +105,8 @@ class ChatCompletionsAPI(
             buildChatCompletionRequest(
                 messages = messages,
                 params = params,
-                providerSetting = providerSetting
+                providerSetting = providerSetting,
+                stream = false,
             )
 
         val request = Request.Builder()
@@ -215,19 +216,24 @@ class ChatCompletionsAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 var exception = t
 
-                Log.w(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
-
-                val bodyRaw = response?.body?.stringSafe()
+                // See ResponseAPI.streamText: close() must run even if logging or error-body
+                // parsing throws, otherwise the collector waits on an unclosed callbackFlow.
                 try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        logResponseContent(TAG) { "onFailure: error body $bodyElement" }
-                        exception = bodyElement.parseErrorDetail()
-                        Log.i(TAG, "onFailure: $exception")
+                    runCatching {
+                        Log.w(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
                     }
-                } catch (e: Throwable) {
-                    logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
-                    exception = e
+                    val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
+                    if (!bodyRaw.isNullOrBlank()) {
+                        try {
+                            val bodyElement = Json.parseToJsonElement(bodyRaw)
+                            runCatching { logResponseContent(TAG) { "onFailure: error body $bodyElement" } }
+                            exception = bodyElement.parseErrorDetail()
+                            runCatching { Log.i(TAG, "onFailure: $exception") }
+                        } catch (e: Throwable) {
+                            runCatching { logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" } }
+                            exception = e
+                        }
+                    }
                 } finally {
                     close(exception)
                 }
@@ -252,7 +258,7 @@ class ChatCompletionsAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         providerSetting: ProviderSetting.OpenAI,
-        stream: Boolean = false,
+        stream: Boolean,
     ): JsonObject {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val isOpenRouter = host == "openrouter.ai"

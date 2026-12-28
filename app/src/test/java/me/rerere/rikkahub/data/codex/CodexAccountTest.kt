@@ -344,23 +344,23 @@ class CodexAccountTest {
         val setting = ProviderSetting.Codex()
         val model = Model(modelId = "gpt-6.3-astra", displayName = "GPT-6.3-Astra")
 
-        fun okJsonResponse(req: Request, turnState: String?, cachedTokens: Int): Response {
+        fun okSseResponse(req: Request, turnState: String?, cachedTokens: Int): Response {
             val builder = Response.Builder()
                 .request(req)
                 .protocol(Protocol.HTTP_1_1)
                 .code(200)
                 .message("OK")
+                .header("Content-Type", "text/event-stream")
             if (turnState != null) builder.header("x-codex-turn-state", turnState)
-            val payload = """
-                {
-                  "id": "resp_1",
-                  "model": "gpt-6.3-astra",
-                  "status": "completed",
-                  "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
-                  "usage": {"input_tokens": 1000, "output_tokens": 20, "total_tokens": 1020, "input_tokens_details": {"cached_tokens": $cachedTokens}}
-                }
-            """.trimIndent()
-            return builder.body(payload.toResponseBody("application/json".toMediaType())).build()
+            val payload = buildString {
+                append("event: response.output_text.delta\n")
+                append("data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"ok\"}\n\n")
+                append("event: response.completed\n")
+                append("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":20,\"total_tokens\":1020,\"input_tokens_details\":{\"cached_tokens\":")
+                append(cachedTokens)
+                append("}}}}\n\n")
+            }
+            return builder.body(payload.toResponseBody("text/event-stream".toMediaType())).build()
         }
 
         // 1) Error 500 response carrying x-codex-turn-state must NOT be cached, and user-supplied header is stripped.
@@ -384,10 +384,14 @@ class CodexAccountTest {
         assertNull(capturedRequests.last().first.header("x-codex-turn-state"))
 
         // 2) Step 1 of turn-1 succeeds with x-codex-turn-state="ts-turn-1" and cached_tokens=768.
-        responseQueue += { req -> okJsonResponse(req, "ts-turn-1", cachedTokens = 768) }
+        // generateText must still issue an SSE request (the Codex backend is streaming-only).
+        responseQueue += { req -> okSseResponse(req, "ts-turn-1", cachedTokens = 768) }
         val res1 = provider.generateText(setting, listOf(UIMessage.user("hi")), paramsTurn1)
         assertEquals(768, res1.usage?.cachedTokens)
+        assertEquals("ok", res1.message.toText())
         val (req1, body1) = capturedRequests.last()
+        assertEquals("text/event-stream", req1.header("Accept"))
+        assertEquals("true", json.parseToJsonElement(body1).jsonObject["stream"]?.jsonPrimitive?.content)
         assertEquals("conv-cache", req1.header("session-id"))
         assertEquals("conv-cache", req1.header("thread-id"))
         assertEquals("conv-cache", req1.header("x-client-request-id"))
@@ -396,7 +400,7 @@ class CodexAccountTest {
         assertEquals("conv-cache", json.parseToJsonElement(body1).jsonObject["prompt_cache_key"]?.jsonPrimitive?.content)
 
         // 3) Step 2 of the SAME turn-1 replays x-codex-turn-state="ts-turn-1" on the SAME sticky account.
-        responseQueue += { req -> okJsonResponse(req, "ts-turn-1-second-ignored", cachedTokens = 900) }
+        responseQueue += { req -> okSseResponse(req, "ts-turn-1-second-ignored", cachedTokens = 900) }
         provider.generateText(setting, listOf(UIMessage.user("step 2")), paramsTurn1)
         val req2 = capturedRequests.last().first
         assertEquals("ts-turn-1", req2.header("x-codex-turn-state"))
@@ -404,7 +408,7 @@ class CodexAccountTest {
 
         // 4) Turn-2 MUST NOT replay turn-1's x-codex-turn-state, while keeping the same sticky account & session-id.
         val paramsTurn2 = paramsTurn1.copy(turnId = "turn-2", customHeaders = emptyList())
-        responseQueue += { req -> okJsonResponse(req, "ts-turn-2", cachedTokens = 950) }
+        responseQueue += { req -> okSseResponse(req, "ts-turn-2", cachedTokens = 950) }
         provider.generateText(setting, listOf(UIMessage.user("next turn")), paramsTurn2)
         val req3 = capturedRequests.last().first
         assertNull(req3.header("x-codex-turn-state"))

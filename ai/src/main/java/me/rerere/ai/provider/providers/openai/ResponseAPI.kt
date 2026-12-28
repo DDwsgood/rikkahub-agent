@@ -342,33 +342,41 @@ class ResponseAPI(
                     "Response stream failed${response?.code?.let { " (HTTP $it)" }.orEmpty()}"
                 )
 
-                Log.w(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
-
-                val bodyRaw = response?.body?.stringSafe()
+                // Never let logging or error-body decoding escape this callback: OkHttp will
+                // not re-dispatch an event source, so an uncaught exception here would strand
+                // the callbackFlow collector forever. close() must always run.
                 try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        Log.d(TAG, "onFailure: error body $bodyElement")
-                        val detail = bodyElement.parseErrorDetail()
-                        val code = (bodyElement as? JsonObject)?.responseErrorText("code")
-                        exception = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
-                            IOException("$code: ${detail.message.orEmpty()}", detail)
-                        } else {
-                            detail
-                        }
-                        Log.i(TAG, "onFailure: $exception")
+                    runCatching {
+                        Log.w(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
                     }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+
+                    val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
+                    if (!bodyRaw.isNullOrBlank()) {
+                        try {
+                            val bodyElement = Json.parseToJsonElement(bodyRaw)
+                            runCatching { Log.d(TAG, "onFailure: error body $bodyElement") }
+                            val detail = bodyElement.parseErrorDetail()
+                            val code = (bodyElement as? JsonObject)?.responseErrorText("code")
+                            exception = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
+                                IOException("$code: ${detail.message.orEmpty()}", detail)
+                            } else {
+                                detail
+                            }
+                            runCatching { Log.i(TAG, "onFailure: $exception") }
+                        } catch (e: Throwable) {
+                            runCatching { Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e) }
+                        }
+                    }
+                    if (receivedMeaningfulOutput.get()) {
+                        exception = ResponseStreamFailureException(
+                            receivedMeaningfulOutput = true,
+                            message = "Response stream failed after partial output: ${exception.message.orEmpty()}",
+                            cause = exception,
+                        )
+                    }
+                } finally {
+                    close(exception)
                 }
-                if (receivedMeaningfulOutput.get()) {
-                    exception = ResponseStreamFailureException(
-                        receivedMeaningfulOutput = true,
-                        message = "Response stream failed after partial output: ${exception.message.orEmpty()}",
-                        cause = exception,
-                    )
-                }
-                close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {

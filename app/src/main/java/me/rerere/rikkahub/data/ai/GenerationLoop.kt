@@ -47,6 +47,7 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.generateTextFromStream
 import me.rerere.ai.provider.providers.openai.ResponseStreamErrorException
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.UIMessage
@@ -813,7 +814,7 @@ private suspend fun <T> retryGenerationTransportRequest(
             val delayMs = generationStreamRetryDelayMs(retryAttempt)
             Log.w(
                 TAG,
-                "generateText: retrying after failure " +
+                "buffered stream generation: retrying after failure " +
                     "(${retryAttempt + 1}/$maxRetries) in ${delayMs}ms",
                 failure,
             )
@@ -2419,9 +2420,13 @@ class GenerationLoop(
                         params = params,
                         messages = messages,
                         providerSetting = provider,
-                        stream = false
+                        stream = true
                     )
                 )
+                // Assistant "Stream Output" is a presentation preference: keep the final-only
+                // UI behavior, but always use the provider's streaming transport and buffer the
+                // chunks here. Some endpoints (e.g. Codex) only speak SSE, and collecting via
+                // the same stream path keeps retry/cancellation/tool-call handling consistent.
                 val result = retryGenerationTransportRequest(
                     maxRetries = params.maxStreamRetries,
                     onRetry = { retryNumber, failure ->
@@ -2433,13 +2438,13 @@ class GenerationLoop(
                         )
                     },
                 ) {
-                    providerImpl.generateText(
+                    providerImpl.generateTextFromStream(
                         providerSetting = provider,
                         messages = internalMessages,
                         params = params,
                     )
                 }
-                // Inspect the incoming non-streaming result BEFORE merging onto historical
+                // Inspect the incoming buffered result BEFORE merging onto historical
                 // assistant messages so prior executed tools or progress text cannot mask an
                 // empty reply on this step.
                 if (disableInnerStreamRetry && !hasMeaningfulAssistantOutput(result.message)) {

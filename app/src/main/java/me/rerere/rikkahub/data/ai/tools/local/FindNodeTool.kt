@@ -88,6 +88,7 @@ fun findNodeTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "find_node",
     description = """
@@ -131,21 +132,19 @@ fun findNodeTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
-            if (root == null) {
-                return@withService buildJsonObject {
+        val payload = screenToolRuntime.runWithActiveWindow(
+            toolName = "find_node",
+            safetyConfig = safetyConfig,
+            onNoActiveWindow = { _ ->
+                buildJsonObject {
                     put("error", "no_active_window")
                     put("matches", buildJsonArray {})
                 }
-            }
-            val safety = ScreenSafetyGuard.evaluateRoot(svc, root, "find_node", safetyConfig)
-            if (safety is ScreenSafetyVerdict.Deny) {
-                return@withService ScreenSafetyGuard.blockedResult(svc, "find_node", safety)
-            }
+            },
+        ) { svc, root ->
             val pkg = try { root.packageName?.toString().orEmpty() } catch (_: Throwable) { "" }
             if (pkgFilter != null && pkgFilter != pkg) {
-                return@withService buildJsonObject {
+                return@runWithActiveWindow buildJsonObject {
                     put("error", "wrong_foreground_app")
                     put("current", pkg)
                     put("matches", buildJsonArray {})
@@ -168,7 +167,9 @@ fun findNodeTool(
                 put("screen_state", screenStateJson(svc, screenChanged = null, safetyConfig = safetyConfig))
             }
         }
-        streamer.streamIfHeadless(invocationContext, "FindNode $by=\"${value.take(30)}\"")
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "FindNode $by=\"${value.take(30)}\"")
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )
@@ -177,6 +178,7 @@ fun clickNodeTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "click_node",
     description = """
@@ -241,70 +243,70 @@ fun clickNodeTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "click_node", safetyConfig = safetyConfig) { _ ->
-                val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
-                    ?: return@withActionEnvelope buildJsonObject { put("error", "no_active_window") }
-                val pkg = try { root.packageName?.toString().orEmpty() } catch (_: Throwable) { "" }
-                if (pkgFilter != null && pkgFilter != pkg) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", "wrong_foreground_app")
-                        put("current", pkg)
-                    }
-                }
-                val (target, staleReason) = if (parsedNodeId != null) {
-                    resolveByNodeId(svc, root, parsedNodeId.first, parsedNodeId.second)
-                } else {
-                    val (matches, truncated) = findMatchesUnified(svc, root, by!!, value!!)
-                    when {
-                        matches.isEmpty() -> null to "no_match"
-                        nth >= matches.size -> return@withActionEnvelope buildJsonObject {
-                            put("error", "nth_out_of_range")
-                            put("available", matches.size)
-                            if (truncated) put("truncated", true)
-                        }
-                        else -> matches[nth].node to null
-                    }
-                }
-                if (target == null) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", staleReason ?: "no_match")
-                        if (staleReason == "stale_node_id") {
-                            put("hint", "the screen changed since read_window_tree; re-run it and use a fresh node_id")
-                        }
-                    }
-                }
-                val clickable = svc.resolveClickable(target)
-                    ?: return@withActionEnvelope buildJsonObject { put("error", "no_clickable_ancestor") }
-                val blocked = ScreenSafetyGuard.sensitiveNodeVerdict(pkg, target, "click_node", safetyConfig)
-                    ?: ScreenSafetyGuard.sensitiveNodeVerdict(pkg, clickable, "click_node", safetyConfig)
-                if (blocked != null) {
-                    return@withActionEnvelope ScreenSafetyGuard.blockedResult(svc, "click_node", blocked)
-                }
-                val ok = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "click_node",
-                        paramsSummary = (rawNodeId ?: "$by=\"${value?.take(40)}\" nth=$nth") + " -> " + if (ok) "ok" else "fail",
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
-                )
-                buildJsonObject {
-                    put("success", ok)
-                    put("clicked", buildJsonObject {
-                        val rect = android.graphics.Rect()
-                        clickable.getBoundsInScreen(rect)
-                        put("bounds", buildJsonArray {
-                            add(rect.left); add(rect.top); add(rect.right); add(rect.bottom)
-                        })
-                        put("text", clickable.text?.toString() ?: "")
-                        put("resolved_via_ancestor", clickable !== target)
-                    })
+        val payload = screenToolRuntime.runAction("click_node", safetyConfig) { svc ->
+            val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
+                ?: return@runAction buildJsonObject { put("error", "no_active_window") }
+            val pkg = try { root.packageName?.toString().orEmpty() } catch (_: Throwable) { "" }
+            if (pkgFilter != null && pkgFilter != pkg) {
+                return@runAction buildJsonObject {
+                    put("error", "wrong_foreground_app")
+                    put("current", pkg)
                 }
             }
+            val (target, staleReason) = if (parsedNodeId != null) {
+                resolveByNodeId(svc, root, parsedNodeId.first, parsedNodeId.second)
+            } else {
+                val (matches, truncated) = findMatchesUnified(svc, root, by!!, value!!)
+                when {
+                    matches.isEmpty() -> null to "no_match"
+                    nth >= matches.size -> return@runAction buildJsonObject {
+                        put("error", "nth_out_of_range")
+                        put("available", matches.size)
+                        if (truncated) put("truncated", true)
+                    }
+                    else -> matches[nth].node to null
+                }
+            }
+            if (target == null) {
+                return@runAction buildJsonObject {
+                    put("error", staleReason ?: "no_match")
+                    if (staleReason == "stale_node_id") {
+                        put("hint", "the screen changed since read_window_tree; re-run it and use a fresh node_id")
+                    }
+                }
+            }
+            val clickable = svc.resolveClickable(target)
+                ?: return@runAction buildJsonObject { put("error", "no_clickable_ancestor") }
+            val blocked = ScreenSafetyGuard.sensitiveNodeVerdict(pkg, target, "click_node", safetyConfig)
+                ?: ScreenSafetyGuard.sensitiveNodeVerdict(pkg, clickable, "click_node", safetyConfig)
+            if (blocked != null) {
+                return@runAction ScreenSafetyGuard.blockedResult(svc, "click_node", blocked)
+            }
+            val ok = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "click_node",
+                    paramsSummary = (rawNodeId ?: "$by=\"${value?.take(40)}\" nth=$nth") + " -> " + if (ok) "ok" else "fail",
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            buildJsonObject {
+                put("success", ok)
+                put("clicked", buildJsonObject {
+                    val rect = android.graphics.Rect()
+                    clickable.getBoundsInScreen(rect)
+                    put("bounds", buildJsonArray {
+                        add(rect.left); add(rect.top); add(rect.right); add(rect.bottom)
+                    })
+                    put("text", clickable.text?.toString() ?: "")
+                    put("resolved_via_ancestor", clickable !== target)
+                })
+            }
         }
-        streamer.streamIfHeadless(invocationContext, "ClickNode " + (rawNodeId ?: "$by=\"${value?.take(30)}\""))
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "ClickNode " + (rawNodeId ?: "$by=\"${value?.take(30)}\""))
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )
@@ -319,6 +321,7 @@ fun setTextTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "set_text",
     description = """
@@ -403,86 +406,86 @@ fun setTextTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "set_text", safetyConfig = safetyConfig) { _ ->
-                val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
-                    ?: return@withActionEnvelope buildJsonObject { put("error", "no_active_window") }
-                val pkg = try { root.packageName?.toString().orEmpty() } catch (_: Throwable) { "" }
-                if (pkgFilter != null && pkgFilter != pkg) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", "wrong_foreground_app")
-                        put("current", pkg)
-                    }
-                }
-                val (target, staleReason) = if (parsedNodeId != null) {
-                    resolveByNodeId(svc, root, parsedNodeId.first, parsedNodeId.second)
-                } else {
-                    val (matches, truncated) = findMatchesUnified(svc, root, by!!, value!!)
-                    when {
-                        matches.isEmpty() -> null to "no_match"
-                        nth >= matches.size -> return@withActionEnvelope buildJsonObject {
-                            put("error", "nth_out_of_range")
-                            put("available", matches.size)
-                            if (truncated) put("truncated", true)
-                        }
-                        else -> matches[nth].node to null
-                    }
-                }
-                if (target == null) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", staleReason ?: "no_match")
-                        if (staleReason == "stale_node_id") {
-                            put("hint", "the screen changed since read_window_tree; re-run it and use a fresh node_id")
-                        }
-                    }
-                }
-                val targetBlocked = ScreenSafetyGuard.sensitiveNodeVerdict(
-                    pkg, target, "set_text", safetyConfig,
-                )
-                if (targetBlocked != null) {
-                    return@withActionEnvelope ScreenSafetyGuard.blockedResult(svc, "set_text", targetBlocked)
-                }
-                // ACTION_SET_TEXT requires the node to be editable. Walk up the parent chain
-                // looking for one - some apps wrap their EditText in a non-editable container.
-                var editable: AccessibilityNodeInfo? = target
-                while (editable != null && !editable.isEditable) {
-                    editable = editable.parent
-                }
-                if (editable == null) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", "node_not_editable")
-                        put("recovery", "The matched node is not an editable input. Terminals (Termux) render natively and do not expose editable nodes; if the termux_run_command tool is enabled use it instead, otherwise report that terminals cannot be typed into.")
-                    }
-                }
-                val editableBlocked = if (editable !== target) {
-                    ScreenSafetyGuard.sensitiveNodeVerdict(pkg, editable, "set_text", safetyConfig)
-                } else null
-                if (editableBlocked != null) {
-                    return@withActionEnvelope ScreenSafetyGuard.blockedResult(svc, "set_text", editableBlocked)
-                }
-                val args = android.os.Bundle().apply {
-                    putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        newText
-                    )
-                }
-                val ok = editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "set_text",
-                        paramsSummary = (rawNodeId ?: "$by=\"${value?.take(30)}\"") + " -> ${newText.length} chars",
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
-                )
-                buildJsonObject {
-                    put("success", ok)
-                    if (!ok) put("reason", "action_rejected")
-                    put("set_to", newText)
+        val payload = screenToolRuntime.runAction("set_text", safetyConfig) { svc ->
+            val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
+                ?: return@runAction buildJsonObject { put("error", "no_active_window") }
+            val pkg = try { root.packageName?.toString().orEmpty() } catch (_: Throwable) { "" }
+            if (pkgFilter != null && pkgFilter != pkg) {
+                return@runAction buildJsonObject {
+                    put("error", "wrong_foreground_app")
+                    put("current", pkg)
                 }
             }
+            val (target, staleReason) = if (parsedNodeId != null) {
+                resolveByNodeId(svc, root, parsedNodeId.first, parsedNodeId.second)
+            } else {
+                val (matches, truncated) = findMatchesUnified(svc, root, by!!, value!!)
+                when {
+                    matches.isEmpty() -> null to "no_match"
+                    nth >= matches.size -> return@runAction buildJsonObject {
+                        put("error", "nth_out_of_range")
+                        put("available", matches.size)
+                        if (truncated) put("truncated", true)
+                    }
+                    else -> matches[nth].node to null
+                }
+            }
+            if (target == null) {
+                return@runAction buildJsonObject {
+                    put("error", staleReason ?: "no_match")
+                    if (staleReason == "stale_node_id") {
+                        put("hint", "the screen changed since read_window_tree; re-run it and use a fresh node_id")
+                    }
+                }
+            }
+            val targetBlocked = ScreenSafetyGuard.sensitiveNodeVerdict(
+                pkg, target, "set_text", safetyConfig,
+            )
+            if (targetBlocked != null) {
+                return@runAction ScreenSafetyGuard.blockedResult(svc, "set_text", targetBlocked)
+            }
+            // ACTION_SET_TEXT requires the node to be editable. Walk up the parent chain
+            // looking for one - some apps wrap their EditText in a non-editable container.
+            var editable: AccessibilityNodeInfo? = target
+            while (editable != null && !editable.isEditable) {
+                editable = editable.parent
+            }
+            if (editable == null) {
+                return@runAction buildJsonObject {
+                    put("error", "node_not_editable")
+                    put("recovery", "The matched node is not an editable input. Terminals (Termux) render natively and do not expose editable nodes; if the termux_run_command tool is enabled use it instead, otherwise report that terminals cannot be typed into.")
+                }
+            }
+            val editableBlocked = if (editable !== target) {
+                ScreenSafetyGuard.sensitiveNodeVerdict(pkg, editable, "set_text", safetyConfig)
+            } else null
+            if (editableBlocked != null) {
+                return@runAction ScreenSafetyGuard.blockedResult(svc, "set_text", editableBlocked)
+            }
+            val args = android.os.Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    newText
+                )
+            }
+            val ok = editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "set_text",
+                    paramsSummary = (rawNodeId ?: "$by=\"${value?.take(30)}\"") + " -> ${newText.length} chars",
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            buildJsonObject {
+                put("success", ok)
+                if (!ok) put("reason", "action_rejected")
+                put("set_to", newText)
+            }
         }
-        streamer.streamIfHeadless(invocationContext, "SetText " + (rawNodeId ?: "$by=\"${value?.take(20)}\"") + " (${newText.length} chars)")
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "SetText " + (rawNodeId ?: "$by=\"${value?.take(20)}\"") + " (${newText.length} chars)")
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )

@@ -36,6 +36,87 @@ private suspend fun waitForForegroundPackage(
     return current
 }
 
+data class AppLaunchKeyguardState(
+    val screenWasOff: Boolean,
+    val wokeScreen: Boolean,
+    val keyguardLocked: Boolean,
+    val keyguardSecure: Boolean,
+)
+
+data class AppLaunchForegroundState(
+    val accessibilityRunning: Boolean,
+    val currentPackage: String?,
+)
+
+/**
+ * Injectable platform seam for launch_app / launch_activity / open_url. Production uses the
+ * Android Context + live AccessibilityService; JVM tests pass a fake so protected-target
+ * warning envelopes and streamer suppression are verifiable without a device.
+ */
+interface AppLauncherPlatform {
+    fun hasLaunchIntent(pkg: String): Boolean
+    fun launchApp(pkg: String)
+    fun launchActivity(pkg: String, activity: String)
+    fun resolveUrlHandler(url: String, pkg: String?): String?
+    fun openUrl(url: String, pkg: String?)
+    fun keyguardState(): AppLaunchKeyguardState
+    fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState
+}
+
+class ContextAppLauncherPlatform(private val context: Context) : AppLauncherPlatform {
+    override fun hasLaunchIntent(pkg: String): Boolean =
+        context.packageManager.getLaunchIntentForPackage(pkg) != null
+
+    override fun launchApp(pkg: String) {
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: error("no_launch_intent")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }
+
+    override fun launchActivity(pkg: String, activity: String) {
+        context.startActivity(
+            Intent()
+                .setClassName(pkg, activity)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    override fun resolveUrlHandler(url: String, pkg: String?): String? {
+        val intent = urlIntent(url, pkg)
+        return context.packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName
+    }
+
+    override fun openUrl(url: String, pkg: String?) {
+        context.startActivity(urlIntent(url, pkg))
+    }
+
+    private fun urlIntent(url: String, pkg: String?): Intent =
+        Intent(Intent.ACTION_VIEW, url.toUri()).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (pkg != null) setPackage(pkg)
+        }
+
+    override fun keyguardState(): AppLaunchKeyguardState {
+        val wasOff = !ScreenWaker.isInteractive(context)
+        val woke = if (wasOff) ScreenWaker.wakeIfOff(context) else false
+        return AppLaunchKeyguardState(
+            screenWasOff = wasOff,
+            wokeScreen = woke,
+            keyguardLocked = ScreenWaker.isKeyguardLocked(context),
+            keyguardSecure = ScreenWaker.isKeyguardSecure(context),
+        )
+    }
+
+    override fun waitForForeground(expectedPkg: String, keyguardLocked: Boolean): AppLaunchForegroundState {
+        val accessibilityRunning = RikkaAccessibilityService.instance != null
+        val finalForeground = if (accessibilityRunning && !keyguardLocked) {
+            waitForForegroundPackage(expectedPkg)
+        } else null
+        return AppLaunchForegroundState(accessibilityRunning, finalForeground)
+    }
+}
+
 /**
  * Launches an installed app by package name. Useful when the LLM needs to bring a specific
  * app to the foreground before performing screen automation gestures (taps/swipes), or when
@@ -49,6 +130,7 @@ fun launchAppTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    platform: AppLauncherPlatform = ContextAppLauncherPlatform(context),
 ): Tool = Tool(
     name = "launch_app",
     description = """
@@ -80,8 +162,7 @@ fun launchAppTool(
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
         val protectedCategory = ScreenSafetyGuard.protectedAppCategory(pkg, safetyConfig)
-        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
-        if (intent == null) {
+        if (!platform.hasLaunchIntent(pkg)) {
             return@Tool listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
@@ -95,23 +176,22 @@ fun launchAppTool(
         // Wake the screen if it's off; without this the activity launches behind the lock
         // screen and any subsequent read_window_tree call will see no_active_window. We do
         // not bypass a real PIN/biometric keyguard - that requires the user.
-        val wasOff = !ScreenWaker.isInteractive(context)
-        val woke = if (wasOff) ScreenWaker.wakeIfOff(context) else false
-        val keyLocked = ScreenWaker.isKeyguardLocked(context)
-        val keySecure = ScreenWaker.isKeyguardSecure(context)
+        val keyguard = platform.keyguardState()
+        val wasOff = keyguard.screenWasOff
+        val woke = keyguard.wokeScreen
+        val keyLocked = keyguard.keyguardLocked
+        val keySecure = keyguard.keyguardSecure
 
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val result = try {
-            context.startActivity(intent)
+            platform.launchApp(pkg)
             // Confirm the launched app actually took focus. If the user is physically
             // in another app (e.g. RikkaHub's own chat), the launch can be silently
             // ignored and subsequent screen-automation calls will loop on
             // wrong_foreground_app. Only meaningful when AccessibilityService is bound;
             // when unbound we cannot verify and report confirmed_foreground:false.
-            val accessibilityRunning = RikkaAccessibilityService.instance != null
-            val finalForeground: String? = if (accessibilityRunning && !keyLocked) {
-                waitForForegroundPackage(pkg)
-            } else null
+            val foreground = platform.waitForForeground(pkg, keyLocked)
+            val accessibilityRunning = foreground.accessibilityRunning
+            val finalForeground: String? = foreground.currentPackage
             val confirmed = finalForeground == pkg
             if (accessibilityRunning && !keyLocked && !confirmed) {
                 listOf(
@@ -173,7 +253,11 @@ fun launchAppTool(
                 )
             )
         }
-        streamer.streamIfHeadless(invocationContext, "LaunchApp $pkg")
+        // A protected target may only be opened for the user; never auto-stream a screenshot
+        // of it (the central streamer safety gate also re-checks the live foreground).
+        if (protectedCategory == null) {
+            streamer.streamIfHeadless(invocationContext, "LaunchApp $pkg")
+        }
         result
     }
 )
@@ -343,6 +427,7 @@ fun openUrlTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    platform: AppLauncherPlatform = ContextAppLauncherPlatform(context),
 ): Tool = Tool(
     name = "open_url",
     description = """
@@ -383,19 +468,10 @@ fun openUrlTool(
             ?.takeIf { it.isNotBlank() }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
 
-        val wasOff = !ScreenWaker.isInteractive(context)
-        val woke = if (wasOff) ScreenWaker.wakeIfOff(context) else false
-        val keyLocked = ScreenWaker.isKeyguardLocked(context)
-        val keySecure = ScreenWaker.isKeyguardSecure(context)
-
-        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (pkg != null) setPackage(pkg)
-        }
         // Resolve before dispatch so we can return a useful error when no app handles the URL
         // scheme (e.g. mailto: without a mail client installed).
-        val resolved = context.packageManager.resolveActivity(intent, 0)
-        if (resolved == null) {
+        val handlerPkg = platform.resolveUrlHandler(url, pkg)
+        if (handlerPkg == null) {
             return@Tool listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
@@ -407,18 +483,22 @@ fun openUrlTool(
                 )
             )
         }
+        val keyguard = platform.keyguardState()
+        val wasOff = keyguard.screenWasOff
+        val woke = keyguard.wokeScreen
+        val keyLocked = keyguard.keyguardLocked
+        val keySecure = keyguard.keyguardSecure
+        val protectedHandler = ScreenSafetyGuard.protectedAppCategory(handlerPkg, safetyConfig)
         val result = try {
-            context.startActivity(intent)
-            val handlerPkg = resolved.activityInfo?.packageName
-            val protectedHandler = ScreenSafetyGuard.protectedAppCategory(handlerPkg, safetyConfig)
+            platform.openUrl(url, pkg)
             AgentTurnTracker.recordNavigatedAway(handlerPkg)
-            if (!handlerPkg.isNullOrBlank()) AgentTurnTracker.touchPackage(handlerPkg)
+            if (handlerPkg.isNotBlank()) AgentTurnTracker.touchPackage(handlerPkg)
             listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
                         put("success", true)
                         put("url", url)
-                        put("handler", resolved.activityInfo?.packageName ?: "")
+                        put("handler", handlerPkg)
                         if (wasOff) put("woke_screen", woke)
                         if (keyLocked) {
                             put("keyguard_locked", true)
@@ -448,7 +528,9 @@ fun openUrlTool(
                 )
             )
         }
-        streamer.streamIfHeadless(invocationContext, "OpenUrl ${url.take(60)}")
+        if (protectedHandler == null) {
+            streamer.streamIfHeadless(invocationContext, "OpenUrl ${url.take(60)}")
+        }
         result
     }
 )
@@ -575,6 +657,7 @@ fun launchActivityTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    platform: AppLauncherPlatform = ContextAppLauncherPlatform(context),
 ): Tool = Tool(
     name = "launch_activity",
     description = """
@@ -618,21 +701,16 @@ fun launchActivityTool(
 
         // Same keyguard handling as launch_app: without waking, the activity starts behind the
         // lock screen and every follow-up screen-automation call sees no_active_window.
-        val wasOff = !ScreenWaker.isInteractive(context)
-        val woke = if (wasOff) ScreenWaker.wakeIfOff(context) else false
-        val keyLocked = ScreenWaker.isKeyguardLocked(context)
-        val keySecure = ScreenWaker.isKeyguardSecure(context)
+        val keyguard = platform.keyguardState()
+        val wasOff = keyguard.screenWasOff
+        val woke = keyguard.wokeScreen
+        val keyLocked = keyguard.keyguardLocked
+        val keySecure = keyguard.keyguardSecure
 
         val result = try {
-            context.startActivity(
-                Intent()
-                    .setClassName(pkg, activity)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-            val accessibilityRunning = RikkaAccessibilityService.instance != null
-            val finalForeground: String? = if (accessibilityRunning && !keyLocked) {
-                waitForForegroundPackage(pkg)
-            } else null
+            platform.launchActivity(pkg, activity)
+            val foreground = platform.waitForForeground(pkg, keyLocked)
+            val finalForeground: String? = foreground.currentPackage
             listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
@@ -687,7 +765,9 @@ fun launchActivityTool(
                 )
             )
         }
-        streamer.streamIfHeadless(invocationContext, "LaunchActivity $pkg/$activity")
+        if (protectedCategory == null) {
+            streamer.streamIfHeadless(invocationContext, "LaunchActivity $pkg/$activity")
+        }
         result
     }
 )

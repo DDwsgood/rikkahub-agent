@@ -59,6 +59,7 @@ fun scrollTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "scroll",
     description = """
@@ -101,50 +102,48 @@ fun scrollTool(
         val anchorY = input.jsonObject["y"]?.jsonPrimitive?.doubleOrNull?.takeIf { it.isFinite() }
 
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "scroll", safetyConfig = safetyConfig) { _ ->
-                val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
-                    ?: return@withActionEnvelope buildJsonObject { put("error", "no_active_window") }
+        val payload = screenToolRuntime.runAction("scroll", safetyConfig) { svc ->
+            val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
+                ?: return@runAction buildJsonObject { put("error", "no_active_window") }
 
-                val target = if (anchorX != null && anchorY != null) {
-                    findScrollableAt(root, anchorX.toInt(), anchorY.toInt())
-                } else {
-                    findFirstScrollable(root)
+            val target = if (anchorX != null && anchorY != null) {
+                findScrollableAt(root, anchorX.toInt(), anchorY.toInt())
+            } else {
+                findFirstScrollable(root)
+            }
+
+            var usedFallback = false
+            val ok = if (target != null) {
+                val action = when (direction) {
+                    "down" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    "up" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    "right" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+                    else /* left */ -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
                 }
-
-                var usedFallback = false
-                val ok = if (target != null) {
-                    val action = when (direction) {
-                        "down" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                        "up" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                        "right" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
-                        else /* left */ -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
-                    }
-                    val supported = target.actionList.any { it.id == action }
-                    if (supported) {
-                        target.performAction(action)
-                    } else {
-                        // Container does not support this axis; fall back to a direction-true swipe.
-                        usedFallback = true
-                        dispatchFallbackSwipe(svc, root, direction)
-                    }
+                val supported = target.actionList.any { it.id == action }
+                if (supported) {
+                    target.performAction(action)
                 } else {
+                    // Container does not support this axis; fall back to a direction-true swipe.
                     usedFallback = true
                     dispatchFallbackSwipe(svc, root, direction)
                 }
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "scroll",
-                        paramsSummary = "$direction" + (if (!usedFallback) " (node)" else " (fallback swipe)"),
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
+            } else {
+                usedFallback = true
+                dispatchFallbackSwipe(svc, root, direction)
+            }
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "scroll",
+                    paramsSummary = "$direction" + (if (!usedFallback) " (node)" else " (fallback swipe)"),
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
                 )
-                buildJsonObject {
-                    put("success", ok)
-                    if (!ok) put("reason", "no_scroll_action_accepted")
-                    if (!wakeOk) put("wake_failed", true)
-                }
+            )
+            buildJsonObject {
+                put("success", ok)
+                if (!ok) put("reason", "no_scroll_action_accepted")
+                if (!wakeOk) put("wake_failed", true)
             }
         }
         val finalPayload = run {
@@ -159,7 +158,9 @@ fun scrollTool(
                 )
             } else payload
         }
-        streamer.streamIfHeadless(invocationContext, "Scroll $direction")
+        if (!finalPayload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "Scroll $direction")
+        }
         listOf(UIMessagePart.Text(finalPayload.toString()))
     }
 )

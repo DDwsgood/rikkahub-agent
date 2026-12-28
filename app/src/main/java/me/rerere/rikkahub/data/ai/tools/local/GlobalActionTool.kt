@@ -29,6 +29,7 @@ fun globalActionTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "global_action",
     description = """
@@ -65,25 +66,25 @@ fun globalActionTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "global_action", safetyConfig = safetyConfig) { _ ->
-                val ok = svc.performGlobalAction(code)
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "global_action",
-                        paramsSummary = action,
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
+        val payload = screenToolRuntime.runAction("global_action", safetyConfig) { svc ->
+            val ok = svc.performGlobalAction(code)
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "global_action",
+                    paramsSummary = action,
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
                 )
-                buildJsonObject {
-                    put("success", ok)
-                    if (!ok) put("reason", "rejected_by_os")
-                    if (!wakeOk) put("wake_failed", true)
-                }
+            )
+            buildJsonObject {
+                put("success", ok)
+                if (!ok) put("reason", "rejected_by_os")
+                if (!wakeOk) put("wake_failed", true)
             }
         }
-        streamer.streamIfHeadless(invocationContext, "GlobalAction $action")
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "GlobalAction $action")
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )

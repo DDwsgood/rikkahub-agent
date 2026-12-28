@@ -1183,6 +1183,9 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_accessibility_safety_recent_title">最近安全拦截</string>
   <string name="setting_page_accessibility_safety_no_hits">本次运行尚未记录安全拦截。</string>
   <string name="setting_page_accessibility_safety_hit_line">%1$s · %2$s · %3$s · %4$s · %5$s</string>
+  <string name="setting_page_accessibility_safety_load_failed">无法读取保护设置</string>
+  <string name="setting_page_accessibility_safety_load_failed_desc">屏幕安全护栏已按默认保护应用保持开启。请重启应用或稍后重试；在存储设置恢复可读之前，自定义保护应用可能暂不可用。</string>
+  <string name="setting_page_accessibility_safety_save_failed">保存保护设置失败</string>
   <string name="setting_page_accessibility_status_help">RikkaHub 需要无障碍权限来为大模型执行点击、滑动和读取屏幕。打开 设置 → 无障碍 → 已安装的应用 → RikkaHub 并开启它。</string>
   <string name="setting_page_accessibility_status_not_running">服务：未运行</string>
   <string name="setting_page_accessibility_status_running">服务：运行中</string>

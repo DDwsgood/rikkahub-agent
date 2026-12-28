@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai.tools.local
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.graphics.Rect
 import android.os.Build
 import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
@@ -40,7 +41,6 @@ internal enum class ProtectedAppCategory(val wire: String) {
 internal enum class SensitiveFieldReason(val wire: String) {
     PASSWORD_FIELD("password_field"),
     SENSITIVE_NODE("sensitive_node"),
-    AUTOFILL_SENSITIVE("autofill_sensitive"),
     SENSITIVE_HINT("sensitive_hint"),
 }
 
@@ -48,6 +48,10 @@ internal enum class SensitiveFieldReason(val wire: String) {
  * Metadata-only facts about an accessibility node or focused editor. Deliberately excludes
  * node text: the guard evaluates safety without copying screen content into its state,
  * logs, or error envelopes.
+ *
+ * Note: Android's AccessibilityNodeInfo does not expose Autofill hints. Earlier revisions
+ * carried a dead Autofill-hint field/rule that production could never populate (a false sense
+ * of coverage); field detection now relies only on facts obtainable from the node.
  */
 internal data class ScreenFieldFacts(
     val isPassword: Boolean = false,
@@ -57,7 +61,6 @@ internal data class ScreenFieldFacts(
     val viewId: String? = null,
     val className: String? = null,
     val contentDescription: String? = null,
-    val autofillHints: List<String> = emptyList(),
     val inputType: Int? = null,
 )
 
@@ -86,6 +89,114 @@ internal sealed class FieldScanResult {
     data object Failed : FieldScanResult()
 }
 
+/**
+ * Raw node metadata read from a platform node. Kept separate from [ScreenFieldFacts] so the
+ * extraction logic (including API-level gating for hintText / isAccessibilityDataSensitive)
+ * can be exercised on the JVM with a fake source.
+ */
+internal interface NodeFieldSource {
+    val isPassword: Boolean
+    val isEditable: Boolean
+    val isAccessibilityDataSensitive: Boolean
+    val hintText: String?
+    val viewIdResourceName: String?
+    val className: String?
+    val contentDescription: String?
+    val inputType: Int
+}
+
+/**
+ * JVM-testable view of one accessibility node. Production wraps [AccessibilityNodeInfo];
+ * tests build small fake trees. Hash-related members only need to be meaningful for the
+ * combined safe-tree inspection used by `ScreenState`.
+ */
+internal interface SafetyNode : NodeFieldSource {
+    val packageName: String? get() = null
+    val childCount: Int get() = 0
+    val isVisibleToUser: Boolean get() = true
+    val isClickable: Boolean get() = false
+    val isScrollable: Boolean get() = false
+    val text: String? get() = null
+    fun boundsInScreen(): IntArray = intArrayOf(0, 0, 0, 0)
+    fun childAt(index: Int): SafetyNode? = null
+    fun recycle() {}
+}
+
+/** JVM-testable view of the active-window + keyguard state. */
+internal interface ScreenSafetyTree {
+    fun isKeyguardLocked(): Boolean
+    fun rootInActiveWindow(): SafetyNode?
+}
+
+internal class AndroidSafetyNode(
+    private val node: AccessibilityNodeInfo,
+) : SafetyNode {
+    override val isPassword: Boolean get() = node.isPassword
+    override val isEditable: Boolean get() = node.isEditable
+    override val isAccessibilityDataSensitive: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            node.isAccessibilityDataSensitive
+    override val hintText: String?
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString() else null
+    override val viewIdResourceName: String? get() = node.viewIdResourceName
+    override val className: String? get() = node.className?.toString()
+    override val contentDescription: String? get() = node.contentDescription?.toString()
+    override val inputType: Int get() = node.inputType
+    override val packageName: String? get() = node.packageName?.toString()
+    override val childCount: Int get() = node.childCount
+    override val isVisibleToUser: Boolean get() = node.isVisibleToUser
+    override val isClickable: Boolean get() = node.isClickable
+    override val isScrollable: Boolean get() = node.isScrollable
+    override val text: String? get() = node.text?.toString()
+
+    override fun boundsInScreen(): IntArray {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        return intArrayOf(rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    override fun childAt(index: Int): SafetyNode? =
+        node.getChild(index)?.let(::AndroidSafetyNode)
+
+    override fun recycle() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
+        }
+    }
+}
+
+internal class AccessibilityScreenSafetyTree(
+    private val svc: RikkaAccessibilityService,
+) : ScreenSafetyTree {
+    override fun isKeyguardLocked(): Boolean = try {
+        (svc.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
+    } catch (_: Throwable) {
+        true // fail closed when lock-screen state cannot be read
+    }
+
+    override fun rootInActiveWindow(): SafetyNode? =
+        svc.rootInActiveWindow?.let(::AndroidSafetyNode)
+}
+
+/**
+ * Per-process (or per-test) recent-hit sink. Production uses the singleton held by
+ * [ScreenSafetyGuard]; tests can pass a fresh instance to [ScreenSafetyGuard.blockedResult] /
+ * [ScreenSafetyGuard.recordBlock] instead of clearing shared global state.
+ */
+internal class ScreenSafetyHits {
+    private val _recentHits = MutableStateFlow<List<ScreenSafetyHit>>(emptyList())
+    val recentHits: StateFlow<List<ScreenSafetyHit>> = _recentHits.asStateFlow()
+
+    fun record(hit: ScreenSafetyHit, maxEntries: Int = 20) {
+        _recentHits.update { current -> (current + hit).takeLast(maxEntries) }
+    }
+
+    fun clear() {
+        _recentHits.value = emptyList()
+    }
+}
+
 internal object ScreenSafetyGuard {
 
     /**
@@ -102,6 +213,10 @@ internal object ScreenSafetyGuard {
         "com.paypal.android.p2pmobile" to ProtectedAppCategory.PAYMENT,
         "com.google.android.apps.walletnfcrel" to ProtectedAppCategory.PAYMENT,
         "com.google.android.apps.nbu.paisa.user" to ProtectedAppCategory.PAYMENT,
+        "com.samsung.android.spay" to ProtectedAppCategory.PAYMENT,
+        "com.venmo" to ProtectedAppCategory.PAYMENT,
+        "com.squareup.cash" to ProtectedAppCategory.PAYMENT,
+        "net.one97.paytm" to ProtectedAppCategory.PAYMENT,
 
         // Banking
         "com.icbc" to ProtectedAppCategory.BANKING,
@@ -111,6 +226,16 @@ internal object ScreenSafetyGuard {
         "com.bankcomm.bankcomm" to ProtectedAppCategory.BANKING,
         "cmb.pb" to ProtectedAppCategory.BANKING,
         "com.yitong.mbank.psbc" to ProtectedAppCategory.BANKING,
+        "com.chase.sig.android" to ProtectedAppCategory.BANKING,
+        "com.wf.wellsfargomobile" to ProtectedAppCategory.BANKING,
+        "com.infonow.bofa" to ProtectedAppCategory.BANKING,
+        "com.citi.citimobile" to ProtectedAppCategory.BANKING,
+        "com.konylabs.capitalone" to ProtectedAppCategory.BANKING,
+        "com.revolut.revolut" to ProtectedAppCategory.BANKING,
+        "com.monzo.android" to ProtectedAppCategory.BANKING,
+        "de.number26.android" to ProtectedAppCategory.BANKING,
+        "uk.co.hsbc.hsbcukmobilebanking" to ProtectedAppCategory.BANKING,
+        "com.barclays.android.barclaysmobilebanking" to ProtectedAppCategory.BANKING,
 
         // Password managers
         "com.x8bit.bitwarden" to ProtectedAppCategory.PASSWORD_MANAGER,
@@ -122,6 +247,8 @@ internal object ScreenSafetyGuard {
         "com.nordpass.android.app.password_manager" to ProtectedAppCategory.PASSWORD_MANAGER,
         "proton.android.pass" to ProtectedAppCategory.PASSWORD_MANAGER,
         "com.samsung.android.samsungpass" to ProtectedAppCategory.PASSWORD_MANAGER,
+        "io.enpass.app" to ProtectedAppCategory.PASSWORD_MANAGER,
+        "com.callpod.android_apps.keeper" to ProtectedAppCategory.PASSWORD_MANAGER,
 
         // Authenticators / 2FA
         "com.google.android.apps.authenticator2" to ProtectedAppCategory.AUTHENTICATOR,
@@ -130,6 +257,9 @@ internal object ScreenSafetyGuard {
         "com.beemdevelopment.aegis" to ProtectedAppCategory.AUTHENTICATOR,
         "org.freeotp" to ProtectedAppCategory.AUTHENTICATOR,
         "com.twofasapp" to ProtectedAppCategory.AUTHENTICATOR,
+        "com.yubico.yubioath" to ProtectedAppCategory.AUTHENTICATOR,
+        "com.okta.android.auth" to ProtectedAppCategory.AUTHENTICATOR,
+        "com.duosecurity.duomobile" to ProtectedAppCategory.AUTHENTICATOR,
 
         // System permission / installer / credential UI
         "com.android.permissioncontroller" to ProtectedAppCategory.SYSTEM_PERMISSION,
@@ -143,20 +273,23 @@ internal object ScreenSafetyGuard {
         "com.google.android.credentialmanager" to ProtectedAppCategory.CREDENTIAL,
     )
 
-    // Package-name keywords catch OEM/custom banking/payment/password-manager apps whose
-    // package names are unknown to the static list.
+    // Long/distinctive package-name keywords catch OEM/custom apps whose package names are
+    // unknown to the static list. Short generic words ("pay", "bank", "credential") are NOT
+    // matched as arbitrary substrings here; they use segment/suffix boundaries below so
+    // ordinary packages such as com.example.payload / embankment / credentialless stay usable.
     private val PACKAGE_KEYWORDS: List<Pair<String, ProtectedAppCategory>> = listOf(
         "permissioncontroller" to ProtectedAppCategory.SYSTEM_PERMISSION,
         "packageinstaller" to ProtectedAppCategory.SYSTEM_PERMISSION,
         "securitypermission" to ProtectedAppCategory.SYSTEM_PERMISSION,
         "credentialmanager" to ProtectedAppCategory.CREDENTIAL,
-        "credential" to ProtectedAppCategory.CREDENTIAL,
+        "credentialui" to ProtectedAppCategory.CREDENTIAL,
         "keystore" to ProtectedAppCategory.CREDENTIAL,
         "keychain" to ProtectedAppCategory.CREDENTIAL,
         "authenticator" to ProtectedAppCategory.AUTHENTICATOR,
         "twofa" to ProtectedAppCategory.AUTHENTICATOR,
         "freeotp" to ProtectedAppCategory.AUTHENTICATOR,
         "aegis" to ProtectedAppCategory.AUTHENTICATOR,
+        "yubico" to ProtectedAppCategory.AUTHENTICATOR,
         "password" to ProtectedAppCategory.PASSWORD_MANAGER,
         "passwd" to ProtectedAppCategory.PASSWORD_MANAGER,
         "passmanager" to ProtectedAppCategory.PASSWORD_MANAGER,
@@ -166,50 +299,89 @@ internal object ScreenSafetyGuard {
         "lastpass" to ProtectedAppCategory.PASSWORD_MANAGER,
         "dashlane" to ProtectedAppCategory.PASSWORD_MANAGER,
         "nordpass" to ProtectedAppCategory.PASSWORD_MANAGER,
-        "bank" to ProtectedAppCategory.BANKING,
         "wallet" to ProtectedAppCategory.PAYMENT,
         "payment" to ProtectedAppCategory.PAYMENT,
         "paypal" to ProtectedAppCategory.PAYMENT,
         "alipay" to ProtectedAppCategory.PAYMENT,
         "unionpay" to ProtectedAppCategory.PAYMENT,
-        "pay" to ProtectedAppCategory.PAYMENT,
+        "paytm" to ProtectedAppCategory.PAYMENT,
+        "venmo" to ProtectedAppCategory.PAYMENT,
+        "cashapp" to ProtectedAppCategory.PAYMENT,
+        "banking" to ProtectedAppCategory.BANKING,
+        "bankapp" to ProtectedAppCategory.BANKING,
+        "bankmobile" to ProtectedAppCategory.BANKING,
     )
 
     private val EXACT_SEGMENT_CATEGORIES: Map<String, ProtectedAppCategory> = mapOf(
         "pay" to ProtectedAppCategory.PAYMENT,
         "pass" to ProtectedAppCategory.PASSWORD_MANAGER,
         "auth" to ProtectedAppCategory.AUTHENTICATOR,
+        "bank" to ProtectedAppCategory.BANKING,
+        "credential" to ProtectedAppCategory.CREDENTIAL,
+        "credentials" to ProtectedAppCategory.CREDENTIAL,
+    )
+
+    // Short generic segment suffixes that still reliably identify finance/credential apps,
+    // without matching unrelated words that merely contain the substring (e.g. "compass",
+    // "payload", "embankment").
+    private val SEGMENT_SUFFIX_CATEGORIES: List<Pair<String, ProtectedAppCategory>> = listOf(
+        "bank" to ProtectedAppCategory.BANKING,
+        "pay" to ProtectedAppCategory.PAYMENT,
     )
 
     private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
 
     private val SENSITIVE_ASCII_TOKENS = setOf(
-        "password", "passwd", "passcode", "passphrase", "pwd", "pin",
-        "otp", "totp", "hotp", "cvv", "cvc", "cvc2",
-        "secret", "credential", "credentials", "mnemonic", "seed", "sensitive",
+        "password", "passwd", "passcode", "passphrase", "passkey", "passkeys", "pwd",
+        "pin", "pincode", "otp", "totp", "hotp", "2fa", "mfa", "cvv", "cvc", "cvc2",
+        "cvv2", "ssn", "iban", "secret", "credential", "credentials", "mnemonic",
+        "seed", "sensitive",
     )
 
     private val SENSITIVE_ASCII_TOKEN_SUBSTRINGS = listOf(
-        "password", "passwd", "passcode", "passphrase", "credential",
+        "password", "passwd", "passcode", "passphrase", "passkey", "credential",
         "authenticator", "privatekey", "secretkey", "apikey", "accesskey",
+        "verificationcode", "authcode", "cardnumber", "creditcard", "debitcard",
     )
 
     private val SENSITIVE_ASCII_PHRASES = listOf(
         "pin code", "one time", "one-time", "verification code", "verify code",
         "security code", "auth code", "authentication code", "access code",
         "card number", "credit card", "debit card", "bank card", "card holder",
-        "expiration date", "expiry date", "recovery phrase", "seed phrase",
-        "private key", "api key", "access key", "secret key", "social security",
-        "national id", "account number", "routing number",
+        "card verification", "card verification value", "card verification code",
+        "expiration date", "expiry date", "date of birth", "recovery phrase",
+        "recovery code", "backup code", "seed phrase", "private key", "api key",
+        "access key", "secret key", "social security", "national id",
+        "account number", "account no", "routing number", "routing no",
+        "bank account", "swift code", "two factor", "two-factor",
     )
 
-    private val SENSITIVE_CJK_SUBSTRINGS = listOf(
+    // Simplified Chinese, Traditional Chinese, Japanese and Korean sensitive UI labels.
+    private val SENSITIVE_LOCALIZED_SUBSTRINGS = listOf(
+        // Simplified Chinese
         "密码", "口令", "验证码", "校验码", "安全码", "动态码", "银行卡", "卡号",
-        "信用卡", "借记卡", "身份证", "密钥", "私钥", "助记词", "凭据",
+        "信用卡", "借记卡", "身份证", "密钥", "私钥", "助记词", "凭据", "凭证",
+        "认证码", "证件号", "银行账号", "支付账号",
+        // Traditional Chinese
+        "密碼", "驗證碼", "校驗碼", "安全碼", "動態碼", "銀行卡", "卡號",
+        "信用卡", "借記卡", "身分證", "身份證", "密鑰", "私鑰", "助記詞",
+        "憑證", "憑據", "認證碼", "證件號", "銀行帳號", "支付帳號", "簡訊驗證碼",
+        // Japanese
+        "パスワード", "パスコード", "暗証番号", "暗証番號", "認証コード", "認證コード",
+        "確認コード", "セキュリティコード", "ワンタイムパスワード", "カード番号",
+        "クレジットカード", "デビットカード", "キャッシュカード", "銀行口座",
+        "口座番号", "暗号鍵", "秘密鍵", "シードフレーズ", "リカバリーフレーズ",
+        "ニーモニック", "本人確認", "マイナンバー",
+        // Korean
+        "비밀번호", "비번", "패스워드", "패스코드", "인증번호", "인증 번호",
+        "인증코드", "인증 코드", "보안코드", "보안 코드", "카드번호", "카드 번호",
+        "신용카드", "체크카드", "계좌번호", "계좌 번호", "주민등록번호",
+        "개인키", "비밀키", "비밀 키", "시드 문구", "복구 문구", "일회용 코드",
+        "일회용 비밀번호", "잠금번호",
     )
 
-    private val _recentHits = MutableStateFlow<List<ScreenSafetyHit>>(emptyList())
-    internal val recentHits: StateFlow<List<ScreenSafetyHit>> = _recentHits.asStateFlow()
+    private val defaultHits = ScreenSafetyHits()
+    internal val recentHits: StateFlow<List<ScreenSafetyHit>> get() = defaultHits.recentHits
 
     fun defaultConfig(): ScreenSafetyConfig = ScreenSafetyConfig()
 
@@ -250,11 +422,14 @@ internal object ScreenSafetyGuard {
         }
         DEFAULT_PROTECTED_PACKAGES[pkg]?.let { return it }
         val segments = pkg.split('.').filter { it.isNotEmpty() }
-        for ((keyword, category) in PACKAGE_KEYWORDS) {
-            if (pkg.contains(keyword) || segments.any { it.contains(keyword) }) return category
-        }
         for (segment in segments) {
             EXACT_SEGMENT_CATEGORIES[segment]?.let { return it }
+        }
+        for ((keyword, category) in PACKAGE_KEYWORDS) {
+            if (segments.any { it.contains(keyword) }) return category
+        }
+        for ((suffix, category) in SEGMENT_SUFFIX_CATEGORIES) {
+            if (segments.any { it.length > suffix.length && it.endsWith(suffix) }) return category
         }
         return null
     }
@@ -288,7 +463,7 @@ internal object ScreenSafetyGuard {
     internal fun isSensitiveLabel(raw: String?): Boolean {
         val value = raw?.trim().orEmpty()
         if (value.isEmpty()) return false
-        if (SENSITIVE_CJK_SUBSTRINGS.any { value.contains(it) }) return true
+        if (SENSITIVE_LOCALIZED_SUBSTRINGS.any { value.contains(it) }) return true
         val tokens = labelTokens(value)
         if (tokens.any { it in SENSITIVE_ASCII_TOKENS }) return true
         if (tokens.any { token -> SENSITIVE_ASCII_TOKEN_SUBSTRINGS.any { token.contains(it) } }) return true
@@ -321,9 +496,6 @@ internal object ScreenSafetyGuard {
         if (facts.isPassword) return SensitiveFieldReason.PASSWORD_FIELD
         if (isPasswordInputType(facts.inputType)) return SensitiveFieldReason.PASSWORD_FIELD
         if (facts.isAccessibilityDataSensitive) return SensitiveFieldReason.SENSITIVE_NODE
-        if (facts.autofillHints.any { isSensitiveLabel(it) }) {
-            return SensitiveFieldReason.AUTOFILL_SENSITIVE
-        }
         if (facts.isEditable || isInputClass(facts.className)) {
             if (isSensitiveLabel(facts.hint) ||
                 isSensitiveLabel(facts.viewId) ||
@@ -362,7 +534,7 @@ internal object ScreenSafetyGuard {
         if (!config.enabled) return ScreenSafetyVerdict.Allow
         val foreground = evaluateForeground(packageName, config, toolName)
         if (foreground is ScreenSafetyVerdict.Deny) return foreground
-        val field = evaluateField(
+        return evaluateField(
             packageName = packageName,
             facts = ScreenFieldFacts(
                 isPassword = isPassword,
@@ -373,60 +545,111 @@ internal object ScreenSafetyGuard {
             config = config,
             toolName = toolName,
         )
-        return field
     }
 
-    internal fun nodeFieldFacts(node: AccessibilityNodeInfo): ScreenFieldFacts {
-        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            node.hintText?.toString()
-        } else null
-        val sensitiveNode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            node.isAccessibilityDataSensitive
-        } else false
+    /**
+     * Extracts field facts from a raw node source. API-gated properties are read only when
+     * available (hintText API 26+, isAccessibilityDataSensitive API 34+).
+     */
+    internal fun screenFieldFactsOf(
+        source: NodeFieldSource,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): ScreenFieldFacts {
+        val hint = if (sdkInt >= Build.VERSION_CODES.O) source.hintText else null
+        val sensitiveNode = sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            source.isAccessibilityDataSensitive
         return ScreenFieldFacts(
-            isPassword = node.isPassword,
-            isEditable = node.isEditable,
+            isPassword = source.isPassword,
+            isEditable = source.isEditable,
             isAccessibilityDataSensitive = sensitiveNode,
             hint = hint,
-            viewId = node.viewIdResourceName,
-            className = node.className?.toString(),
-            contentDescription = node.contentDescription?.toString(),
-            inputType = node.inputType,
+            viewId = source.viewIdResourceName,
+            className = source.className,
+            contentDescription = source.contentDescription,
+            inputType = source.inputType,
         )
     }
 
+    internal fun nodeFieldFacts(node: AccessibilityNodeInfo): ScreenFieldFacts =
+        screenFieldFactsOf(AndroidSafetyNode(node))
+
+    internal fun nodeFieldFacts(source: NodeFieldSource): ScreenFieldFacts =
+        screenFieldFactsOf(source)
+
+    /**
+     * Depth-first preorder walk with the same depth cap and recycling discipline as the
+     * service's `traverseTree`. [visit] returns true to stop touching the remaining tree.
+     * Every visited non-root node is recycled (once) even when [visit] or a getter throws;
+     * queued unvisited nodes are drained and recycled in `finally`.
+     */
+    internal fun walkSafetyTree(
+        root: SafetyNode,
+        maxDepth: Int = 60,
+        visit: (SafetyNode, Int) -> Boolean,
+    ) {
+        val stack = ArrayDeque<Pair<SafetyNode, Int>>()
+        stack.addLast(root to 0)
+        try {
+            while (stack.isNotEmpty()) {
+                val (node, depth) = stack.removeLast()
+                var stop = false
+                try {
+                    stop = visit(node, depth)
+                    if (!stop && depth < maxDepth) {
+                        val count = node.childCount
+                        for (i in count - 1 downTo 0) {
+                            val child = node.childAt(i) ?: continue
+                            stack.addLast(child to depth + 1)
+                        }
+                    }
+                } finally {
+                    if (node !== root) runCatching { node.recycle() }
+                }
+                if (stop) break
+            }
+        } finally {
+            while (stack.isNotEmpty()) {
+                val (node, _) = stack.removeLast()
+                if (node !== root) runCatching { node.recycle() }
+            }
+        }
+    }
+
     internal fun scanSensitiveFields(
-        svc: RikkaAccessibilityService,
-        root: AccessibilityNodeInfo,
+        root: SafetyNode,
+        factsOf: (SafetyNode) -> ScreenFieldFacts = { screenFieldFactsOf(it) },
     ): FieldScanResult {
         var found: SensitiveFieldReason? = null
         return try {
-            svc.traverseTree(
-                root = root,
-                filter = { node, _ ->
-                    val reason = sensitiveFieldReason(nodeFieldFacts(node))
-                    if (reason != null) found = reason
-                    reason != null
-                },
-                cap = 1,
-                emit = { _, _, _ -> },
-                recycle = true,
-            )
+            walkSafetyTree(root) { node, _ ->
+                val reason = sensitiveFieldReason(factsOf(node))
+                if (reason != null) {
+                    found = reason
+                    true
+                } else {
+                    false
+                }
+            }
             found?.let { FieldScanResult.Sensitive(it) } ?: FieldScanResult.Clear
         } catch (_: Throwable) {
             FieldScanResult.Failed
         }
     }
 
+    internal fun scanSensitiveFields(
+        @Suppress("UNUSED_PARAMETER") svc: RikkaAccessibilityService,
+        root: AccessibilityNodeInfo,
+    ): FieldScanResult = scanSensitiveFields(AndroidSafetyNode(root))
+
     internal fun sensitiveNodeVerdict(
         packageName: String?,
-        node: AccessibilityNodeInfo,
+        node: SafetyNode,
         toolName: String,
         config: ScreenSafetyConfig,
     ): ScreenSafetyVerdict.Deny? {
         if (!config.enabled) return null
         val reason = try {
-            sensitiveFieldReason(nodeFieldFacts(node))
+            sensitiveFieldReason(screenFieldFactsOf(node))
         } catch (_: Throwable) {
             return ScreenSafetyVerdict.Deny(
                 reason = "safety_check_failed",
@@ -443,30 +666,37 @@ internal object ScreenSafetyGuard {
         )
     }
 
-    private fun isKeyguardLocked(svc: RikkaAccessibilityService): Boolean = try {
-        (svc.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
-    } catch (_: Throwable) {
-        true // fail closed when lock-screen state cannot be read
-    }
+    internal fun sensitiveNodeVerdict(
+        packageName: String?,
+        node: AccessibilityNodeInfo,
+        toolName: String,
+        config: ScreenSafetyConfig,
+    ): ScreenSafetyVerdict.Deny? =
+        sensitiveNodeVerdict(packageName, AndroidSafetyNode(node), toolName, config)
 
     internal fun evaluateRoot(
-        svc: RikkaAccessibilityService,
-        root: AccessibilityNodeInfo,
+        tree: ScreenSafetyTree,
+        root: SafetyNode,
         toolName: String,
         config: ScreenSafetyConfig,
     ): ScreenSafetyVerdict {
         if (!config.enabled) return ScreenSafetyVerdict.Allow
-        if (isKeyguardLocked(svc)) {
+        val locked = try {
+            tree.isKeyguardLocked()
+        } catch (_: Throwable) {
+            true
+        }
+        if (locked) {
             return ScreenSafetyVerdict.Deny("keyguard_locked", "system_auth", null, toolName)
         }
         val pkg = try {
-            root.packageName?.toString()
+            root.packageName
         } catch (_: Throwable) {
             return ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName)
         }
         val foreground = evaluateForeground(pkg, config, toolName)
         if (foreground is ScreenSafetyVerdict.Deny) return foreground
-        return when (val scan = scanSensitiveFields(svc, root)) {
+        return when (val scan = scanSensitiveFields(root)) {
             FieldScanResult.Clear -> ScreenSafetyVerdict.Allow
             is FieldScanResult.Sensitive -> ScreenSafetyVerdict.Deny(
                 reason = "protected_field",
@@ -483,43 +713,58 @@ internal object ScreenSafetyGuard {
         }
     }
 
-    internal fun evaluateActiveScreen(
+    internal fun evaluateRoot(
         svc: RikkaAccessibilityService,
+        root: AccessibilityNodeInfo,
+        toolName: String,
+        config: ScreenSafetyConfig,
+    ): ScreenSafetyVerdict = evaluateRoot(
+        tree = AccessibilityScreenSafetyTree(svc),
+        root = AndroidSafetyNode(root),
+        toolName = toolName,
+        config = config,
+    )
+
+    internal fun evaluateActiveScreen(
+        tree: ScreenSafetyTree,
         toolName: String,
         config: ScreenSafetyConfig,
     ): ScreenSafetyVerdict {
         if (!config.enabled) return ScreenSafetyVerdict.Allow
-        if (isKeyguardLocked(svc)) {
+        val locked = try {
+            tree.isKeyguardLocked()
+        } catch (_: Throwable) {
+            true
+        }
+        if (locked) {
             return ScreenSafetyVerdict.Deny("keyguard_locked", "system_auth", null, toolName)
         }
         val root = try {
-            svc.rootInActiveWindow
+            tree.rootInActiveWindow()
         } catch (_: Throwable) {
             return ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName)
         } ?: return ScreenSafetyVerdict.Deny("unknown_foreground", "unknown", null, toolName)
-        return evaluateRoot(svc, root, toolName, config)
+        return evaluateRoot(tree, root, toolName, config)
     }
 
+    internal fun evaluateActiveScreen(
+        svc: RikkaAccessibilityService,
+        toolName: String,
+        config: ScreenSafetyConfig,
+    ): ScreenSafetyVerdict = evaluateActiveScreen(
+        tree = AccessibilityScreenSafetyTree(svc),
+        toolName = toolName,
+        config = config,
+    )
+
     /** True when it is safe to hash/read the active node tree for change detection. */
-    internal fun isTreeReadSafe(svc: RikkaAccessibilityService, config: ScreenSafetyConfig): Boolean {
+    internal fun isTreeReadSafe(tree: ScreenSafetyTree, config: ScreenSafetyConfig): Boolean {
         if (!config.enabled) return true
-        if (isKeyguardLocked(svc)) return false
-        val root = try {
-            svc.rootInActiveWindow
-        } catch (_: Throwable) {
-            return false
-        } ?: return false
-        val pkg = try {
-            root.packageName?.toString()
-        } catch (_: Throwable) {
-            return false
-        }
-        if (evaluateForeground(pkg, config, "tree") is ScreenSafetyVerdict.Deny) return false
-        return when (scanSensitiveFields(svc, root)) {
-            FieldScanResult.Clear -> true
-            else -> false
-        }
+        return evaluateActiveScreen(tree, "tree", config) is ScreenSafetyVerdict.Allow
     }
+
+    internal fun isTreeReadSafe(svc: RikkaAccessibilityService, config: ScreenSafetyConfig): Boolean =
+        isTreeReadSafe(AccessibilityScreenSafetyTree(svc), config)
 
     /**
      * Keyboard tools can run without the accessibility service. When the service is live,
@@ -528,10 +773,17 @@ internal object ScreenSafetyGuard {
     internal fun evaluateRunningAccessibilityScreen(
         toolName: String,
         config: ScreenSafetyConfig,
+        treeProvider: () -> ScreenSafetyTree? = {
+            RikkaAccessibilityService.instance?.let(::AccessibilityScreenSafetyTree)
+        },
     ): ScreenSafetyVerdict {
         if (!config.enabled) return ScreenSafetyVerdict.Allow
-        val svc = RikkaAccessibilityService.instance ?: return ScreenSafetyVerdict.Allow
-        return evaluateActiveScreen(svc, toolName, config)
+        val tree = try {
+            treeProvider()
+        } catch (_: Throwable) {
+            return ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName)
+        } ?: return ScreenSafetyVerdict.Allow
+        return evaluateActiveScreen(tree, toolName, config)
     }
 
     private fun detailMessage(verdict: ScreenSafetyVerdict.Deny): String = when (verdict.reason) {
@@ -572,16 +824,17 @@ internal object ScreenSafetyGuard {
         toolName: String,
         verdict: ScreenSafetyVerdict.Deny,
         nowMs: Long = System.currentTimeMillis(),
+        hits: ScreenSafetyHits = defaultHits,
     ) {
-        _recentHits.update { current ->
-            (current + ScreenSafetyHit(
+        hits.record(
+            ScreenSafetyHit(
                 timestampMs = nowMs,
                 toolName = toolName,
                 reason = verdict.reason,
                 category = verdict.category,
                 packageName = verdict.packageName?.takeIf { it.isNotBlank() },
-            )).takeLast(20)
-        }
+            )
+        )
     }
 
     /**
@@ -592,8 +845,9 @@ internal object ScreenSafetyGuard {
         svc: RikkaAccessibilityService?,
         toolName: String,
         verdict: ScreenSafetyVerdict.Deny,
+        hits: ScreenSafetyHits = defaultHits,
     ): JsonObject {
-        recordBlock(toolName, verdict)
+        recordBlock(toolName, verdict, hits = hits)
         try {
             svc?.appendLog(
                 ActionLogEntry(
@@ -608,9 +862,5 @@ internal object ScreenSafetyGuard {
             // Logging must never turn a safety refusal into a failure/open path.
         }
         return blockedEnvelope(verdict)
-    }
-
-    internal fun clearRecentHitsForTests() {
-        _recentHits.value = emptyList()
     }
 }

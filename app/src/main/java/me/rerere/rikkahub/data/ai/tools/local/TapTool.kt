@@ -25,6 +25,7 @@ fun tapTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "tap",
     description = """
@@ -67,39 +68,39 @@ fun tapTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "tap", safetyConfig = safetyConfig) { _ ->
-                val dm = svc.resources.displayMetrics
-                if (coordsOutOfBounds(x, y, dm.widthPixels, dm.heightPixels)) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", "out_of_bounds")
-                        put("display", buildJsonObject {
-                            put("w", dm.widthPixels)
-                            put("h", dm.heightPixels)
-                        })
-                    }
-                }
-                val path = svc.buildTapPath(x.toFloat(), y.toFloat())
-                val gesture = GestureDescription.Builder()
-                    .addStroke(GestureDescription.StrokeDescription(path, 0L, 50L))
-                    .build()
-                val ok = svc.dispatchGestureAsync(gesture)
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "tap",
-                        paramsSummary = "(${x.toInt()}, ${y.toInt()})",
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
-                )
-                buildJsonObject {
-                    put("success", ok)
-                    if (!ok) put("reason", "gesture_cancelled_or_timeout")
-                    if (!wakeOk) put("wake_failed", true)
+        val payload = screenToolRuntime.runAction("tap", safetyConfig) { svc ->
+            val dm = svc.resources.displayMetrics
+            if (coordsOutOfBounds(x, y, dm.widthPixels, dm.heightPixels)) {
+                return@runAction buildJsonObject {
+                    put("error", "out_of_bounds")
+                    put("display", buildJsonObject {
+                        put("w", dm.widthPixels)
+                        put("h", dm.heightPixels)
+                    })
                 }
             }
+            val path = svc.buildTapPath(x.toFloat(), y.toFloat())
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 50L))
+                .build()
+            val ok = svc.dispatchGestureAsync(gesture)
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "tap",
+                    paramsSummary = "(${x.toInt()}, ${y.toInt()})",
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            buildJsonObject {
+                put("success", ok)
+                if (!ok) put("reason", "gesture_cancelled_or_timeout")
+                if (!wakeOk) put("wake_failed", true)
+            }
         }
-        streamer.streamIfHeadless(invocationContext, "Tap (${x.toInt()}, ${y.toInt()})")
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "Tap (${x.toInt()}, ${y.toInt()})")
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )
@@ -108,6 +109,7 @@ fun longPressTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "long_press",
     description = """
@@ -161,39 +163,39 @@ fun longPressTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "long_press", safetyConfig = safetyConfig) { _ ->
-                val dm = svc.resources.displayMetrics
-                if (coordsOutOfBounds(x, y, dm.widthPixels, dm.heightPixels)) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", "out_of_bounds")
-                        put("display", buildJsonObject {
-                            put("w", dm.widthPixels)
-                            put("h", dm.heightPixels)
-                        })
-                    }
-                }
-                val path = svc.buildTapPath(x.toFloat(), y.toFloat())
-                val gesture = GestureDescription.Builder()
-                    .addStroke(GestureDescription.StrokeDescription(path, 0L, durationRaw))
-                    .build()
-                val ok = svc.dispatchGestureAsync(gesture)
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "long_press",
-                        paramsSummary = "(${x.toInt()}, ${y.toInt()}) ${durationRaw}ms",
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
-                )
-                buildJsonObject {
-                    put("success", ok)
-                    if (!ok) put("reason", "gesture_cancelled_or_timeout")
-                    if (!wakeOk) put("wake_failed", true)
+        val payload = screenToolRuntime.runAction("long_press", safetyConfig) { svc ->
+            val dm = svc.resources.displayMetrics
+            if (coordsOutOfBounds(x, y, dm.widthPixels, dm.heightPixels)) {
+                return@runAction buildJsonObject {
+                    put("error", "out_of_bounds")
+                    put("display", buildJsonObject {
+                        put("w", dm.widthPixels)
+                        put("h", dm.heightPixels)
+                    })
                 }
             }
+            val path = svc.buildTapPath(x.toFloat(), y.toFloat())
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationRaw))
+                .build()
+            val ok = svc.dispatchGestureAsync(gesture)
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "long_press",
+                    paramsSummary = "(${x.toInt()}, ${y.toInt()}) ${durationRaw}ms",
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            buildJsonObject {
+                put("success", ok)
+                if (!ok) put("reason", "gesture_cancelled_or_timeout")
+                if (!wakeOk) put("wake_failed", true)
+            }
         }
-        streamer.streamIfHeadless(invocationContext, "LongPress (${x.toInt()}, ${y.toInt()}) ${durationRaw}ms")
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "LongPress (${x.toInt()}, ${y.toInt()}) ${durationRaw}ms")
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )

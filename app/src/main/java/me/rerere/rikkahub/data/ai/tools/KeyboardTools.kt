@@ -15,6 +15,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyConfig
 import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyGuard
 import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyVerdict
+import me.rerere.rikkahub.data.keyboard.KeyboardApi
 import me.rerere.rikkahub.data.keyboard.KeyboardApiClient
 import me.rerere.rikkahub.service.RikkaAccessibilityService
 
@@ -124,7 +125,7 @@ private fun safetyBlocked(toolName: String, verdict: ScreenSafetyVerdict.Deny): 
  * structured screen_safety_blocked envelope.
  */
 private suspend fun safetyPreflight(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     toolName: String,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig,
 ): List<UIMessagePart>? {
@@ -155,7 +156,7 @@ private suspend fun safetyPreflight(
 // -- tools ------------------------------------------------------------------------------
 
 fun keyboardTypeTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_type",
@@ -213,7 +214,7 @@ fun keyboardTypeTool(
 )
 
 fun keyboardReadFieldTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_read_field",
@@ -240,7 +241,7 @@ fun keyboardReadFieldTool(
 )
 
 fun keyboardPressKeyTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_press_key",
@@ -273,7 +274,7 @@ fun keyboardPressKeyTool(
 )
 
 fun keyboardDeleteTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_delete",
@@ -307,7 +308,7 @@ fun keyboardDeleteTool(
 )
 
 fun keyboardClearTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_clear",
@@ -322,7 +323,7 @@ fun keyboardClearTool(
 )
 
 fun keyboardEditorInfoTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_editor_info",
@@ -353,7 +354,7 @@ fun keyboardEditorInfoTool(
 )
 
 fun keyboardSetCursorTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_set_cursor",
@@ -387,7 +388,7 @@ fun keyboardSetCursorTool(
 )
 
 fun keyboardSelectRangeTool(
-    client: KeyboardApiClient,
+    client: KeyboardApi,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "keyboard_select_range",

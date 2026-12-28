@@ -23,6 +23,7 @@ fun swipeTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
     screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+    screenToolRuntime: ScreenToolRuntime = LiveScreenToolRuntime,
 ): Tool = Tool(
     name = "swipe",
     description = """
@@ -75,41 +76,41 @@ fun swipeTool(
             )
         }
         val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
-        val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc, toolName = "swipe", safetyConfig = safetyConfig) { _ ->
-                val dm = svc.resources.displayMetrics
-                if (coordsOutOfBounds(sx, sy, dm.widthPixels, dm.heightPixels) ||
-                    coordsOutOfBounds(ex, ey, dm.widthPixels, dm.heightPixels)
-                ) {
-                    return@withActionEnvelope buildJsonObject {
-                        put("error", "out_of_bounds")
-                        put("display", buildJsonObject {
-                            put("w", dm.widthPixels)
-                            put("h", dm.heightPixels)
-                        })
-                    }
-                }
-                val path = svc.buildSwipePath(sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat())
-                val gesture = GestureDescription.Builder()
-                    .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
-                    .build()
-                val ok = svc.dispatchGestureAsync(gesture)
-                svc.appendLog(
-                    ActionLogEntry(
-                        type = "swipe",
-                        paramsSummary = "(${sx.toInt()},${sy.toInt()})->(${ex.toInt()},${ey.toInt()}) ${duration}ms",
-                        success = ok,
-                        timestampMs = System.currentTimeMillis(),
-                    )
-                )
-                buildJsonObject {
-                    put("success", ok)
-                    if (!ok) put("reason", "gesture_cancelled_or_timeout")
-                    if (!wakeOk) put("wake_failed", true)
+        val payload = screenToolRuntime.runAction("swipe", safetyConfig) { svc ->
+            val dm = svc.resources.displayMetrics
+            if (coordsOutOfBounds(sx, sy, dm.widthPixels, dm.heightPixels) ||
+                coordsOutOfBounds(ex, ey, dm.widthPixels, dm.heightPixels)
+            ) {
+                return@runAction buildJsonObject {
+                    put("error", "out_of_bounds")
+                    put("display", buildJsonObject {
+                        put("w", dm.widthPixels)
+                        put("h", dm.heightPixels)
+                    })
                 }
             }
+            val path = svc.buildSwipePath(sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat())
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
+                .build()
+            val ok = svc.dispatchGestureAsync(gesture)
+            svc.appendLog(
+                ActionLogEntry(
+                    type = "swipe",
+                    paramsSummary = "(${sx.toInt()},${sy.toInt()})->(${ex.toInt()},${ey.toInt()}) ${duration}ms",
+                    success = ok,
+                    timestampMs = System.currentTimeMillis(),
+                )
+            )
+            buildJsonObject {
+                put("success", ok)
+                if (!ok) put("reason", "gesture_cancelled_or_timeout")
+                if (!wakeOk) put("wake_failed", true)
+            }
         }
-        streamer.streamIfHeadless(invocationContext, "Swipe (${sx.toInt()},${sy.toInt()})->(${ex.toInt()},${ey.toInt()}) ${duration}ms")
+        if (!payload.isScreenSafetyBlocked()) {
+            streamer.streamIfHeadless(invocationContext, "Swipe (${sx.toInt()},${sy.toInt()})->(${ex.toInt()},${ey.toInt()}) ${duration}ms")
+        }
         listOf(UIMessagePart.Text(payload.toString()))
     }
 )

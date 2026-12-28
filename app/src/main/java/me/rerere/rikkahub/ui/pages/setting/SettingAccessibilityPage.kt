@@ -48,8 +48,8 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
-import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyConfig
 import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyGuard
+import me.rerere.rikkahub.data.preferences.ScreenSafetyConfigState
 import me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences
 import me.rerere.rikkahub.service.ActionLogEntry
 import me.rerere.rikkahub.service.RikkaAccessibilityService
@@ -77,8 +77,9 @@ internal fun SettingAccessibilityContent(
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val screenSafetyPreferences: ScreenSafetyPreferences = koinInject()
-    val safetyConfig by screenSafetyPreferences.configFlow
-        .collectAsStateWithLifecycle(initialValue = ScreenSafetyConfig())
+    val safetyState by screenSafetyPreferences.configStateFlow
+        .collectAsStateWithLifecycle(initialValue = ScreenSafetyConfigState())
+    val safetyConfig = safetyState.config
     val safetyHits by ScreenSafetyGuard.recentHits.collectAsStateWithLifecycle()
     var newProtectedPackage by remember { mutableStateOf("") }
     var addProtectedPackageInvalid by remember { mutableStateOf(false) }
@@ -231,11 +232,28 @@ internal fun SettingAccessibilityContent(
                         Switch(
                             checked = safetyConfig.enabled,
                             onCheckedChange = { checked ->
-                                scope.launch { screenSafetyPreferences.setProtectionEnabled(checked) }
+                                scope.launch {
+                                    if (!screenSafetyPreferences.setProtectionEnabled(checked)) {
+                                        toaster.show(
+                                            context.getString(R.string.setting_page_accessibility_safety_save_failed),
+                                            type = ToastType.Error,
+                                        )
+                                    }
+                                }
                             },
                         )
                     },
                 )
+                if (safetyState.loadFailed) {
+                    item(
+                        headlineContent = {
+                            Text(stringResource(R.string.setting_page_accessibility_safety_load_failed))
+                        },
+                        supportingContent = {
+                            Text(stringResource(R.string.setting_page_accessibility_safety_load_failed_desc))
+                        },
+                    )
+                }
                 item(
                     headlineContent = {
                         Text(stringResource(R.string.setting_page_accessibility_safety_default_title))
@@ -309,7 +327,12 @@ internal fun SettingAccessibilityContent(
                                     TextButton(
                                         onClick = {
                                             scope.launch {
-                                                screenSafetyPreferences.removeCustomProtectedPackage(pkg)
+                                                if (!screenSafetyPreferences.removeCustomProtectedPackage(pkg)) {
+                                                    toaster.show(
+                                                        context.getString(R.string.setting_page_accessibility_safety_save_failed),
+                                                        type = ToastType.Error,
+                                                    )
+                                                }
                                             }
                                         },
                                     ) {

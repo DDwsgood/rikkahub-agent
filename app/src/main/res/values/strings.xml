@@ -1135,6 +1135,9 @@
   <string name="setting_page_accessibility_safety_recent_title">Recent safety blocks</string>
   <string name="setting_page_accessibility_safety_no_hits">No safety blocks recorded in this session.</string>
   <string name="setting_page_accessibility_safety_hit_line">%1$s · %2$s · %3$s · %4$s · %5$s</string>
+  <string name="setting_page_accessibility_safety_load_failed">Protection settings could not be read</string>
+  <string name="setting_page_accessibility_safety_load_failed_desc">Screen safety protection is kept ON with the default protected apps. Restart the app or try again; custom protected apps may be unavailable until the stored settings can be read.</string>
+  <string name="setting_page_accessibility_safety_save_failed">Could not save protection settings</string>
   <string name="setting_page_accessibility_action_ago_seconds">%1$ds ago</string>
   <string name="setting_page_accessibility_action_ago_minutes">%1$dm ago</string>
   <string name="setting_page_accessibility_action_ago_hours">%1$dh ago</string>

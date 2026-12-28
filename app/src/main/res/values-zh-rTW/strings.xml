@@ -1122,6 +1122,9 @@
   <string name="setting_page_accessibility_safety_recent_title">最近安全攔截</string>
   <string name="setting_page_accessibility_safety_no_hits">本次執行尚未記錄安全攔截。</string>
   <string name="setting_page_accessibility_safety_hit_line">%1$s · %2$s · %3$s · %4$s · %5$s</string>
+  <string name="setting_page_accessibility_safety_load_failed">無法讀取防護設定</string>
+  <string name="setting_page_accessibility_safety_load_failed_desc">螢幕安全防護已依預設保護應用程式保持開啟。請重新啟動應用程式或稍後再試；在儲存設定恢復可讀之前，自訂保護應用程式可能暫時無法使用。</string>
+  <string name="setting_page_accessibility_safety_save_failed">儲存防護設定失敗</string>
   <string name="setting_page_accessibility_status_help">RikkaHub 需要無障礙權限來為大型語言模型執行點選、滑動和讀取螢幕。開啟 設定 → 無障礙 → 已安裝的應用程式 → RikkaHub 並開啟它。</string>
   <string name="setting_page_accessibility_status_not_running">服務：未執行</string>
   <string name="setting_page_accessibility_status_running">服務：執行中</string>

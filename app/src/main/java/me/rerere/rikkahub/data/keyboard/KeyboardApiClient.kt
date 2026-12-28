@@ -15,6 +15,22 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
+ * API surface consumed by the keyboard_* tools. Extracted as an interface so JVM tool tests
+ * can supply a fake client without binding to the Android service.
+ */
+interface KeyboardApi {
+    suspend fun typeText(text: String): KeyboardApiClient.Result<Unit>
+    suspend fun pressKey(keyCode: Int): KeyboardApiClient.Result<Unit>
+    suspend fun deleteChars(count: Int): KeyboardApiClient.Result<Unit>
+    suspend fun clearField(): KeyboardApiClient.Result<Unit>
+    suspend fun setCursorPosition(pos: Int): KeyboardApiClient.Result<Unit>
+    suspend fun selectRange(start: Int, end: Int): KeyboardApiClient.Result<Unit>
+    suspend fun getCurrentText(): KeyboardApiClient.Result<String?>
+    suspend fun getSelectedText(): KeyboardApiClient.Result<String?>
+    suspend fun getEditorInfo(): KeyboardApiClient.Result<EditorInfoBundle?>
+}
+
+/**
  * Binds RikkaHub to the co-signed agent-keyboard ([KEYBOARD_PACKAGE]) AIDL service and
  * drives the active text field through it.
  *
@@ -31,7 +47,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Every public method is time-bounded ([CALL_TIMEOUT_MS]) so a hung binder transaction can
  * never stall a tool call (and, through it, the Telegram bot's generation wait).
  */
-class KeyboardApiClient(private val context: Context) {
+class KeyboardApiClient(private val context: Context) : KeyboardApi {
 
     /** Why a call could not be completed — surfaced to the tool layer as a recovery hint. */
     enum class Failure {
@@ -68,31 +84,31 @@ class KeyboardApiClient(private val context: Context) {
 
     // -- public AIDL wrappers -----------------------------------------------------------
 
-    suspend fun typeText(text: String): Result<Unit> =
+    override suspend fun typeText(text: String): Result<Unit> =
         boolCall { api, t -> api.typeText(t, text) }
 
-    suspend fun pressKey(keyCode: Int): Result<Unit> =
+    override suspend fun pressKey(keyCode: Int): Result<Unit> =
         boolCall { api, t -> api.pressKey(t, keyCode) }
 
-    suspend fun deleteChars(count: Int): Result<Unit> =
+    override suspend fun deleteChars(count: Int): Result<Unit> =
         boolCall { api, t -> api.deleteChars(t, count) }
 
-    suspend fun clearField(): Result<Unit> =
+    override suspend fun clearField(): Result<Unit> =
         boolCall { api, t -> api.clearField(t) }
 
-    suspend fun setCursorPosition(pos: Int): Result<Unit> =
+    override suspend fun setCursorPosition(pos: Int): Result<Unit> =
         boolCall { api, t -> api.setCursorPosition(t, pos) }
 
-    suspend fun selectRange(start: Int, end: Int): Result<Unit> =
+    override suspend fun selectRange(start: Int, end: Int): Result<Unit> =
         boolCall { api, t -> api.selectRange(t, start, end) }
 
-    suspend fun getCurrentText(): Result<String?> =
+    override suspend fun getCurrentText(): Result<String?> =
         stringCall { api, t -> api.getCurrentText(t) }
 
-    suspend fun getSelectedText(): Result<String?> =
+    override suspend fun getSelectedText(): Result<String?> =
         stringCall { api, t -> api.getSelectedText(t) }
 
-    suspend fun getEditorInfo(): Result<EditorInfoBundle?> =
+    override suspend fun getEditorInfo(): Result<EditorInfoBundle?> =
         nullableCall { api, t -> api.getEditorInfo(t) }
 
     // -- call machinery -----------------------------------------------------------------

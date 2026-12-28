@@ -115,25 +115,162 @@ internal fun surfaceFactsOf(svc: RikkaAccessibilityService): List<SurfaceFacts> 
         emptyList()
     }
 
+/** Same predicate as WindowTreeTool.defaultFilter, expressed over the JVM-testable node. */
+internal fun isDefaultHashNode(node: SafetyNode): Boolean {
+    if (!node.isVisibleToUser) return false
+    if (node.isClickable || node.isScrollable || node.isEditable) return true
+    return !node.text.isNullOrEmpty() || !node.contentDescription.isNullOrEmpty()
+}
+
+/**
+ * Hash of the filtered node tree. Stops after [cap] matching nodes (same cap semantics as
+ * the previous svc.traverseTree(recycle=true) implementation) and recycles visited non-root
+ * nodes through [SafetyNode.recycle].
+ */
+internal fun hashTree(root: SafetyNode, cap: Int = HASH_NODE_CAP): Long {
+    val parts = mutableListOf<String>()
+    ScreenSafetyGuard.walkSafetyTree(root) { node, _ ->
+        if (parts.size >= cap) return@walkSafetyTree true
+        if (isDefaultHashNode(node)) {
+            val bounds = node.boundsInScreen()
+            parts.add(
+                "${node.className}|${node.text}|${node.contentDescription}|" +
+                    "${bounds[0]},${bounds[1]},${bounds[2]},${bounds[3]}"
+            )
+            if (parts.size >= cap) return@walkSafetyTree true
+        }
+        false
+    }
+    return fnv1a64(parts)
+}
+
 /** Hash of the filtered node tree; null when there is no active window. */
 internal fun treeHash(svc: RikkaAccessibilityService): Long? {
-    val root = svc.rootInActiveWindow ?: return null
-    val parts = mutableListOf<String>()
-    val rect = Rect()
-    svc.traverseTree(
-        root = root,
-        filter = ::defaultFilter,
-        cap = HASH_NODE_CAP,
-        emit = { n, _, _ ->
-            n.getBoundsInScreen(rect)
-            parts.add(
-                "${n.className}|${n.text}|${n.contentDescription}|" +
-                    "${rect.left},${rect.top},${rect.right},${rect.bottom}"
-            )
-        },
-        recycle = true,
+    val root = AccessibilityScreenSafetyTree(svc).rootInActiveWindow() ?: return null
+    return hashTree(root)
+}
+
+/**
+ * One combined safety + hash inspection of the active window. When protection is enabled,
+ * the entire node tree is safety-checked in the same traversal that computes the change
+ * hash (first [hashCap] matching nodes), so no sensitive field is skipped to bound hashing
+ * and there is no second full-tree pass. Fails closed on keyguard / unknown foreground /
+ * unreadable tree / guard exception.
+ */
+internal data class ScreenTreeSafety(
+    val verdict: ScreenSafetyVerdict,
+    val hash: Long?,
+)
+
+internal fun inspectActiveTree(
+    tree: ScreenSafetyTree,
+    toolName: String,
+    config: ScreenSafetyConfig,
+    hashCap: Int = HASH_NODE_CAP,
+): ScreenTreeSafety {
+    if (!config.enabled) {
+        val hash = try {
+            val root = tree.rootInActiveWindow() ?: return ScreenTreeSafety(ScreenSafetyVerdict.Allow, null)
+            hashTree(root, hashCap)
+        } catch (_: Throwable) {
+            null
+        }
+        return ScreenTreeSafety(ScreenSafetyVerdict.Allow, hash)
+    }
+    val locked = try {
+        tree.isKeyguardLocked()
+    } catch (_: Throwable) {
+        true
+    }
+    if (locked) {
+        return ScreenTreeSafety(
+            ScreenSafetyVerdict.Deny("keyguard_locked", "system_auth", null, toolName),
+            null,
+        )
+    }
+    val root = try {
+        tree.rootInActiveWindow()
+    } catch (_: Throwable) {
+        return ScreenTreeSafety(
+            ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName),
+            null,
+        )
+    } ?: return ScreenTreeSafety(
+        ScreenSafetyVerdict.Deny("unknown_foreground", "unknown", null, toolName),
+        null,
     )
-    return fnv1a64(parts)
+    val pkg = try {
+        root.packageName
+    } catch (_: Throwable) {
+        return ScreenTreeSafety(
+            ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName),
+            null,
+        )
+    }
+    val foreground = ScreenSafetyGuard.evaluateForeground(pkg, config, toolName)
+    if (foreground is ScreenSafetyVerdict.Deny) {
+        return ScreenTreeSafety(foreground, null)
+    }
+    val parts = mutableListOf<String>()
+    var sensitive: SensitiveFieldReason? = null
+    return try {
+        ScreenSafetyGuard.walkSafetyTree(root) { node, _ ->
+            val reason = ScreenSafetyGuard.sensitiveFieldReason(ScreenSafetyGuard.screenFieldFactsOf(node))
+            if (reason != null) {
+                sensitive = reason
+                true
+            } else {
+                if (parts.size < hashCap && isDefaultHashNode(node)) {
+                    val bounds = node.boundsInScreen()
+                    parts.add(
+                        "${node.className}|${node.text}|${node.contentDescription}|" +
+                            "${bounds[0]},${bounds[1]},${bounds[2]},${bounds[3]}"
+                    )
+                }
+                false
+            }
+        }
+        val found = sensitive
+        if (found != null) {
+            ScreenTreeSafety(
+                ScreenSafetyVerdict.Deny(
+                    reason = "protected_field",
+                    category = found.wire,
+                    packageName = pkg?.takeIf { it.isNotBlank() },
+                    toolName = toolName,
+                ),
+                null,
+            )
+        } else {
+            ScreenTreeSafety(ScreenSafetyVerdict.Allow, fnv1a64(parts))
+        }
+    } catch (_: Throwable) {
+        ScreenTreeSafety(
+            ScreenSafetyVerdict.Deny(
+                reason = "safety_check_failed",
+                category = "guard_error",
+                packageName = pkg?.takeIf { it.isNotBlank() },
+                toolName = toolName,
+            ),
+            null,
+        )
+    }
+}
+
+/** Seam for [withActionEnvelopeCore] so the fail-closed action path is JVM-testable. */
+internal interface ActionEnvelopeSafety {
+    suspend fun preflight(toolName: String, config: ScreenSafetyConfig): ScreenSafetyVerdict
+    suspend fun inspectTree(toolName: String, config: ScreenSafetyConfig): ScreenTreeSafety
+}
+
+internal class TreeActionEnvelopeSafety(
+    private val tree: ScreenSafetyTree,
+) : ActionEnvelopeSafety {
+    override suspend fun preflight(toolName: String, config: ScreenSafetyConfig): ScreenSafetyVerdict =
+        ScreenSafetyGuard.evaluateActiveScreen(tree, toolName, config)
+
+    override suspend fun inspectTree(toolName: String, config: ScreenSafetyConfig): ScreenTreeSafety =
+        inspectActiveTree(tree, toolName, config)
 }
 
 /**
@@ -179,10 +316,89 @@ internal fun screenStateJson(
 }
 
 /**
- * Wraps an action body: captures a before tree-hash, runs the action, waits for the UI to
- * go quiet, captures after-state and attaches it under "after". Error results ("error"
- * key present) pass through untouched. Never throws; envelope capture failures degrade to
- * screen_changed=null.
+ * JVM-testable core of the action envelope. Safety checks fail closed: both the complete
+ * preflight and the combined tree-inspection/hash pass must allow the action, otherwise
+ * [act] is never invoked and a structured refusal envelope is returned. Any guard exception
+ * becomes a `safety_check_failed` deny. When protection is disabled the safety layer
+ * returns Allow and the action still runs while tree hashing is still populated for
+ * screen_changed.
+ */
+internal suspend fun withActionEnvelopeCore(
+    toolName: String,
+    safetyConfig: ScreenSafetyConfig,
+    safety: ActionEnvelopeSafety,
+    now: () -> Long,
+    awaitQuietAfter: suspend (Long) -> Boolean,
+    screenState: (Boolean?, Boolean) -> JsonObject,
+    onBlocked: (ScreenSafetyVerdict.Deny) -> JsonObject,
+    logWarning: (String, Throwable?) -> Unit = { _, _ -> },
+    act: suspend () -> JsonObject,
+): JsonObject {
+    val preflight = try {
+        safety.preflight(toolName, safetyConfig)
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName)
+    }
+    if (preflight is ScreenSafetyVerdict.Deny) {
+        return onBlocked(preflight)
+    }
+
+    // Second safety gate before any gesture/action: a false/inconsistent tree check must
+    // block the action (fail closed), never merely skip the before-hash.
+    val beforeCheck = try {
+        safety.inspectTree(toolName, safetyConfig)
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        ScreenTreeSafety(
+            ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName),
+            null,
+        )
+    }
+    if (beforeCheck.verdict is ScreenSafetyVerdict.Deny) {
+        return onBlocked(beforeCheck.verdict)
+    }
+    val before = beforeCheck.hash
+
+    val actionStart = now()
+    val result = try {
+        act()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        logWarning("action threw: ${t::class.java.simpleName}", t)
+        buildJsonObject {
+            put("error", "tool_exception")
+            put("message", t::class.java.simpleName)
+        }
+    }
+    if (result.containsKey("error")) return result
+
+    val quiet = awaitQuietAfter(actionStart)
+    val afterCheck = try {
+        safety.inspectTree(toolName, safetyConfig)
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        ScreenTreeSafety(
+            ScreenSafetyVerdict.Deny("safety_check_failed", "guard_error", null, toolName),
+            null,
+        )
+    }
+    val after = if (afterCheck.verdict is ScreenSafetyVerdict.Allow) afterCheck.hash else null
+    val changed = if (before != null && after != null) before != after else null
+    val state = screenState(changed, !quiet)
+    return JsonObject(result + ("after" to state))
+}
+
+/**
+ * Wraps an action body: two fail-closed safety gates (complete active-screen preflight,
+ * then a combined safety+hash tree inspection) precede the action; after the action waits
+ * for UI quiet, captures the after-hash in one combined traversal and attaches state under
+ * "after". Error results ("error" key present) pass through untouched. Never throws; envelope
+ * capture failures degrade to screen_changed=null.
  */
 internal suspend fun withActionEnvelope(
     svc: RikkaAccessibilityService,
@@ -190,49 +406,33 @@ internal suspend fun withActionEnvelope(
     safetyConfig: ScreenSafetyConfig = ScreenSafetyConfig(),
     act: suspend (RikkaAccessibilityService) -> JsonObject,
 ): JsonObject {
-    // Fail closed before touching the tree or dispatching any gesture/action.
-    val preflight = ScreenSafetyGuard.evaluateActiveScreen(svc, toolName, safetyConfig)
-    if (preflight is ScreenSafetyVerdict.Deny) {
-        return ScreenSafetyGuard.blockedResult(svc, toolName, preflight)
-    }
-    val before = if (ScreenSafetyGuard.isTreeReadSafe(svc, safetyConfig)) {
-        try { treeHash(svc) } catch (t: Throwable) {
-            Log.w("ScreenState", "before-hash failed: ${t::class.java.simpleName}")
-            null
-        }
-    } else null
-    val actionStart = SystemClock.uptimeMillis()
-    val result = try {
-        act(svc)
-    } catch (c: CancellationException) {
-        throw c
-    } catch (t: Throwable) {
-        Log.w("ScreenState", "action threw: ${t::class.java.simpleName}", t)
-        buildJsonObject {
-            put("error", "tool_exception")
-            put("message", t::class.java.simpleName)
-        }
-    }
-    if (result.containsKey("error")) return result
-    val quiet = awaitQuiet(
-        quietMs = SETTLE_QUIET_MS,
-        timeoutMs = SETTLE_TIMEOUT_MS,
-        now = { SystemClock.uptimeMillis() },
-        lastEvent = { svc.lastWindowEventUptime },
-        floor = actionStart,
-    )
-    val after = if (ScreenSafetyGuard.isTreeReadSafe(svc, safetyConfig)) {
-        try { treeHash(svc) } catch (t: Throwable) {
-            Log.w("ScreenState", "after-hash failed: ${t::class.java.simpleName}")
-            null
-        }
-    } else null
-    val changed = if (before != null && after != null) before != after else null
-    val state = screenStateJson(
-        svc,
-        screenChanged = changed,
-        settleTimedOut = !quiet,
+    val tree = AccessibilityScreenSafetyTree(svc)
+    return withActionEnvelopeCore(
+        toolName = toolName,
         safetyConfig = safetyConfig,
+        safety = TreeActionEnvelopeSafety(tree),
+        now = { SystemClock.uptimeMillis() },
+        awaitQuietAfter = { floor ->
+            awaitQuiet(
+                quietMs = SETTLE_QUIET_MS,
+                timeoutMs = SETTLE_TIMEOUT_MS,
+                now = { SystemClock.uptimeMillis() },
+                lastEvent = { svc.lastWindowEventUptime },
+                floor = floor,
+            )
+        },
+        screenState = { changed, timedOut ->
+            screenStateJson(
+                svc = svc,
+                screenChanged = changed,
+                settleTimedOut = timedOut,
+                safetyConfig = safetyConfig,
+            )
+        },
+        onBlocked = { verdict -> ScreenSafetyGuard.blockedResult(svc, toolName, verdict) },
+        logWarning = { message, t ->
+            if (t != null) Log.w("ScreenState", message, t) else Log.w("ScreenState", message)
+        },
+        act = { act(svc) },
     )
-    return JsonObject(result + ("after" to state))
 }

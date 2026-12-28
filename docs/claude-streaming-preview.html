@@ -7,152 +7,263 @@
 <style>
   :root {
     --bg: #f4f1ea;
+    --bg-deep: #ece6da;
     --panel: #fffdf8;
     --panel-soft: #f8f4ec;
     --ink: #2b2a26;
-    --muted: #7a7469;
+    --muted: #756e63;
     --line: #ded7ca;
+    --line-soft: #ebe4d8;
     --accent: #c96442;
-    --accent-soft: #f4e3d9;
+    --accent-deep: #a94e31;
+    --accent-soft: #f5e4da;
     --ok: #2f7a55;
-    --ok-soft: #e3f1e8;
+    --ok-soft: #e4f2e9;
     --warn: #a66a1f;
     --warn-soft: #f8ecd9;
-    --code-bg: #292723;
-    --code-ink: #f4efe4;
+    --blue: #406a8b;
+    --blue-soft: #e7eff6;
+    --code-bg: #272521;
+    --code-ink: #f5efe3;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     --serif: Georgia, "Songti SC", "STSong", serif;
-    --shadow: 0 10px 30px rgba(43, 42, 38, 0.08);
+    --shadow: 0 12px 34px rgba(43, 42, 38, 0.08);
+    --radius: 16px;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; }
+  html, body { min-height: 100%; }
   body {
     margin: 0;
-    background:
-      radial-gradient(1100px 520px at 15% -10%, #fbf7ef 0%, transparent 60%),
-      radial-gradient(900px 500px at 100% 0%, #f0e8dc 0%, transparent 55%),
-      var(--bg);
     color: var(--ink);
     font-family: var(--sans);
     font-size: 14px;
-    line-height: 1.6;
+    line-height: 1.62;
+    background:
+      radial-gradient(1100px 560px at 10% -12%, #fdf9f0 0%, transparent 62%),
+      radial-gradient(900px 520px at 105% 0%, #f0e7d8 0%, transparent 58%),
+      var(--bg);
+  }
+  button, select { font: inherit; }
+  .page {
+    width: min(1280px, 100%);
+    margin: 0 auto;
+    padding: 22px 20px 34px;
   }
   header {
-    max-width: 1240px;
-    margin: 0 auto;
-    padding: 28px 22px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 8px 20px;
+    margin-bottom: 14px;
   }
+  header .title-wrap { min-width: 0; }
   header h1 {
-    margin: 0 0 6px;
+    margin: 0 0 5px;
     font-family: var(--serif);
-    font-size: 26px;
-    letter-spacing: 0.2px;
+    font-size: clamp(21px, 3.4vw, 28px);
+    line-height: 1.25;
     font-weight: 650;
+    letter-spacing: 0.2px;
   }
   header p {
     margin: 0;
     color: var(--muted);
+    font-size: 13px;
     max-width: 900px;
+    overflow-wrap: anywhere;
   }
-  main {
-    max-width: 1240px;
-    margin: 0 auto;
-    padding: 12px 22px 34px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
+  .version-chip {
+    flex: none;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    white-space: nowrap;
   }
   .panel {
     background: var(--panel);
     border: 1px solid var(--line);
-    border-radius: 16px;
+    border-radius: var(--radius);
     box-shadow: var(--shadow);
   }
   .controls {
-    padding: 12px 14px;
+    position: sticky;
+    top: 8px;
+    z-index: 20;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 10px 12px;
+    padding: 11px 13px;
+    margin-bottom: 12px;
+    background: rgba(255, 253, 248, 0.96);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
   }
-  button {
+  .control-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .control-label {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .btn {
     appearance: none;
     border: 1px solid var(--line);
     background: #fff;
     color: var(--ink);
     border-radius: 10px;
-    padding: 7px 14px;
-    font: inherit;
+    padding: 7px 13px;
     font-weight: 600;
     cursor: pointer;
+    white-space: nowrap;
     transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
   }
-  button:hover:not(:disabled) { background: var(--panel-soft); border-color: #c9c0b0; }
-  button:active:not(:disabled) { transform: translateY(1px); }
-  button.primary {
+  .btn:hover:not(:disabled) { background: var(--panel-soft); border-color: #c9c0b0; }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:focus-visible, .speed-btn:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-deep); border-color: var(--accent-deep); }
+  .btn.danger { color: #9a3e24; border-color: #e7c8bc; background: #fff8f5; }
+  .btn.danger:hover:not(:disabled) { background: #fbece4; }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .speed-group {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel-soft);
+  }
+  .speed-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #625b50;
+    border-radius: 8px;
+    padding: 4px 9px;
+    min-height: 30px;
+    font-size: 12.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .speed-btn:hover { background: #fff; border-color: var(--line); }
+  .speed-btn.active {
     background: var(--accent);
     border-color: var(--accent);
     color: #fff;
+    box-shadow: 0 2px 8px rgba(201, 100, 66, 0.25);
   }
-  button.primary:hover:not(:disabled) { background: #b95839; border-color: #b95839; }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  .controls label {
+  .speed-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .follow-toggle {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     color: var(--muted);
-    margin-left: auto;
+    font-size: 12.5px;
     user-select: none;
+    margin-left: auto;
+    white-space: nowrap;
   }
+  .follow-toggle input { accent-color: var(--accent); }
   .stats {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
+    gap: 9px;
+    margin-bottom: 12px;
   }
   .stat {
     background: var(--panel);
     border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 10px 12px;
-    min-height: 62px;
+    border-radius: 13px;
+    padding: 9px 11px;
+    min-width: 0;
   }
-  .stat .k { color: var(--muted); font-size: 12px; }
-  .stat .v { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
-  .stat .sub { color: var(--muted); font-size: 11px; margin-top: 1px; }
+  .stat .k { color: var(--muted); font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
+  .stat .v {
+    margin-top: 2px;
+    font-size: clamp(16px, 2.2vw, 20px);
+    line-height: 1.25;
+    font-weight: 750;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .stat .sub { margin-top: 1px; color: var(--muted); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }
   .layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 330px;
+    grid-template-columns: minmax(0, 1fr) 352px;
     gap: 14px;
     align-items: start;
   }
-  @media (max-width: 960px) {
-    .layout { grid-template-columns: minmax(0, 1fr); }
-  }
   .chat-wrap {
-    position: relative;
+    min-width: 0;
     background: var(--panel);
     border: 1px solid var(--line);
-    border-radius: 18px;
+    border-radius: 20px;
     box-shadow: var(--shadow);
     overflow: hidden;
   }
+  .chat-topbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--line-soft);
+    background: linear-gradient(180deg, #fffdf8, #faf6ee);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .chat-topbar .dots { display: inline-flex; gap: 4px; margin-right: 4px; }
+  .chat-topbar .dots i {
+    display: block; width: 8px; height: 8px; border-radius: 50%;
+    background: #dfd6c8;
+  }
+  .chat-topbar .dots i:first-child { background: #e2a18a; }
+  .chat-topbar strong { color: #4a453d; font-weight: 700; }
+  .chat-topbar .spacer { margin-left: auto; }
   .chat-scroll {
-    height: min(68vh, 720px);
-    min-height: 420px;
+    height: clamp(380px, 66vh, 760px);
     overflow-y: auto;
-    padding: 18px 18px 26px;
+    padding: 16px 16px 24px;
     scroll-behavior: auto;
+    overscroll-behavior: contain;
   }
   .transcript {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 16px;
+    min-width: 0;
   }
   .msg {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
+    min-width: 0;
     animation: msg-in 0.22s ease-out;
   }
   @keyframes msg-in {
@@ -161,28 +272,51 @@
   }
   .msg.user { align-items: flex-end; }
   .user-bubble {
-    max-width: 82%;
+    max-width: min(86%, 620px);
     background: var(--accent-soft);
     border: 1px solid #e8cdbd;
     color: #4b2f23;
     padding: 8px 12px;
-    border-radius: 14px 14px 4px 14px;
+    border-radius: 15px 15px 4px 15px;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 13.5px;
   }
-  .msg.assistant .assistant-card {
-    max-width: 96%;
-  }
-  .process-slot { margin-bottom: 8px; }
-  .process-live {
+  .assistant-card { min-width: 0; }
+  .assistant-head {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    min-width: 0;
   }
+  .avatar {
+    width: 24px; height: 24px; flex: none;
+    border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: #332f2a;
+    color: #fff;
+    font-family: var(--serif);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .assistant-name { font-weight: 700; font-size: 12.5px; color: #4b463e; white-space: nowrap; }
+  .assistant-status {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .process-slot { margin-bottom: 8px; min-width: 0; }
+  .process-live { display: flex; flex-direction: column; gap: 6px; }
   .step-card {
     border: 1px solid var(--line);
     background: var(--panel-soft);
     border-radius: 12px;
     overflow: hidden;
+    min-width: 0;
   }
   .step-head {
     display: flex;
@@ -191,46 +325,47 @@
     padding: 7px 10px;
     cursor: pointer;
     user-select: none;
+    min-width: 0;
   }
-  .step-head .label {
-    font-weight: 600;
-    font-size: 13px;
-  }
-  .step-head .meta {
-    margin-left: auto;
-    color: var(--muted);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-  }
+  .step-head:hover { background: #f3ede2; }
+  .step-head .label { font-weight: 650; font-size: 12.5px; overflow-wrap: anywhere; }
+  .step-head .meta { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
   .shimmer-text {
-    background: linear-gradient(90deg, #6f6a60 0%, #b5ad9f 45%, #6f6a60 90%);
+    background: linear-gradient(90deg, #6f6a60 0%, #b5ad9f 42%, #6f6a60 88%);
     background-size: 200% 100%;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
     animation: shimmer 1.5s linear infinite;
   }
-  @keyframes shimmer {
-    from { background-position: 200% 0; }
-    to { background-position: -200% 0; }
-  }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
   .reasoning-preview {
-    max-height: 104px;
+    max-height: 108px;
     overflow: hidden;
     padding: 0 10px 8px;
     color: #5f5a51;
     font-size: 12.5px;
     line-height: 1.55;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
     position: relative;
-    mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 66%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 66%, transparent 100%);
   }
   .reasoning-full {
     padding: 0 10px 10px;
     font-size: 13px;
     color: #46423a;
+    overflow-wrap: anywhere;
   }
+  .reasoning-full .md-body p { margin: 0 0 8px; white-space: pre-wrap; }
+  .reasoning-full .md-body p:last-child { margin-bottom: 0; }
+  .reasoning-full .md-body pre {
+    margin: 6px 0 8px; padding: 8px 10px; border-radius: 8px;
+    background: var(--code-bg); color: var(--code-ink);
+    font-family: var(--mono); font-size: 11.5px; overflow-x: auto;
+  }
+  .reasoning-full .md-body ul, .reasoning-full .md-body ol { margin: 4px 0 8px; padding-left: 18px; }
   .tool-row {
     display: flex;
     flex-direction: column;
@@ -239,32 +374,26 @@
     background: var(--panel-soft);
     border-radius: 12px;
     padding: 7px 10px;
+    min-width: 0;
   }
-  .tool-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 13px;
-  }
-  .tool-name { font-family: var(--mono); font-size: 12px; }
-  .tool-status { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .tool-line { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12.5px; }
+  .tool-name { font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool-status { margin-left: auto; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
   .spinner {
-    width: 12px;
-    height: 12px;
-    border: 2px solid #d8d0c2;
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-    flex: none;
+    width: 12px; height: 12px; flex: none;
+    border: 2px solid #d8d0c2; border-top-color: var(--accent);
+    border-radius: 50%; animation: spin 0.8s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .tool-icon { width: 14px; flex: none; text-align: center; font-size: 12px; line-height: 1; }
   .tool-detail {
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--muted);
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
     word-break: break-word;
-    max-height: 54px;
+    max-height: 58px;
     overflow: hidden;
   }
   .summary-pill {
@@ -279,15 +408,19 @@
     color: #5b554b;
     cursor: pointer;
     user-select: none;
+    max-width: 100%;
+    min-width: 0;
   }
   .summary-pill:hover { background: #f2ece0; }
-  .summary-pill .chev { transition: transform 0.15s ease; }
+  .summary-pill .pill-text { overflow-wrap: anywhere; }
+  .summary-pill .chev { transition: transform 0.15s ease; display: inline-block; }
   .summary-pill.expanded .chev { transform: rotate(90deg); }
   .process-expanded {
     margin-top: 8px;
     display: flex;
     flex-direction: column;
     gap: 6px;
+    min-width: 0;
   }
   .final-card {
     border: 1px solid var(--line);
@@ -295,30 +428,64 @@
     border-radius: 14px;
     padding: 12px 14px 10px;
     position: relative;
+    min-width: 0;
   }
   .final-body {
     font-size: 14px;
-    line-height: 1.68;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
   }
+  .final-body > :first-child { margin-top: 0; }
+  .final-body > :last-child { margin-bottom: 0; }
   .final-body p { margin: 0 0 10px; white-space: pre-wrap; }
-  .final-body p:last-child { margin-bottom: 0; }
-  .final-body h3 {
-    margin: 0 0 8px;
-    font-size: 15px;
+  .final-body h1, .final-body h2, .final-body h3, .final-body h4 {
+    margin: 16px 0 8px;
     font-family: var(--serif);
+    line-height: 1.35;
+    font-weight: 700;
+    color: #2f2b25;
   }
-  .final-body ul { margin: 0 0 10px; padding-left: 20px; }
-  .final-body li { margin: 2px 0; }
-  .final-body pre {
-    margin: 8px 0 10px;
-    padding: 10px 12px;
+  .final-body h1 { font-size: 19px; }
+  .final-body h2 { font-size: 17px; }
+  .final-body h3 { font-size: 15px; }
+  .final-body h4 { font-size: 14px; }
+  .final-body ul, .final-body ol { margin: 0 0 10px; padding-left: 21px; }
+  .final-body li { margin: 3px 0; }
+  .final-body blockquote {
+    margin: 10px 0;
+    padding: 7px 12px;
+    border-left: 3px solid #d7a184;
+    background: #fbf4ec;
+    border-radius: 0 10px 10px 0;
+    color: #5a5144;
+  }
+  .final-body hr { border: 0; border-top: 1px solid var(--line-soft); margin: 14px 0; }
+  .final-body .code-block {
+    margin: 9px 0 12px;
+    border-radius: 11px;
+    overflow: hidden;
     background: var(--code-bg);
-    color: var(--code-ink);
-    border-radius: 10px;
+    border: 1px solid #3a3630;
+  }
+  .final-body .code-lang {
+    padding: 4px 10px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: #bfb6a5;
+    background: #302d28;
+    border-bottom: 1px solid #3a3630;
+  }
+  .final-body .code-block pre {
+    margin: 0;
+    padding: 10px 12px;
     overflow-x: auto;
+    color: var(--code-ink);
     font-family: var(--mono);
     font-size: 12px;
     line-height: 1.55;
+    max-width: 100%;
   }
   .final-body code {
     font-family: var(--mono);
@@ -326,18 +493,42 @@
     background: #f1ece2;
     border-radius: 4px;
     padding: 1px 4px;
+    overflow-wrap: anywhere;
   }
-  .final-body pre code { background: transparent; padding: 0; }
+  .final-body .code-block code { background: transparent; padding: 0; }
+  .final-body .table-wrap {
+    margin: 9px 0 12px;
+    overflow-x: auto;
+    border: 1px solid var(--line-soft);
+    border-radius: 10px;
+    max-width: 100%;
+  }
+  .final-body table {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: 420px;
+    font-size: 12.5px;
+  }
+  .final-body th, .final-body td {
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--line-soft);
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+  }
+  .final-body th { background: #f8f3ea; font-weight: 700; color: #4a453d; white-space: nowrap; }
+  .final-body tr:last-child td { border-bottom: 0; }
   .final-meta {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    margin-top: 8px;
+    gap: 6px;
+    margin-top: 9px;
     padding-top: 7px;
     border-top: 1px dashed #e6dfd3;
     color: var(--muted);
-    font-size: 11.5px;
+    font-size: 11px;
+    line-height: 1.5;
   }
   .badge {
     display: inline-flex;
@@ -347,11 +538,14 @@
     border-radius: 999px;
     border: 1px solid var(--line);
     background: var(--panel-soft);
-    font-size: 11px;
+    font-size: 10.5px;
     color: #6a645a;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .badge.ok { background: var(--ok-soft); border-color: #c4e0cf; color: var(--ok); }
   .badge.warn { background: var(--warn-soft); border-color: #ead2ad; color: var(--warn); }
+  .badge.blue { background: var(--blue-soft); border-color: #c9dbe8; color: var(--blue); }
   .scroll-state {
     display: flex;
     flex-wrap: wrap;
@@ -361,136 +555,145 @@
     border-top: 1px solid var(--line);
     background: var(--panel-soft);
     color: var(--muted);
-    font-size: 12px;
+    font-size: 11.5px;
   }
-  .scroll-state button { padding: 3px 9px; font-size: 12px; border-radius: 8px; }
-  .aside {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-  .aside .panel { padding: 13px 14px; }
-  .aside h2 {
-    margin: 0 0 8px;
-    font-size: 14px;
-    font-family: var(--serif);
-  }
-  .aside p { margin: 0 0 8px; color: var(--muted); font-size: 12.5px; }
-  .pipeline {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-  .pipeline li {
-    display: flex;
-    gap: 8px;
-    font-size: 12.5px;
-    color: #575148;
-  }
+  .scroll-state .state-text { font-weight: 650; color: #5b554b; }
+  .scroll-state .hint { margin-left: auto; }
+  .btn.mini { padding: 3px 9px; font-size: 11.5px; border-radius: 8px; }
+  .aside { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .aside .panel { padding: 12px 13px; min-width: 0; }
+  .aside h2 { margin: 0 0 8px; font-size: 14px; font-family: var(--serif); }
+  .aside p { margin: 0 0 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .pipeline { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 7px; }
+  .pipeline li { display: flex; gap: 8px; font-size: 12px; color: #575148; overflow-wrap: anywhere; }
   .pipeline .n {
-    width: 18px;
-    height: 18px;
-    flex: none;
-    border-radius: 50%;
-    background: var(--accent-soft);
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 11px;
-    font-weight: 700;
+    width: 18px; height: 18px; flex: none; border-radius: 50%;
+    background: var(--accent-soft); color: var(--accent-deep);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 10.5px; font-weight: 700;
   }
-  .pipeline code, .aside code {
+  code.inline-doc {
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 10.5px;
     background: #f1ece2;
     border-radius: 4px;
     padding: 1px 4px;
+    overflow-wrap: anywhere;
   }
   .frame-log {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    max-height: 190px;
-    overflow-y: auto;
+    margin: 0; padding: 0; list-style: none;
+    display: flex; flex-direction: column; gap: 5px;
+    max-height: 210px; overflow-y: auto;
   }
   .frame-log li {
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 10.5px;
+    line-height: 1.5;
     color: #625b50;
     background: var(--panel-soft);
-    border: 1px solid #ebe4d8;
+    border: 1px solid var(--line-soft);
     border-radius: 8px;
     padding: 5px 7px;
+    overflow-wrap: anywhere;
   }
-  .status-line {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--muted);
+  .persist-line {
+    display: flex; align-items: center; gap: 6px;
+    margin-top: 8px; font-size: 11.5px; color: var(--muted);
   }
-  .status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #c8bfae;
-  }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #c8bfae; flex: none; }
   .status-dot.live { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
   .status-dot.ok { background: var(--ok); }
   @keyframes pulse { 50% { opacity: 0.35; } }
   .empty-hint {
-    color: var(--muted);
-    text-align: center;
-    padding: 70px 18px;
-    font-size: 13px;
+    color: var(--muted); text-align: center; padding: 72px 18px; font-size: 13px;
+    border: 1px dashed var(--line); border-radius: 14px;
+    background: #fcf9f3;
+  }
+  .note-line { color: var(--muted); font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
+  @media (max-width: 1020px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .aside { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); }
+  }
+  @media (max-width: 700px) {
+    .page { padding: 14px 10px 26px; }
+    header { margin-bottom: 10px; }
+    .version-chip { display: none; }
+    .controls { top: 4px; padding: 10px; gap: 8px; }
+    .follow-toggle { margin-left: 0; width: 100%; }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .stat { padding: 8px 9px; }
+    .chat-scroll { height: min(64vh, 640px); min-height: 360px; padding: 12px 10px 18px; }
+    .final-card { padding: 10px 10px 9px; }
+    .scroll-state .hint { display: none; }
+    .aside { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 420px) {
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .speed-btn { padding: 4px 7px; }
+    .btn { padding: 6px 10px; }
   }
 </style>
 </head>
 <body>
-<header>
-  <h1>Claude 式流式展示 · 实现回放</h1>
-  <p>纯前端回放已落地的流式数据流：SSE 增量 → 50ms 帧节拍批量合并 → 相邻 delta 合并 → 稳定块模型 → 文本/Markdown 增量渲染（帧节拍平滑揭示）→ 思考与工具实时状态/完成折叠；含异步节流持久化状态、滚动跟随状态机、停止/继续。本实现未添加独立的逐字光标组件，演示只回放已落地行为。</p>
-</header>
+<div class="page">
+  <header>
+    <div class="title-wrap">
+      <h1>Claude 式流式展示 · 实现回放</h1>
+      <p>纯前端回放已落地的流式数据流：SSE 增量 → 50ms 帧节拍批量合并 → 相邻 delta 合并 → 稳定块模型 → 文本/Markdown 增量渲染（帧节拍平滑揭示）→ 思考与工具实时状态/完成折叠；含异步节流持久化状态、滚动跟随状态机、停止/继续。本实现未添加独立的逐字光标组件，演示只回放已落地行为。</p>
+    </div>
+    <span class="version-chip">无后端 · 无网络 · 单文件</span>
+  </header>
 
-<main>
-  <section class="panel controls">
-    <button id="btnStart" class="primary">开始演示</button>
-    <button id="btnStop" disabled>停止</button>
-    <button id="btnContinue" disabled>继续</button>
-    <button id="btnReset">重置</button>
-    <label><input type="checkbox" id="autoFollow" checked> 自动跟随底部（上滑暂停，回到底部恢复）</label>
+  <section class="panel controls" aria-label="演示控制">
+    <div class="control-group">
+      <button id="btnStart" class="btn primary" type="button">开始演示</button>
+      <button id="btnStop" class="btn danger" type="button" disabled>停止</button>
+      <button id="btnContinue" class="btn" type="button" disabled>继续</button>
+      <button id="btnReset" class="btn" type="button">重置</button>
+    </div>
+    <div class="control-group" role="group" aria-label="播放速度">
+      <span class="control-label">播放速度</span>
+      <div class="speed-group" id="speedGroup">
+        <button class="speed-btn" type="button" data-speed="0.5" aria-pressed="false">0.5x</button>
+        <button class="speed-btn active" type="button" data-speed="1" aria-pressed="true">1x</button>
+        <button class="speed-btn" type="button" data-speed="1.5" aria-pressed="false">1.5x</button>
+        <button class="speed-btn" type="button" data-speed="2" aria-pressed="false">2x</button>
+        <button class="speed-btn" type="button" data-speed="4" aria-pressed="false">4x</button>
+      </div>
+      <span class="speed-pill">当前 <span id="speedBadge">1x</span></span>
+    </div>
+    <label class="follow-toggle"><input type="checkbox" id="autoFollow" checked> 自动跟随底部（上滑暂停，回到底部恢复）</label>
   </section>
 
-  <section class="stats" id="stats">
+  <section class="stats" id="stats" aria-label="流式指标">
+    <div class="stat"><div class="k">播放速度</div><div class="v" id="statSpeed">1x</div><div class="sub" id="statSpeedSub">50ms 帧节拍 ≈ 50ms 实时</div></div>
     <div class="stat"><div class="k">SSE 增量（wire）</div><div class="v" id="statWire">0</div><div class="sub">provider 逐条到达</div></div>
     <div class="stat"><div class="k">帧发布（50ms 节拍）</div><div class="v" id="statFrames">0</div><div class="sub">批量发布快照</div></div>
-    <div class="stat"><div class="k">Handler 应用次数</div><div class="v" id="statBatches">0</div><div class="sub">帧批量合并后调用</div></div>
+    <div class="stat"><div class="k">Handler 应用次数</div><div class="v" id="statBatches">0</div><div class="sub">每批一次消息合并</div></div>
     <div class="stat"><div class="k">合并掉的相邻 delta</div><div class="v" id="statCoalesced">0</div><div class="sub">同一 part 连续增量</div></div>
-    <div class="stat"><div class="k">Markdown 解析缓存</div><div class="v" id="statCache">0 / 0</div><div class="sub">命中 / 未命中</div></div>
-    <div class="stat"><div class="k">Final 块 DOM 挂载</div><div class="v" id="statMount">0</div><div class="sub">完成折叠时不重挂载</div></div>
+    <div class="stat"><div class="k">Markdown 解析缓存</div><div class="v" id="statCache">0 / 0</div><div class="sub">命中 / 未命中（LRU）</div></div>
+    <div class="stat"><div class="k">Final 块 DOM 挂载</div><div class="v" id="statMount">0</div><div class="sub">每消息 1 次，完成折叠不重建</div></div>
     <div class="stat"><div class="k">异步持久化写入</div><div class="v" id="statPersist">0</div><div class="sub">节流 500ms，终态必落盘</div></div>
     <div class="stat"><div class="k">当前状态</div><div class="v" id="statState" style="font-size:15px">空闲</div><div class="sub" id="statStateSub">等待开始</div></div>
   </section>
 
   <div class="layout">
-    <section class="chat-wrap">
+    <section class="chat-wrap" aria-label="聊天回放">
+      <div class="chat-topbar">
+        <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <strong>RikkaHub 聊天流式回放</strong>
+        <span class="spacer"></span>
+        <span id="chatTopStatus">就绪</span>
+      </div>
       <div class="chat-scroll" id="chatScroll">
         <div class="transcript" id="transcript">
-          <div class="empty-hint">点击「开始演示」回放流式生成过程。</div>
+          <div class="empty-hint">点击「开始演示」回放流式生成过程。<br>建议尝试 2x / 4x 速度，并上滑聊天区观察滚动跟随暂停。</div>
         </div>
       </div>
       <div class="scroll-state">
-        <span id="scrollStateText">滚动跟随：空闲</span>
-        <button id="btnBottom" type="button">回到底部并恢复跟随</button>
-        <span style="margin-left:auto">上滑查看过程会暂停自动跟随（模拟 ChatAutoFollowController）</span>
+        <span class="state-text" id="scrollStateText">滚动跟随：空闲</span>
+        <button id="btnBottom" class="btn mini" type="button">回到底部并恢复跟随</button>
+        <span class="hint">上滑查看过程会暂停自动跟随（模拟 ChatAutoFollowController）</span>
       </div>
     </section>
 
@@ -498,47 +701,52 @@
       <section class="panel">
         <h2>回放的已实现链路</h2>
         <ul class="pipeline">
-          <li><span class="n">1</span><span><code>collectStreamBatchedUpdates</code>：50ms deadline 批量收拢增量；quiet/error/stop 都会 flush 已收到的片段。</span></li>
-          <li><span class="n">2</span><span><code>coalesceStreamChunks</code> + <code>StreamChunkHandler.handleBatch</code>：相邻同 id delta 合并后只做一次消息/part 拷贝。</span></li>
-          <li><span class="n">3</span><span><code>ChatMessage</code>：process 区与 final 区分离，完成时只折叠 process，final 保持在同一个 keyed 槽位。</span></li>
-          <li><span class="n">4</span><span><code>MarkdownParseCache</code>：有界 LRU 缓存 AST；普通 Markdown 流式更新走同一条渲染调用路径。</span></li>
-          <li><span class="n">5</span><span><code>StreamingPersistScheduler</code>：流式帧只标脏并异步节流落盘，主链路不 await 数据库；完成/停止时最终写入。</span></li>
-          <li><span class="n">6</span><span><code>ChatAutoFollowController</code>：加载时跟到底部；用户上滑立即暂停；回到底部重新跟随后续增长。</span></li>
+          <li><span class="n">1</span><span><code class="inline-doc">collectStreamBatchedUpdates</code>：50ms deadline 批量收拢增量；quiet/error/stop 都会 flush 已收到的片段，重试 epoch 防止旧片段泄漏。</span></li>
+          <li><span class="n">2</span><span><code class="inline-doc">coalesceStreamChunks</code> + <code class="inline-doc">StreamChunkHandler.handleBatch</code>：相邻同 id delta 合并后只做一次消息/part 拷贝。</span></li>
+          <li><span class="n">3</span><span><code class="inline-doc">ChatMessage</code>：process 区与 final 区分离，完成时只折叠 process，final 保持在同一个 keyed 槽位。</span></li>
+          <li><span class="n">4</span><span><code class="inline-doc">MarkdownParseCache</code>：有界 LRU 缓存 AST；普通 Markdown 流式更新走同一条渲染调用路径，完成切换时复用解析结果。</span></li>
+          <li><span class="n">5</span><span><code class="inline-doc">StreamingPersistScheduler</code>：流式帧只标脏并异步节流落盘，主链路不 await 数据库；完成/停止时最终写入。</span></li>
+          <li><span class="n">6</span><span><code class="inline-doc">ChatAutoFollowController</code>：加载时跟到底部；用户上滑立即暂停；回到底部重新跟随后续增长。</span></li>
         </ul>
-        <p>平滑揭示通过 50ms 帧节拍批量发布与完成时解析缓存复用实现（未实现逐字光标）。</p>
-        <p style="margin-top:10px">RikkaUI 路径保持独立：本演示只模拟文本/Markdown 流式路径，不改变 RikkaUI 表达式、组件与增量解析语义。</p>
+        <p style="margin-top:9px">平滑揭示通过 50ms 帧节拍批量发布与完成时解析缓存复用实现（未实现逐字光标）。速度选择器只改变回放时钟倍率，立即作用于当前及后续播放。</p>
+        <p>RikkaUI 路径保持独立：本演示只模拟文本/Markdown 流式路径，不改变 RikkaUI 表达式、组件与增量解析语义。</p>
       </section>
 
       <section class="panel">
         <h2>帧批处理日志</h2>
         <ul class="frame-log" id="frameLog"><li>等待流开始…</li></ul>
-        <div class="status-line"><span class="status-dot" id="persistDot"></span><span id="persistStatus">持久化：空闲</span></div>
+        <div class="persist-line"><span class="status-dot" id="persistDot"></span><span id="persistStatus">持久化：空闲</span></div>
       </section>
     </aside>
   </div>
-</main>
+</div>
 
 <script>
 'use strict';
 
+const TICK_REAL_MS = 12;
 const FRAME_MS = 50;
 const PERSIST_INTERVAL_MS = 500;
-const PERSIST_WRITE_DELAY_MS = 160;
-const TICK_MS = 5;
+const PERSIST_WRITE_MS = 180;
 
 const els = {
   transcript: document.getElementById('transcript'),
   chatScroll: document.getElementById('chatScroll'),
+  chatTopStatus: document.getElementById('chatTopStatus'),
   btnStart: document.getElementById('btnStart'),
   btnStop: document.getElementById('btnStop'),
   btnContinue: document.getElementById('btnContinue'),
   btnReset: document.getElementById('btnReset'),
   btnBottom: document.getElementById('btnBottom'),
   autoFollow: document.getElementById('autoFollow'),
+  speedGroup: document.getElementById('speedGroup'),
+  speedBadge: document.getElementById('speedBadge'),
   frameLog: document.getElementById('frameLog'),
   persistStatus: document.getElementById('persistStatus'),
   persistDot: document.getElementById('persistDot'),
   scrollStateText: document.getElementById('scrollStateText'),
+  statSpeed: document.getElementById('statSpeed'),
+  statSpeedSub: document.getElementById('statSpeedSub'),
   statWire: document.getElementById('statWire'),
   statFrames: document.getElementById('statFrames'),
   statBatches: document.getElementById('statBatches'),
@@ -552,12 +760,12 @@ const els = {
 
 const runtime = {
   clock: 0,
-  tickTimer: null,
+  speed: 1,
+  lastTickReal: null,
   running: false,
   streamStartClock: 0,
   events: [],
   eventIndex: 0,
-  stopReason: null,
   activeMsg: null,
   messageCount: 0,
   stats: {
@@ -570,101 +778,183 @@ const runtime = {
     finalMounts: 0,
     persistWrites: 0,
   },
-  pipeline: {
-    pendingChunks: [],
-    pendingFrame: false,
-    deadline: 0,
-    previous: null,
-  },
-  persist: {
-    dirtyMarker: 0,
-    lastPersistedClock: null,
-    inFlight: false,
-    finalFlushes: 0,
-    timerHandles: new Set(),
-    generation: 0,
-  },
-  follow: {
-    following: true,
-    autoScrolling: false,
-  },
+  pipeline: { pendingChunks: [], pendingFrame: false, deadline: 0, previous: null },
+  persist: { dirtyMarker: 0, lastPersistedClock: null, inFlight: false, completeAt: 0, marker: 0 },
+  follow: { following: true, autoScrolling: false },
   cache: new Map(),
   cacheChars: 0,
 };
 
-function resetRuntime() {
-  stopClock();
-  clearPersistTimers();
-  runtime.clock = 0;
-  runtime.running = false;
-  runtime.stopReason = null;
-  runtime.activeMsg = null;
-  runtime.messageCount = 0;
-  runtime.events = [];
-  runtime.eventIndex = 0;
-  runtime.stats = {
-    wire: 0, frames: 0, batches: 0, coalesced: 0,
-    cacheHits: 0, cacheMisses: 0, finalMounts: 0, persistWrites: 0,
-  };
-  runtime.pipeline = { pendingChunks: [], pendingFrame: false, deadline: 0, previous: null };
-  runtime.persist = {
-    dirtyMarker: 0,
-    lastPersistedClock: null,
-    inFlight: false,
-    finalFlushes: 0,
-    timerHandles: new Set(),
-    generation: runtime.persist.generation + 1,
-  };
-  runtime.follow = { following: true, autoScrolling: false };
-  runtime.cache.clear();
-  runtime.cacheChars = 0;
-  els.transcript.innerHTML = '<div class="empty-hint">点击「开始演示」回放流式生成过程。</div>';
-  els.frameLog.innerHTML = '<li>等待流开始…</li>';
-  els.autoFollow.checked = true;
-  updatePersistenceStatus('持久化：空闲', '');
-  updateScrollStateText('滚动跟随：空闲');
-  renderAll();
+const LONG_REASONING_1 = [
+  '先确认目标：把流式展示拆成稳定的数据管道与稳定的渲染块。',
+  '需要验证三件事：第一，增量合并不改变事件顺序；第二，50ms 帧节拍只发布已合并快照；',
+  '第三，完成或停止时只折叠处理过程，最终回答块保持在同一个 keyed 槽位，不能清空重建。',
+  '同时要注意 RikkaUI 的渲染与解析路径必须保持独立，不把文本流式优化耦合进组件语义。',
+].join('\n');
+
+const LONG_REASONING_2 = [
+  '搜索结果已返回，接下来检查代码上下文。',
+  '重点确认：process 区与 final 区在加载与完成之间保持同一调用路径；',
+  '普通 Markdown 内容在流式更新时不需要构造富文本 block 列表；解析结果通过有界 LRU 缓存复用。',
+].join('\n');
+
+const LONG_REASONING_3 = [
+  '上下文检查完成。',
+  '现在把结论组织成多章节最终回答：覆盖数据管道、稳定块渲染、持久化、滚动跟随与停止继续，',
+  '并加入表格、引用、列表与代码块来验证块级增量渲染。',
+].join('\n');
+
+const LONG_ANSWER_LINES = [
+  '## 一、问题拆解：流式展示为什么会闪烁',
+  '',
+  '流式生成的核心矛盾并不只是「文字变长了」，而是**数据到达频率、状态发布频率、UI 重排频率**三者没有被分层。如果每个 SSE delta 都触发一次消息列表复制、消息状态更新与 Markdown 解析，高频小增量就会被放大成整条消息的重复组合与重新挂载。',
+  '',
+  '### 1.1 三个关键约束',
+  '',
+  '- **顺序正确**：增量必须按 provider 原始顺序合并，文本、思考、工具调用、图片可以交错到达。',
+  '- **帧节拍发布**：UI 不需要为每个 wire delta 刷新；把窗口内增量合并成一个快照，按 50ms deadline 发布。',
+  '- **完成不清空重建**：生成结束时只做状态收尾和过程折叠，最终回答块应保持同一个稳定 key 与 DOM 节点。',
+  '- **RikkaUI 隔离**：文本/Markdown 流式路径的优化不能改 RikkaUI 的表达式求值、组件渲染与增量解析语义。',
+  '',
+  '> 引用：Claude 式体验的关键不是把文字逐字打印出来，而是让**结构稳定、状态实时、更新有节拍**。用户看到的是内容持续增长，而不是页面不断重建。',
+  '',
+  '## 二、数据管道：从 wire delta 到稳定快照',
+  '',
+  '数据管道负责把 provider 事件流收拢成帧快照。`collectStreamBatchedUpdates` 保留 50ms deadline 语义：连续同 id 增量在窗口内累积，遇到不同类型边界立即发布，连接安静或错误时也会 flush 已收到的片段；如果上游发生重试，attempt epoch 会丢弃失败尝试残留的待合并片段。',
+  '',
+  '### 2.1 相邻合并策略',
+  '',
+  '`coalesceStreamChunks` 只合并相邻且同一目标的 delta：',
+  '',
+  '```kotlin',
+  'when (chunk) {',
+  '    is StreamChunk.TextDelta -> last is StreamChunk.TextDelta && last.id == chunk.id',
+  '    is StreamChunk.ReasoningDelta -> last is StreamChunk.ReasoningDelta && last.id == chunk.id',
+  '    is StreamChunk.ToolCallDelta -> last is StreamChunk.ToolCallDelta && last.id == chunk.id',
+  '    else -> false',
+  '}',
+  '```',
+  '',
+  '合并后交给 `StreamChunkHandler.handleBatch`，一次批量应用只做一轮消息与 parts 拷贝，而不是每个 delta 都复制整条消息列表。这样既保持事件顺序，也显著降低 CPU 与分配压力。',
+  '',
+  '### 2.2 持久化不阻塞主链路',
+  '',
+  '流式帧只更新内存状态并标记 dirty，由 `StreamingPersistScheduler` 异步节流写入本地数据库。写入进行中会合并重复调度，成功后按 500ms 节流；失败不会推进节流时间，下一帧或最终 flush 可以重试。完成或停止时通过 `NonCancellable` 补一次最终写入，避免丢失终态。',
+  '',
+  '| 阶段 | 触发方式 | 关键保护 |',
+  '| --- | --- | --- |',
+  '| 帧发布 | 50ms deadline 或类型边界 | 只发布已合并快照 |',
+  '| 持久化 | 每帧标脏 + 500ms 节流 | 异步 IO，不 await 主链路 |',
+  '| 完成/停止 | 最终 flush | NonCancellable 保留最后片段 |',
+  '| 回滚/删除 | 显式路径 | 保留文件清理检查 |',
+  '',
+  '## 三、渲染层：稳定块与增量 Markdown',
+  '',
+  '渲染层不再把整条消息当成一个整体替换，而是拆成稳定的 process 区与 final 区。流式阶段过程区保持展开，工具状态实时更新；完成后只把过程区折叠成摘要胶囊，final 区仍留在同一个 keyed 槽位。',
+  '',
+  '### 3.1 块级稳定渲染',
+  '',
+  '1. 对 Markdown 文本按块解析：标题、段落、引用、列表、代码块与表格分别对应独立块元素。',
+  '2. 流式更新时按块 index/type 复用已有 DOM 节点，只更新变化的内容，不重建整个 final 容器。',
+  '3. 完成切换时复用 `MarkdownParseCache` 中同一份解析结果，避免主线程同步重解析造成卡顿或空白帧。',
+  '4. 思考与工具步骤拥有各自稳定 key（reasoning 的 createdAt / toolCallId），完成后折叠过程区不触碰 final 块。',
+  '',
+  '> 提示：本演示中的「Final 块 DOM 挂载」计数在整轮生成中保持 1，完成折叠只改变 process 槽位。',
+  '',
+  '### 3.2 表格与行内格式',
+  '',
+  '| 能力 | 实现位置 | 演示表现 |',
+  '| --- | --- | --- |',
+  '| 流式文本 | `StreamUpdates.kt` | 多行 Markdown 按 50ms 帧节拍增长 |',
+  '| 相邻合并 | `StreamChunkBatch.kt` | wire 增量数远大于 handler 应用次数 |',
+  '| 解析缓存 | `Markdown.kt` | 命中/未命中计数实时更新 |',
+  '| 完成折叠 | `ChatMessage.kt` | process 折叠为摘要胶囊，final 挂载数不变 |',
+  '| 滚动跟随 | `ChatAutoFollow.kt` | 上滑暂停，回到底部恢复 |',
+  '',
+  '## 四、交互与验证',
+  '',
+  '流式展示的交互一致性同样重要：停止生成时应先 flush 已收到的片段并保留当前部分内容；继续生成时作为下一次生成追加新消息，已有消息的稳定块不会被重建。滚动策略采用跟随状态机：只有用户在底部时才自动跟随，用户主动上滑立即暂停，回到底部后恢复。',
+  '',
+  '- **停止**：保留已收到片段，工具状态标记为已停止，最终快照落盘。',
+  '- **继续**：追加新的用户消息与助手消息，开始下一轮流式生成。',
+  '- **速度**：0.5x / 1x / 1.5x / 2x / 4x 即时生效，改变虚拟时钟与帧节拍的实际间隔。',
+  '- **自动跟随**：内容增长时仅在跟随状态滚动到底部；用户上滑时绝不抢滚动位置。',
+  '',
+  '```json',
+  '{',
+  '  "frame_ms": 50,',
+  '  "persist_interval_ms": 500,',
+  '  "coalesce_adjacent_deltas": true,',
+  '  "collapse_process_on_finish": true',
+  '}',
+  '```',
+  '',
+  '### 4.1 关键指标与观测',
+  '',
+  '为了判断流式优化是否真的生效，演示暴露了一组可观测指标：wire 增量数、50ms 帧发布次数、handler 批量应用次数、被合并掉的相邻 delta 数、Markdown 解析缓存命中与未命中、Final 块 DOM 挂载次数、异步持久化写入次数以及当前播放速度。指标之间存在明确关系：wire 增量通常远大于 handler 应用次数，说明大量细碎增量在帧窗口内被合并；Final 块 DOM 挂载在整轮生成中应保持为 1，说明完成折叠没有重建最终回答。',
+  '',
+  '- **wire 增量**快速增长时，帧发布仍保持稳定节拍。',
+  '- **handler 应用次数**明显低于 wire 增量，体现合并收益。',
+  '- **解析缓存**在内容不变的重渲染或展开细节时产生命中。',
+  '- **DOM 挂载次数**用于验证稳定 key 与完成折叠不重挂载。',
+  '- **持久化写入次数**应按 500ms 节流增长，并在结束时补一次最终落盘。',
+  '',
+  '### 4.2 边界情况与失败恢复',
+  '',
+  '流式链路还需要处理若干边界：连接在窗口中途安静下来时，deadline 会触发最后一次 flush；provider 抛错时会先应用已收到的片段并保留异常；用户点击停止时，取消路径会 flush 已收到的片段并保留当前部分消息；内部重试发生时会通过 attempt epoch 丢弃失败尝试的残留片段，避免它们泄漏到新的尝试中。',
+  '',
+  '在渲染侧，用户可能在流式过程中展开思考过程或收起摘要；稳定块结构保证这些交互只影响过程区，不会重建最终回答。移动端或窄屏下，长代码块与表格在自身容器内横向滚动，避免把整页撑宽；控制条固定在顶部附近，方便随时切换速度、停止或继续。',
+  '',
+  '> 边界原则：任何取消、错误或重试路径都不能丢失已经向用户展示过的片段，也不能让完成后的最终状态回退或被旧快照覆盖。',
+  '',
+  '## 五、结论',
+  '',
+  '流式展示的改进不是单点样式，而是一条从数据到渲染再到交互的完整链路：**数据管道按帧节拍收拢并合并增量，渲染层用稳定块增量更新文本与 Markdown，持久化异步节流且不丢终态，交互层保持滚动跟随与停止/继续一致。**',
+  '',
+  '这样做的收益是直接且可验证的：高频 SSE 不再放大成全量消息复制；完成时最终回答块不会重挂载；长回复的表格、代码块、引用和列表可以稳定增量显示；同时文本/Markdown 路径的优化与 RikkaUI 路径隔离，不改变 RikkaUI 既有行为。',
+];
+
+const LONG_ANSWER = LONG_ANSWER_LINES.join('\n');
+
+const CONTINUATION_REASONING = '继续当前会话：追加一轮补充说明，用于演示停止后的继续交互与新消息稳定挂载。';
+
+const CONTINUATION_ANSWER_LINES = [
+  '### 继续补充',
+  '',
+  '已停止的上一轮助手消息保持原样：它保留已收到的片段，过程区已折叠，最终块 DOM 节点没有被重建。点击「继续」后追加的新一轮生成拥有独立的稳定块与指标计数。',
+  '',
+  '- 停止时先 flush 已收到的片段，再执行最终持久化。',
+  '- 继续时创建新的助手消息，已有消息的 final 块不受影响。',
+  '- 速度选择器在继续后的新轮次中仍然生效，当前显示倍率即时作用于事件间隔与帧节拍。',
+  '',
+  '> 本轮只用于演示已实现的停止/继续与稳定块行为，不引入额外后端能力。',
+].join('\n');
+
+const FIRST_USER_PROMPT = '请用 Claude 式流式展示的方式，系统说明这个项目如何改进流式生成展示：从帧节拍合并、稳定块渲染、解析缓存、持久化、滚动跟随到停止与继续，并给出一个足够长的 Markdown 回复作为演示。';
+
+function formatSpeed(value) {
+  return (Number.isInteger(value) ? String(value) : value.toFixed(1)) + 'x';
 }
 
-function stopClock() {
-  if (runtime.tickTimer !== null) {
-    clearInterval(runtime.tickTimer);
-    runtime.tickTimer = null;
-  }
+function formatRealFrameMs(speed) {
+  const ms = FRAME_MS / speed;
+  return ms >= 10 ? ms.toFixed(0) + 'ms' : ms.toFixed(1) + 'ms';
 }
 
-function clearPersistTimers() {
-  for (const h of runtime.persist.timerHandles) clearTimeout(h);
-  runtime.persist.timerHandles.clear();
-}
-
-function startClock() {
-  stopClock();
-  runtime.tickTimer = setInterval(tick, TICK_MS);
-}
-
-function tick() {
-  runtime.clock += TICK_MS;
-  if (runtime.running) {
-    const elapsed = runtime.clock - runtime.streamStartClock;
-    while (runtime.eventIndex < runtime.events.length && runtime.events[runtime.eventIndex].at <= elapsed) {
-      if (!runtime.running) break;
-      receiveChunk(runtime.events[runtime.eventIndex].chunk);
-      runtime.eventIndex++;
-    }
-    if (runtime.running && runtime.eventIndex >= runtime.events.length) {
-      finishStream('done');
-      return;
-    }
+function setSpeed(value) {
+  const speed = Number(value);
+  if (!Number.isFinite(speed) || speed <= 0) return;
+  runtime.speed = speed;
+  for (const btn of els.speedGroup.querySelectorAll('.speed-btn')) {
+    const active = Number(btn.dataset.speed) === speed;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
-  if (runtime.pipeline.pendingFrame && runtime.clock >= runtime.pipeline.deadline) {
-    flushBatch('50ms-deadline');
-    publishFrame();
-    runtime.pipeline.deadline = runtime.clock + FRAME_MS;
-  }
-  if (runtime.activeMsg && runtime.activeMsg.status === 'streaming') {
-    updateLiveDurations();
-  }
+  const label = formatSpeed(speed);
+  els.speedBadge.textContent = label;
+  els.statSpeed.textContent = label;
+  els.statSpeedSub.textContent = '50ms 帧节拍 ≈ ' + formatRealFrameMs(speed) + ' 实时';
+  addFrameLog('速度切换为 ' + label + '：立即作用于当前及后续帧节拍/事件间隔');
 }
 
 function splitText(text, size) {
@@ -678,48 +968,50 @@ function buildFirstTurnEvents() {
   let t = 0;
   const push = (dt, chunk) => { t += dt; events.push({ at: t, chunk }); };
 
-  const reasoning1 = '先确认目标：把流式展示拆成稳定的数据管道与稳定的渲染块。\n需要验证增量合并不会改变事件顺序，并且完成时最终回答块不被重挂载。';
-  const r1Pieces = splitText(reasoning1, 5);
   push(30, { type: 'reasoning_start', id: 'r1' });
-  for (let i = 0; i < r1Pieces.length; i++) {
-    push(i < 8 ? 6 : 12, { type: 'reasoning_delta', id: 'r1', text: r1Pieces[i] });
+  for (const piece of splitText(LONG_REASONING_1, 7)) {
+    push(11, { type: 'reasoning_delta', id: 'r1', text: piece });
   }
-  push(30, { type: 'reasoning_end', id: 'r1' });
+  push(28, { type: 'reasoning_end', id: 'r1' });
 
-  push(40, { type: 'tool_start', id: 'call-1', name: 'search_web' });
-  const toolInput = '{"queries":["Claude 式流式渲染","稳定块模型"]}';
-  for (const piece of splitText(toolInput, 4)) {
-    push(9, { type: 'tool_delta', id: 'call-1', inputDelta: piece });
+  push(36, { type: 'tool_start', id: 'call-1', name: 'search_web' });
+  const toolInput1 = '{"queries":["Claude 式流式渲染","稳定块模型","50ms 帧节拍批量发布"],"top_k":5}';
+  for (const piece of splitText(toolInput1, 4)) {
+    push(8, { type: 'tool_delta', id: 'call-1', inputDelta: piece });
   }
-  push(20, { type: 'tool_end', id: 'call-1' });
-  push(360, { type: 'tool_result', id: 'call-1', output: '2 条结果：稳定块模型、增量解析与帧节拍发布。' });
+  push(18, { type: 'tool_end', id: 'call-1' });
+  push(520, {
+    type: 'tool_result',
+    id: 'call-1',
+    output: '3 条结果：帧节拍批量合并、稳定块 keyed 渲染、思考与工具完成折叠。',
+  });
 
-  push(40, { type: 'reasoning_start', id: 'r2' });
-  const reasoning2 = '工具结果已返回。接下来把结论按稳定块组织成最终回答，并用 50ms 帧节拍批量呈现。';
-  for (const piece of splitText(reasoning2, 6)) {
-    push(10, { type: 'reasoning_delta', id: 'r2', text: piece });
+  push(30, { type: 'reasoning_start', id: 'r2' });
+  for (const piece of splitText(LONG_REASONING_2, 7)) {
+    push(11, { type: 'reasoning_delta', id: 'r2', text: piece });
   }
-  push(25, { type: 'reasoning_end', id: 'r2' });
+  push(24, { type: 'reasoning_end', id: 'r2' });
 
-  const finalText = [
-    '### 实现结论',
-    '',
-    '流式生成被拆成两层：**数据管道**按 50ms 帧节拍批量合并增量，**渲染层**用稳定的 keyed 块增量更新文本，完成时只折叠处理过程，不清空重建最终回答。',
-    '',
-    '- **帧批处理**：连续到达的 SSE delta 先进入批处理窗口，相邻同 id 增量合并后再交给 handler。',
-    '- **稳定块渲染**：思考/工具过程与最终回答分离；完成折叠只替换过程区，最终块保持同一个 DOM 节点。',
-    '- **解析缓存**：同一段 Markdown 在完成切换（SelectionContainer 重挂载）时可复用缓存的解析结果。',
-    '',
-    '```kotlin',
-    'val blocks = remember(partsKey) { parts.splitAssistantProcess() }',
-    '// final block keeps a stable key across loading -> completed',
-    '```',
-    '',
-    '持久化只在帧发布时标脏并异步节流写入，完成或停止时补一次最终落盘。滚动跟随在用户上滑时暂停，回到底部后恢复。',
-  ].join('\n');
+  push(32, { type: 'tool_start', id: 'call-2', name: 'workspace_read_file' });
+  const toolInput2 = '{"paths":["ChatMessage.kt","Markdown.kt","StreamUpdates.kt"]}';
+  for (const piece of splitText(toolInput2, 4)) {
+    push(8, { type: 'tool_delta', id: 'call-2', inputDelta: piece });
+  }
+  push(18, { type: 'tool_end', id: 'call-2' });
+  push(440, {
+    type: 'tool_result',
+    id: 'call-2',
+    output: '已读取 3 个文件：process/final 分离、AST 缓存路径与帧批处理逻辑确认。',
+  });
 
-  for (const piece of splitText(finalText, 2)) {
-    push(4, { type: 'text_delta', id: 't1', text: piece });
+  push(30, { type: 'reasoning_start', id: 'r3' });
+  for (const piece of splitText(LONG_REASONING_3, 7)) {
+    push(11, { type: 'reasoning_delta', id: 'r3', text: piece });
+  }
+  push(22, { type: 'reasoning_end', id: 'r3' });
+
+  for (const piece of splitText(LONG_ANSWER, 2)) {
+    push(3, { type: 'text_delta', id: 't1', text: piece });
   }
   push(20, { type: 'text_end', id: 't1' });
   push(10, { type: 'finish' });
@@ -730,18 +1022,70 @@ function buildContinuationEvents() {
   const events = [];
   let t = 0;
   const push = (dt, chunk) => { t += dt; events.push({ at: t, chunk }); };
-  const text = '继续补充：停止生成时会先 flush 已收到的片段并保留最终态；点击继续可开始下一次生成，已有消息的稳定块不会被重建。';
-  push(25, { type: 'reasoning_start', id: 'r3' });
-  for (const piece of splitText('继续当前会话的补充说明。', 5)) {
-    push(14, { type: 'reasoning_delta', id: 'r3', text: piece });
+  push(24, { type: 'reasoning_start', id: 'r4' });
+  for (const piece of splitText(CONTINUATION_REASONING, 6)) {
+    push(14, { type: 'reasoning_delta', id: 'r4', text: piece });
   }
-  push(20, { type: 'reasoning_end', id: 'r3' });
-  for (const piece of splitText(text, 3)) {
-    push(6, { type: 'text_delta', id: 't2', text: piece });
+  push(20, { type: 'reasoning_end', id: 'r4' });
+  for (const piece of splitText(CONTINUATION_ANSWER_LINES, 2)) {
+    push(4, { type: 'text_delta', id: 't2', text: piece });
   }
   push(20, { type: 'text_end', id: 't2' });
   push(10, { type: 'finish' });
   return events;
+}
+
+function resetDemo() {
+  runtime.clock = 0;
+  runtime.lastTickReal = null;
+  runtime.running = false;
+  runtime.events = [];
+  runtime.eventIndex = 0;
+  runtime.activeMsg = null;
+  runtime.messageCount = 0;
+  runtime.stats = {
+    wire: 0, frames: 0, batches: 0, coalesced: 0,
+    cacheHits: 0, cacheMisses: 0, finalMounts: 0, persistWrites: 0,
+  };
+  runtime.pipeline = { pendingChunks: [], pendingFrame: false, deadline: 0, previous: null };
+  runtime.persist = { dirtyMarker: 0, lastPersistedClock: null, inFlight: false, completeAt: 0, marker: 0 };
+  runtime.follow = { following: true, autoScrolling: false };
+  runtime.cache.clear();
+  runtime.cacheChars = 0;
+  els.transcript.innerHTML = '<div class="empty-hint">点击「开始演示」回放流式生成过程。<br>建议尝试 2x / 4x 速度，并上滑聊天区观察滚动跟随暂停。</div>';
+  els.frameLog.innerHTML = '<li>等待流开始…</li>';
+  els.autoFollow.checked = true;
+  els.btnStart.disabled = false;
+  els.btnStart.textContent = '开始演示';
+  els.btnStop.disabled = true;
+  els.btnContinue.disabled = true;
+  els.chatTopStatus.textContent = '就绪';
+  setPersistStatus('持久化：空闲', '');
+  setScrollStateText('滚动跟随：空闲');
+  setStateText('空闲', '等待开始');
+  renderStats();
+}
+
+function addFrameLog(text) {
+  const li = document.createElement('li');
+  li.textContent = text;
+  els.frameLog.prepend(li);
+  while (els.frameLog.children.length > 10) els.frameLog.lastElementChild.remove();
+}
+
+function setPersistStatus(text, dotClass) {
+  els.persistStatus.textContent = text;
+  els.persistDot.className = 'status-dot' + (dotClass ? ' ' + dotClass : '');
+}
+
+function setScrollStateText(text) {
+  els.scrollStateText.textContent = text;
+}
+
+function setStateText(main, sub) {
+  els.statState.textContent = main;
+  els.statStateSub.textContent = sub;
+  els.chatTopStatus.textContent = main;
 }
 
 function addUserMessage(text) {
@@ -758,6 +1102,7 @@ function addUserMessage(text) {
 
 function createAssistantMessage() {
   runtime.messageCount++;
+  runtime.stats.finalMounts++;
   const msg = {
     id: 'm' + runtime.messageCount,
     status: 'streaming',
@@ -774,23 +1119,34 @@ function createAssistantMessage() {
     processLive: null,
     processSummary: null,
     processExpandedBody: null,
-    finalSlot: null,
     finalCard: null,
     finalBody: null,
     finalMeta: null,
+    statusLine: null,
     stepEls: new Map(),
-    lastRenderedFinalText: null,
-    autoCollapsed: false,
+    nextStepOrder: 0,
   };
-  runtime.stats.finalMounts++;
 
   const root = document.createElement('div');
   root.className = 'msg assistant';
+
+  const head = document.createElement('div');
+  head.className = 'assistant-head';
+  const avatar = document.createElement('span');
+  avatar.className = 'avatar';
+  avatar.textContent = 'C';
+  const name = document.createElement('span');
+  name.className = 'assistant-name';
+  name.textContent = '流式助手';
+  const status = document.createElement('span');
+  status.className = 'assistant-status';
+  status.textContent = '流式生成中…';
+  head.append(avatar, name, status);
+
   const card = document.createElement('div');
   card.className = 'assistant-card';
   const processSlot = document.createElement('div');
   processSlot.className = 'process-slot';
-
   const processLive = document.createElement('div');
   processLive.className = 'process-live';
   const processSummary = document.createElement('div');
@@ -805,7 +1161,7 @@ function createAssistantMessage() {
   const finalSlot = document.createElement('div');
   finalSlot.className = 'final-slot';
   const finalCard = document.createElement('div');
-  finalCard.className = 'final-card streaming';
+  finalCard.className = 'final-card';
   finalCard.dataset.key = msg.id + ':final';
   const finalBody = document.createElement('div');
   finalBody.className = 'final-body';
@@ -815,7 +1171,7 @@ function createAssistantMessage() {
   finalSlot.appendChild(finalCard);
 
   card.append(processSlot, finalSlot);
-  root.appendChild(card);
+  root.append(head, card);
   els.transcript.appendChild(root);
 
   msg.rootEl = root;
@@ -823,10 +1179,10 @@ function createAssistantMessage() {
   msg.processLive = processLive;
   msg.processSummary = processSummary;
   msg.processExpandedBody = processExpandedBody;
-  msg.finalSlot = finalSlot;
   msg.finalCard = finalCard;
   msg.finalBody = finalBody;
   msg.finalMeta = finalMeta;
+  msg.statusLine = status;
 
   processSummary.addEventListener('click', () => {
     if (msg.status === 'streaming') return;
@@ -846,7 +1202,7 @@ function ensureReasoningStep(msg, id) {
     step = {
       kind: 'reasoning', id, text: '',
       startClock: runtime.clock, finishedClock: null,
-      expanded: false,
+      expanded: false, order: msg.nextStepOrder++,
     };
     msg.reasoningSteps.push(step);
   }
@@ -874,7 +1230,7 @@ function applyChunk(msg, chunk) {
         tool = {
           kind: 'tool', id: chunk.id, name: chunk.name || 'tool',
           input: '', running: true, output: null, stopped: false,
-          startClock: runtime.clock, finishedClock: null,
+          startClock: runtime.clock, finishedClock: null, order: msg.nextStepOrder++,
         };
         msg.toolSteps.push(tool);
       }
@@ -921,11 +1277,11 @@ function coalesceChunks(chunks) {
   for (const chunk of chunks) {
     const last = result.length ? result[result.length - 1] : null;
     if (last && last.type === 'text_delta' && chunk.type === 'text_delta' && last.id === chunk.id) {
-      result[result.length - 1] = { ...last, text: last.text + chunk.text };
+      result[result.length - 1] = Object.assign({}, last, { text: last.text + chunk.text });
     } else if (last && last.type === 'reasoning_delta' && chunk.type === 'reasoning_delta' && last.id === chunk.id) {
-      result[result.length - 1] = { ...last, text: last.text + chunk.text };
+      result[result.length - 1] = Object.assign({}, last, { text: last.text + chunk.text });
     } else if (last && last.type === 'tool_delta' && chunk.type === 'tool_delta' && last.id === chunk.id) {
-      result[result.length - 1] = { ...last, inputDelta: last.inputDelta + chunk.inputDelta };
+      result[result.length - 1] = Object.assign({}, last, { inputDelta: last.inputDelta + chunk.inputDelta });
     } else {
       result.push(chunk);
     }
@@ -949,7 +1305,10 @@ function receiveChunk(chunk) {
 
 function flushBatch(reason) {
   const p = runtime.pipeline;
-  if (!p.pendingChunks.length) return;
+  if (!p.pendingChunks.length) {
+    p.pendingFrame = false;
+    return;
+  }
   const rawCount = p.pendingChunks.length;
   const coalesced = coalesceChunks(p.pendingChunks);
   p.pendingChunks = [];
@@ -959,7 +1318,16 @@ function flushBatch(reason) {
   if (runtime.activeMsg) {
     for (const chunk of coalesced) applyChunk(runtime.activeMsg, chunk);
   }
-  addFrameLog(`批量合并：${rawCount} 个 delta → ${coalesced.length} 个（${reason}）`);
+  addFrameLog('批量合并：' + rawCount + ' 个 delta → ' + coalesced.length + ' 个（' + reason + '）');
+}
+
+function flushExpiredFrame() {
+  const p = runtime.pipeline;
+  if (p.pendingFrame && runtime.clock >= p.deadline) {
+    flushBatch('50ms-deadline');
+    publishFrame();
+    p.deadline = runtime.clock + FRAME_MS;
+  }
 }
 
 function publishFrame() {
@@ -968,21 +1336,10 @@ function publishFrame() {
     renderFinal(runtime.activeMsg);
     renderProcess(runtime.activeMsg);
   }
-  markStreamingDirty();
+  runtime.persist.dirtyMarker++;
   schedulePersist();
   renderStats();
   followBottomIfNeeded();
-}
-
-function addFrameLog(text) {
-  const li = document.createElement('li');
-  li.textContent = text;
-  els.frameLog.prepend(li);
-  while (els.frameLog.children.length > 8) els.frameLog.lastElementChild.remove();
-}
-
-function markStreamingDirty() {
-  runtime.persist.dirtyMarker++;
 }
 
 function schedulePersist() {
@@ -990,42 +1347,35 @@ function schedulePersist() {
   if (p.lastPersistedClock !== null && runtime.clock - p.lastPersistedClock < PERSIST_INTERVAL_MS) return;
   if (p.inFlight) return;
   p.inFlight = true;
-  const marker = p.dirtyMarker;
-  updatePersistenceStatus('持久化：异步写入中（不阻塞流收集）', 'live');
-  const generation = p.generation;
-  const handle = setTimeout(() => {
-    p.timerHandles.delete(handle);
-    if (generation !== runtime.persist.generation) return;
-    runtime.stats.persistWrites++;
-    p.inFlight = false;
-    p.lastPersistedClock = runtime.clock;
-    if (p.dirtyMarker === marker) {
-      updatePersistenceStatus('持久化：已落盘（500ms 节流）', 'ok');
-    } else {
-      updatePersistenceStatus('持久化：已落盘，仍有更新帧等待', 'ok');
-    }
-    renderStats();
-  }, PERSIST_WRITE_DELAY_MS);
-  p.timerHandles.add(handle);
+  p.marker = p.dirtyMarker;
+  p.completeAt = runtime.clock + PERSIST_WRITE_MS;
+  setPersistStatus('持久化：异步写入中（不阻塞流收集）', 'live');
 }
 
-function updatePersistenceStatus(text, dotClass) {
-  els.persistStatus.textContent = text;
-  els.persistDot.className = 'status-dot' + (dotClass ? ' ' + dotClass : '');
+function tickPersistence() {
+  const p = runtime.persist;
+  if (!p.inFlight || runtime.clock < p.completeAt) return;
+  runtime.stats.persistWrites++;
+  p.inFlight = false;
+  p.lastPersistedClock = runtime.clock;
+  if (p.dirtyMarker === p.marker) {
+    setPersistStatus('持久化：已落盘（500ms 节流）', 'ok');
+  } else {
+    setPersistStatus('持久化：已落盘，仍有更新帧等待', 'ok');
+  }
+  renderStats();
 }
 
 function finalPersistFlush(reason) {
   const p = runtime.persist;
-  p.generation++;
-  clearPersistTimers();
   p.inFlight = false;
   p.lastPersistedClock = runtime.clock;
   runtime.stats.persistWrites++;
-  p.finalFlushes++;
-  updatePersistenceStatus(`持久化：最终快照已落盘（${reason}）`, 'ok');
+  setPersistStatus('持久化：最终快照已落盘（' + reason + '）', 'ok');
 }
 
 function parseMarkdownCached(text) {
+  if (!text) return [];
   const cache = runtime.cache;
   if (cache.has(text)) {
     const value = cache.get(text);
@@ -1039,7 +1389,7 @@ function parseMarkdownCached(text) {
   if (text.length <= 200000 && text.length > 0) {
     cache.set(text, blocks);
     runtime.cacheChars += text.length;
-    while (cache.size > 16 || runtime.cacheChars > 350000) {
+    while (cache.size > 16 || runtime.cacheChars > 400000) {
       const oldestKey = cache.keys().next().value;
       if (oldestKey === undefined || oldestKey === text) break;
       cache.delete(oldestKey);
@@ -1049,15 +1399,27 @@ function parseMarkdownCached(text) {
   return blocks;
 }
 
+function isTableSeparator(line) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+}
+
+function splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map(c => c.trim());
+}
+
 function parseMarkdown(text) {
   if (!text) return [];
-  const lines = text.split('\n');
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
   const blocks = [];
-  let paragraph = [];
   let i = 0;
+  let paragraph = [];
   const flushParagraph = () => {
     if (paragraph.length) {
-      blocks.push({ type: 'p', text: paragraph.join('\n') });
+      const raw = paragraph.join('\n');
+      if (raw.trim()) blocks.push({ type: 'p', text: raw });
       paragraph = [];
     }
   };
@@ -1067,30 +1429,75 @@ function parseMarkdown(text) {
     if (trimmed.startsWith('```')) {
       flushParagraph();
       const lang = trimmed.slice(3).trim();
-      const codeLines = [];
+      const code = [];
       i++;
       while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i]);
+        code.push(lines[i]);
         i++;
       }
       if (i < lines.length) i++;
-      blocks.push({ type: 'pre', lang, text: codeLines.join('\n') });
+      blocks.push({ type: 'pre', lang, text: code.join('\n') });
       continue;
     }
-    if (trimmed.startsWith('### ')) {
+    let heading = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) {
       flushParagraph();
-      blocks.push({ type: 'h3', text: trimmed.slice(4) });
+      const level = heading[1].length;
+      blocks.push({ type: 'h' + level, text: heading[2] });
       i++;
       continue;
     }
-    if (trimmed.startsWith('- ')) {
+    if (trimmed === '---' || trimmed === '***') {
+      flushParagraph();
+      blocks.push({ type: 'hr', text: '' });
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('>')) {
+      flushParagraph();
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      blocks.push({ type: 'quote', lines: quoteLines });
+      continue;
+    }
+    if (trimmed.startsWith('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flushParagraph();
+      const header = splitTableRow(lines[i]);
+      const align = splitTableRow(lines[i + 1]).map(cell => {
+        if (cell.startsWith(':') && cell.endsWith(':')) return 'center';
+        if (cell.endsWith(':')) return 'right';
+        return 'left';
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|') && !isTableSeparator(lines[i])) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      blocks.push({ type: 'table', header, align, rows });
+      continue;
+    }
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       flushParagraph();
       const items = [];
-      while (i < lines.length && lines[i].trim().startsWith('- ')) {
+      while (i < lines.length && (lines[i].trim().startsWith('- ') || lines[i].trim().startsWith('* '))) {
         items.push(lines[i].trim().slice(2));
         i++;
       }
       blocks.push({ type: 'ul', items });
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      flushParagraph();
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
+        i++;
+      }
+      blocks.push({ type: 'ol', items });
       continue;
     }
     if (trimmed === '') {
@@ -1107,11 +1514,11 @@ function parseMarkdown(text) {
 
 function escapeHtml(value) {
   return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function renderInline(text) {
@@ -1119,55 +1526,114 @@ function renderInline(text) {
   const codeSpans = [];
   html = html.replace(/`([^`]+)`/g, (_, raw) => {
     const token = '\u0000CODE' + codeSpans.length + '\u0000';
-    codeSpans.push(`<code>${raw}</code>`);
+    codeSpans.push('<code>' + raw + '</code>');
     return token;
   });
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
   html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)]);
   return html;
 }
 
 function createBlockElement(block) {
   if (block.type === 'pre') {
+    const wrap = document.createElement('div');
+    wrap.className = 'code-block';
+    const lang = document.createElement('div');
+    lang.className = 'code-lang';
     const pre = document.createElement('pre');
     const code = document.createElement('code');
     pre.appendChild(code);
-    return { el: pre, body: code, type: 'pre' };
+    wrap.append(lang, pre);
+    return { el: wrap, type: 'pre', lang, code };
   }
-  if (block.type === 'ul') {
-    const ul = document.createElement('ul');
-    return { el: ul, body: ul, type: 'ul' };
+  if (block.type === 'ul') return { el: document.createElement('ul'), type: 'ul' };
+  if (block.type === 'ol') return { el: document.createElement('ol'), type: 'ol' };
+  if (block.type === 'quote') return { el: document.createElement('blockquote'), type: 'quote' };
+  if (block.type === 'table') {
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    const table = document.createElement('table');
+    wrap.appendChild(table);
+    return { el: wrap, type: 'table', table };
   }
-  if (block.type === 'h3') {
-    const h = document.createElement('h3');
-    return { el: h, body: h, type: 'h3' };
+  if (block.type === 'hr') return { el: document.createElement('hr'), type: 'hr' };
+  if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3' || block.type === 'h4') {
+    return { el: document.createElement(block.type), type: block.type };
   }
-  const p = document.createElement('p');
-  return { el: p, body: p, type: 'p' };
+  return { el: document.createElement('p'), type: 'p' };
+}
+
+function updateListEntry(entry, items) {
+  const signature = JSON.stringify(items);
+  if (entry.signature === signature) return;
+  entry.signature = signature;
+  entry.el.innerHTML = '';
+  for (const item of items) {
+    const li = document.createElement('li');
+    li.innerHTML = renderInline(item);
+    entry.el.appendChild(li);
+  }
+}
+
+function updateTableEntry(entry, block) {
+  const signature = JSON.stringify([block.header, block.align, block.rows]);
+  if (entry.signature === signature) return;
+  entry.signature = signature;
+  const table = entry.table;
+  table.innerHTML = '';
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  block.header.forEach((cell, idx) => {
+    const th = document.createElement('th');
+    th.innerHTML = renderInline(cell);
+    const align = block.align[idx] || 'left';
+    if (align !== 'left') th.style.textAlign = align;
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  const tbody = document.createElement('tbody');
+  for (const row of block.rows) {
+    const tr = document.createElement('tr');
+    for (let idx = 0; idx < block.header.length; idx++) {
+      const td = document.createElement('td');
+      td.innerHTML = renderInline(row[idx] || '');
+      const align = block.align[idx] || 'left';
+      if (align !== 'left') td.style.textAlign = align;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.append(thead, tbody);
 }
 
 function updateBlockElement(entry, block) {
   if (entry.type === 'pre') {
-    const text = (block.lang ? block.lang + '\n' : '') + block.text;
-    if (entry.body.textContent !== text) entry.body.textContent = text;
+    const langText = block.lang || 'text';
+    if (entry.lang.textContent !== langText) entry.lang.textContent = langText;
+    if (entry.code.textContent !== block.text) entry.code.textContent = block.text;
     return;
   }
-  if (entry.type === 'ul') {
-    const items = block.items;
-    if (entry.itemsCache && entry.itemsCache.length === items.length && entry.itemsCache.every((v, i) => v === items[i])) return;
-    entry.itemsCache = items.slice();
-    entry.body.innerHTML = '';
-    for (const item of items) {
-      const li = document.createElement('li');
-      li.innerHTML = renderInline(item);
-      entry.body.appendChild(li);
-    }
+  if (entry.type === 'ul' || entry.type === 'ol') {
+    updateListEntry(entry, block.items);
     return;
   }
+  if (entry.type === 'quote') {
+    const signature = JSON.stringify(block.lines);
+    if (entry.signature === signature) return;
+    entry.signature = signature;
+    entry.el.innerHTML = block.lines.map(line => renderInline(line)).join('<br>');
+    return;
+  }
+  if (entry.type === 'table') {
+    updateTableEntry(entry, block);
+    return;
+  }
+  if (entry.type === 'hr') return;
   const html = renderInline(block.text);
   if (entry.htmlCache !== html) {
     entry.htmlCache = html;
-    entry.body.innerHTML = html;
+    entry.el.innerHTML = html;
   }
 }
 
@@ -1192,23 +1658,28 @@ function renderFinal(msg) {
     }
     updateBlockElement(entry, block);
   }
-  msg.lastRenderedFinalText = msg.finalText;
 
-  msg.finalCard.classList.toggle('streaming', msg.status === 'streaming');
-  const duration = ((msg.finishedClock ?? runtime.clock) - msg.startClock) / 1000;
-  const stateBadge = msg.status === 'streaming'
-    ? '<span class="badge warn">流式中 · 帧节拍揭示</span>'
-    : msg.status === 'stopped'
-      ? '<span class="badge warn">已停止 · 保留片段</span>'
-      : '<span class="badge ok">完成</span>';
-  const metaHtml =
-    stateBadge +
-    `<span class="badge">final key 稳定 · DOM mount #${msg.finalMount}</span>` +
-    `<span class="badge">块数 ${blocks.length} · 缓存命中 ${runtime.stats.cacheHits}</span>` +
-    (msg.status === 'streaming' ? '<span class="badge">当前帧批处理发布</span>' : `<span class="badge">耗时 ${duration.toFixed(1)}s</span>`);
+  const isStreaming = msg.status === 'streaming';
+  const duration = (((msg.finishedClock ?? runtime.clock) - msg.startClock) / 1000).toFixed(1);
+  const badges = [];
+  if (isStreaming) badges.push('<span class="badge warn">流式中 · 帧节拍揭示</span>');
+  else if (msg.status === 'stopped') badges.push('<span class="badge warn">已停止 · 保留片段</span>');
+  else badges.push('<span class="badge ok">完成</span>');
+  badges.push('<span class="badge">final key 稳定 · DOM mount #' + msg.finalMount + '</span>');
+  badges.push('<span class="badge blue">块数 ' + blocks.length + '</span>');
+  badges.push('<span class="badge">解析缓存 ' + runtime.stats.cacheHits + ' 命中 / ' + runtime.stats.cacheMisses + ' 未命中</span>');
+  if (!isStreaming) badges.push('<span class="badge">模拟耗时 ' + duration + 's</span>');
+  const metaHtml = badges.join('');
   if (msg.finalMeta.dataset.html !== metaHtml) {
     msg.finalMeta.dataset.html = metaHtml;
     msg.finalMeta.innerHTML = metaHtml;
+  }
+  if (msg.statusLine) {
+    msg.statusLine.textContent = isStreaming
+      ? '流式生成中…'
+      : msg.status === 'stopped'
+        ? '已停止（保留片段）'
+        : '生成完成';
   }
 }
 
@@ -1242,6 +1713,7 @@ function ensureStepElements(msg, step) {
       preview: card.querySelector('.reasoning-preview'),
       full: card.querySelector('.reasoning-full'),
     };
+    entry.full.classList.add('final-body');
   } else {
     card.className = 'tool-row';
     card.innerHTML =
@@ -1263,30 +1735,19 @@ function ensureStepElements(msg, step) {
 function updateStepElement(msg, step, entry, active, forceExpanded) {
   if (step.kind === 'reasoning') {
     const loading = step.finishedClock === null && msg.status === 'streaming';
-    entry.label.textContent = loading ? '深度思考中…' : `深度思考 · ${stepDuration(step, active).toFixed(1)}s`;
+    const duration = stepDuration(step, active);
+    entry.label.textContent = loading
+      ? '深度思考中… ' + duration.toFixed(1) + 's'
+      : '深度思考 · ' + duration.toFixed(1) + 's';
     entry.label.classList.toggle('shimmer-text', loading);
     entry.meta.textContent = loading ? '' : '点击展开/收起';
     const expanded = forceExpanded || step.expanded;
     if (expanded) {
       entry.preview.style.display = 'none';
       entry.full.style.display = '';
-      const rendered = parseMarkdownCached(step.text);
       if (entry.full.dataset.text !== step.text) {
         entry.full.dataset.text = step.text;
-        entry.full.innerHTML = '';
-        for (const block of rendered) {
-          const tmp = document.createElement('div');
-          if (block.type === 'pre') {
-            const pre = document.createElement('pre');
-            pre.textContent = block.text;
-            tmp.appendChild(pre);
-          } else {
-            tmp.innerHTML = renderInline(block.text || '');
-            tmp.style.margin = '0 0 6px';
-            tmp.style.whiteSpace = 'pre-wrap';
-          }
-          entry.full.appendChild(tmp);
-        }
+        renderMarkdownInto(entry.full, step.text);
       }
     } else {
       entry.full.style.display = 'none';
@@ -1305,22 +1766,28 @@ function updateStepElement(msg, step, entry, active, forceExpanded) {
     entry.icon.className = 'tool-icon ' + (running ? 'spinner' : '');
     entry.icon.textContent = running ? '' : (stopped ? '⏹' : '✓');
     entry.icon.style.color = running ? '' : (stopped ? '#a66a1f' : '#2f7a55');
-    entry.status.textContent = running
-      ? '调用中…'
-      : stopped
-        ? '已停止'
-        : '完成';
+    entry.status.textContent = running ? '调用中…' : stopped ? '已停止' : '完成';
     const detailText = step.input + (step.output ? '\n→ ' + step.output : '');
     if (entry.detail.textContent !== detailText) entry.detail.textContent = detailText;
   }
 }
 
+function renderMarkdownInto(container, text) {
+  const blocks = parseMarkdownCached(text);
+  container.innerHTML = '';
+  for (const block of blocks) {
+    const entry = createBlockElement(block);
+    updateBlockElement(entry, block);
+    container.appendChild(entry.el);
+  }
+}
+
 function renderProcess(msg) {
   if (msg.status === 'streaming') {
-    msg.processLive.style.display = '';
     msg.processSummary.style.display = 'none';
     msg.processExpandedBody.style.display = 'none';
-    const steps = [...msg.reasoningSteps, ...msg.toolSteps].sort((a, b) => a.startClock - b.startClock);
+    msg.processLive.style.display = '';
+    const steps = [...msg.reasoningSteps, ...msg.toolSteps].sort((a, b) => a.order - b.order);
     const seen = new Set();
     for (const step of steps) {
       seen.add(step.id);
@@ -1336,22 +1803,22 @@ function renderProcess(msg) {
 
   msg.processLive.style.display = 'none';
   msg.processSummary.style.display = '';
-  const duration = (msg.finishedClock - msg.startClock) / 1000;
+  const duration = ((msg.finishedClock - msg.startClock) / 1000).toFixed(1);
   const pillText = msg.processSummary.querySelector('.pill-text');
   pillText.textContent = msg.status === 'stopped'
-    ? `处理过程已停止 · ${duration.toFixed(1)}s`
-    : `已处理 · ${duration.toFixed(1)}s`;
+    ? '处理过程已停止 · ' + duration + 's'
+    : '已处理 · ' + duration + 's';
   msg.processSummary.classList.toggle('expanded', msg.processExpanded);
   if (!msg.processExpanded) {
     msg.processExpandedBody.style.display = 'none';
+    msg.processExpandedBody.innerHTML = '';
     return;
   }
   msg.processExpandedBody.style.display = '';
   msg.processExpandedBody.innerHTML = '';
   const expandedLive = document.createElement('div');
   expandedLive.className = 'process-live';
-  // Rebuild expanded transcript once per open; final block is untouched.
-  for (const step of [...msg.reasoningSteps, ...msg.toolSteps].sort((a, b) => a.startClock - b.startClock)) {
+  for (const step of [...msg.reasoningSteps, ...msg.toolSteps].sort((a, b) => a.order - b.order)) {
     const entry = ensureStepElements(msg, step);
     updateStepElement(msg, step, entry, false, true);
     expandedLive.appendChild(entry.card);
@@ -1359,23 +1826,18 @@ function renderProcess(msg) {
   msg.processExpandedBody.appendChild(expandedLive);
 }
 
-function updateLiveDurations() {
+function refreshLiveDurationLabels() {
   const msg = runtime.activeMsg;
-  if (!msg) return;
-  renderProcess(msg);
-  const state = runtime.running ? '流式生成中' : '空闲';
-  els.statState.textContent = state;
-  els.statStateSub.textContent = runtime.running ? '帧节拍发布中' : '等待开始';
+  if (!msg || msg.status !== 'streaming') return;
+  for (const step of msg.reasoningSteps) {
+    if (step.finishedClock !== null) continue;
+    const entry = msg.stepEls.get(step.id);
+    if (!entry || entry.kind !== 'reasoning' || step.expanded) continue;
+    entry.label.textContent = '深度思考中… ' + stepDuration(step, true).toFixed(1) + 's';
+  }
 }
 
-function finishStream(reason) {
-  runtime.running = false;
-  stopClock();
-  const msg = runtime.activeMsg;
-  if (!msg) { renderAll(); return; }
-  // Stop/error/finish flush: keep every received chunk (mirrors collectStreamBatchedUpdates finally).
-  flushBatch(reason === 'done' ? 'finish-flush' : 'stop-flush');
-  publishFrame();
+function finalizeMessage(msg, reason) {
   msg.status = reason === 'done' ? 'done' : 'stopped';
   msg.finishedClock = runtime.clock;
   msg.processExpanded = false;
@@ -1393,23 +1855,76 @@ function finishStream(reason) {
       }
     }
   }
-  renderProcess(msg);
-  renderFinal(msg);
+}
+
+function finishStream(reason) {
+  runtime.running = false;
+  const msg = runtime.activeMsg;
+  if (!msg) {
+    renderStats();
+    return;
+  }
+  flushBatch(reason === 'done' ? 'finish-flush' : 'stop-flush');
+  finalizeMessage(msg, reason);
+  publishFrame();
   finalPersistFlush(reason === 'done' ? '完成' : '停止');
   renderStats();
-  updateScrollStateText(runtime.follow.following ? '滚动跟随：跟随中（已完成）' : '滚动跟随：已暂停（用户上滑）');
   els.btnStop.disabled = true;
   els.btnContinue.disabled = reason !== 'stopped';
-  els.btnStart.textContent = '重新演示';
   els.btnStart.disabled = false;
-  els.statState.textContent = reason === 'done' ? '生成完成' : '已停止';
-  els.statStateSub.textContent = reason === 'done' ? '最终态已落盘' : '保留已收到片段';
-  addFrameLog(`流结束（${reason === 'done' ? '完成' : '停止'}）：flush 末尾片段并折叠处理过程`);
+  els.btnStart.textContent = '重新演示';
+  setStateText(
+    reason === 'done' ? '生成完成' : '已停止',
+    reason === 'done' ? '最终态已落盘' : '保留已收到片段'
+  );
+  updateScrollStateText(reason === 'done' ? '滚动跟随：生成完成' : '滚动跟随：已停止');
+  addFrameLog('流结束（' + (reason === 'done' ? '完成' : '停止') + '）：flush 末尾片段并折叠处理过程');
+  renderFinal(msg);
+  renderProcess(msg);
   followBottomIfNeeded();
 }
 
-function renderAll() {
-  renderStats();
+function tick() {
+  const nowReal = performance.now();
+  const realDelta = runtime.lastTickReal === null
+    ? TICK_REAL_MS
+    : Math.min(100, Math.max(0, nowReal - runtime.lastTickReal));
+  runtime.lastTickReal = nowReal;
+  runtime.clock += realDelta * runtime.speed;
+  flushExpiredFrame();
+  if (runtime.running) {
+    const elapsed = runtime.clock - runtime.streamStartClock;
+    while (runtime.eventIndex < runtime.events.length && runtime.events[runtime.eventIndex].at <= elapsed) {
+      const event = runtime.events[runtime.eventIndex];
+      runtime.eventIndex++;
+      receiveChunk(event.chunk);
+      if (!runtime.running) break;
+    }
+    if (runtime.running && runtime.eventIndex >= runtime.events.length) {
+      finishStream('done');
+      return;
+    }
+  }
+  flushExpiredFrame();
+  tickPersistence();
+  refreshLiveDurationLabels();
+}
+
+function startTurn(events, userText) {
+  addUserMessage(userText);
+  runtime.events = events;
+  runtime.eventIndex = 0;
+  runtime.streamStartClock = runtime.clock;
+  runtime.pipeline = { pendingChunks: [], pendingFrame: false, deadline: 0, previous: null };
+  runtime.running = true;
+  createAssistantMessage();
+  els.btnStart.disabled = true;
+  els.btnStart.textContent = '播放中…';
+  els.btnStop.disabled = false;
+  els.btnContinue.disabled = true;
+  setStateText('流式生成中', '帧节拍发布中');
+  setPersistStatus('持久化：等待帧发布', '');
+  followBottomIfNeeded();
 }
 
 function renderStats() {
@@ -1418,9 +1933,13 @@ function renderStats() {
   els.statFrames.textContent = String(s.frames);
   els.statBatches.textContent = String(s.batches);
   els.statCoalesced.textContent = String(s.coalesced);
-  els.statCache.textContent = `${s.cacheHits} / ${s.cacheMisses}`;
+  els.statCache.textContent = s.cacheHits + ' / ' + s.cacheMisses;
   els.statMount.textContent = String(s.finalMounts);
   els.statPersist.textContent = String(s.persistWrites);
+}
+
+function updateScrollStateText(text) {
+  els.scrollStateText.textContent = text;
 }
 
 function followBottomIfNeeded() {
@@ -1429,11 +1948,7 @@ function followBottomIfNeeded() {
   runtime.follow.autoScrolling = true;
   els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
   requestAnimationFrame(() => { runtime.follow.autoScrolling = false; });
-  updateScrollStateText(runtime.running ? '滚动跟随：跟随中' : '滚动跟随：空闲');
-}
-
-function updateScrollStateText(text) {
-  els.scrollStateText.textContent = text;
+  if (runtime.running) updateScrollStateText('滚动跟随：跟随中');
 }
 
 els.chatScroll.addEventListener('scroll', () => {
@@ -1448,28 +1963,32 @@ els.chatScroll.addEventListener('scroll', () => {
     if (runtime.follow.following) {
       runtime.follow.following = false;
       updateScrollStateText('滚动跟随：已暂停（用户上滑）');
+      addFrameLog('滚动跟随暂停：用户上滑离开底部');
     }
   } else if (distance <= 8) {
     if (!runtime.follow.following) {
       runtime.follow.following = true;
       updateScrollStateText(runtime.running ? '滚动跟随：跟随中' : '滚动跟随：空闲');
+      addFrameLog('滚动跟随恢复：用户回到底部');
     }
   }
-});
+}, { passive: true });
 
 els.btnBottom.addEventListener('click', () => {
   runtime.follow.following = true;
   runtime.follow.autoScrolling = true;
   els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
   requestAnimationFrame(() => { runtime.follow.autoScrolling = false; });
-  updateScrollStateText(runtime.running ? '滚动跟随：跟随中' : '滚动跟随：空闲');
+  updateScrollStateText(runtime.running ? '滚动跟随：跟随中' : '滚动跟随：空闲（已回到底部）');
 });
 
 els.autoFollow.addEventListener('change', () => {
   if (els.autoFollow.checked) {
     const distance = els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight;
     runtime.follow.following = distance <= 24;
-    updateScrollStateText(runtime.follow.following ? (runtime.running ? '滚动跟随：跟随中' : '滚动跟随：空闲') : '滚动跟随：已暂停（用户上滑）');
+    updateScrollStateText(runtime.follow.following
+      ? (runtime.running ? '滚动跟随：跟随中' : '滚动跟随：空闲')
+      : '滚动跟随：已暂停（用户上滑）');
     if (runtime.follow.following) followBottomIfNeeded();
   } else {
     runtime.follow.following = false;
@@ -1477,27 +1996,15 @@ els.autoFollow.addEventListener('change', () => {
   }
 });
 
-function beginTurn(events, userText) {
-  addUserMessage(userText);
-  runtime.events = events;
-  runtime.eventIndex = 0;
-  runtime.streamStartClock = runtime.clock;
-  runtime.pipeline = { pendingChunks: [], pendingFrame: false, deadline: 0, previous: null };
-  runtime.running = true;
-  runtime.stopReason = null;
-  createAssistantMessage();
-  els.btnStart.disabled = true;
-  els.btnStop.disabled = false;
-  els.btnContinue.disabled = true;
-  els.statState.textContent = '流式生成中';
-  els.statStateSub.textContent = '帧节拍发布中';
-  startClock();
-}
+els.speedGroup.addEventListener('click', event => {
+  const btn = event.target.closest('.speed-btn');
+  if (!btn) return;
+  setSpeed(Number(btn.dataset.speed));
+});
 
 els.btnStart.addEventListener('click', () => {
-  resetRuntime();
-  beginTurn(buildFirstTurnEvents(), '用 Claude 式流式展示的方式回答：这个项目怎么改进流式生成展示？');
-  followBottomIfNeeded();
+  resetDemo();
+  startTurn(buildFirstTurnEvents(), FIRST_USER_PROMPT);
 });
 
 els.btnStop.addEventListener('click', () => {
@@ -1506,21 +2013,18 @@ els.btnStop.addEventListener('click', () => {
 });
 
 els.btnContinue.addEventListener('click', () => {
-  if (runtime.running) return;
-  if (els.btnContinue.disabled) return;
-  beginTurn(buildContinuationEvents(), '继续');
-  followBottomIfNeeded();
+  if (runtime.running || els.btnContinue.disabled) return;
+  startTurn(buildContinuationEvents(), '继续');
 });
 
 els.btnReset.addEventListener('click', () => {
-  resetRuntime();
-  els.btnStart.textContent = '开始演示';
-  els.btnStart.disabled = false;
-  els.btnContinue.disabled = true;
-  els.btnStop.disabled = true;
+  resetDemo();
 });
 
-resetRuntime();
+// Boot: initialize UI and start the virtual clock loop.
+setSpeed(1);
+resetDemo();
+setInterval(tick, TICK_REAL_MS);
 </script>
 </body>
 </html>

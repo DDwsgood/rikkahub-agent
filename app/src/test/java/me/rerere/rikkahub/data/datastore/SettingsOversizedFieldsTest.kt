@@ -13,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -54,7 +55,7 @@ class SettingsOversizedFieldsTest {
         PreferenceDataStoreFactory.create(scope = scope) { file }
 
     /** DataStore releases its active-file registration when the scope job completes, not on cancel(). */
-    private suspend fun CoroutineScope.cancelAndJoin() {
+    private suspend fun CoroutineScope.cancelAndAwait() {
         cancel()
         coroutineContext[Job]?.join()
     }
@@ -141,8 +142,8 @@ class SettingsOversizedFieldsTest {
             val all = store.largeStoredFieldsFlow(minChars = 1).first()
             assertTrue(all.any { it.first == SettingsStore.TITLE_PROMPT.name })
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -190,8 +191,8 @@ class SettingsOversizedFieldsTest {
             assertTrue(after.lorebooks.isEmpty())
             assertEquals("kept", after.titlePrompt)
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
 
         val reopenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -203,7 +204,7 @@ class SettingsOversizedFieldsTest {
             assertEquals("After", loaded.botName)
             assertEquals("kept", loaded.titlePrompt)
         } finally {
-            reopenScope.cancelAndJoin()
+            reopenScope.cancelAndAwait()
         }
     }
 
@@ -218,7 +219,7 @@ class SettingsOversizedFieldsTest {
             val big = Lorebook(name = "big", description = "y".repeat(200_000))
             seedStore.update { it.copy(lorebooks = listOf(big), titlePrompt = "kept", botName = "Saved") }
         } finally {
-            seedScope.cancelAndJoin()
+            seedScope.cancelAndAwait()
         }
 
         val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -233,7 +234,7 @@ class SettingsOversizedFieldsTest {
             assertEquals("Saved", raw[SettingsStore.BOT_NAME])
             assertEquals("kept", raw[SettingsStore.TITLE_PROMPT])
         } finally {
-            dataStoreScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
             storeScope.cancel()
         }
     }
@@ -253,8 +254,8 @@ class SettingsOversizedFieldsTest {
             assertArrayEquals(before, file.readBytes())
             assertFalse(recovery.exists())
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -302,8 +303,8 @@ class SettingsOversizedFieldsTest {
             }
             assertEquals("AfterRecovery", afterRecovery.botName)
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -319,7 +320,7 @@ class SettingsOversizedFieldsTest {
             }.exceptionOrNull()
             assertTrue("expected IOException, got $error", error is IOException)
         } finally {
-            scope.cancelAndJoin()
+            scope.cancelAndAwait()
         }
     }
 
@@ -330,7 +331,7 @@ class SettingsOversizedFieldsTest {
             val big = Lorebook(name = "big", description = "x".repeat(200_000))
             seedStore.update { it.copy(lorebooks = listOf(big), botName = botName) }
         } finally {
-            seedScope.cancelAndJoin()
+            seedScope.cancelAndAwait()
         }
     }
 
@@ -355,8 +356,8 @@ class SettingsOversizedFieldsTest {
             val orphanDirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
             assertTrue("failed reset must delete its new pre-reset backup: $orphanDirs", orphanDirs.isEmpty())
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -381,8 +382,8 @@ class SettingsOversizedFieldsTest {
             val orphanDirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
             assertTrue("cancelled reset must delete its new pre-reset backup: $orphanDirs", orphanDirs.isEmpty())
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -399,7 +400,7 @@ class SettingsOversizedFieldsTest {
         val corrupted = listOf(1000L, 2000L, 3000L, 4000L).map { backup("corrupted-", it) }
         val unrelated = File(root, "keep-me").apply { mkdirs() }
 
-        val keep = SettingsStore.MAX_SETTINGS_RECOVERY_BACKUPS
+        val keep = MAX_SETTINGS_RECOVERY_BACKUPS
         assertTrue("retention must keep 3-5 recent backups, got $keep", keep in 3..5)
         SettingsStore.pruneRecoveryBackups(root, maxPerPrefix = keep)
         preReset.forEachIndexed { index, dir ->
@@ -431,7 +432,7 @@ class SettingsOversizedFieldsTest {
             val dirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
             assertEquals(
                 "retention must keep only the newest backups",
-                SettingsStore.MAX_SETTINGS_RECOVERY_BACKUPS,
+                MAX_SETTINGS_RECOVERY_BACKUPS,
                 dirs.size,
             )
             val newest = dirs.maxByOrNull { dir ->
@@ -439,8 +440,8 @@ class SettingsOversizedFieldsTest {
             } ?: error("missing newest backup")
             assertArrayEquals(latestBytes!!, File(newest, file.name).readBytes())
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -468,8 +469,8 @@ class SettingsOversizedFieldsTest {
             }
             assertTrue(after.lorebooks.isEmpty())
         } finally {
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 
@@ -499,8 +500,8 @@ class SettingsOversizedFieldsTest {
         } finally {
             runCatching { AppStartupGate.markReady() }
             AppStartupGate.resetForTest()
-            dataStoreScope.cancelAndJoin()
-            storeScope.cancelAndJoin()
+            dataStoreScope.cancelAndAwait()
+            storeScope.cancelAndAwait()
         }
     }
 }

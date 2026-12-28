@@ -44,7 +44,7 @@ internal data class LegacyReportReplaceOps(
             Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }.isSuccess
     },
-    val createBackupFile: (File, File) -> File = { dir, name ->
+    val createBackupFile: (File, String) -> File = { dir, name ->
         File.createTempFile(".bak-${name}-", ".tmp", dir)
     },
     val delete: (File) -> Boolean = { it.delete() },

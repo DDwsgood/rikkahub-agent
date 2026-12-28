@@ -36,6 +36,23 @@ internal class DebugBridgeException(
     detail: String? = null,
 ) : Exception(detail ?: code)
 
+/** Injectable file operations for the non-NIO report replacement fallback (JVM-testable). */
+internal data class LegacyReportReplaceOps(
+    val rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+    val restore: (File, File) -> Boolean = { from, to ->
+        runCatching {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }.isSuccess
+    },
+    val createBackupFile: (File, File) -> File = { dir, name ->
+        File.createTempFile(".bak-${name}-", ".tmp", dir)
+    },
+    val delete: (File) -> Boolean = { it.delete() },
+    val log: (String) -> Unit = { message ->
+        runCatching { Log.w(DebugBridgeSupport.TAG, message) }
+    },
+)
+
 internal object DebugBridgeSupport {
     const val TAG = "DebugBridge"
     const val REPORT_DIR_NAME = "debug-bridge"
@@ -155,43 +172,61 @@ internal object DebugBridgeSupport {
     /**
      * Last-resort compatibility path when NIO moves are unavailable. Keeps a backup of any
      * existing target so a failed second rename never destroys the previous report; the backup
-     * is only left in place (and logged) if restoring it also fails.
+     * is only left in place (and logged) if restoring it also fails or deleting it after a
+     * successful replacement fails.
      */
-    private fun legacyReplaceWithBackup(temp: File, file: File, dir: File): Boolean {
-        if (temp.renameTo(file)) return true
-        if (!file.exists()) return temp.renameTo(file)
-        return try {
-            val backup = File.createTempFile(".bak-${file.name}-", ".tmp", dir)
-            if (!backup.delete()) {
-                Log.w(TAG, "Failed to prepare report backup file=${file.name}")
+    internal fun legacyReplaceWithBackup(
+        temp: File,
+        file: File,
+        dir: File,
+        ops: LegacyReportReplaceOps = LegacyReportReplaceOps(),
+    ): Boolean {
+        if (ops.rename(temp, file)) return true
+        if (!file.exists()) return ops.rename(temp, file)
+        var backup: File? = null
+        fun removeBackup(candidate: File, phase: String) {
+            val removed = runCatching { ops.delete(candidate) }.getOrDefault(false)
+            if (!removed && candidate.exists()) {
+                ops.log("Failed to remove report backup file=${file.name} backup=${candidate.name} phase=$phase")
+            }
+        }
+        try {
+            val candidate = ops.createBackupFile(dir, file.name)
+            backup = candidate
+            val prepared = runCatching { ops.delete(candidate) }.getOrDefault(false)
+            if (!prepared) {
+                ops.log("Failed to prepare report backup file=${file.name}")
                 return false
             }
-            if (!file.renameTo(backup)) {
-                Log.w(TAG, "Failed to back up existing report file=${file.name}")
+            if (!ops.rename(file, candidate)) {
+                ops.log("Failed to back up existing report file=${file.name}")
                 return false
             }
-            if (temp.renameTo(file)) {
-                backup.delete()
-                true
+            if (ops.rename(temp, file)) {
+                removeBackup(candidate, "success")
+                return true
+            }
+            val restored = runCatching { ops.restore(candidate, file) }.getOrDefault(false)
+            if (restored) {
+                removeBackup(candidate, "restore")
+                ops.log("Failed to replace report; restored previous file=${file.name}")
             } else {
-                val restored = runCatching {
-                    Files.move(
-                        backup.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                }.isSuccess
-                if (restored) {
-                    backup.delete()
-                    Log.w(TAG, "Failed to replace report; restored previous file=${file.name}")
-                } else {
-                    Log.w(TAG, "Failed to restore report backup file=${file.name} backup=${backup.name}")
-                }
-                false
+                ops.log("Failed to restore report backup file=${file.name} backup=${candidate.name}")
             }
+            return false
         } catch (t: Throwable) {
-            Log.w(TAG, "Report backup replacement failed action=${file.name} type=${t::class.java.simpleName}")
-            false
+            ops.log("Report backup replacement failed action=${file.name} type=${t::class.java.simpleName}")
+            val candidate = backup
+            if (candidate != null && candidate.exists() && !file.exists()) {
+                val restored = runCatching { ops.restore(candidate, file) }.getOrDefault(false)
+                if (restored) {
+                    removeBackup(candidate, "catch-restore")
+                    ops.log("Restored previous report after unexpected failure file=${file.name}")
+                } else {
+                    ops.log("Failed to restore report backup file=${file.name} backup=${candidate.name}")
+                }
+            }
+            return false
         }
     }
 

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.debug
 
 import android.content.Context
 import android.content.Intent
+import java.io.File
 import java.net.URI
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonElement
@@ -154,6 +155,11 @@ private data class WorkspaceBinding(
     val name: String?,
 )
 
+internal data class LoadedDebugConfig(
+    val file: File,
+    val root: JsonObject,
+)
+
 internal object DebugConfigImporter {
     private const val MAX_SECRET_LENGTH = 8192
     private const val MAX_URL_LENGTH = 2048
@@ -162,19 +168,28 @@ internal object DebugConfigImporter {
     private inline fun <reified T : Any> koinGet(): T? =
         runCatching { GlobalContext.get().get<T>() }.getOrNull()
 
-    suspend fun importConfig(context: Context, intent: Intent): JsonObject {
-        val startedAt = System.currentTimeMillis()
-        val requestId = intent.getStringExtra("requestId")
-        val deleteSource = intent.getBooleanExtra("deleteSource", true)
-        val cleanup = DebugSourceCleanup(deleteSource)
-
+    /**
+     * Resolves, tracks, reads and parses a config source. Resolution failures happen before
+     * tracking and never delete the source; after tracking, every failure (empty, oversized,
+     * read, JSON) runs the cleanup finalizer so deleteSource=true is honored fail-safe.
+     * Injectable [read]/[parse] keep the failure classification JVM-testable.
+     */
+    internal fun loadConfigSource(
+        context: Context,
+        rawPath: String?,
+        cleanup: DebugSourceCleanup,
+        read: (File, Int) -> ByteArray = { file, maxBytes ->
+            DebugBridgeSupport.readFileBounded(file, maxBytes)
+        },
+        parse: (String) -> JsonElement = { text -> JsonInstant.parseToJsonElement(text) },
+    ): LoadedDebugConfig {
+        // Track the allowed canonical file before any size/read/JSON/persistence checks so
+        // empty/oversized/read/parse failures still honor deleteSource=true cleanup.
+        val file = DebugBridgeSupport.resolveAllowedConfigFile(context, rawPath)
+        cleanup.track(file)
         try {
-            // Track the allowed canonical file before any size/read/JSON/persistence checks so
-            // empty/oversized/read/parse failures still honor deleteSource=true cleanup.
-            val file = DebugBridgeSupport.resolveAllowedConfigFile(context, intent.getStringExtra("path"))
-            cleanup.track(file)
             val bytes = try {
-                DebugBridgeSupport.readFileBounded(file, DebugBridgeSupport.MAX_CONFIG_BYTES.toInt())
+                read(file, DebugBridgeSupport.MAX_CONFIG_BYTES.toInt())
             } catch (e: DebugBridgeException) {
                 throw e
             } catch (_: Throwable) {
@@ -186,13 +201,28 @@ internal object DebugConfigImporter {
             }
             val text = String(bytes, Charsets.UTF_8)
             val rootElement = try {
-                JsonInstant.parseToJsonElement(text)
+                parse(text)
             } catch (_: Throwable) {
                 throw DebugBridgeException("invalid_config_json")
             }
             val root = rootElement as? JsonObject
                 ?: throw DebugBridgeException("invalid_config", "root must be a JSON object")
-            val plan = parsePlan(root)
+            return LoadedDebugConfig(file, root)
+        } finally {
+            cleanup.finalize()
+        }
+    }
+
+    suspend fun importConfig(context: Context, intent: Intent): JsonObject {
+        val startedAt = System.currentTimeMillis()
+        val requestId = intent.getStringExtra("requestId")
+        val deleteSource = intent.getBooleanExtra("deleteSource", true)
+        val cleanup = DebugSourceCleanup(deleteSource)
+
+        try {
+            val loaded = loadConfigSource(context, intent.getStringExtra("path"), cleanup)
+            val file = loaded.file
+            val plan = parsePlan(loaded.root)
             val workspaceBinding = resolveWorkspace(plan.assistant)
 
             val settingsStore = koinGet<SettingsStore>()

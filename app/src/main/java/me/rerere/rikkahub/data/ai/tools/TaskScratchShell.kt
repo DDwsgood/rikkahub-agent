@@ -12,6 +12,7 @@ import java.nio.file.SecureDirectoryStream
 import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -146,26 +147,37 @@ internal data class ScratchDirLayout(
         val repaired = mutableListOf<String>()
         for ((top, rels) in TOP_LEVEL_DIR_SPECS) {
             if (!isTopTreeValid(top, rels)) {
-                val topPath = baseDir.toPath().resolve(top)
-                val existed = Files.exists(topPath, LinkOption.NOFOLLOW_LINKS)
-                // Guest root may have chmodded the bind root (or nested dirs) to 000; make
-                // verified real directories writable via pinned FD traversal first, never symlinks.
-                makeTreeRemovableNoFollow(top)
-                val deleted = WorkspaceSafeFiles.deleteChildInRootNoFollow(
-                    root = baseDir,
-                    relPath = top,
-                    recursive = true,
-                )
-                if (existed && !deleted) {
-                    throw IllegalStateException("Scratch overlay repair failed for $top")
-                }
-                rebuildTopTree(top, rels)
+                repairTopTreeNoFollow(top, rels)
                 repaired += top
+            } else {
+                // Re-assert safe task-private permissions even when the tree type was valid. If
+                // mode restoration fails on a type-valid tree (e.g. chmod 000 on old JDK secure
+                // directory streams), rebuild the tree safely instead of silently continuing.
+                val modesApplied = runCatching { applyTopModes(rels) }.isSuccess
+                if (!modesApplied) {
+                    repairTopTreeNoFollow(top, rels)
+                    repaired += top
+                }
             }
-            // Re-assert safe task-private permissions even when the tree type was valid.
-            applyTopModes(rels)
         }
         return repaired
+    }
+
+    private fun repairTopTreeNoFollow(top: String, rels: List<String>) {
+        val topPath = baseDir.toPath().resolve(top)
+        val existed = Files.exists(topPath, LinkOption.NOFOLLOW_LINKS)
+        // Guest root may have chmodded the bind root (or nested dirs) to 000; make
+        // verified real directories writable via pinned FD traversal first, never symlinks.
+        makeTreeRemovableNoFollow(top)
+        val deleted = WorkspaceSafeFiles.deleteChildInRootNoFollow(
+            root = baseDir,
+            relPath = top,
+            recursive = true,
+        )
+        if (existed && !deleted) {
+            throw IllegalStateException("Scratch overlay repair failed for $top")
+        }
+        rebuildTopTree(top, rels)
     }
 
     /**
@@ -241,27 +253,45 @@ internal data class ScratchDirLayout(
         sds: SecureDirectoryStream<Path>,
         dirPath: Path,
         leafName: Path,
+        mode: String = "rwx------",
     ): Boolean {
+        val expected = runCatching { PosixFilePermissions.fromString(mode) }.getOrNull() ?: return false
         val before = runCatching {
             sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
                 .readAttributes()
         }.getOrNull() ?: return false
         if (before.isSymbolicLink || !before.isDirectory) return false
+        val beforeKey = before.fileKey()
+        val dirAbs = dirPath.toAbsolutePath()
+        val fallbackPath = dirAbs.resolve(leafName)
+        if (readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected) return true
 
-        val perms = PosixFilePermissions.fromString("rwx------")
         val secureUpdated = runCatching {
             sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
-                .setPermissions(perms)
+                .setPermissions(expected)
             true
         }.getOrDefault(false)
-        if (secureUpdated) return true
+        if (secureUpdated) {
+            val afterSecure = runCatching {
+                sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    .readAttributes()
+            }.getOrNull()
+            val secureKey = afterSecure?.fileKey()
+            if (afterSecure != null &&
+                !afterSecure.isSymbolicLink &&
+                afterSecure.isDirectory &&
+                (beforeKey == null || secureKey == null || secureKey == beforeKey) &&
+                readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected
+            ) {
+                return true
+            }
+        }
 
         val recheck = runCatching {
             sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
                 .readAttributes()
         }.getOrNull() ?: return false
         if (recheck.isSymbolicLink || !recheck.isDirectory) return false
-        val beforeKey = before.fileKey()
         val recheckKey = recheck.fileKey()
         if (beforeKey != null && recheckKey != null && beforeKey != recheckKey) return false
 
@@ -270,7 +300,7 @@ internal data class ScratchDirLayout(
         }.getOrNull()
         val parentPathKey = runCatching {
             Files.readAttributes(
-                dirPath,
+                dirAbs,
                 BasicFileAttributes::class.java,
                 LinkOption.NOFOLLOW_LINKS,
             ).fileKey()
@@ -280,7 +310,7 @@ internal data class ScratchDirLayout(
         }
 
         runCatching {
-            Files.setPosixFilePermissions(dirPath.resolve(leafName), perms)
+            Files.setPosixFilePermissions(fallbackPath, expected)
         }
         val after = runCatching {
             sds.getFileAttributeView(leafName, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
@@ -289,7 +319,22 @@ internal data class ScratchDirLayout(
         if (after.isSymbolicLink || !after.isDirectory) return false
         val afterKey = after.fileKey()
         if (beforeKey != null && afterKey != null && afterKey != beforeKey) return false
-        return true
+        return readPosixPermissionsNoFollow(sds, leafName, fallbackPath) == expected
+    }
+
+    private fun readPosixPermissionsNoFollow(
+        sds: SecureDirectoryStream<Path>,
+        leafName: Path,
+        fallbackPath: Path,
+    ): Set<PosixFilePermission>? {
+        runCatching {
+            sds.getFileAttributeView(leafName, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                .readAttributes()
+                .permissions()
+        }.getOrNull()?.let { return it }
+        return runCatching {
+            Files.getPosixFilePermissions(fallbackPath, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull()
     }
 
     private fun ensureBaseDirStrict() {
@@ -307,6 +352,11 @@ internal data class ScratchDirLayout(
             val attrs = runCatching { WorkspaceSafeFiles.statEntryNoFollow(baseDir, rel) }.getOrNull()
                 ?: return false
             if (attrs.isSymbolicLink || !attrs.isDirectory) return false
+            // Deny dirs are intentionally mode 000; all other overlay dirs must keep at least
+            // the owner access required by their expected mode so chmod 000 triggers rebuild.
+            if (rel != "deny" && !hasRequiredOwnerAccess(rel, DIR_MODES[rel] ?: DEFAULT_DIR_MODE)) {
+                return false
+            }
         }
         if (top == "dev") {
             for (name in SCRATCH_SAFE_DEVICE_NAMES) {
@@ -315,6 +365,36 @@ internal data class ScratchDirLayout(
                 }.getOrNull() ?: return false
                 if (attrs.isSymbolicLink || !attrs.isRegularFile) return false
             }
+        }
+        return true
+    }
+
+    private fun hasRequiredOwnerAccess(relPath: String, expectedMode: String): Boolean {
+        val segments = relPath.split('/')
+        if (segments.isEmpty()) return false
+        val parentSegments = segments.dropLast(1)
+        val leaf = segments.last()
+        val expected = runCatching { PosixFilePermissions.fromString(expectedMode) }.getOrNull()
+            ?: return false
+        val permissions = runCatching {
+            WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
+                val leafName = dirPath.fileSystem.getPath(leaf)
+                sds.getFileAttributeView(
+                    leafName,
+                    PosixFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes().permissions()
+            }
+        }.getOrNull() ?: return false
+        if (PosixFilePermission.OWNER_READ !in permissions ||
+            PosixFilePermission.OWNER_EXECUTE !in permissions
+        ) {
+            return false
+        }
+        if (PosixFilePermission.OWNER_WRITE in expected &&
+            PosixFilePermission.OWNER_WRITE !in permissions
+        ) {
+            return false
         }
         return true
     }
@@ -371,37 +451,49 @@ internal data class ScratchDirLayout(
 
     private fun applyTopModes(rels: List<String>) {
         for (rel in rels) {
-            val mode = DIR_MODES[rel] ?: "rwxr-xr-x"
-            runCatching { chmodDirNoFollow(rel, mode) }
+            val mode = DIR_MODES[rel] ?: DEFAULT_DIR_MODE
+            val applied = try {
+                setDirectoryModeNoFollow(rel, mode)
+            } catch (_: Throwable) {
+                false
+            }
+            check(applied) { "Failed to enforce scratch overlay directory mode for $rel" }
         }
     }
 
-    private fun chmodDirNoFollow(relPath: String, mode: String) {
+    private fun setDirectoryModeNoFollow(relPath: String, mode: String): Boolean {
         val segments = relPath.split('/')
+        if (segments.isEmpty()) return false
         val parentSegments = segments.dropLast(1)
         val leaf = segments.last()
-        WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
-            val view = sds.getFileAttributeView(
-                dirPath.fileSystem.getPath(leaf),
-                PosixFileAttributeView::class.java,
-                LinkOption.NOFOLLOW_LINKS,
-            )
-            view.setPermissions(PosixFilePermissions.fromString(mode))
+        return WorkspaceSafeFiles.withPinnedDir(baseDir, parentSegments, createMissing = false) { sds, dirPath ->
+            val parentPath = dirPath.toAbsolutePath()
+            val leafName = parentPath.fileSystem.getPath(leaf)
+            restoreDirectoryPermissionsNoFollow(sds, parentPath, leafName, mode)
         }
     }
 
     companion object {
+        private const val DEFAULT_DIR_MODE = "rwxr-xr-x"
+
         private val TOP_LEVEL_DIR_SPECS: List<Pair<String, List<String>>> = listOf(
             "proot-tmp" to listOf("proot-tmp"),
             "guest-tmp" to listOf("guest-tmp", "guest-tmp/.cache", "guest-tmp/.runtime"),
-            "etc-root" to listOf("etc-root", "etc-root/etc"),
+            "etc-root" to listOf(
+                "etc-root",
+                "etc-root/etc",
+                "etc-root/etc/ssl",
+                "etc-root/etc/ssl/certs",
+                "etc-root/etc/apk",
+                "etc-root/etc/apk/keys",
+            ),
             "opt" to listOf("opt"),
             "usr-local" to listOf("usr-local", "usr-local/bin"),
             "srv" to listOf("srv"),
             "mnt" to listOf("mnt"),
             "media" to listOf("media"),
             "apk-db" to listOf("apk-db"),
-            "home" to listOf("home"),
+            "home" to listOf("home", "home/.local", "home/.local/bin"),
             "users-home" to listOf("users-home"),
             "run" to listOf("run", "run/lock"),
             "shm" to listOf("shm"),
@@ -414,6 +506,7 @@ internal data class ScratchDirLayout(
                 "var/log",
                 "var/cache",
                 "var/lib",
+                "var/lib/dpkg",
                 "var/run",
             ),
             "deny" to listOf("deny"),
@@ -484,10 +577,21 @@ internal fun buildRestrictedScratchBindMounts(
     layout: ScratchDirLayout,
     linuxDir: File,
 ): List<WorkspaceBindMount> {
+    fun layoutRelativePath(source: File): String {
+        val base = layout.baseDir.toPath().toAbsolutePath().normalize()
+        val src = source.toPath().toAbsolutePath().normalize()
+        require(src != base && src.startsWith(base)) {
+            "Scratch bind source must live inside the task layout: $source"
+        }
+        return base.relativize(src).joinToString("/") { it.toString() }
+    }
+
     fun privateMount(source: File, target: String): WorkspaceBindMount =
         WorkspaceBindMount(
             source = source,
             target = target,
+            trustedAnchorRoot = layout.baseDir,
+            anchorRelativePath = layoutRelativePath(source),
             noDerefGuestTarget = true,
             required = true,
         )
@@ -509,6 +613,8 @@ internal fun buildRestrictedScratchBindMounts(
             add(WorkspaceBindMount(
                 source = File("/dev", name),
                 target = "/dev/$name",
+                trustedAnchorRoot = File("/dev"),
+                anchorRelativePath = name,
                 noDerefGuestTarget = true,
                 required = true,
                 sourceMustBeDirectory = false,
@@ -527,6 +633,8 @@ internal fun buildRestrictedScratchBindMounts(
                 add(WorkspaceBindMount(
                     source = source,
                     target = "/dev/$name",
+                    trustedAnchorRoot = File("/dev"),
+                    anchorRelativePath = name,
                     noDerefGuestTarget = true,
                     required = true,
                     sourceMustBeDirectory = false,
@@ -756,6 +864,7 @@ internal class TaskScratchShell(
             bindMounts = plan.bindMounts,
             timeoutMillis = timeoutMillis,
             shellCompatibilityMode = compatibilityMode,
+            allowedSourceRoot = layout.baseDir,
         )
         val warnings = overlayWarnings
         return listOf(UIMessagePart.Text(buildJsonObject {

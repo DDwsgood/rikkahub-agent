@@ -1148,6 +1148,7 @@ class WorkspaceRepository(
         bindMounts: List<WorkspaceBindMount>,
         timeoutMillis: Long = WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS,
         shellCompatibilityMode: Boolean = false,
+        allowedSourceRoot: File? = null,
     ): WorkspaceCommandResult {
         currentCoroutineContext().ensureActive()
         var tracked: WorkspaceManager.TrackedForegroundCommand? = null
@@ -1174,6 +1175,7 @@ class WorkspaceRepository(
                             bindMounts = bindMounts,
                             timeoutMillis = timeoutMillis,
                             shellCompatibilityMode = shellCompatibilityMode,
+                            allowedSourceRoot = allowedSourceRoot,
                         )
                     }
                 }

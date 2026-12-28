@@ -1,10 +1,18 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
+import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.UUID
 import me.rerere.workspace.RootfsPatchOptions
 import me.rerere.workspace.RootfsPatcher
 import me.rerere.workspace.WorkspaceSafeFiles
@@ -30,6 +38,7 @@ private const val SCRATCH_APK_KEYS_MAX_FILES: Int = 64
 private const val SCRATCH_APK_KEYS_MAX_TOTAL_BYTES: Long = 1024L * 1024
 private val SCRATCH_APK_PUBLIC_KEY_NAME = Regex("[A-Za-z0-9._@+-]+\\.pub")
 private val SCRATCH_APK_ARCH = Regex("[A-Za-z0-9_-]{1,32}")
+private val SCRATCH_ALPINE_VERSION = Regex("[0-9]+\\.[0-9]+")
 
 private data class SafeEtcCopySpec(val relPath: String, val maxBytes: Long)
 
@@ -118,20 +127,33 @@ internal fun prepareScratchStaticOverlay(
             fileMode = SCRATCH_ETC_FILE_MODE,
         )
     }
-    val certBundle = File(layout.etcDir, "ssl/certs/ca-certificates.crt")
-    val certPem = File(layout.etcDir, "ssl/cert.pem")
-    if (Files.isRegularFile(certBundle.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-        !Files.exists(certPem.toPath(), LinkOption.NOFOLLOW_LINKS)
-    ) {
-        createScratchSymlink(certPem, "certs/ca-certificates.crt", warnings, "etc/ssl/cert.pem")
+    val certBundlePresent = runCatching {
+        WorkspaceSafeFiles.statRegularFileNoFollow(
+            layout.etcRootDir,
+            "etc/ssl/certs/ca-certificates.crt",
+            "etc/ssl/certs/ca-certificates.crt",
+        ).isRegularFile
+    }.getOrDefault(false)
+    if (certBundlePresent) {
+        createScratchSymlink(
+            root = layout.etcRootDir,
+            relPath = "etc/ssl/cert.pem",
+            target = "certs/ca-certificates.crt",
+            warnings = warnings,
+            label = "etc/ssl/cert.pem",
+        )
     }
     // Synthesize official Alpine repositories from the release version instead of copying
     // user-controlled /etc/apk/repositories (which may contain private mirror credentials).
-    val alpineVersion = runCatching {
-        File(layout.etcDir, "alpine-release").takeIf { it.isFile }?.readText()?.trim()
-            ?.split('.')?.take(2)?.joinToString(".")
-            ?.takeIf { it.isNotBlank() }
-    }.getOrNull()
+    val alpineRelease = readScratchSmallFileNoFollow(layout.etcRootDir, "etc/alpine-release", 64L * 1024)
+    val alpineVersion = alpineRelease?.trim()
+        ?.split('.')
+        ?.takeIf { it.size >= 2 }
+        ?.let { "${it[0]}.${it[1]}" }
+        ?.takeIf { SCRATCH_ALPINE_VERSION.matches(it) }
+    if (alpineRelease != null && alpineVersion == null) {
+        warnings += "etc/alpine-release version is invalid; skipped /etc/apk/repositories generation"
+    }
     if (alpineVersion != null) {
         writeScratchEtcText(
             layout,
@@ -144,11 +166,22 @@ internal fun prepareScratchStaticOverlay(
         }
     }
     // Provide /etc/os-release when the workspace rootfs has the standard /usr/lib/os-release.
-    val osRelease = File(layout.etcDir, "os-release")
-    if (!Files.exists(osRelease.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-        isExecutableOrReadableRegularFile(sourceRootfs, "usr/lib/os-release")
-    ) {
-        createScratchSymlink(osRelease, "/usr/lib/os-release", warnings, "etc/os-release")
+    if (isExecutableOrReadableRegularFile(sourceRootfs, "usr/lib/os-release")) {
+        val existingOsRelease = runCatching {
+            entryAttrsNoFollow(layout.etcRootDir, "etc/os-release")
+        }.getOrNull()
+        val regularCopiedOsRelease = existingOsRelease != null &&
+            !existingOsRelease.isSymbolicLink &&
+            existingOsRelease.isRegularFile
+        if (!regularCopiedOsRelease) {
+            createScratchSymlink(
+                root = layout.etcRootDir,
+                relPath = "etc/os-release",
+                target = "/usr/lib/os-release",
+                warnings = warnings,
+                label = "etc/os-release",
+            )
+        }
     }
     // Alpine apk verifies repository signatures with public keys in /etc/apk/keys (apk-tools 3
     // trusts only /etc/apk/keys; newer key packages also install under /usr/share/apk/keys).
@@ -225,8 +258,13 @@ internal fun prepareScratchToolchainOverlay(
                 label = "uv (/root/.local/bin/uv)",
             )
             if (homeUv == CopyOutcome.COPIED) {
-                val link = File(File(layout.usrLocalDir, "bin"), "uv")
-                val linked = createScratchSymlink(link, "/root/.local/bin/uv", warnings, "usr/local/bin/uv")
+                val linked = createScratchSymlink(
+                    root = layout.usrLocalDir,
+                    relPath = "bin/uv",
+                    target = "/root/.local/bin/uv",
+                    warnings = warnings,
+                    label = "usr/local/bin/uv",
+                )
                 if (!linked) {
                     // Avoid a missing/dangling uv symlink: place the executable directly in PATH.
                     copyExecutableFileNoFollow(
@@ -252,7 +290,8 @@ internal fun prepareScratchToolchainOverlay(
             .firstOrNull { isExecutableRegularFile(sourceRootfs, it) }
         if (fdfind != null) {
             createScratchSymlink(
-                link = File(File(layout.usrLocalDir, "bin"), "fd"),
+                root = layout.usrLocalDir,
+                relPath = "bin/fd",
                 target = "/$fdfind",
                 warnings = warnings,
                 label = "usr/local/bin/fd",
@@ -322,7 +361,7 @@ private fun readScratchSmallFileNoFollow(root: File, relPath: String, maxBytes: 
         val attrs = WorkspaceSafeFiles.statRegularFileNoFollow(root, relPath, relPath)
         if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > maxBytes) return null
         WorkspaceSafeFiles.openInputStreamNoFollow(root, relPath, relPath).use { input ->
-            val out = java.io.ByteArrayOutputStream()
+            val out = ByteArrayOutputStream()
             val buffer = ByteArray(1024)
             var total = 0L
             while (true) {
@@ -340,16 +379,14 @@ private fun readScratchSmallFileNoFollow(root: File, relPath: String, maxBytes: 
 }
 
 private fun writeScratchOverlayMarker(rootDir: File, marker: String, displayPath: String) {
-    val written = WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+    WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
         root = rootDir,
         relPath = SCRATCH_OVERLAY_MARKER_FILE,
         bytes = (marker + "\n").toByteArray(Charsets.UTF_8),
         overwrite = true,
         displayPath = displayPath,
+        permissions = PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE),
     )
-    runCatching {
-        Files.setPosixFilePermissions(written.file.toPath(), PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE))
-    }
 }
 
 private fun readSafeAlpineArch(sourceRootfs: File): String? = runCatching {
@@ -357,9 +394,18 @@ private fun readSafeAlpineArch(sourceRootfs: File): String? = runCatching {
     if (!attrs.isRegularFile || attrs.size() <= 0L || attrs.size() > 64L) return@runCatching null
     val content = WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, "etc/apk/arch", "etc/apk/arch")
         .use { input ->
+            val out = ByteArrayOutputStream()
             val buf = ByteArray(64)
-            val n = input.read(buf).coerceAtLeast(0)
-            String(buf, 0, n, Charsets.UTF_8).trim()
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > 64) return@runCatching null
+                out.write(buf, 0, n)
+            }
+            if (total <= 0) return@runCatching null
+            String(out.toByteArray(), Charsets.UTF_8).trim()
         }
     content.takeIf { SCRATCH_APK_ARCH.matches(it) }
 }.getOrNull()
@@ -423,16 +469,14 @@ private fun copySafeAlpinePublicKeys(
 }
 
 private fun writeScratchEtcText(layout: ScratchDirLayout, relPath: String, content: String) {
-    val written = WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
+    WorkspaceSafeFiles.writeBytesNoFollowWithMeta(
         root = layout.etcRootDir,
         relPath = "etc/$relPath",
         bytes = content.toByteArray(Charsets.UTF_8),
         overwrite = true,
         displayPath = "/etc/$relPath",
+        permissions = PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE),
     )
-    runCatching {
-        Files.setPosixFilePermissions(written.file.toPath(), PosixFilePermissions.fromString(SCRATCH_ETC_FILE_MODE))
-    }
 }
 
 private fun copySafeRegularFileIfPresent(
@@ -454,17 +498,15 @@ private fun copySafeRegularFileIfPresent(
         return false
     }
     return runCatching {
-        if (Files.exists(File(destRoot, destRel).toPath(), LinkOption.NOFOLLOW_LINKS)) return@runCatching false
+        if (entryExistsNoFollow(destRoot, destRel)) return@runCatching false
         WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, sourceRel, sourceRel).use { input ->
-            val written = WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+            WorkspaceSafeFiles.importStreamNoFollowWithMeta(
                 root = destRoot,
                 relPath = destRel,
                 inputStream = input,
                 maxBytes = maxBytes,
+                permissions = PosixFilePermissions.fromString(fileMode),
             )
-            runCatching {
-                Files.setPosixFilePermissions(written.file.toPath(), PosixFilePermissions.fromString(fileMode))
-            }
             true
         }
     }.getOrElse { error ->
@@ -495,22 +537,17 @@ private fun copyExecutableFileNoFollow(
         return CopyOutcome.FAILED
     }
     return runCatching {
-        if (Files.exists(File(destRoot, destRel).toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        if (entryExistsNoFollow(destRoot, destRel)) {
             return@runCatching CopyOutcome.FAILED
         }
         WorkspaceSafeFiles.openInputStreamNoFollow(sourceRootfs, sourceRel, sourceRel).use { input ->
-            val written = WorkspaceSafeFiles.importStreamNoFollowWithMeta(
+            WorkspaceSafeFiles.importStreamNoFollowWithMeta(
                 root = destRoot,
                 relPath = destRel,
                 inputStream = input,
                 maxBytes = maxBytes,
+                permissions = PosixFilePermissions.fromString(SCRATCH_EXECUTABLE_MODE),
             )
-            runCatching {
-                Files.setPosixFilePermissions(
-                    written.file.toPath(),
-                    PosixFilePermissions.fromString(SCRATCH_EXECUTABLE_MODE),
-                )
-            }
             CopyOutcome.COPIED
         }
     }.getOrElse { error ->
@@ -573,19 +610,187 @@ private fun copyTreeRegularFilesNoFollow(
     }
 }
 
+private fun entryAttrsNoFollow(root: File, relPath: String): BasicFileAttributes? {
+    val segments = WorkspaceSafeFiles.parseRelativeSegments(relPath)
+    if (segments.isEmpty()) return null
+    val parentSegments = segments.dropLast(1)
+    val leaf = segments.last()
+    return try {
+        WorkspaceSafeFiles.withPinnedDir(root, parentSegments, createMissing = false) { sds, dirPath ->
+            val leafSeg = dirPath.fileSystem.getPath(leaf)
+            try {
+                sds.getFileAttributeView(leafSeg, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    .readAttributes()
+            } catch (_: NoSuchFileException) {
+                null
+            }
+        }
+    } catch (_: NoSuchFileException) {
+        null
+    }
+}
+
+private fun entryExistsNoFollow(root: File, relPath: String): Boolean =
+    entryAttrsNoFollow(root, relPath) != null
+
+private fun verifyPinnedDirPath(sds: SecureDirectoryStream<Path>, dirPath: Path, label: String) {
+    val streamAttrs = runCatching {
+        sds.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes()
+    }.getOrNull()
+    val pathAttrs = runCatching {
+        Files.readAttributes(dirPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    }.getOrNull()
+    if (streamAttrs == null || pathAttrs == null || pathAttrs.isSymbolicLink || !pathAttrs.isDirectory) {
+        throw IllegalStateException("$label path is no longer a real directory")
+    }
+    val streamKey = streamAttrs.fileKey()
+    val pathKey = pathAttrs.fileKey()
+    if (streamKey != null && pathKey != null && streamKey != pathKey) {
+        throw IllegalStateException("$label directory identity changed")
+    }
+}
+
+private fun readExistingSymlinkTargetNoFollow(
+    parentSds: SecureDirectoryStream<Path>,
+    parentPath: Path,
+    leafSeg: Path,
+    expectedFileKey: Any?,
+): Path {
+    val parentAbs = parentPath.toAbsolutePath()
+    verifyPinnedDirPath(parentSds, parentAbs, "symlink parent")
+    val before = parentSds.getFileAttributeView(
+        leafSeg,
+        BasicFileAttributeView::class.java,
+        LinkOption.NOFOLLOW_LINKS,
+    ).readAttributes()
+    if (!before.isSymbolicLink) throw IllegalStateException("Existing entry is not a symbolic link")
+    val beforeKey = before.fileKey()
+    if (expectedFileKey != null && beforeKey != null && beforeKey != expectedFileKey) {
+        throw IllegalStateException("Existing entry identity changed")
+    }
+    val target = Files.readSymbolicLink(parentAbs.resolve(leafSeg))
+    val after = parentSds.getFileAttributeView(
+        leafSeg,
+        BasicFileAttributeView::class.java,
+        LinkOption.NOFOLLOW_LINKS,
+    ).readAttributes()
+    if (!after.isSymbolicLink) throw IllegalStateException("Existing entry changed during validation")
+    val afterKey = after.fileKey()
+    if (beforeKey != null && afterKey != null && beforeKey != afterKey) {
+        throw IllegalStateException("Existing entry identity changed during validation")
+    }
+    return target
+}
+
 private fun createScratchSymlink(
-    link: File,
+    root: File,
+    relPath: String,
     target: String,
     warnings: MutableList<String>,
     label: String,
 ): Boolean {
-    if (Files.exists(link.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
-    return runCatching {
-        link.parentFile?.mkdirs()
-        val parent = link.parentFile ?: error("Symlink has no parent: $label")
-        Files.createSymbolicLink(link.toPath(), parent.toPath().fileSystem.getPath(target))
-        true
-    }.getOrElse { error ->
+    val segments = try {
+        WorkspaceSafeFiles.parseRelativeSegments(relPath)
+    } catch (error: Throwable) {
+        warnings += "$label symlink failed: ${error.message}"
+        return false
+    }
+    if (segments.isEmpty()) {
+        warnings += "$label symlink failed: empty link path"
+        return false
+    }
+    val parentSegments = segments.dropLast(1)
+    val leaf = segments.last()
+    return try {
+        WorkspaceSafeFiles.withPinnedDirAndRoot(root, parentSegments, createMissing = true) { rootSds, rootPath, parentSds, parentPath, _ ->
+            val fs = parentPath.fileSystem
+            val leafSeg = fs.getPath(leaf)
+            val targetSeg = fs.getPath(target)
+            val existing = runCatching {
+                parentSds.getFileAttributeView(
+                    leafSeg,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+            }.getOrNull()
+            if (existing != null) {
+                if (!existing.isSymbolicLink) {
+                    throw IllegalStateException("Existing entry is not a symbolic link")
+                }
+                val existingTarget = readExistingSymlinkTargetNoFollow(
+                    parentSds = parentSds,
+                    parentPath = parentPath,
+                    leafSeg = leafSeg,
+                    expectedFileKey = existing.fileKey(),
+                )
+                if (existingTarget != targetSeg) {
+                    throw IllegalStateException(
+                        "Existing symlink target mismatch: $existingTarget (expected $targetSeg)",
+                    )
+                }
+                return@withPinnedDirAndRoot true
+            }
+
+            val rootAbs = rootPath.toAbsolutePath()
+            verifyPinnedDirPath(rootSds, rootAbs, "symlink staging root")
+            var stageSeg: Path? = null
+            var stageAbs: Path? = null
+            while (stageSeg == null) {
+                val candidate = ".rk_symlink_${UUID.randomUUID()}"
+                val candidateSeg = fs.getPath(candidate)
+                val candidateAbs = rootAbs.resolve(candidate)
+                val exists = runCatching {
+                    rootSds.getFileAttributeView(
+                        candidateSeg,
+                        BasicFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ).readAttributes()
+                }.isSuccess
+                if (!exists && !Files.exists(candidateAbs, LinkOption.NOFOLLOW_LINKS)) {
+                    stageSeg = candidateSeg
+                    stageAbs = candidateAbs
+                }
+            }
+            var moved = false
+            try {
+                Files.createSymbolicLink(stageAbs!!, targetSeg)
+                val stagedAttrs = rootSds.getFileAttributeView(
+                    stageSeg!!,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+                if (!stagedAttrs.isSymbolicLink) {
+                    throw IllegalStateException("Staged symlink verification failed")
+                }
+                verifyPinnedDirPath(parentSds, parentPath.toAbsolutePath(), "symlink parent")
+                val recheck = runCatching {
+                    parentSds.getFileAttributeView(
+                        leafSeg,
+                        BasicFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ).readAttributes()
+                }.getOrNull()
+                if (recheck != null) {
+                    throw IllegalStateException("Target entry appeared during symlink creation")
+                }
+                rootSds.move(stageSeg!!, parentSds, leafSeg)
+                moved = true
+                val placed = parentSds.getFileAttributeView(
+                    leafSeg,
+                    BasicFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).readAttributes()
+                if (!placed.isSymbolicLink) {
+                    throw IllegalStateException("Placed symlink verification failed")
+                }
+                true
+            } finally {
+                if (!moved) {
+                    runCatching { rootSds.deleteFile(stageSeg!!) }
+                }
+            }
+        }
+    } catch (error: Throwable) {
         warnings += "$label symlink failed: ${error.message}"
         false
     }
@@ -607,10 +812,24 @@ private fun isExecutableOrReadableRegularFile(root: File, rel: String): Boolean 
 }
 
 private fun hasExecutablePermission(root: File, rel: String): Boolean = runCatching {
-    val permissions = Files.getPosixFilePermissions(
-        File(root, rel).toPath(),
-        LinkOption.NOFOLLOW_LINKS,
-    )
+    val segments = WorkspaceSafeFiles.parseRelativeSegments(rel)
+    if (segments.isEmpty()) return@runCatching false
+    val dirSegments = segments.dropLast(1)
+    val leaf = segments.last()
+    val permissions = WorkspaceSafeFiles.withPinnedDir(root, dirSegments, createMissing = false) { sds, dirPath ->
+        val leafSeg = dirPath.fileSystem.getPath(leaf)
+        val attrs = sds.getFileAttributeView(
+            leafSeg,
+            BasicFileAttributeView::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        ).readAttributes()
+        require(!attrs.isSymbolicLink && attrs.isRegularFile) { "Not a regular file: $rel" }
+        sds.getFileAttributeView(
+            leafSeg,
+            PosixFileAttributeView::class.java,
+            LinkOption.NOFOLLOW_LINKS,
+        ).readAttributes().permissions()
+    }
     permissions.any {
         it == PosixFilePermission.OWNER_EXECUTE ||
             it == PosixFilePermission.GROUP_EXECUTE ||

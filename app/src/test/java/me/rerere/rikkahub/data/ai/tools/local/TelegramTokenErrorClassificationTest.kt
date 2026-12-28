@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai.tools.local
 
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkahub.data.telegram.TelegramApiException
+import me.rerere.rikkahub.data.telegram.TelegramTokenFormatException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -63,6 +64,55 @@ class TelegramTokenErrorClassificationTest {
         assertTrue(
             "detail carries the api error code",
             env["detail"]?.jsonPrimitive?.content?.contains("429") == true
+        )
+    }
+
+    @Test
+    fun `telegram 404 maps to token_invalid`() {
+        val env = classifyTokenVerifyError(TelegramApiException(404, "Not Found"))
+        assertEquals("token_invalid", env["error"]?.jsonPrimitive?.content)
+        assertTrue(
+            "detail mentions 404",
+            env["detail"]?.jsonPrimitive?.content?.contains("404") == true
+        )
+        assertTrue(
+            "recovery tells the model not to retry",
+            env["recovery"]?.jsonPrimitive?.content?.contains("do NOT retry", ignoreCase = true) == true
+        )
+    }
+
+    @Test
+    fun `malformed token exception maps to token_invalid without leaking token`() {
+        val env = classifyTokenVerifyError(TelegramTokenFormatException())
+        assertEquals("token_invalid", env["error"]?.jsonPrimitive?.content)
+        assertTrue(
+            "detail mentions format",
+            env["detail"]?.jsonPrimitive?.content?.contains("format", ignoreCase = true) == true
+        )
+        assertTrue(
+            "recovery tells the model not to retry",
+            env["recovery"]?.jsonPrimitive?.content?.contains("do NOT retry", ignoreCase = true) == true
+        )
+    }
+
+    @Test
+    fun `okhttp malformed url exception maps to token_invalid and is scrubbed`() {
+        val token = "1234567890:SUPERSECRETTOKEN_abcdef"
+        val env = classifyTokenVerifyError(
+            IllegalArgumentException("unexpected url: https://api.telegram.org/bot$token/getMe")
+        )
+        assertEquals("token_invalid", env["error"]?.jsonPrimitive?.content)
+        assertTrue(env.toString().contains("token_invalid"))
+        assertTrue(!env.toString().contains(token))
+    }
+
+    @Test
+    fun `telegram 5xx maps to network_error`() {
+        val env = classifyTokenVerifyError(TelegramApiException(502, "Bad Gateway"))
+        assertEquals("network_error", env["error"]?.jsonPrimitive?.content)
+        assertTrue(
+            "detail carries the api error code",
+            env["detail"]?.jsonPrimitive?.content?.contains("502") == true
         )
     }
 

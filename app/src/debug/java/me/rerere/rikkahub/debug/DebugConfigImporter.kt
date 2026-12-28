@@ -357,7 +357,7 @@ internal object DebugConfigImporter {
                     ok = false,
                 ) {
                     put("error", errorCode)
-                    if (!errorDetail.isNullOrBlank()) put("detail", errorDetail)
+                    errorDetail?.takeIf { it.isNotBlank() }?.let { put("detail", it) }
                     put("partialApplied", partialApplied)
                     putJsonArray("appliedFields") { appliedSnapshot.forEach { add(it) } }
                     putJsonArray("rolledBackFields") { rolledBackSnapshot.forEach { add(it) } }
@@ -449,10 +449,11 @@ internal object DebugConfigImporter {
                 putJsonArray("warnings") { warnings.forEach { add(it) } }
             }
         } finally {
-            if (deleteSource && !sourceDeleteAttempted && sourceFile != null) {
+            val pendingSource = sourceFile
+            if (deleteSource && !sourceDeleteAttempted && pendingSource != null) {
                 sourceDeleteAttempted = true
-                val deleted = runCatching { sourceFile?.delete() }.getOrDefault(false)
-                if (deleted) {
+                val deleted = runCatching { pendingSource.delete() }.getOrDefault(false)
+                if (deleted || !pendingSource.exists()) {
                     sourceDeleted = true
                     sourceFile = null
                 }
@@ -1137,21 +1138,18 @@ internal object DebugConfigImporter {
                 .firstOrNull()
                 ?: next.providers.asSequence().flatMap { it.models.asSequence() }.firstOrNull()
             val fallbackId = preferredModel?.id
-            fun repairTier(currentId: Uuid?, field: String, allowNull: Boolean): Uuid? {
-                if (currentId != null && currentId in validIds) return currentId
-                if (currentId == null && allowNull) return null
-                if (fallbackId == null) {
-                    throw DebugBridgeException(
-                        "invalid_config",
-                        "no models configured; cannot repair dangling defaults.$field",
-                    )
-                }
+            fun repairRequired(currentId: Uuid, field: String): Uuid {
+                if (currentId in validIds) return currentId
+                val fallback = fallbackId ?: throw DebugBridgeException(
+                    "invalid_config",
+                    "no models configured; cannot repair dangling defaults.$field",
+                )
                 warnings += "defaults.${field}_repaired"
-                return fallbackId
+                return fallback
             }
-            val repairedChat = repairTier(next.chatModelId, "chatModel", allowNull = false)!!
-            val repairedFast = repairTier(next.fastModelId, "fastModel", allowNull = false)!!
-            val repairedDeep = repairTier(next.deepModelId, "deepModel", allowNull = true)
+            val repairedChat = repairRequired(next.chatModelId, "chatModel")
+            val repairedFast = repairRequired(next.fastModelId, "fastModel")
+            val repairedDeep = next.deepModelId?.let { repairRequired(it, "deepModel") }
             var repaired = next.copy(
                 chatModelId = repairedChat,
                 fastModelId = repairedFast,

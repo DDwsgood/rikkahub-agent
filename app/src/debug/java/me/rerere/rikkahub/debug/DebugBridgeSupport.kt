@@ -145,18 +145,17 @@ internal object DebugBridgeSupport {
             temp.writeText(text, Charsets.UTF_8)
             if (temp.renameTo(file)) {
                 true
+            } else if (file.delete()) {
+                temp.renameTo(file)
             } else {
-                if (file.delete()) {
-                    temp.renameTo(file)
-                } else {
-                    false
-                }
+                false
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Report temp write failed action=${file.name} type=${t::class.java.simpleName}")
             false
         } finally {
-            if (tmp != null && tmp.exists()) tmp.delete()
+            val temp = tmp
+            if (temp != null && temp.exists()) temp.delete()
         }
     }
 

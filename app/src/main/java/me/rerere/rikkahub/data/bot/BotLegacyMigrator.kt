@@ -27,11 +27,22 @@ private const val MIGRATOR_TAG = "BotLegacyMigrator"
  *
  * Safe to call on every app startup:
  * - Once [Settings.botModeMigrated] is `true`, still guarantees the pinned
- *   [MAIN_BOT_CONVERSATION_ID] conversation and `task_sessions` row exist, then returns immediately.
+ *   [MAIN_BOT_CONVERSATION_ID] conversation and `task_sessions` row exist, normalizes restored
+ *   legacy pointers/template bindings, and runs any pending versioned repair (old migrated
+ *   installs / restored backups with [Settings.botMigrationVersion] below
+ *   [CURRENT_MIGRATION_VERSION]), then returns.
  * - Otherwise converts legacy non-default assistants to [TaskTemplate] ([SubAgentProfile]) entries,
  *   infers global [Settings.enabledCapabilityPacks], unifies per-assistant memories into
  *   [MemoryRepository.GLOBAL_MEMORY_ID], ensures the Main Bot conversation and default assistant
- *   memory flags are configured, and marks `botModeMigrated = true` atomically.
+ *   memory flags are configured, merges legacy assistant MCP server bindings into the pinned
+ *   default assistant row (deduped; existing default bindings preserved), and marks
+ *   `botModeMigrated = true` with the current migration version atomically.
+ *
+ * MCP migration note: in Bot mode every Task/scratchpad conversation resolves to the pinned
+ * DEFAULT_ASSISTANT_ID row and filters available MCP tools through that row's `mcpServers`.
+ * Legacy non-default assistants' bindings are therefore unioned into that row so existing MCP
+ * tools remain available to workers once PRIVACY_EXTERNAL is enabled. Main Bot itself still
+ * never mounts MCP tools by runtime policy; PRIVACY_EXTERNAL is never auto-granted here.
  */
 class BotLegacyMigrator internal constructor(
     private val readSettings: suspend () -> Settings,
@@ -67,29 +78,18 @@ class BotLegacyMigrator internal constructor(
         val loaded = readSettings()
         if (loaded.botModeMigrated) {
             // Restored/imported settings can pair botModeMigrated=true with a stale legacy
-            // assistant pointer or legacy template bindings. Pin both back to the single Main Bot
-            // invariant so Web/UI/task runtime readers all agree, while preserving every other
-            // user-authored template field.
+            // assistant pointer, legacy template bindings, or a missing default row; older
+            // installs/backups also lack the versioned MCP-binding repair. Normalize and repair
+            // them once, preserving every other user-authored field.
+            val needsNormalization = loaded.assistantId != DEFAULT_ASSISTANT_ID ||
+                loaded.subAgents.any { it.assistantId != null } ||
+                loaded.assistants.none { it.id == DEFAULT_ASSISTANT_ID }
+            val needsVersionRepair = loaded.botMigrationVersion < CURRENT_MIGRATION_VERSION
             var bootstrapSettings = loaded
-            if (loaded.assistantId != DEFAULT_ASSISTANT_ID ||
-                loaded.subAgents.any { it.assistantId != null }
-            ) {
+            if (needsNormalization || needsVersionRepair) {
                 updateSettings { current ->
                     val normalized = if (current.botModeMigrated) {
-                        current.copy(
-                            assistantId = if (current.assistantId != DEFAULT_ASSISTANT_ID) {
-                                DEFAULT_ASSISTANT_ID
-                            } else {
-                                current.assistantId
-                            },
-                            subAgents = if (current.subAgents.any { it.assistantId != null }) {
-                                current.subAgents.map { template ->
-                                    if (template.assistantId != null) template.copy(assistantId = null) else template
-                                }
-                            } else {
-                                current.subAgents
-                            },
-                        )
+                        normalizeAndRepairBotModeSettings(current)
                     } else {
                         current
                     }
@@ -116,7 +116,11 @@ class BotLegacyMigrator internal constructor(
         // Steps 1, 2, 4 (assistant settings), 5: atomic SettingsStore transaction.
         var finalSettings = loaded
         updateSettings { current ->
-            val migrated = if (current.botModeMigrated) current else buildMigratedSettings(current)
+            val migrated = if (current.botModeMigrated) {
+                normalizeAndRepairBotModeSettings(current)
+            } else {
+                buildMigratedSettings(current)
+            }
             finalSettings = migrated
             migrated
         }
@@ -126,7 +130,8 @@ class BotLegacyMigrator internal constructor(
         logSafe {
             Log.i(
                 MIGRATOR_TAG,
-                "Bot legacy migration complete: templates=${finalSettings.subAgents.size}, " +
+                "Bot legacy migration complete: version=${finalSettings.botMigrationVersion}, " +
+                    "templates=${finalSettings.subAgents.size}, " +
                     "packs=${finalSettings.enabledCapabilityPacks.map { it.wire }}, unifiedMemories=$unifiedCount",
             )
         }
@@ -239,6 +244,13 @@ class BotLegacyMigrator internal constructor(
     }
 
     companion object {
+        /**
+         * Version history:
+         *  1 (implicit, `botModeMigrated = true`): legacy multi-assistant -> single Main Bot.
+         *  2: merge legacy non-default assistant MCP bindings into the pinned default row.
+         */
+        internal const val CURRENT_MIGRATION_VERSION = 2
+
         private const val DEFAULT_BOT_NAME = "Rikka Bot"
 
         private suspend fun ensureConversationRow(
@@ -347,10 +359,11 @@ class BotLegacyMigrator internal constructor(
 
             // Other inferred packs reflect legacy per-assistant tool settings; high-risk packs
             // (screen_auto/privacy_external) are still never auto-granted (see
-            // migrateLegacyLocalTools()).
+            // migrateLegacyLocalTools()). MCP server IDs are preserved on the pinned default
+            // row below, but enabling PRIVACY_EXTERNAL stays an explicit user decision.
             val mergedGlobalPacks = existingGlobalPacks + inferredGlobalPacks
 
-            val updatedAssistants = ensureDefaultAssistantConfigured(settings.assistants)
+            val updatedAssistants = mergeLegacyMcpBindingsIntoDefault(settings.assistants)
 
             return settings.copy(
                 assistantId = DEFAULT_ASSISTANT_ID,
@@ -358,6 +371,68 @@ class BotLegacyMigrator internal constructor(
                 subAgents = existingTemplates + convertedTemplates,
                 enabledCapabilityPacks = mergedGlobalPacks,
                 botModeMigrated = true,
+                botMigrationVersion = CURRENT_MIGRATION_VERSION,
+            )
+        }
+
+        /**
+         * Merges every legacy non-default assistant's MCP server bindings into the pinned
+         * default assistant row, deduplicating server IDs. Conflict policy: the default row's
+         * existing bindings and every other field are preserved (union, never overwrite); the
+         * legacy rows themselves are left untouched. Callers must run this only for an
+         * unversioned/older Bot migration so an explicit later user edit is not re-merged.
+         */
+        internal fun mergeLegacyMcpBindingsIntoDefault(assistants: List<Assistant>): List<Assistant> {
+            val withDefault = ensureDefaultAssistantConfigured(assistants)
+            val legacyBindings = assistants
+                .asSequence()
+                .filter { it.id != DEFAULT_ASSISTANT_ID }
+                .flatMap { it.mcpServers.asSequence() }
+                .toSet()
+            if (legacyBindings.isEmpty()) return withDefault
+            return withDefault.map { assistant ->
+                if (assistant.id != DEFAULT_ASSISTANT_ID) {
+                    assistant
+                } else {
+                    val merged = assistant.mcpServers + legacyBindings
+                    if (merged == assistant.mcpServers) assistant else assistant.copy(mcpServers = merged)
+                }
+            }
+        }
+
+        /**
+         * Normalizes restored/imported Bot-mode settings and applies any pending versioned
+         * migration repair atomically. Version >= [CURRENT_MIGRATION_VERSION] is left intact
+         * (including future versions), except for the pointer/template/default-row shape.
+         */
+        private fun normalizeAndRepairBotModeSettings(settings: Settings): Settings {
+            val normalized = normalizeBotModeSettings(settings)
+            if (normalized.botMigrationVersion >= CURRENT_MIGRATION_VERSION) return normalized
+            return normalized.copy(
+                assistants = mergeLegacyMcpBindingsIntoDefault(normalized.assistants),
+                botMigrationVersion = CURRENT_MIGRATION_VERSION,
+            )
+        }
+
+        private fun normalizeBotModeSettings(settings: Settings): Settings {
+            val needsPin = settings.assistantId != DEFAULT_ASSISTANT_ID
+            val needsTemplateCleanup = settings.subAgents.any { it.assistantId != null }
+            val hasDefault = settings.assistants.any { it.id == DEFAULT_ASSISTANT_ID }
+            if (!needsPin && !needsTemplateCleanup && hasDefault) return settings
+            return settings.copy(
+                assistantId = if (needsPin) DEFAULT_ASSISTANT_ID else settings.assistantId,
+                subAgents = if (needsTemplateCleanup) {
+                    settings.subAgents.map { template ->
+                        if (template.assistantId != null) template.copy(assistantId = null) else template
+                    }
+                } else {
+                    settings.subAgents
+                },
+                assistants = if (hasDefault) {
+                    settings.assistants
+                } else {
+                    ensureDefaultAssistantConfigured(settings.assistants)
+                },
             )
         }
 

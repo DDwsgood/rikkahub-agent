@@ -26,6 +26,8 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.FakeAgentRunDao
+import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
@@ -47,6 +49,8 @@ import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
 import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
+import me.rerere.rikkahub.service.allowsMcpToolsForPolicy
+import me.rerere.rikkahub.service.resolveConversationAssistant
 import me.rerere.rikkahub.service.resolveEffectivePacksForSession
 import me.rerere.rikkahub.service.resolveSessionToolPolicy
 import me.rerere.rikkahub.subagent.SubAgentProfile
@@ -1064,6 +1068,273 @@ class TaskEngineAndEscalationTest {
         migrator.migrateIfNeeded()
         assertEquals(DEFAULT_ASSISTANT_ID, settingsState.value.assistantId)
         assertEquals("Already-pinned settings must not trigger another settings write", 1, writes)
+    }
+
+    @Test
+    fun `BotLegacyMigrator merges legacy MCP bindings into pinned default row and dedupes`() {
+        val serverA = Uuid.random()
+        val serverB = Uuid.random()
+        val serverC = Uuid.random()
+        val defaultOnlyServer = Uuid.random()
+        val legacyA = Uuid.random()
+        val legacyB = Uuid.random()
+        val settings = Settings(
+            botModeMigrated = false,
+            enabledCapabilityPacks = setOf(CapabilityPack.WORKSPACE),
+            mcpServers = listOf(
+                McpServerConfig.StreamableHTTPServer(
+                    id = serverA,
+                    commonOptions = McpCommonOptions(name = "A"),
+                    url = "https://a.example/mcp",
+                ),
+                McpServerConfig.StreamableHTTPServer(
+                    id = serverB,
+                    commonOptions = McpCommonOptions(name = "B"),
+                    url = "https://b.example/mcp",
+                ),
+                McpServerConfig.StreamableHTTPServer(
+                    id = serverC,
+                    commonOptions = McpCommonOptions(name = "C", enable = false),
+                    url = "https://c.example/mcp",
+                ),
+                McpServerConfig.StreamableHTTPServer(
+                    id = defaultOnlyServer,
+                    commonOptions = McpCommonOptions(name = "DefaultOnly"),
+                    url = "https://default-only.example/mcp",
+                ),
+            ),
+            assistants = listOf(
+                Assistant(
+                    id = DEFAULT_ASSISTANT_ID,
+                    name = "Default",
+                    enableMemory = false,
+                    mcpServers = setOf(serverA, defaultOnlyServer),
+                ),
+                Assistant(
+                    id = legacyA,
+                    name = "Researcher",
+                    systemPrompt = "Deep web researcher.",
+                    localTools = listOf(LocalToolOption.Browser),
+                    mcpServers = setOf(serverA, serverB),
+                ),
+                Assistant(
+                    id = legacyB,
+                    name = "Coder",
+                    mcpServers = setOf(serverB, serverC),
+                ),
+            ),
+        )
+
+        val migrated = BotLegacyMigrator.buildMigratedSettings(settings)
+
+        assertTrue(migrated.botModeMigrated)
+        assertEquals(BotLegacyMigrator.CURRENT_MIGRATION_VERSION, migrated.botMigrationVersion)
+        val default = migrated.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
+        assertEquals(
+            "existing default bindings are preserved and legacy bindings unioned without duplicates",
+            setOf(serverA, serverB, serverC, defaultOnlyServer),
+            default.mcpServers,
+        )
+        assertEquals(4, default.mcpServers.size)
+        assertFalse("existing default opt-outs must be preserved", default.enableMemory)
+        assertEquals("existing MCP configs must be preserved verbatim", settings.mcpServers, migrated.mcpServers)
+
+        // MCP bindings migrate as data, but the high-risk pack stays an explicit user choice.
+        assertFalse(CapabilityPack.PRIVACY_EXTERNAL in migrated.enabledCapabilityPacks)
+        val researcher = migrated.subAgents.first { it.name == "Researcher" }
+        assertEquals(
+            setOf(CapabilityPack.WORKSPACE, CapabilityPack.BROWSER_INTERACT),
+            researcher.capabilityPacks,
+        )
+        assertNull(researcher.assistantId)
+        assertEquals(setOf(serverB, serverC), migrated.assistants.first { it.id == legacyB }.mcpServers)
+    }
+
+    @Test
+    fun `BotLegacyMigrator creates default assistant carrying legacy MCP bindings when absent`() {
+        val serverId = Uuid.random()
+        val legacyId = Uuid.random()
+        val settings = Settings(
+            botModeMigrated = false,
+            assistants = listOf(
+                Assistant(id = legacyId, name = "Legacy MCP", mcpServers = setOf(serverId)),
+            ),
+        )
+
+        val migrated = BotLegacyMigrator.buildMigratedSettings(settings)
+
+        val default = migrated.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
+        assertEquals(setOf(serverId), default.mcpServers)
+        assertTrue(default.enableMemory)
+        assertTrue(default.useGlobalMemory)
+        assertTrue(default.enableRecentChatsReference)
+        assertEquals(DEFAULT_ASSISTANT_ID, migrated.assistantId)
+        assertEquals(BotLegacyMigrator.CURRENT_MIGRATION_VERSION, migrated.botMigrationVersion)
+    }
+
+    @Test
+    fun `BotLegacyMigrator versioned repair upgrades already migrated settings once and preserves later edits`() =
+        runBlocking {
+            val serverA = Uuid.random()
+            val serverB = Uuid.random()
+            val legacyId = Uuid.random()
+            val main = Assistant(
+                id = DEFAULT_ASSISTANT_ID,
+                name = "Main Bot",
+                mcpServers = setOf(serverA),
+            )
+            val legacy = Assistant(
+                id = legacyId,
+                name = "Legacy",
+                mcpServers = setOf(serverA, serverB),
+            )
+            val settingsState = MutableStateFlow(
+                Settings(
+                    botModeMigrated = true,
+                    // Old migrated install/backup: versioned MCP repair has not run yet.
+                    botMigrationVersion = 0,
+                    assistants = listOf(main, legacy),
+                )
+            )
+            var writes = 0
+            val migrator = BotLegacyMigrator(
+                readSettings = { settingsState.value },
+                updateSettings = { fn ->
+                    writes++
+                    settingsState.value = fn(settingsState.value)
+                },
+                memoryRepo = MemoryRepository(FakeMemoryDao()),
+                ensureMainBotConversationRow = {},
+                taskSessionRepo = TaskSessionRepository(FakeTaskSessionDao()),
+            )
+
+            migrator.migrateIfNeeded()
+
+            assertEquals(1, writes)
+            val repaired = settingsState.value
+            assertEquals(BotLegacyMigrator.CURRENT_MIGRATION_VERSION, repaired.botMigrationVersion)
+            val repairedMain = repaired.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
+            assertEquals(setOf(serverA, serverB), repairedMain.mcpServers)
+            assertEquals(setOf(serverA, serverB), repaired.assistants.first { it.id == legacyId }.mcpServers)
+
+            migrator.migrateIfNeeded()
+            assertEquals("repaired version must not rewrite settings", 1, writes)
+
+            // Version marker prevents re-merging legacy rows over a later explicit user removal.
+            settingsState.value = settingsState.value.copy(
+                assistants = settingsState.value.assistants.map { assistant ->
+                    if (assistant.id == DEFAULT_ASSISTANT_ID) {
+                        assistant.copy(mcpServers = setOf(serverB))
+                    } else {
+                        assistant
+                    }
+                }
+            )
+            migrator.migrateIfNeeded()
+            assertEquals(1, writes)
+            assertEquals(
+                setOf(serverB),
+                settingsState.value.assistants.first { it.id == DEFAULT_ASSISTANT_ID }.mcpServers,
+            )
+        }
+
+    @Test
+    fun `BotLegacyMigrator versioned repair handles old migrated backup missing default row`() =
+        runBlocking {
+            val serverId = Uuid.random()
+            val legacyId = Uuid.random()
+            val settingsState = MutableStateFlow(
+                Settings(
+                    botModeMigrated = true,
+                    botMigrationVersion = 0,
+                    assistantId = legacyId,
+                    assistants = listOf(
+                        Assistant(id = legacyId, name = "Legacy", mcpServers = setOf(serverId)),
+                    ),
+                )
+            )
+            var writes = 0
+            val migrator = BotLegacyMigrator(
+                readSettings = { settingsState.value },
+                updateSettings = { fn ->
+                    writes++
+                    settingsState.value = fn(settingsState.value)
+                },
+                memoryRepo = MemoryRepository(FakeMemoryDao()),
+                ensureMainBotConversationRow = {},
+                taskSessionRepo = TaskSessionRepository(FakeTaskSessionDao()),
+            )
+
+            migrator.migrateIfNeeded()
+
+            assertEquals(1, writes)
+            val repaired = settingsState.value
+            assertEquals(DEFAULT_ASSISTANT_ID, repaired.assistantId)
+            assertEquals(BotLegacyMigrator.CURRENT_MIGRATION_VERSION, repaired.botMigrationVersion)
+            val default = repaired.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
+            assertEquals(setOf(serverId), default.mcpServers)
+            assertEquals(2, repaired.assistants.size)
+
+            migrator.migrateIfNeeded()
+            assertEquals(1, writes)
+        }
+
+    @Test
+    fun `migrated MCP bindings reach Task and scratchpad gates while Main Bot never mounts MCP`() {
+        val serverId = Uuid.random()
+        val legacyId = Uuid.random()
+        val migrated = BotLegacyMigrator.buildMigratedSettings(
+            Settings(
+                botModeMigrated = false,
+                assistants = listOf(
+                    Assistant(id = DEFAULT_ASSISTANT_ID, name = "Default"),
+                    Assistant(
+                        id = legacyId,
+                        name = "Legacy MCP",
+                        mcpServers = setOf(serverId),
+                    ),
+                ),
+            )
+        )
+
+        val taskConversationId = Uuid.random()
+        val resolvedForTask = resolveConversationAssistant(migrated, taskConversationId, legacyId)
+        assertEquals(DEFAULT_ASSISTANT_ID, resolvedForTask.id)
+        assertTrue(serverId in resolvedForTask.mcpServers)
+
+        val taskPolicy = resolveSessionToolPolicy(
+            conversationId = taskConversationId,
+            row = sampleTaskSession(taskConversationId, grantedPacks = emptySet())
+                .copy(sessionKind = SessionKind.TASK),
+            botModeMigrated = true,
+        )
+        assertTrue(allowsMcpToolsForPolicy(taskPolicy, setOf(CapabilityPack.PRIVACY_EXTERNAL)))
+        assertFalse(
+            "MCP mounting still requires the PRIVACY_EXTERNAL capability pack",
+            allowsMcpToolsForPolicy(taskPolicy, setOf(CapabilityPack.WORKSPACE)),
+        )
+
+        val scratchpadId = Uuid.random()
+        val scratchpadPolicy = resolveSessionToolPolicy(
+            conversationId = scratchpadId,
+            row = sampleTaskSession(scratchpadId, grantedPacks = emptySet())
+                .copy(sessionKind = SessionKind.SCRATCHPAD),
+            botModeMigrated = true,
+        )
+        assertTrue(scratchpadPolicy.isScratchpadSession)
+        assertTrue(allowsMcpToolsForPolicy(scratchpadPolicy, setOf(CapabilityPack.PRIVACY_EXTERNAL)))
+        assertFalse(allowsMcpToolsForPolicy(scratchpadPolicy, emptySet()))
+
+        val mainPolicy = resolveSessionToolPolicy(
+            conversationId = MAIN_BOT_CONVERSATION_ID,
+            row = null,
+            botModeMigrated = true,
+        )
+        assertTrue(mainPolicy.isMainBotSession)
+        assertFalse(
+            "Main Bot policy intentionally never mounts MCP even when the pack is enabled",
+            allowsMcpToolsForPolicy(mainPolicy, setOf(CapabilityPack.PRIVACY_EXTERNAL)),
+        )
     }
 
     // ---------------------------------------------------------------------------------------------

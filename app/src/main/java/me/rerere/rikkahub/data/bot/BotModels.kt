@@ -634,11 +634,16 @@ object CapabilityPackCatalog {
      * High-risk packs ([CapabilityPack.SCREEN_AUTO] and [CapabilityPack.PRIVACY_EXTERNAL]) are
      * NEVER silently auto-granted from legacy configs (e.g. a single MCP binding or clipboard
      * tool) — the user explicitly enables them in Settings.
+     *
+     * Legacy MCP server *bindings* are preserved separately by merging them into the pinned
+     * default assistant row during migration; that data repair does not bypass the
+     * PRIVACY_EXTERNAL gate below.
      */
     @Suppress("UNUSED_PARAMETER")
     fun migrateLegacyLocalTools(options: Collection<LocalToolOption>, hasMcp: Boolean = false): Set<CapabilityPack> {
         // `hasMcp` is intentionally NOT mapped to PRIVACY_EXTERNAL: MCP exposure is high-risk and
-        // must be explicitly enabled by the user (pinned by regression tests).
+        // must be explicitly enabled by the user (pinned by regression tests). Binding IDs live
+        // on the pinned default assistant row, while runtime MCP mounting still requires the pack.
         val result = linkedSetOf(CapabilityPack.WORKSPACE)
         val set = options.toSet()
         if (LocalToolOption.Browser in set) result += CapabilityPack.BROWSER_INTERACT

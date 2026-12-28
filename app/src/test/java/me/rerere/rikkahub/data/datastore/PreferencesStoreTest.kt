@@ -72,6 +72,19 @@ class PreferencesStoreTest {
      * with an unknown-enum-constant error.
      */
     @Test
+    fun `settings decodes absent botMigrationVersion as legacy version zero`() {
+        val fullJson = JsonInstant.encodeToString(Settings(botModeMigrated = true, botMigrationVersion = 2))
+        val withoutVersion = JsonObject(
+            JsonInstant.parseToJsonElement(fullJson).jsonObject.filterKeys { it != "botMigrationVersion" }
+        )
+
+        val decoded = JsonInstant.decodeFromString<Settings>(withoutVersion.toString())
+
+        assertTrue(decoded.botModeMigrated)
+        assertEquals(0, decoded.botMigrationVersion)
+    }
+
+    @Test
     fun `assistant decodes a reasoningLevel of max, as exported by upstream RikkaHub`() {
         val fullJson = JsonInstant.encodeToString(Assistant())
         val withMaxReasoning = JsonObject(

@@ -309,6 +309,7 @@ class SettingsStore internal constructor(
 
         // Bot 单主会话架构配置
         val BOT_MODE_MIGRATED = booleanPreferencesKey("bot_mode_migrated")
+        val BOT_MIGRATION_VERSION = intPreferencesKey("bot_migration_version")
         val BOT_NAME = stringPreferencesKey("bot_name")
         val BOT_SOUL_PROMPT = stringPreferencesKey("bot_soul_prompt")
         val ENABLED_CAPABILITY_PACKS = stringPreferencesKey("enabled_capability_packs")
@@ -516,6 +517,7 @@ class SettingsStore internal constructor(
                 preferences[INITIAL_EXPOSED_TOOLS] = JsonInstant.encodeToString(tools)
             } ?: preferences.remove(INITIAL_EXPOSED_TOOLS)
             preferences[BOT_MODE_MIGRATED] = settings.botModeMigrated
+            preferences[BOT_MIGRATION_VERSION] = settings.botMigrationVersion
             preferences[BOT_NAME] = settings.botName
             preferences[BOT_SOUL_PROMPT] = settings.botSoulPrompt
             preferences[ENABLED_CAPABILITY_PACKS] = JsonInstant.encodeToString(
@@ -742,6 +744,9 @@ class SettingsStore internal constructor(
                         .getOrNull()
                 },
                 botModeMigrated = preferences[BOT_MODE_MIGRATED] == true,
+                // Absent key means an old install/backup from before versioned Bot migrations;
+                // BotLegacyMigrator repairs and stamps it on the next startup.
+                botMigrationVersion = preferences[BOT_MIGRATION_VERSION] ?: 0,
                 botName = preferences[BOT_NAME]?.takeIf { it.isNotBlank() } ?: "Rikka Bot",
                 botSoulPrompt = preferences[BOT_SOUL_PROMPT] ?: "",
                 enabledCapabilityPacks = preferences[ENABLED_CAPABILITY_PACKS]?.let { rawPacks ->
@@ -1257,6 +1262,11 @@ data class Settings(
     val initialExposedTools: Set<String>? = null,
     // Bot architecture (single persistent Main Bot + isolated Task Sessions)
     val botModeMigrated: Boolean = false,
+    /**
+     * Version of the Bot-mode settings migration completed. `0` means pre-versioning or
+     * legacy settings/backups; see [me.rerere.rikkahub.data.bot.BotLegacyMigrator].
+     */
+    val botMigrationVersion: Int = 0,
     val botName: String = "Rikka Bot",
     val botSoulPrompt: String = "",
     val enabledCapabilityPacks: Set<me.rerere.rikkahub.data.bot.CapabilityPack> = setOf(

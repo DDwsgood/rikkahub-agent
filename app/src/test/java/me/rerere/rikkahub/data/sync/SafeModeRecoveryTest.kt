@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.sync
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -195,6 +197,251 @@ class SafeModeRecoveryTest {
         }.exceptionOrNull()
         assertTrue("expected IOException, got $error", error is IOException)
         assertEquals("important-data", main.readText())
+    }
+
+    @Test
+    fun `database export snapshot failure leaves original files untouched and archives raw copies`() {
+        val dir = File(temp.root, "export-fallback").apply { mkdirs() }
+        val main = File(dir, "rikka_hub")
+        main.writeBytes(
+            "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(4096) { 0x5A },
+        )
+        val wal = File(dir, "rikka_hub-wal").apply { writeText("wal-original") }
+        val shm = File(dir, "rikka_hub-shm").apply { writeText("shm-original") }
+        val journal = File(dir, "rikka_hub-journal").apply { writeText("journal-original") }
+        val files = listOf(main, wal, shm, journal)
+        val fixedTime = 1_700_000_000_000L
+        files.forEach { it.setLastModified(fixedTime) }
+        val mtimes = files.associateWith { it.lastModified() }
+        val bytes = files.associateWith { it.readBytes() }
+        val destination = File(temp.root, "fallback-export.zip")
+        var snapshotSawCopy = false
+
+        val result = SafeModeRecovery.createDatabaseArchive(main, destination) { source, snapshotDestination ->
+            assertFalse("snapshot destination must not be pre-created", snapshotDestination.exists())
+            assertTrue("snapshot must operate on a private copy", source.canonicalPath != main.canonicalPath)
+            snapshotSawCopy = true
+            // Simulate SQLite removing/mutating sidecars next to its temporary copy.
+            assertTrue(File(source.path + "-wal").delete())
+            File(source.path + "-shm").writeText("mutated-copy")
+            throw IOException("simulated corrupt database")
+        }
+
+        assertTrue(snapshotSawCopy)
+        assertTrue(result.restorableByApp)
+        for (file in files) {
+            assertArrayEquals("original bytes changed: ${file.name}", bytes.getValue(file), file.readBytes())
+            assertEquals("original mtime changed: ${file.name}", mtimes.getValue(file), file.lastModified())
+        }
+        assertEquals(
+            "export must not add or remove files in the original directory",
+            files.map { it.name }.toSet(),
+            dir.listFiles().orEmpty().map { it.name }.toSet(),
+        )
+        ZipFile(destination).use { zip ->
+            assertArrayEquals(
+                bytes.getValue(main),
+                zip.getInputStream(requireNotNull(zip.getEntry(DatabaseBackup.ARCHIVE_DATABASE)))
+                    .use { it.readBytes() },
+            )
+            assertEquals(
+                "wal-original",
+                zip.getInputStream(requireNotNull(zip.getEntry(DatabaseBackup.WAL)))
+                    .use { it.readBytes().decodeToString() },
+            )
+            assertEquals(
+                "shm-original",
+                zip.getInputStream(requireNotNull(zip.getEntry(DatabaseBackup.SHM)))
+                    .use { it.readBytes().decodeToString() },
+            )
+            assertEquals(
+                "journal-original",
+                zip.getInputStream(requireNotNull(zip.getEntry(DatabaseBackup.JOURNAL)))
+                    .use { it.readBytes().decodeToString() },
+            )
+        }
+        assertTrue(
+            "temporary export directories must be cleaned",
+            temp.root.listFiles().orEmpty().none { it.name.startsWith("safe-mode-export-") },
+        )
+    }
+
+    @Test
+    fun `database export snapshot success writes only standalone database and preserves originals`() {
+        val dir = File(temp.root, "export-snapshot").apply { mkdirs() }
+        val main = File(dir, "rikka_hub")
+        main.writeBytes("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(128) { 0x11 })
+        val wal = File(dir, "rikka_hub-wal").apply { writeText("wal-original") }
+        val shm = File(dir, "rikka_hub-shm").apply { writeText("shm-original") }
+        val files = listOf(main, wal, shm)
+        val fixedTime = 1_700_000_000_000L
+        files.forEach { it.setLastModified(fixedTime) }
+        val mtimes = files.associateWith { it.lastModified() }
+        val bytes = files.associateWith { it.readBytes() }
+        val destination = File(temp.root, "snapshot-export.zip")
+        var snapshotDestinationPath: String? = null
+
+        val result = SafeModeRecovery.createDatabaseArchive(main, destination) { source, snapshotDestination ->
+            assertFalse("snapshot destination must not be pre-created", snapshotDestination.exists())
+            assertTrue(source.canonicalPath != main.canonicalPath)
+            snapshotDestination.writeText("snapshot-database-bytes")
+            snapshotDestinationPath = snapshotDestination.absolutePath
+        }
+
+        assertTrue(result.restorableByApp)
+        assertTrue(snapshotDestinationPath != null)
+        assertFalse("snapshot temp file must be cleaned", File(snapshotDestinationPath!!).exists())
+        ZipFile(destination).use { zip ->
+            assertEquals(
+                setOf(DatabaseBackup.ARCHIVE_DATABASE),
+                zip.entries().asSequence().map { it.name }.toSet(),
+            )
+            assertEquals(
+                "snapshot-database-bytes",
+                zip.getInputStream(requireNotNull(zip.getEntry(DatabaseBackup.ARCHIVE_DATABASE)))
+                    .use { it.readBytes().decodeToString() },
+            )
+        }
+        for (file in files) {
+            assertArrayEquals(bytes.getValue(file), file.readBytes())
+            assertEquals(mtimes.getValue(file), file.lastModified())
+        }
+        assertEquals(
+            files.map { it.name }.toSet(),
+            dir.listFiles().orEmpty().map { it.name }.toSet(),
+        )
+    }
+
+    @Test
+    fun `database export rejects symlink and dangling symlink sidecars and destination`() {
+        val dir = File(temp.root, "export-symlink").apply { mkdirs() }
+        val main = File(dir, "rikka_hub").apply {
+            writeBytes("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(64))
+        }
+        val outside = File(temp.root, "outside-wal").apply { writeText("outside") }
+        val wal = File(main.path + "-wal")
+        try {
+            Files.createSymbolicLink(wal.toPath(), outside.toPath())
+        } catch (_: Exception) {
+            return
+        }
+        val symlinkError = runCatching { SafeModeRecovery.collectRawDatabaseFiles(main) }.exceptionOrNull()
+        assertTrue("symlink sidecar must be rejected, got $symlinkError", symlinkError is IllegalArgumentException)
+
+        // Dangling symlink sidecar is still present under NOFOLLOW checks and must be rejected.
+        Files.delete(wal.toPath())
+        Files.createSymbolicLink(wal.toPath(), File(dir, "missing-wal").toPath())
+        val danglingError = runCatching { SafeModeRecovery.collectRawDatabaseFiles(main) }.exceptionOrNull()
+        assertTrue("dangling symlink sidecar must be rejected, got $danglingError", danglingError is IllegalArgumentException)
+        val archive = File(temp.root, "dangling-sidecar.zip")
+        val archiveError = runCatching {
+            SafeModeRecovery.createDatabaseArchive(main, archive) { _, _ -> error("must not snapshot") }
+        }.exceptionOrNull()
+        assertTrue(archiveError is IllegalArgumentException)
+        assertFalse(archive.exists())
+        Files.delete(wal.toPath())
+
+        // Destination dangling symlink must be refused without touching its target.
+        val missingTarget = File(temp.root, "missing-target.zip")
+        val destinationLink = File(temp.root, "destination-link.zip")
+        Files.createSymbolicLink(destinationLink.toPath(), missingTarget.toPath())
+        val destinationError = runCatching {
+            SafeModeRecovery.createDatabaseArchive(main, destinationLink) { _, _ -> error("must not snapshot") }
+        }.exceptionOrNull()
+        assertTrue("dangling destination symlink must be rejected, got $destinationError", destinationError is IllegalArgumentException)
+        assertFalse("symlink target must not be created", missingTarget.exists())
+        assertTrue("destination symlink must remain untouched", Files.isSymbolicLink(destinationLink.toPath()))
+    }
+
+    @Test
+    fun `import stream copy enforces size and free space limits and cleans temp files on cancellation`() = runBlocking {
+        val dir = File(temp.root, "import-cache").apply { mkdirs() }
+        val copied = SafeModeRecovery.copyImportStreamToTempFile(
+            source = ByteArrayInputStream(ByteArray(64) { 7 }),
+            directory = dir,
+            maxBytes = 128,
+            minFreeBytes = 0,
+        )
+        try {
+            assertTrue(copied.isFile)
+            assertEquals(64L, copied.length())
+            assertArrayEquals(ByteArray(64) { 7 }, copied.readBytes())
+        } finally {
+            copied.delete()
+        }
+
+        val tooLarge = runCatching {
+            SafeModeRecovery.copyImportStreamToTempFile(
+                source = ByteArrayInputStream(ByteArray(64) { 7 }),
+                directory = dir,
+                maxBytes = 32,
+                minFreeBytes = 0,
+            )
+        }.exceptionOrNull()
+        assertTrue(
+            "expected too_large, got $tooLarge",
+            tooLarge is SafeModeCopyException && tooLarge.failure == SafeModeCopyFailure.TOO_LARGE,
+        )
+        assertTrue("oversized copy must delete partial temp file", dir.listFiles().orEmpty().isEmpty())
+
+        val noSpace = runCatching {
+            SafeModeRecovery.copyImportStreamToTempFile(
+                source = ByteArrayInputStream(ByteArray(8)),
+                directory = dir,
+                maxBytes = 128,
+                minFreeBytes = Long.MAX_VALUE,
+            )
+        }.exceptionOrNull()
+        assertTrue(
+            "expected insufficient_space, got $noSpace",
+            noSpace is SafeModeCopyException && noSpace.failure == SafeModeCopyFailure.INSUFFICIENT_SPACE,
+        )
+        assertTrue(dir.listFiles().orEmpty().isEmpty())
+
+        val cancelled = runCatching {
+            SafeModeRecovery.copyImportStreamToTempFile(
+                source = ByteArrayInputStream(ByteArray(64) { 7 }),
+                directory = dir,
+                maxBytes = 128,
+                minFreeBytes = 0,
+                onProgress = { total ->
+                    if (total > 0) throw CancellationException("cancelled")
+                },
+            )
+        }.exceptionOrNull()
+        assertTrue("expected CancellationException, got $cancelled", cancelled is CancellationException)
+        assertTrue("cancelled copy must delete partial temp file", dir.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `database archive restorable check aligns with restore limits`() {
+        val dir = File(temp.root, "limits").apply { mkdirs() }
+        val first = File(dir, "a").apply { writeBytes(ByteArray(8)) }
+        val second = File(dir, "b").apply { writeBytes(ByteArray(4)) }
+        assertTrue(
+            SafeModeRecovery.isDatabaseArchiveRestorable(
+                listOf(first, second),
+                BackupZipLimits(maxEntries = 2, maxEntryBytes = 8, maxTotalBytes = 12, maxSettingsBytes = 8),
+            ),
+        )
+        assertFalse(
+            SafeModeRecovery.isDatabaseArchiveRestorable(
+                listOf(first),
+                BackupZipLimits(maxEntries = 2, maxEntryBytes = 7, maxTotalBytes = 12, maxSettingsBytes = 8),
+            ),
+        )
+        assertFalse(
+            SafeModeRecovery.isDatabaseArchiveRestorable(
+                listOf(first, second),
+                BackupZipLimits(maxEntries = 2, maxEntryBytes = 8, maxTotalBytes = 11, maxSettingsBytes = 8),
+            ),
+        )
+        assertFalse(
+            SafeModeRecovery.isDatabaseArchiveRestorable(
+                listOf(first, second),
+                BackupZipLimits(maxEntries = 1, maxEntryBytes = 8, maxTotalBytes = 12, maxSettingsBytes = 8),
+            ),
+        )
     }
 
     @Test

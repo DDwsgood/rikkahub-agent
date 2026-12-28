@@ -260,6 +260,7 @@ class BackupManagerTest {
     @Test fun corruptRawDatabaseImportFailsBeforePublishingAndKeepsLiveDatabase() = runBlocking {
         val bad = File(directory, "raw-corrupt.db")
         bad.writeBytes("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII) + "not a valid database".toByteArray())
+        val cacheBefore = context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty()
         val failure = runCatching {
             SafeModeRecovery.stageImportedFile(manager, bad)
         }.exceptionOrNull()
@@ -269,11 +270,57 @@ class BackupManagerTest {
             File(context.noBackupFilesDir, "backup-restore/pending").exists(),
         )
         assertEquals("corrupt import must keep live database", "live", probe(liveDatabase))
+        assertEquals(
+            "rejected import must clean cache temp archives/staging",
+            cacheBefore,
+            context.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
+        )
 
         val missingError = runCatching {
             manager.stageDatabaseRestore(File(directory, "missing.db"))
         }.exceptionOrNull()
         assertTrue("missing database file must fail, got $missingError", missingError is IllegalArgumentException)
+    }
+
+    @Test fun createBackupFailsExplicitlyForCorruptLiveDatabaseAndCleansTemporaryFiles() = runBlocking {
+        val corruptDir = File(directory, "corrupt-live")
+        val corruptDb = File(corruptDir, "rikka_hub").apply {
+            parentFile?.mkdirs()
+            writeText("not a sqlite database")
+        }
+        val corruptContext = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getDatabasePath(name: String): File =
+                if (File(name).isAbsolute) File(name) else File(corruptDir, name)
+        }
+        val brokenRoom = AppDatabaseFactory.create(corruptContext, corruptDb.path)
+        try {
+            val corruptManager = BackupManager(
+                context = corruptContext,
+                database = brokenRoom,
+                settingsStore = GlobalContext.get().get<SettingsStore>(),
+                json = JsonInstant,
+            )
+            val cacheBefore = corruptContext.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty()
+            val error = runCatching {
+                corruptManager.createBackup(
+                    includeDatabase = true,
+                    includeFiles = false,
+                    includeSettings = false,
+                )
+            }.exceptionOrNull()
+            assertTrue(
+                "corrupt live database must fail with explicit fallback signal, got $error",
+                error is BackupDatabaseUnavailableException,
+            )
+            assertEquals(
+                "failed full backup must not leave temp archives/staging",
+                cacheBefore,
+                corruptContext.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty(),
+            )
+        } finally {
+            runCatching { brokenRoom.close() }
+        }
     }
 
     @Test fun oldArchiveIgnoresShmAndLeavesLiveDatabaseUntouchedUntilStartup() = runBlocking {

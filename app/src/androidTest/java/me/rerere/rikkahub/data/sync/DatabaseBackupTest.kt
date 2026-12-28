@@ -8,6 +8,7 @@ import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.db.fts.MESSAGE_FTS_CREATE_SQL
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -195,11 +196,30 @@ class DatabaseBackupTest {
         val snapshot = File(directory, "file-snapshot")
         createWalDatabase(source).use { db ->
             db.version = 7
-            assertTrue(File(source.path + "-wal").length() > 0)
+            val wal = File(source.path + "-wal")
+            val shm = File(source.path + "-shm")
+            assertTrue(wal.length() > 0)
+            val sourceFiles = listOfNotNull(source, wal.takeIf { it.isFile }, shm.takeIf { it.isFile })
+            val fixedTime = 1_700_000_000_000L
+            sourceFiles.forEach { it.setLastModified(fixedTime) }
+            val beforeBytes = sourceFiles.associateWith { it.readBytes() }
+            val beforeMtimes = sourceFiles.associateWith { it.lastModified() }
             DatabaseBackup.createFileSnapshot(context, source, snapshot)
             assertFalse("snapshot must be standalone without WAL", File(snapshot.path + "-wal").exists())
             assertFalse("snapshot must be standalone without SHM", File(snapshot.path + "-shm").exists())
-            assertTrue("source WAL must be preserved", File(source.path + "-wal").exists())
+            assertTrue("source WAL must be preserved", wal.exists())
+            for (file in sourceFiles) {
+                assertArrayEquals(
+                    "snapshot must not modify ${file.name}",
+                    beforeBytes.getValue(file),
+                    file.readBytes(),
+                )
+                assertEquals(
+                    "snapshot must not touch mtime of ${file.name}",
+                    beforeMtimes.getValue(file),
+                    file.lastModified(),
+                )
+            }
             SQLiteDatabase.openDatabase(
                 SQLiteConfiguration.configure(
                     context,
@@ -213,6 +233,42 @@ class DatabaseBackupTest {
             }
             DatabaseBackup.normalize(context, snapshot)
         }
+    }
+
+    @Test fun fileSnapshotRejectsExistingDestinationDanglingSymlinkAndSidecarSymlink() {
+        val source = File(directory, "reject-source")
+        open(source).use { db ->
+            db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT)")
+        }
+        val existing = File(directory, "existing-destination").apply { writeText("keep") }
+        val existingError = runCatching {
+            DatabaseBackup.createFileSnapshot(context, source, existing)
+        }.exceptionOrNull()
+        assertTrue("existing destination must be rejected, got $existingError", existingError != null)
+        assertEquals("existing destination must not be deleted", "keep", existing.readText())
+
+        val missingTarget = File(directory, "missing-symlink-target")
+        val destinationLink = File(directory, "destination-symlink")
+        try {
+            java.nio.file.Files.createSymbolicLink(destinationLink.toPath(), missingTarget.toPath())
+        } catch (_: Exception) {
+            return
+        }
+        val linkError = runCatching {
+            DatabaseBackup.createFileSnapshot(context, source, destinationLink)
+        }.exceptionOrNull()
+        assertTrue("dangling destination symlink must be rejected, got $linkError", linkError != null)
+        assertFalse("symlink target must not be created", missingTarget.exists())
+
+        // A sidecar symlink next to the source must be rejected before SQLite opens it.
+        val outside = File(directory, "outside-sidecar").apply { writeText("outside") }
+        val sourceWal = File(source.path + "-wal")
+        java.nio.file.Files.createSymbolicLink(sourceWal.toPath(), outside.toPath())
+        val sidecarError = runCatching {
+            DatabaseBackup.createFileSnapshot(context, source, File(directory, "sidecar-snapshot"))
+        }.exceptionOrNull()
+        assertTrue("sidecar symlink must be rejected, got $sidecarError", sidecarError is IllegalArgumentException)
+        assertEquals("outside sidecar target must stay unchanged", "outside", outside.readText())
     }
 
     @Test fun fileSnapshotRejectsMissingAndCorruptDatabaseWithoutLeavingPartialFile() {

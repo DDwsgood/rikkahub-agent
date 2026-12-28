@@ -4,10 +4,13 @@ import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -17,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
+import me.rerere.rikkahub.AppStartupGate
 import me.rerere.rikkahub.data.model.Lorebook
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -62,6 +66,16 @@ class SettingsOversizedFieldsTest {
         ): Preferences = throw IOException("disk busy")
     }
 
+    private class FailingWriteDataStore(
+        private val delegate: DataStore<Preferences>,
+        private val failure: () -> Throwable,
+    ) : DataStore<Preferences> {
+        override val data: Flow<Preferences> = delegate.data
+        override suspend fun updateData(
+            transform: suspend (t: Preferences) -> Preferences,
+        ): Preferences = throw failure()
+    }
+
     private class ManualExecutor : Executor {
         private val queue = ArrayDeque<Runnable>()
         override fun execute(command: Runnable) {
@@ -73,19 +87,35 @@ class SettingsOversizedFieldsTest {
         CoroutineScope(SupervisorJob() + ManualExecutor().asCoroutineDispatcher())
 
     @Test
-    fun `oversized fields allow-list covers bloat-prone settings keys`() {
+    fun `oversized fields allow-list exactly matches every stringPreferencesKey`() {
         assertEquals(5_000_000, SettingsStore.LARGE_SETTINGS_FIELD_MIN_CHARS)
-        val names = SettingsStore.STORED_SETTINGS_FIELDS.map { it.name }.toSet()
-        val expected = listOf(
-            "lorebooks", "assistants", "providers", "mode_injections", "quick_messages",
-            "mcp_servers", "sub_agents", "custom_themes", "tts_providers", "asr_providers",
-            "display_setting", "network_setting", "search_services", "webdav_config",
-            "s3_config", "translation_prompt", "ocr_prompt", "title_prompt",
-            "suggestion_prompt", "bot_soul_prompt", "assistant_tags", "context_archive",
+        val names = SettingsStore.STORED_SETTINGS_FIELDS.map { it.name }
+        assertEquals("allow-list must not contain duplicate keys", names.size, names.toSet().size)
+        // Explicit full set of every stringPreferencesKey in PreferencesStore. A future new
+        // string key must be added here (and to STORED_SETTINGS_FIELDS) or this test fails.
+        val allStringKeys = setOf(
+            "theme_id", "custom_themes", "display_setting", "network_setting", "favorite_models",
+            "chat_model", "fast_model", "deep_model", "fast_model_reasoning_level",
+            "deep_model_reasoning_level", "default_chat_reasoning", "model_reasoning_levels",
+            "recent_chat_models", "translate_model", "suggestion_model",
+            "approval_decision_model", "image_generation_model", "title_prompt",
+            "translation_prompt", "suggestion_prompt", "ocr_model", "ocr_prompt",
+            "compress_model", "compress_prompt", "context_archive",
+            "auto_compaction_threshold_mode", "providers", "deleted_builtin_provider_ids",
+            "deleted_bundled_skills", "auto_enabled_default_skills", "select_assistant",
+            "assistants", "assistant_tags", "search_services", "search_common", "mcp_servers",
+            "sub_agents", "webdav_config", "s3_config", "tts_providers",
+            "selected_tts_provider", "asr_providers", "selected_asr_provider",
+            "web_server_access_password", "ai_log_level", "mode_injections", "lorebooks",
+            "quick_messages", "backup_reminder_config", "initial_exposed_tools", "bot_name",
+            "bot_soul_prompt", "enabled_capability_packs",
         )
-        for (name in expected) {
-            assertTrue("expected $name in STORED_SETTINGS_FIELDS", name in names)
-        }
+        assertEquals(53, allStringKeys.size)
+        assertEquals(
+            "STORED_SETTINGS_FIELDS must cover every stringPreferencesKey",
+            allStringKeys,
+            names.toSet(),
+        )
     }
 
     @Test
@@ -111,8 +141,8 @@ class SettingsOversizedFieldsTest {
             val all = store.largeStoredFieldsFlow(minChars = 1).first()
             assertTrue(all.any { it.first == SettingsStore.TITLE_PROMPT.name })
         } finally {
-            dataStoreScope.cancel()
-            storeScope.cancel()
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
         }
     }
 
@@ -173,7 +203,7 @@ class SettingsOversizedFieldsTest {
             assertEquals("After", loaded.botName)
             assertEquals("kept", loaded.titlePrompt)
         } finally {
-            reopenScope.cancel()
+            reopenScope.cancelAndJoin()
         }
     }
 
@@ -203,7 +233,7 @@ class SettingsOversizedFieldsTest {
             assertEquals("Saved", raw[SettingsStore.BOT_NAME])
             assertEquals("kept", raw[SettingsStore.TITLE_PROMPT])
         } finally {
-            dataStoreScope.cancel()
+            dataStoreScope.cancelAndJoin()
             storeScope.cancel()
         }
     }
@@ -223,8 +253,8 @@ class SettingsOversizedFieldsTest {
             assertArrayEquals(before, file.readBytes())
             assertFalse(recovery.exists())
         } finally {
-            dataStoreScope.cancel()
-            storeScope.cancel()
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
         }
     }
 
@@ -265,9 +295,15 @@ class SettingsOversizedFieldsTest {
                 "corrupted original must be quarantined",
                 recovery.walkTopDown().any { it.isFile && it.name == file.name },
             )
+            // Recovery must restart the settings collector so later changes propagate.
+            store.update { it.copy(botName = "AfterRecovery") }
+            val afterRecovery = withTimeout(5_000L) {
+                store.settingsFlow.first { !it.init && it.botName == "AfterRecovery" }
+            }
+            assertEquals("AfterRecovery", afterRecovery.botName)
         } finally {
-            dataStoreScope.cancel()
-            storeScope.cancel()
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
         }
     }
 
@@ -283,7 +319,188 @@ class SettingsOversizedFieldsTest {
             }.exceptionOrNull()
             assertTrue("expected IOException, got $error", error is IOException)
         } finally {
-            scope.cancel()
+            scope.cancelAndJoin()
+        }
+    }
+
+    private suspend fun seedOversizedSettings(file: File, recovery: File, botName: String) {
+        val seedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val seedStore = newStore(dataStore(file, seedScope), seedScope, file, recovery)
+        try {
+            val big = Lorebook(name = "big", description = "x".repeat(200_000))
+            seedStore.update { it.copy(lorebooks = listOf(big), botName = botName) }
+        } finally {
+            seedScope.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `reset write failure removes the newly created pre-reset backup and keeps settings bytes`() = runBlocking {
+        val root = temp.newFolder("reset-write-fail")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        seedOversizedSettings(file, recovery, "Before")
+        val before = file.readBytes()
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val delegate = dataStore(file, dataStoreScope)
+        val failing = FailingWriteDataStore(delegate) { IOException("write failed") }
+        val store = newStore(failing, storeScope, file, recovery)
+        try {
+            val error = runCatching {
+                store.resetStoredField(SettingsStore.LOREBOOKS.name)
+            }.exceptionOrNull()
+            assertTrue("expected IOException, got $error", error is IOException)
+            assertArrayEquals("failed reset must leave raw settings unchanged", before, file.readBytes())
+            val orphanDirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
+            assertTrue("failed reset must delete its new pre-reset backup: $orphanDirs", orphanDirs.isEmpty())
+        } finally {
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `cancelled reset removes the newly created pre-reset backup`() = runBlocking {
+        val root = temp.newFolder("reset-cancel")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        seedOversizedSettings(file, recovery, "Before")
+        val before = file.readBytes()
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val delegate = dataStore(file, dataStoreScope)
+        val cancelling = FailingWriteDataStore(delegate) { CancellationException("cancelled") }
+        val store = newStore(cancelling, storeScope, file, recovery)
+        try {
+            val error = runCatching {
+                store.resetStoredField(SettingsStore.LOREBOOKS.name)
+            }.exceptionOrNull()
+            assertTrue("expected CancellationException, got $error", error is CancellationException)
+            assertArrayEquals("cancelled reset must leave raw settings unchanged", before, file.readBytes())
+            val orphanDirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
+            assertTrue("cancelled reset must delete its new pre-reset backup: $orphanDirs", orphanDirs.isEmpty())
+        } finally {
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `recovery backup retention keeps newest entries per category and ignores unrelated files`() {
+        val root = temp.newFolder("retention")
+        fun backup(prefix: String, timestamp: Long): File =
+            File(root, "$prefix$timestamp-${timestamp.toString().takeLast(2)}").apply {
+                mkdirs()
+                File(this, "settings.preferences_pb").writeText("$prefix$timestamp")
+            }
+
+        val preReset = listOf(1000L, 2000L, 3000L, 4000L, 5000L).map { backup("pre-reset-", it) }
+        val corrupted = listOf(1000L, 2000L, 3000L, 4000L).map { backup("corrupted-", it) }
+        val unrelated = File(root, "keep-me").apply { mkdirs() }
+
+        val keep = SettingsStore.MAX_SETTINGS_RECOVERY_BACKUPS
+        assertTrue("retention must keep 3-5 recent backups, got $keep", keep in 3..5)
+        SettingsStore.pruneRecoveryBackups(root, maxPerPrefix = keep)
+        preReset.forEachIndexed { index, dir ->
+            assertEquals("pre-reset[$index] retention mismatch", index >= preReset.size - keep, dir.exists())
+        }
+        corrupted.forEachIndexed { index, dir ->
+            assertEquals("corrupted[$index] retention mismatch", index >= corrupted.size - keep, dir.exists())
+        }
+        assertTrue("unrelated directories must be preserved", unrelated.isDirectory)
+    }
+
+    @Test
+    fun `repeated resets prune old backups and keep the newest complete copy`() = runBlocking {
+        val root = temp.newFolder("reset-retention")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+        var latestBytes: ByteArray? = null
+        try {
+            repeat(4) { index ->
+                val big = Lorebook(name = "big$index", description = "x".repeat(200_000))
+                store.update { it.copy(lorebooks = listOf(big), botName = "Before$index") }
+                latestBytes = file.readBytes()
+                Thread.sleep(5)
+                store.resetStoredField(SettingsStore.LOREBOOKS.name)
+            }
+            val dirs = recovery.listFiles().orEmpty().filter { it.name.startsWith("pre-reset-") }
+            assertEquals(
+                "retention must keep only the newest backups",
+                SettingsStore.MAX_SETTINGS_RECOVERY_BACKUPS,
+                dirs.size,
+            )
+            val newest = dirs.maxByOrNull { dir ->
+                dir.name.removePrefix("pre-reset-").substringBefore('-').toLongOrNull() ?: 0L
+            } ?: error("missing newest backup")
+            assertArrayEquals(latestBytes!!, File(newest, file.name).readBytes())
+        } finally {
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `resetStoredField restarts an inactive settings collector`() = runBlocking {
+        val root = temp.newFolder("collector-restart")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+        try {
+            val big = Lorebook(name = "big", description = "x".repeat(200_000))
+            store.update { it.copy(lorebooks = listOf(big), botName = "Seed") }
+            withTimeout(5_000L) { store.settingsFlow.first { !it.init && it.botName == "Seed" } }
+
+            val field = SettingsStore::class.java.getDeclaredField("settingsCollectorJob")
+            field.isAccessible = true
+            (field.get(store) as? Job)?.cancelAndJoin()
+
+            store.resetStoredField(SettingsStore.LOREBOOKS.name)
+            store.update { it.copy(botName = "AfterRestart") }
+            val after = withTimeout(5_000L) {
+                store.settingsFlow.first { !it.init && it.botName == "AfterRestart" }
+            }
+            assertTrue(after.lorebooks.isEmpty())
+        } finally {
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `largeStoredFieldsFlow waits for startup gate before reading old settings`() = runBlocking {
+        val root = temp.newFolder("gate-wait")
+        val file = File(root, "settings.preferences_pb")
+        val recovery = File(root, "recovery")
+        seedOversizedSettings(file, recovery, "Before")
+        val dataStoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val store = newStore(dataStore(file, dataStoreScope), storeScope, file, recovery)
+        AppStartupGate.resetForTest()
+        try {
+            AppStartupGate.armStartup()
+            AppStartupGate.preparePendingRestore()
+            val fieldsDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                store.largeStoredFieldsFlow(minChars = 100_000).first()
+            }
+            assertFalse(
+                "flow must wait for pending restore gate before emitting old fields",
+                fieldsDeferred.isCompleted,
+            )
+            AppStartupGate.markReady()
+            val fields = withTimeout(5_000L) { fieldsDeferred.await() }
+            assertEquals(listOf(SettingsStore.LOREBOOKS.name), fields.map { it.first })
+        } finally {
+            runCatching { AppStartupGate.markReady() }
+            AppStartupGate.resetForTest()
+            dataStoreScope.cancelAndJoin()
+            storeScope.cancelAndJoin()
         }
     }
 }

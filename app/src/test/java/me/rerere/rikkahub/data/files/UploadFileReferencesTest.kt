@@ -69,6 +69,22 @@ class UploadFileReferencesTest {
         assertFalse(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 0))
         assertTrue(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = null))
 
+        // Out-of-range or negative selected indexes fail closed instead of scanning branch 0.
+        val branchZeroHit = JsonArray(
+            listOf(JsonPrimitive("""{"role":"user","parts":[{"type":"text","text":"see $uri"}]}"""))
+        ).toString()
+        assertFalse(messageJsonReferencesUploadPath(branchZeroHit, relative, filesDir, selectedIndex = 1))
+        assertFalse(messageJsonReferencesUploadPath(branchZeroHit, relative, filesDir, selectedIndex = -1))
+        assertFalse(messageJsonReferencesUploadPath(branchZeroHit, relative, filesDir, selectedIndex = Int.MAX_VALUE))
+        assertFalse(
+            messageJsonReferencesUploadPath(
+                """{"role":"user","parts":[{"type":"text","text":"see $uri"}]}""",
+                relative,
+                filesDir,
+                selectedIndex = 0,
+            )
+        )
+
         val bodyOnly = JsonArray(listOf(JsonPrimitive("""{"text":"upload/a b!.png"}"""))).toString()
         assertFalse(messageJsonReferencesUploadPath(bodyOnly, relative, filesDir, selectedIndex = null))
 
@@ -95,6 +111,24 @@ class UploadFileReferencesTest {
             listOf(JsonPrimitive("""{"url":"file:///other/path/$relative"}"""))
         ).toString()
         assertFalse(messageJsonReferencesUploadPath(external, relative, filesDir, selectedIndex = null))
+    }
+
+    @Test
+    fun `delete protection scans unselected branches conservatively`() {
+        val relative = "upload/a b!.png"
+        val uri = appFileUri(relative)
+        val json = JsonArray(
+            listOf(
+                JsonPrimitive("""{"role":"user","parts":[{"type":"text","text":"see $uri"}]}"""),
+                JsonPrimitive("""{"role":"user","parts":[{"type":"text","text":"nothing"}]}"""),
+            )
+        ).toString()
+        assertFalse(messageJsonReferencesUploadPath(json, relative, filesDir, selectedIndex = 0))
+        assertFalse(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 1))
+        assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 0))
+        // Invalid selected index conservatively scans all branches for delete protection.
+        assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = 9))
+        assertTrue(messageJsonReferencesUploadPathOutsideSelectedBranch(json, relative, filesDir, selectedIndex = -1))
     }
 
     @Test

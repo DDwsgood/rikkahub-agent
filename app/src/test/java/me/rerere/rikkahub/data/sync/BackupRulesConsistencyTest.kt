@@ -71,8 +71,14 @@ class BackupRulesConsistencyTest {
     private fun List<Rule>.hasInclude(path: String): Boolean =
         any { !it.exclude && it.domain == "file" && it.path == path }
 
+    private fun List<Rule>.hasSharedPrefInclude(path: String): Boolean =
+        any { !it.exclude && it.domain == "sharedpref" && it.path == path }
+
     private fun List<Rule>.hasFileExclude(path: String): Boolean =
         any { it.exclude && it.domain == "file" && it.path == path }
+
+    private fun List<Rule>.hasSharedPrefExclude(path: String): Boolean =
+        any { it.exclude && it.domain == "sharedpref" && it.path == path }
 
     private fun List<Rule>.excludesDomain(domain: String): Boolean =
         any { it.exclude && it.domain == domain }
@@ -99,6 +105,19 @@ class BackupRulesConsistencyTest {
             "upload/",
             "datastore/core_memory.preferences_pb",
             "datastore/workflow_timecron_slot_checkpoints.preferences_pb",
+        )
+        val requiredSharedPrefIncludes = listOf(
+            "web_file_ownership.xml",
+        )
+        val requiredSharedPrefExcludes = setOf(
+            "web_auth_credentials.xml",
+            "skill_secrets.xml",
+            "headless_conversations.xml",
+            "crash_handler.xml",
+            "rikkahub.preferences.xml",
+            "cron_daily_keepalive_state.xml",
+            "fts_index_recovery.xml",
+            "local_llm_native_crash_sweep.xml",
         )
         val requiredFileExcludes = listOf(
             "datastore/settings.preferences_pb",
@@ -131,8 +150,14 @@ class BackupRulesConsistencyTest {
             requiredIncludes.forEach { path ->
                 assertTrue("$name backup rules must include $path", rules.hasInclude(path))
             }
+            requiredSharedPrefIncludes.forEach { path ->
+                assertTrue("$name backup rules must include sharedpref/$path", rules.hasSharedPrefInclude(path))
+            }
             requiredFileExcludes.forEach { path ->
                 assertTrue("$name backup rules must exclude $path", rules.hasFileExclude(path))
+            }
+            requiredSharedPrefExcludes.forEach { path ->
+                assertTrue("$name backup rules must exclude sharedpref/$path", rules.hasSharedPrefExclude(path))
             }
             assertTrue("$name must exclude database domain", rules.excludesDomain("database"))
             assertTrue("$name must exclude sharedpref domain", rules.excludesDomain("sharedpref"))
@@ -140,6 +165,16 @@ class BackupRulesConsistencyTest {
                 "$name must not include unexpected file paths",
                 requiredIncludes.toSet(),
                 rules.filter { !it.exclude && it.domain == "file" }.map { it.path }.toSet(),
+            )
+            assertEquals(
+                "$name must not include unexpected sharedpref paths",
+                requiredSharedPrefIncludes.toSet(),
+                rules.filter { !it.exclude && it.domain == "sharedpref" }.map { it.path }.toSet(),
+            )
+            assertEquals(
+                "$name must exclude exactly the sensitive sharedpref set",
+                requiredSharedPrefExcludes,
+                rules.filter { it.exclude && it.domain == "sharedpref" }.map { it.path }.toSet(),
             )
             assertEquals(
                 "$name contains duplicate rules",
@@ -165,6 +200,16 @@ class BackupRulesConsistencyTest {
             "legacy and API 31+ device-transfer file excludes diverged",
             legacy.filter { it.exclude && it.domain == "file" }.toSet(),
             transfer.filter { it.exclude && it.domain == "file" }.toSet(),
+        )
+        assertEquals(
+            "legacy and API 31+ sharedpref rules diverged",
+            legacy.filter { it.domain == "sharedpref" }.toSet(),
+            cloud.filter { it.domain == "sharedpref" }.toSet(),
+        )
+        assertEquals(
+            "legacy and API 31+ device-transfer sharedpref rules diverged",
+            legacy.filter { it.domain == "sharedpref" }.toSet(),
+            transfer.filter { it.domain == "sharedpref" }.toSet(),
         )
     }
 }

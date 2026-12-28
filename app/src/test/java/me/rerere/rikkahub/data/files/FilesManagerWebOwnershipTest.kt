@@ -161,6 +161,29 @@ class FilesManagerWebOwnershipTest {
     }
 
     @Test
+    fun `upload writes refuse a symlinked upload directory and leave outside target untouched`() = runBlocking {
+        val outside = tmp.newFolder("outside-write")
+        Files.createSymbolicLink(File(filesDir, "upload").toPath(), outside.toPath())
+
+        val bytesError = runCatching {
+            manager.saveUploadFromBytes("escape".toByteArray(), "evil.txt", "text/plain")
+        }.exceptionOrNull()
+        val textError = runCatching {
+            manager.saveUploadText("escape text")
+        }.exceptionOrNull()
+        val chatTextError = runCatching { manager.createChatTextFile("escape chat") }.exceptionOrNull()
+
+        assertTrue("expected symlink refusal, got $bytesError", bytesError != null)
+        assertTrue("expected symlink refusal, got $textError", textError != null)
+        assertTrue("expected symlink refusal, got $chatTextError", chatTextError != null)
+        assertTrue(
+            "symlink write must not create files outside: ${outside.listFiles()?.toList()}",
+            outside.listFiles().orEmpty().isEmpty(),
+        )
+        assertTrue("failed writes must not create DB rows", dao.rows.isEmpty())
+    }
+
+    @Test
     fun `refused symlinked upload root keeps file row and ownership`() = runBlocking {
         val outside = tmp.newFolder("outside-ownership")
         val kept = File(outside, "a.txt").apply { writeText("keep") }

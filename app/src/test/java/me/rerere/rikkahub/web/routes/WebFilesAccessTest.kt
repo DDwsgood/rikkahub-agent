@@ -57,6 +57,7 @@ class WebFilesAccessTest {
 
     private class FakeReferenceStore : WebFileReferenceStore {
         val visibleConversationRefs = mutableSetOf<String>()
+        val visibleConversationUnselectedRefs = mutableSetOf<String>()
         val nonVisibleConversationRefs = mutableSetOf<String>()
         val visibleSettingsRefs = mutableSetOf<String>()
         val otherSettingsRefs = mutableSetOf<String>()
@@ -68,6 +69,11 @@ class WebFilesAccessTest {
             requestedAssistantIds += assistantId
             return relativePath in visibleConversationRefs
         }
+
+        override suspend fun isReferencedByVisibleConversationOutsideSelectedBranch(
+            relativePath: String,
+            assistantId: Uuid,
+        ): Boolean = relativePath in visibleConversationUnselectedRefs
 
         override suspend fun isReferencedByNonVisibleConversation(relativePath: String, assistantId: Uuid): Boolean {
             requestedAssistantIds += assistantId
@@ -258,6 +264,26 @@ class WebFilesAccessTest {
             "upload/conv.png",
             f.access.requireDeletableEntity(uploadEntity(relativePath = "upload/conv.png")),
         )
+    }
+
+    @Test
+    fun `delete is blocked by an unselected branch of a visible conversation without granting visibility`() = runBlocking {
+        val f = fixture()
+        f.references.visibleConversationUnselectedRefs += "upload/branch.png"
+
+        // Visibility still only follows the selected branch (ownership absent here).
+        assertFalse(f.access.isVisible("upload/branch.png"))
+        val readError = failureOf { f.access.requireVisiblePath("upload/branch.png") }
+        assertTrue(readError is NotFoundException)
+
+        // A Web-owned file referenced by an unselected visible branch is protected from delete.
+        f.access.claimUpload("upload/branch.png")
+        assertTrue(f.access.isVisible("upload/branch.png"))
+        val deleteError = failureOf {
+            f.access.requireDeletableEntity(uploadEntity(relativePath = "upload/branch.png"))
+        }
+        assertTrue(deleteError is NotFoundException)
+        assertEquals(WEB_FILE_NOT_FOUND, deleteError?.message)
     }
 
     @Test

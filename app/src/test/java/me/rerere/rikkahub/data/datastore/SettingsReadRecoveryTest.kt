@@ -17,6 +17,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -109,5 +110,42 @@ class SettingsReadRecoveryTest {
         SettingsStore.restoreInto(live, file, originals, Settings(botName = "Restored"))
         withTimeout(5_000) { store.settingsFlow.first { it.botName == "Restored" } }
         assertFalse(originals.exists())
+    }
+
+    @Test
+    fun `settings restore snapshot rolls back healthy datastore changes`() = runBlocking {
+        val dir = tmp.newFolder("snapshot")
+        val file = File(dir, "settings.preferences_pb")
+        val live = dataStore(file)
+        val store = settingsStore(live)
+        store.update { it.copy(botName = "Old") }
+        val snapshot = SettingsStore.captureRestoreSnapshot(live, file)
+        assertTrue("healthy settings must capture preferences", snapshot.preferences != null)
+
+        SettingsStore.restoreInto(live, file, File(tmp.root, "originals-healthy"), Settings(botName = "New"))
+        withTimeout(5_000) { live.data.first()[SettingsStore.BOT_NAME] == "New" }
+
+        SettingsStore.rollbackRestore(live, file, snapshot)
+        assertEquals("Old", live.data.first()[SettingsStore.BOT_NAME])
+        assertEquals("Old", settingsStore(live).settingsFlow.first { !it.init }.botName)
+    }
+
+    @Test
+    fun `settings restore snapshot restores exact bytes for a corrupted original file`() = runBlocking {
+        val dir = tmp.newFolder("snapshot-corrupt")
+        val file = File(dir, "settings.preferences_pb").apply { writeBytes(garbage) }
+        val origins = File(tmp.root, "originals-corrupt")
+        val live = dataStore(file)
+        assertTrue(runCatching { live.data.first() }.exceptionOrNull() is CorruptionException)
+        val snapshot = SettingsStore.captureRestoreSnapshot(live, file)
+        assertNull("corrupted settings cannot produce Preferences", snapshot.preferences)
+        assertArrayEquals(garbage, snapshot.originalFileBytes)
+
+        SettingsStore.restoreInto(live, file, origins, Settings(botName = "Restored"))
+        assertFalse("restore must replace the corrupted file", file.readBytes().contentEquals(garbage))
+
+        SettingsStore.rollbackRestore(live, file, snapshot)
+        assertArrayEquals("rollback must restore the exact corrupted bytes", garbage, file.readBytes())
+        assertTrue(runCatching { live.data.first() }.exceptionOrNull() is CorruptionException)
     }
 }

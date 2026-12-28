@@ -3,7 +3,12 @@ package me.rerere.rikkahub.data.files
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +18,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.uuid.Uuid
 
 class WebFileOwnershipTest {
@@ -21,6 +27,7 @@ class WebFileOwnershipTest {
 
     private class FakePrefsContext : ContextWrapper(null) {
         var rejectCommits = false
+        var beforeCommit: (() -> Unit)? = null
         val values = mutableMapOf<String, Any>()
         private val prefs = object : SharedPreferences {
             override fun getAll(): MutableMap<String, *> = values.toMutableMap()
@@ -82,6 +89,7 @@ class WebFileOwnershipTest {
             override fun clear(): SharedPreferences.Editor = apply { clearRequested = true }
 
             override fun commit(): Boolean {
+                owner.beforeCommit?.invoke()
                 if (clearRequested) values.clear()
                 pending.forEach { (key, value) ->
                     if (value == null || value === removed) values.remove(key) else values[key] = value!!
@@ -199,6 +207,104 @@ class WebFileOwnershipTest {
         }.exceptionOrNull()
         assertTrue(error is IllegalStateException)
         assertEquals("failed restore must keep previous ownership", aliveOwner, store.ownerOf("upload/alive.png"))
+    }
+
+    @Test
+    fun `prune and restore clean malformed raw keys from shared prefs`() = runBlocking {
+        val context = FakePrefsContext()
+        val store = SharedPrefsWebFileOwnershipStore(context)
+        val filesDir = temporary.newFolder("files-malformed")
+        uploadFile(filesDir, "upload/alive.png")
+        val aliveOwner = Uuid.random()
+        context.values["upload/alive.png"] = aliveOwner.toString()
+        context.values["upload/../escape.png"] = Uuid.random().toString()
+        context.values["upload/bad-id.png"] = "not-a-uuid"
+        context.values["images/not-upload.png"] = Uuid.random().toString()
+        context.values["upload/non-string.png"] = 42
+
+        store.pruneMissing(filesDir)
+
+        assertEquals(setOf("upload/alive.png"), context.values.keys)
+        assertEquals(aliveOwner.toString(), context.values["upload/alive.png"])
+
+        context.values["upload/restored.png"] = Uuid.random().toString()
+        context.values["upload/../escape2.png"] = Uuid.random().toString()
+        uploadFile(filesDir, "upload/restored.png")
+        store.restoreFromBackup(emptyMap(), filesDir)
+        assertEquals(setOf("upload/alive.png", "upload/restored.png"), context.values.keys)
+    }
+
+    @Test
+    fun `concurrent prune does not lose a claim and restore does not resurrect a release`() = runBlocking {
+        val context = FakePrefsContext()
+        val store = SharedPrefsWebFileOwnershipStore(context)
+        val filesDir = temporary.newFolder("files-concurrent")
+        uploadFile(filesDir, "upload/stale.png")
+        uploadFile(filesDir, "upload/claimed.png")
+        uploadFile(filesDir, "upload/released.png")
+        val staleOwner = Uuid.random()
+        val releasedOwner = Uuid.random()
+        context.values["upload/stale.png"] = staleOwner.toString()
+        context.values["upload/released.png"] = releasedOwner.toString()
+        context.values["upload/missing.png"] = Uuid.random().toString()
+
+        // Pause prune after it has read the ownership snapshot and queued its commit.
+        val pruneCommitReached = CompletableDeferred<Unit>()
+        val releasePruneCommit = CompletableDeferred<Unit>()
+        val paused = AtomicBoolean(false)
+        context.beforeCommit = {
+            if (paused.compareAndSet(false, true)) {
+                pruneCommitReached.complete(Unit)
+                runBlocking { releasePruneCommit.await() }
+            }
+        }
+        val pruneJob = launch(Dispatchers.Default) {
+            store.pruneMissing(filesDir)
+        }
+        withTimeout(5_000) { pruneCommitReached.await() }
+
+        val claimOwner = Uuid.random()
+        val claimJob = launch(Dispatchers.Default) { store.claim("upload/claimed.png", claimOwner) }
+        // The mutex must keep claim from overtaking prune's in-flight read/modify/write.
+        assertNull(withTimeoutOrNull(150) { claimJob.join() })
+        releasePruneCommit.complete(Unit)
+        claimJob.join()
+        pruneJob.join()
+        assertEquals(claimOwner, store.ownerOf("upload/claimed.png"))
+        assertEquals(
+            mapOf(
+                "upload/stale.png" to staleOwner,
+                "upload/claimed.png" to claimOwner,
+                "upload/released.png" to releasedOwner,
+            ),
+            store.snapshot(),
+        )
+
+        // Pause a restore commit while a release must wait, then ensure the released entry
+        // cannot be resurrected by restore's older snapshot.
+        context.beforeCommit = null
+        val restoreCommitReached = CompletableDeferred<Unit>()
+        val releaseRestoreCommit = CompletableDeferred<Unit>()
+        val restorePaused = AtomicBoolean(false)
+        context.beforeCommit = {
+            if (restorePaused.compareAndSet(false, true)) {
+                restoreCommitReached.complete(Unit)
+                runBlocking { releaseRestoreCommit.await() }
+            }
+        }
+        val restoreJob = launch(Dispatchers.Default) {
+            store.restoreFromBackup(
+                mapOf("upload/released.png" to Uuid.random()),
+                filesDir,
+            )
+        }
+        withTimeout(5_000) { restoreCommitReached.await() }
+        val releaseJob = launch(Dispatchers.Default) { store.release("upload/released.png") }
+        assertNull(withTimeoutOrNull(150) { releaseJob.join() })
+        releaseRestoreCommit.complete(Unit)
+        restoreJob.join()
+        releaseJob.join()
+        assertNull(store.ownerOf("upload/released.png"))
     }
 
     @Test

@@ -235,6 +235,133 @@ class PendingRestoreTest {
         assertEquals("font", File(temporary.root, "files/fonts/custom.ttf").readText())
     }
 
+    private fun stageFull(restore: PendingRestore, withOwnership: Boolean = true): File =
+        restore.createStagingDirectory().also { staging ->
+            write(File(staging, "payload/database/rikka_hub"), "new database")
+            write(File(staging, "payload/files/upload/photo"), "new photo")
+            write(File(staging, "settings.json"), "new settings")
+            if (withOwnership) {
+                PendingRestore.writeDurably(
+                    File(staging, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY),
+                    """{"version":1,"owners":{}}""",
+                )
+            }
+            restore.publish(staging)
+        }
+
+    @Test fun ownershipFailureRollsBackFilesAndDatabaseAndLeavesSettingsUntouched() = runBlocking {
+        write(database(), "old database")
+        write(File(temporary.root, "files/upload/photo"), "old photo")
+        stageFull(restore())
+        var settings = "old settings"
+        var owners = "old owners"
+        var settingsRestored = false
+        try {
+            restore().applyWithOwnership(
+                restoreOwnership = {
+                    owners = "new owners"
+                    throw IOException("prefs commit failed")
+                },
+                rollbackOwnership = { owners = "old owners" },
+                rollbackSettings = { settings = "old settings" },
+            ) { json ->
+                settingsRestored = true
+                settings = json
+            }
+            error("Expected failure")
+        } catch (e: RestoreFailedException) {
+            assertTrue(e.cause is IOException)
+        }
+
+        assertEquals("old database", database().readText())
+        assertEquals("old photo", File(temporary.root, "files/upload/photo").readText())
+        assertFalse("settings must not be applied before ownership succeeds", settingsRestored)
+        assertEquals("old settings", settings)
+        assertEquals("old owners", owners)
+        assertFalse(File(temporary.root, "restore/pending").exists())
+    }
+
+    @Test fun beforeCommitFailureRollsBackOwnershipSettingsFilesAndDatabase() = runBlocking {
+        write(database(), "old database")
+        write(File(temporary.root, "files/upload/photo"), "old photo")
+        stageFull(restore())
+        var settings = "old settings"
+        var owners = "old owners"
+        try {
+            restore().applyWithOwnership(
+                beforeCommit = {
+                    assertEquals("new database", database().readText())
+                    assertEquals("new photo", File(temporary.root, "files/upload/photo").readText())
+                    assertEquals("new settings", settings)
+                    assertEquals("new owners", owners)
+                    throw IOException("marker commit failed")
+                },
+                restoreOwnership = { owners = "new owners" },
+                rollbackOwnership = { owners = "old owners" },
+                rollbackSettings = { settings = "old settings" },
+            ) { json -> settings = json }
+            error("Expected failure")
+        } catch (e: RestoreFailedException) {
+            assertTrue(e.cause is IOException)
+        }
+
+        assertEquals("old database", database().readText())
+        assertEquals("old photo", File(temporary.root, "files/upload/photo").readText())
+        assertEquals("old settings", settings)
+        assertEquals("old owners", owners)
+        assertFalse(File(temporary.root, "restore/pending").exists())
+    }
+
+    @Test fun legacyBackupWithoutOwnershipRestoresSettingsFilesAndDatabase() = runBlocking {
+        write(database(), "old database")
+        write(File(temporary.root, "files/upload/photo"), "old photo")
+        stageFull(restore(), withOwnership = false)
+        var settings = "old settings"
+        var owners = "old owners"
+        var ownershipCalled = false
+        val applied = restore().applyWithOwnership(
+            restoreOwnership = { ownershipCalled = true },
+            rollbackOwnership = { owners = "rollback must not run" },
+            rollbackSettings = { settings = "rollback must not run" },
+        ) { json -> settings = json }
+
+        assertTrue(applied)
+        assertEquals("new database", database().readText())
+        assertEquals("new photo", File(temporary.root, "files/upload/photo").readText())
+        assertEquals("new settings", settings)
+        assertEquals("old owners", owners)
+        assertFalse(ownershipCalled)
+        assertFalse(File(temporary.root, "restore/pending").exists())
+    }
+
+    @Test fun rollbackFailureBlocksStartupWithRecoveryRequiredAndKeepsCauseAndSuppressed() = runBlocking {
+        write(database(), "old database")
+        write(File(temporary.root, "files/upload/photo"), "old photo")
+        stageFull(restore())
+        var settings = "old settings"
+        var owners = "old owners"
+        val error = runCatching {
+            restore().applyWithOwnership(
+                beforeCommit = { throw IOException("marker failed") },
+                restoreOwnership = { owners = "new owners" },
+                rollbackOwnership = { owners = "old owners" },
+                rollbackSettings = { throw IllegalStateException("settings rollback failed") },
+            ) { json -> settings = json }
+        }.exceptionOrNull()
+
+        assertTrue("expected RestoreRecoveryRequiredException, got $error", error is RestoreRecoveryRequiredException)
+        assertTrue(error!!.cause is IOException)
+        assertTrue(
+            "rollback failure must be suppressed on the original cause",
+            error.cause!!.suppressed.any { it.message == "settings rollback failed" },
+        )
+        assertTrue("pending journal must remain for recovery", File(temporary.root, "restore/pending").isDirectory)
+        assertEquals("old database", database().readText())
+        assertEquals("old photo", File(temporary.root, "files/upload/photo").readText())
+        assertEquals("old owners", owners)
+        assertEquals("failed settings rollback leaves new settings while startup is blocked", "new settings", settings)
+    }
+
     @Test fun ownershipCallbackRunsAfterFilesInstallAndRollsBackOnFailure() = runBlocking {
         write(File(temporary.root, "files/upload/photo"), "old photo")
         val restore = restore()

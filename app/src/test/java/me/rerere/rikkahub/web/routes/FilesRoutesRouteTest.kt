@@ -45,12 +45,20 @@ class FilesRoutesRouteTest {
     @get:Rule
     val tmp = TemporaryFolder()
 
-    @Before
-    fun setUp() {
+    companion object {
         // The app ships slf4j-android for logcat routing; its first SLF4J lookup on a plain
         // JVM fails (android.util.Log is unavailable), after which SLF4J remains usable in
-        // substitute mode. Absorb that one-time lookup before Ktor CIO starts.
-        runCatching { org.slf4j.LoggerFactory.getILoggerFactory() }
+        // substitute mode. Run that one-time probe under a synchronized lazy before Ktor CIO
+        // starts; lazy ensures parallel test methods do not race the initialization.
+        private val slf4jPrepared: Unit by lazy {
+            runCatching { org.slf4j.LoggerFactory.getILoggerFactory() }
+            Unit
+        }
+    }
+
+    @Before
+    fun setUp() {
+        slf4jPrepared
     }
 
     private class FakeDao : ManagedFileDAO {

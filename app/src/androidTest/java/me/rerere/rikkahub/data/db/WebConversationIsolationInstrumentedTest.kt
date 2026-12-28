@@ -492,6 +492,18 @@ class WebConversationIsolationInstrumentedTest {
                 assertTrue(repo.hasVisibleFileReferenceForAssistant(rawName, WEB_MAIN_BOT_ASSISTANT_ID))
                 assertTrue(repo.hasVisibleFileReferenceForAssistant(encodedName, WEB_MAIN_BOT_ASSISTANT_ID))
                 assertFalse(repo.hasVisibleFileReferenceForAssistant("upload/unselected.png", WEB_MAIN_BOT_ASSISTANT_ID))
+                assertTrue(
+                    repo.hasVisibleConversationFileReferenceOutsideSelectedBranchForAssistant(
+                        "upload/unselected.png",
+                        WEB_MAIN_BOT_ASSISTANT_ID,
+                    )
+                )
+                assertFalse(
+                    repo.hasVisibleConversationFileReferenceOutsideSelectedBranchForAssistant(
+                        rawName,
+                        WEB_MAIN_BOT_ASSISTANT_ID,
+                    )
+                )
                 assertFalse(repo.hasVisibleFileReferenceForAssistant(hiddenRaw, WEB_MAIN_BOT_ASSISTANT_ID))
                 assertTrue(repo.hasNonVisibleFileReferenceForAssistant(hiddenRaw, WEB_MAIN_BOT_ASSISTANT_ID))
                 assertTrue(
@@ -546,6 +558,7 @@ class WebConversationIsolationInstrumentedTest {
                 "upload/draft.png",
                 "upload/artifact.png",
                 "upload/hidden file!.png",
+                "upload/unselected-branch.png",
             )
             paths.forEach { File(filesDir, it).apply { parentFile!!.mkdirs(); writeText("x") } }
 
@@ -553,6 +566,14 @@ class WebConversationIsolationInstrumentedTest {
             val hidden = Uuid.random()
             insertConversation(visible, mainBotId, "Visible")
             insertConversation(hidden, legacyAssistantId, "Hidden")
+            insertMessageNode(
+                visible,
+                listOf(
+                    UIMessage.user(androidFileUri(File(upload, "unselected-branch.png").path)),
+                    UIMessage.user("selected branch"),
+                ),
+                selectIndex = 1,
+            )
             insertMessageNode(
                 hidden,
                 listOf(

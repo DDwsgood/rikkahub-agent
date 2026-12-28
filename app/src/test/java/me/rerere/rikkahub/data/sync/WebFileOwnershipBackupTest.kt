@@ -11,7 +11,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
 import me.rerere.rikkahub.data.files.WebFileOwnershipCodec
 import me.rerere.rikkahub.data.files.WebFileOwnershipStore
@@ -42,7 +45,10 @@ class WebFileOwnershipBackupTest {
 
     private class FakeOwnershipStore(
         var owners: LinkedHashMap<String, Uuid> = linkedMapOf(),
+        var restoreFailuresRemaining: Int = 0,
     ) : WebFileOwnershipStore {
+        var restoreCalls = 0
+
         override suspend fun ownerOf(relativePath: String): Uuid? = owners[relativePath]
 
         override suspend fun claim(relativePath: String, assistantId: Uuid) {
@@ -56,6 +62,7 @@ class WebFileOwnershipBackupTest {
         override suspend fun snapshot(): Map<String, Uuid> = owners.toMap()
 
         override suspend fun restoreFromBackup(entries: Map<String, Uuid>, filesDir: File) {
+            restoreCalls += 1
             val merged = LinkedHashMap<String, Uuid>()
             for ((path, owner) in owners) {
                 if (File(filesDir, path).isFile) merged[path] = owner
@@ -64,6 +71,10 @@ class WebFileOwnershipBackupTest {
                 if (File(filesDir, path).isFile) merged[path] = owner
             }
             owners = merged
+            if (restoreFailuresRemaining > 0) {
+                restoreFailuresRemaining -= 1
+                throw IllegalStateException("simulated ownership restore failure")
+            }
         }
 
         override suspend fun pruneMissing(filesDir: File) {
@@ -72,6 +83,7 @@ class WebFileOwnershipBackupTest {
     }
 
     private fun fakeContext(root: File): Context = object : ContextWrapper(null) {
+        override fun getApplicationContext(): Context = this
         override fun getCacheDir(): File = File(root, "cache").apply { mkdirs() }
         override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
         override fun getNoBackupFilesDir(): File = File(root, "no-backup").apply { mkdirs() }
@@ -217,6 +229,116 @@ class WebFileOwnershipBackupTest {
         }
         assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
         assertTrue(ownership.owners.isEmpty())
+    }
+
+    @Test
+    fun `settings files database and ownership roll back on failure and legacy backup without ownership restores`() = runBlocking {
+        val root = temp.newFolder("restore-rollback")
+        val context = fakeContext(root)
+        val restore = PendingRestore(
+            root = File(context.noBackupFilesDir, "backup-restore"),
+            databaseFile = context.getDatabasePath(SQLiteConfiguration.DATABASE_NAME),
+            filesDir = context.filesDir,
+        )
+        SettingsStore.restoreBeforeInitialization(context, Settings(botName = "Old Bot"))
+        val oldSettings = SettingsStore.captureRestoreSnapshot(context)
+        assertEquals("Old Bot", oldSettings.preferences?.get(SettingsStore.BOT_NAME))
+
+        val upload = File(context.filesDir, "upload").apply { mkdirs() }
+        File(upload, "photo.txt").writeText("old photo")
+        val database = context.getDatabasePath(SQLiteConfiguration.DATABASE_NAME).apply {
+            parentFile!!.mkdirs()
+            writeText("old database")
+        }
+        val oldOwner = Uuid.random()
+        val ownership = FakeOwnershipStore(linkedMapOf("upload/photo.txt" to oldOwner))
+        ownership.restoreFailuresRemaining = 1
+
+        suspend fun assertOldState() {
+            assertEquals("old database", database.readText())
+            assertEquals("old photo", File(upload, "photo.txt").readText())
+            assertFalse(File(upload, "new.txt").exists())
+            val restored = SettingsStore.captureRestoreSnapshot(context)
+            assertEquals(oldSettings.preferences?.asMap(), restored.preferences?.asMap())
+            assertEquals(mapOf("upload/photo.txt" to oldOwner), ownership.owners)
+            assertFalse("failed restore must isolate pending staging", restore.hasPending())
+        }
+
+        suspend fun stageNewArchive(name: String, botName: String, withOwnership: Boolean) {
+            val entries = mutableListOf<Pair<String, ByteArray>>(
+                "settings.json" to JsonInstant.encodeToString(Settings(botName = botName)).toByteArray(),
+                "database/${SQLiteConfiguration.DATABASE_NAME}" to "new database".toByteArray(),
+                "upload/photo.txt" to "new photo".toByteArray(),
+                "upload/new.txt" to "new file".toByteArray(),
+            )
+            if (withOwnership) {
+                entries += WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY to WebFileOwnershipCodec.encode(
+                    JsonInstant,
+                    mapOf(
+                        "upload/photo.txt" to Uuid.random(),
+                        "upload/new.txt" to Uuid.random(),
+                    ),
+                ).toByteArray()
+            }
+            BackupManager.stageBackupArchive(
+                restore = restore,
+                archive = zip(name, *entries.toTypedArray()),
+                includeDatabase = true,
+                includeFiles = true,
+                includeSettings = true,
+                databaseName = SQLiteConfiguration.DATABASE_NAME,
+            )
+        }
+
+        // Ownership failure after files/db install rolls back files, database, ownership and
+        // leaves settings untouched (ownership runs before settings).
+        stageNewArchive("ownership-failure.zip", "New Bot", withOwnership = true)
+        val ownershipFailure = runCatching {
+            BackupManager.applyPendingRestore(context, JsonInstant, ownership)
+        }.exceptionOrNull()
+        assertTrue("expected RestoreFailedException, got $ownershipFailure", ownershipFailure is RestoreFailedException)
+        assertOldState()
+
+        // beforeCommit (FTS marker) failure after settings/ownership install rolls back every
+        // subsystem to its previous value.
+        stageNewArchive("marker-failure.zip", "New Bot 2", withOwnership = true)
+        val markerFailure = runCatching {
+            BackupManager.applyPendingRestore(
+                context,
+                JsonInstant,
+                ownership,
+                beforeCommitHook = { throw IOException("simulated marker failure") },
+            )
+        }.exceptionOrNull()
+        assertTrue("expected RestoreFailedException, got $markerFailure", markerFailure is RestoreFailedException)
+        assertTrue(markerFailure?.cause is IOException)
+        assertOldState()
+
+        // Legacy archive without web_file_ownership.json still restores settings/files and
+        // prunes stale ownership after commit.
+        val legacyArchive = zip(
+            "legacy-settings.zip",
+            "settings.json" to JsonInstant.encodeToString(Settings(botName = "Legacy Bot")).toByteArray(),
+            "upload/legacy.txt" to "legacy file".toByteArray(),
+        )
+        BackupManager.stageBackupArchive(
+            restore = restore,
+            archive = legacyArchive,
+            includeDatabase = false,
+            includeFiles = true,
+            includeSettings = true,
+            databaseName = SQLiteConfiguration.DATABASE_NAME,
+        )
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant, ownership))
+        assertEquals("legacy file", File(upload, "legacy.txt").readText())
+        assertEquals("old photo", File(upload, "photo.txt").readText())
+        assertFalse(File(upload, "new.txt").exists())
+        assertEquals(
+            "Legacy Bot",
+            SettingsStore.captureRestoreSnapshot(context).preferences?.get(SettingsStore.BOT_NAME),
+        )
+        assertEquals(mapOf("upload/photo.txt" to oldOwner), ownership.owners)
+        assertFalse(restore.hasPending())
     }
 
     @Test

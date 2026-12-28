@@ -195,7 +195,9 @@ class OpenRouterAdmissionErrorTest {
         assertEquals(4_000L, noFieldHttp.retryAfterMs)
         assertEquals("openrouter_admission_control", noFieldHttp.limitSource)
         assertEquals(500, noFieldHttp.message?.length)
-        assertTrue(noFieldHttp.message.orEmpty().startsWith("[{\"metadata\":"))
+        // JsonArray keeps the existing recursive first-element semantics: the message is the
+        // bounded serialization of the first object, not the outer array wrapper.
+        assertTrue(noFieldHttp.message.orEmpty().startsWith("{\"metadata\":"))
     }
 
     @Test

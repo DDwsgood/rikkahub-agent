@@ -409,13 +409,58 @@ internal data class ScratchDirLayout(
             if (existingAttrs == null) {
                 // Missing nested spec directory: create it in place (parent-first specs order)
                 // instead of deleting the whole top-level tree and losing guest contents like /tmp.
-                WorkspaceSafeFiles.createDirectoryInPinnedDir(
-                    rootSds = rootSds,
-                    rootPath = rootPath,
-                    parentSds = sds,
-                    childName = leaf,
-                    failIfExists = false,
-                )
+                // Some parents (notably task /dev at 0555) are intentionally non-writable after
+                // their expected mode is applied; temporarily add owner-write on the already-open
+                // parent directory FD, create the child, then restore the parent's expected mode.
+                val parentRel = parentSegments.joinToString("/")
+                val parentExpected = runCatching {
+                    PosixFilePermissions.fromString(DIR_MODES[parentRel] ?: DEFAULT_DIR_MODE)
+                }.getOrNull()
+                val parentPerms = runCatching {
+                    sds.getFileAttributeView(PosixFileAttributeView::class.java)
+                        .readAttributes()
+                        .permissions()
+                }.getOrNull()
+                val expectedParentPermissions = if (parentExpected != null &&
+                    parentPerms != null &&
+                    PosixFilePermission.OWNER_WRITE !in parentPerms
+                ) {
+                    parentExpected
+                } else {
+                    null
+                }
+                if (expectedParentPermissions != null) {
+                    val writableParentPermissions =
+                        (parentPerms ?: emptySet()) + PosixFilePermission.OWNER_WRITE
+                    val madeWritable = runCatching {
+                        sds.getFileAttributeView(PosixFileAttributeView::class.java)
+                            .setPermissions(writableParentPermissions)
+                        true
+                    }.getOrDefault(false)
+                    if (!madeWritable) return@withPinnedDirAndRoot false
+                }
+                var created = true
+                try {
+                    WorkspaceSafeFiles.createDirectoryInPinnedDir(
+                        rootSds = rootSds,
+                        rootPath = rootPath,
+                        parentSds = sds,
+                        childName = leaf,
+                        failIfExists = false,
+                    )
+                } catch (_: Throwable) {
+                    created = false
+                }
+                if (expectedParentPermissions != null) {
+                    val restored = runCatching {
+                        sds.getFileAttributeView(PosixFileAttributeView::class.java)
+                            .setPermissions(expectedParentPermissions)
+                        true
+                    }.getOrDefault(false)
+                    if (!restored || !created) return@withPinnedDirAndRoot false
+                } else if (!created) {
+                    return@withPinnedDirAndRoot false
+                }
             } else if (existingAttrs.isSymbolicLink || !existingAttrs.isDirectory) {
                 return@withPinnedDirAndRoot false
             }

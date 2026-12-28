@@ -922,6 +922,18 @@ class ScratchOverlayHardeningTest {
             assertTrue(layout.varDir.resolve("lib/dpkg").isDirectory)
             assertPosixMode(layout.varDir.resolve("lib/dpkg"), "rwxr-xr-x")
 
+            // Missing nested spec under a non-writable 0555 parent (/dev/shm) is created in
+            // place after temporarily allowing parent write, preserving other dev contents.
+            Files.setPosixFilePermissions(layout.devDir.toPath(), PosixFilePermissions.fromString("rwx------"))
+            val devKeep = File(layout.devDir, "custom-dev.txt").apply { writeText("KEEP-DEV") }
+            layout.devDir.resolve("shm").deleteRecursively()
+            Files.setPosixFilePermissions(layout.devDir.toPath(), PosixFilePermissions.fromString("r-xr-xr-x"))
+            val devNestedPrep = prepareScratchOverlayForCommand(sourceRootfs, layout, emptyList())
+            assertTrue(devNestedPrep.repaired.contains("dev"))
+            assertTrue(layout.devDir.resolve("shm").isDirectory)
+            assertPosixMode(layout.devDir, "r-xr-xr-x")
+            assertEquals("KEEP-DEV", devKeep.readText())
+
             // A type anomaly still triggers full top-level tree repair (symlink must not be followed).
             val outside = File(tmpRoot, "outside-cache").apply { mkdirs() }
             val sentinel = File(outside, "keep").apply { writeText("OUTSIDE-CACHE") }

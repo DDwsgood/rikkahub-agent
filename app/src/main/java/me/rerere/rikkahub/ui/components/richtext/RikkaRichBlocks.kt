@@ -280,6 +280,40 @@ private fun GlassKpiGrid(items: List<KpiItem>) {
 }
 
 @Composable
+internal fun MediaCredit(item: MediaCandidate) {
+    val context = LocalContext.current
+    val page = publicImageUrl(item.page)
+    val license = publicImageUrl(item.licenseUrl)
+    val colors = MaterialTheme.colorScheme
+    if (page != null) {
+        Text(listOf(item.author, RichContentParser.extractDomain(page)).filter(String::isNotBlank).joinToString(" · "),
+            Modifier.clickable { context.openUrl(page) }, color = colors.primary, fontSize = 12.sp)
+    }
+    if (item.license.isNotBlank()) Text(item.license,
+        if (license != null) Modifier.clickable { context.openUrl(license) } else Modifier,
+        color = if (license == null) colors.onSurfaceVariant else colors.primary, fontSize = 12.sp)
+}
+
+@Composable
+private fun legacyImage(src: String, query: String, ratio: String, allowNetwork: Boolean): LoadedMedia? {
+    val context = LocalContext.current
+    var image by remember(src, query, ratio) { mutableStateOf<LoadedMedia?>(null) }
+    var requested by remember(src) { mutableStateOf(false) }
+    val url = publicImageUrl(src)
+    LaunchedEffect(src, query, ratio, allowNetwork, requested) {
+        image = when {
+            url != null -> MediaQueryResolver.load(context, MediaCandidate(url), allowNetwork || requested)
+            src.isBlank() && query.isNotBlank() -> MediaQueryResolver.resolve(context, MediaQuery(query, ratio = ratio), allowNetwork)
+            else -> null
+        }
+    }
+    if (url != null && !allowNetwork && image == null && !requested) {
+        TextButton(onClick = { requested = true }) { Text(stringResource(R.string.rikka_ui_load_image)) }
+    }
+    return image
+}
+
+@Composable
 private fun GlassMediaCard(
     card: RichBlock.MediaCard,
     allowNetwork: Boolean,
@@ -288,27 +322,10 @@ private fun GlassMediaCard(
 ) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val context = LocalContext.current
-    var resolvedImg by remember(card.img, card.query) { mutableStateOf(card.img) }
-    var imageFailed by remember(card.img, card.query, resolvedImg) { mutableStateOf(false) }
-
-    LaunchedEffect(card.img, card.query, allowNetwork, imageFailed) {
-        val needsLookup = resolvedImg == card.img && (resolvedImg.isEmpty() || imageFailed)
-        if (needsLookup && card.query.isNotEmpty() && allowNetwork) {
-            val found = MediaQueryResolver.resolveImage(context, card.query, allowNetwork = true)
-            if (!found.isNullOrEmpty() && found != resolvedImg) {
-                resolvedImg = found
-            }
-        }
-    }
-
-    val aspectRatio = remember(card.ratio) {
-        when (card.ratio.trim()) {
-            "2:3" -> 2f / 3f
-            "1:1" -> 1f
-            "16:9" -> 16f / 9f
-            else -> 4f / 3f
-        }
-    }
+    val image = legacyImage(card.img, card.query, card.ratio, allowNetwork)
+    val resolvedImg = image?.localUri.orEmpty()
+    var imageFailed by remember(resolvedImg) { mutableStateOf(false) }
+    val aspectRatio = mediaRatio(card.ratio.trim()) ?: image?.item?.aspect?.coerceIn(.5f, 2f) ?: 4f / 3f
     val hasImage = resolvedImg.isNotEmpty() && !imageFailed
     val isPortrait = aspectRatio < 0.9f
     val isHeroBanner = hasImage && !isPortrait && aspectRatio >= 1.5f
@@ -346,7 +363,7 @@ private fun GlassMediaCard(
                     model = resolvedImg,
                     contentDescription = card.title.takeIf { it.isNotEmpty() },
                     modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     onError = { imageFailed = true },
                 )
             }
@@ -381,7 +398,7 @@ private fun GlassMediaCard(
                                     .clickable {
                                         if (card.href.isNotEmpty()) context.openUrl(card.href)
                                     },
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.Fit,
                                 onState = { state ->
                                     if (state is AsyncImagePainter.State.Error) {
                                         imageFailed = true
@@ -422,7 +439,7 @@ private fun GlassMediaCard(
                                         .clickable {
                                             if (card.href.isNotEmpty()) context.openUrl(card.href)
                                         },
-                                    contentScale = ContentScale.Crop,
+                                    contentScale = ContentScale.Fit,
                                     onState = { state ->
                                         if (state is AsyncImagePainter.State.Error) {
                                             imageFailed = true
@@ -444,6 +461,7 @@ private fun GlassMediaCard(
                 }
             }
         }
+        image?.item?.let { MediaCredit(it) }
     }
 }
 
@@ -512,24 +530,14 @@ private fun GlassGallery(
     allowNetwork: Boolean,
 ) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val context = LocalContext.current
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(photos) { photo ->
-            var resolvedSrc by remember(photo.src, photo.query) { mutableStateOf(photo.src) }
-            var failed by remember(photo.src, photo.query, resolvedSrc) { mutableStateOf(false) }
-
-            LaunchedEffect(photo.src, photo.query, allowNetwork, failed) {
-                val needsLookup = resolvedSrc == photo.src && (resolvedSrc.isEmpty() || failed)
-                if (needsLookup && photo.query.isNotEmpty() && allowNetwork) {
-                    val found = MediaQueryResolver.resolveImage(context, photo.query, allowNetwork = true)
-                    if (!found.isNullOrEmpty() && found != resolvedSrc) {
-                        resolvedSrc = found
-                    }
-                }
-            }
+            val image = legacyImage(photo.src, photo.query, "4:3", allowNetwork)
+            val resolvedSrc = image?.localUri.orEmpty()
+            var failed by remember(resolvedSrc) { mutableStateOf(false) }
 
             if (resolvedSrc.isNotEmpty() && !failed) {
                 Column(
@@ -549,10 +557,11 @@ private fun GlassGallery(
                             model = resolvedSrc,
                             contentDescription = photo.caption.takeIf { it.isNotEmpty() },
                             modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
+                            contentScale = ContentScale.Fit,
                             onError = { failed = true },
                         )
                     }
+                    image?.item?.let { MediaCredit(it) }
                     if (photo.caption.isNotEmpty() || photo.source.isNotEmpty()) {
                         Column(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),

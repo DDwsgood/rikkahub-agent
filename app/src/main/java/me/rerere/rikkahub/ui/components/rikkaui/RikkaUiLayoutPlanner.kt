@@ -53,7 +53,7 @@ internal object RikkaUiLayoutPlanner {
             "icon", "divider", "badge", "Number" -> RowItemKind.COMPACT_ATOM
             "Button" -> RowItemKind.BUTTON
             "card", "box", "grid", "grid-item",
-            "Callout", "MetricRow", "Stat", "Chart", "DataTable",
+            "Callout", "MetricRow", "Stat", "Chart", "DataTable", "Flow", "Tree", "Sequence", "Plot", "Media",
             "Slider", "Progress", "Stepper", "Toggle",
             "SearchImage", "image", "Skeleton", "Quiz", "Flashcard", "TextInput", "QRCode",
             "Gauge", "Collapsible", "Tabs", "Steps", "svg", "row", "Segmented",

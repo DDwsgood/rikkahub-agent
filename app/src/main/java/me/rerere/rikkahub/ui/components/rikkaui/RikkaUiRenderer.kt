@@ -22,9 +22,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -69,7 +67,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.boundsInWindow
@@ -100,9 +97,8 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.ui.components.message.RikkaWidgetCard
 import me.rerere.rikkahub.ui.components.richtext.InlineMathText
 import me.rerere.rikkahub.ui.components.richtext.LegacyRichContent
-import me.rerere.rikkahub.ui.components.richtext.MediaQueryResolver
+import me.rerere.rikkahub.ui.components.richtext.MediaCandidate
 import me.rerere.rikkahub.ui.components.richtext.RichContentParser
-import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.table.DataTable
 import me.rerere.rikkahub.ui.components.ui.acrylicDividerColor
 import me.rerere.rikkahub.ui.components.ui.acrylicSubSurfaceTint
@@ -132,6 +128,7 @@ internal fun RikkaUiView(
     surfaceKey: String? = null,
     viewerId: Uuid? = LocalRikkaUiHost.current.conversationId,
     pinnedId: String? = null,
+    media: Map<String, MediaCandidate> = LocalMediaReferences.current,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -272,6 +269,18 @@ internal fun RikkaUiView(
         }
     }
 
+    // Read wall time on every tick and on resume. Never advance a persisted counter.
+    LaunchedEffect(surface, surface.clocks, isVisibleOnScreen, lifecycleOwner) {
+        if (!isVisibleOnScreen || surface.clocks.isEmpty()) return@LaunchedEffect
+        val interval = if (surface.clocks.containsValue(true)) 1000L else 60_000L
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (isActive) {
+                surface.refreshClocks(java.time.ZonedDateTime.now())
+                delay(interval - System.currentTimeMillis() % interval)
+            }
+        }
+    }
+
     // Lifecycle & visibility-aware `<timer interval={...} running={...} maxTicks={...} on:tick={...} />`
     for (timerDecl in surface.timers) {
         val tickRead = surface.version.intValue
@@ -336,6 +345,8 @@ internal fun RikkaUiView(
         dark = dark,
         streaming = streaming,
         allowMediaNetwork = allowMediaQueryNetwork,
+        mediaOwner = effectiveSurfaceKey.takeIf { surfaceKey != null },
+        media = media,
         onClickCitation = onClickCitation,
         renderMarkdown = renderMarkdown,
         renderArtifact = renderArtifact,
@@ -361,6 +372,7 @@ internal fun RikkaUiView(
                         conversationId = viewerId?.toString(),
                         persistKey = surface.primaryPersistKey,
                         pinnedAtMs = System.currentTimeMillis(),
+                        media = media.filterKeys { it in cardSource },
                     ))
                     toastMsg = context.getString(R.string.rikka_ui_pinned_toast)
                 }
@@ -486,6 +498,8 @@ internal data class RenderCtx(
     val onClickCitation: (String) -> Unit,
     val renderMarkdown: @Composable (String) -> Unit,
     val renderArtifact: @Composable (String) -> Unit,
+    val media: Map<String, MediaCandidate> = emptyMap(),
+    val mediaOwner: String? = null,
     val inRow: Boolean = false,
     val cardDepth: Int = 0,
     val isDraggingControl: MutableState<Boolean> = mutableStateOf(false),
@@ -1223,7 +1237,7 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
         "list" -> RenderList(node, props, ctx)
         "list-item" -> RenderListItem(node, props, ctx, marker = "bullet", index = 0)
         "link" -> RenderLink(node, props, ctx)
-        "image" -> RenderImage(props, ctx)
+        "image", "Media", "SearchImage" -> RenderMedia(node, props, ctx)
 
         // ==================== Interactive & Data Catalog ====================
         "Slider" -> RenderSlider(node, props, ctx)
@@ -1235,6 +1249,9 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
         "Callout" -> RenderCallout(node, props, ctx)
         "Progress" -> RenderProgress(props, ctx)
         "Stat" -> RenderStat(props, ctx)
+        "Flow", "Tree" -> RenderFlow(node, props, ctx)
+        "Sequence" -> RenderSequence(node, props, ctx)
+        "Plot" -> RenderPlot(node, props, ctx)
         "Chart" -> RikkaChartView(
             type = props["type"]?.toString() ?: "bar",
             rawData = props["data"],
@@ -1252,7 +1269,6 @@ private fun RenderElement(node: RikkaNode.ElementNode, ctx: RenderCtx) {
             unclosedStreaming = ctx.streaming && !node.closed,
         )
         "DataTable" -> RenderDataTable(props, ctx)
-        "SearchImage" -> RenderSearchImage(props, ctx)
         "SourceList" -> RenderSourceList(props, ctx)
         "Collapsible" -> RenderCollapsible(node, props, ctx)
         "Tabs" -> RenderTabs(node, props, ctx)
@@ -1764,22 +1780,6 @@ private fun RenderLink(node: RikkaNode.ElementNode, props: Map<String, Any?>, ct
             if (clickExpr != null) ctx.surface.runHandler(clickExpr, ctx.scope)
             else if (href.isNotEmpty()) context.openUrl(href)
         },
-    )
-}
-
-@Composable
-private fun RenderImage(props: Map<String, Any?>, ctx: RenderCtx) {
-    val rawSrc = props["src"]?.toString()
-    val src = if (RikkaUiChecker.isBlockedUrl(rawSrc)) "" else RichContentParser.normalizeExternalUrl(rawSrc)
-    val alt = props["alt"]?.toString()
-    if (src.isEmpty()) return
-    ZoomableAsyncImage(
-        model = src,
-        contentDescription = alt,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp)),
-        contentScale = ContentScale.Crop,
     )
 }
 
@@ -2662,88 +2662,6 @@ private fun RenderDataTable(props: Map<String, Any?>, ctx: RenderCtx) {
             shape = RoundedCornerShape(14.dp),
             outerBorder = BorderStroke(1.dp, acrylicDividerColor()),
         )
-    }
-}
-
-@Composable
-private fun RenderSearchImage(props: Map<String, Any?>, ctx: RenderCtx) {
-    val context = LocalContext.current
-    val query = props["query"]?.toString()?.trim().orEmpty()
-    val ratioStr = props["ratio"]?.toString()?.trim() ?: "4:3"
-    val alt = props["alt"]?.toString() ?: query
-    val caption = props["caption"]?.toString().orEmpty()
-
-    var resolvedUrl by remember(query) { mutableStateOf<String?>(null) }
-    var loading by remember(query) { mutableStateOf(query.isNotEmpty() && ctx.allowMediaNetwork) }
-    var failed by remember(query) { mutableStateOf(false) }
-
-    LaunchedEffect(query, ctx.allowMediaNetwork) {
-        if (query.isEmpty() || !ctx.allowMediaNetwork) {
-            loading = false
-            return@LaunchedEffect
-        }
-        loading = true
-        resolvedUrl = MediaQueryResolver.resolveImage(context, query, allowNetwork = true)
-        loading = false
-    }
-
-    val ratio = when (ratioStr) {
-        "16:9" -> 16f / 9f
-        "3:2" -> 3f / 2f
-        "1:1" -> 1f
-        "2:3" -> 2f / 3f
-        else -> 4f / 3f
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(ratio)
-                .clip(RoundedCornerShape(12.dp))
-                .background(acrylicSubSurfaceTint())
-                .border(0.75.dp, acrylicDividerColor(), RoundedCornerShape(12.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            val url = resolvedUrl
-            if (!url.isNullOrEmpty() && !failed) {
-                ZoomableAsyncImage(
-                    model = url,
-                    contentDescription = alt,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                    onError = { failed = true },
-                )
-            } else {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(12.dp),
-                ) {
-                    RikkaUiIcons.RikkaIcon(
-                        name = "image",
-                        size = 16.dp,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        variant = "line",
-                    )
-                    Text(
-                        text = if (loading) "加载参考图…" else query.ifEmpty { "参考图" },
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-        if (caption.isNotEmpty()) {
-            InlineMathText(
-                text = caption,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
     }
 }
 

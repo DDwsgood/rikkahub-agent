@@ -29,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -99,6 +100,8 @@ import me.rerere.rikkahub.ui.components.richtext.RichContentParser
 import me.rerere.rikkahub.ui.components.richtext.RichMarkdownContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
+import me.rerere.rikkahub.ui.components.richtext.mediaReferences
+import me.rerere.rikkahub.ui.components.rikkaui.LocalMediaReferences
 import me.rerere.rikkahub.ui.components.webview.WebViewContentCache
 import me.rerere.rikkahub.ui.components.ui.ChainOfThought
 import me.rerere.rikkahub.ui.components.ui.Favicon
@@ -281,34 +284,39 @@ fun ChatMessage(
                 )
             }
         }
-        ProvideTextStyle(textStyle) {
-            MessagePartsBlock(
-                messageId = message.id,
-                nodeIndex = nodeIndex,
-                processedDurationMs = computeProcessedDurationMillis(message),
-                assistant = assistant,
-                role = message.role,
-                parts = message.parts,
-                annotations = message.annotations,
-                loading = loading,
-                generationActive = generationActive,
-                model = model,
-                onToolApproval = onToolApproval,
-                onToolAnswer = onToolAnswer,
-                onRerunTool = onRerunTool,
-                onUserMessageClick = if (message.role == MessageRole.USER && showActionButtons) onEdit else null,
-                collapseAssistantProcess = collapseAssistantProcess,
-                collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
-            )
-
-            message.translation?.let { translation ->
-                CollapsibleTranslationText(
-                    content = translation,
-                    onClickCitation = {}
+        val mediaTools = message.parts.filterIsInstance<UIMessagePart.Tool>().filter { it.toolName == "search_media" }
+        val mediaRefs = remember(mediaTools) { mediaReferences(mediaTools) }
+        CompositionLocalProvider(
+            LocalMediaReferences provides mediaRefs
+        ) {
+            ProvideTextStyle(textStyle) {
+                MessagePartsBlock(
+                    messageId = message.id,
+                    nodeIndex = nodeIndex,
+                    processedDurationMs = computeProcessedDurationMillis(message),
+                    assistant = assistant,
+                    role = message.role,
+                    parts = message.parts,
+                    annotations = message.annotations,
+                    loading = loading,
+                    generationActive = generationActive,
+                    model = model,
+                    onToolApproval = onToolApproval,
+                    onToolAnswer = onToolAnswer,
+                    onRerunTool = onRerunTool,
+                    onUserMessageClick = if (message.role == MessageRole.USER && showActionButtons) onEdit else null,
+                    collapseAssistantProcess = collapseAssistantProcess,
+                    collapseChainOfThoughtSteps = collapseChainOfThoughtSteps,
                 )
+
+                message.translation?.let { translation ->
+                    CollapsibleTranslationText(
+                        content = translation,
+                        onClickCitation = {}
+                    )
+                }
             }
         }
-
         val showActions = showActionButtons && !isTaskEventMessage && if (lastMessage) {
             !loading
         } else {

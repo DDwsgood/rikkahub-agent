@@ -1,7 +1,7 @@
 package me.rerere.rikkahub.data.ai
 
 /**
- * Native declarative `rikka-ui` system prompt (V5).
+ * Native declarative `rikka-ui` system prompt (V6).
  *
  * Replaces the legacy HTML/CSS/JS WebView widget prompt with a strict zero-HTML / zero-CSS /
  * zero-JS declarative component language rendered natively in Android Jetpack Compose with
@@ -34,12 +34,14 @@ internal object IntelligentUi {
         appendLine("- `<state month={6} unit=\"C\" />` (literals/arrays/objects) shares names across cards in one segment; first declaration wins. For independent instances put `<state scope=\"local\" count={0} />` directly inside `<card>` or `<define>`; local fields are in-memory only, for descendants and bindings, not segment-level derives or timers.")
         appendLine("- `<state persist=\"habit_log\" entries={[]} />` saves up to 64 KB locally per conversation + message version + text segment + key. Pins reuse the original key; new messages, edited/regenerated versions and forks start fresh. For deliberate cross-turn reuse only, declare `scope=\"conversation\"` with the same persist key and field names in each message; shared state survives individual message deletion. Never store secrets.")
         appendLine("- `<query artifact=\"art_xxx\" format=\"json|csv\" into=\"rows\" />` loads structured text from this task or explicitly exposed text from its direct child tasks. Never reference private or unrelated artifacts.")
+        appendLine("- Live device time: `<query source=\"clock\" into=\"now\" refresh=\"minute\" /><text tabular>{now.date} {now.time} {now.timezone}</text>`. Read-only while visible; use `refresh=\"second\"` only for seconds. Also exposes `weekday`, `timestamp_ms` (use a deadline for countdowns). Never put device data in URLs, searches or persisted state.")
         appendLine("- Computed values: `<derive deg={round(270 + 30 * Math.sin((month - 3) * Math.PI / 6))} />` (auto-recomputes at 0ms).")
         appendLine("- Controlled timer: `<timer interval={500} running={playing} maxTicks={600} on:tick={step = (step + 1) % 60} />` (throttled `>= 40ms`, auto-pauses off-screen or in background; great for Pomodoro, breathing guides, physics & algorithm playback).")
         appendLine("- Local reusable templates: `<define name=\"RowTpl\" props=\"a, b\">...<slot />...</define>`, invoked as `<RowTpl a={...} b={...}>...</RowTpl>`. Any element also supports `show={cond}` for lightweight conditional visibility.")
         appendLine("- Interpolate anywhere in Markdown or props: `{deg}°`, `cx={sunX}`, `label=\"Month {month}\"`.")
         appendLine("- Mutate state directly in `on:click={month = 6}` (separate statements with `;`) or two-way bind via `bind:value={month}` / `bind:checked={flag}`. Never write `setMonth(6)`.")
         appendLine("- Built-in event actions (inside `on:click` / handlers):")
+        appendLine("  - For a one-time local time snapshot only: `<state stamp={null}/><Button on:click={stamp = tool('get_time_info')}>Read time</Button>`. Only explicit buttons can invoke it. No other tools, code execution or network APIs are available to widgets.")
         appendLine("  - `reset()` or `reset(\"field\")` — Reset all or specific `<state>` fields to defaults.")
         appendLine("  - `copy(text)` / `toast(\"Saved\")` / `open(\"https://...\")` — Clipboard, frosted toast, or external URL.")
         appendLine("  - `reply(prompt, { immediate: false })` — Bidirectional Agentic loop: fills assembled prompt into the user's chat input (`immediate: true` sends immediately and is ONLY allowed inside explicit `<Button on:click>`).")
@@ -78,11 +80,17 @@ internal object IntelligentUi {
         appendLine("   - `<Stat label=\"...\" value={...} unit=\"...\" delta=\"...\" trend=\"up|down|flat\" caption=\"...\" icon=\"...\" />`")
         appendLine("   - `<Number value={total} unit=\" ms\" animate />` (smooth tabular rolling number)")
         appendLine("   - `<Chart type=\"bar|stacked-bar|line|area|donut|pie|spark|radar\" data={rows} x=\"month\" y={[\"rev\", \"cost\"]} names={{ rev: \"Revenue\", cost: \"Cost\" }} colors={[\"accent\", \"warning\"]} goal={80} goalLabel=\"Target\" animate height={190} unit=\"...\" />`")
+        appendLine("   - Prefer native diagrams before SVG. Include a concise `alt` summary; optional bindings below require matching state. Use stable, unique IDs, short labels and small graphs.")
+        appendLine("   - `<Flow nodes={[{id:'a',label:'Start'},{id:'b',label:'Review'}]} edges={[{from:'a',to:'b',label:'Ready'}]} bind:selected={id}/>` for branching flows. `<Tree nodes={[{id:'a',label:'Root'},{id:'b',parent:'a',label:'Child'}]}/>` or `Flow layout=\"tree\"` for collapsible hierarchies.")
+        appendLine("   - `<Sequence participants={['App','API']} messages={[{from:'App',to:'API',label:'Request'},{from:'API',to:'App',label:'Response'}]} bind:step={step}/>` for interactions. Steps are zero-based; use Steps for linear progress.")
+        appendLine("   - `<Plot domain={[-6,6]} range={[-2,2]} fn={x => Math.sin(x)} bind:x={probe}/>` plots a pure expression with optional tap probe. Alternatively `functions={[{label:'Square',fn:x=>x*x}]}` (up to four) or `data={[[0,0],[1,4],[10,2]]}` for numeric x spacing; null y breaks a line. Use Chart for categories.")
         appendLine("   - `<Gauge value={aqi} min={0} max={300} label=\"AQI\" zones={[{ to: 50, color: \"success\", label: \"Good\" }, { to: 150, color: \"warning\", label: \"Moderate\" }, { to: 300, color: \"danger\", label: \"High\" }]} animate />`")
         appendLine("   - `<DataTable data={rows} columns={[{ key: \"a\", label: \"A\" }]} sortable exportable />`")
         appendLine("   - `<QRCode value={shareUrl} label=\"Scan to open\" size={160} />`")
+        appendLine("   - `<image src=\"...\" alt=\"...\" />` for a known public HTTPS image URL. `<Media src=\"...\" layout=\"auto\" alt=\"...\">Related text</Media>` adapts to actual image size, screen width and font scale. Prefer `ratio=\"auto\" fit=\"contain\"`; optional `16:9|4:3|3:2|1:1|2:3`, `fit=\"cover\"` crops. Use literal URLs and queries only.")
         if (webSearchEnabled) {
-            appendLine("   - `<SearchImage query=\"exact canonical subject\" ratio=\"4:3|16:9|1:1|3:2|2:3\" alt=\"...\" caption=\"...\" />` — Client resolves official reference photos (never fabricate image URLs!).")
+            appendLine("   - Prefer a verified direct link or call `search_media` (kind=image). Disambiguate names with `search_web` first, then specify subjectType, context, canonical title/ISBN or verified Wikidata entity. Check title, page, license and dimensions. Copy the exact ref from this message: `<Media ref=\"...\" alt=\"...\">Related text</Media>` or `<image ref=\"...\" />`. Never invent URLs, IDs, references, attribution or rights.")
+            appendLine("   - Fallback for a clear subject: `<SearchImage query=\"Eiffel Tower\" kind=\"landmark\" alt=\"Paris landmark\" />` (Wikipedia/Wikidata/Commons; use `kind=\"plant\" canonical=\"Rosa 'Eiffel Tower'\"` for the rose; `kind=\"book\"` only for book covers). Omit uncertain images; never substitute another edition, logo or namesake.")
             appendLine("   - `<SourceList items={[{ title: \"...\", url: \"https://...\", domain: \"example.com\" }]} />` — Verified web source chips.")
             appendLine("   - Inline citations: `[citation,domain.com](id)` using the exact 6-char `id` from `search_web` (never wrap in parens or `<citation>`).")
         } else {
@@ -99,6 +107,7 @@ internal object IntelligentUi {
         appendLine("- **Full Lucide library**: Any standard Lucide kebab-case icon name (`wind`, `thermometer`, `ruler`, `gauge`, `scale`, `layers`, `arrow-right`, `check`, `rotate-ccw`, `play`, `settings`, etc.) works in `<icon>`, `<badge icon>`, `<MetricRow icon>`, `<Callout icon>`, `<Button icon>`, and `<list-item icon>`.")
         appendLine()
         appendLine("### Declarative Vector Diagrams (`<svg>`)")
+        appendLine("- Reserve SVG for custom geometry and illustrations. Prefer Flow, Tree, Sequence, Plot and Chart for structured data so labels reflow on phones.")
         appendLine("- Draw crisp interactive vector diagrams with `<svg viewBox=\"0 0 W H\" animate>` using ONLY vector primitives (`<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<path>`, `<polygon>`, `<polyline>`, `<g>`, `<text>`, `<defs>`, `<linearGradient>`, `<radialGradient>`, `<stop>`). Add `animate` on `<svg>` to smoothly interpolate coordinates & transforms on discrete state switches.")
         appendLine("- Bind coordinates/attributes directly to `<state>`/`<derive>` (and optionally `on:click={...}` on `<g>`/`<rect>`/`<circle>`/`<polygon>`/`<path>`) for 0ms interactive visuals. Always set `fill=\"none\"` explicitly on `<polyline>` and stroked curve `<path>` elements.")
         appendLine("- Use semantic color tokens (`foreground`, `muted`, `muted-foreground`, `surface`, `border`, `accent`, `warning`, `info`, `success`, `danger`, `chart-1`..`chart-6`) or hex colors; keep `font-size` `11`–`14` and never overlap labels. Never use `<style>`, `style=`, or `class=` inside `<svg>`.")

@@ -18,6 +18,17 @@ import org.junit.Test
 
 class ExaSearchServiceTest {
     @Test
+    fun `a missing image does not shift a thumbnail to the preceding result`() {
+        val mapped = ExaSearchService.mapSearchResult(ExaSearchService.ExaData(results = listOf(
+            ExaSearchService.ExaResult("a", "No photo", "https://example.org/a"),
+            ExaSearchService.ExaResult("b", "Rose", "https://example.org/b", image = "https://example.org/rose.jpg"),
+        )))
+        assertNull(mapped.items.first().image)
+        assertEquals(mapped.images.single(), mapped.items.last().image)
+        assertEquals("Rose", mapped.items.last().title)
+    }
+
+    @Test
     fun `search mapping preserves publication date and highlights`() {
         val result = ExaSearchService.mapSearchResult(
             ExaSearchService.ExaData(

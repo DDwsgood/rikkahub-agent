@@ -146,7 +146,7 @@ internal object RikkaUiTags {
 
     val PRESET_COMPONENTS = setOf(
         "Chart", "Stat", "Number", "Skeleton", "CodeBlock", "DataTable",
-        "QRCode", "Gauge",
+        "QRCode", "Gauge", "Flow", "Tree", "Sequence", "Plot", "Media",
     )
 
     val ALL_COMPONENTS = CATALOG_COMPONENTS + PRESET_COMPONENTS

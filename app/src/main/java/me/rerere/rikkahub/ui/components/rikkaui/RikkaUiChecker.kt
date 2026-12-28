@@ -54,6 +54,9 @@ internal object RikkaUiChecker {
         "MetricRow" to setOf("label", "value"),
         "Progress" to setOf("value"),
         "SearchImage" to setOf("query"),
+        "Flow" to setOf("nodes"),
+        "Tree" to setOf("nodes"),
+        "Sequence" to setOf("participants", "messages"),
         "SourceList" to setOf("items"),
         "Collapsible" to setOf("title"),
         "QRCode" to setOf("value"),
@@ -70,7 +73,9 @@ internal object RikkaUiChecker {
         ("MetricRow" to "tone") to setOf("default", "accent", "info", "success", "warning", "danger", "muted"),
         ("Callout" to "tone") to setOf("info", "success", "warning", "danger", "neutral"),
         ("Progress" to "tone") to setOf("accent", "success", "warning", "danger", "info"),
-        ("SearchImage" to "ratio") to setOf("16:9", "4:3", "3:2", "1:1", "2:3"),
+        ("Flow" to "layout") to setOf("flow", "tree", "auto"),
+        ("SearchImage" to "kind") to me.rerere.rikkahub.ui.components.richtext.mediaKinds,
+        ("Media" to "layout") to setOf("auto", "side", "stack"),
         ("Chart" to "type") to setOf("bar", "stacked-bar", "line", "area", "donut", "pie", "spark", "sparkline", "radar"),
         ("Step" to "status") to setOf("done", "active", "pending", "warn", "error"),
         ("TextInput" to "type") to setOf("text", "number", "search"),
@@ -115,6 +120,14 @@ internal object RikkaUiChecker {
                                             else -> {}
                                         }
                                     }
+                                }
+                                "query" -> if (node.attrs.any { it.name == "source" }) {
+                                    fun fixed(key: String) = (effectivePropAttr(node, key) as? RikkaAttrValue.Static)?.value
+                                    if (fixed("source") != "clock" || fixed("into")?.toString().isNullOrBlank() ||
+                                        node.attrs.any { it.name == "artifact" } ||
+                                        (node.attrs.any { it.name == "refresh" } && fixed("refresh") !in setOf("minute", "second"))
+                                    ) add("bad-expression", DiagnosticSeverity.ERROR,
+                                        "Use <query source=\"clock\" into=\"now\" refresh=\"minute\" /> or refresh=\"second\"", node.pos)
                                 }
                                 "derive" -> node.attrs.forEach { a ->
                                     val v = a.value
@@ -244,7 +257,13 @@ internal object RikkaUiChecker {
                             if ((an.startsWith("on:") || Regex("""^on[A-Z]""").containsMatchIn(an)) && a.value !is RikkaAttrValue.ExprVal) {
                                 add("bad-handler", DiagnosticSeverity.ERROR, "Handler \"$an\" on <$tag> must be in braces {…}", node.pos)
                             }
-                            val enumAllowed = ENUM_PROPS[tag to an]
+                            val enumAllowed = if (tag in setOf("image", "SearchImage", "Media")) {
+                                when (an) {
+                                    "ratio" -> setOf("auto", "16:9", "4:3", "3:2", "1:1", "2:3")
+                                    "fit" -> setOf("contain", "cover")
+                                    else -> ENUM_PROPS[tag to an]
+                                }
+                            } else ENUM_PROPS[tag to an]
                             if (enumAllowed != null) {
                                 val sv = (a.value as? RikkaAttrValue.Static)?.value?.toString()
                                 if (sv != null && sv !in enumAllowed) {
@@ -259,6 +278,14 @@ internal object RikkaUiChecker {
                         }
 
                         // Required props
+                        val alternatives = if (node.svg) emptySet() else when (tag) {
+                            "Plot" -> setOf("functions", "data", "fn")
+                            "Media", "image" -> setOf("ref", "src")
+                            else -> emptySet()
+                        }
+                        if (alternatives.isNotEmpty() && node.attrs.none { it.name.removePrefix("bind:") in alternatives || it.name == "..." }) {
+                            add("missing-prop", DiagnosticSeverity.ERROR, "<$tag> requires ${alternatives.joinToString(" or ")}", node.pos)
+                        }
                         REQUIRED_PROPS[tag]?.forEach { req ->
                             val hasProp = node.attrs.any { it.name == req || it.name == "bind:$req" || it.name == "..." }
                             if (!hasProp) {
@@ -267,6 +294,19 @@ internal object RikkaUiChecker {
                         }
 
                         // Static numeric range/step diagnostics (dynamic values are validated and clamped at runtime)
+                        if (tag == "Plot" && node.attrs.none { it.name == "..." }) {
+                            for (axis in listOf("domain", "range")) {
+                                val attr = effectivePropAttr(node, axis) as? RikkaAttrValue.ExprVal ?: continue
+                                val pair = (attr.expr as? RikkaExpr.ArrayLit)?.items ?: continue
+                                if (pair.any { it is RikkaArg.Spread }) continue
+                                val bounds = pair.map { staticExprNumber((it as RikkaArg.Value).expr) }
+                                val low = bounds.getOrNull(0)
+                                val high = bounds.getOrNull(1)
+                                if (bounds.size != 2 || low != null && high != null &&
+                                    (!low.isFinite() || !high.isFinite() || low >= high)
+                                ) add("invalid-range", DiagnosticSeverity.ERROR, "Plot $axis needs [minimum, maximum] in increasing order", node.pos)
+                            }
+                        }
                         if (tag in setOf("Stepper", "Slider", "Gauge") && node.attrs.none { it.name == "..." }) {
                             // Mirror evalPropsMap: `prop` and `bind:prop` write the same key, last attribute wins.
                             val rawMinAttr = effectivePropAttr(node, "min")
@@ -415,6 +455,13 @@ internal object RikkaUiChecker {
                     is RikkaNode.ElementNode -> {
                         if (n.svg || n.name in RikkaUiTags.DECLARATION_TAGS) continue
                         when (n.name) {
+                            "Flow", "Tree", "Sequence", "Plot", "Media", "SearchImage", "image" -> {
+                                val summary = listOf("alt", "title", "caption", "query").firstNotNullOfOrNull {
+                                    (effectivePropAttr(n, it) as? RikkaAttrValue.Static)?.value?.toString()?.takeIf(String::isNotBlank)
+                                }
+                                if (summary != null) sb.appendLine(summary)
+                                walk(n.children)
+                            }
                             "MetricRow" -> {
                                 val l = (n.attrs.firstOrNull { it.name == "label" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()
                                 val v = (n.attrs.firstOrNull { it.name == "value" }?.value as? RikkaAttrValue.Static)?.value?.toString().orEmpty()

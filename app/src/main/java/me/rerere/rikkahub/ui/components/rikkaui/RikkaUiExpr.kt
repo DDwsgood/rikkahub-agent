@@ -753,6 +753,9 @@ internal object RikkaUiExpr {
         fun call(args: List<Any?>): Any?
     }
 
+    // Plot sampling must never execute closures captured in an event handler.
+    fun interface PureArrow : SafeCallable
+
     data class Alias(val scope: RikkaScope, val expr: RikkaExpr)
 
     class RikkaScope(
@@ -806,6 +809,8 @@ internal object RikkaUiExpr {
         var steps: Int = 0,
         var depth: Int = 0,
     ) {
+        var actionActive = actionMode
+
         fun tick() {
             if (++steps > MAX_STEPS) throw ExprRuntimeError("Expression step limit exceeded")
         }
@@ -816,10 +821,15 @@ internal object RikkaUiExpr {
         return unwrapReturn(evalNode(expr, scope, env))
     }
 
-    fun runAction(expr: RikkaExpr, scope: RikkaScope, host: RikkaEvalHost): Any? {
+    fun runAction(expr: RikkaExpr, scope: RikkaScope, host: RikkaEvalHost, eventValue: Any? = null): Any? {
         val env = EvalEnv(host, actionMode = true)
-        val res = if (expr is RikkaExpr.Block) evalBlock(expr.body, scope, env) else evalNode(expr, scope, env)
-        return unwrapReturn(res)
+        return try {
+            val res = if (expr is RikkaExpr.Block) evalBlock(expr.body, scope, env) else evalNode(expr, scope, env)
+            if (expr is RikkaExpr.Arrow) (res as? SafeCallable)?.call(listOf(eventValue)) else unwrapReturn(res)
+        } finally {
+            // A callback stored by a handler must not retain its authority during later renders.
+            env.actionActive = false
+        }
     }
 
     private fun unwrapReturn(v: Any?): Any? = if (v is ReturnBox) v.value else v
@@ -1014,7 +1024,9 @@ internal object RikkaUiExpr {
                 val (found, value) = env.host.lookup(node.name)
                 if (found) return value
                 if (env.host.functions.containsKey(node.name)) return env.host.functions[node.name]
-                if (env.actionMode && env.host.actions.containsKey(node.name)) return env.host.actions[node.name]
+                if (env.actionMode) env.host.actions[node.name]?.let { action ->
+                    return SafeCallable { args -> if (env.actionActive) action.call(args) else null }
+                }
                 env.host.warn("\"${node.name}\" is not defined")
                 null
             }
@@ -1115,7 +1127,8 @@ internal object RikkaUiExpr {
             }
             is RikkaExpr.Arrow -> {
                 val captured = scope
-                SafeCallable { args ->
+                val fn = SafeCallable { args ->
+                    if (env.actionMode && !env.actionActive) return@SafeCallable null
                     if (env.depth >= MAX_DEPTH) throw ExprRuntimeError("Too much recursion")
                     env.depth++
                     try {
@@ -1133,6 +1146,7 @@ internal object RikkaUiExpr {
                         env.depth--
                     }
                 }
+                if (env.actionMode) fn else PureArrow { fn.call(it) }
             }
             is RikkaExpr.Assign -> {
                 when (node.op) {

@@ -194,6 +194,8 @@ data class SearchResult(
         /** Provider-supplied publication date. Null means that no date was supplied. */
         val publishedDate: String? = null,
         val highlights: List<String> = emptyList(),
+        /** Keep the page association for media discovery without expanding search_web payloads. */
+        @kotlinx.serialization.Transient val image: String? = null,
     )
 }
 

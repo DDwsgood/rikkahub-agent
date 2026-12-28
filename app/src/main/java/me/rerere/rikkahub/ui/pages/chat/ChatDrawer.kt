@@ -1127,6 +1127,7 @@ fun ChatDrawerContent(
                         renderMarkdown = { md -> MarkdownBlock(content = md) },
                         surfaceKey = widget.surfaceKey ?: widget.id,
                         pinnedId = widget.id,
+                        media = widget.media,
                         viewerId = widget.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                         modifier = Modifier.fillMaxWidth(),
                     )

@@ -73,6 +73,11 @@ class IntelligentUiPartTest {
         assertTrue(online.contains("[citation,domain.com](id)"))
 
         val offline = IntelligentUi.buildPrompt(webSearchEnabled = false)
+        for (tag in listOf("<Flow ", "<Tree ", "<Plot ", "<Sequence ", "<Media ", """<query source="clock"""")) {
+            assertTrue(offline.contains(tag))
+        }
+        assertTrue(online.contains("search_media"))
+        assertFalse(offline.contains("search_media"))
         assertFalse(offline.contains("<SearchImage"))
         assertFalse(offline.contains("[citation,domain.com](id)"))
         assertTrue(offline.contains("Never fabricate external URLs"))

@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.search.SearchServiceOptions
@@ -8,6 +10,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SearchToolsTest {
+    @Test
+    fun `oversized links drop whole candidates before the tool output truncation threshold`() {
+        val items = List(6) { i -> buildJsonObject {
+            put("ref", "image$i")
+            put("url", "https://example.org/" + "a".repeat(4000))
+            put("page", "https://example.org/" + "b".repeat(4000))
+        } }
+        val bounded = boundedMediaItems(items)
+        assertTrue(bounded.toString().length < 28_000)
+        assertEquals(items.take(3), bounded.toList())
+    }
+
+    @Test
+    fun `media discovery accepts qualifiers and a public only source without changing required fields`() {
+        val tool = createSearchTools(Settings()).single { it.name == "search_media" }
+        val schema = tool.parameters() as InputSchema.Obj
+        assertEquals(listOf("query", "kind"), schema.required)
+        assertTrue(schema.properties.keys.containsAll(listOf(
+            "subjectType", "canonical", "entity", "context", "ratio", "language", "source",
+        )))
+    }
+
     @Test
     fun `exa search tool exposes optional evidence parameters`() {
         val settings = Settings(

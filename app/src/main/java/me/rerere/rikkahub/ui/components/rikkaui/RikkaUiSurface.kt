@@ -2,6 +2,8 @@ package me.rerere.rikkahub.ui.components.rikkaui
 
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import me.rerere.rikkahub.data.ai.tools.deviceTime
+import java.time.ZonedDateTime
 
 /**
  * Reactive Jetpack Compose runtime state container for a declarative `rikka-ui` surface.
@@ -79,6 +81,19 @@ internal class RikkaUiSurface(
         private set
     var timers: List<RikkaTimerDecl> = emptyList()
         private set
+    var clocks: Map<String, Boolean> = emptyMap()
+        private set
+    private val clockValues = mutableStateMapOf<String, Map<String, Any>>()
+
+    fun refreshClocks(now: ZonedDateTime) {
+        val snapshot = deviceTime(now)
+        for ((name, seconds) in clocks) {
+            val time = now.toLocalTime().withSecond(0).withNano(0).toString()
+            val formatted = if (seconds) "$time:${now.second.toString().padStart(2, '0')}" else time
+            clockValues[name] = snapshot + ("time" to formatted)
+        }
+        version.intValue++
+    }
     var primaryPersistKey: String? = null
         private set
 
@@ -87,6 +102,14 @@ internal class RikkaUiSurface(
     private val builtins = RikkaUiExpr.createBuiltins()
 
     private val actionBuiltins: Map<String, RikkaUiExpr.SafeCallable> = mapOf(
+        // No tool discovery or arbitrary dispatch from model-authored UI.
+        "tool" to RikkaUiExpr.SafeCallable { args ->
+            if (currentOrigin != RikkaHandlerOrigin.USER_BUTTON || streaming) return@SafeCallable null
+            when (args.firstOrNull()) {
+                "get_time_info" -> deviceTime()
+                else -> null
+            }
+        },
         "reset" to RikkaUiExpr.SafeCallable { args ->
             val locals = handlerScope?.localFields
             if (args.isEmpty() && locals != null) reset(*locals.values.toTypedArray())
@@ -144,6 +167,7 @@ internal class RikkaUiSurface(
 
     val host: RikkaUiExpr.RikkaEvalHost = object : RikkaUiExpr.RikkaEvalHost {
         override fun lookup(name: String): Pair<Boolean, Any?> {
+            if (name in clocks) return true to clockValues[name]
             if (state.containsKey(name)) return true to state[name]
             val dExpr = derived[name]
             if (dExpr != null) return true to computeDerived(name, dExpr)
@@ -154,7 +178,7 @@ internal class RikkaUiSurface(
             set(name, value)
         }
 
-        override fun isComputed(name: String): Boolean = derived.containsKey(name)
+        override fun isComputed(name: String): Boolean = name in clocks || derived.containsKey(name)
         override val functions: Map<String, Any?> = builtins
         override val actions: Map<String, RikkaUiExpr.SafeCallable>
             get() = if (currentOrigin == RikkaHandlerOrigin.TIMER_SYSTEM) timerActions else actionBuiltins
@@ -167,7 +191,7 @@ internal class RikkaUiSurface(
     fun get(name: String): Any? = host.lookup(name).second
 
     fun set(name: String, value: Any?) {
-        if (derived.containsKey(name)) return
+        if (name in clocks || derived.containsKey(name)) return
         if (state.containsKey(name) && state[name] == value) return
         state[name] = value
         version.intValue++
@@ -270,6 +294,7 @@ internal class RikkaUiSurface(
         val nextTemplates = LinkedHashMap<String, RikkaNode.ElementNode>()
         val nextQueries = mutableListOf<RikkaQueryDecl>()
         val nextTimers = mutableListOf<RikkaTimerDecl>()
+        val nextClocks = linkedMapOf<String, Boolean>()
         var timerCounter = 0
 
         fun visit(nodes: List<RikkaNode>) {
@@ -329,6 +354,13 @@ internal class RikkaUiSurface(
                             "query" -> {
                                 val artId = evalAttr(node.attrs.firstOrNull { it.name == "artifact" }?.value, rootScope)?.toString()?.trim().orEmpty()
                                 val into = evalAttr(node.attrs.firstOrNull { it.name == "into" }?.value, rootScope)?.toString()?.trim().orEmpty()
+                                if (node.attrs.any { it.name == "source" }) {
+                                    fun fixed(key: String) = (node.attrs.firstOrNull { it.name == key }?.value as? RikkaAttrValue.Static)?.value
+                                    if (fixed("source") == "clock" && fixed("into") == into && into.isNotBlank() &&
+                                        artId.isEmpty() && nextClocks.size < 8
+                                    ) nextClocks[into] = fixed("refresh") == "second"
+                                    continue
+                                }
                                 val format = evalAttr(node.attrs.firstOrNull { it.name == "format" }?.value, rootScope)?.toString()?.trim()
                                 val defVal = node.attrs.firstOrNull { it.name == "default" }?.let { evalAttr(it.value, rootScope) }
                                     ?: emptyList<Any?>()
@@ -371,6 +403,7 @@ internal class RikkaUiSurface(
         templates = nextTemplates
         queries = nextQueries
         timers = nextTimers
+        clocks = nextClocks.filterKeys { it !in defaults && it !in derived }
     }
 
     fun evalExpr(expr: RikkaExpr, scope: RikkaUiExpr.RikkaScope = rootScope): Any? = try {
@@ -406,8 +439,7 @@ internal class RikkaUiSurface(
         currentOrigin = origin
         try {
             if (expr is RikkaExpr.Arrow) {
-                val fn = RikkaUiExpr.runAction(expr, scope, host) as? RikkaUiExpr.SafeCallable
-                fn?.call(listOf(eventValue))
+                RikkaUiExpr.runAction(expr, scope, host, eventValue)
             } else {
                 val local = scope.child()
                 local.declare("\$value", eventValue)

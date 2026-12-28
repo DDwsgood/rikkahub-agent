@@ -1,0 +1,6 @@
+<resources>
+    <string name="rikka_ui_load_image">Load image</string>
+    <string name="rikka_ui_image_unavailable">Image unavailable</string>
+    <string name="rikka_ui_sequence_list">Show message list</string>
+    <string name="rikka_ui_sequence_diagram">Show full diagram</string>
+</resources>

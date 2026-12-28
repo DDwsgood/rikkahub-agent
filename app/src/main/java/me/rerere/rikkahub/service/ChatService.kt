@@ -2707,7 +2707,7 @@ class ChatService(
 
         if (!isMemoryCurationSession && (assistant.enableWebSearch || activeTaskSession != null)) {
             if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
-                tools += createSearchTools(settings)
+                tools += createSearchTools(settings, mediaContext = context)
             }
         }
 
@@ -3670,7 +3670,7 @@ class ChatService(
             // Honor explicit user search OFF toggle in Main Bot & Scratchpad; Task workers keep web search.
             val webSearchTools = if (!isMemoryCurationSession && (assistant.enableWebSearch || activeTaskSession != null)) {
                 if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
-                    createSearchTools(settings, today = prefixSnapshot.pinnedDate)
+                    createSearchTools(settings, today = prefixSnapshot.pinnedDate, mediaContext = context)
                 } else {
                     emptyList()
                 }

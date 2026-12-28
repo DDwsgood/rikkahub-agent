@@ -287,6 +287,7 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
                 text = truncateSearchText(it.text ?: "", EXA_SEARCH_MAX_CHARS),
                 publishedDate = it.publishedDate,
                 highlights = it.highlights.orEmpty(),
+                image = it.image?.takeIf(String::isNotBlank),
             )
         },
         images = data.results.mapNotNull { it.image?.takeIf { url -> url.isNotBlank() } },

@@ -22,7 +22,7 @@ internal object RikkaUiFormatDetector {
         """<(?i:state|derive|define|query|timer|card|grid|grid-item|row|box|$unambiguous)(?=[\s/>])|<(?:Button|Progress)(?=[\s/>])|<(?i:button|progress)\s[^<>]*?(?:on:click|onClick|(?:bind:)?value)\s*=\s*\{|\{#(?:if|each)\b""",
     )
     private val OTHER_MARKER_REGEX = Regex(
-        """<(?:divider|spacer|list-item)\b|\{@const\b|<badge(?:\s[^>]*)?>[\s\S]*?</badge>|<badge\b[^>]*\b(?:icon|color|variant|tone)\s*=|<list(?:\s[^>]*)?>[\s\S]*?</list>|<list\b[^>]*\bmarker\s*=|<title(?:\s[^>]*)?>[^<\n]{1,120}</title>|<icon\b[^>]*\bname\s*=|<svg\b[^>]*\bviewBox\s*=|<text(?:\s[^>]*)?>[^<]+</text>|<image\b[^>]*\bsrc\s*=""",
+        """<(?:divider|spacer|list-item)\b|\{@const\b|<badge(?:\s[^>]*)?>[\s\S]*?</badge>|<badge\b[^>]*\b(?:icon|color|variant|tone)\s*=|<list(?:\s[^>]*)?>[\s\S]*?</list>|<list\b[^>]*\bmarker\s*=|<title(?:\s[^>]*)?>[^<\n]{1,120}</title>|<icon\b[^>]*\bname\s*=|<svg\b[^>]*\bviewBox\s*=|<text(?:\s[^>]*)?>[^<]+</text>|<image\b[^>]*\b(?:src|ref)\s*=""",
         RegexOption.IGNORE_CASE,
     )
 

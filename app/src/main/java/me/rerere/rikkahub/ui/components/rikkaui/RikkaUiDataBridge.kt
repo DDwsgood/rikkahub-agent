@@ -32,6 +32,7 @@ internal data class PinnedRikkaWidget(
     val pinnedAtMs: Long = 0L,
     val surfaceKey: String? = null,
     val conversationId: String? = null,
+    val media: Map<String, me.rerere.rikkahub.ui.components.richtext.MediaCandidate> = emptyMap(),
 )
 
 internal sealed interface RikkaUiIntentSpec {

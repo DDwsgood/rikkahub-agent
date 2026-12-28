@@ -19,13 +19,30 @@ object FileUtils {
         val extFromName = displayName
             ?.substringAfterLast('.', "")
             ?.takeIf { it.isNotBlank() && it != displayName }
-            ?.lowercase()
-        val extFromMime = mimeType
-            ?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it.lowercase()) }
-            ?.takeIf { it.isNotBlank() }
-            ?.lowercase()
+            ?.let(::sanitizeExtension)
+        val extFromMime = if (extFromName == null) {
+            runCatching {
+                mimeType
+                    ?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it.lowercase()) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::sanitizeExtension)
+            }.getOrNull()
+        } else {
+            null
+        }
         val ext = extFromName ?: extFromMime ?: "bin"
         return "${Uuid.random()}.$ext"
+    }
+
+    /**
+     * Keeps generated upload leaves compatible with the Web route's strict path normalizer
+     * (which rejects `%` for encoded-traversal reasons) and safe in `file://` URIs.
+     */
+    private fun sanitizeExtension(raw: String): String? {
+        val cleaned = raw.lowercase()
+            .filter { it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }
+            .take(16)
+        return cleaned.takeIf { it.isNotEmpty() }
     }
 
     fun buildRelativePath(folder: String, file: File): String =

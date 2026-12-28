@@ -35,10 +35,14 @@ class FilesManager(
     private val context: Context,
     private val repository: FilesRepository,
     private val appScope: AppScope,
+    private val webFileOwnershipStore: WebFileOwnershipStore? = null,
 ) {
     companion object {
         private const val TAG = "FilesManager"
     }
+
+    /** App-private files root, used by Web file reference matching. */
+    internal fun filesDir(): File = context.filesDir
 
     suspend fun saveManagedFromUri(
         folder: String,
@@ -49,17 +53,22 @@ class FilesManager(
         val resolvedName = displayName ?: getFileNameFromUri(uri) ?: "file"
         val resolvedMime = mimeType ?: getFileMimeType(uri) ?: "application/octet-stream"
         val target = createTargetFile(folder, resolvedName, resolvedMime)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output ->
-                input.copyTo(output)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
+                }
             }
+            createManagedFileEntity(
+                folder = folder,
+                file = target,
+                displayName = resolvedName,
+                mimeType = resolvedMime,
+            )
+        } catch (e: Throwable) {
+            runCatching { target.delete() }
+            throw e
         }
-        createManagedFileEntity(
-            folder = folder,
-            file = target,
-            displayName = resolvedName,
-            mimeType = resolvedMime,
-        )
     }
 
     suspend fun saveManagedFromBytes(
@@ -69,13 +78,18 @@ class FilesManager(
         mimeType: String = "application/octet-stream",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        target.writeBytes(bytes)
-        createManagedFileEntity(
-            folder = folder,
-            file = target,
-            displayName = displayName,
-            mimeType = mimeType,
-        )
+        try {
+            target.writeBytes(bytes)
+            createManagedFileEntity(
+                folder = folder,
+                file = target,
+                displayName = displayName,
+                mimeType = mimeType,
+            )
+        } catch (e: Throwable) {
+            runCatching { target.delete() }
+            throw e
+        }
     }
 
     suspend fun saveManagedText(
@@ -85,13 +99,18 @@ class FilesManager(
         mimeType: String = "text/plain",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        target.writeText(text)
-        createManagedFileEntity(
-            folder = folder,
-            file = target,
-            displayName = displayName,
-            mimeType = mimeType,
-        )
+        try {
+            target.writeText(text)
+            createManagedFileEntity(
+                folder = folder,
+                file = target,
+                displayName = displayName,
+                mimeType = mimeType,
+            )
+        } catch (e: Throwable) {
+            runCatching { target.delete() }
+            throw e
+        }
     }
 
     fun observe(folder: String = FileFolders.UPLOAD): Flow<List<ManagedFileEntity>> =
@@ -214,8 +233,26 @@ class FilesManager(
         val relativePaths = deleteChatFilePaths(context.filesDir, filePaths)
         if (relativePaths.isNotEmpty()) {
             appScope.launch(Dispatchers.IO) {
+                val failures = mutableListOf<Throwable>()
                 relativePaths.forEach { path ->
-                    repository.deleteByPath(path)
+                    try {
+                        repository.deleteByPath(path)
+                    } catch (t: Throwable) {
+                        failures += t
+                    }
+                    if (path.startsWith("${FileFolders.UPLOAD}/")) {
+                        try {
+                            webFileOwnershipStore?.release(path)
+                        } catch (t: Throwable) {
+                            failures += t
+                        }
+                    }
+                }
+                if (failures.isNotEmpty()) {
+                    Logging.log(
+                        TAG,
+                        "deleteChatFiles: cleanup failures=${failures.joinToString { it.message ?: it::class.simpleName }}",
+                    )
                 }
             }
         }
@@ -378,8 +415,14 @@ class FilesManager(
         var removed = 0
         repository.listByFolder(folder).first().forEach { entity ->
             if (entity.relativePath !in diskRelativePaths && !getFile(entity).isFile) {
-                removed += repository.deleteByPath(entity.relativePath)
+                if (repository.deleteByPath(entity.relativePath) > 0) {
+                    removed += 1
+                }
+                releaseUploadOwnership(entity.relativePath)
             }
+        }
+        if (folder == FileFolders.UPLOAD) {
+            pruneUploadOwnership()
         }
 
         SyncResult(inserted = inserted, removed = removed)
@@ -392,7 +435,11 @@ class FilesManager(
         if (deleteFromDisk && !deleteManagedFileNoFollow(File(context.filesDir, entity.folder), getFile(entity))) {
             return@withContext false
         }
-        repository.deleteById(id) > 0
+        val rowDeleted = repository.deleteById(id) > 0
+        if (rowDeleted || deleteFromDisk) {
+            releaseUploadOwnership(entity.relativePath)
+        }
+        rowDeleted
     }
 
     suspend fun deleteAll(folder: String = FileFolders.UPLOAD): Boolean = withContext(Dispatchers.IO) {
@@ -404,14 +451,23 @@ class FilesManager(
         val allDeletedFromDisk = deleteManagedFolderContentsNoFollow(dir)
 
         if (allDeletedFromDisk) {
+            val entities = repository.listByFolder(folder).first()
             repository.deleteByFolder(folder)
+            if (folder == FileFolders.UPLOAD) {
+                entities.forEach { releaseUploadOwnership(it.relativePath) }
+                pruneUploadOwnership()
+            }
             return@withContext true
         }
 
         repository.listByFolder(folder).first().forEach { entity ->
             if (!getFile(entity).exists()) {
                 repository.deleteById(entity.id)
+                releaseUploadOwnership(entity.relativePath)
             }
+        }
+        if (folder == FileFolders.UPLOAD) {
+            pruneUploadOwnership()
         }
         false
     }
@@ -435,11 +491,36 @@ class FilesManager(
                     if (repository.deleteById(entity.id) == 0) {
                         allDeleted = false
                     }
+                    releaseUploadOwnership(entity.relativePath)
                 } else {
                     allDeleted = false
                 }
             }
+        if (folder == FileFolders.UPLOAD) {
+            pruneUploadOwnership()
+        }
         allDeleted
+    }
+
+    private suspend fun releaseUploadOwnership(relativePath: String) {
+        val store = webFileOwnershipStore ?: return
+        if (!relativePath.startsWith("${FileFolders.UPLOAD}/")) return
+        runCatching { store.release(relativePath) }.onFailure { error ->
+            Logging.log(
+                TAG,
+                "releaseUploadOwnership: failed for $relativePath: ${error.message ?: error::class.simpleName}",
+            )
+        }
+    }
+
+    private suspend fun pruneUploadOwnership() {
+        val store = webFileOwnershipStore ?: return
+        runCatching { store.pruneMissing(context.filesDir) }.onFailure { error ->
+            Logging.log(
+                TAG,
+                "pruneUploadOwnership: failed: ${error.message ?: error::class.simpleName}",
+            )
+        }
     }
 
     private fun createTargetFile(folder: String, displayName: String, mimeType: String?): File {
@@ -678,20 +759,3 @@ suspend fun FilesManager.saveUploadText(
     displayName = displayName,
     mimeType = mimeType,
 )
-
-/**
- * Path forms that may identify an upload in serialized message JSON. Both the literal
- * relative path (`upload/uuid.ext`) and its per-segment URL-encoded form are needed because
- * Android `file://` URLs may percent-encode spaces/non-ASCII characters.
- */
-internal data class UploadFileReferenceNeedles(
-    val raw: String,
-    val urlEncoded: String,
-)
-
-internal fun uploadFileReferenceNeedles(relativePath: String): UploadFileReferenceNeedles {
-    val encoded = relativePath.split('/').joinToString("/") { segment ->
-        java.net.URLEncoder.encode(segment, Charsets.UTF_8.name()).replace("+", "%20")
-    }
-    return UploadFileReferenceNeedles(raw = relativePath, urlEncoded = encoded)
-}

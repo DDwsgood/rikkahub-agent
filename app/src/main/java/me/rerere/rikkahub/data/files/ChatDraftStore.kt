@@ -9,11 +9,41 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.ChatDraft
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.File
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatDraftStore"
 private const val UNSAVED_DRAFT_TTL_MS = 7L * 24 * 60 * 60 * 1000
+
+/**
+ * Conservative delete-protection lookup: true when any chat draft under
+ * `filesDir/chat_drafts` references [relativePath] (including editing originals). Reads are
+ * no-follow so a symlinked draft directory/file cannot redirect or forge a reference.
+ */
+internal suspend fun draftsReferenceUploadPath(
+    filesDir: File,
+    relativePath: String,
+): Boolean = withContext(Dispatchers.IO) {
+    val canonical = normalizeUploadPathOrNull(relativePath) ?: return@withContext false
+    val entries = runCatching {
+        WorkspaceSafeFiles.listDirNoFollow(filesDir, FileFolders.CHAT_DRAFTS)
+    }.getOrNull() ?: return@withContext false
+    entries.any { entry ->
+        if (!entry.isRegularFile || entry.isSymbolicLink || !entry.name.endsWith(".json")) {
+            return@any false
+        }
+        val text = runCatching {
+            WorkspaceSafeFiles.openInputStreamNoFollow(
+                filesDir,
+                "${FileFolders.CHAT_DRAFTS}/${entry.name}",
+            ).use { input ->
+                input.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }
+        }.getOrNull() ?: return@any false
+        textOrJsonReferencesUploadPath(text, canonical, filesDir)
+    }
+}
 
 /** 每个会话的输入草稿存成 filesDir/chat_drafts/<会话 id>.json，空草稿不留文件 */
 class ChatDraftStore(

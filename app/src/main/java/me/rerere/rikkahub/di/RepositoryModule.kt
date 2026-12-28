@@ -82,6 +82,7 @@ val repositoryModule = module {
             conversationDao = get(),
             agentRunRepository = get(),
             searchIndexMaintenance = get(),
+            webTaskDao = get(),
         )
     }
 
@@ -162,7 +163,12 @@ val repositoryModule = module {
     }
 
     single {
-        FilesManager(get(), get(), get())
+        FilesManager(
+            context = get(),
+            repository = get(),
+            appScope = get(),
+            webFileOwnershipStore = me.rerere.rikkahub.data.files.SharedPrefsWebFileOwnershipStore(get()),
+        )
     }
 
     single {

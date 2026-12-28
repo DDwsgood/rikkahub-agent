@@ -19,6 +19,10 @@ import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.db.fts.FtsRecoveryMarker
 import me.rerere.rikkahub.data.db.fts.FtsRecoveryPhase
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.files.SharedPrefsWebFileOwnershipStore
+import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
+import me.rerere.rikkahub.data.files.WebFileOwnershipCodec
+import me.rerere.rikkahub.data.files.WebFileOwnershipStore
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -32,6 +36,7 @@ import java.time.format.DateTimeFormatter
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import kotlin.uuid.Uuid
 
 /** Hard bounds applied while extracting a user-supplied backup archive. */
 data class BackupZipLimits(
@@ -107,8 +112,12 @@ class BackupManager(
     private val database: AppDatabase?,
     private val settingsStore: SettingsStore,
     private val json: Json,
+    private val webFileOwnershipStore: WebFileOwnershipStore? = null,
 ) {
     private val restoreMutex = Mutex()
+
+    private fun ownershipStoreOrNull(): WebFileOwnershipStore? =
+        webFileOwnershipStore ?: runCatching { SharedPrefsWebFileOwnershipStore(context) }.getOrNull()
 
     suspend fun createBackup(
         includeDatabase: Boolean,
@@ -147,11 +156,24 @@ class BackupManager(
                     writer.writeFile(DatabaseBackup.ARCHIVE_DATABASE, snapshot)
                 }
                 if (includeFiles) {
+                    val ownershipSnapshot = ownershipStoreOrNull()?.snapshot().orEmpty()
+                    val backedUpOwnership = linkedMapOf<String, Uuid>()
                     for (name in backupAttachmentPaths(context.filesDir)) {
                         currentCoroutineContext().ensureActive()
                         WorkspaceSafeFiles.openInputStreamNoFollow(context.filesDir, name).use { input ->
                             writer.writeStream(name, input)
                         }
+                        if (name in ownershipSnapshot) {
+                            backedUpOwnership[name] = ownershipSnapshot.getValue(name)
+                        }
+                    }
+                    if (backedUpOwnership.isNotEmpty()) {
+                        val ownershipJson = WebFileOwnershipCodec.encode(json, backedUpOwnership)
+                        writer.writeBytes(
+                            WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY,
+                            ownershipJson.toByteArray(Charsets.UTF_8),
+                            limits.maxSettingsBytes,
+                        )
                     }
                 }
                 require(writer.entryCount > 0) { "No selected data found to back up" }
@@ -183,7 +205,7 @@ class BackupManager(
                     includeSettings = includeSettings,
                     databaseName = SQLiteConfiguration.DATABASE_NAME,
                     limits = limits,
-                ) { stagedDatabase, settingsFile ->
+                ) { stagedDatabase, settingsFile, ownershipFile ->
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // A backup exported from upstream RikkaHub lacks the fork-only tables and
@@ -211,6 +233,9 @@ class BackupManager(
                     }
 
                     normalizeStagedSettings(settingsFile, json, limits)
+                    // Legacy archives have no ownership entry; a missing file is compatible and
+                    // leaves ownership fail-closed until files are referenced or re-uploaded.
+                    normalizeStagedOwnership(ownershipFile, json, limits)
                 }
             }
         }
@@ -239,6 +264,19 @@ class BackupManager(
             PendingRestore.writeDurably(settingsFile, JsonInstant.encodeToString(settings))
         }
 
+        internal fun normalizeStagedOwnership(
+            ownershipFile: File,
+            json: Json,
+            limits: BackupZipLimits,
+        ) {
+            if (!ownershipFile.exists()) return
+            require(ownershipFile.length() <= limits.maxSettingsBytes) {
+                "Backup web_file_ownership.json exceeds size limit"
+            }
+            val owners = WebFileOwnershipCodec.decode(json, ownershipFile.readText())
+            PendingRestore.writeDurably(ownershipFile, WebFileOwnershipCodec.encode(json, owners))
+        }
+
         /**
          * Extracts selected archive entries into a fresh staging directory, enforces archive
          * safety bounds, invokes [onStaged] for format-specific validation/normalization, and
@@ -253,7 +291,7 @@ class BackupManager(
             includeSettings: Boolean,
             databaseName: String,
             limits: BackupZipLimits = BackupZipLimits.DEFAULT,
-            onStaged: suspend (stagedDatabase: File, settingsFile: File) -> Unit = { _, _ -> },
+            onStaged: suspend (stagedDatabase: File, settingsFile: File, ownershipFile: File) -> Unit = { _, _, _ -> },
         ) {
             val staging = restore.createStagingDirectory()
             try {
@@ -261,6 +299,7 @@ class BackupManager(
                 val stagedDatabase = File(payload, "database/$databaseName")
                 val stagedWal = File(stagedDatabase.path + "-wal")
                 val settingsFile = File(staging, "settings.json")
+                val ownershipFile = File(staging, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY)
                 val seen = mutableSetOf<String>()
                 var restoredEntries = 0
                 var totalBytes = 0L
@@ -276,6 +315,7 @@ class BackupManager(
                         if (entry.isDirectory) continue
                         val target = when (entry.name) {
                             "settings.json" -> if (includeSettings) settingsFile else null
+                            WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY -> if (includeFiles) ownershipFile else null
                             DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
                             DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
                             DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
@@ -284,7 +324,7 @@ class BackupManager(
                             } else null
                         } ?: continue
                         require(seen.add(entry.name)) { "Duplicate backup entry: ${entry.name}" }
-                        val entryLimit = if (target == settingsFile) {
+                        val entryLimit = if (target == settingsFile || target == ownershipFile) {
                             limits.maxSettingsBytes
                         } else {
                             limits.maxEntryBytes
@@ -316,12 +356,37 @@ class BackupManager(
                 }
                 require(restoredEntries > 0) { "No selected data found in the backup" }
                 require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
-                onStaged(stagedDatabase, settingsFile)
+                onStaged(stagedDatabase, settingsFile, ownershipFile)
                 currentCoroutineContext().ensureActive()
                 restore.publish(staging)
             } finally {
                 WorkspaceSafeFiles.deleteRecursivelyNoFollow(staging)
             }
+        }
+
+        /** Source-compatible overload for callers that do not inspect the ownership file. */
+        internal suspend fun stageBackupArchive(
+            restore: PendingRestore,
+            archive: File,
+            includeDatabase: Boolean,
+            includeFiles: Boolean,
+            includeSettings: Boolean,
+            databaseName: String,
+            limits: BackupZipLimits = BackupZipLimits.DEFAULT,
+            onStaged: suspend (stagedDatabase: File, settingsFile: File) -> Unit,
+        ) {
+            stageBackupArchive(
+                restore = restore,
+                archive = archive,
+                includeDatabase = includeDatabase,
+                includeFiles = includeFiles,
+                includeSettings = includeSettings,
+                databaseName = databaseName,
+                limits = limits,
+                onStaged = { stagedDatabase, settingsFile, _ ->
+                    onStaged(stagedDatabase, settingsFile)
+                },
+            )
         }
 
         private fun copyWithLimit(
@@ -423,8 +488,17 @@ class BackupManager(
          * data; RikkaHubApp runs this on a background coroutine and holds AppStartupGate
          * until it completes so the main thread never blocks.
          */
-        suspend fun applyPendingRestore(context: Context, json: Json): Boolean = withContext(Dispatchers.IO) {
-            pendingRestore(context).apply(
+        suspend fun applyPendingRestore(context: Context, json: Json): Boolean =
+            applyPendingRestore(context, json, webFileOwnershipStore = null)
+
+        internal suspend fun applyPendingRestore(
+            context: Context,
+            json: Json,
+            webFileOwnershipStore: WebFileOwnershipStore?,
+        ): Boolean = withContext(Dispatchers.IO) {
+            val ownershipStore = webFileOwnershipStore
+                ?: runCatching { SharedPrefsWebFileOwnershipStore(context) }.getOrNull()
+            val applied = pendingRestore(context).applyWithOwnership(
                 beforeCommit = {
                     // Any restored database may lack FTS tables (upstream backups) or need
                     // their derived indexes rebuilt from authoritative rows. Refuse to commit
@@ -436,6 +510,12 @@ class BackupManager(
                         )
                     }
                 },
+                restoreOwnership = { ownershipJson ->
+                    val store = ownershipStore
+                        ?: throw IllegalStateException("Web file ownership store unavailable")
+                    val owners = WebFileOwnershipCodec.decode(json, ownershipJson)
+                    store.restoreFromBackup(owners, context.filesDir)
+                },
                 restoreSettings = { settingsJson ->
                     SettingsStore.restoreBeforeInitialization(
                         context,
@@ -443,6 +523,12 @@ class BackupManager(
                     )
                 },
             )
+            if (applied && ownershipStore != null) {
+                // Prune stale entries even for legacy backups without ownership metadata so a
+                // deleted/missing upload can never leave a stale grant behind.
+                runCatching { ownershipStore.pruneMissing(context.filesDir) }
+            }
+            applied
         }
     }
 }

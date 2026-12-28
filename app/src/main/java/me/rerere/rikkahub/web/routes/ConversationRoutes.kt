@@ -116,6 +116,26 @@ internal fun requireWebMainBotMoveTarget(settings: Settings, targetAssistantId: 
     }
 }
 
+/**
+ * First phase of `POST /conversations/{id}/move`: reject legacy/private/missing ids and the
+ * reserved Main Bot conversation before the request body is read or any target/settings work
+ * runs, so the move route has no side effects on a hidden conversation.
+ */
+internal suspend fun requireWebMoveConversationId(
+    access: WebConversationAccess,
+    rawId: String?,
+): Uuid {
+    val uuid = access.requireVisibleId(rawId)
+    if (uuid == MAIN_BOT_CONVERSATION_ID) throw ForbiddenException("Cannot move the main bot")
+    return uuid
+}
+
+internal fun requireWebMoveTarget(rawTargetAssistantId: String?, settings: Settings): Uuid {
+    val targetAssistantId = rawTargetAssistantId.toUuid("assistant id")
+    requireWebMainBotMoveTarget(settings, targetAssistantId)
+    return targetAssistantId
+}
+
 internal data class WebToolApprovalCommand(
     val toolCallId: String,
     val approved: Boolean,
@@ -425,13 +445,9 @@ internal fun Route.conversationRoutes(
         // remain local History data). Moving an already-Main-Bot conversation to the Main Bot
         // is a no-op kept for client compatibility.
         post("/{id}/move") {
-            val uuid = webAccess.requireVisibleId(call.parameters["id"])
-            if (uuid == MAIN_BOT_CONVERSATION_ID) throw ForbiddenException("Cannot move the main bot")
+            requireWebMoveConversationId(webAccess, call.parameters["id"])
             val request = call.receive<MoveConversationRequest>()
-            val targetAssistantId = request.assistantId.toUuid("assistant id")
-
-            val settings = settingsStore.awaitLoadedSettings()
-            requireWebMainBotMoveTarget(settings, targetAssistantId)
+            requireWebMoveTarget(request.assistantId, settingsStore.awaitLoadedSettings())
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 

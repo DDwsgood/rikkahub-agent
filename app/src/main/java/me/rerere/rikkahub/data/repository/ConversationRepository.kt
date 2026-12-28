@@ -10,8 +10,10 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
@@ -27,7 +29,11 @@ import me.rerere.rikkahub.data.db.entity.ConversationCompactionEntity
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
-import me.rerere.rikkahub.data.files.uploadFileReferenceNeedles
+import me.rerere.rikkahub.data.files.messageJsonReferencesUploadPath
+import me.rerere.rikkahub.data.files.normalizeUploadPathOrNull
+import me.rerere.rikkahub.data.files.textOrJsonReferencesUploadPath
+import me.rerere.rikkahub.data.files.uploadReferencePrefilterText
+import me.rerere.rikkahub.data.files.urlReferencesUploadPath
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
@@ -82,35 +88,86 @@ class ConversationRepository(
         )
 
     /**
-     * True only when [relativePath] (an `upload/<leaf>` path) is referenced by a message in a
-     * visible Main Bot conversation for [assistantId]. Private Task/Scratchpad/unknown-kind and
-     * legacy-assistant conversations are excluded inside the SQL predicate.
+     * True only when [relativePath] (an `upload/<leaf>` path) is referenced by the selected
+     * message of a node in a visible Main Bot conversation for [assistantId]. Private
+     * Task/Scratchpad/unknown-kind and legacy-assistant conversations are excluded inside SQL;
+     * the exact local path/URI match (raw, encoded, Unicode and reserved characters) is
+     * evaluated against this app's filesDir with boundary checks so body text, external URLs
+     * and suffix lookalikes never grant access.
      */
     suspend fun hasVisibleFileReferenceForAssistant(relativePath: String, assistantId: Uuid): Boolean {
-        val (rawNeedle, encodedNeedle) = uploadReferenceJsonNeedles(relativePath)
-        return messageNodeDAO.hasVisibleFileReference(
+        val canonical = normalizeUploadPathOrNull(relativePath) ?: return false
+        val filesDir = filesManager.filesDir()
+        val prefilter = uploadReferencePrefilterText(canonical)
+        val nodes = messageNodeDAO.listVisibleMessageNodesForAssistant(
             assistantId = assistantId.toString(),
-            rawNeedle = rawNeedle,
-            encodedNeedle = encodedNeedle,
+            prefilter = prefilter,
+            scanAll = prefilter.isEmpty(),
         )
+        return nodes.any { node ->
+            messageJsonReferencesUploadPath(
+                messagesJson = node.messages,
+                relativePath = canonical,
+                filesDir = filesDir,
+                selectedIndex = node.selectIndex,
+            )
+        }
     }
 
-    /** True when any conversation outside the Web-visible Main Bot scope references the file. */
+    /**
+     * True when any conversation outside the Web-visible Main Bot scope references the file in
+     * any branch. Conservative for destructive operations.
+     */
     suspend fun hasNonVisibleFileReferenceForAssistant(relativePath: String, assistantId: Uuid): Boolean {
-        val (rawNeedle, encodedNeedle) = uploadReferenceJsonNeedles(relativePath)
-        return messageNodeDAO.hasNonVisibleFileReference(
+        val canonical = normalizeUploadPathOrNull(relativePath) ?: return false
+        val filesDir = filesManager.filesDir()
+        val prefilter = uploadReferencePrefilterText(canonical)
+        val nodes = messageNodeDAO.listNonVisibleMessageNodesForAssistant(
             assistantId = assistantId.toString(),
-            rawNeedle = rawNeedle,
-            encodedNeedle = encodedNeedle,
+            prefilter = prefilter,
+            scanAll = prefilter.isEmpty(),
         )
+        return nodes.any { node ->
+            messageJsonReferencesUploadPath(
+                messagesJson = node.messages,
+                relativePath = canonical,
+                filesDir = filesDir,
+                selectedIndex = null,
+            )
+        }
     }
 
-    private fun uploadReferenceJsonNeedles(relativePath: String): Pair<String, String> {
-        val forms = uploadFileReferenceNeedles(relativePath)
-        fun jsonFragment(value: String): String =
-            JsonInstant.encodeToString(value).removeSurrounding("\"")
-        return jsonFragment(forms.raw) to jsonFragment(forms.urlEncoded)
-    }
+    /** Conservative delete protection for task artifacts referencing an upload by path/content. */
+    suspend fun hasTaskArtifactFileReferenceForAssistant(relativePath: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val canonical = normalizeUploadPathOrNull(relativePath) ?: return@withContext false
+            val filesDir = filesManager.filesDir()
+            val prefilter = uploadReferencePrefilterText(canonical)
+            val scanAll = prefilter.isEmpty()
+            val sql = "SELECT uri_or_path, content FROM task_artifacts WHERE (" +
+                ":scanAll != 0 OR instr(COALESCE(uri_or_path, ''), ?) > 0 " +
+                "OR instr(COALESCE(content, ''), ?) > 0)"
+            val params = arrayOf<Any>(if (scanAll) 1 else 0, prefilter, prefilter)
+            database.openHelper.readableDatabase.query(sql, params).use { cursor ->
+                val uriIndex = cursor.getColumnIndex("uri_or_path")
+                val contentIndex = cursor.getColumnIndex("content")
+                while (cursor.moveToNext()) {
+                    val uri = if (uriIndex >= 0 && !cursor.isNull(uriIndex)) cursor.getString(uriIndex) else null
+                    if (uri != null && urlReferencesUploadPath(uri, canonical, filesDir)) {
+                        return@withContext true
+                    }
+                    val content = if (contentIndex >= 0 && !cursor.isNull(contentIndex)) {
+                        cursor.getString(contentIndex)
+                    } else {
+                        null
+                    }
+                    if (content != null && textOrJsonReferencesUploadPath(content, canonical, filesDir)) {
+                        return@withContext true
+                    }
+                }
+            }
+            false
+        }
 
     suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
         return conversationDAO.getRecentConversationsOfAssistant(

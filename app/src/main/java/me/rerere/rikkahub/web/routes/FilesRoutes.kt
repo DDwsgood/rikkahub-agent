@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.web.routes
 
 import android.content.Context
-import androidx.core.net.toUri
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
@@ -18,9 +17,11 @@ import io.ktor.server.routing.route
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.files.fileUriString
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.web.BadRequestException
@@ -31,94 +32,80 @@ import me.rerere.workspace.WorkspaceSafeFiles
 import java.io.ByteArrayOutputStream
 import java.io.File
 
+private const val FILES_ROUTES_TAG = "FilesRoutes"
+
 fun Route.filesRoutes(
     filesManager: FilesManager,
     context: Context,
     conversationRepo: ConversationRepository,
     settingsStore: SettingsStore,
 ) {
-    val webFilesAccess = WebFilesAccess(
+    filesRoutes(
+        filesManager = filesManager,
+        context = context,
         ownershipStore = SharedPrefsWebFileOwnershipStore(context),
-        referenceStore = conversationRepo.asWebFileReferenceStore {
-            settingsStore.awaitLoadedSettings()
-        },
+        referenceStore = conversationRepo.asWebFileReferenceStore(
+            settingsProvider = { settingsStore.awaitLoadedSettings() },
+            filesDir = context.filesDir,
+        ),
     )
-    // Serializes quota check + write within this Web server process so concurrent uploads
-    // cannot both pass the cumulative cap before either file lands on disk.
+}
+
+internal fun Route.filesRoutes(
+    filesManager: FilesManager,
+    context: Context,
+    ownershipStore: WebFileOwnershipStore,
+    referenceStore: WebFileReferenceStore,
+) {
+    val webFilesAccess = WebFilesAccess(
+        ownershipStore = ownershipStore,
+        referenceStore = referenceStore,
+    )
+    // Serializes quota check + writes within this Web server process. Reading multipart bodies
+    // and writing the response happen outside the lock so a slow client cannot stall all uploads.
     val uploadMutex = Mutex()
 
     route("/files") {
         // POST /api/files/upload - Upload files owned by the pinned Main Bot principal
         post("/upload") {
-            uploadMutex.withLock {
-                val multipart = call.receiveMultipart()
-                val uploadedFiles = mutableListOf<UploadedFileDto>()
-                val savedEntities = mutableListOf<ManagedFileEntity>()
-                var fileCount = 0
-                var savedBytes = 0L
-                var remaining = WebUploadLimits.MAX_BYTES_PER_REQUEST
-                val existingUploadBytes = filesManager.countChatFiles().second
-
-                try {
-                    while (true) {
-                        val part = multipart.readPart() ?: break
-                        try {
-                            when (part) {
-                                is PartData.FileItem -> {
-                                    fileCount += 1
-                                    WebUploadLimits.requireFileCount(fileCount)
-                                    val originalFileName = part.originalFileName
-                                        ?.takeIf { it.isNotBlank() }
-                                        ?: "file"
-                                    val displayName = sanitizeDisplayName(originalFileName)
-                                    val mimeType = part.contentType?.toString() ?: "application/octet-stream"
-                                    val bytes = readPartBytes(part, remaining)
-                                    if (bytes.isEmpty()) {
-                                        throw BadRequestException("Uploaded file is empty")
-                                    }
-                                    WebUploadLimits.requireStorageCapacity(
-                                        existingBytes = existingUploadBytes + savedBytes,
-                                        incomingBytes = bytes.size.toLong(),
-                                        usableBytes = context.filesDir.usableSpace,
-                                    )
-
-                                    val entity = filesManager.saveUploadFromBytes(
-                                        bytes = bytes,
-                                        displayName = displayName,
-                                        mimeType = mimeType,
-                                    )
-                                    savedEntities += entity
-                                    webFilesAccess.claimUpload(entity.relativePath)
-                                    remaining -= bytes.size
-                                    savedBytes += bytes.size
-                                    uploadedFiles.add(entity.toUploadedFileDto(filesManager))
-                                }
-
-                                else -> {
-                                    // Ignore non-file fields.
-                                }
-                            }
-                        } finally {
-                            part.dispose()
-                        }
+            val parts = readUploadParts(call)
+            val uploadedFiles = mutableListOf<UploadedFileDto>()
+            val savedEntities = mutableListOf<ManagedFileEntity>()
+            try {
+                uploadMutex.withLock {
+                    var reservedBytes = filesManager.countChatFiles().second
+                    for (part in parts) {
+                        WebUploadLimits.requireStorageCapacity(
+                            existingBytes = reservedBytes,
+                            incomingBytes = part.bytes.size.toLong(),
+                            usableBytes = context.filesDir.usableSpace,
+                        )
+                        val entity = filesManager.saveUploadFromBytes(
+                            bytes = part.bytes,
+                            displayName = part.displayName,
+                            mimeType = part.mimeType,
+                        )
+                        savedEntities += entity
+                        webFilesAccess.claimUpload(entity.relativePath)
+                        reservedBytes += part.bytes.size.toLong()
+                        uploadedFiles.add(entity.toUploadedFileDto(filesManager))
                     }
-                } catch (error: Throwable) {
-                    // Never leave a partially accepted multipart batch behind on failure.
-                    savedEntities.forEach { entity ->
-                        runCatching { filesManager.delete(entity.id, deleteFromDisk = true) }
-                        runCatching { webFilesAccess.releaseUpload(entity.relativePath) }
-                    }
-                    throw error
                 }
-
-                if (uploadedFiles.isEmpty()) {
-                    throw BadRequestException("No files uploaded")
-                }
-
                 call.respond(
                     status = HttpStatusCode.Created,
                     message = UploadFilesResponseDto(files = uploadedFiles)
                 )
+            } catch (error: Throwable) {
+                val cleanupFailures = rollbackUploadedFiles(savedEntities, filesManager, webFilesAccess)
+                cleanupFailures.forEach(error::addSuppressed)
+                if (cleanupFailures.isNotEmpty()) {
+                    Logging.log(
+                        FILES_ROUTES_TAG,
+                        "upload rollback left ${cleanupFailures.size} cleanup failure(s): " +
+                            cleanupFailures.joinToString { it.message ?: it::class.simpleName },
+                    )
+                }
+                throw error
             }
         }
 
@@ -132,7 +119,16 @@ fun Route.filesRoutes(
             if (!deleted) {
                 throw NotFoundException(WEB_FILE_NOT_FOUND)
             }
-            runCatching { webFilesAccess.releaseUpload(relativePath) }
+            try {
+                webFilesAccess.releaseUpload(relativePath)
+            } catch (error: Exception) {
+                // The file and DB row are already gone; a stale ownership entry cannot serve
+                // the missing file, but record the failed cleanup instead of hiding it.
+                Logging.log(
+                    FILES_ROUTES_TAG,
+                    "delete released file but ownership cleanup failed for $relativePath: ${error.message}",
+                )
+            }
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
         }
@@ -159,6 +155,74 @@ fun Route.filesRoutes(
     }
 }
 
+private data class StagedUploadPart(
+    val displayName: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+)
+
+private suspend fun readUploadParts(call: ApplicationCall): List<StagedUploadPart> {
+    val multipart = call.receiveMultipart()
+    val parts = mutableListOf<StagedUploadPart>()
+    var fileCount = 0
+    var remaining = WebUploadLimits.MAX_BYTES_PER_REQUEST
+    while (true) {
+        val part = multipart.readPart() ?: break
+        try {
+            when (part) {
+                is PartData.FileItem -> {
+                    fileCount += 1
+                    WebUploadLimits.requireFileCount(fileCount)
+                    val originalFileName = part.originalFileName
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "file"
+                    val displayName = sanitizeDisplayName(originalFileName)
+                    val mimeType = part.contentType?.toString() ?: "application/octet-stream"
+                    val bytes = readPartBytes(part, remaining)
+                    if (bytes.isEmpty()) {
+                        throw BadRequestException("Uploaded file is empty")
+                    }
+                    remaining -= bytes.size
+                    parts += StagedUploadPart(displayName, mimeType, bytes)
+                }
+
+                else -> {
+                    // Ignore non-file fields.
+                }
+            }
+        } finally {
+            part.dispose()
+        }
+    }
+    if (parts.isEmpty()) {
+        throw BadRequestException("No files uploaded")
+    }
+    return parts
+}
+
+private suspend fun rollbackUploadedFiles(
+    savedEntities: List<ManagedFileEntity>,
+    filesManager: FilesManager,
+    webFilesAccess: WebFilesAccess,
+): List<Throwable> {
+    val failures = mutableListOf<Throwable>()
+    for (entity in savedEntities.asReversed()) {
+        try {
+            if (!filesManager.delete(entity.id, deleteFromDisk = true)) {
+                failures += IllegalStateException("Failed to roll back uploaded file ${entity.relativePath}")
+            }
+        } catch (t: Throwable) {
+            failures += t
+        }
+        try {
+            webFilesAccess.releaseUpload(entity.relativePath)
+        } catch (t: Throwable) {
+            failures += t
+        }
+    }
+    return failures
+}
+
 internal fun parseFileId(rawId: String?): Long {
     val idParam = rawId ?: throw BadRequestException("Missing file id")
     return idParam.toLongOrNull()
@@ -172,6 +236,8 @@ private suspend fun ApplicationCall.sendUpload(root: File, path: String, mime: S
     } catch (_: java.io.IOException) {
         throw NotFoundException(WEB_FILE_NOT_FOUND)
     } catch (_: IllegalArgumentException) {
+        throw NotFoundException(WEB_FILE_NOT_FOUND)
+    } catch (_: SecurityException) {
         throw NotFoundException(WEB_FILE_NOT_FOUND)
     }
     input.use { stream ->
@@ -252,7 +318,7 @@ private fun sanitizeDisplayName(fileName: String): String {
 
 private fun ManagedFileEntity.toUploadedFileDto(filesManager: FilesManager) = UploadedFileDto(
     id = id,
-    url = filesManager.getFile(this).toUri().toString(),
+    url = fileUriString(filesManager.getFile(this)),
     fileName = displayName,
     mime = mimeType,
     size = sizeBytes,

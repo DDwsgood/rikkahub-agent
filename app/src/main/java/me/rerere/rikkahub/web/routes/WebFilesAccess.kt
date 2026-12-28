@@ -1,61 +1,21 @@
 package me.rerere.rikkahub.web.routes
 
-import android.content.Context
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.files.draftsReferenceUploadPath
+import me.rerere.rikkahub.data.files.normalizeUploadPathOrNull
+import me.rerere.rikkahub.data.files.textOrJsonReferencesUploadPath
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
-import java.net.URLDecoder
+import java.io.File
 import kotlin.uuid.Uuid
 
 internal const val WEB_FILE_NOT_FOUND = "File not found"
-private const val MAX_UPLOAD_PATH_LENGTH = 512
-
-/**
- * Explicit ownership of files uploaded through the Web API.
- *
- * `managed_files` has no owner column yet (adding one requires a coordinated Room migration),
- * so Web uploads record their owning principal in app-private SharedPreferences. The gate only
- * ever writes [WEB_MAIN_BOT_ASSISTANT_ID] here; local-app uploads remain ownerless and are
- * authorized through the visible-conversation/settings reference predicates below.
- */
-internal interface WebFileOwnershipStore {
-    suspend fun ownerOf(relativePath: String): Uuid?
-    suspend fun claim(relativePath: String, assistantId: Uuid)
-    suspend fun release(relativePath: String)
-}
-
-internal class SharedPrefsWebFileOwnershipStore(context: Context) : WebFileOwnershipStore {
-    private val prefs = context.applicationContext
-        .getSharedPreferences(WEB_FILE_OWNERSHIP_PREFS, Context.MODE_PRIVATE)
-
-    override suspend fun ownerOf(relativePath: String): Uuid? = withContext(Dispatchers.IO) {
-        prefs.getString(relativePath, null)?.let { raw ->
-            runCatching { Uuid.parse(raw) }.getOrNull()
-        }
-    }
-
-    override suspend fun claim(relativePath: String, assistantId: Uuid) {
-        withContext(Dispatchers.IO) {
-            prefs.edit().putString(relativePath, assistantId.toString()).commit()
-        }
-    }
-
-    override suspend fun release(relativePath: String) {
-        withContext(Dispatchers.IO) {
-            prefs.edit().remove(relativePath).commit()
-        }
-    }
-
-    private companion object {
-        const val WEB_FILE_OWNERSHIP_PREFS = "web_file_ownership"
-    }
-}
 
 /**
  * Storage boundary behind [WebFilesAccess]. Implementations MUST evaluate the Main Bot
@@ -66,10 +26,14 @@ internal interface WebFileReferenceStore {
     suspend fun isReferencedByVisibleConversation(relativePath: String, assistantId: Uuid): Boolean
     suspend fun isReferencedByNonVisibleConversation(relativePath: String, assistantId: Uuid): Boolean
     suspend fun isReferencedByVisibleSettings(relativePath: String, assistantId: Uuid): Boolean
+    suspend fun isReferencedByOtherSettings(relativePath: String, assistantId: Uuid): Boolean = false
+    suspend fun isReferencedByDraft(relativePath: String): Boolean = false
+    suspend fun isReferencedByTaskArtifact(relativePath: String): Boolean = false
 }
 
 internal fun ConversationRepository.asWebFileReferenceStore(
     settingsProvider: suspend () -> Settings,
+    filesDir: File,
 ): WebFileReferenceStore =
     object : WebFileReferenceStore {
         override suspend fun isReferencedByVisibleConversation(
@@ -85,7 +49,23 @@ internal fun ConversationRepository.asWebFileReferenceStore(
         override suspend fun isReferencedByVisibleSettings(
             relativePath: String,
             assistantId: Uuid,
-        ): Boolean = settingsReferencesUploadPath(settingsProvider(), assistantId, relativePath)
+        ): Boolean = settingsReferencesUploadPath(settingsProvider(), assistantId, relativePath, filesDir)
+
+        override suspend fun isReferencedByOtherSettings(
+            relativePath: String,
+            assistantId: Uuid,
+        ): Boolean = otherAssistantSettingsReferenceUploadPath(
+            settingsProvider(),
+            assistantId,
+            relativePath,
+            filesDir,
+        )
+
+        override suspend fun isReferencedByDraft(relativePath: String): Boolean =
+            draftsReferenceUploadPath(filesDir, relativePath)
+
+        override suspend fun isReferencedByTaskArtifact(relativePath: String): Boolean =
+            hasTaskArtifactFileReferenceForAssistant(relativePath)
     }
 
 /**
@@ -104,7 +84,9 @@ internal fun ConversationRepository.asWebFileReferenceStore(
  * same `404 File not found`, so callers cannot probe file existence or ownership.
  *
  * Deletion is stricter: an otherwise visible file is still rejected when any non-visible
- * conversation references it, so a Web delete cannot break private/other-assistant data.
+ * conversation, any assistant's visible settings (including the Main Bot's own avatar/background
+ * and the user avatar), a chat draft, or a task artifact references it, so a Web delete cannot
+ * break private/other-assistant data or settings.
  */
 internal class WebFilesAccess(
     private val ownershipStore: WebFileOwnershipStore,
@@ -135,13 +117,17 @@ internal class WebFilesAccess(
         val canonical = uploadPathForEntity(entity) ?: throw NotFoundException(WEB_FILE_NOT_FOUND)
         // Destructive operations need explicit Web ownership or a visible conversation
         // reference; a settings-only asset (avatar/background) is readable but not deletable.
-        val ownedByWeb = ownershipStore.ownerOf(canonical) == WEB_MAIN_BOT_ASSISTANT_ID
+        val owner = ownershipStore.ownerOf(canonical)
+        if (owner != null && owner != WEB_MAIN_BOT_ASSISTANT_ID) {
+            throw NotFoundException(WEB_FILE_NOT_FOUND)
+        }
+        val ownedByWeb = owner == WEB_MAIN_BOT_ASSISTANT_ID
         val referencedByVisibleConversation = !ownedByWeb &&
             referenceStore.isReferencedByVisibleConversation(canonical, WEB_MAIN_BOT_ASSISTANT_ID)
         if (!ownedByWeb && !referencedByVisibleConversation) {
             throw NotFoundException(WEB_FILE_NOT_FOUND)
         }
-        if (referenceStore.isReferencedByNonVisibleConversation(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) {
+        if (isProtectedFromDeletion(canonical)) {
             throw NotFoundException(WEB_FILE_NOT_FOUND)
         }
         return canonical
@@ -157,15 +143,24 @@ internal class WebFilesAccess(
     }
 
     private suspend fun isVisibleCanonical(canonical: String): Boolean {
-        if (ownershipStore.ownerOf(canonical) == WEB_MAIN_BOT_ASSISTANT_ID) return true
+        val owner = ownershipStore.ownerOf(canonical)
+        if (owner != null) return owner == WEB_MAIN_BOT_ASSISTANT_ID
         if (referenceStore.isReferencedByVisibleConversation(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
         return referenceStore.isReferencedByVisibleSettings(canonical, WEB_MAIN_BOT_ASSISTANT_ID)
+    }
+
+    private suspend fun isProtectedFromDeletion(canonical: String): Boolean {
+        if (referenceStore.isReferencedByNonVisibleConversation(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
+        if (referenceStore.isReferencedByVisibleSettings(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
+        if (referenceStore.isReferencedByOtherSettings(canonical, WEB_MAIN_BOT_ASSISTANT_ID)) return true
+        if (referenceStore.isReferencedByDraft(canonical)) return true
+        return referenceStore.isReferencedByTaskArtifact(canonical)
     }
 }
 
 internal fun uploadPathForEntity(entity: ManagedFileEntity): String? {
     if (entity.folder != FileFolders.UPLOAD) return null
-    return runCatching { normalizeUploadPath(entity.relativePath) }.getOrNull()
+    return normalizeUploadPathOrNull(entity.relativePath)
 }
 
 /**
@@ -180,31 +175,8 @@ internal fun requireUploadPath(path: String) {
     normalizeUploadPath(path)
 }
 
-internal fun normalizeUploadPath(path: String): String {
-    if (
-        path.isEmpty() ||
-        path.length > MAX_UPLOAD_PATH_LENGTH ||
-        !path.startsWith("upload/") ||
-        path.contains('%') ||
-        path.contains('\\') ||
-        path.any { it.isISOControl() } ||
-        path != path.trim()
-    ) {
-        throw BadRequestException("Invalid upload path")
-    }
-    val leaf = path.removePrefix("upload/")
-    if (
-        leaf.isEmpty() ||
-        leaf == "." ||
-        leaf == ".." ||
-        leaf != leaf.trim() ||
-        leaf.any { it == '/' || it == '\\' || it.isISOControl() } ||
-        leaf.contains('%')
-    ) {
-        throw BadRequestException("Invalid upload path")
-    }
-    return "upload/$leaf"
-}
+internal fun normalizeUploadPath(path: String): String =
+    normalizeUploadPathOrNull(path) ?: throw BadRequestException("Invalid upload path")
 
 /**
  * Static app-asset path validation: relative, slash-separated segments, no dot/empty segments,
@@ -231,29 +203,44 @@ internal fun settingsReferencesUploadPath(
     settings: Settings,
     assistantId: Uuid,
     relativePath: String,
+    filesDir: File,
 ): Boolean {
-    val urls = buildList {
-        (settings.displaySetting.userAvatar as? Avatar.Image)?.url?.let(::add)
-        settings.assistants.firstOrNull { it.id == assistantId }?.let { assistant ->
-            (assistant.avatar as? Avatar.Image)?.url?.let(::add)
-            assistant.background?.let(::add)
-        }
+    (settings.displaySetting.userAvatar as? Avatar.Image)?.url?.let { url ->
+        if (urlReferencesUploadPath(url, relativePath, filesDir)) return true
     }
-    return urls.any { urlReferencesUploadPath(it, relativePath) }
+    val assistant = settings.assistants.firstOrNull { it.id == assistantId } ?: return false
+    return assistantReferencesUploadPath(assistant, relativePath, filesDir)
 }
 
-internal fun urlReferencesUploadPath(url: String, relativePath: String): Boolean {
-    val trimmed = url.trim()
-    if (trimmed.isEmpty()) return false
-    // Only local files under app filesDir may be matched; external URLs are never proxied.
-    if (!trimmed.startsWith("file://", ignoreCase = true) && !trimmed.startsWith("/")) return false
-    val decoded = runCatching { URLDecoder.decode(trimmed, "UTF-8") }.getOrDefault(trimmed)
-    fun matches(value: String): Boolean {
-        val normalized = value.replace('\\', '/')
-        return normalized == relativePath || normalized.endsWith("/$relativePath")
-    }
-    return matches(trimmed) || matches(decoded)
+internal fun otherAssistantSettingsReferenceUploadPath(
+    settings: Settings,
+    assistantId: Uuid,
+    relativePath: String,
+    filesDir: File,
+): Boolean = settings.assistants.any { assistant ->
+    assistant.id != assistantId && assistantReferencesUploadPath(assistant, relativePath, filesDir)
 }
+
+private fun assistantReferencesUploadPath(
+    assistant: Assistant,
+    relativePath: String,
+    filesDir: File,
+): Boolean {
+    (assistant.avatar as? Avatar.Image)?.url?.let { url ->
+        if (urlReferencesUploadPath(url, relativePath, filesDir)) return true
+    }
+    assistant.background?.let { url ->
+        if (urlReferencesUploadPath(url, relativePath, filesDir)) return true
+    }
+    if (assistant.presetMessages.isNotEmpty()) {
+        val encoded = runCatching { JsonInstant.encodeToString(assistant.presetMessages) }.getOrNull()
+        if (encoded != null && textOrJsonReferencesUploadPath(encoded, relativePath, filesDir)) return true
+    }
+    return false
+}
+
+internal fun urlReferencesUploadPath(url: String, relativePath: String, filesDir: File): Boolean =
+    me.rerere.rikkahub.data.files.urlReferencesUploadPath(url, relativePath, filesDir)
 
 /**
  * Bounded upload policy for the Web upload route: per-request file count and byte cap plus a

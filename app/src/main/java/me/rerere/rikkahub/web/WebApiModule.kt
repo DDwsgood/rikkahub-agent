@@ -67,23 +67,7 @@ fun Application.configureWebApi(
         json(JsonInstant)
     }
 
-    install(StatusPages) {
-        status(HttpStatusCode.NotFound) { call, status ->
-            call.respond(status, ErrorResponse("Not Found", status.value))
-        }
-        exception<ApiException> { call, cause ->
-            if (cause is TooManyRequestsException) {
-                call.response.header("Retry-After", cause.retryAfterSeconds.toString())
-            }
-            call.respond(cause.status, ErrorResponse(cause.message, cause.status.value))
-        }
-        exception<Throwable> { call, cause ->
-            call.respond(
-                HttpStatusCode.InternalServerError,
-                ErrorResponse(cause.message ?: "Internal server error", 500)
-            )
-        }
-    }
+    installWebStatusPages()
 
     val webAuth = WebAuth(
         settingsStore = settingsStore,
@@ -183,6 +167,26 @@ fun Application.configureWebApi(
                     conversationRepo = conversationRepo,
                 )
             }
+        }
+    }
+}
+
+internal fun Application.installWebStatusPages() {
+    install(StatusPages) {
+        status(HttpStatusCode.NotFound) { call, status ->
+            call.respond(status, ErrorResponse("Not Found", status.value))
+        }
+        exception<ApiException> { call, cause ->
+            if (cause is TooManyRequestsException) {
+                call.response.header("Retry-After", cause.retryAfterSeconds.toString())
+            }
+            call.respond(cause.status, ErrorResponse(cause.message, cause.status.value))
+        }
+        exception<Throwable> { call, cause ->
+            call.respond(
+                HttpStatusCode.InternalServerError,
+                ErrorResponse(cause.message ?: "Internal server error", 500)
+            )
         }
     }
 }

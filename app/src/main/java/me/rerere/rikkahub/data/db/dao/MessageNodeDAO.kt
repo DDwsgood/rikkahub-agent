@@ -21,48 +21,45 @@ interface MessageNodeDAO {
     suspend fun hasFileReferenceExcludingConversation(encodedFileUrl: String, excludeConversationId: String): Boolean
 
     /**
-     * Web-scoped file reference check: only conversations owned by [assistantId] with the
+     * Web-scoped message candidates: only conversations owned by [assistantId] with the
      * strict non-private session whitelist (no task_sessions row or explicit main_bot) count.
-     * Task/Scratchpad/unknown-kind/legacy-assistant references never make a file visible.
+     * The SQL prefilter uses an encoding-invariant alphanumeric prefix; callers must still
+     * apply exact, boundary-aware structured reference matching to each returned row.
      */
     @Query(
-        "SELECT EXISTS(" +
-            "SELECT 1 FROM message_node mn " +
+        "SELECT mn.* FROM message_node mn " +
             "JOIN conversationentity c ON c.id = mn.conversation_id " +
             "WHERE c.assistant_id = :assistantId " +
             "AND NOT EXISTS (" +
             "SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = c.id " +
             "AND COALESCE(ts.session_kind, '') != 'main_bot'" +
             ") " +
-            "AND (instr(mn.messages, :rawNeedle) > 0 OR instr(mn.messages, :encodedNeedle) > 0)" +
-            ")"
+            "AND (:scanAll != 0 OR instr(mn.messages, :prefilter) > 0)"
     )
-    suspend fun hasVisibleFileReference(
+    suspend fun listVisibleMessageNodesForAssistant(
         assistantId: String,
-        rawNeedle: String,
-        encodedNeedle: String,
-    ): Boolean
+        prefilter: String,
+        scanAll: Boolean,
+    ): List<MessageNodeEntity>
 
     /**
-     * Conservative counterpart for destructive operations: checks whether any conversation
-     * outside the Web-visible Main Bot scope references the file.
+     * Conservative counterpart for destructive operations: candidate rows from any
+     * conversation outside the Web-visible Main Bot scope.
      */
     @Query(
-        "SELECT EXISTS(" +
-            "SELECT 1 FROM message_node mn " +
+        "SELECT mn.* FROM message_node mn " +
             "JOIN conversationentity c ON c.id = mn.conversation_id " +
             "WHERE (c.assistant_id != :assistantId OR EXISTS (" +
             "SELECT 1 FROM task_sessions ts WHERE ts.conversation_id = c.id " +
             "AND COALESCE(ts.session_kind, '') != 'main_bot'" +
             ")) " +
-            "AND (instr(mn.messages, :rawNeedle) > 0 OR instr(mn.messages, :encodedNeedle) > 0)" +
-            ")"
+            "AND (:scanAll != 0 OR instr(mn.messages, :prefilter) > 0)"
     )
-    suspend fun hasNonVisibleFileReference(
+    suspend fun listNonVisibleMessageNodesForAssistant(
         assistantId: String,
-        rawNeedle: String,
-        encodedNeedle: String,
-    ): Boolean
+        prefilter: String,
+        scanAll: Boolean,
+    ): List<MessageNodeEntity>
 
     @Query("SELECT * FROM message_node WHERE conversation_id = :conversationId ORDER BY node_index ASC")
     suspend fun getNodesOfConversation(conversationId: String): List<MessageNodeEntity>

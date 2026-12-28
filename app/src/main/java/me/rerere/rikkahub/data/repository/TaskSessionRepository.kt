@@ -17,6 +17,7 @@ import me.rerere.rikkahub.data.bot.TaskTriggerSource
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
+import me.rerere.rikkahub.data.db.dao.TaskWebDao
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
@@ -32,6 +33,7 @@ class TaskSessionRepository(
     private val conversationDao: ConversationDAO? = null,
     private val agentRunRepository: AgentRunRepository? = null,
     private val searchIndexMaintenance: SearchIndexMaintenance? = null,
+    private val webTaskDao: TaskWebDao? = null,
 ) {
     private suspend fun indexTaskSessionSearch(conversationId: String) {
         val fts = messageFtsManager ?: return
@@ -89,6 +91,24 @@ class TaskSessionRepository(
 
     suspend fun listTasks(limit: Int = 200): List<TaskSession> =
         dao.listTasks(limit).map { it.toModel() }
+
+    /**
+     * Web-scoped task feed: only `SessionKind.TASK` rows whose parent conversation belongs to
+     * [assistantId] and passes the strict visible-session whitelist, filtered and paginated in
+     * SQL so hidden tasks never crowd out visible ones.
+     */
+    suspend fun listVisibleTasks(
+        assistantId: Uuid,
+        limit: Int = 200,
+        offset: Int = 0,
+    ): List<TaskSession> =
+        webTaskDao?.listVisibleTasksForAssistant(assistantId.toString(), limit, offset)
+            ?.map { it.toModel() }
+            .orEmpty()
+
+    suspend fun getVisibleTask(conversationId: Uuid, assistantId: Uuid): TaskSession? =
+        webTaskDao?.getVisibleTaskForAssistant(conversationId.toString(), assistantId.toString())
+            ?.toModel()
 
     suspend fun listTasksSince(sinceMs: Long): List<TaskSession> =
         dao.listTasksSince(sinceMs).map { it.toModel() }

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.sync
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import me.rerere.rikkahub.data.files.WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -57,6 +58,16 @@ internal class PendingRestore(
     suspend fun apply(
         beforeCommit: () -> Unit = {},
         restoreSettings: suspend (String) -> Unit,
+    ): Boolean = applyWithOwnership(
+        beforeCommit = beforeCommit,
+        restoreOwnership = {},
+        restoreSettings = restoreSettings,
+    )
+
+    suspend fun applyWithOwnership(
+        beforeCommit: () -> Unit = {},
+        restoreOwnership: suspend (String) -> Unit = {},
+        restoreSettings: suspend (String) -> Unit,
     ): Boolean {
         // Completed/failed remnants must never be replayed; stale failed isolation dirs are purged.
         cleanupAbandoned()
@@ -107,6 +118,11 @@ internal class PendingRestore(
             }
             val settings = File(pending, "settings.json")
             if (settings.isFile) restoreSettings(settings.readText())
+            // Ownership is applied after files are installed so it can prune entries whose
+            // files are missing, and before the journal is committed away. Legacy backups
+            // without ownership metadata simply skip this step (fail-closed on old files).
+            val ownership = File(pending, WEB_FILE_OWNERSHIP_ARCHIVE_ENTRY)
+            if (ownership.isFile) restoreOwnership(ownership.readText())
         } catch (e: Exception) {
             try {
                 rollback(entries)

@@ -6,22 +6,29 @@
    Android 12+.
 
    Policy (deny-by-default, matching the in-app backup boundary):
-   - Include only small, user-authored data: `files/upload/`, the core Bot
-     portrait memory DataStore, and workflow time-cron slot checkpoints.
+   - Include only small, user-authored data: `files/upload/`, the Web upload
+     ownership side table (so restored upload files stay reachable by the Web
+     file gate), the core Bot portrait memory DataStore, and workflow time-cron
+     slot checkpoints. The in-app backup carries the same ownership map in its
+     `web_file_ownership.json` archive entry and prunes stale entries on restore.
    - Everything else is excluded by the include-only mode. Excludes below are
      defense-in-depth in case a future edit adds a broad include.
    - Room databases (SSH credentials, task sessions, provider settings),
-     SharedPreferences, settings/Telegram/browser/runtime DataStores, WebView
-     cookies, LLM weights and PRoot/AgentWorkspace trees are intentionally NOT
-     part of Android cloud backup. The full data set (database + settings +
-     workspace + task artifacts + drafts) is exported/restored by the in-app
-     backup flow, which lets the user choose and carries no 25 MB Auto Backup
-     quota.
+     settings/Telegram/browser/runtime DataStores, WebView cookies, LLM weights
+     and PRoot/AgentWorkspace trees are intentionally NOT part of Android cloud
+     backup. The full data set (database + settings + workspace + task artifacts
+     + drafts) is exported/restored by the in-app backup flow, which lets the
+     user choose and carries no 25 MB Auto Backup quota.
+   - All other SharedPreferences (Web JWT secret, skill secrets, headless
+     browser tokens, crash traces, UI prefs) remain explicitly excluded.
 -->
 <full-backup-content>
   <include
     domain="file"
     path="upload/" />
+  <include
+    domain="sharedpref"
+    path="web_file_ownership.xml" />
   <include
     domain="file"
     path="datastore/core_memory.preferences_pb" />
@@ -33,7 +40,28 @@
     path="." />
   <exclude
     domain="sharedpref"
-    path="." />
+    path="web_auth_credentials.xml" />
+  <exclude
+    domain="sharedpref"
+    path="skill_secrets.xml" />
+  <exclude
+    domain="sharedpref"
+    path="headless_conversations.xml" />
+  <exclude
+    domain="sharedpref"
+    path="crash_handler.xml" />
+  <exclude
+    domain="sharedpref"
+    path="rikkahub.preferences.xml" />
+  <exclude
+    domain="sharedpref"
+    path="cron_daily_keepalive_state.xml" />
+  <exclude
+    domain="sharedpref"
+    path="fts_index_recovery.xml" />
+  <exclude
+    domain="sharedpref"
+    path="local_llm_native_crash_sweep.xml" />
   <!-- Sensitive DataStores: API keys, Telegram token, automation grants, tool approval. -->
   <exclude
     domain="file"

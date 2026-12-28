@@ -21,6 +21,7 @@ import me.rerere.rikkahub.data.db.dao.ScheduledJobRunDao
 import me.rerere.rikkahub.data.db.dao.SshHostDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
 import me.rerere.rikkahub.data.db.dao.TaskSessionDao
+import me.rerere.rikkahub.data.db.dao.TaskWebDao
 import me.rerere.rikkahub.data.db.dao.TelegramChatDao
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
@@ -152,6 +153,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun taskSessionDao(): TaskSessionDao
 
     abstract fun taskArtifactDao(): TaskArtifactDao
+
+    abstract fun taskWebDao(): TaskWebDao
 }
 
 object TokenUsageConverter {

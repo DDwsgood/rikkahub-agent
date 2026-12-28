@@ -9,6 +9,7 @@ import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
 import me.rerere.rikkahub.data.bot.CoreMemoryStore
 import me.rerere.rikkahub.data.bot.SessionKind
+import me.rerere.rikkahub.data.bot.TaskArtifact
 import me.rerere.rikkahub.data.bot.TaskSession
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -48,6 +49,26 @@ internal suspend fun filterWebVisibleTasks(
 }
 
 /**
+ * Resolves one task for the Web task/artifact routes. Ownership and strict session visibility
+ * are evaluated in the SQL join query (same whitelist as `WebConversationAccess`); hidden and
+ * missing tasks both resolve to the same 404 message.
+ */
+internal suspend fun requireVisibleTaskForWeb(
+    taskSessionRepository: TaskSessionRepository?,
+    rawId: String?,
+): TaskSession {
+    val repo = taskSessionRepository
+        ?: throw NotFoundException("Task session API unavailable")
+    val taskId = rawId.toUuid("task id")
+    return repo.getVisibleTask(taskId, WEB_MAIN_BOT_ASSISTANT_ID)
+        ?: throw NotFoundException("Task session not found")
+}
+
+internal fun requireArtifactBelongsToTask(task: TaskSession, artifact: TaskArtifact?): TaskArtifact =
+    artifact?.takeIf { it.taskConversationId == task.conversationId }
+        ?: throw NotFoundException("Task artifact not found")
+
+/**
  * Read-only Bot inspection API. All conversation-like ids are validated against the
  * task session table and must be SessionKind.TASK parented to a visible Main Bot
  * conversation — arbitrary UUIDs never create rows and scratchpad/main sessions or
@@ -58,28 +79,8 @@ fun Route.botRoutes(
     taskSessionRepository: TaskSessionRepository?,
     taskArtifactRepository: TaskArtifactRepository?,
     coreMemoryStore: CoreMemoryStore?,
-    conversationRepo: ConversationRepository? = null,
+    @Suppress("UNUSED_PARAMETER") conversationRepo: ConversationRepository? = null,
 ) {
-    suspend fun isVisibleParent(parentId: Uuid): Boolean =
-        conversationRepo?.existsVisibleConversationForAssistant(
-            parentId,
-            WEB_MAIN_BOT_ASSISTANT_ID,
-        ) == true
-
-    suspend fun requireVisibleTask(rawId: String?): TaskSession {
-        val repo = taskSessionRepository
-            ?: throw NotFoundException("Task session API unavailable")
-        val taskId = rawId.toUuid("task id")
-        val task = repo.getById(taskId) ?: throw NotFoundException("Task session not found")
-        val visible = task.sessionKind == SessionKind.TASK && isWebVisibleTask(task) { parentId ->
-            isVisibleParent(parentId)
-        }
-        if (!visible) {
-            throw NotFoundException("Task session not found")
-        }
-        return task
-    }
-
     route("/bot") {
         get("/capability-packs") {
             val settings = settingsStore.awaitLoadedSettings()
@@ -91,23 +92,25 @@ fun Route.botRoutes(
                 ?: throw NotFoundException("Task session API unavailable")
             val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 100)
                 .coerceIn(1, 200)
-            // Fetch the bounded task feed before ownership filtering so hidden rows cannot
-            // crowd out visible tasks from the first page.
-            val tasks = filterWebVisibleTasks(repo.listTasks(200)) { parentId ->
-                isVisibleParent(parentId)
-            }.take(limit)
+            val offset = (call.request.queryParameters["offset"]?.toIntOrNull() ?: 0)
+                .coerceAtLeast(0)
+            val tasks = repo.listVisibleTasks(
+                assistantId = WEB_MAIN_BOT_ASSISTANT_ID,
+                limit = limit,
+                offset = offset,
+            )
             call.respond(tasks.map { it.toWebDto() })
         }
 
         get("/tasks/{id}") {
-            val task = requireVisibleTask(call.parameters["id"])
+            val task = requireVisibleTaskForWeb(taskSessionRepository, call.parameters["id"])
             call.respond(task.toWebDto())
         }
 
         get("/tasks/{id}/artifacts") {
             val artifactRepo = taskArtifactRepository
                 ?: throw NotFoundException("Task artifact API unavailable")
-            val task = requireVisibleTask(call.parameters["id"])
+            val task = requireVisibleTaskForWeb(taskSessionRepository, call.parameters["id"])
             val artifacts = artifactRepo.listForTask(task.conversationId)
             call.respond(artifacts.map { it.toWebDto(includeContent = false) })
         }
@@ -115,12 +118,10 @@ fun Route.botRoutes(
         get("/tasks/{id}/artifacts/{artifactId}") {
             val artifactRepo = taskArtifactRepository
                 ?: throw NotFoundException("Task artifact API unavailable")
-            val task = requireVisibleTask(call.parameters["id"])
+            val task = requireVisibleTaskForWeb(taskSessionRepository, call.parameters["id"])
             val artifactId = call.parameters["artifactId"]
                 ?: throw BadRequestException("Missing artifact id")
-            val artifact = artifactRepo.getById(artifactId)
-                ?.takeIf { it.taskConversationId == task.conversationId }
-                ?: throw NotFoundException("Task artifact not found")
+            val artifact = requireArtifactBelongsToTask(task, artifactRepo.getById(artifactId))
             call.respond(artifact.toWebDto(includeContent = true))
         }
 

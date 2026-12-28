@@ -190,6 +190,50 @@ class DatabaseBackupTest {
         }
     }
 
+    @Test fun fileSnapshotReadsUncheckpointedWalPreservesVersionAndNormalizes() {
+        val source = File(directory, "live-wal")
+        val snapshot = File(directory, "file-snapshot")
+        createWalDatabase(source).use { db ->
+            db.version = 7
+            assertTrue(File(source.path + "-wal").length() > 0)
+            DatabaseBackup.createFileSnapshot(context, source, snapshot)
+            assertFalse("snapshot must be standalone without WAL", File(snapshot.path + "-wal").exists())
+            assertFalse("snapshot must be standalone without SHM", File(snapshot.path + "-shm").exists())
+            assertTrue("source WAL must be preserved", File(source.path + "-wal").exists())
+            SQLiteDatabase.openDatabase(
+                SQLiteConfiguration.configure(
+                    context,
+                    SQLiteDatabaseConfiguration(snapshot.path, SQLiteDatabase.OPEN_READONLY),
+                ),
+                null,
+                null,
+            ).use { copy ->
+                assertEquals(7, copy.version)
+                assertEquals("committed only in WAL", copy.stringForQuery("SELECT text FROM messages", null))
+            }
+            DatabaseBackup.normalize(context, snapshot)
+        }
+    }
+
+    @Test fun fileSnapshotRejectsMissingAndCorruptDatabaseWithoutLeavingPartialFile() {
+        val missing = File(directory, "missing-db")
+        val missingDestination = File(directory, "missing-snapshot")
+        val missingError = runCatching {
+            DatabaseBackup.createFileSnapshot(context, missing, missingDestination)
+        }.exceptionOrNull()
+        assertTrue("missing database must fail, got $missingError", missingError is IllegalArgumentException)
+        assertFalse("missing source must not create destination", missingDestination.exists())
+
+        val corrupt = File(directory, "corrupt-db").apply { writeText("not a SQLite database") }
+        val corruptDestination = File(directory, "corrupt-snapshot")
+        val corruptError = runCatching {
+            DatabaseBackup.createFileSnapshot(context, corrupt, corruptDestination)
+        }.exceptionOrNull()
+        assertTrue("corrupt database must fail, got $corruptError", corruptError != null)
+        assertFalse("failed snapshot must remove partial destination", corruptDestination.exists())
+        assertEquals("corrupt source must be preserved", "not a SQLite database", corrupt.readText())
+    }
+
     @Test fun ftsOnlyCorruptBackupIsAcceptedAndReset() {
         val file = File(directory, "fts-corrupt")
         open(file).use { db ->

@@ -194,6 +194,88 @@ class BackupManagerTest {
         ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source) }
     }
 
+    @Test fun createBackupFallsBackToReadOnlyFileSnapshotWhenRoomCannotOpen() = runBlocking {
+        val corrupt = File(directory, "corrupt-room-db").apply { writeText("not a database") }
+        val brokenRoom = AppDatabaseFactory.create(context, corrupt.path)
+        val archive = try {
+            val fallbackManager = BackupManager(
+                context = context,
+                database = brokenRoom,
+                settingsStore = GlobalContext.get().get<SettingsStore>(),
+                json = JsonInstant,
+            )
+            fallbackManager.createBackup(
+                includeDatabase = true,
+                includeFiles = false,
+                includeSettings = false,
+            )
+        } finally {
+            brokenRoom.close()
+        }
+        try {
+            ZipFile(archive).use { zip ->
+                val entry = requireNotNull(zip.getEntry(DatabaseBackup.ARCHIVE_DATABASE))
+                val extracted = File(directory, "fallback-snapshot")
+                zip.getInputStream(entry).use { input ->
+                    extracted.outputStream().use { output -> input.copyTo(output) }
+                }
+                assertFalse(File(extracted.path + "-wal").exists())
+                assertFalse(File(extracted.path + "-shm").exists())
+                val restored = AppDatabaseFactory.create(context, extracted.path)
+                try {
+                    val value = restored.openHelper.readableDatabase
+                        .query("SELECT text FROM backup_probe").use { cursor ->
+                            assertTrue(cursor.moveToFirst())
+                            cursor.getString(0)
+                        }
+                    assertEquals("live", value)
+                } finally {
+                    restored.close()
+                }
+            }
+        } finally {
+            archive.delete()
+        }
+    }
+
+    @Test fun rawDatabaseImportStagesValidatedCopyAndOnlyReplacesLiveOnApply() = runBlocking {
+        val source = File(directory, "raw-import-source")
+        withRoom(source) { room ->
+            val db = room.openHelper.writableDatabase
+            db.execSQL("CREATE TABLE backup_probe (text TEXT)")
+            db.execSQL("INSERT INTO backup_probe VALUES ('imported')")
+            DatabaseBackup.checkpoint(db)
+        }
+        SafeModeRecovery.stageImportedFile(manager, source)
+        assertEquals("staging must not touch live database", "live", probe(liveDatabase))
+        assertTrue(
+            File(context.noBackupFilesDir, "backup-restore/pending/payload/database/rikka_hub").isFile,
+        )
+        liveDatabase.close()
+        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+        liveDatabase = AppDatabaseFactory.create(context)
+        assertEquals("imported", probe(liveDatabase))
+    }
+
+    @Test fun corruptRawDatabaseImportFailsBeforePublishingAndKeepsLiveDatabase() = runBlocking {
+        val bad = File(directory, "raw-corrupt.db")
+        bad.writeBytes("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII) + "not a valid database".toByteArray())
+        val failure = runCatching {
+            SafeModeRecovery.stageImportedFile(manager, bad)
+        }.exceptionOrNull()
+        assertTrue("corrupt raw database must be rejected, got $failure", failure != null)
+        assertFalse(
+            "rejected import must not publish pending restore",
+            File(context.noBackupFilesDir, "backup-restore/pending").exists(),
+        )
+        assertEquals("corrupt import must keep live database", "live", probe(liveDatabase))
+
+        val missingError = runCatching {
+            manager.stageDatabaseRestore(File(directory, "missing.db"))
+        }.exceptionOrNull()
+        assertTrue("missing database file must fail, got $missingError", missingError is IllegalArgumentException)
+    }
+
     @Test fun oldArchiveIgnoresShmAndLeavesLiveDatabaseUntouchedUntilStartup() = runBlocking {
         val source = File(directory, "source")
         val archive = File(directory, "legacy.zip")

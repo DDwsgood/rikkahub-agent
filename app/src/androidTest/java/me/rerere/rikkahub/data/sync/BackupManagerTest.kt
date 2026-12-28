@@ -194,6 +194,100 @@ class BackupManagerTest {
         ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source) }
     }
 
+    @Test fun restoreForkV35BackupSwapsMessageNodeIndexAndPreservesRows() = runBlocking {
+        val source = File(directory, "v35-source")
+        val conversationId = "conv-v35"
+        withRoom(source) { room ->
+            val db = room.openHelper.writableDatabase
+            db.execSQL(
+                "INSERT INTO `ConversationEntity` (`id`, `assistant_id`, `title`, `nodes`, `create_at`, `update_at`) " +
+                    "VALUES (?, ?, ?, '[]', 1, 2)",
+                arrayOf<Any?>(conversationId, DEFAULT_ASSISTANT_ID.toString(), "V35 Backup"),
+            )
+            val messages = JsonInstant.encodeToString(listOf(UIMessage.user("v35 restore token")))
+            listOf("n0" to 0, "n1a" to 1, "n1b" to 1).forEach { (id, nodeIndex) ->
+                db.execSQL(
+                    "INSERT INTO `message_node` (`id`, `conversation_id`, `node_index`, `messages`, `select_index`) " +
+                        "VALUES (?, ?, ?, ?, 0)",
+                    arrayOf<Any?>(id, conversationId, nodeIndex, messages),
+                )
+            }
+            DatabaseBackup.checkpoint(db)
+        }
+        // Downgrade the fixture file to the exact fork v35 shape (legacy index + hash/version).
+        android.database.sqlite.SQLiteDatabase.openDatabase(
+            source.path,
+            null,
+            android.database.sqlite.SQLiteDatabase.OPEN_READWRITE,
+        ).use { raw ->
+            raw.execSQL("DROP INDEX IF EXISTS `index_message_node_conversation_id_node_index`")
+            raw.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_message_node_conversation_id` " +
+                    "ON `message_node` (`conversation_id`)"
+            )
+            raw.execSQL(
+                "UPDATE room_master_table SET identity_hash = ? WHERE id = 42",
+                arrayOf<Any?>("e7dfbe3087129c3c5442e28fd8a790e4"),
+            )
+            raw.version = 35
+            raw.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+        }
+
+        val archive = File(directory, "v35-backup.zip")
+        ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source) }
+
+        manager.stageRestore(archive, includeDatabase = true, includeFiles = false, includeSettings = false)
+        liveDatabase.close()
+        assertTrue("restore should apply", BackupManager.applyPendingRestore(context, JsonInstant))
+
+        liveDatabase = AppDatabaseFactory.create(context)
+        val db = liveDatabase.openHelper.readableDatabase
+        db.query("PRAGMA user_version").use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(36, c.getInt(0))
+        }
+        val indexNames = db.query("PRAGMA index_list(`message_node`)").use { c ->
+            val nameIdx = c.getColumnIndexOrThrow("name")
+            buildList { while (c.moveToNext()) add(c.getString(nameIdx)) }
+        }
+        assertFalse(
+            "legacy index must be gone after restoring a v35 backup: $indexNames",
+            indexNames.contains("index_message_node_conversation_id"),
+        )
+        assertTrue(
+            "composite index must exist after restoring a v35 backup: $indexNames",
+            indexNames.contains("index_message_node_conversation_id_node_index"),
+        )
+        val indexColumns = db.query("PRAGMA index_info(`index_message_node_conversation_id_node_index`)").use { c ->
+            val seqIdx = c.getColumnIndexOrThrow("seqno")
+            val nameIdx = c.getColumnIndexOrThrow("name")
+            val entries = mutableListOf<Pair<Int, String>>()
+            while (c.moveToNext()) entries += c.getInt(seqIdx) to c.getString(nameIdx)
+            entries.sortedBy { it.first }.map { it.second }
+        }
+        assertEquals(listOf("conversation_id", "node_index"), indexColumns)
+        val ids = db.query(
+            "SELECT id FROM message_node WHERE conversation_id = ? ORDER BY node_index, id",
+            arrayOf<Any?>(conversationId),
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+        assertEquals(listOf("n0", "n1a", "n1b"), ids)
+        val plan = db.query(
+            "EXPLAIN QUERY PLAN SELECT * FROM message_node WHERE conversation_id = 'conv-v35' " +
+                "ORDER BY node_index ASC LIMIT 2 OFFSET 1"
+        ).use { c ->
+            val detailIdx = c.getColumnIndexOrThrow("detail")
+            buildList { while (c.moveToNext()) add(c.getString(detailIdx)) }
+        }
+        assertTrue(
+            "restored query plan should use the composite index, got: $plan",
+            plan.any { it.contains("index_message_node_conversation_id_node_index") },
+        )
+        assertFalse(
+            "restored ordered paging must not need a temp B-tree, got: $plan",
+            plan.any { it.contains("TEMP B-TREE", ignoreCase = true) },
+        )
+    }
+
     @Test fun createBackupFallsBackToReadOnlyFileSnapshotWhenRoomCannotOpen() = runBlocking {
         val corrupt = File(directory, "corrupt-room-db").apply { writeText("not a database") }
         val brokenRoom = AppDatabaseFactory.create(context, corrupt.path)

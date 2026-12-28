@@ -3,10 +3,14 @@ package me.rerere.rikkahub.data.db
 import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.data.db.migrations.MESSAGE_NODE_V36_UPGRADE_SQL
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -138,10 +142,46 @@ class ImportedDatabaseReconcilerTest {
     }
 
     @Test
-    fun `v34 schema identity hash is a valid md5 and not the stale v33 hash`() {
+    fun `newest schema uses the non-unique v36 composite message_node index`() {
+        val entities = latestSchemaDatabaseObject()["entities"]!!.jsonArray
+        val messageNode = entities
+            .map { it.jsonObject }
+            .single { it["tableName"]!!.jsonPrimitive.content == "message_node" }
+        val indices = messageNode["indices"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(1, indices.size)
+        val index = indices.single()
+        assertEquals("index_message_node_conversation_id_node_index", index["name"]!!.jsonPrimitive.content)
+        assertFalse(index["unique"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            listOf("conversation_id", "node_index"),
+            index["columnNames"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            MESSAGE_NODE_V36_UPGRADE_SQL.last(),
+            index["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", "message_node"),
+        )
+    }
+
+    @Test
+    fun `v36 upgrade SQL drops the legacy index and creates the composite index idempotently`() {
+        assertEquals(2, MESSAGE_NODE_V36_UPGRADE_SQL.size)
+        assertTrue(MESSAGE_NODE_V36_UPGRADE_SQL[0].startsWith("DROP INDEX IF EXISTS"))
+        assertTrue(MESSAGE_NODE_V36_UPGRADE_SQL[0].contains("`index_message_node_conversation_id`"))
+        assertTrue(MESSAGE_NODE_V36_UPGRADE_SQL[1].startsWith("CREATE INDEX IF NOT EXISTS"))
+        assertFalse(MESSAGE_NODE_V36_UPGRADE_SQL[1].contains("UNIQUE INDEX"))
+        assertTrue(
+            MESSAGE_NODE_V36_UPGRADE_SQL[1].contains(
+                "ON `message_node` (`conversation_id`, `node_index`)"
+            )
+        )
+    }
+
+    @Test
+    fun `schema identity hash is a valid md5 and not an older schema hash`() {
         val hash = latestSchemaDatabaseObject()["identityHash"]!!.jsonPrimitive.content
         assertTrue(hash.length == 32)
         assertTrue(hash.all { it in '0'..'9' || it in 'a'..'f' })
-        assertTrue("v34 schema changed; identity hash must not equal v33", hash != "cb02aade560fd2798b3aa912a4b3a4ee")
+        assertTrue("schema changed; identity hash must not equal v33", hash != "cb02aade560fd2798b3aa912a4b3a4ee")
+        assertTrue("v36 schema changed; identity hash must not equal v35", hash != "e7dfbe3087129c3c5442e28fd8a790e4")
     }
 }

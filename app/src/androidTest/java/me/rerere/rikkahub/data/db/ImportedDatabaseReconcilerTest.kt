@@ -12,8 +12,10 @@ import me.rerere.rikkahub.data.db.migrations.Migration_31_32
 import me.rerere.rikkahub.data.db.migrations.Migration_32_33
 import me.rerere.rikkahub.data.db.migrations.Migration_33_34
 import me.rerere.rikkahub.data.db.migrations.Migration_34_35
+import me.rerere.rikkahub.data.db.migrations.Migration_35_36
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -48,6 +50,10 @@ class ImportedDatabaseReconcilerTest {
     private val UPSTREAM_VERSION = 24
     private val UPSTREAM_IDENTITY = "0ea1aaebfa031c7995c45a1e35822e1a"
 
+    // Fork v35's stamp copied from app/schemas/me.rerere.rikkahub.data.db.AppDatabase/35.json.
+    private val V35_VERSION = 35
+    private val V35_IDENTITY = "e7dfbe3087129c3c5442e28fd8a790e4"
+
     private val FORK_ONLY_TABLES = listOf(
         "scheduled_jobs", "scheduled_job_runs", "ssh_hosts", "telegram_chats",
         "workflows", "workflow_runs", "agent_runs", "conversation_compaction",
@@ -79,6 +85,7 @@ class ImportedDatabaseReconcilerTest {
                 Migration_32_33,
                 Migration_33_34,
                 Migration_34_35,
+                Migration_35_36,
             )
             .build()
         try {
@@ -125,6 +132,108 @@ class ImportedDatabaseReconcilerTest {
             }
         } finally {
             room.close()
+        }
+    }
+
+    @Test
+    fun afterReconcile_forkV35Backup_swapsMessageNodeIndexAndPassesRoomValidation() {
+        val room = Room.databaseBuilder(context, AppDatabase::class.java, TEST_DB)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val db = room.openHelper.writableDatabase
+            db.execSQL(
+                "INSERT INTO ConversationEntity (id, assistant_id, title, nodes, create_at, update_at) " +
+                    "VALUES ('c-v35', '0950e2dc-9bd5-4801-afa3-aa887aa36b4e', 'hello', '[]', 1000, 1000)"
+            )
+            listOf("n0" to 0, "n1" to 1, "n2" to 1).forEach { (id, nodeIndex) ->
+                db.execSQL(
+                    "INSERT INTO message_node (id, conversation_id, node_index, messages, select_index) " +
+                        "VALUES (?, 'c-v35', ?, '[]', 0)",
+                    arrayOf<Any?>(id, nodeIndex),
+                )
+            }
+        } finally {
+            room.close()
+        }
+
+        val dbFile = context.getDatabasePath(TEST_DB)
+        SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { raw ->
+            // Downgrade the fresh v36 file to the exact v35 shape for message_node.
+            raw.execSQL("DROP INDEX IF EXISTS `index_message_node_conversation_id_node_index`")
+            raw.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_message_node_conversation_id` " +
+                    "ON `message_node` (`conversation_id`)"
+            )
+            raw.execSQL(
+                "UPDATE room_master_table SET identity_hash = ? WHERE id = 42",
+                arrayOf<Any?>(V35_IDENTITY),
+            )
+            raw.version = V35_VERSION
+            raw.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+        }
+
+        ImportedDatabaseReconciler.reconcileDatabaseFile(dbFile)
+
+        // Opening without migrations validates both the v36 schema and the stamped identity hash.
+        val reopened = Room.databaseBuilder(context, AppDatabase::class.java, TEST_DB)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val db = reopened.openHelper.writableDatabase
+            val indexNames = db.query("PRAGMA index_list(`message_node`)").use { c ->
+                val nameIdx = c.getColumnIndexOrThrow("name")
+                buildList { while (c.moveToNext()) add(c.getString(nameIdx)) }
+            }
+            assertFalse(
+                "legacy index must be removed after reconcile: $indexNames",
+                indexNames.contains("index_message_node_conversation_id"),
+            )
+            assertTrue(
+                "composite index must exist after reconcile: $indexNames",
+                indexNames.contains("index_message_node_conversation_id_node_index"),
+            )
+            val columns = db.query("PRAGMA index_info(`index_message_node_conversation_id_node_index`)").use { c ->
+                val seqIdx = c.getColumnIndexOrThrow("seqno")
+                val nameIdx = c.getColumnIndexOrThrow("name")
+                val entries = mutableListOf<Pair<Int, String>>()
+                while (c.moveToNext()) entries += c.getInt(seqIdx) to c.getString(nameIdx)
+                entries.sortedBy { it.first }.map { it.second }
+            }
+            assertEquals(listOf("conversation_id", "node_index"), columns)
+            val nonUnique = db.query("PRAGMA index_list(`message_node`)").use { c ->
+                val nameIdx = c.getColumnIndexOrThrow("name")
+                val uniqueIdx = c.getColumnIndexOrThrow("unique")
+                var found = false
+                while (c.moveToNext()) {
+                    if (c.getString(nameIdx) == "index_message_node_conversation_id_node_index") {
+                        found = c.getInt(uniqueIdx) == 0
+                    }
+                }
+                found
+            }
+            assertTrue("message_node composite index must be non-unique", nonUnique)
+            val ids = db.query(
+                "SELECT id FROM message_node WHERE conversation_id = 'c-v35' ORDER BY node_index, id"
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            assertEquals(listOf("n0", "n1", "n2"), ids)
+            val plan = db.query(
+                "EXPLAIN QUERY PLAN SELECT * FROM message_node WHERE conversation_id = 'c-v35' " +
+                    "ORDER BY node_index ASC LIMIT 2 OFFSET 1"
+            ).use { c ->
+                val detailIdx = c.getColumnIndexOrThrow("detail")
+                buildList { while (c.moveToNext()) add(c.getString(detailIdx)) }
+            }
+            assertTrue(
+                "plan should use the composite index, got: $plan",
+                plan.any { it.contains("index_message_node_conversation_id_node_index") },
+            )
+            assertFalse(
+                "ordered paging must not need a temp B-tree, got: $plan",
+                plan.any { it.contains("TEMP B-TREE", ignoreCase = true) },
+            )
+        } finally {
+            reopened.close()
         }
     }
 

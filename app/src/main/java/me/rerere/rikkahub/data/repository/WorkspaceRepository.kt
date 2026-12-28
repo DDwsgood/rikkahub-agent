@@ -42,6 +42,7 @@ import me.rerere.workspace.WorkspaceTreeResult
 import me.rerere.workspace.readResult
 import me.rerere.workspace.terminateProcessTree
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import kotlin.uuid.Uuid

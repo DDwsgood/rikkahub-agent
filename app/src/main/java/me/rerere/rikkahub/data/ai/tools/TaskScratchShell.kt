@@ -363,7 +363,7 @@ internal class TaskScratchShell(
                     }
                     ?: configuredDefaultMs
                 check(authorized()) { "Temporary shell authorization changed" }
-                val linuxDir = runCatching {
+                val linuxDir: File? = runCatching {
                     workspaceRepository.scratchWorkspaceRootfsDir(workspaceId)
                 }.getOrNull()
                 runInterruptible(Dispatchers.IO) {

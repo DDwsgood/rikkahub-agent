@@ -548,12 +548,32 @@ internal object ScreenSafetyGuard {
     }
 
     /**
-     * Extracts field facts from a raw node source. API-gated properties are read only when
-     * available (hintText API 26+, isAccessibilityDataSensitive API 34+).
+     * Maps node metadata from a [NodeFieldSource] to guard facts.
+     *
+     * Platform API gating lives in the adapter ([AndroidSafetyNode]): hintText is guarded for
+     * API 26+ and isAccessibilityDataSensitive for API 34+. Do NOT gate on
+     * Build.VERSION.SDK_INT here: it is 0 in JVM unit tests, which would erase hint/sensitive
+     * facts from fake nodes and let scans silently miss sensitive fields.
+     */
+    internal fun screenFieldFactsOf(source: NodeFieldSource): ScreenFieldFacts = ScreenFieldFacts(
+        isPassword = source.isPassword,
+        isEditable = source.isEditable,
+        isAccessibilityDataSensitive = source.isAccessibilityDataSensitive,
+        hint = source.hintText,
+        viewId = source.viewIdResourceName,
+        className = source.className,
+        contentDescription = source.contentDescription,
+        inputType = source.inputType,
+    )
+
+    /**
+     * Pure API-level gating variant kept for explicit platform-level regression tests and
+     * edge evaluation (sdk 25/26/33/34). Production adapters apply the same guards when
+     * reading real AccessibilityNodeInfo properties.
      */
     internal fun screenFieldFactsOf(
         source: NodeFieldSource,
-        sdkInt: Int = Build.VERSION.SDK_INT,
+        sdkInt: Int,
     ): ScreenFieldFacts {
         val hint = if (sdkInt >= Build.VERSION_CODES.O) source.hintText else null
         val sensitiveNode = sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&

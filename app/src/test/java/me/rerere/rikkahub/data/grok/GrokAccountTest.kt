@@ -22,6 +22,7 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
@@ -248,6 +249,24 @@ class GrokAccountTest {
 
         assertEquals(CredentialStatus.Ready, repo.credentialStatus.value)
         assertEquals(listOf("a"), repo.accounts.value.map { it.id })
+    }
+
+    @Test
+    fun `provider validator rejects negative rotation index blank and duplicate ids`() {
+        val valid = account("a")
+        val negative = assertThrows(IllegalArgumentException::class.java) {
+            validateGrokAccountState(GrokAccountState(accounts = listOf(valid), nextAccountIndex = -1))
+        }
+        assertEquals("Invalid next account index", negative.message)
+        val blank = assertThrows(IllegalArgumentException::class.java) {
+            validateGrokAccountState(GrokAccountState(accounts = listOf(valid.copy(id = " "))))
+        }
+        assertEquals("Blank account id", blank.message)
+        val duplicate = assertThrows(IllegalArgumentException::class.java) {
+            validateGrokAccountState(GrokAccountState(accounts = listOf(valid, account("a"))))
+        }
+        assertEquals("Duplicate account ids", duplicate.message)
+        validateGrokAccountState(GrokAccountState(accounts = listOf(valid)))
     }
 
     private class InMemoryGrokStorage(

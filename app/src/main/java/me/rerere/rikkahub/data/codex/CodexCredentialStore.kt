@@ -40,7 +40,7 @@ internal class CodexCredentialStore(
     }
 }
 
-private fun validateCodexAccountState(state: CodexAccountState) {
+internal fun validateCodexAccountState(state: CodexAccountState) {
     require(state.nextAccountIndex >= 0) { "Invalid next account index" }
     require(state.accounts.all { it.id.isNotBlank() }) { "Blank account id" }
     require(state.accounts.mapTo(mutableSetOf()) { it.id }.size == state.accounts.size) {

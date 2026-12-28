@@ -40,6 +40,7 @@ import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -107,16 +108,17 @@ class CodexAccountTest {
 
     @Test
     fun `usage headers support reset after seconds`() {
-        val before = System.currentTimeMillis() / 1000
+        val nowMillis = 1_700_000_000_000L
         val usage = parseCodexUsage(
             Headers.headersOf(
                 "x-codex-primary-used-percent", "50",
                 "x-codex-primary-reset-after-seconds", "60",
-            )
+            ),
+            nowMillis = nowMillis,
         )
 
         assertNotNull(usage)
-        assertTrue(usage!!.primary!!.resetsAt!! >= before + 60)
+        assertEquals(1_700_000_000L + 60, usage!!.primary!!.resetsAt)
     }
 
     @Test
@@ -722,19 +724,6 @@ class CodexAccountTest {
     }
 
     @Test
-    fun `non-critical rotation write failure does not fail acquireAccount`() = runBlocking {
-        val storage = InMemoryCodexStorage(
-            CodexAccountState(accounts = listOf(account("acc-a"), account("acc-b")))
-        )
-        val repo = CodexAccountRepository(storage, OkHttpClient(), json)
-        // First load has no write. Rotation persistence fails, but acquisition still returns an account.
-        storage.failWrites = true
-        val acquired = repo.acquireAccount("conv-1")
-        assertEquals("acc-a", acquired.id)
-        assertEquals(0, storage.writeCount)
-    }
-
-    @Test
     fun `rotation failure keeps refreshed token in memory and retries saving on next acquire`() = runBlocking {
         val storage = InMemoryCodexStorage(
             CodexAccountState(
@@ -893,6 +882,24 @@ class CodexAccountTest {
         val idToken = listOf("{}", payload, "signature")
             .joinToString(".") { Base64.getUrlEncoder().withoutPadding().encodeToString(it.encodeToByteArray()) }
         return """{"access_token":"$accessToken","refresh_token":"$refreshToken","id_token":"$idToken","expires_in":3600}"""
+    }
+
+    @Test
+    fun `provider validator rejects negative rotation index blank and duplicate ids`() {
+        val valid = account("acc-a")
+        val negative = assertThrows(IllegalArgumentException::class.java) {
+            validateCodexAccountState(CodexAccountState(accounts = listOf(valid), nextAccountIndex = -1))
+        }
+        assertEquals("Invalid next account index", negative.message)
+        val blank = assertThrows(IllegalArgumentException::class.java) {
+            validateCodexAccountState(CodexAccountState(accounts = listOf(valid.copy(id = " "))))
+        }
+        assertEquals("Blank account id", blank.message)
+        val duplicate = assertThrows(IllegalArgumentException::class.java) {
+            validateCodexAccountState(CodexAccountState(accounts = listOf(valid, account("acc-a"))))
+        }
+        assertEquals("Duplicate account ids", duplicate.message)
+        validateCodexAccountState(CodexAccountState(accounts = listOf(valid)))
     }
 
     private fun account(

@@ -44,14 +44,17 @@ internal fun parseCodexUsage(jsonObject: JsonObject): CodexUsageSnapshot {
     )
 }
 
-internal fun parseCodexUsage(headers: Headers): CodexUsageSnapshot? {
+internal fun parseCodexUsage(
+    headers: Headers,
+    nowMillis: Long = System.currentTimeMillis(),
+): CodexUsageSnapshot? {
     fun window(prefix: String): CodexUsageWindow? {
         val used = headers["x-codex-$prefix-used-percent"]?.toDoubleOrNull() ?: return null
         val windowMinutes = headers["x-codex-$prefix-window-minutes"]?.toLongOrNull()
         if (windowMinutes != null && windowMinutes <= 0) return null
         val resetsAt = headers["x-codex-$prefix-reset-at"]?.toLongOrNull()
             ?: headers["x-codex-$prefix-reset-after-seconds"]?.toLongOrNull()
-                ?.let { System.currentTimeMillis() / 1000 + it }
+                ?.let { nowMillis / 1000 + it }
         return CodexUsageWindow(
             usedPercent = used,
             windowMinutes = windowMinutes,

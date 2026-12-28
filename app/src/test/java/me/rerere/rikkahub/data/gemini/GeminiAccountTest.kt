@@ -20,6 +20,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -255,6 +256,24 @@ class GeminiAccountTest {
             CredentialStatus.Unreadable(CredentialFailure.CORRUPT),
             repo.credentialStatus.value,
         )
+    }
+
+    @Test
+    fun `provider validator rejects negative rotation index blank and duplicate ids`() {
+        val valid = account("a")
+        val negative = assertThrows(IllegalArgumentException::class.java) {
+            validateGeminiAccountState(GeminiAccountState(accounts = listOf(valid), nextAccountIndex = -1))
+        }
+        assertEquals("Invalid next account index", negative.message)
+        val blank = assertThrows(IllegalArgumentException::class.java) {
+            validateGeminiAccountState(GeminiAccountState(accounts = listOf(valid.copy(id = " "))))
+        }
+        assertEquals("Blank account id", blank.message)
+        val duplicate = assertThrows(IllegalArgumentException::class.java) {
+            validateGeminiAccountState(GeminiAccountState(accounts = listOf(valid, account("a"))))
+        }
+        assertEquals("Duplicate account ids", duplicate.message)
+        validateGeminiAccountState(GeminiAccountState(accounts = listOf(valid)))
     }
 
     private class InMemoryGeminiStorage(

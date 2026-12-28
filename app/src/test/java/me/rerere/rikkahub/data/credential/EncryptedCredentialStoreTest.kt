@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.credential
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -8,6 +9,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -19,6 +21,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.io.SyncFailedException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -980,7 +983,10 @@ class EncryptedCredentialStoreTest {
         primary(dir).writeBytes(corrupt)
         ops.failWritesWhen = { it.name.contains(".corrupt-") }
 
-        assertFailsWithCredentialWrite { store.save("v2") }
+        val error = assertFailsWithCredentialWrite(
+            "Could not preserve unreadable credentials before replacing them",
+        ) { store.save("v2") }
+        assertNull(error.cause)
 
         assertArrayEquals(corrupt, primary(dir).readBytes())
         assertFalse(File(dir, "creds.enc.new").exists())
@@ -1019,12 +1025,19 @@ class EncryptedCredentialStoreTest {
         val original = primary(dir).readBytes()
 
         ops.failReadsWhen = { it.name == "creds.enc" }
-        assertFailsWithCredentialWrite { store.replaceAfterUnreadable("fresh") }
+        val readFailure = assertFailsWithCredentialWrite(
+            "Could not read unreadable credentials before replacing them",
+        ) { store.replaceAfterUnreadable("fresh") }
+        assertTrue(readFailure.cause is IOException)
+        assertEquals("injected read failure for creds.enc", readFailure.cause?.message)
         assertArrayEquals(original, primary(dir).readBytes())
 
         ops.failReadsWhen = { false }
         ops.failWritesWhen = { it.name.contains(".corrupt-") }
-        assertFailsWithCredentialWrite { store.replaceAfterUnreadable("fresh") }
+        val quarantineFailure = assertFailsWithCredentialWrite(
+            "Could not preserve unreadable credentials before replacing them",
+        ) { store.replaceAfterUnreadable("fresh") }
+        assertNull(quarantineFailure.cause)
         assertArrayEquals(original, primary(dir).readBytes())
         assertFalse(File(dir, "creds.enc.new").exists())
     }
@@ -1152,27 +1165,31 @@ class EncryptedCredentialStoreTest {
         val first = launch(Dispatchers.Default) { storeA.save("v2") }
         assertTrue(entered.await(5, TimeUnit.SECONDS))
 
-        val ready = CountDownLatch(1)
         val caught = AtomicReference<Throwable?>(null)
-        val second = launch(Dispatchers.Default) {
-            ready.countDown()
+        // UNDISPATCHED runs storeB.save until its first suspension point. storeA holds the
+        // shared per-file mutex, so that suspension must be inside the mutex wait.
+        val second = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 storeB.save("v3")
             } catch (t: Throwable) {
                 caught.set(t)
             }
         }
-        assertTrue(ready.await(5, TimeUnit.SECONDS))
-        // Let the second caller reach (or approach) the per-file mutex wait before cancelling it.
-        kotlinx.coroutines.yield()
+        assertTrue("second save must be suspended waiting for the store lock", !second.isCompleted)
+        assertNull("second save must not fail before cancellation", caught.get())
         second.cancel()
-        second.join()
+        withTimeout(5_000) { second.join() }
         release.countDown()
         first.join()
+        ops.afterWrite = {}
 
         assertTrue("caught=${caught.get()}", caught.get() is CancellationException)
         assertEquals("v2", (storeA.load() as CredentialLoadResult.Loaded).state)
         assertFalse(File(dir, "creds.enc.new").exists())
+
+        // Cancelling a waiter must leave the shared per-file lock usable.
+        storeB.save("v3-after-release")
+        assertEquals("v3-after-release", (storeA.load() as CredentialLoadResult.Loaded).state)
     }
 
     @Test
@@ -1201,7 +1218,11 @@ class EncryptedCredentialStoreTest {
         val backupBefore = backup(dir).readBytes()
 
         ops.failWritesWhen = { it.name.endsWith(".new") }
-        assertFailsWithCredentialWrite { store.save("v3") }
+        val stagingFailure = assertFailsWithCredentialWrite("Failed to persist credentials") {
+            store.save("v3")
+        }
+        assertTrue(stagingFailure.cause is IOException)
+        assertEquals("injected write failure for creds.enc.new", stagingFailure.cause?.message)
         assertArrayEquals(primaryBefore, primary(dir).readBytes())
         assertArrayEquals(backupBefore, backup(dir).readBytes())
         assertFalse(File(dir, "creds.enc.new").exists())
@@ -1209,7 +1230,11 @@ class EncryptedCredentialStoreTest {
         assertEquals("v2", (store.load() as CredentialLoadResult.Loaded).state)
 
         ops.failWritesWhen = { it.name.endsWith(".bak.new") }
-        assertFailsWithCredentialWrite { store.save("v3") }
+        val backupStagingFailure = assertFailsWithCredentialWrite("Failed to persist credentials") {
+            store.save("v3")
+        }
+        assertTrue(backupStagingFailure.cause is IOException)
+        assertEquals("injected write failure for creds.enc.bak.new", backupStagingFailure.cause?.message)
         assertArrayEquals(primaryBefore, primary(dir).readBytes())
         assertArrayEquals(backupBefore, backup(dir).readBytes())
         assertFalse(File(dir, "creds.enc.new").exists())
@@ -1226,9 +1251,13 @@ class EncryptedCredentialStoreTest {
         val primaryBefore = primary(dir).readBytes()
 
         ops.afterWrite = { file ->
-            if (file.name.endsWith(".new")) throw java.io.SyncFailedException("injected sync failure")
+            if (file.name.endsWith(".new")) throw SyncFailedException("injected sync failure")
         }
-        assertFailsWithCredentialWrite { store.save("v2") }
+        val syncFailure = assertFailsWithCredentialWrite("Failed to persist credentials") {
+            store.save("v2")
+        }
+        assertTrue(syncFailure.cause is SyncFailedException)
+        assertEquals("injected sync failure", syncFailure.cause?.message)
 
         assertArrayEquals(primaryBefore, primary(dir).readBytes())
         assertEquals("v1", (store.load() as CredentialLoadResult.Loaded).state)
@@ -1247,7 +1276,11 @@ class EncryptedCredentialStoreTest {
 
         // Fail only the final replacement of the primary; backup replacement succeeds.
         ops.failAtomicReplaceWhen = { _, target -> target.name == "creds.enc" }
-        assertFailsWithCredentialWrite { store.save("v3") }
+        val replaceFailure = assertFailsWithCredentialWrite("Failed to persist credentials") {
+            store.save("v3")
+        }
+        assertTrue(replaceFailure.cause is IOException)
+        assertEquals("injected replace failure for creds.enc", replaceFailure.cause?.message)
 
         assertArrayEquals(primaryBefore, primary(dir).readBytes())
         assertEquals("v2", (store.load() as CredentialLoadResult.Loaded).state)
@@ -1326,9 +1359,10 @@ class EncryptedCredentialStoreTest {
     }
 
     @Test
-    fun `invalid nextAccountIndex or duplicate ids would be rejected by provider validators`() = runBlocking {
-        // The shared store surfaces validator failures as corrupt; provider wrappers pass stronger
-        // validators (blank/duplicate ids, negative rotation index).
+    fun `custom validator rejection is classified as corrupt`() = runBlocking {
+        // The shared store surfaces any validator rejection as corrupt. Real Codex/Gemini/Grok
+        // validator rules (blank/duplicate ids, negative rotation index) are tested in each
+        // provider's account test suite.
         val dir = newDir()
         val keys = TestKeyProvider()
         val store = newStore(primary(dir), keys, validate = { require(it.length < 10) })
@@ -1405,12 +1439,16 @@ class EncryptedCredentialStoreTest {
         assertTrue("threads=$threads", threads.all { it.startsWith("credential-io-thread") })
     }
 
-    private suspend fun assertFailsWithCredentialWrite(block: suspend () -> Unit) {
+    private suspend fun assertFailsWithCredentialWrite(
+        expectedMessage: String,
+        block: suspend () -> Unit,
+    ): CredentialWriteException {
         try {
             block()
             fail("expected CredentialWriteException")
         } catch (e: CredentialWriteException) {
-            assertNotNull(e)
+            assertEquals(expectedMessage, e.message)
+            return e
         }
     }
 

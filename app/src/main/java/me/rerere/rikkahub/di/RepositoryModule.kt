@@ -5,6 +5,7 @@ import android.os.Environment
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
@@ -25,6 +26,18 @@ import java.io.File
 
 val repositoryModule = module {
     single {
+        SearchIndexMaintenance(
+            context = get(),
+            database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
+            messageFtsManager = get(),
+            conversationDAO = get(),
+            messageNodeDAO = get(),
+            favoriteDAO = get(),
+            appScope = get(),
+        )
+    }
+
+    single {
         val context = get<Context>()
         ConversationRepository(
             conversationDAO = get(),
@@ -34,6 +47,7 @@ val repositoryModule = module {
             database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
             filesManager = get(),
             messageFtsManager = get(),
+            searchIndexMaintenance = get(),
             draftStore = get<me.rerere.rikkahub.data.files.ChatDraftStore>(),
             taskArtifactRepository = get(),
             taskSessionRepository = get(),
@@ -56,6 +70,7 @@ val repositoryModule = module {
             memoryDAO = get(),
             messageFtsManager = get(),
             database = get<me.rerere.rikkahub.data.db.AppDatabase>(),
+            searchIndexMaintenance = get(),
         )
     }
 
@@ -66,6 +81,7 @@ val repositoryModule = module {
             agentRunDao = get(),
             conversationDao = get(),
             agentRunRepository = get(),
+            searchIndexMaintenance = get(),
         )
     }
 
@@ -74,6 +90,7 @@ val repositoryModule = module {
             dao = get(),
             managedArtifactsRoot = java.io.File(get<android.content.Context>().filesDir, "task_artifacts"),
             messageFtsManager = get(),
+            searchIndexMaintenance = get(),
         )
     }
 

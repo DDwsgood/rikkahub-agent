@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.db.fts
 
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.util.Log
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
@@ -103,6 +106,52 @@ const val MEMORY_FTS_CREATE_SQL = """
     )
 """
 
+enum class FtsTable(val tableName: String) {
+    MESSAGE("message_fts"),
+    MEMORY("memory_fts"),
+}
+
+data class FtsResetResult(val tables: Set<FtsTable>)
+
+private const val FTS_CORRUPT_PREFIX = "malformed inverted index for FTS5 table"
+
+/**
+ * Exact quick_check / integrity_check rows FTS5 emits for a malformed inverted index
+ * (SQLite fts5 `fts5IntegrityMethod`). Deliberately an allow-list: unknown text, mixed main
+ * database errors, or merely "ok" must not trigger an automatic DROP/rebuild.
+ */
+private val FTS_CORRUPT_PROBLEMS: Map<String, FtsTable> = mapOf(
+    "$FTS_CORRUPT_PREFIX main.message_fts" to FtsTable.MESSAGE,
+    "$FTS_CORRUPT_PREFIX main.memory_fts" to FtsTable.MEMORY,
+)
+
+/**
+ * Returns the damaged FTS tables only when every non-"ok" problem row is a known
+ * malformed-inverted-index error for message_fts and/or memory_fts. Returns null when there
+ * is no FTS corruption evidence (including just ["ok"]) or any main-database problem.
+ */
+internal fun classifyOnlyFtsCorruption(problems: List<String>): Set<FtsTable>? {
+    if (problems.isEmpty()) return null
+    val tables = mutableSetOf<FtsTable>()
+    for (problem in problems) {
+        if (problem == "ok") continue
+        val table = FTS_CORRUPT_PROBLEMS[problem] ?: return null
+        tables += table
+    }
+    return tables.takeIf { it.isNotEmpty() }
+}
+
+/** Best-effort source read: returns fallback on ordinary failures, never hides corruption. */
+private suspend fun <T> bestEffortRead(fallback: T, block: suspend () -> T): T = try {
+    block()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: SQLiteDatabaseCorruptException) {
+    throw e
+} catch (_: Exception) {
+    fallback
+}
+
 class MessageFtsManager(private val database: AppDatabase) {
 
     private val db get() = database.openHelper.writableDatabase
@@ -112,21 +161,64 @@ class MessageFtsManager(private val database: AppDatabase) {
      * inverted index (PRAGMA integrity_check) — DELETE-from-FTS5 doesn't free corrupted index
      * pages, only DROP TABLE does. Safe because both are standalone search projections.
      */
-    suspend fun dropAndRecreate() = withContext(Dispatchers.IO) {
+    suspend fun dropAndRecreate() = database.withTransaction {
+        dropAndRecreateFtsTablesLocked()
+    }
+
+    private fun dropAndRecreateFtsTablesLocked() {
         db.execSQL("DROP TABLE IF EXISTS message_fts")
         db.execSQL("DROP TABLE IF EXISTS memory_fts")
         db.execSQL(MESSAGE_FTS_CREATE_SQL.trimIndent())
         db.execSQL(MEMORY_FTS_CREATE_SQL.trimIndent())
     }
 
-    suspend fun indexConversation(conversation: Conversation) = withContext(Dispatchers.IO) {
+    /**
+     * Called after an index operation throws SQLITE_CORRUPT. Runs PRAGMA quick_check and only
+     * when every reported problem is an FTS5 malformed-inverted-index error for message_fts /
+     * memory_fts drops and recreates both derived FTS tables in one transaction (FTS5 xDestroy
+     * removes the shadow tables). Returns null when the main database itself may be corrupt or
+     * the check/DDL fails: the caller must rethrow and must not perform extra writes.
+     */
+    suspend fun resetIfOnlyIndexCorrupt(): FtsResetResult? = withContext(Dispatchers.IO) {
+        val problems = try {
+            db.query("PRAGMA quick_check").use { cursor ->
+                buildList<String> { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: quick_check failed", e)
+            return@withContext null
+        }
+        val tables = classifyOnlyFtsCorruption(problems) ?: run {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: not an index-only corruption, quick_check=$problems")
+            return@withContext null
+        }
+        try {
+            database.withTransaction {
+                dropAndRecreateFtsTablesLocked()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "resetIfOnlyIndexCorrupt: drop/recreate failed; file preserved", e)
+            return@withContext null
+        }
+        Log.w(TAG, "resetIfOnlyIndexCorrupt: recreated FTS tables=$tables")
+        FtsResetResult(tables)
+    }
+
+    suspend fun indexConversation(conversation: Conversation) =
+        database.withTransaction { indexConversationLocked(conversation) }
+
+    internal suspend fun indexConversationLocked(conversation: Conversation) {
         val conversationId = conversation.id.toString()
         db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
-        val taskSession = runCatching { database.taskSessionDao().getById(conversationId) }.getOrNull()
+        val taskSession = bestEffortRead(null) { database.taskSessionDao().getById(conversationId) }
         // Scratchpad conversations are private temporary threads: never expose their content
         // or metadata through the global full-text index.
         if (taskSession?.sessionKind == SessionKind.SCRATCHPAD.wire) {
-            return@withContext
+            return
         }
         conversation.messageNodes.forEach { node ->
             val message = selectMessageForFts(node) ?: return@forEach
@@ -150,17 +242,21 @@ class MessageFtsManager(private val database: AppDatabase) {
      * Re-index only the task_session metadata row for a conversation. Called when TaskSession
      * title/summary/status changes so the FTS projection stays incremental.
      */
-    suspend fun indexTaskSession(conversationId: String) = withContext(Dispatchers.IO) {
-        val taskSession = runCatching { database.taskSessionDao().getById(conversationId) }.getOrNull()
+    suspend fun indexTaskSession(conversationId: String) = database.withTransaction {
+        indexTaskSessionLocked(conversationId)
+    }
+
+    internal suspend fun indexTaskSessionLocked(conversationId: String) {
+        val taskSession = bestEffortRead(null) { database.taskSessionDao().getById(conversationId) }
         if (taskSession == null) {
             deleteTaskSessionRow(conversationId)
-            return@withContext
+            return
         }
         if (taskSession.sessionKind == SessionKind.SCRATCHPAD.wire) {
             // A conversation may have been inserted before its SCRATCHPAD TaskSession row;
             // purge any earlier message rows as soon as the session is classified private.
             db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
-            return@withContext
+            return
         }
         deleteTaskSessionRow(conversationId)
         insertTaskSessionRow(conversationId, taskSession)
@@ -170,15 +266,19 @@ class MessageFtsManager(private val database: AppDatabase) {
      * Re-index only task_artifacts rows for a task conversation. Called after artifact
      * save/delete so rebuild and incremental paths produce identical rows.
      */
-    suspend fun indexTaskArtifacts(taskConversationId: String) = withContext(Dispatchers.IO) {
+    suspend fun indexTaskArtifacts(taskConversationId: String) = database.withTransaction {
+        indexTaskArtifactsLocked(taskConversationId)
+    }
+
+    internal suspend fun indexTaskArtifactsLocked(taskConversationId: String) {
         deleteArtifactRows(taskConversationId)
-        val taskSession = runCatching { database.taskSessionDao().getById(taskConversationId) }.getOrNull()
-        if (taskSession?.sessionKind == SessionKind.SCRATCHPAD.wire) return@withContext
+        val taskSession = bestEffortRead(null) { database.taskSessionDao().getById(taskConversationId) }
+        if (taskSession?.sessionKind == SessionKind.SCRATCHPAD.wire) return
         insertArtifactRows(taskConversationId)
     }
 
     /** Remove task metadata/artifact rows for a deleted task session (no Conversation row case). */
-    suspend fun deleteTaskSearchRows(conversationId: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteTaskSearchRows(conversationId: String) = database.withTransaction {
         deleteTaskSessionRow(conversationId)
         deleteArtifactRows(conversationId)
     }
@@ -187,10 +287,14 @@ class MessageFtsManager(private val database: AppDatabase) {
      * Re-index one MemoryEntity note. `memoryId = null` deletes nothing; deleted notes are
      * removed by [indexMemory] when the row is gone.
      */
-    suspend fun indexMemory(memoryId: Int) = withContext(Dispatchers.IO) {
+    suspend fun indexMemory(memoryId: Int) = database.withTransaction {
+        indexMemoryLocked(memoryId)
+    }
+
+    internal suspend fun indexMemoryLocked(memoryId: Int) {
         val id = memoryId.toString()
         db.execSQL("DELETE FROM memory_fts WHERE memory_id = ?", arrayOf(id))
-        val memory = runCatching { database.memoryDao().getMemoryById(memoryId) }.getOrNull() ?: return@withContext
+        val memory = bestEffortRead(null) { database.memoryDao().getMemoryById(memoryId) } ?: return
         val text = buildMemoryFtsText(memory)
         if (text.isNotBlank()) {
             db.execSQL(
@@ -207,9 +311,13 @@ class MessageFtsManager(private val database: AppDatabase) {
     }
 
     /** Full rebuild of memory_fts (used by rebuildAllIndexes / repairAndRebuildIndexes). */
-    suspend fun syncAllMemories() = withContext(Dispatchers.IO) {
+    suspend fun syncAllMemories() = database.withTransaction {
+        syncAllMemoriesLocked()
+    }
+
+    internal suspend fun syncAllMemoriesLocked() {
         db.execSQL("DELETE FROM memory_fts")
-        val memories = runCatching { database.memoryDao().getAllMemories() }.getOrDefault(emptyList())
+        val memories = bestEffortRead(emptyList()) { database.memoryDao().getAllMemories() }
         memories.forEach { memory ->
             val text = buildMemoryFtsText(memory)
             if (text.isNotBlank()) {
@@ -227,7 +335,7 @@ class MessageFtsManager(private val database: AppDatabase) {
         }
     }
 
-    suspend fun deleteConversation(conversationId: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteConversation(conversationId: String) = database.withTransaction {
         db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
     }
 
@@ -235,14 +343,14 @@ class MessageFtsManager(private val database: AppDatabase) {
      * Updates the unindexed `title` metadata column in `message_fts` for all indexed messages of
      * [conversationId] without re-tokenizing text or rewriting `message_node` rows.
      */
-    suspend fun updateConversationTitle(conversationId: String, title: String) = withContext(Dispatchers.IO) {
+    suspend fun updateConversationTitle(conversationId: String, title: String) = database.withTransaction {
         db.execSQL(
             "UPDATE message_fts SET title = ? WHERE conversation_id = ?",
             arrayOf(title, conversationId),
         )
     }
 
-    suspend fun deleteAll() = withContext(Dispatchers.IO) {
+    suspend fun deleteAll() = database.withTransaction {
         db.execSQL("DELETE FROM message_fts")
         db.execSQL("DELETE FROM memory_fts")
     }
@@ -251,8 +359,8 @@ class MessageFtsManager(private val database: AppDatabase) {
      * Indexes task sessions & artifacts that do not own a ConversationEntity row
      * (e.g. direct-mode scheduled tasks), so full index rebuilds never drop them.
      */
-    suspend fun syncOrphanTaskSessions(indexedConversationIds: Set<String>) = withContext(Dispatchers.IO) {
-        val tasks = runCatching { database.taskSessionDao().listTasks(limit = 500) }.getOrDefault(emptyList())
+    suspend fun syncOrphanTaskSessions(indexedConversationIds: Set<String>) = database.withTransaction {
+        val tasks = bestEffortRead(emptyList()) { database.taskSessionDao().listTasks(limit = 500) }
         tasks.forEach { task ->
             if (task.conversationId in indexedConversationIds) return@forEach
             if (task.sessionKind == SessionKind.SCRATCHPAD.wire) return@forEach
@@ -374,9 +482,9 @@ class MessageFtsManager(private val database: AppDatabase) {
 
     private suspend fun insertTaskSessionRow(conversationId: String, taskSession: TaskSessionEntity?) {
         if (taskSession == null || taskSession.sessionKind == SessionKind.SCRATCHPAD.wire) return
-        val conversationTitle = runCatching { database.conversationDao().getConversationById(conversationId)?.title }
-            .getOrNull()
-            ?: taskSession.title
+        val conversationTitle = bestEffortRead(null) {
+            database.conversationDao().getConversationById(conversationId)?.title
+        } ?: taskSession.title
         val text = buildTaskSessionFtsText(taskSession)
         if (text.isBlank()) return
         insertMessageRow(
@@ -390,8 +498,9 @@ class MessageFtsManager(private val database: AppDatabase) {
     }
 
     private suspend fun insertArtifactRows(conversationId: String) {
-        val artifacts = runCatching { database.taskArtifactDao().listForTask(conversationId) }
-            .getOrDefault(emptyList())
+        val artifacts = bestEffortRead(emptyList()) {
+            database.taskArtifactDao().listForTask(conversationId)
+        }
         artifacts.forEach { artifact ->
             val text = buildArtifactFtsText(artifact)
             if (text.isNotBlank()) {

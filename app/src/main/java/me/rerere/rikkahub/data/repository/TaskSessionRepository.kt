@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.db.dao.TaskSessionDao
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.db.entity.TaskSessionEntity
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import kotlin.uuid.Uuid
@@ -30,7 +31,28 @@ class TaskSessionRepository(
     private val agentRunDao: AgentRunDao? = null,
     private val conversationDao: ConversationDAO? = null,
     private val agentRunRepository: AgentRunRepository? = null,
+    private val searchIndexMaintenance: SearchIndexMaintenance? = null,
 ) {
+    private suspend fun indexTaskSessionSearch(conversationId: String) {
+        val fts = messageFtsManager ?: return
+        val maintenance = searchIndexMaintenance
+        if (maintenance != null) {
+            maintenance.withIndexRecovery(Unit) { fts.indexTaskSession(conversationId) }
+        } else {
+            fts.indexTaskSession(conversationId)
+        }
+    }
+
+    private suspend fun deleteTaskSearchRowsSearch(conversationId: String) {
+        val fts = messageFtsManager ?: return
+        val maintenance = searchIndexMaintenance
+        if (maintenance != null) {
+            maintenance.withIndexRecovery(Unit) { fts.deleteTaskSearchRows(conversationId) }
+        } else {
+            fts.deleteTaskSearchRows(conversationId)
+        }
+    }
+
     suspend fun upsert(session: TaskSession) {
         val id = session.conversationId.toString()
         // task_sessions.conversation_id has an ON DELETE CASCADE FK in v34. Workflow fires
@@ -53,7 +75,7 @@ class TaskSessionRepository(
             )
         }
         dao.upsert(session.toEntity())
-        messageFtsManager?.indexTaskSession(id)
+        indexTaskSessionSearch(id)
     }
 
     suspend fun getById(conversationId: Uuid): TaskSession? =
@@ -93,7 +115,7 @@ class TaskSessionRepository(
 
     suspend fun updateTitle(conversationId: Uuid, title: String) {
         dao.updateTitle(conversationId.toString(), title, System.currentTimeMillis())
-        messageFtsManager?.indexTaskSession(conversationId.toString())
+        indexTaskSessionSearch(conversationId.toString())
     }
 
     suspend fun updateStatus(conversationId: Uuid, status: TaskSessionStatus, finishedAtMs: Long? = null) {
@@ -158,12 +180,12 @@ class TaskSessionRepository(
     suspend fun markFinished(conversationId: Uuid, status: TaskSessionStatus, summary: String?) {
         val now = System.currentTimeMillis()
         dao.markFinished(conversationId.toString(), status.wire, summary, now, now)
-        messageFtsManager?.indexTaskSession(conversationId.toString())
+        indexTaskSessionSearch(conversationId.toString())
     }
 
     suspend fun delete(conversationId: Uuid) {
         deleteRowsOnly(conversationId)
-        messageFtsManager?.deleteTaskSearchRows(conversationId.toString())
+        deleteTaskSearchRowsSearch(conversationId.toString())
     }
 
     /** Transaction-safe row deletion used when a surrounding Room transaction owns FTS cleanup. */

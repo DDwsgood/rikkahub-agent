@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.db
 
 import android.content.Context
+import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
 import me.rerere.rikkahub.data.db.migrations.AGENT_RUNS_V34_CREATE_SQL
@@ -66,6 +67,21 @@ object ImportedDatabaseReconciler {
 
     private const val TAG = "DbReconciler"
     private const val DB_NAME = "rikka_hub"
+
+    /**
+     * The reconciler operates on a staged restored copy. Never let the framework default
+     * corruption handler delete that file: keep it for diagnostics and let reconciliation
+     * fail, matching the live/staged no-delete policy in [SQLiteConfiguration].
+     */
+    private val keepFilesOnCorruption = object : DatabaseErrorHandler {
+        override fun onCorruption(dbObj: SQLiteDatabase) {
+            Log.e(
+                TAG,
+                "reconcile: corruption reported on staged database; preserving file: " +
+                    runCatching { dbObj.path }.getOrNull(),
+            )
+        }
+    }
 
     /**
      * Room's schema version and identity hash for [AppDatabase]. Both are copied verbatim
@@ -160,6 +176,7 @@ object ImportedDatabaseReconciler {
                 dbFile.absolutePath,
                 null,
                 SQLiteDatabase.OPEN_READWRITE,
+                keepFilesOnCorruption,
             ).use { db ->
                 val version = db.version // PRAGMA user_version
                 if (version > EXPECTED_VERSION) {

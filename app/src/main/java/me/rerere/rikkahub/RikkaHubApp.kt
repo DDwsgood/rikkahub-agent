@@ -33,6 +33,7 @@ import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
 import me.rerere.rikkahub.data.ai.tools.local.AgentWorkspace
 import me.rerere.rikkahub.data.ai.tools.local.HostTempCleaner
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
@@ -486,6 +487,15 @@ class RikkaHubApp : Application() {
             // Precise orphan headless sweep after migration; never clearAll() (would race new marks).
             runCatching { sweepOrphanHeadlessConversations() }
                 .onFailure { Log.e(TAG, "sweepOrphanHeadlessConversations failed", it) }
+
+            // Resume an FTS rebuild interrupted by process death after an index-only reset.
+            try {
+                get<SearchIndexMaintenance>().resumePendingRebuildIfNeeded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "resumePendingFtsRebuild failed", t)
+            }
 
             // Host workspace init/cleanup stays after restore so it never deletes restored files.
             runCatching { AgentWorkspace.init(this@RikkaHubApp) }

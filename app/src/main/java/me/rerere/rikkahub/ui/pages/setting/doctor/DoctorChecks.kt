@@ -25,6 +25,7 @@ import me.rerere.rikkahub.data.datastore.AutoCompactionThresholdMode
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.AppDatabase
+import me.rerere.rikkahub.data.db.fts.classifyOnlyFtsCorruption
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.ScheduledJobRepository
@@ -1124,31 +1125,38 @@ class DoctorChecks(
                 severity = if (version > 0) Severity.OK else Severity.WARN,
             )
         )
-        // Integrity check
-        val integrity = runCatching {
+        // Integrity check: collect every row, never just the first; FTS5 may report multiple
+        // malformed-index rows and a main-database error may appear after them.
+        val integrityProblems: List<String>? = runCatching {
             withTimeoutOrNull(5_000L) {
                 database.openHelper.readableDatabase
                     .query("PRAGMA integrity_check;")
-                    .use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                    .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
             }
         }.getOrNull()
-        // Offer an AutoFix only when the corruption mentions message_fts — that's the one
-        // we know how to repair (DROP + recreate + reindex from the messages table). For
-        // any other integrity failure, surface the message and let the user decide; we
-        // don't blanket-rebuild things we don't know are safe.
-        val mentionsFts = integrity != null && integrity != "ok" && integrity.contains("message_fts", ignoreCase = true)
+        val integrityOk = integrityProblems == listOf("ok")
+        val onlyFtsCorrupt = integrityProblems
+            ?.let { classifyOnlyFtsCorruption(it) }
+            ?.isNotEmpty() == true
+        val integrityDetail = when {
+            integrityProblems == null -> context.getString(R.string.doctor_detail_db_integrity_timeout)
+            integrityOk -> context.getString(R.string.doctor_detail_db_integrity_ok)
+            else -> context.getString(
+                R.string.doctor_detail_db_integrity_result,
+                integrityProblems.joinToString("\n").take(2000),
+            )
+        }
+        // Offer AutoFix only when the same strict allow-list used by automatic recovery proves
+        // every reported problem is an FTS5 inverted-index error on message_fts/memory_fts.
+        // Main-database damage or mixed/unknown errors stay read-only and fail closed.
         add(
             DoctorCheck(
                 id = "db.integrity",
                 category = DoctorCategory.Database,
                 label = context.getString(R.string.doctor_check_db_integrity),
-                detail = when (integrity) {
-                    null -> context.getString(R.string.doctor_detail_db_integrity_timeout)
-                    "ok" -> context.getString(R.string.doctor_detail_db_integrity_ok)
-                    else -> context.getString(R.string.doctor_detail_db_integrity_result, integrity)
-                },
-                severity = if (integrity == "ok") Severity.OK else Severity.FAIL,
-                fix = if (mentionsFts) FixAction.AutoFix(
+                detail = integrityDetail,
+                severity = if (integrityOk) Severity.OK else Severity.FAIL,
+                fix = if (onlyFtsCorrupt) FixAction.AutoFix(
                     label = context.getString(R.string.doctor_fix_rebuild_index),
                     run = {
                         runCatching {

@@ -2580,7 +2580,7 @@
   <string name="doctor_fix_browser_created_not_writable">目錄已建立但仍無法寫入，請檢查儲存空間權限。</string>
   <string name="doctor_fix_browser_mkdirs_failed">mkdirs() 回傳 false；底層儲存空間可能為唯讀。</string>
   <string name="doctor_detail_db_version_fail">無法讀取資料庫版本 — Room 可能未能開啟資料庫。</string>
-  <string name="doctor_fix_db_rebuilt">已從 %1$d 個對話重建 message_fts。</string>
+  <string name="doctor_fix_db_rebuilt">已從 %1$d 個對話重建搜尋索引（message_fts / memory_fts）。</string>
   <string name="doctor_fix_db_repair_failed">修復失敗：%1$s：%2$s</string>
   <string name="doctor_detail_tools_count">共 %1$d 項，已啟用 %2$d 項。</string>
   <string name="doctor_detail_worker_clean">無。背景任務排程器一直正常完成所有執行。</string>

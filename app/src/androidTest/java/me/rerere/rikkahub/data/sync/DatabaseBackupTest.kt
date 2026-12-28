@@ -87,5 +87,6 @@ class DatabaseBackupTest {
             failed = true
         }
         assertTrue("Corrupt backup must not be published", failed)
+        assertTrue("Corrupt backup file must be preserved for diagnostics", file.isFile)
     }
 }

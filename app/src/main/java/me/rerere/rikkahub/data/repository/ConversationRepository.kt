@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -11,13 +12,12 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.SerializationException
-import me.rerere.ai.ui.UIMessage
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.fts.MessageSearchScope
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
 import me.rerere.rikkahub.data.db.dao.ConversationCompactionDAO
 import me.rerere.rikkahub.data.db.dao.FavoriteDAO
@@ -32,7 +32,6 @@ import me.rerere.rikkahub.data.model.ConversationCompaction
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
-import me.rerere.rikkahub.utils.splitSqliteMergedSurrogates
 import java.time.Instant
 import kotlin.uuid.Uuid
 
@@ -60,6 +59,7 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    private val searchIndexMaintenance: SearchIndexMaintenance,
     private val draftStore: ChatDraftStore? = null,
     private val taskArtifactRepository: TaskArtifactRepository? = null,
     private val taskSessionRepository: TaskSessionRepository? = null,
@@ -407,7 +407,9 @@ class ConversationRepository(
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
         }
         if (updateSearchIndex) {
-            messageFtsManager.indexConversation(conversation)
+            searchIndexMaintenance.withIndexRecovery(Unit) {
+                messageFtsManager.indexConversation(conversation)
+            }
         }
     }
 
@@ -424,7 +426,9 @@ class ConversationRepository(
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
         }
         if (updateSearchIndex) {
-            messageFtsManager.indexConversation(conversation)
+            searchIndexMaintenance.withIndexRecovery(Unit) {
+                messageFtsManager.indexConversation(conversation)
+            }
         }
     }
 
@@ -460,7 +464,11 @@ class ConversationRepository(
             // authoritative delete has committed, so a failed/rolled-back transaction can't
             // leave the conversation still present but unsearchable (matches insert/update,
             // which already index only after their transaction completes).
-            { messageFtsManager.deleteConversation(conversationId) },
+            {
+                searchIndexMaintenance.withIndexRecovery(Unit) {
+                    messageFtsManager.deleteConversation(conversationId)
+                }
+            },
             { filesManager.deleteChatFiles(fullConversation.files) },
             { draftStore?.discard(conversation.id) },
             { removeWidgetState(conversation.id, null) },
@@ -480,7 +488,9 @@ class ConversationRepository(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid,
-    ) = messageFtsManager.search(keyword, sort, assistantId.toString())
+    ) = searchIndexMaintenance.withIndexRecovery(emptyList()) {
+        messageFtsManager.search(keyword, sort, assistantId.toString())
+    }
 
     /**
      * Web-scoped message search: only messages belonging to [assistantId] and visible Main Bot
@@ -492,12 +502,14 @@ class ConversationRepository(
         keyword: String,
         assistantId: Uuid,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
-    ) = messageFtsManager.search(
-        keyword = keyword,
-        sort = sort,
-        assistantId = assistantId.toString(),
-        visibleMainBotOnly = true,
-    )
+    ) = searchIndexMaintenance.withIndexRecovery(emptyList()) {
+        messageFtsManager.search(
+            keyword = keyword,
+            sort = sort,
+            assistantId = assistantId.toString(),
+            visibleMainBotOnly = true,
+        )
+    }
 
     suspend fun searchMessagesScoped(
         keyword: String,
@@ -505,52 +517,28 @@ class ConversationRepository(
         scope: MessageSearchScope = MessageSearchScope.ALL,
         limit: Int = 80,
         assistantId: Uuid? = null,
-    ) = messageFtsManager.searchScoped(
-        keyword = keyword,
-        sort = sort,
-        scope = scope,
-        limit = limit,
-        assistantId = assistantId?.toString(),
-    )
+    ) = searchIndexMaintenance.withIndexRecovery(emptyList()) {
+        messageFtsManager.searchScoped(
+            keyword = keyword,
+            sort = sort,
+            scope = scope,
+            limit = limit,
+            assistantId = assistantId?.toString(),
+        )
+    }
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
-        messageFtsManager.deleteAll()
-        val allIds = conversationDAO.getAllIds()
-        val indexedIds = HashSet<String>(allIds.size)
-        val total = allIds.size + 1
-        allIds.forEachIndexed { index, id ->
-            val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-            val nodes = loadMessageNodes(entity.id)
-            val conversation = conversationEntityToConversation(entity, nodes)
-            messageFtsManager.indexConversation(conversation)
-            indexedIds += entity.id
-            onProgress(index + 1, total)
-        }
-        messageFtsManager.syncOrphanTaskSessions(indexedIds)
-        messageFtsManager.syncAllMemories()
-        onProgress(total, total)
+        searchIndexMaintenance.rebuildAllIndexes(onProgress)
     }
 
     /**
      * Repair the FTS5 search index when SQLite reports a malformed inverted index. Drops
-     * the message_fts virtual table (frees the corrupted index pages, DELETE alone won't),
-     * recreates it via the shared schema, then re-indexes every conversation. Returns the
-     * number of conversations re-indexed so the Doctor can report progress.
+     * and recreates both FTS virtual tables (freeing corrupted index pages), then re-indexes
+     * every conversation, orphan task/artifact rows, and memory notes. Returns the number of
+     * conversations re-indexed so the Doctor can report progress.
      */
     suspend fun repairAndRebuildIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int {
-        messageFtsManager.dropAndRecreate()
-        val allIds = conversationDAO.getAllIds()
-        val total = allIds.size + 1
-        allIds.forEachIndexed { index, id ->
-            val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-            val nodes = loadMessageNodes(entity.id)
-            val conversation = conversationEntityToConversation(entity, nodes)
-            messageFtsManager.indexConversation(conversation)
-            onProgress(index + 1, total)
-        }
-        messageFtsManager.syncAllMemories()
-        onProgress(total, total)
-        return total
+        return searchIndexMaintenance.repairAndRebuildIndexes(onProgress)
     }
 
     suspend fun deleteConversationOfAssistant(assistantId: Uuid) {
@@ -583,24 +571,7 @@ class ConversationRepository(
     fun conversationEntityToConversation(
         conversationEntity: ConversationEntity,
         messageNodes: List<MessageNode>
-    ): Conversation {
-        return Conversation(
-            id = Uuid.parse(conversationEntity.id),
-            title = conversationEntity.title,
-            messageNodes = messageNodes.filter { it.messages.isNotEmpty() },
-            createAt = Instant.ofEpochMilli(conversationEntity.createAt),
-            updateAt = Instant.ofEpochMilli(conversationEntity.updateAt),
-            assistantId = Uuid.parse(conversationEntity.assistantId),
-            chatSuggestions = JsonInstant.decodeFromString(conversationEntity.chatSuggestions),
-            isPinned = conversationEntity.isPinned,
-            customSystemPrompt = conversationEntity.customSystemPrompt.ifEmpty { null },
-            modeInjectionIds = JsonInstant.decodeFromString(conversationEntity.modeInjectionIds),
-            lorebookIds = JsonInstant.decodeFromString(conversationEntity.lorebookIds),
-            workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
-            folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
-            chatModelId = decodeChatModelId(conversationEntity.chatModelId),
-        )
-    }
+    ): Conversation = conversationEntityToConversationModel(conversationEntity, messageNodes)
 
     fun getPinnedConversations(): Flow<List<Conversation>> {
         return conversationDAO
@@ -647,7 +618,18 @@ class ConversationRepository(
         }
         if (affected > 0) {
             // Keep FTS title metadata in sync without touching message_node rows or attachments.
-            runCatching { messageFtsManager.updateConversationTitle(idStr, title) }
+            // FTS-only corruption auto-recovers; main database corruption still propagates.
+            try {
+                searchIndexMaintenance.withIndexRecovery(Unit) {
+                    messageFtsManager.updateConversationTitle(idStr, title)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SQLiteDatabaseCorruptException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "updateConversationTitle: failed to update FTS title metadata", e)
+            }
         }
         return affected > 0
     }
@@ -659,7 +641,9 @@ class ConversationRepository(
      */
     suspend fun renameConversation(conversationId: Uuid, title: String) {
         conversationDAO.updateTitle(conversationId.toString(), title)
-        messageFtsManager.updateConversationTitle(conversationId.toString(), title)
+        searchIndexMaintenance.withIndexRecovery(Unit) {
+            messageFtsManager.updateConversationTitle(conversationId.toString(), title)
+        }
     }
 
     private fun conversationSummaryToConversation(entity: LightConversationEntity): Conversation {
@@ -675,84 +659,10 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
-        val favoriteNodeIds = favoriteDAO
-            .getFavoriteNodeIdsOfConversation(conversationId)
-            .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
-            .toSet()
-
-        return database.withTransaction {
-            val nodes = mutableListOf<MessageNode>()
-
-            fun toMessageNodeOrNull(entity: MessageNodeEntity): MessageNode? {
-                val messages = try {
-                    JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
-                } catch (e: SerializationException) {
-                    val repaired = entity.messages.splitSqliteMergedSurrogates()
-                    if (repaired === entity.messages) {
-                        Log.e(TAG, "loadMessageNodes: dropping corrupt node JSON (conversationId=$conversationId, nodeId=${entity.id})", e)
-                        return null
-                    }
-                    try {
-                        JsonInstant.decodeFromString<List<UIMessage>>(repaired)
-                    } catch (repairedErr: SerializationException) {
-                        Log.e(TAG, "loadMessageNodes: dropping unrecoverable node JSON (conversationId=$conversationId, nodeId=${entity.id})", repairedErr)
-                        return null
-                    }
-                }
-                val nodeId = Uuid.parse(entity.id)
-                return MessageNode(
-                    id = nodeId,
-                    messages = messages,
-                    selectIndex = entity.selectIndex,
-                    isFavorite = favoriteNodeIds.contains(nodeId)
-                )
-            }
-
-            // Fallback for when a whole pageSize-row page fails to decode (a corrupt blob or
-            // bad cursor state somewhere in the window): retry one row at a time so only the
-            // row(s) that actually can't be read are dropped, instead of silently discarding
-            // the entire page like the old `offset += pageSize; continue` did. Returns the
-            // number of node_index positions consumed, always pageSize unless the
-            // conversation's data ends inside the window, which the caller MUST use to
-            // advance its OFFSET-based pagination; advancing by the recovered count instead
-            // would re-read rows already added to `nodes` on the next iteration.
-            suspend fun recoverPageRowByRow(offset: Int, pageSize: Int): Int {
-                for (i in 0 until pageSize) {
-                    val rowOffset = offset + i
-                    val row = readMessageNodePageOrNull(
-                        readPage = { messageNodeDAO.getNodesOfConversationPaged(conversationId, 1, rowOffset) },
-                        onUnreadable = {
-                            Log.e(TAG, "loadMessageNodes: dropping unreadable node (conversationId=$conversationId, position=$rowOffset)", it)
-                        },
-                    ) ?: continue
-                    if (row.isEmpty()) return i
-                    toMessageNodeOrNull(row.single())?.let { nodes.add(it) }
-                }
-                return pageSize
-            }
-
-            var offset = 0
-            val pageSize = 64
-            while (true) {
-                val page = readMessageNodePageOrNull(
-                    readPage = { messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset) },
-                    onUnreadable = {
-                        Log.e(TAG, "loadMessageNodes: page failed to decode (conversationId=$conversationId, offset=$offset, pageSize=$pageSize); retrying row-by-row", it)
-                    },
-                )
-                if (page == null) {
-                    val consumed = recoverPageRowByRow(offset, pageSize)
-                    offset += consumed
-                    if (consumed < pageSize) break else continue
-                }
-                if (page.isEmpty()) break
-                page.forEach { entity -> toMessageNodeOrNull(entity)?.let { nodes.add(it) } }
-                offset += page.size
-            }
-            nodes
+    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> =
+        database.withTransaction {
+            loadMessageNodesLocked(conversationId, messageNodeDAO, favoriteDAO)
         }
-    }
 
     private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
         val entities = nodes.mapIndexed { index, node ->

@@ -2582,7 +2582,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="doctor_fix_browser_created_not_writable">目录已创建但仍不可写，请检查存储权限。</string>
   <string name="doctor_fix_browser_mkdirs_failed">mkdirs() 返回 false；底层存储可能为只读。</string>
   <string name="doctor_detail_db_version_fail">无法读取数据库版本 — Room 可能未能打开数据库。</string>
-  <string name="doctor_fix_db_rebuilt">已从 %1$d 个对话重建 message_fts。</string>
+  <string name="doctor_fix_db_rebuilt">已从 %1$d 个对话重建搜索索引（message_fts / memory_fts）。</string>
   <string name="doctor_fix_db_repair_failed">修复失败：%1$s：%2$s</string>
   <string name="doctor_detail_tools_count">共 %1$d 项，已启用 %2$d 项。</string>
   <string name="doctor_detail_worker_clean">无。后台任务调度器一直正常完成所有运行。</string>

@@ -2534,7 +2534,7 @@
   <string name="doctor_fix_browser_created_not_writable">Directory created but still not writable, check storage permission.</string>
   <string name="doctor_fix_browser_mkdirs_failed">mkdirs() returned false; underlying storage may be read-only.</string>
   <string name="doctor_detail_db_version_fail">Couldn\'t read DB version — Room may have failed to open the database.</string>
-  <string name="doctor_fix_db_rebuilt">Rebuilt message_fts from %1$d conversation(s).</string>
+  <string name="doctor_fix_db_rebuilt">Rebuilt search index (message_fts / memory_fts) from %1$d conversation(s).</string>
   <string name="doctor_fix_db_repair_failed">Repair failed: %1$s: %2$s</string>
   <string name="doctor_detail_tools_count">%1$d total, %2$d enabled.</string>
   <string name="doctor_detail_worker_clean">None. Worker has been finishing all runs cleanly.</string>

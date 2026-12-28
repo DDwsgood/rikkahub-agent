@@ -12,6 +12,7 @@ import me.rerere.rikkahub.data.db.dao.TaskArtifactDao
 import me.rerere.rikkahub.data.db.dao.TaskArtifactMetaRow
 import me.rerere.rikkahub.data.db.entity.TaskArtifactEntity
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.data.files.decodeBoundedUtf8
 import me.rerere.rikkahub.data.files.readBoundedBytes
 import me.rerere.workspace.WorkspaceSafeFiles
@@ -27,18 +28,36 @@ class TaskArtifactRepository(
     private val dao: TaskArtifactDao,
     private val managedArtifactsRoot: File? = null,
     private val messageFtsManager: MessageFtsManager? = null,
+    private val searchIndexMaintenance: SearchIndexMaintenance? = null,
 ) {
+    private suspend fun indexTaskArtifactsSearch(taskConversationId: String) {
+        val fts = messageFtsManager ?: return
+        val maintenance = searchIndexMaintenance
+        if (maintenance != null) {
+            maintenance.withIndexRecovery(Unit) { fts.indexTaskArtifacts(taskConversationId) }
+        } else {
+            fts.indexTaskArtifacts(taskConversationId)
+        }
+    }
+
     suspend fun save(artifact: TaskArtifact) {
         dao.upsert(artifact.toEntity())
-        messageFtsManager?.indexTaskArtifacts(artifact.taskConversationId.toString())
+        indexTaskArtifactsSearch(artifact.taskConversationId.toString())
     }
 
 
     suspend fun saveAll(artifacts: List<TaskArtifact>) {
         if (artifacts.isEmpty()) return
         dao.upsertAll(artifacts.map { it.toEntity() })
-        artifacts.map { it.taskConversationId.toString() }.distinct().forEach { taskId ->
-            messageFtsManager?.indexTaskArtifacts(taskId)
+        val taskIds = artifacts.map { it.taskConversationId.toString() }.distinct()
+        val fts = messageFtsManager ?: return
+        val maintenance = searchIndexMaintenance
+        if (maintenance != null) {
+            maintenance.withIndexRecovery(Unit) {
+                taskIds.forEach { taskId -> fts.indexTaskArtifacts(taskId) }
+            }
+        } else {
+            taskIds.forEach { taskId -> fts.indexTaskArtifacts(taskId) }
         }
     }
 
@@ -143,13 +162,13 @@ class TaskArtifactRepository(
                 }
             }
         }
-        messageFtsManager?.indexTaskArtifacts(artifact.taskConversationId.toString())
+        indexTaskArtifactsSearch(artifact.taskConversationId.toString())
     }
 
     suspend fun deleteForTask(taskConversationId: Uuid) {
         deleteRowsForTask(taskConversationId)
         deleteStagedFilesForTask(taskConversationId)
-        messageFtsManager?.indexTaskArtifacts(taskConversationId.toString())
+        indexTaskArtifactsSearch(taskConversationId.toString())
     }
 
     private fun TaskArtifact.toEntity(): TaskArtifactEntity = TaskArtifactEntity(

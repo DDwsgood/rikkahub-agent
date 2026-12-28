@@ -1,7 +1,10 @@
 package me.rerere.rikkahub.data.repository
 
+import android.database.sqlite.SQLiteDatabaseCorruptException
+import android.util.Log
 import androidx.room.RoomDatabase
 import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -11,10 +14,13 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.db.fts.SearchIndexMaintenance
 import me.rerere.rikkahub.data.model.AssistantMemory
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import java.util.concurrent.atomic.AtomicLong
+
+private const val MEMORY_TAG = "MemoryRepository"
 
 fun Settings.mainMemoryOwner(): String {
     val bot = assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
@@ -26,8 +32,29 @@ class MemoryRepository(
     private val memoryDAO: MemoryDAO,
     private val messageFtsManager: MessageFtsManager? = null,
     private val database: RoomDatabase? = null,
+    private val searchIndexMaintenance: SearchIndexMaintenance? = null,
 ) {
     private val batchMutex = Mutex()
+
+    private suspend fun indexMemorySearch(memoryId: Int) {
+        val fts = messageFtsManager ?: return
+        val maintenance = searchIndexMaintenance
+        if (maintenance != null) {
+            maintenance.withIndexRecovery(Unit) { fts.indexMemory(memoryId) }
+        } else {
+            fts.indexMemory(memoryId)
+        }
+    }
+
+    private suspend fun syncAllMemoriesSearch() {
+        val fts = messageFtsManager ?: return
+        val maintenance = searchIndexMaintenance
+        if (maintenance != null) {
+            maintenance.withIndexRecovery(Unit) { fts.syncAllMemories() }
+        } else {
+            fts.syncAllMemories()
+        }
+    }
 
     /**
      * Runs a multi-step memory mutation atomically. With a real Room database the block runs in
@@ -57,7 +84,25 @@ class MemoryRepository(
     /** Re-indexes the supplied memory ids after a batch commit (never inside a DB transaction). */
     internal suspend fun reindexMemories(ids: Set<Int>) {
         val fts = messageFtsManager ?: return
-        ids.forEach { id -> runCatching { fts.indexMemory(id) } }
+        if (ids.isEmpty()) return
+        val maintenance = searchIndexMaintenance
+        if (maintenance == null) {
+            ids.forEach { id -> runCatching { fts.indexMemory(id) } }
+            return
+        }
+        maintenance.withIndexRecovery(Unit) {
+            ids.forEach { id ->
+                try {
+                    fts.indexMemory(id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: SQLiteDatabaseCorruptException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(MEMORY_TAG, "reindexMemories: failed to index memory #$id", e)
+                }
+            }
+        }
     }
     private val versionCounter = AtomicLong(0L)
 
@@ -94,7 +139,7 @@ class MemoryRepository(
     suspend fun deleteMemoriesOfAssistant(assistantId: String) {
         memoryDAO.deleteMemoriesOfAssistant(assistantId)
         versionCounter.incrementAndGet()
-        messageFtsManager?.syncAllMemories()
+        syncAllMemoriesSearch()
     }
 
     suspend fun updateContent(
@@ -107,7 +152,7 @@ class MemoryRepository(
     ): AssistantMemory {
         val newMemory = memoryDAO.updateContent(id, expectedOwnerId, content, category, pinned)
         versionCounter.incrementAndGet()
-        if (indexSearch) messageFtsManager?.indexMemory(id)
+        if (indexSearch) indexMemorySearch(id)
         return newMemory.toModel()
     }
 
@@ -130,7 +175,7 @@ class MemoryRepository(
         )
         val newId = memoryDAO.insertMemory(entity).toInt()
         versionCounter.incrementAndGet()
-        if (indexSearch) messageFtsManager?.indexMemory(newId)
+        if (indexSearch) indexMemorySearch(newId)
         return entity.copy(id = newId).toModel()
     }
 
@@ -141,7 +186,7 @@ class MemoryRepository(
     ) {
         memoryDAO.deleteOwnedMemory(id, expectedOwnerId)
         versionCounter.incrementAndGet()
-        if (indexSearch) messageFtsManager?.indexMemory(id)
+        if (indexSearch) indexMemorySearch(id)
     }
 
     /**
@@ -174,7 +219,7 @@ class MemoryRepository(
             memoryDAO.insertMemory(entity)
         }
         versionCounter.incrementAndGet()
-        if (indexSearch) messageFtsManager?.indexMemory(id)
+        if (indexSearch) indexMemorySearch(id)
         return entity.toModel()
     }
 
@@ -204,7 +249,7 @@ class MemoryRepository(
             }
         }
         versionCounter.incrementAndGet()
-        messageFtsManager?.syncAllMemories()
+        syncAllMemoriesSearch()
         return migrated
     }
 }

@@ -573,8 +573,14 @@ private fun OpenRouterRoutingSection(
             value = promptPriceText,
             onValueChange = {
                 promptPriceText = it
-                onChange(routing.copy(maxPricePrompt = parseDecimalDoubleOrNull(it)))
+                when {
+                    it.isBlank() -> onChange(routing.copy(maxPricePrompt = null))
+                    else -> parseDecimalDoubleOrNull(it)?.let { price ->
+                        onChange(routing.copy(maxPricePrompt = price))
+                    }
+                }
             },
+            isError = promptPriceText.isNotBlank() && parseDecimalDoubleOrNull(promptPriceText) == null,
             label = { Text(stringResource(R.string.provider_openrouter_max_price_prompt)) },
             singleLine = true,
             trailingIcon = {
@@ -593,8 +599,14 @@ private fun OpenRouterRoutingSection(
             value = completionPriceText,
             onValueChange = {
                 completionPriceText = it
-                onChange(routing.copy(maxPriceCompletion = parseDecimalDoubleOrNull(it)))
+                when {
+                    it.isBlank() -> onChange(routing.copy(maxPriceCompletion = null))
+                    else -> parseDecimalDoubleOrNull(it)?.let { price ->
+                        onChange(routing.copy(maxPriceCompletion = price))
+                    }
+                }
             },
+            isError = completionPriceText.isNotBlank() && parseDecimalDoubleOrNull(completionPriceText) == null,
             label = { Text(stringResource(R.string.provider_openrouter_max_price_completion)) },
             singleLine = true,
             trailingIcon = {

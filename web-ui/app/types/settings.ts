@@ -14,6 +14,8 @@ export interface DisplaySetting {
   codeBlockAutoWrap: boolean;
   codeBlockAutoCollapse: boolean;
   showLineNumbers: boolean;
+  /** Absent from older servers; defaults to true (KaTeX rendering enabled). */
+  enableLatexRendering?: boolean;
   sendOnEnter: boolean;
   enableAutoScroll: boolean;
   fontSizeRatio: number;

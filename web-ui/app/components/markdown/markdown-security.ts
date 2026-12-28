@@ -20,3 +20,15 @@ export const SAFE_MARKDOWN_REHYPE_PLUGINS: StreamdownRehypePlugins = [
   defaultRehypePlugins.harden,
   [rehypeKatex, { trust: false, strict: "ignore" }],
 ];
+
+/**
+ * Returns the same sanitize + harden pipeline with KaTeX conditionally included. When the user
+ * disables LaTeX rendering, math nodes are still parsed by remark-math and rendered as source
+ * text/code by the Markdown component; sanitize/harden always stay in the pipeline.
+ */
+export function getSafeMarkdownRehypePlugins(enableLatexRendering: boolean): StreamdownRehypePlugins {
+  if (enableLatexRendering) return SAFE_MARKDOWN_REHYPE_PLUGINS;
+  return SAFE_MARKDOWN_REHYPE_PLUGINS.filter(
+    (plugin) => !(Array.isArray(plugin) && plugin[0] === rehypeKatex),
+  );
+}

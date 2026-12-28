@@ -182,6 +182,19 @@ class WebSettingsDtoTest {
         )
     }
 
+    @Test
+    fun displaySettingProjectsLatexRenderingPreference() {
+        val disabled = Settings(
+            displaySetting = DisplaySetting(enableLatexRendering = false),
+        ).toWebSettingsDto()
+        val defaulted = Settings().toWebSettingsDto()
+
+        assertFalse(disabled.displaySetting.enableLatexRendering)
+        assertTrue(defaulted.displaySetting.enableLatexRendering)
+        assertTrue(encoded(disabled).contains("\"enableLatexRendering\":false"))
+        assertTrue(encoded(defaulted).contains("\"enableLatexRendering\":true"))
+    }
+
     private fun encoded(dto: WebSettingsDto): String =
         json.encodeToString(WebSettingsDto.serializer(), dto)
 

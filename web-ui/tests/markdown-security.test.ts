@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Streamdown } from "streamdown";
+import { Streamdown, defaultRehypePlugins } from "streamdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-
-import { SAFE_MARKDOWN_REHYPE_PLUGINS } from "../app/components/markdown/markdown-security";
+import rehypeKatex from "rehype-katex";
+import {
+  getSafeMarkdownRehypePlugins,
+  SAFE_MARKDOWN_REHYPE_PLUGINS,
+} from "../app/components/markdown/markdown-security";
 
 function renderMarkdown(content: string): string {
   return renderToStaticMarkup(
@@ -116,11 +119,32 @@ test("markdown component wires the safe plugin chain and no raw HTML/rehypeKatex
     "utf8",
   );
   const stripComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "");
-  assert.match(stripComments(source), /SAFE_MARKDOWN_REHYPE_PLUGINS/);
+  assert.match(stripComments(source), /getSafeMarkdownRehypePlugins/);
+  assert.match(stripComments(source), /enableLatexRendering \?\? true/);
+  assert.match(stripComments(source), /math-inline/);
+  assert.match(stripComments(source), /math-display/);
   assert.doesNotMatch(stripComments(source), /rehypeRaw|rehype-raw/);
   assert.doesNotMatch(stripComments(source), /trust\s*:\s*true/);
   assert.match(stripComments(securitySource), /defaultRehypePlugins\.sanitize/);
   assert.match(stripComments(securitySource), /defaultRehypePlugins\.harden/);
   assert.match(stripComments(securitySource), /trust\s*:\s*false/);
   assert.doesNotMatch(stripComments(securitySource), /rehypeRaw|rehype-raw/);
+});
+
+test("latex rendering toggle removes only KaTeX while keeping sanitize and harden", () => {
+  const enabled = getSafeMarkdownRehypePlugins(true);
+  const disabled = getSafeMarkdownRehypePlugins(false);
+  const hasKatex = (plugins: readonly unknown[]) =>
+    plugins.some((plugin) => Array.isArray(plugin) && plugin[0] === (rehypeKatex as unknown));
+  const hasPlugin = (plugins: readonly unknown[], target: unknown) =>
+    plugins.some((plugin) => plugin === target);
+
+  assert.equal(enabled, SAFE_MARKDOWN_REHYPE_PLUGINS);
+  assert.equal(hasKatex(enabled), true);
+  assert.equal(hasKatex(disabled), false);
+  for (const plugins of [enabled, disabled]) {
+    assert.equal(hasPlugin(plugins, defaultRehypePlugins.sanitize), true);
+    assert.equal(hasPlugin(plugins, defaultRehypePlugins.harden), true);
+    assert.equal(hasPlugin(plugins, rehypeKatex), false);
+  }
 });

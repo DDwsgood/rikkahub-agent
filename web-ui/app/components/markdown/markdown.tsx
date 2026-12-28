@@ -9,7 +9,7 @@ import { getCodePreviewLanguage } from "~/components/workbench/code-preview-lang
 import { useOptionalWorkbench } from "~/components/workbench/workbench-context";
 import { useSettingsStore } from "~/stores";
 import { CodeBlock } from "./code-block";
-import { SAFE_MARKDOWN_REHYPE_PLUGINS } from "./markdown-security";
+import { getSafeMarkdownRehypePlugins } from "./markdown-security";
 import { IntelligentUiPart } from "~/components/message/parts/intelligent-ui-part";
 import "katex/dist/katex.min.css";
 // mhchem 扩展: 支持 \ce{} 等化学公式语法
@@ -21,6 +21,7 @@ import "streamdown/styles.css";
 const INLINE_LATEX_REGEX = /\\\((.+?)\\\)/g;
 const BLOCK_LATEX_REGEX = /\\\[(.+?)\\\]/gs;
 const CODE_BLOCK_REGEX = /```[\s\S]*?```|`[^`\n]*`/g;
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
 
 // Preprocess markdown content
 function preProcess(content: string): string {
@@ -87,6 +88,14 @@ export default function Markdown({
   const { t } = useTranslation("markdown");
   const workbench = useOptionalWorkbench();
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
+  // Same as the app: keep parsing math syntax when LaTeX rendering is off, but render the
+  // source as code/text instead of passing it to KaTeX. Older servers may omit the field, so
+  // default to true.
+  const enableLatex = displaySetting?.enableLatexRendering ?? true;
+  const rehypePlugins = React.useMemo(
+    () => getSafeMarkdownRehypePlugins(enableLatex),
+    [enableLatex],
+  );
   const processedContent = React.useMemo(() => preProcess(content), [content]);
   const handlePreviewCode = React.useCallback(
     (language: string, code: string) => {
@@ -112,8 +121,8 @@ export default function Markdown({
   return (
     <div className={cn("markdown", className)}>
       <Streamdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={SAFE_MARKDOWN_REHYPE_PLUGINS}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
         plugins={{ cjk: cjk }}
         animated={{ animation: "fadeIn", sep: 'word', duration: 150 }}
         isAnimating={isAnimating}
@@ -121,7 +130,19 @@ export default function Markdown({
         components={{
           pre: ({ children }) => <>{children}</>,
           code: ({ className, children, ...props }) => {
-            const match = /language-([A-Za-z0-9_-]+)/.exec(className || "");
+            // remark-math still emits math nodes when KaTeX is disabled: show inline formulas
+            // as inline code and display formulas as a latex code block.
+            if (className?.includes("math-inline")) {
+              return (
+                <code className="inline-code" {...props}>
+                  {children}
+                </code>
+              );
+            }
+            const isMathDisplay = className?.includes("math-display") ?? false;
+            const match = isMathDisplay
+              ? ["", "latex"]
+              : /language-([A-Za-z0-9_-]+)/.exec(className || "");
             const code = String(children).replace(/\n$/, "");
             const isBlock = code.includes("\n");
 

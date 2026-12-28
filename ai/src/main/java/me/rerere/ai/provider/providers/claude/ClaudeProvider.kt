@@ -360,33 +360,35 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
         logRequestBody(TAG, "generateText") { json.encodeToString(redactSecrets(requestBody)) }
 
-        if (!response.isSuccessful) {
-            val body = runCatching { response.body.string() }.getOrNull()
-            throw buildStreamFailureException(
-                transportFailure = null,
-                statusCode = response.code,
-                responseBody = body,
-                retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
+        return client.newCall(request).await().use { response ->
+            if (!response.isSuccessful) {
+                val body = runCatching { response.body.string() }.getOrNull()
+                throw buildStreamFailureException(
+                    transportFailure = null,
+                    statusCode = response.code,
+                    responseBody = body,
+                    retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
+                )
+            }
+
+            val bodyStr = response.body.string()
+            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+            // 从 JsonObject 中提取必要的信息
+            val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
+            val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+            val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
+            val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+            val usage = parseTokenUsage(bodyJson)
+
+            TextGenerationResult(
+                id = id,
+                model = model,
+                message = parseMessage(content),
+                finishReason = stopReason,
+                usage = usage
             )
         }
-
-        val bodyStr = response.body.string()
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-        // 从 JsonObject 中提取必要的信息
-        val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
-        val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
-        val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
-        val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-        val usage = parseTokenUsage(bodyJson)
-
-        return TextGenerationResult(
-            id = id,
-            model = model,
-            message = parseMessage(content),
-            finishReason = stopReason,
-            usage = usage
-        )
     }
 
     override suspend fun streamText(

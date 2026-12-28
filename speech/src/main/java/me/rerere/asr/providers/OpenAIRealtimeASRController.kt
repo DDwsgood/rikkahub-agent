@@ -210,7 +210,9 @@ class OpenAIRealtimeASRController(
                 finishRealtimeStop(
                     transport = object : RealtimeStopTransport {
                         override fun send(text: String): Boolean = socket.send(text)
-                        override fun close(code: Int, reason: String) = socket.close(code, reason)
+                        override fun close(code: Int, reason: String) {
+                            socket.close(code, reason)
+                        }
                     },
                     pending = pending,
                     recorder = recorder,

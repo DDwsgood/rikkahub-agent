@@ -120,38 +120,40 @@ class ChatCompletionsAPI(
 
         logRequestBody(TAG, "generateText") { json.encodeToString(redactSecrets(requestBody)) }
 
-        if (!response.isSuccessful) {
-            val body = runCatching { response.body.string() }.getOrNull()
-            throw buildStreamFailureException(
-                transportFailure = null,
-                statusCode = response.code,
-                responseBody = body,
-                retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
+        client.newCall(request).await().use { response ->
+            if (!response.isSuccessful) {
+                val body = runCatching { response.body.string() }.getOrNull()
+                throw buildStreamFailureException(
+                    transportFailure = null,
+                    statusCode = response.code,
+                    responseBody = body,
+                    retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
+                )
+            }
+
+            val bodyStr = response.body.string()
+            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+            // 从 JsonObject 中提取必要的信息
+            val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
+            val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+            val choice = bodyJson["choices"]?.jsonArray?.get(0)?.jsonObject ?: error("choices is null")
+
+            val message = choice["message"]?.jsonObject ?: throw Exception("message is null")
+            val finishReason = choice["finish_reason"]
+                ?.jsonPrimitive
+                ?.content
+                ?: "unknown"
+            val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
+
+            TextGenerationResult(
+                id = id,
+                model = model,
+                message = parseMessage(message),
+                finishReason = finishReason,
+                usage = usage
             )
         }
-
-        val bodyStr = response.body.string()
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-        // 从 JsonObject 中提取必要的信息
-        val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
-        val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
-        val choice = bodyJson["choices"]?.jsonArray?.get(0)?.jsonObject ?: error("choices is null")
-
-        val message = choice["message"]?.jsonObject ?: throw Exception("message is null")
-        val finishReason = choice["finish_reason"]
-            ?.jsonPrimitive
-            ?.content
-            ?: "unknown"
-        val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
-
-        TextGenerationResult(
-            id = id,
-            model = model,
-            message = parseMessage(message),
-            finishReason = finishReason,
-            usage = usage
-        )
     }
 
     override suspend fun streamText(

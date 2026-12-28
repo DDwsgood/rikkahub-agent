@@ -233,11 +233,11 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful) {
-                val body = runCatching { response.body.string() }.getOrNull()
+                val bodyResult = runCatching { response.body.string() }
                 throw buildStreamFailureException(
-                    transportFailure = null,
+                    transportFailure = bodyResult.exceptionOrNull(),
                     statusCode = response.code,
-                    responseBody = body,
+                    responseBody = bodyResult.getOrNull(),
                     retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
                 )
             }
@@ -1100,11 +1100,11 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
             val response = client.newCall(request).await()
             if (!response.isSuccessful) {
-                val body = runCatching { response.body.string() }.getOrNull()
+                val bodyResult = runCatching { response.body.string() }
                 throw buildStreamFailureException(
-                    transportFailure = null,
+                    transportFailure = bodyResult.exceptionOrNull(),
                     statusCode = response.code,
-                    responseBody = body,
+                    responseBody = bodyResult.getOrNull(),
                     retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
                 )
             }

@@ -82,6 +82,25 @@ class OpenRouterAdmissionErrorTest {
     }
 
     @Test
+    fun `non json error body is truncated to a bounded length`() {
+        val longBody = "<html>" + "x".repeat(2_000) + "</html>"
+        val failure = buildStreamFailureException(
+            transportFailure = null,
+            statusCode = 502,
+            responseBody = longBody,
+        )
+
+        assertTrue(failure is HttpException)
+        failure as HttpException
+        assertEquals(502, failure.statusCode)
+        assertEquals(
+            "Response stream failed (HTTP 502): " + longBody.take(500),
+            failure.message,
+        )
+        assertTrue(!failure.message.orEmpty().contains("</html>"))
+    }
+
+    @Test
     fun `buildStreamFailureException carries explicit limit source for non json bodies`() {
         val failure = buildStreamFailureException(
             transportFailure = null,

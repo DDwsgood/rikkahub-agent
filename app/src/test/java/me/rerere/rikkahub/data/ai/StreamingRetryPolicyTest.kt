@@ -574,6 +574,20 @@ class StreamingRetryPolicyTest {
             (1..4).map { admissionRetryDelayMs(noRetryAfter, it) },
         )
         assertEquals(null, admissionRetryDelayMs(HttpException("plain", statusCode = 429), 1))
+        assertEquals(
+            ADMISSION_RETRY_TOTAL_BUDGET_MS,
+            3 * MAX_ADMISSION_RETRY_AFTER_MS + MIN_ADMISSION_ATTEMPT_BUDGET_MS,
+        )
+        assertEquals(ADMISSION_RETRY_TOTAL_BUDGET_MS, effectiveRetryWindowMs(60_000L, admissionTimeout = true))
+        assertEquals(60_000L, effectiveRetryWindowMs(60_000L, admissionTimeout = false))
+
+        // An outer no-status or wrapped HttpException must not hide an inner admission 429.
+        val outerNoStatus = HttpException("outer", statusCode = null, cause = admission)
+        assertTrue(isOpenRouterAdmissionTimeout(outerNoStatus))
+        assertEquals(12_000L, admissionRetryDelayMs(outerNoStatus, 1))
+        val outerServerError = HttpException("outer 503", statusCode = 503, cause = admission)
+        assertTrue(isOpenRouterAdmissionTimeout(outerServerError))
+        assertTrue(admissionRetryDelayMs(outerServerError, 1) == 12_000L)
     }
 
     @Test
@@ -586,6 +600,7 @@ class StreamingRetryPolicyTest {
         )
         var nowMs = 0L
         var attempts = 0
+        val budgets = mutableListOf<RetryWindowBudget>()
         val scheduledDelays = mutableListOf<Long>()
         val sleeps = mutableListOf<Long>()
         val thrown = runCatching {
@@ -602,8 +617,9 @@ class StreamingRetryPolicyTest {
                     sleeps += it
                     nowMs += it
                 },
-                attemptExecution = { _, _ ->
+                attemptExecution = { _, budget ->
                     attempts++
+                    budgets += budget
                     throw failure
                 },
                 currentAttemptMessages = { baseline },
@@ -616,10 +632,17 @@ class StreamingRetryPolicyTest {
         assertEquals(4, attempts)
         assertEquals(listOf(5_000L, 15_000L, 30_000L), scheduledDelays)
         assertEquals(scheduledDelays, sleeps)
+        assertTrue(budgets.first() is RetryWindowBudget.Initial)
+        val retryBudgets = budgets.drop(1).map { it as RetryWindowBudget.Bounded }
+        // The default 60s window would leave only 10s for the final attempt; admission uses its
+        // independent bounded budget and keeps a real request window.
+        assertEquals(listOf(205_000L, 190_000L, 160_000L), retryBudgets.map { it.remainingMs })
+        assertTrue(retryBudgets.all { it.remainingMs >= MIN_ADMISSION_ATTEMPT_BUDGET_MS })
+        assertTrue(sleeps.sum() <= ADMISSION_RETRY_TOTAL_BUDGET_MS)
     }
 
     @Test
-    fun `interactive admission retry honors capped retry after and can succeed`() = runBlocking {
+    fun `interactive admission retry honors capped retry after on the default window`() = runBlocking {
         val baseline = listOf(UIMessage.user("go"))
         val failure = HttpException(
             "busy",
@@ -629,6 +652,7 @@ class StreamingRetryPolicyTest {
         )
         var nowMs = 0L
         var attempts = 0
+        val budgets = mutableListOf<RetryWindowBudget>()
         val scheduledDelays = mutableListOf<Long>()
         val result = runTaskRetryableModelStep(
             initialMessages = baseline,
@@ -642,20 +666,69 @@ class StreamingRetryPolicyTest {
             sleepMs = {
                 nowMs += it
             },
-            attemptExecution = { _, _ ->
+            attemptExecution = { _, budget ->
                 attempts++
+                budgets += budget
                 if (attempts == 1) throw failure
                 assertEquals(60_000L, nowMs)
                 baseline
             },
             currentAttemptMessages = { baseline },
             maxRetries = 12,
-            retryWindowMs = 120_000L,
+            // Default TASK_GENERATION_RETRY_WINDOW_MS (60s) is intentionally used here.
         )
 
         assertEquals(baseline, result)
         assertEquals(2, attempts)
         assertEquals(listOf(60_000L), scheduledDelays)
+        assertEquals(
+            RetryWindowBudget.Bounded(ADMISSION_RETRY_TOTAL_BUDGET_MS - 60_000L),
+            budgets.last(),
+        )
+    }
+
+    @Test
+    fun `task admission retry honors exact 60s retry after on the default window`() = runBlocking {
+        val baseline = listOf(UIMessage.user("go"))
+        val failure = HttpException(
+            "busy",
+            statusCode = 429,
+            retryAfterMs = 60_000L,
+            limitSource = "openrouter_admission_control",
+        )
+        var nowMs = 0L
+        var attempts = 0
+        val budgets = mutableListOf<RetryWindowBudget>()
+        val scheduledDelays = mutableListOf<Long>()
+        val result = runTaskRetryableModelStep(
+            initialMessages = baseline,
+            isTaskSession = true,
+            drainSteer = { emptyList() },
+            onSteerInjected = {},
+            onRollback = { _, _ -> },
+            onRetryScheduled = { _, delayMs, _ -> scheduledDelays += delayMs },
+            onRecovered = {},
+            monotonicClockMs = { nowMs },
+            sleepMs = {
+                nowMs += it
+            },
+            attemptExecution = { _, budget ->
+                attempts++
+                budgets += budget
+                if (attempts == 1) throw failure
+                assertEquals(60_000L, nowMs)
+                baseline
+            },
+            currentAttemptMessages = { baseline },
+            maxRetries = 12,
+            retryWindowMs = 60_000L,
+        )
+
+        assertEquals(baseline, result)
+        assertEquals(2, attempts)
+        assertEquals(listOf(60_000L), scheduledDelays)
+        assertTrue(budgets.last() is RetryWindowBudget.Bounded)
+        assertTrue((budgets.last() as RetryWindowBudget.Bounded).remainingMs >= MIN_ADMISSION_ATTEMPT_BUDGET_MS)
     }
 
     @Test

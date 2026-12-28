@@ -362,11 +362,11 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
         return client.newCall(request).await().use { response ->
             if (!response.isSuccessful) {
-                val body = runCatching { response.body.string() }.getOrNull()
+                val bodyResult = runCatching { response.body.string() }
                 throw buildStreamFailureException(
-                    transportFailure = null,
+                    transportFailure = bodyResult.exceptionOrNull(),
                     statusCode = response.code,
-                    responseBody = body,
+                    responseBody = bodyResult.getOrNull(),
                     retryAfterMs = runCatching { parseRetryAfterMs(response.header("Retry-After")) }.getOrNull(),
                 )
             }

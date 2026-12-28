@@ -12,6 +12,8 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 
+private const val MAX_RAW_ERROR_LENGTH = 500
+
 class HttpException(
     message: String,
     val statusCode: Int? = null,
@@ -172,7 +174,9 @@ fun buildStreamFailureException(
         append("Response stream failed")
         if (httpStatus != null) append(" (HTTP $httpStatus)")
         val detail = responseBody?.trim()?.takeIf { it.isNotEmpty() }
+            ?.take(MAX_RAW_ERROR_LENGTH)
             ?: transportFailure?.message?.trim()?.takeIf { it.isNotEmpty() }
+                ?.take(MAX_RAW_ERROR_LENGTH)
         if (detail != null) {
             append(": ")
             append(detail)

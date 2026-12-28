@@ -142,10 +142,14 @@ private fun isCancellationFailure(failure: Throwable): Boolean =
                 }
         }
 
+internal fun Throwable.causeChain(): Sequence<Throwable> =
+    generateSequence(this) { it.cause }.take(8)
+
+private fun Throwable.httpExceptionsInChain(): List<HttpException> =
+    causeChain().filterIsInstance<HttpException>().toList()
+
 internal fun retryAfterMsFromFailure(failure: Throwable): Long? =
-    generateSequence(failure) { it.cause }
-        .take(8)
-        .filterIsInstance<HttpException>()
+    failure.httpExceptionsInChain()
         .mapNotNull { it.retryAfterMs }
         .firstOrNull()
 
@@ -154,33 +158,49 @@ internal val ADMISSION_RETRY_DELAYS_MS = listOf(5_000L, 15_000L, 30_000L)
 internal const val MAX_ADMISSION_RETRY_AFTER_MS = 60_000L
 internal const val OPENROUTER_ADMISSION_MAX_RETRIES = 3
 
-private fun failureHttpException(failure: Throwable): HttpException? =
-    generateSequence(failure) { it.cause }
-        .take(8)
-        .filterIsInstance<HttpException>()
-        .firstOrNull()
+/**
+ * Minimum request budget reserved for an admission retry after its wait. Without it the default
+ * 60s network window left the final attempt only ~10s (or 1s after Retry-After: 59).
+ */
+internal const val MIN_ADMISSION_ATTEMPT_BUDGET_MS = 30_000L
+
+/**
+ * Independent bounded budget for OpenRouter admission retries: three waits of up to 60s plus a
+ * final attempt budget of at least 30s (3 * 60s + 30s = 210s). This keeps admission retries
+ * compatible with the default 60s window for other failures without ever hanging indefinitely.
+ */
+internal const val ADMISSION_RETRY_TOTAL_BUDGET_MS = 210_000L
+
+internal fun effectiveRetryWindowMs(retryWindowMs: Long, admissionTimeout: Boolean): Long =
+    if (admissionTimeout) maxOf(retryWindowMs, ADMISSION_RETRY_TOTAL_BUDGET_MS) else retryWindowMs
+
+private fun admissionHttpException(failure: Throwable): HttpException? =
+    failure.httpExceptionsInChain().firstOrNull {
+        it.statusCode == 429 && it.limitSource == OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE
+    }
 
 /** OpenRouter could not verify balance before forwarding the request; retry is safe. */
 internal fun isOpenRouterAdmissionTimeout(failure: Throwable): Boolean =
-    failureHttpException(failure)?.let {
-        it.statusCode == 429 && it.limitSource == OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE
-    } == true
+    admissionHttpException(failure) != null
 
-/** Other 429 limit sources (rate limit, quota, etc.) are deterministic and fail fast. */
+/**
+ * Other explicit 429 limit sources (rate limit, quota, etc.) are deterministic and fail fast.
+ * Plain 429s without a limit source keep the fork's legacy retry behavior for other providers.
+ */
 private fun isNonAdmissionLimitSourceRateLimit(failure: Throwable): Boolean =
-    failureHttpException(failure)?.let {
+    failure.httpExceptionsInChain().any {
         it.statusCode == 429 &&
             it.limitSource != null &&
             it.limitSource != OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE
-    } == true
+    }
 
 /**
  * Delay before admission retry [retryNumber] (1-based): honor Retry-After (capped at 60s), else
  * 5s / 15s / 30s. Returns null for non-admission failures.
  */
 internal fun admissionRetryDelayMs(failure: Throwable, retryNumber: Int): Long? {
-    if (!isOpenRouterAdmissionTimeout(failure)) return null
-    val retryAfter = failureHttpException(failure)?.retryAfterMs
+    val admission = admissionHttpException(failure) ?: return null
+    val retryAfter = admission.retryAfterMs
         ?.takeIf { it >= 0L }
         ?.coerceAtMost(MAX_ADMISSION_RETRY_AFTER_MS)
     return retryAfter ?: ADMISSION_RETRY_DELAYS_MS[
@@ -548,6 +568,7 @@ internal suspend fun runTaskRetryableModelStep(
     val stepBaselineIds = stepBaselineMessages.mapTo(HashSet()) { it.id }
     var taskRetryAttempt = 0
     var firstFailureMonotonicMs: Long? = null
+    var activeRetryWindowMs = retryWindowMs
     var lastFailure: Throwable? = null
 
     while (true) {
@@ -558,7 +579,11 @@ internal suspend fun runTaskRetryableModelStep(
             steered.forEach { stepBaselineIds.add(it.id) }
             onSteerInjected(stepBaselineMessages)
         }
-        val budget = resolveRetryWindowBudget(firstFailureMonotonicMs, monotonicClockMs(), retryWindowMs)
+        val budget = resolveRetryWindowBudget(
+            firstFailureMonotonicMs,
+            monotonicClockMs(),
+            activeRetryWindowMs,
+        )
         val produced = try {
             // Budget the entire attempt, including preparation. A deadline is a request
             // failure, not a cancellation of the parent generation or approval turn.
@@ -599,10 +624,13 @@ internal suspend fun runTaskRetryableModelStep(
             // onSteerInjected also clears stale authorization evidence.
             onRollback(stepBaselineMessages, rollbackIds)
             taskRetryAttempt++
-            val deadlineMs = anchor + retryWindowMs
-            fun remainingBudgetMs(): Long = deadlineMs - monotonicClockMs()
 
             val admissionTimeout = isOpenRouterAdmissionTimeout(failure)
+            val effectiveWindowMs = effectiveRetryWindowMs(retryWindowMs, admissionTimeout)
+            val reservedAttemptBudgetMs = if (admissionTimeout) MIN_ADMISSION_ATTEMPT_BUDGET_MS else 0L
+            val deadlineMs = anchor + effectiveWindowMs
+            fun remainingBudgetMs(): Long = deadlineMs - monotonicClockMs()
+
             val serverRetryAfterMs = retryAfterMsFromFailure(failure)?.let { retryAfter ->
                 if (admissionTimeout) {
                     retryAfter.coerceAtMost(MAX_ADMISSION_RETRY_AFTER_MS)
@@ -610,16 +638,23 @@ internal suspend fun runTaskRetryableModelStep(
                     retryAfter
                 }
             }
+            fun delayLeavesAttemptBudget(delayMs: Long, remainingWindowMs: Long): Boolean =
+                if (admissionTimeout) {
+                    delayMs <= remainingWindowMs - reservedAttemptBudgetMs
+                } else {
+                    delayMs < remainingWindowMs
+                }
             val initialNowMs = monotonicClockMs()
             val initialRemainingWindowMs = deadlineMs - initialNowMs
             if (initialRemainingWindowMs <= 0L) throw failure
             val initialRetryAfterRemainingMs = serverRetryAfterMs?.let {
                 remainingRetryAfterMs(it, failureObservedAtMs, initialNowMs)
             }
-            // Cannot honor the server's Retry-After delay inside the bounded retry window;
-            // surface the original failure instead of violating it or sleeping past the budget.
+            // Cannot honor the server's Retry-After delay inside the bounded retry budget while
+            // leaving the attempt a real response budget; surface the original failure instead
+            // of violating Retry-After or starting a doomed tiny attempt.
             if (initialRetryAfterRemainingMs != null &&
-                initialRetryAfterRemainingMs >= initialRemainingWindowMs
+                !delayLeavesAttemptBudget(initialRetryAfterRemainingMs, initialRemainingWindowMs)
             ) {
                 throw failure
             }
@@ -634,36 +669,34 @@ internal suspend fun runTaskRetryableModelStep(
             val retryAfterRemainingMs = serverRetryAfterMs?.let {
                 remainingRetryAfterMs(it, failureObservedAtMs, nowMs)
             }
-            if (retryAfterRemainingMs != null && retryAfterRemainingMs >= remainingWindowMs) throw failure
-            val baseRetryDelayMs = computeTaskRetryDelayMs(
-                anchor,
-                nowMs,
-                taskRetryAttempt,
-                maxRetries = maxRetries,
-                windowMs = retryWindowMs,
-            ) ?: throw failure
-            val admissionFallbackMs = if (admissionTimeout) {
-                ADMISSION_RETRY_DELAYS_MS[
+            if (retryAfterRemainingMs != null &&
+                !delayLeavesAttemptBudget(retryAfterRemainingMs, remainingWindowMs)
+            ) {
+                throw failure
+            }
+            val retryDelayMs = if (admissionTimeout) {
+                retryAfterRemainingMs ?: ADMISSION_RETRY_DELAYS_MS[
                     (taskRetryAttempt - 1).coerceIn(0, ADMISSION_RETRY_DELAYS_MS.lastIndex)
                 ]
             } else {
-                0L
+                val baseRetryDelayMs = computeTaskRetryDelayMs(
+                    anchor,
+                    nowMs,
+                    taskRetryAttempt,
+                    maxRetries = maxRetries,
+                    windowMs = retryWindowMs,
+                ) ?: throw failure
+                maxOf(baseRetryDelayMs, retryAfterRemainingMs ?: 0L)
             }
-            val retryDelayMs = when {
-                retryAfterRemainingMs != null ->
-                    if (admissionTimeout) retryAfterRemainingMs
-                    else maxOf(baseRetryDelayMs, retryAfterRemainingMs)
-                admissionTimeout -> maxOf(baseRetryDelayMs, admissionFallbackMs)
-                else -> baseRetryDelayMs
-            }
-            // The sleep must leave time for the next attempt inside the window. If it cannot,
+            // The sleep must leave time for the next attempt inside the budget. If it cannot,
             // propagate the original failure rather than sleeping past the budget and later
             // replacing it with a generic "retry window exhausted" error.
-            if (retryDelayMs >= remainingWindowMs) throw failure
+            if (!delayLeavesAttemptBudget(retryDelayMs, remainingWindowMs)) throw failure
             onRetryScheduled(taskRetryAttempt, retryDelayMs, failure)
             if (retryDelayMs > 0L) sleepMs(retryDelayMs)
             currentCoroutineContext().ensureActive()
             if (remainingBudgetMs() <= 0L) throw failure
+            activeRetryWindowMs = effectiveWindowMs
             continue
         }
         currentCoroutineContext().ensureActive()
@@ -819,15 +852,10 @@ private fun isRetryableProviderTransportMessage(message: String): Boolean {
 // A 4xx other than the RETRYABLE_4XX_STATUS_CODES exceptions is deterministic: the same
 // request will fail the same way on every retry. 5xx and failures with no known status code
 // (most providers don't attach one) keep the existing retry behaviour.
-private fun isNonRetryableClientError(failure: Throwable): Boolean {
-    val statusCode = generateSequence(failure) { it.cause }
-        .take(8)
-        .filterIsInstance<HttpException>()
-        .firstOrNull()
-        ?.statusCode
-        ?: return false
-    return statusCode in 400..499 && statusCode !in RETRYABLE_4XX_STATUS_CODES
-}
+private fun isNonRetryableClientError(failure: Throwable): Boolean =
+    failure.httpExceptionsInChain()
+        .mapNotNull { it.statusCode }
+        .any { it in 400..499 && it !in RETRYABLE_4XX_STATUS_CODES }
 
 // 429 is normally in RETRYABLE_4XX_STATUS_CODES because it usually signals ordinary rate
 // limiting, which is worth retrying. But a 429 that also carries a RESOURCE_EXHAUSTED marker
@@ -839,22 +867,16 @@ private val QUOTA_EXHAUSTED_MARKERS = listOf(
 )
 
 private fun isQuotaExhaustedFailure(failure: Throwable): Boolean {
-    val statusCode = generateSequence(failure) { it.cause }
-        .take(8)
-        .filterIsInstance<HttpException>()
-        .firstOrNull()
-        ?.statusCode
-    if (statusCode != 429) {
+    val chain = failure.causeChain().toList()
+    if (chain.filterIsInstance<HttpException>().none { it.statusCode == 429 }) {
         return false
     }
-    return generateSequence(failure) { it.cause }
-        .take(8)
-        .any { cause ->
-            val text = (cause.message.orEmpty() + " " + cause.toString())
-                .lowercase()
-                .replace('_', ' ')
-            QUOTA_EXHAUSTED_MARKERS.any { marker -> marker in text }
-        }
+    return chain.any { cause ->
+        val text = (cause.message.orEmpty() + " " + cause.toString())
+            .lowercase()
+            .replace('_', ' ')
+        QUOTA_EXHAUSTED_MARKERS.any { marker -> marker in text }
+    }
 }
 
 private fun isContextLimitFailure(failure: Throwable): Boolean =

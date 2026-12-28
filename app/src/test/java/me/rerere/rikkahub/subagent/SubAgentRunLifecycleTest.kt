@@ -5,13 +5,16 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
@@ -225,6 +228,62 @@ class SubAgentRunLifecycleTest {
             } finally {
                 stopGate.complete(Unit)
                 run.cancelAndJoin()
+                HeadlessConversations.unmark(conv)
+            }
+        }
+
+    @Test
+    fun `hung stop and non-cooperative generation detach after bounded waits and keep headless until exit`() =
+        runTest(timeout = 10.seconds) {
+            val conv = Uuid.random()
+            val result = CompletableDeferred<SendMessageResult>()
+            val blocker = CompletableDeferred<Unit>()
+            val generation = Job()
+            CoroutineScope(generation).launch(start = CoroutineStart.UNDISPATCHED) {
+                withContext(NonCancellable) { blocker.await() }
+            }
+            val terminals = mutableListOf<SubAgentTerminal>()
+            val run = async(start = CoroutineStart.UNDISPATCHED) {
+                executeSubAgentTurn(
+                    conversationId = conv,
+                    timeoutSeconds = 1,
+                    startTurn = { SendMessageTurn(result, generation) },
+                    // Non-cooperative stop call: must not hang cleanup forever.
+                    stopGeneration = { CompletableDeferred<Unit>().await() },
+                    harvestFinalText = { error("timeout must not harvest") },
+                    reportTerminal = { terminals.add(it) },
+                    markHeadless = { HeadlessConversations.mark(it) },
+                    unmarkHeadless = { HeadlessConversations.unmark(it) },
+                    stopTimeoutMs = 100L,
+                    joinTimeoutMs = 100L,
+                )
+            }
+            try {
+                testScheduler.runCurrent()
+                testScheduler.advanceTimeBy(1_000L)
+                testScheduler.runCurrent()
+                // Stop timeout (100ms) + join timeout (100ms) must both run on virtual time.
+                testScheduler.advanceUntilIdle()
+                withTimeout(1_000L) { run.await() }
+                assertTrue("generation job must have been cancelled", generation.isCancelled)
+                assertFalse("non-cooperative generation must not block cleanup forever", generation.isCompleted)
+                assertEquals(
+                    SubAgentTerminal(status = SubAgentStatus.TIMED_OUT, error = "exceeded 1-second cap"),
+                    terminals.single(),
+                )
+                assertTrue(
+                    "headless must stay active while detached generation can still issue tools",
+                    HeadlessConversations.isHeadless(conv),
+                )
+                blocker.complete(Unit)
+                generation.join()
+                assertTrue(generation.isCompleted)
+                testScheduler.runCurrent()
+                assertFalse("headless must be released once the detached generation exits", HeadlessConversations.isHeadless(conv))
+            } finally {
+                blocker.complete(Unit)
+                run.cancelAndJoin()
+                generation.cancel()
                 HeadlessConversations.unmark(conv)
             }
         }

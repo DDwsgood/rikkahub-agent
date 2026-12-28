@@ -14,6 +14,10 @@ import me.rerere.rikkahub.service.SendMessageTurn
 internal const val SUB_AGENT_EMPTY_RESULT_ERROR =
     "empty result: sub-agent produced no final assistant text"
 
+/** Bounded cleanup waits so a non-cooperative generation can never hang timeout/cancel cleanup. */
+internal const val SUB_AGENT_STOP_TIMEOUT_MS = 2_000L
+internal const val SUB_AGENT_JOIN_TIMEOUT_MS = 2_000L
+
 /** The single terminal outcome written to both [SubAgentRun] and the agent_runs ledger. */
 internal data class SubAgentTerminal(
     val status: SubAgentStatus,
@@ -92,19 +96,63 @@ internal fun subAgentLedgerStatus(status: SubAgentStatus): AgentRunStatus = when
 }
 
 /**
- * Stops the owned generation and waits until the ChatService job has fully exited. Runs
- * under [NonCancellable] so timeout cleanup or cancellation of the sub-agent coroutine can
- * never leave the generation running (and issuing tools) after the headless mark is released.
+ * Stops the owned generation and waits (bounded) until the ChatService job exits. Runs under
+ * [NonCancellable] so timeout cleanup or cancellation of the sub-agent coroutine cannot be
+ * aborted half-way, but both the best-effort stop call and the job join are bounded: a
+ * non-cooperative network/native/tool job must never hang cleanup forever. When the job is
+ * still alive after the join budget it is detached; callers keep the headless mark until the
+ * job actually completes instead of releasing it while it could still issue tools.
+ *
+ * @return true when the owned generation job is complete (or there was none), false when it
+ * was detached after the bounded join timed out.
  */
 internal suspend fun stopSubAgentGeneration(
     turnJob: Job?,
     stopGeneration: suspend () -> Unit,
-) {
-    withContext(NonCancellable) {
-        runCatching { stopGeneration() }
-        turnJob?.cancel(CancellationException("Sub-agent generation stopped"))
-        turnJob?.let { job -> runCatching { job.join() } }
+    stopTimeoutMs: Long = SUB_AGENT_STOP_TIMEOUT_MS,
+    joinTimeoutMs: Long = SUB_AGENT_JOIN_TIMEOUT_MS,
+): Boolean = withContext(NonCancellable) {
+    try {
+        if (stopTimeoutMs > 0L) {
+            withTimeoutOrNull(stopTimeoutMs) { stopGeneration() }
+        } else {
+            stopGeneration()
+        }
+    } catch (_: Throwable) {
+        // A stop failure/timeout must not skip cancelling and bounded-joining the owned job.
     }
+    turnJob?.cancel(CancellationException("Sub-agent generation stopped"))
+    if (turnJob == null) {
+        true
+    } else {
+        val joined = if (joinTimeoutMs > 0L) {
+            withTimeoutOrNull(joinTimeoutMs) { turnJob.join() } != null
+        } else {
+            turnJob.join()
+            true
+        }
+        joined && turnJob.isCompleted
+    }
+}
+
+private suspend fun joinTurnJobBounded(
+    job: Job?,
+    timeoutMs: Long,
+    cancelOnTimeout: Boolean,
+): Boolean {
+    if (job == null || job.isCompleted) return true
+    val joined = withContext(NonCancellable) {
+        if (timeoutMs > 0L) {
+            withTimeoutOrNull(timeoutMs) { job.join() } != null
+        } else {
+            job.join()
+            true
+        }
+    }
+    if (!joined && cancelOnTimeout) {
+        job.cancel(CancellationException("Sub-agent turn detached after join timeout"))
+    }
+    return joined && job.isCompleted
 }
 
 /**
@@ -117,6 +165,8 @@ internal suspend fun awaitSubAgentTurn(
     turn: SendMessageTurn,
     timeoutMs: Long,
     stopGeneration: suspend () -> Unit,
+    stopTimeoutMs: Long = SUB_AGENT_STOP_TIMEOUT_MS,
+    joinTimeoutMs: Long = SUB_AGENT_JOIN_TIMEOUT_MS,
 ): SubAgentTurnWaitOutcome {
     val result = if (turn.result.isCompleted) {
         turn.result.await()
@@ -124,15 +174,15 @@ internal suspend fun awaitSubAgentTurn(
         withTimeoutOrNull(timeoutMs) { turn.result.await() }
     }
     if (result != null) {
-        withContext(NonCancellable) { turn.job?.join() }
+        joinTurnJobBounded(turn.job, joinTimeoutMs, cancelOnTimeout = true)
         return SubAgentTurnWaitOutcome.Completed(result)
     }
     if (turn.result.isCompleted) {
         val late = turn.result.await()
-        withContext(NonCancellable) { turn.job?.join() }
+        joinTurnJobBounded(turn.job, joinTimeoutMs, cancelOnTimeout = true)
         return SubAgentTurnWaitOutcome.Completed(late)
     }
-    stopSubAgentGeneration(turn.job, stopGeneration)
+    stopSubAgentGeneration(turn.job, stopGeneration, stopTimeoutMs, joinTimeoutMs)
     return SubAgentTurnWaitOutcome.TimedOut
 }
 
@@ -152,10 +202,13 @@ internal suspend fun executeSubAgentTurn(
     reportTerminal: suspend (SubAgentTerminal) -> Unit,
     markHeadless: (Uuid) -> Unit = { HeadlessConversations.mark(it) },
     unmarkHeadless: (Uuid) -> Unit = { HeadlessConversations.unmark(it) },
+    stopTimeoutMs: Long = SUB_AGENT_STOP_TIMEOUT_MS,
+    joinTimeoutMs: Long = SUB_AGENT_JOIN_TIMEOUT_MS,
 ) {
     markHeadless(conversationId)
+    var started: SendMessageTurn? = null
     try {
-        val started = try {
+        val startedTurn = try {
             startTurn()
         } catch (ce: CancellationException) {
             withContext(NonCancellable) { reportTerminal(subAgentTerminalForException(ce)) }
@@ -164,14 +217,17 @@ internal suspend fun executeSubAgentTurn(
             withContext(NonCancellable) { reportTerminal(subAgentTerminalForException(t)) }
             return
         }
+        started = startedTurn
 
         var terminal: SubAgentTerminal? = null
         var cancellation: CancellationException? = null
         try {
             when (val outcome = awaitSubAgentTurn(
-                turn = started,
+                turn = startedTurn,
                 timeoutMs = timeoutSeconds.toLong() * 1_000L,
                 stopGeneration = stopGeneration,
+                stopTimeoutMs = stopTimeoutMs,
+                joinTimeoutMs = joinTimeoutMs,
             )) {
                 is SubAgentTurnWaitOutcome.Completed -> terminal = subAgentTerminalForSendResult(
                     result = outcome.result,
@@ -181,12 +237,12 @@ internal suspend fun executeSubAgentTurn(
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                stopSubAgentGeneration(started.job, stopGeneration)
+                stopSubAgentGeneration(startedTurn.job, stopGeneration, stopTimeoutMs, joinTimeoutMs)
             }
             cancellation = ce
         } catch (t: Throwable) {
             withContext(NonCancellable) {
-                stopSubAgentGeneration(started.job, stopGeneration)
+                stopSubAgentGeneration(startedTurn.job, stopGeneration, stopTimeoutMs, joinTimeoutMs)
             }
             terminal = subAgentTerminalForException(t)
         }
@@ -195,6 +251,14 @@ internal suspend fun executeSubAgentTurn(
         withContext(NonCancellable) { reportTerminal(finalTerminal) }
         cancellation?.let { throw it }
     } finally {
-        withContext(NonCancellable) { unmarkHeadless(conversationId) }
+        val ownedJob = started?.job
+        if (ownedJob != null && !ownedJob.isCompleted) {
+            // Bounded cleanup detached a non-cooperative generation: keep the headless mark
+            // until it really exits so it cannot keep issuing auto-approved tools after the
+            // run is reported terminal.
+            ownedJob.invokeOnCompletion { unmarkHeadless(conversationId) }
+        } else {
+            withContext(NonCancellable) { unmarkHeadless(conversationId) }
+        }
     }
 }

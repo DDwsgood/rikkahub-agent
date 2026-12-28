@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Model
@@ -21,6 +22,7 @@ import me.rerere.rikkahub.data.agentrun.AgentRunKind
 import me.rerere.rikkahub.data.agentrun.AgentRunRepository
 import me.rerere.rikkahub.data.agentrun.AgentRunStatus
 import me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -28,6 +30,9 @@ import me.rerere.rikkahub.service.ChatService
 import kotlin.uuid.Uuid
 
 private const val TAG = "SubAgentEngine"
+
+/** Bounded wait for a cancelled foreground execution coroutine to unwind and report terminal. */
+private const val SUB_AGENT_FOREGROUND_JOIN_TIMEOUT_MS = 5_000L
 
 /**
  * Turn a wait-for-completion outcome into a stop decision, stopping the still-running
@@ -288,8 +293,17 @@ class SubAgentEngine(
                 )
             }
         }
-        val liveSettings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
-        if (liveSettings?.botModeMigrated == true) {
+        val liveSettings = try {
+            settingsStore.awaitLoadedSettings().takeIf { !it.init }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            null
+        } ?: return@withContext DispatchResult.Reject(
+            "settings_unavailable",
+            "Settings are unavailable; refusing to dispatch a sub-agent with fallback/default configuration.",
+        )
+        if (liveSettings.botModeMigrated) {
             return@withContext DispatchResult.Reject(
                 "legacy_subagent_retired",
                 "Legacy subagent_dispatch is retired in Bot mode. Delegate via task_dispatch with explicit capability_packs instead.",
@@ -311,7 +325,7 @@ class SubAgentEngine(
                     "max ${SubAgentDefaults.GLOBAL_CONCURRENCY_CAP} concurrent sub-agents across all assistants"
                 )
             }
-            val perAssistantCap = currentAssistantCap(parentAssistantId)
+            val perAssistantCap = currentAssistantCap(parentAssistantId, liveSettings)
             if (registry.activeCountForAssistant(parentAssistantId) >= perAssistantCap) {
                 return@withContext DispatchResult.Reject(
                     "assistant_cap_reached",
@@ -375,7 +389,21 @@ class SubAgentEngine(
                 executionJob.join()
             } catch (ce: CancellationException) {
                 executionJob.cancel(ce)
-                withContext(NonCancellable) { runCatching { executionJob.join() } }
+                val joined = withContext(NonCancellable) {
+                    withTimeoutOrNull(SUB_AGENT_FOREGROUND_JOIN_TIMEOUT_MS) {
+                        executionJob.join()
+                    } != null
+                }
+                if (!joined) {
+                    Log.w(
+                        TAG,
+                        "foreground sub-agent $runId did not finish cancellation within " +
+                            "${SUB_AGENT_FOREGROUND_JOIN_TIMEOUT_MS}ms; marking cancelled and detaching",
+                    )
+                    withContext(NonCancellable) {
+                        markTerminal(runId, subAgentTerminalForException(ce))
+                    }
+                }
                 throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "foreground sub-agent join failed for $runId", t)
@@ -384,9 +412,8 @@ class SubAgentEngine(
         }
     }
 
-    private suspend fun currentAssistantCap(parentAssistantId: String): Int {
+    private fun currentAssistantCap(parentAssistantId: String, settings: Settings): Int {
         val asstUuid = runCatching { Uuid.parse(parentAssistantId) }.getOrNull() ?: return SubAgentDefaults.MAX_PER_ASSISTANT_CAP
-        val settings = settingsStore.awaitLoadedSettings()
         val asst = settings.assistants.firstOrNull { it.id == asstUuid }
             ?: return SubAgentDefaults.MAX_PER_ASSISTANT_CAP
         return asst.maxConcurrentSubAgents.coerceIn(
@@ -407,8 +434,9 @@ class SubAgentEngine(
 
             val parentAsstUuid = runCatching { Uuid.parse(parentAssistantId) }.getOrNull()
             if (parentAsstUuid == null) {
-                markTerminal(
+                finalizeRun(
                     runId,
+                    parentChatId,
                     SubAgentTerminal(SubAgentStatus.FAILED, error = "bad parent assistant id"),
                 )
                 return
@@ -422,8 +450,9 @@ class SubAgentEngine(
                 is SubAgentProfileResolver.Result.NotRequested -> null
                 is SubAgentProfileResolver.Result.Resolved -> profileResolution.profile
                 is SubAgentProfileResolver.Result.Failed -> {
-                    markTerminal(
+                    finalizeRun(
                         runId,
+                        parentChatId,
                         SubAgentTerminal(SubAgentStatus.FAILED, error = profileResolution.message),
                     )
                     return
@@ -437,8 +466,9 @@ class SubAgentEngine(
                 is SubAgentModelResolver.Result.Inherit -> null
                 is SubAgentModelResolver.Result.Resolved -> modelResolution.modelId
                 is SubAgentModelResolver.Result.Failed -> {
-                    markTerminal(
+                    finalizeRun(
                         runId,
+                        parentChatId,
                         SubAgentTerminal(SubAgentStatus.FAILED, error = modelResolution.message),
                     )
                     return
@@ -522,19 +552,27 @@ class SubAgentEngine(
             // executeSubAgentTurn before rethrowing. NonCancellable guarantees the terminal
             // ledger write and parent wake still happen for a cancelled run.
             withContext(NonCancellable) {
-                markTerminal(runId, subAgentTerminalForException(ce))
-                notifyParentIfBackground(parentChatId, registry.get(runId))
+                finalizeRun(runId, parentChatId, subAgentTerminalForException(ce))
             }
             throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "sub-agent run failed", t)
             withContext(NonCancellable) {
-                markTerminal(runId, subAgentTerminalForException(t))
-                notifyParentIfBackground(parentChatId, registry.get(runId))
+                finalizeRun(runId, parentChatId, subAgentTerminalForException(t))
             }
         } finally {
             registry.clearJob(runId)
         }
+    }
+
+    /** Single terminal path: freeze/write the outcome once and wake a background parent. */
+    private suspend fun finalizeRun(
+        runId: String,
+        parentChatId: String?,
+        terminal: SubAgentTerminal,
+    ) {
+        markTerminal(runId, terminal)
+        notifyParentIfBackground(parentChatId, registry.get(runId))
     }
 
     private suspend fun markTerminal(runId: String, terminal: SubAgentTerminal) {

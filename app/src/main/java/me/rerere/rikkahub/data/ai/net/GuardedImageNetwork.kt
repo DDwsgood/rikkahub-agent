@@ -17,6 +17,9 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 
 /**
@@ -86,7 +89,8 @@ internal object GuardedImageNetwork {
         client: OkHttpClient = downloadClient,
     ): File {
         var current = (directImageUrl(url) ?: throw IOException("blocked_image_url")).toHttpUrl()
-        target.parentFile?.mkdirs()
+        val directory = target.absoluteFile.parentFile ?: File(".")
+        if (!directory.isDirectory) directory.mkdirs()
         var redirects = 0
         while (true) {
             val request = Request.Builder()
@@ -111,23 +115,34 @@ internal object GuardedImageNetwork {
                     }
                     val declaredLength = response.body.contentLength()
                     if (declaredLength > maxBytes) throw IOException("image_too_large")
-                    var total = 0L
-                    response.body.source().use { source ->
-                        target.outputStream().use { output ->
-                            val buffer = ByteArray(8192)
-                            while (true) {
-                                val count = source.read(buffer)
-                                if (count == -1) break
-                                total += count
-                                if (total > maxBytes) throw IOException("image_too_large")
-                                output.write(buffer, 0, count)
+                    // Stream into a unique sibling temp file and publish it only after all
+                    // size/format validation passes, so mid-stream or format failures never
+                    // truncate or leave a corrupt target file behind.
+                    val temp = File.createTempFile("${target.name}.part-", ".tmp", directory)
+                    try {
+                        var total = 0L
+                        response.body.source().use { source ->
+                            temp.outputStream().use { output ->
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    val count = source.read(buffer)
+                                    if (count == -1) break
+                                    total += count
+                                    if (total > maxBytes) throw IOException("image_too_large")
+                                    output.write(buffer, 0, count)
+                                }
                             }
                         }
-                    }
-                    val format = detectImageFileFormat(readFileHeader(target, 1024))
-                    val declaredImage = contentType?.type.equals("image", ignoreCase = true)
-                    if (format == null && !declaredImage) {
-                        throw IOException("unsupported_image_format")
+                        val format = detectImageFileFormat(readFileHeader(temp, 1024))
+                        val declaredImage = contentType?.type.equals("image", ignoreCase = true)
+                        if (format == null && !declaredImage) {
+                            throw IOException("unsupported_image_format")
+                        }
+                        replaceTargetAtomically(temp, target)
+                    } finally {
+                        if (temp.exists()) {
+                            runCatching { temp.delete() }
+                        }
                     }
                     null
                 }
@@ -136,6 +151,27 @@ internal object GuardedImageNetwork {
             redirects++
             if (redirects > MAX_REDIRECTS) throw IOException("too_many_redirects")
             current = next
+        }
+    }
+
+    private fun replaceTargetAtomically(temp: File, target: File) {
+        val source = temp.toPath()
+        val destination = target.toPath()
+        try {
+            Files.move(
+                source,
+                destination,
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source, destination, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: UnsupportedOperationException) {
+            Files.move(source, destination, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: IOException) {
+            // Some Android file providers reject ATOMIC_MOVE + REPLACE_EXISTING when the
+            // target already exists; fall back to a same-directory replace move.
+            Files.move(source, destination, StandardCopyOption.REPLACE_EXISTING)
         }
     }
 }

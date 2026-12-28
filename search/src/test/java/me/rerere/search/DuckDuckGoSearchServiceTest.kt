@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -138,7 +139,10 @@ class DuckDuckGoSearchServiceTest {
             .build()
         val url = "http://127.0.0.1:${server.localPort}/stall"
         val caught = AtomicReference<Throwable?>(null)
-        val job = launch {
+        // runBlocking uses a single-threaded event loop. A plain launch { } here would not
+        // start while the test thread blocks in CountDownLatch.await(); dispatch the job so it
+        // can enter executeDuckDuckGoSearch and issue the HTTP request before we wait on latches.
+        val job = launch(Dispatchers.Default) {
             try {
                 executeDuckDuckGoSearch(client, url, "en-US,en", 10)
             } catch (e: CancellationException) {

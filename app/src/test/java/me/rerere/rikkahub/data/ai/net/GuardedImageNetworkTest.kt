@@ -6,12 +6,16 @@ import java.net.Proxy
 import java.net.ProxySelector
 import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okio.Buffer
+import okio.BufferedSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -89,6 +93,7 @@ class GuardedImageNetworkTest {
                 "https://example.com/a.svg", svgFile, maxBytes = 1024, client = svgClient,
             )
             assertTrue(svgFile.readBytes().contentEquals(svg))
+            assertNoTempFiles(dir)
 
             val pngClient = OkHttpClient.Builder().addInterceptor { chain ->
                 Response.Builder()
@@ -104,6 +109,7 @@ class GuardedImageNetworkTest {
                 "https://example.com/a.png", pngFile, maxBytes = 1024, client = pngClient,
             )
             assertTrue(pngFile.readBytes().contentEquals(png))
+            assertNoTempFiles(dir)
 
             // Redirect from a public HTTP source to a private literal must fail before writing.
             // (Use HTTP->HTTP here so this exercises the private-target check, not the
@@ -198,6 +204,150 @@ class GuardedImageNetworkTest {
         }
     }
 
+    @Test
+    fun `download rejects unknown or negative content length streaming overflow and cleans temp file`() = runBlocking {
+        val dir = Files.createTempDirectory("guarded-image-unknown-length").toFile()
+        try {
+            for ((index, declaredLength) in listOf(-1L, -42L).withIndex()) {
+                val client = OkHttpClient.Builder().addInterceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            unknownLengthBody(
+                                bytes = png,
+                                mediaType = "application/octet-stream".toMediaType(),
+                                declaredContentLength = declaredLength,
+                            ),
+                        )
+                        .build()
+                }.build()
+                assertDownloadRejected(
+                    "https://example.com/a.png",
+                    File(dir, "overflow-$index.img"),
+                    client,
+                    expectedMessage = "image_too_large",
+                    maxBytes = 8,
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `download rejects octet-stream with invalid image format and cleans temp file`() = runBlocking {
+        val dir = Files.createTempDirectory("guarded-image-invalid-format").toFile()
+        try {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("not an image".toByteArray().toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }.build()
+            assertDownloadRejected(
+                "https://example.com/a.bin",
+                File(dir, "invalid-format.img"),
+                client,
+                expectedMessage = "unsupported_image_format",
+                maxBytes = 1024,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `download failure preserves existing target and success replaces it atomically`() = runBlocking {
+        val dir = Files.createTempDirectory("guarded-image-existing-target").toFile()
+        try {
+            val target = File(dir, "existing.img")
+            val original = "existing image bytes".toByteArray()
+            target.writeBytes(original)
+
+            val invalidFormatClient = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("not an image".toByteArray().toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }.build()
+            val invalidError = rejectionError(
+                "https://example.com/a.bin",
+                target,
+                invalidFormatClient,
+                maxBytes = 1024,
+            )
+            assertEquals("unsupported_image_format", invalidError.message)
+            assertTrue("failed download must preserve existing target", target.readBytes().contentEquals(original))
+            assertNoTempFiles(dir)
+
+            val overflowClient = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        unknownLengthBody(
+                            bytes = png,
+                            mediaType = "application/octet-stream".toMediaType(),
+                        ),
+                    )
+                    .build()
+            }.build()
+            val overflowError = rejectionError(
+                "https://example.com/a.png",
+                target,
+                overflowClient,
+                maxBytes = 8,
+            )
+            assertEquals("image_too_large", overflowError.message)
+            assertTrue("streaming failure must preserve existing target", target.readBytes().contentEquals(original))
+            assertNoTempFiles(dir)
+
+            val successClient = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(png.toResponseBody("image/png".toMediaType()))
+                    .build()
+            }.build()
+            val result = GuardedImageNetwork.downloadToFile(
+                "https://example.com/a.png",
+                target,
+                maxBytes = 1024,
+                client = successClient,
+            )
+            assertEquals(target, result)
+            assertTrue("successful download must replace existing target", target.readBytes().contentEquals(png))
+            assertNoTempFiles(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private suspend fun rejectionError(
+        url: String,
+        target: File,
+        client: OkHttpClient,
+        maxBytes: Long = GuardedImageNetwork.MAX_SAVE_BYTES,
+    ): IOException = try {
+        GuardedImageNetwork.downloadToFile(url, target, maxBytes = maxBytes, client = client)
+        throw AssertionError("expected download rejection for ${target.name}")
+    } catch (e: IOException) {
+        e
+    }
+
     private suspend fun assertDownloadRejected(
         url: String,
         target: File,
@@ -205,13 +355,27 @@ class GuardedImageNetworkTest {
         expectedMessage: String,
         maxBytes: Long = GuardedImageNetwork.MAX_SAVE_BYTES,
     ) {
-        val error = try {
-            GuardedImageNetwork.downloadToFile(url, target, maxBytes = maxBytes, client = client)
-            throw AssertionError("expected download rejection for ${target.name}")
-        } catch (e: IOException) {
-            e
-        }
+        val error = rejectionError(url, target, client, maxBytes)
         assertEquals(expectedMessage, error.message)
         assertFalse("rejected download must not create ${target.name}", target.exists())
+        assertNoTempFiles(target.absoluteFile.parentFile ?: File("."))
+    }
+
+    private fun assertNoTempFiles(directory: File) {
+        val leftovers = directory.listFiles().orEmpty().filter { it.name.contains(".part-") }
+        assertTrue(
+            "temporary download files must be cleaned up: ${leftovers.map { it.name }}",
+            leftovers.isEmpty(),
+        )
+    }
+
+    private fun unknownLengthBody(
+        bytes: ByteArray,
+        mediaType: MediaType,
+        declaredContentLength: Long = -1L,
+    ): ResponseBody = object : ResponseBody() {
+        override fun contentType(): MediaType? = mediaType
+        override fun contentLength(): Long = declaredContentLength
+        override fun source(): BufferedSource = Buffer().write(bytes)
     }
 }

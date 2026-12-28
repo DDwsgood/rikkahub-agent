@@ -52,17 +52,24 @@ object WorkspacePathGuard {
     /**
      * Defense-in-depth check for restricted task shells (not a security boundary by itself;
      * PRoot hides host `/proc`, `/sys`, and magic `/dev` links). Blocks explicit or relative
-     * references to procfs/devfs magic-link escape paths.
+     * references to procfs/devfs magic-link escape paths after collapsing repeated slashes and
+     * `/.` segments; this may also match a plain URL containing such a path, which is acceptable.
      */
     fun checkRestrictedShellCommand(command: String?): String? {
         checkShellCommand(command)?.let { return it }
         if (command.isNullOrBlank()) return null
         for (word in extractUnquotedShellWords(command)) {
-            if (RESTRICTED_MAGIC_PATH_REGEX.containsMatchIn(word)) {
+            if (RESTRICTED_MAGIC_PATH_REGEX.containsMatchIn(normalizePathTextForGuard(word))) {
                 return "hardline:restricted_proc_magic_link_access ($word is unavailable in the restricted shell)"
             }
         }
         return null
+    }
+
+    private fun normalizePathTextForGuard(text: String): String {
+        var normalized = text.replace(Regex("/{2,}"), "/")
+        normalized = normalized.replace(Regex("/\\.(?=/|$)"), "/")
+        return normalized.replace(Regex("/{2,}"), "/")
     }
 
     /**

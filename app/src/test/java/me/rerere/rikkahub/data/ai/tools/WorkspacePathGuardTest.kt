@@ -74,4 +74,17 @@ class WorkspacePathGuardTest {
         assertNull(WorkspacePathGuard.checkRestrictedShellCommand("python3 -c 'print(1+1)' && cat /tmp/out.txt"))
         assertNull(WorkspacePathGuard.checkRestrictedShellCommand("echo /dev/null"))
     }
+
+    @Test
+    fun `restricted shell guard normalizes repeated slashes and dot segments before matching`() {
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc//self/root/x"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/./self/root/x"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat //proc//./self//cwd/x"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/./self/fd/3"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev//fd/3"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /dev/./stdin"))
+        assertNotNull(WorkspacePathGuard.checkRestrictedShellCommand("cat proc/./self/root/x"))
+        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("cat /proc/uptime"))
+        assertNull(WorkspacePathGuard.checkRestrictedShellCommand("curl -s https://example.test/v1/health"))
+    }
 }

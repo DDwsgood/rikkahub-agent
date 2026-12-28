@@ -35,13 +35,17 @@ class SkillTestRunnerTest {
         private val harvestText: String = "ok response",
         private val harvestImages: List<String> = emptyList(),
         private val throwOnSend: Throwable? = null,
+        private val throwOnCurrentAssistantId: Throwable? = null,
         private val sleepBeforeFinishMs: Long = 0,
     ) : SkillTestRunner.Driver {
         var sentParts: List<UIMessagePart>? = null
         var startCalled = false
         var cleanupCalled = false
 
-        override suspend fun currentAssistantId(): Uuid = Uuid.random()
+        override suspend fun currentAssistantId(): Uuid {
+            throwOnCurrentAssistantId?.let { throw it }
+            return Uuid.random()
+        }
 
         override suspend fun startConversation(conv: Conversation) {
             startCalled = true
@@ -122,6 +126,32 @@ class SkillTestRunnerTest {
         assertEquals("IllegalStateException", err.error)
         assertEquals("backend offline", err.detail)
         assertTrue("cleanup should still run on error", driver.cleanupCalled)
+    }
+
+    @Test
+    fun `settings failure resolving assistant emits error instead of escaping flow`() = runBlocking {
+        val driver = FakeDriver(throwOnCurrentAssistantId = IllegalStateException("settings unavailable"))
+        val runner = SkillTestRunner(driver = driver, skillBodyReader = reader)
+        val states = runner.runOnce("happy-skill", "do something").toList()
+        assertEquals(2, states.size)
+        assertTrue(states[0] is SkillTestRunner.TestRunState.Running)
+        val err = states[1] as SkillTestRunner.TestRunState.Error
+        assertEquals("IllegalStateException", err.error)
+        assertEquals("settings unavailable", err.detail)
+        assertTrue("conversation should never start when settings are unavailable", !driver.startCalled)
+    }
+
+    @Test
+    fun `cancellation from driver propagates instead of becoming an error state`() = runBlocking {
+        val driver = FakeDriver(throwOnCurrentAssistantId = kotlinx.coroutines.CancellationException("stop"))
+        val runner = SkillTestRunner(driver = driver, skillBodyReader = reader)
+        val thrown = try {
+            runner.runOnce("happy-skill", "do something").toList()
+            null
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            ce
+        }
+        assertTrue("cancellation must propagate, got $thrown", thrown is kotlinx.coroutines.CancellationException)
     }
 
     @Test

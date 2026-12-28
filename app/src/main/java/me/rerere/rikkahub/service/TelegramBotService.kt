@@ -174,7 +174,9 @@ class TelegramBotService : Service() {
 
     /** Real persisted settings only; a warm cached value is acceptable, dummy is never returned. */
     private suspend fun loadedSettingsOrNull(): Settings? =
-        runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()?.takeIf { !it.init }
+        me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
+            .getOrNull()
+            ?.takeIf { !it.init }
             ?: settingsStore.settingsFlow.value.takeIf { !it.init }
 
     private suspend fun isChatStillAuthorizedForConversation(chatId: Long, convId: Uuid): Boolean {

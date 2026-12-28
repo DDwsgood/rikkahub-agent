@@ -28,3 +28,24 @@ fun <T> Flow<T>.toMutableStateFlow(
     }
     return stateFlow
 }
+
+/**
+ * Failure-capturing wrapper for suspending calls that must never swallow coroutine
+ * cancellation. Prefer this over `runCatching` around suspend APIs such as settings reads.
+ */
+suspend fun <T> runSuspendCatching(block: suspend () -> T): Result<T> = try {
+    Result.success(block())
+} catch (ce: CancellationException) {
+    throw ce
+} catch (t: Throwable) {
+    Result.failure(t)
+}
+
+/** Non-suspending counterpart of [runSuspendCatching]. */
+inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (ce: CancellationException) {
+    throw ce
+} catch (t: Throwable) {
+    Result.failure(t)
+}

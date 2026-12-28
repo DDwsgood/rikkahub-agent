@@ -289,7 +289,16 @@ private fun SkillTesterSheet(skillName: String, onDismiss: () -> Unit) {
                     val current = prompt
                     isEnqueued = true
                     scope.launch {
-                        runner.runOnce(skillName, current).collect { stateFlow.value = it }
+                        try {
+                            runner.runOnce(skillName, current).collect { stateFlow.value = it }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            stateFlow.value = SkillTestRunner.TestRunState.Error(
+                                error = t::class.simpleName ?: "unknown",
+                                detail = t.message,
+                            )
+                        }
                     }
                 },
                 enabled = prompt.isNotBlank() && !isEnqueued

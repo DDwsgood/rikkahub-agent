@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -20,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
@@ -49,11 +51,20 @@ fun ExtensionSelector(
 ) {
     val skillManager: SkillManager = koinInject()
     var skills by remember { mutableStateOf<List<SkillMetadata>>(emptyList()) }
+    var skillsLoadError by remember { mutableStateOf<String?>(null) }
+    var reloadToken by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(reloadToken) {
         // 打开扩展面板时清理运行时被删除的技能（残留的 enabledSkills 引用），
         // prune 顺带返回现存技能列表，避免重复读盘
-        skills = skillManager.pruneOrphanedEnabledSkills()
+        try {
+            skills = skillManager.pruneOrphanedEnabledSkills()
+            skillsLoadError = null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            skillsLoadError = t.message?.takeIf { it.isNotBlank() } ?: (t::class.simpleName ?: "unknown")
+        }
     }
 
     val useConversationInjections =
@@ -199,7 +210,14 @@ fun ExtensionSelector(
                 }
 
                 3 -> {
-                    if (skills.isNotEmpty()) {
+                    val loadError = skillsLoadError
+                    if (loadError != null) {
+                        ExtensionEmptyState(
+                            message = stringResource(R.string.settings_load_failed_title) + ": " + loadError,
+                            buttonText = stringResource(R.string.chat_page_voice_retry),
+                            onAction = { reloadToken++ },
+                        )
+                    } else if (skills.isNotEmpty()) {
                         SkillsContent(
                             skills = skills,
                             enabledSkills = assistant.enabledSkills,

@@ -46,7 +46,7 @@ class WebServerHealthWorker(
     private val settingsStore: SettingsStore by inject()
 
     override suspend fun doWork(): Result {
-        val settings = runCatching { settingsStore.awaitLoadedSettings() }
+        val settings = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
             .getOrNull()
             ?.takeIf { !it.init }
             ?: return Result.success()

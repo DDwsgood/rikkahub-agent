@@ -238,7 +238,7 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
             .get<me.rerere.rikkahub.subagent.SubAgentRegistry>()
             .cancelAllForParent(convId.toString())
     }.getOrDefault(0)
-    val cancelledTasks = runCatching {
+    val cancelledTasks = me.rerere.rikkahub.utils.runSuspendCatching {
         taskSessionEngine.cancelTasksForParent(convId)
     }.getOrDefault(0)
     val cancelledTotal = cancelledSubAgents + cancelledTasks
@@ -251,7 +251,7 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
 }
 
 internal suspend fun TelegramBotService.handleStatusCommand(chatId: Long) {
-    val s = runCatching { settingsStore.awaitLoadedSettings() }
+    val s = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
         .getOrNull()
         ?.takeIf { !it.init }
         ?: return
@@ -308,7 +308,7 @@ internal suspend fun TelegramBotService.cfgSafe(): me.rerere.rikkahub.data.teleg
 } catch (_: Throwable) { null }
 
 internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: String) {
-    val s = runCatching { settingsStore.awaitLoadedSettings() }
+    val s = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
         .getOrNull()
         ?.takeIf { !it.init }
         ?: return
@@ -426,7 +426,7 @@ internal suspend fun TelegramBotService.handleModelCommand(chatId: Long, arg: St
 }
 
 internal suspend fun TelegramBotService.handleRateLimitCommand(chatId: Long, arg: String) {
-    val s = runCatching { settingsStore.awaitLoadedSettings() }
+    val s = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
         .getOrNull()
         ?.takeIf { !it.init }
         ?: return

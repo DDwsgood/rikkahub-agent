@@ -1434,7 +1434,7 @@ class CronJobWorker(
         sourceTaskId: Uuid? = null,
         telegramChatId: Long? = null,
     ) {
-        val settings = runCatching { settingsStore.awaitLoadedSettings() }
+        val settings = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }
             .getOrNull()
             ?.takeIf { !it.init }
             ?: return

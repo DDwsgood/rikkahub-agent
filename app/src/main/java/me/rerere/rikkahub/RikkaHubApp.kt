@@ -710,7 +710,9 @@ class RikkaHubApp : Application() {
     }
 
     private suspend fun startKeepaliveIfEnabledNow() {
-        val settings = runCatching { get<SettingsStore>().awaitLoadedSettings() }.getOrNull()
+        val settings = me.rerere.rikkahub.utils.runSuspendCatching {
+            get<SettingsStore>().awaitLoadedSettings()
+        }.getOrNull()
             ?.takeIf { !it.init }
             ?: return
         if (settings.keepaliveEnabled) {
@@ -774,9 +776,9 @@ class RikkaHubApp : Application() {
     }
 
     private suspend fun startWebServerIfEnabledNow() {
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             delay(500)
-            val settings = get<SettingsStore>().awaitLoadedSettings().takeIf { !it.init } ?: return@runCatching
+            val settings = get<SettingsStore>().awaitLoadedSettings().takeIf { !it.init } ?: return@runSuspendCatching
             if (settings.webServerEnabled) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(
@@ -785,7 +787,7 @@ class RikkaHubApp : Application() {
                     ) != PackageManager.PERMISSION_GRANTED
                 ) {
                     Log.w(TAG, "startWebServerIfEnabled: notification permission not granted, skipping")
-                    return@runCatching
+                    return@runSuspendCatching
                 }
                 // Android 17 (API 37) requires ACCESS_LOCAL_NETWORK to bind to LAN
                 // interfaces. localhost-only mode does not need it because traffic stays
@@ -798,7 +800,7 @@ class RikkaHubApp : Application() {
                     ) != PackageManager.PERMISSION_GRANTED
                 ) {
                     Log.w(TAG, "startWebServerIfEnabled: local network permission not granted, skipping")
-                    return@runCatching
+                    return@runSuspendCatching
                 }
                 val intent = Intent(this@RikkaHubApp, WebServerService::class.java).apply {
                     action = WebServerService.ACTION_START

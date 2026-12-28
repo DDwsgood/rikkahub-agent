@@ -211,7 +211,7 @@ class DoctorChecks(
         // availability comes from the global capability packs; legacy installs that have not
         // migrated still read the per-assistant switches. The Doctor uses this to decide
         // whether a missing capability is actually a problem worth flagging.
-        val settings = runCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
+        val settings = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.awaitLoadedSettings() }.getOrNull()
         val botMode = settings?.botModeMigrated == true
         val enabled: Set<LocalToolOption> = settings?.let { s ->
             if (s.botModeMigrated) CapabilityPackCatalog.localToolOptionsFor(s.enabledCapabilityPacks).toSet()
@@ -805,7 +805,7 @@ class DoctorChecks(
      * the task templates whose configured model no longer resolves.
      */
     private suspend fun botChecks(): List<DoctorCheck> = buildList {
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             val settings = settingsStore.awaitLoadedSettings()
             val mainBot = settings.assistants.firstOrNull { it.id == DEFAULT_ASSISTANT_ID }
             val botName = settings.botName.trim().ifBlank { context.getString(R.string.doctor_bot_default_name) }
@@ -1286,7 +1286,7 @@ class DoctorChecks(
     // ----- Network & providers ---------------------------------------------------------
 
     private suspend fun networkChecks(): List<DoctorCheck> = buildList {
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             val settings = settingsStore.awaitLoadedSettings()
             val provs = settings.providers
             val configured = provs.count { p ->
@@ -1510,7 +1510,7 @@ class DoctorChecks(
      */
     private suspend fun mcpChecks(): List<DoctorCheck> = buildList {
         val manager = mcpManager ?: return@buildList
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             val settings = settingsStore.awaitLoadedSettings()
             val statuses = manager.syncingStatus.value
             val rows = settings.mcpServers.map { server ->
@@ -1725,7 +1725,7 @@ class DoctorChecks(
      * (no conversation has crossed the threshold yet), not a problem.
      */
     private suspend fun compactionChecks(): List<DoctorCheck> = buildList {
-        runCatching {
+        me.rerere.rikkahub.utils.runSuspendCatching {
             val settings = settingsStore.awaitLoadedSettings()
             val count = database.conversationCompactionDao().countAll()
             val thresholdDesc = when (settings.autoCompactionThresholdMode) {

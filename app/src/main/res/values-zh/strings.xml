@@ -3580,4 +3580,11 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="task_context_usage_label">上下文 %1$s</string>
   <string name="drawer_delete_artifact_title">删除产物？</string>
   <string name="drawer_delete_artifact_message">确定从产物库中移除「%1$s」吗？</string>
+  <string name="settings_load_failed_title">设置不可用</string>
+  <string name="settings_load_failed_corrupted">已保存的设置文件已损坏。为避免覆盖数据，聊天与自动化已暂停。可重置为默认设置，损坏的原文件会保留备份。</string>
+  <string name="settings_load_failed_retryable">暂时无法读取设置，请检查存储可用性后重试。</string>
+  <string name="settings_load_recover">重置设置</string>
+  <string name="settings_load_retry">重试</string>
+  <string name="settings_load_working">处理中…</string>
+  <string name="settings_load_recovery_failed">操作失败：%1$s</string>
 </resources>

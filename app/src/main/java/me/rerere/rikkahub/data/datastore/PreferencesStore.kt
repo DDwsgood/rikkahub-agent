@@ -21,10 +21,12 @@ import io.pebbletemplates.pebble.PebbleEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -83,7 +85,6 @@ import me.rerere.rikkahub.subagent.SubAgentProfile
 import me.rerere.rikkahub.ui.theme.CustomTheme
 import me.rerere.rikkahub.ui.theme.PresetThemes
 import me.rerere.rikkahub.utils.JsonInstant
-import me.rerere.rikkahub.utils.toMutableStateFlow
 import me.rerere.search.SearchCommonOptions
 import me.rerere.search.SearchServiceOptions
 import me.rerere.tts.provider.TTSProviderSetting
@@ -402,13 +403,16 @@ class SettingsStore internal constructor(
             corruptedOriginalsDir: File,
             settings: Settings,
         ) {
-            try {
-                persistSettings(dataStore, settings)
-                return
-            } catch (e: CorruptionException) {
-                runCatching { Log.w(TAG, "Settings file is corrupted; replacing it with the restored backup", e) }
-            }
-            withContext(Dispatchers.IO) {
+            // The whole copy/build/atomic-move sequence must finish even if the caller is
+            // cancelled mid-way; otherwise a half-replaced settings file / temp file could be
+            // left behind. The original file stays untouched until the final ATOMIC_MOVE.
+            withContext(NonCancellable + Dispatchers.IO) {
+                try {
+                    persistSettings(dataStore, settings)
+                    return@withContext
+                } catch (e: CorruptionException) {
+                    runCatching { Log.w(TAG, "Settings file is corrupted; replacing it with the restored backup", e) }
+                }
                 check(corruptedOriginalsDir.isDirectory || corruptedOriginalsDir.mkdirs()) {
                     "Cannot keep the corrupted settings file"
                 }
@@ -910,6 +914,15 @@ class SettingsStore internal constructor(
     /** Explicit load/error state; never reports the dummy placeholder as loaded. */
     val settingsLoadState: StateFlow<SettingsLoadState> = _settingsLoadState.asStateFlow()
 
+    private val settingsCollectorScope: CoroutineScope = scope
+    private val settingsCollectorLock = Any()
+    @Volatile
+    private var settingsCollectorJob: Job? = null
+    private val _settingsFlow = MutableStateFlow(Settings.dummy())
+
+    /** UI-visible settings flow. Kept in sync with [settingsFlowRaw] and restartable after failure/recovery. */
+    val settingsFlow: StateFlow<Settings> = _settingsFlow.asStateFlow()
+
     private fun markSettingsLoaded(settings: Settings) {
         if (!settings.init) {
             _settingsLoadState.value = SettingsLoadState.Loaded(settings)
@@ -1077,7 +1090,7 @@ class SettingsStore internal constructor(
             onSettingsEmitted()
         }
 
-    val settingsFlow = settingsFlowRaw.combine(ModelsDevCatalog.revision) { settings, _ ->
+    private fun resolveModelsForDisplay(settings: Settings): Settings =
         // Resolve previously saved models too. Reading the catalog must not trigger a DataStore write.
         settings.copy(providers = settings.providers.map { provider ->
             val models = provider.models.map { model ->
@@ -1088,48 +1101,175 @@ class SettingsStore internal constructor(
             }
             if (models == provider.models) provider else provider.copyProvider(models = models)
         })
-    }
-        .distinctUntilChanged()
-        .toMutableStateFlow(scope, Settings.dummy())
 
-    /** 返回已加载的真实设置；冷启动时 settingsFlow 仍为 dummy 则挂起等待 DataStore 首个真实值。 */
-    suspend fun awaitLoadedSettings(): Settings {
-        val cached = settingsFlow.value
-        if (!cached.init) return cached
-        // Fail fast for deterministic failures (e.g. CorruptionException) instead of waiting on
-        // a flow that will immediately throw the same terminal error again.
-        val failure = settingsLoadState.value as? SettingsLoadState.Failed
-        if (failure != null && !failure.retryable) throw failure.error
-        // Filter out the dummy sentinel: an uninitialized placeholder is never a loaded config.
-        return settingsFlowRaw.first { !it.init }
+    private val mappedSettingsFlow: Flow<Settings> = settingsFlowRaw
+        .combine(ModelsDevCatalog.revision) { settings, _ -> resolveModelsForDisplay(settings) }
+        .distinctUntilChanged()
+
+    private fun startSettingsCollectorIfNeeded() {
+        synchronized(settingsCollectorLock) {
+            if (settingsCollectorJob?.isActive == true) return
+            settingsCollectorJob = settingsCollectorScope.launch {
+                try {
+                    mappedSettingsFlow.collect { value ->
+                        _settingsFlow.value = value
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    // settingsFlowRaw/settingsLoadState already recorded the terminal error.
+                    // The collector exits here and is restarted explicitly by retry/recovery.
+                    runCatching {
+                        Log.e(TAG, "settingsFlow collector stopped: ${t.message}", t)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopSettingsCollector() {
+        synchronized(settingsCollectorLock) {
+            settingsCollectorJob?.cancel()
+            settingsCollectorJob = null
+        }
+    }
+
+    init {
+        startSettingsCollectorIfNeeded()
     }
 
     /**
-     * Explicit, user/recovery-triggered reset for a corrupted settings file. Preserves the
-     * corrupted original under noBackupFilesDir and atomically installs a fresh normalized
-     * default file; never called automatically on read failure.
+     * 返回已加载的真实设置；冷启动时 settingsFlow 仍为 dummy 则挂起等待 DataStore 首个真实值。
+     * 设置加载终止失败时 fail-closed 抛错；取消异常始终原样传播。
      */
-    suspend fun recoverCorruptedSettings(): Result<Settings> = runCatching {
-        val failed = settingsLoadState.value as? SettingsLoadState.Failed
-        check(failed?.corrupted == true) {
-            "Settings load is not in a corrupted failure state"
+    suspend fun awaitLoadedSettings(): Settings {
+        // Fail fast for deterministic failures (e.g. CorruptionException) even when a stale
+        // cached value exists: fail-closed must not silently keep using old data.
+        val failure = settingsLoadState.value as? SettingsLoadState.Failed
+        if (failure != null && !failure.retryable) throw failure.error
+        val cached = settingsFlow.value
+        if (!cached.init && failure == null) return cached
+        // Filter out the dummy sentinel: an uninitialized placeholder is never a loaded config.
+        val loaded = settingsFlowRaw.first { !it.init }
+        if (settingsCollectorJob?.isActive != true) {
+            // A previous terminal/transient failure ended the background collector; keep the
+            // flow consistent with this successful retry and restart collection.
+            _settingsFlow.value = resolveModelsForDisplay(loaded)
+            startSettingsCollectorIfNeeded()
         }
-        val file = checkNotNull(settingsFile) { "Settings file path is unavailable" }
-        val originalsRoot = checkNotNull(corruptedSettingsDir) {
-            "Corrupted settings recovery directory is unavailable"
-        }
-        val originalsDir = File(
-            originalsRoot,
-            "corrupted-${System.currentTimeMillis()}-${Uuid.random().toString().take(8)}",
-        )
-        SettingsStore.restoreInto(
-            dataStore = checkNotNull(dataStore) { "DataStore is unavailable" },
-            settingsFile = file,
-            corruptedOriginalsDir = originalsDir,
-            settings = Settings().normalizeForRestore(),
-        )
-        settingsFlowRaw.first { !it.init }
+        return loaded
     }
+
+    /**
+     * Safe variant for UI/callers that must not crash on unavailable/corrupted settings.
+     * CancellationException still propagates; other failures are returned as [Result.failure].
+     */
+    suspend fun awaitLoadedSettingsResult(): Result<Settings> = try {
+        val loaded = awaitLoadedSettings().takeIf { !it.init }
+            ?: error("Settings are not loaded")
+        Result.success(loaded)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    private suspend fun reloadSettingsAfterFailure(requireCorrupted: Boolean): Result<Settings> {
+        val failed = settingsLoadState.value as? SettingsLoadState.Failed
+            ?: return Result.failure(IllegalStateException("Settings load is not in a failed state"))
+        if (requireCorrupted && !failed.corrupted) {
+            return Result.failure(IllegalStateException("Settings load is not in a corrupted failure state"))
+        }
+        if (!requireCorrupted && failed.corrupted) {
+            return Result.failure(
+                IllegalStateException("Corrupted settings require explicit recovery instead of a retry")
+            )
+        }
+        return try {
+            stopSettingsCollector()
+            // Keep the Failed state visible until the fresh read succeeds (settingsFlowRaw's
+            // onEach marks Loaded) or fails again (its catch updates Failed), so the recovery
+            // screen never flashes the dummy UI mid-operation.
+            val loaded = settingsFlowRaw.first { !it.init }
+            withContext(NonCancellable) {
+                _settingsFlow.value = resolveModelsForDisplay(loaded)
+                startSettingsCollectorIfNeeded()
+            }
+            Result.success(loaded)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    /** Retry a retryable (non-corrupted) failed load and keep settingsFlow/state consistent. */
+    suspend fun retryLoadingSettings(): Result<Settings> =
+        reloadSettingsAfterFailure(requireCorrupted = false)
+
+    /**
+     * Explicit, user/recovery-triggered reset for a corrupted settings file. Preserves the
+     * corrupted original under noBackupFilesDir, atomically installs a fresh normalized
+     * default file, immediately updates [settingsFlow] (restarting its collector), and
+     * best-effort runs the post-recovery Bot bootstrap. Never called automatically on read
+     * failure.
+     */
+    suspend fun recoverCorruptedSettings(): Result<Settings> {
+        val failed = settingsLoadState.value as? SettingsLoadState.Failed
+        if (failed?.corrupted != true) {
+            return Result.failure(IllegalStateException("Settings load is not in a corrupted failure state"))
+        }
+        val file = settingsFile ?: return Result.failure(IllegalStateException("Settings file path is unavailable"))
+        val originalsRoot = corruptedSettingsDir
+            ?: return Result.failure(IllegalStateException("Corrupted settings recovery directory is unavailable"))
+        val dataStore = dataStore
+            ?: return Result.failure(IllegalStateException("DataStore is unavailable"))
+        return try {
+            val originalsDir = File(
+                originalsRoot,
+                "corrupted-${System.currentTimeMillis()}-${Uuid.random().toString().take(8)}",
+            )
+            withContext(NonCancellable + Dispatchers.IO) {
+                SettingsStore.restoreInto(
+                    dataStore = dataStore,
+                    settingsFile = file,
+                    corruptedOriginalsDir = originalsDir,
+                    settings = Settings().normalizeForRestore(),
+                )
+            }
+            val recovered = reloadSettingsAfterFailure(requireCorrupted = true)
+            if (recovered.isSuccess) {
+                withContext(NonCancellable) {
+                    runPostRecoveryBootstrap()
+                }
+            }
+            recovered
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun runPostRecoveryBootstrap() {
+        try {
+            val hook = postRecoveryBootstrapHook
+            if (hook != null) {
+                hook()
+                return
+            }
+            val migrator = org.koin.java.KoinJavaComponent.getKoin()
+                .get<me.rerere.rikkahub.data.bot.BotLegacyMigrator>()
+            migrator.migrateIfNeeded()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { Log.w(TAG, "Post-recovery bot bootstrap failed", t) }
+        }
+    }
+
+    /** Test seam to observe/participate in the post-recovery Bot migration. */
+    internal var postRecoveryBootstrapHook: (suspend () -> Unit)? = null
 
     internal class WebAccess(val enabled: Boolean, val password: String)
 

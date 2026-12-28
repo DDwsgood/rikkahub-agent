@@ -32,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -63,6 +64,7 @@ import com.dokar.sonner.rememberToasterState
 import kotlinx.serialization.Serializable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.data.datastore.SettingsLoadState
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.DEFAULT_CODEX_PROVIDER_ID
 import me.rerere.rikkahub.data.datastore.DEFAULT_GEMINI_OAUTH_PROVIDER_ID
@@ -88,6 +90,7 @@ import me.rerere.rikkahub.ui.pages.bot.ArtifactViewerPage
 import me.rerere.rikkahub.ui.pages.bot.TaskSessionDetailPage
 import me.rerere.rikkahub.ui.pages.chat.ChatPage
 import me.rerere.rikkahub.ui.pages.setting.SettingBotProfilePage
+import me.rerere.rikkahub.ui.pages.setting.SettingsLoadFailureScreen
 import me.rerere.rikkahub.ui.pages.setting.SettingCapabilitiesPage
 import me.rerere.rikkahub.ui.pages.setting.SettingRoutinesPage
 import me.rerere.rikkahub.utils.resolveBotInitialChatStack
@@ -275,6 +278,16 @@ class RouteActivity : ComponentActivity() {
     @OptIn(ExperimentalComposeUiApi::class)
     @Composable
     fun AppRoutes() {
+        // Created before the failure-screen early return so recovery/retry keeps running while
+        // the screen swaps to the normal UI as soon as the fresh settings become Loaded.
+        val recoveryScope = rememberCoroutineScope()
+        val loadState by settingsStore.settingsLoadState.collectAsStateWithLifecycle()
+        val failedState = loadState as? SettingsLoadState.Failed
+        if (failedState != null) {
+            // Explicit fail-closed recovery entry; normal Loading/Loaded startup never hits this.
+            SettingsLoadFailureScreen(state = failedState, recoveryScope = recoveryScope)
+            return
+        }
         val toastState = rememberToasterState()
         val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
         val tts = rememberCustomTtsState()

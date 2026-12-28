@@ -184,6 +184,8 @@ class SettingsLoadStateTest {
             settingsFile = file,
             corruptedDir = corruptBackupDir,
         )
+        var bootstrapCount = 0
+        store.postRecoveryBootstrapHook = { bootstrapCount += 1 }
         try {
             val loadError = runCatching {
                 withTimeout(2_000L) { store.awaitLoadedSettings() }
@@ -197,9 +199,65 @@ class SettingsLoadStateTest {
                 it.isFile && it.name == file.name
             })
             assertTrue("recovered file must be readable as real settings", !store.settingsFlowRaw.first().init)
+            assertFalse(
+                "settingsFlow must immediately expose recovered settings instead of staying dummy",
+                store.settingsFlow.value.init,
+            )
+            assertFalse(
+                "awaitLoadedSettings must return the recovered settings",
+                store.awaitLoadedSettings().init,
+            )
+            assertTrue("state must be Loaded after recovery", store.settingsLoadState.value is SettingsLoadState.Loaded)
+            assertEquals("post-recovery Bot bootstrap must run once", 1, bootstrapCount)
         } finally {
             dataStoreScope.cancel()
             settingsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `awaitLoadedSettingsResult returns failure instead of throwing on corruption`() = runBlocking {
+        val reads = AtomicInteger(0)
+        val scope = manualScope()
+        val store = newStore(
+            dataStore = ScriptedDataStore(reads) { CorruptionException("corrupted settings file") },
+            scope = scope,
+        )
+        try {
+            val result = withTimeout(2_000L) { store.awaitLoadedSettingsResult() }
+            assertTrue("safe helper must return failure", result.isFailure)
+            assertTrue(
+                "expected CorruptionException, got ${result.exceptionOrNull()}",
+                result.exceptionOrNull() is CorruptionException,
+            )
+            assertEquals(1, reads.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `retryable failure retry updates settingsFlow and load state`() = runBlocking {
+        val reads = AtomicInteger(0)
+        val scope = manualScope()
+        var fail = true
+        val store = newStore(
+            dataStore = ScriptedDataStore(reads) { if (fail) IOException("disk busy") else null },
+            scope = scope,
+        )
+        try {
+            val first = withTimeout(10_000L) { store.awaitLoadedSettingsResult() }
+            assertTrue(first.isFailure)
+            val failedState = store.settingsLoadState.value as SettingsLoadState.Failed
+            assertTrue(failedState.retryable)
+
+            fail = false
+            val retried = store.retryLoadingSettings().getOrThrow()
+            assertFalse(retried.init)
+            assertFalse("settingsFlow must expose retried settings", store.settingsFlow.value.init)
+            assertTrue(store.settingsLoadState.value is SettingsLoadState.Loaded)
+        } finally {
+            scope.cancel()
         }
     }
 }

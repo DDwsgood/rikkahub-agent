@@ -263,7 +263,7 @@ class CronReconcileWorker(
             // Keep-alive FGS: if the user opted in, bring it back on boot / package
             // replace (both map to KIND_BOOT). START_STICKY cannot cross a reboot, so
             // this is its only boot-time revive path.
-            runCatching {
+            me.rerere.rikkahub.utils.runSuspendCatching {
                 val settings = settingsStore.awaitLoadedSettings().takeIf { !it.init }
                 if (settings?.keepaliveEnabled == true) {
                     AgentKeepaliveService.start(applicationContext)

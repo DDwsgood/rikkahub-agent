@@ -3594,4 +3594,11 @@
   <string name="task_context_usage_label">Context %1$s</string>
   <string name="drawer_delete_artifact_title">Delete artifact?</string>
   <string name="drawer_delete_artifact_message">Remove \"%1$s\" from your artifacts list?</string>
+  <string name="settings_load_failed_title">Settings unavailable</string>
+  <string name="settings_load_failed_corrupted">The saved settings file is corrupted. Chat and automations are paused to avoid overwriting your data. You can reset settings to defaults; the corrupted original will be kept for backup.</string>
+  <string name="settings_load_failed_retryable">Settings could not be loaded right now. Check storage availability and try again.</string>
+  <string name="settings_load_recover">Reset settings</string>
+  <string name="settings_load_retry">Retry</string>
+  <string name="settings_load_working">Working…</string>
+  <string name="settings_load_recovery_failed">Operation failed: %1$s</string>
 </resources>

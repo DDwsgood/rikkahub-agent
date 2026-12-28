@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.skills
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -118,7 +119,13 @@ class SkillTestRunner(
 
             override suspend fun cleanup(conv: Conversation) {
                 runCatching { chatService.dropSession(conv.id) }
-                runCatching { conversationRepo.deleteConversation(conv) }
+                try {
+                    conversationRepo.deleteConversation(conv)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    runCatching { Log.w(TAG, "cleanup failed for ${conv.id}", t) }
+                }
             }
         }
     }
@@ -176,21 +183,23 @@ class SkillTestRunner(
 
         emit(TestRunState.Running(0L))
 
-        val assistantId = driver.currentAssistantId()
-        val conv = Conversation.ofId(
-            id = Uuid.random(),
-            assistantId = assistantId,
-            newConversation = true,
-        ).copy(title = "[Skill test] $skillName")
-
-        // Persist + register-as-headless BEFORE send. Same pattern as
-        // SubAgentEngine.executeRun — the order matters because a tool callback
-        // checking HeadlessConversations.isHeadless during dispatch would otherwise
-        // race the mark.
+        var conv: Conversation? = null
         var registered = false
         try {
-            driver.startConversation(conv)
-            HeadlessConversations.mark(conv.id)
+            val assistantId = driver.currentAssistantId()
+            val created = Conversation.ofId(
+                id = Uuid.random(),
+                assistantId = assistantId,
+                newConversation = true,
+            ).copy(title = "[Skill test] $skillName")
+            conv = created
+
+            // Persist + register-as-headless BEFORE send. Same pattern as
+            // SubAgentEngine.executeRun — the order matters because a tool callback
+            // checking HeadlessConversations.isHeadless during dispatch would otherwise
+            // race the mark.
+            driver.startConversation(created)
+            HeadlessConversations.mark(created.id)
             registered = true
 
             val composed = buildString {
@@ -203,30 +212,41 @@ class SkillTestRunner(
                 appendLine("User prompt:")
                 append(prompt)
             }
-            driver.send(conv, listOf(UIMessagePart.Text(composed)))
+            driver.send(created, listOf(UIMessagePart.Text(composed)))
 
-            val finishedInTime = driver.awaitGenerationDone(conv.id, timeoutMs)
+            val finishedInTime = driver.awaitGenerationDone(created.id, timeoutMs)
             if (!finishedInTime) {
                 emit(TestRunState.Error("tester_timeout", "exceeded ${timeoutMs / 1_000}s cap"))
                 return@flow
             }
 
-            val harvested = driver.harvest(conv.id)
+            val harvested = driver.harvest(created.id)
             if (harvested.text.isBlank() && harvested.imageUrls.isEmpty()) {
                 emit(TestRunState.Error("no_response", "the model returned no text or image parts"))
             } else {
                 emit(TestRunState.Done(harvested.text, harvested.imageUrls))
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             // Log via a runCatching so JVM tests (which don't stub android.util.Log) don't
             // explode. The error envelope below carries the same info to the UI.
             runCatching { Log.w(TAG, "runOnce failed for $skillName", t) }
             emit(TestRunState.Error(t::class.simpleName ?: "unknown", t.message))
         } finally {
-            if (registered) {
-                HeadlessConversations.unmark(conv.id)
+            val activeConv = conv
+            if (activeConv != null) {
+                if (registered) {
+                    HeadlessConversations.unmark(activeConv.id)
+                }
+                try {
+                    driver.cleanup(activeConv)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    runCatching { Log.w(TAG, "cleanup failed for $skillName", t) }
+                }
             }
-            runCatching { driver.cleanup(conv) }
         }
     }
 }

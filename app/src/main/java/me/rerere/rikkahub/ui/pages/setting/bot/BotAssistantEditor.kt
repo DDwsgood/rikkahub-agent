@@ -76,7 +76,7 @@ class BotAssistantEditor internal constructor(
         if (staleAssetUrls.isNotEmpty()) {
             // Re-check the committed settings so a rapid toggle back to an old asset (or another
             // assistant still referencing it) cannot be deleted while live settings need it.
-            val latest = runCatching { settingsStore.settingsFlowRaw.first() }.getOrNull() ?: return
+            val latest = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.settingsFlowRaw.first() }.getOrNull() ?: return
             val stillReferenced = latest.allReferencedAssetUrls()
             val urlsToDelete = staleAssetUrls.filterNot { it in stillReferenced }
             if (urlsToDelete.isNotEmpty()) {

@@ -51,7 +51,7 @@ internal suspend fun updateSettingsWithAssetCleanup(
     if (staleUrls.isEmpty()) return
 
     // SettingsStore.update returns normally only after the DataStore transaction commits.
-    val latest = runCatching { settingsStore.settingsFlowRaw.first() }.getOrNull() ?: return
+    val latest = me.rerere.rikkahub.utils.runSuspendCatching { settingsStore.settingsFlowRaw.first() }.getOrNull() ?: return
     val stillReferenced = latest.allReferencedAssetUrls()
     val urlsToDelete = staleUrls.filterNot { it in stillReferenced }.distinct()
     if (urlsToDelete.isEmpty()) return

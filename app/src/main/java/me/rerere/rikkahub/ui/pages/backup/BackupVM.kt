@@ -26,6 +26,7 @@ import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.rikkahub.data.sync.S3BackupItem
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.utils.UiState
+import me.rerere.rikkahub.utils.runSuspendCatching
 import java.io.File
 
 private const val TAG = "BackupVM"
@@ -46,10 +47,15 @@ class BackupVM(
     val webDavBackupItems = MutableStateFlow<UiState<List<WebDavBackupItem>>>(UiState.Idle)
     val s3BackupItems = MutableStateFlow<UiState<List<S3BackupItem>>>(UiState.Idle)
     val localBackupItems = MutableStateFlow(WebDavConfig.BackupItem.entries.toList())
+    val settingsLoadError = MutableStateFlow<String?>(null)
 
     init {
         viewModelScope.launch {
-            val current = settingsStore.awaitLoadedSettings()
+            val current = settingsStore.awaitLoadedSettingsResult().getOrElse { t ->
+                settingsLoadError.value = "${t::class.simpleName}: ${t.message.orEmpty()}"
+                return@launch
+            }
+            settingsLoadError.value = null
             if (current.webDavConfig.url.isNotBlank()) loadBackupFileItems()
             if (current.s3Config.endpoint.isNotBlank()) loadS3BackupFileItems()
         }
@@ -89,11 +95,17 @@ class BackupVM(
 
     fun loadBackupFileItems() {
         viewModelScope.launch {
-            if (settingsStore.awaitLoadedSettings().webDavConfig.url.isBlank()) {
+            val current = settingsStore.awaitLoadedSettingsResult().getOrElse { t ->
+                settingsLoadError.value = "${t::class.simpleName}: ${t.message.orEmpty()}"
+                webDavBackupItems.emit(UiState.Error(t))
+                return@launch
+            }
+            settingsLoadError.value = null
+            if (current.webDavConfig.url.isBlank()) {
                 webDavBackupItems.emit(UiState.Idle)
                 return@launch
             }
-            runCatching {
+            runSuspendCatching {
                 webDavBackupItems.emit(UiState.Loading)
                 webDavBackupItems.emit(
                     value = UiState.Success(
@@ -213,11 +225,17 @@ class BackupVM(
     // S3 Backup methods
     fun loadS3BackupFileItems() {
         viewModelScope.launch {
-            if (settingsStore.awaitLoadedSettings().s3Config.endpoint.isBlank()) {
+            val current = settingsStore.awaitLoadedSettingsResult().getOrElse { t ->
+                settingsLoadError.value = "${t::class.simpleName}: ${t.message.orEmpty()}"
+                s3BackupItems.emit(UiState.Error(t))
+                return@launch
+            }
+            settingsLoadError.value = null
+            if (current.s3Config.endpoint.isBlank()) {
                 s3BackupItems.emit(UiState.Idle)
                 return@launch
             }
-            runCatching {
+            runSuspendCatching {
                 s3BackupItems.emit(UiState.Loading)
                 s3BackupItems.emit(
                     value = UiState.Success(

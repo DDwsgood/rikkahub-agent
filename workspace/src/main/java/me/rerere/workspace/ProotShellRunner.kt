@@ -229,6 +229,7 @@ class ProotShellRunner(
         val command = mutableListOf(
             proot.absolutePath,
             "--root-id",
+            // 5.1.107.105 修复了 link2symlink 在共享存储建链失败时丢失原文件的问题, 参数保持不变
             "--link2symlink",
             "--kill-on-exit",
             "-r",

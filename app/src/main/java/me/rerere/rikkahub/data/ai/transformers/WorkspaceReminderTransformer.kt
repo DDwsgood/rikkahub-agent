@@ -156,6 +156,9 @@ private fun buildWorkspacePrompt(
         val publicPath = me.rerere.rikkahub.data.preferences.WorkspaceSharedDirPreferences.displayPath(workspace.name, workspace.id)
         appendLine("- Shared folder `/shared` (backed by `/sdcard/$publicPath`) is visible in Android file managers; writes prompt for approval.")
     }
+    if (sdcardMode != me.rerere.workspace.WorkspaceSdcardMode.NONE || sharedDirMounted) {
+        appendLine("- Android shared storage supports neither symbolic nor hard links: `ln` fails there with a permission error. Tools that rely on links (such as package managers that create symlinks) can break there, so run them in `/workspace` and copy the results back. `git` hard-link failures fall back to rename, so `git add`/`commit` can work, but `/workspace` remains the safer place for repositories.")
+    }
     appendLine("- Workspace tools: `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_create_folder`, `workspace_read_folder`, `workspace_export_to_downloads`, `workspace_shell`.")
     appendLine("- Keep only projects meant to persist in `/workspace`, in their own subdirectory, never loose in its root; everything else goes in `/tmp` (cleared on app restart and by `clean_tmp`).")
     appendLine("Skills: /skills/<name>/SKILL.md. /upload is READ-ONLY; edit copies in /workspace.")

@@ -12,6 +12,9 @@ class RootfsPatcher {
     fun patch(linuxDir: File, options: RootfsPatchOptions = RootfsPatchOptions()) = synchronized(patchLock) {
         if (!File(linuxDir, "etc").isDirectory) return@synchronized
         // PRoot runs under the app UID. Never chmod a guest-controlled pathname.
+        // 客机 /tmp 由 ProotShellRunner/TerminalSession 绑定到应用私有的 <workspace>/tmp/guest,
+        // 启动清理也只清 rootfs tmp/var/tmp 内容而不重建 0777; 故不移植上游对 rootfs tmp 的
+        // 宿主机 chmod 1777 (宿主路径会跟随客机软链接, 且没有 world-writable 目录需要粘滞位)。
         for (path in listOf("tmp", "var/tmp", "root")) {
             WorkspaceSafeFiles.withPinnedDir(linuxDir, path.split('/'), createMissing = true) { _, _ -> }
         }

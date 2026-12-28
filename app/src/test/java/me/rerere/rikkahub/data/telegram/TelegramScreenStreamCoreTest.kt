@@ -24,6 +24,7 @@ class TelegramScreenStreamCoreTest {
         var capture: suspend (Int) -> FakeCapture? = { FakeCapture() },
         var writeCache: (FakeCapture, String) -> File? = { c, _ -> File("${c.id}.png") },
         var sendPhoto: suspend (Long, File, String) -> Unit = { _, _, _ -> },
+        var authorizeSend: suspend (String, Long) -> Boolean = { _, _ -> true },
     ) {
         var settleCalls = 0
         var evaluateCalls = 0
@@ -65,6 +66,7 @@ class TelegramScreenStreamCoreTest {
             logInfo = { logs.add(it) },
             logWarn = { message, _ -> logs.add(message) },
             logDebug = { logs.add(it) },
+            authorizeSend = { convId, chatId -> authorizeSend(convId, chatId) },
         )
     }
 
@@ -237,23 +239,30 @@ class TelegramScreenStreamCoreTest {
     }
 
     @Test
-    fun `stream toggle read failure keeps stream enabled only behind safety gate`() = runBlocking {
-        val blocked = Fixture(
-            streamEnabledThrows = true,
-            evaluate = { _, _, _ ->
-                ScreenStreamSafetyEvaluation.Blocked(
-                    ScreenSafetyVerdict.Deny("protected_app", "payment", "com.eg.android.AlipayGphone", "screenshot_stream")
-                )
-            },
-        )
-        blocked.core.streamIfHeadless(headless, "Tap")
-        assertEquals(0, blocked.captureCalls)
-        assertEquals(1, blocked.blocked.size)
+    fun `stream toggle read failure fails closed without capture or send`() = runBlocking {
+        val fixture = Fixture(streamEnabledThrows = true)
+        fixture.core.streamIfHeadless(headless, "Tap")
+        assertEquals(0, fixture.settleCalls)
+        assertEquals(0, fixture.evaluateCalls)
+        assertEquals(0, fixture.captureCalls)
+        assertEquals(0, fixture.cacheCalls)
+        assertTrue(fixture.sendCalls.isEmpty())
+        assertTrue(fixture.blocked.isEmpty())
+    }
 
-        val allowed = Fixture(streamEnabledThrows = true)
-        allowed.core.streamIfHeadless(headless, "Tap")
-        assertEquals(1, allowed.captureCalls)
-        assertEquals(1, allowed.sendCalls.size)
+    @Test
+    fun `send authorization recheck denial prevents sendPhoto and stream signal`() = runBlocking {
+        val fixture = Fixture(authorizeSend = { _, _ -> false })
+        fixture.core.streamIfHeadless(headless, "Tap")
+        assertEquals(1, fixture.captureCalls)
+        assertEquals(1, fixture.cacheCalls)
+        assertTrue("revoked destination must not receive sendPhoto", fixture.sendCalls.isEmpty())
+        assertTrue("revoked destination must not signal streamed", fixture.streamed.isEmpty())
+
+        val throwing = Fixture(authorizeSend = { _, _ -> error("prefs unreadable") })
+        throwing.core.streamIfHeadless(headless, "Tap")
+        assertTrue(throwing.sendCalls.isEmpty())
+        assertTrue(throwing.streamed.isEmpty())
     }
 
     @Test

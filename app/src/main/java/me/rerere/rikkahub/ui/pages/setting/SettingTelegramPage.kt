@@ -108,6 +108,7 @@ fun SettingTelegramPage() {
     fun stopService() {
         scope.launch {
             prefs.update { it.copy(enabled = false) }
+            TelegramBotService.cancelActiveTurnsForDisable()
             TelegramBotService.stop(context)
         }
     }

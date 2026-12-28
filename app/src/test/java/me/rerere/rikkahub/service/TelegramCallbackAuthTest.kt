@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * P1-08 callback/approval authorization policy:
@@ -103,6 +104,151 @@ class TelegramCallbackAuthTest {
     }
 
     @Test
+    fun `escalation tool approval for config tools is rejected in supergroup and allowed in private`() {
+        val toolName = "telegram_set_token"
+        val supergroupRejection = telegramEscalationToolApprovalRejection(
+            chatType = TelegramChatType.SUPERGROUP,
+            kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL,
+            toolName = toolName,
+        )
+        assertEquals("Configuration tools require approval in a private chat", supergroupRejection)
+        assertTrue(
+            "group escalation approval must be refused",
+            supergroupRejection != null,
+        )
+        assertTrue(
+            "private escalation approval must be allowed",
+            telegramEscalationToolApprovalRejection(
+                chatType = TelegramChatType.PRIVATE,
+                kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL,
+                toolName = toolName,
+            ) == null,
+        )
+        assertTrue(
+            "non-config tool escalation stays allowed in groups",
+            telegramEscalationToolApprovalRejection(
+                chatType = TelegramChatType.SUPERGROUP,
+                kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL,
+                toolName = "workspace_shell",
+            ) == null,
+        )
+        assertTrue(
+            "capability/clarification escalations are unaffected",
+            telegramEscalationToolApprovalRejection(
+                chatType = TelegramChatType.SUPERGROUP,
+                kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST,
+                toolName = null,
+            ) == null,
+        )
+        for (configTool in TELEGRAM_CONFIG_TOOL_NAMES) {
+            assertTrue(
+                "$configTool escalation must be denied in supergroup",
+                telegramEscalationToolApprovalRejection(
+                    chatType = TelegramChatType.SUPERGROUP,
+                    kind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL,
+                    toolName = configTool,
+                ) != null,
+            )
+        }
+    }
+
+    @Test
+    fun `escalation forwarding targets exclude groups for config tools and keep private chats`() {
+        val configKind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL
+        val capabilityKind = me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST
+        val groupId = -100123L
+        val privateId = 42L
+
+        assertTrue(
+            "group-only whitelist must not receive config-tool escalation",
+            selectTelegramEscalationForwardChat(
+                defaultChatId = groupId,
+                mappedChats = listOf(groupId),
+                whitelist = setOf(groupId),
+                kind = configKind,
+                toolName = "telegram_set_token",
+            ) == null,
+        )
+        assertTrue(
+            "single group whitelist entry must not fall back for config-tool escalation",
+            selectTelegramEscalationForwardChat(
+                defaultChatId = null,
+                mappedChats = emptyList(),
+                whitelist = setOf(groupId),
+                kind = configKind,
+                toolName = "telegram_set_token",
+            ) == null,
+        )
+        assertEquals(
+            "private whitelist receives config-tool escalation",
+            privateId,
+            selectTelegramEscalationForwardChat(
+                defaultChatId = privateId,
+                mappedChats = emptyList(),
+                whitelist = setOf(privateId),
+                kind = configKind,
+                toolName = "telegram_set_token",
+            ),
+        )
+        assertEquals(
+            "group default is skipped in favour of an authorized mapped private chat",
+            privateId,
+            selectTelegramEscalationForwardChat(
+                defaultChatId = groupId,
+                mappedChats = listOf(privateId, groupId),
+                whitelist = setOf(groupId, privateId),
+                kind = configKind,
+                toolName = "telegram_set_token",
+            ),
+        )
+        assertEquals(
+            "non-config tool escalation may still target a whitelisted group",
+            groupId,
+            selectTelegramEscalationForwardChat(
+                defaultChatId = groupId,
+                mappedChats = emptyList(),
+                whitelist = setOf(groupId, privateId),
+                kind = configKind,
+                toolName = "workspace_shell",
+            ),
+        )
+        assertEquals(
+            "capability escalation may still target a whitelisted group",
+            groupId,
+            selectTelegramEscalationForwardChat(
+                defaultChatId = groupId,
+                mappedChats = emptyList(),
+                whitelist = setOf(groupId),
+                kind = capabilityKind,
+                toolName = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `escalation callback handler gates tool approval before consuming token and calling ChatService`() {
+        val source = repoFile("src/main/java/me/rerere/rikkahub/service/TelegramBotService.kt").readText()
+        val start = source.indexOf("private suspend fun handleEscalationCallback(")
+        val end = source.indexOf("private fun startInForeground", start)
+        assertTrue("could not locate handleEscalationCallback", start >= 0 && end > start)
+        val body = source.substring(start, end)
+        val peekIndex = body.indexOf("EscalationPickRegistry.peek(token)")
+        val gateIndex = body.indexOf("isTelegramToolApprovalAllowed(cq.chatType, pending.toolName")
+        val resolveIndex = body.indexOf("EscalationPickRegistry.resolve(token)")
+        val approvalIndex = body.indexOf("chatService.handleToolApproval(")
+        assertTrue("callback must peek before policy check", peekIndex >= 0 && gateIndex > peekIndex)
+        assertTrue("rejected callback must return before consuming token", resolveIndex > gateIndex)
+        assertTrue("policy check must precede handleToolApproval", approvalIndex > gateIndex)
+        val watcherStart = source.indexOf("private suspend fun watchPendingEscalationsForTelegram(")
+        val watcherEnd = source.indexOf("private fun buildEscalationPromptText", watcherStart)
+        assertTrue(watcherStart >= 0 && watcherEnd > watcherStart)
+        assertTrue(
+            "escalation watcher must use the filtered target selector",
+            source.substring(watcherStart, watcherEnd).contains("selectTelegramEscalationForwardChat("),
+        )
+    }
+
+    @Test
     fun `callback sender must be authorized by chat type whitelist rules`() {
         val groupCfg = TelegramBotConfig(token = token, enabled = true, whitelist = setOf(-100123L))
         assertFalse(
@@ -159,4 +305,8 @@ class TelegramCallbackAuthTest {
         assertTrue(shouldDeleteTelegramMappingOnWhitelistChange(42L, setOf(7L)))
         assertFalse(shouldDeleteTelegramMappingOnWhitelistChange(-100123L, setOf(7L)))
     }
+
+    private fun repoFile(path: String): File =
+        listOf(File(path), File("app/$path")).firstOrNull { it.isFile }
+            ?: error("could not find $path")
 }

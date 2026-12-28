@@ -135,6 +135,22 @@ class TelegramTokenSettingsTest {
     }
 
     @Test
+    fun `verify failure passes trimmed candidate secret into error redaction`() = withTempPrefs { prefs, _ ->
+        seedOldToken(prefs)
+        val shortCandidate = "777:shortcand"
+
+        // A custom/legacy client throwing a non-token-shaped candidate exception must not
+        // leak the short candidate token through the classified envelope.
+        val env = verifyAndPersistTelegramToken(prefs, "  $shortCandidate  ") {
+            throw IOException("verification failed for $shortCandidate")
+        }
+
+        assertEquals("network_error", env["error"]?.jsonPrimitive?.content)
+        assertFalse(env.toString().contains(shortCandidate))
+        assertEquals(oldToken, prefs.current().token)
+    }
+
+    @Test
     fun `successful verification trims persists token and resets bound poll progress`() =
         withTempPrefs { prefs, _ ->
             seedOldToken(prefs)

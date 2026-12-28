@@ -368,6 +368,12 @@ internal object DebugConfigImporter {
             }
 
             plan.telegram?.let { spec ->
+                if (spec.enabled == false) {
+                    // Disable import path: cancel Telegram-owned appScope generations before
+                    // stopping the service (the service-scope watcher may not get to finish).
+                    runCatching { TelegramBotService.cancelActiveTurnsForDisable() }
+                    runCatching { TelegramBotService.stop(context) }
+                }
                 if (spec.start == true) {
                     telegramStartRequested = true
                     runCatching { TelegramBotService.start(context) }.onFailure {

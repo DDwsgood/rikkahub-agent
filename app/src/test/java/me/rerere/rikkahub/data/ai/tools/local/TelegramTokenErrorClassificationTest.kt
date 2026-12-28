@@ -127,4 +127,23 @@ class TelegramTokenErrorClassificationTest {
             assertTrue("has recovery", env.containsKey("recovery"))
         }
     }
+
+    @Test
+    fun `classifyTokenVerifyError scrubs short candidate secret in malformed url and network errors`() {
+        val shortCandidate = "123:short"
+        val invalidUrlEnv = classifyTokenVerifyError(
+            IllegalArgumentException("unexpected url: https://api.telegram.org/bot$shortCandidate/getMe"),
+            candidateSecret = shortCandidate,
+        )
+        assertEquals("token_invalid", invalidUrlEnv["error"]?.jsonPrimitive?.content)
+        assertTrue(invalidUrlEnv.toString().contains("token_invalid"))
+        assertTrue(!invalidUrlEnv.toString().contains(shortCandidate))
+
+        val networkEnv = classifyTokenVerifyError(
+            IOException("connect failed while sending $shortCandidate"),
+            candidateSecret = shortCandidate,
+        )
+        assertEquals("network_error", networkEnv["error"]?.jsonPrimitive?.content)
+        assertTrue(!networkEnv.toString().contains(shortCandidate))
+    }
 }

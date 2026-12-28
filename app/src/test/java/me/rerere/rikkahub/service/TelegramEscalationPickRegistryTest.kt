@@ -36,6 +36,24 @@ class TelegramEscalationPickRegistryTest {
     }
 
     @Test
+    fun `peek does not consume a token before authorization checks`() {
+        val taskId = Uuid.random()
+        val token = EscalationPickRegistry.register(taskId, "esc-peek", "tool_approval", nowMs = 1_000L)
+
+        val first = EscalationPickRegistry.peek(token, nowMs = 1_000L)
+        assertNotNull(first)
+        val second = EscalationPickRegistry.peek(token, nowMs = 1_001L)
+        assertNotNull("peek must be non-consuming", second)
+        assertEquals("esc-peek", second!!.escalationId)
+
+        val resolved = EscalationPickRegistry.resolve(token, nowMs = 1_002L)
+        assertNotNull(resolved)
+        assertEquals(taskId, resolved!!.taskConversationId)
+        assertNull("resolve still consumes after peek", EscalationPickRegistry.peek(token, nowMs = 1_003L))
+        assertEquals(0, EscalationPickRegistry.count())
+    }
+
+    @Test
     fun `expired tokens are rejected and evicted`() {
         val now = 1_000L
         val stillValid = EscalationPickRegistry.register(Uuid.random(), "esc-valid", "clarification", nowMs = now)

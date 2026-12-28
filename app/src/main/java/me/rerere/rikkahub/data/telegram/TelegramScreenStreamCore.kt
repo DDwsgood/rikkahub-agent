@@ -43,6 +43,7 @@ internal class TelegramScreenStreamCore<C : Any>(
     private val logInfo: (String) -> Unit = {},
     private val logWarn: (String, Throwable?) -> Unit = { _, _ -> },
     private val logDebug: (String) -> Unit = {},
+    private val authorizeSend: suspend (conversationId: String, chatId: Long) -> Boolean = { _, _ -> true },
 ) {
     suspend fun streamIfHeadless(
         invocationContext: ToolInvocationContext?,
@@ -55,9 +56,9 @@ internal class TelegramScreenStreamCore<C : Any>(
         } catch (c: CancellationException) {
             throw c
         } catch (t: Throwable) {
-            // Keep the stream path enabled only behind the fail-closed safety gate below.
+            // Fail closed: a failed preference read must never enable outbound screenshots.
             logWarn("streamIfHeadless: stream toggle read failed", t)
-            true
+            false
         }
         if (!enabled) return
 
@@ -122,6 +123,19 @@ internal class TelegramScreenStreamCore<C : Any>(
         }
         safeRecycle(captured)
 
+        val stillAuthorized = try {
+            authorizeSend(convId, chatId)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            logWarn("streamIfHeadless: destination authorization check failed", t)
+            false
+        }
+        if (!stillAuthorized) {
+            logDebug("streamIfHeadless: destination authorization revoked before send")
+            return
+        }
+
         try {
             sendPhoto(chatId, file, buildCaption(actionLabel))
             onStreamed(convId)
@@ -179,4 +193,58 @@ internal class TelegramScreenStreamCore<C : Any>(
     internal fun buildCaption(actionLabel: String): String =
         if (actionLabel.length <= MAX_STREAM_CAPTION_CHARS) actionLabel
         else actionLabel.substring(0, MAX_STREAM_CAPTION_CHARS - 1) + "…"
+}
+
+/**
+ * Resolves the destination chat for an auto-streamed screenshot using live config and mapping
+ * state. Prefers the active Telegram turn's exact chat id (multi-chat conversations can have
+ * several mappings), and fails closed on read errors, disabled/blank-token configs, revoked
+ * whitelist/active-sender authorization, missing mappings, or ambiguous fallback mappings.
+ */
+internal suspend fun resolveAuthorizedTelegramScreenChatId(
+    conversationId: String,
+    loadConfig: suspend () -> TelegramBotConfig,
+    lookupActiveTurnChatId: suspend (conversationId: String) -> Long?,
+    lookupMappedChatIds: suspend (conversationId: String) -> List<Long>,
+    activeSendersForChat: (Long) -> Set<Long>,
+): Long? {
+    val cfg = try {
+        loadConfig()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        return null
+    }
+    if (!cfg.isUsable) return null
+
+    val mappedChatIds = try {
+        lookupMappedChatIds(conversationId).distinct()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        return null
+    }
+    if (mappedChatIds.isEmpty()) return null
+
+    val activeChatId = try {
+        lookupActiveTurnChatId(conversationId)
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        null
+    }
+    if (activeChatId != null) {
+        // The active turn's exact chat must still have a valid mapping and live authorization.
+        if (activeChatId !in mappedChatIds) return null
+        return activeChatId.takeIf {
+            isTelegramScreenStreamChatAuthorized(cfg, it, activeSendersForChat(it))
+        }
+    }
+
+    // Fallback: only route when the conversation has a single unambiguous mapping.
+    if (mappedChatIds.size != 1) return null
+    val chatId = mappedChatIds.single()
+    return chatId.takeIf {
+        isTelegramScreenStreamChatAuthorized(cfg, it, activeSendersForChat(it))
+    }
 }

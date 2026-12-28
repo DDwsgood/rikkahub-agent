@@ -228,12 +228,22 @@ internal fun telegramOutboundMediaRoots(filesDir: File, cacheDir: File): List<Fi
 internal fun isTelegramChatRevokedOnWhitelistChange(
     chatId: Long,
     whitelist: Set<Long>,
-    lastAuthorizedSenderId: Long?,
+    activeSenderIds: Set<Long>,
 ): Boolean {
     if (whitelist.isEmpty()) return true
-    if (lastAuthorizedSenderId != null && lastAuthorizedSenderId !in whitelist) return true
+    if (activeSenderIds.any { it !in whitelist }) return true
     return chatId >= 0 && chatId !in whitelist
 }
+
+internal fun isTelegramChatRevokedOnWhitelistChange(
+    chatId: Long,
+    whitelist: Set<Long>,
+    lastAuthorizedSenderId: Long?,
+): Boolean = isTelegramChatRevokedOnWhitelistChange(
+    chatId = chatId,
+    whitelist = whitelist,
+    activeSenderIds = lastAuthorizedSenderId?.let { setOf(it) } ?: emptySet(),
+)
 
 internal fun shouldDeleteTelegramMappingOnWhitelistChange(
     chatId: Long,
@@ -243,4 +253,80 @@ internal fun shouldDeleteTelegramMappingOnWhitelistChange(
     // Telegram group/supergroup chat ids are negative; their mappings are keyed by group
     // chat while authorization is sender-based. Only private chats are revoked by chat id.
     return chatId >= 0 && chatId !in whitelist
+}
+
+/**
+ * Tracks the set of whitelisted senders observed in each chat. Group/supergroup chats can
+ * legitimately have multiple whitelisted senders; a single last-sender slot would miss a
+ * revocation of an earlier active sender after another sender sent a message.
+ */
+internal class TelegramActiveSenderTracker {
+    private val sendersByChat = ConcurrentHashMap<Long, MutableSet<Long>>()
+
+    fun record(chatId: Long, senderId: Long?) {
+        if (senderId == null) return
+        sendersByChat.computeIfAbsent(chatId) {
+            java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+        }.add(senderId)
+    }
+
+    fun sendersFor(chatId: Long): Set<Long> = sendersByChat[chatId]?.toSet() ?: emptySet()
+
+    fun chatIds(): Set<Long> = sendersByChat.keys.toSet()
+
+    fun clearChat(chatId: Long) {
+        sendersByChat.remove(chatId)
+    }
+
+    fun clearAll() {
+        sendersByChat.clear()
+    }
+
+    /** Removes senders no longer in [whitelist]; returns the removed sender ids. */
+    fun pruneToWhitelist(chatId: Long, whitelist: Set<Long>): Set<Long> {
+        val senders = sendersByChat[chatId] ?: return emptySet()
+        val removed = senders.filter { it !in whitelist }.toSet()
+        if (removed.isNotEmpty()) {
+            senders.removeAll(removed)
+            if (senders.isEmpty()) sendersByChat.remove(chatId, senders)
+        }
+        return removed
+    }
+}
+
+/** Chat ids whose mapping/active turn is revoked by the latest whitelist snapshot. */
+internal fun planTelegramWhitelistRevocations(
+    candidateChats: Collection<Long>,
+    whitelist: Set<Long>,
+    activeSenderIdsForChat: (Long) -> Set<Long>,
+): Set<Long> = candidateChats
+    .asSequence()
+    .distinct()
+    .filter { chatId ->
+        isTelegramChatRevokedOnWhitelistChange(
+            chatId = chatId,
+            whitelist = whitelist,
+            activeSenderIds = activeSenderIdsForChat(chatId),
+        )
+    }
+    .toSet()
+
+/**
+ * Live authorization for Telegram screenshot streaming. Requires a usable config (enabled +
+ * non-blank token) and a whitelisted destination: private chat id in the whitelist, or for a
+ * group/supergroup at least one currently recorded active sender in the whitelist (group chat
+ * id alone never authorizes group streaming).
+ */
+internal fun isTelegramScreenStreamChatAuthorized(
+    cfg: TelegramBotConfig?,
+    chatId: Long,
+    activeSenderIds: Set<Long>,
+): Boolean {
+    if (cfg == null || !cfg.isUsable) return false
+    if (chatId == 0L) return false
+    return if (chatId > 0) {
+        chatId in cfg.whitelist
+    } else {
+        activeSenderIds.any { it in cfg.whitelist }
+    }
 }

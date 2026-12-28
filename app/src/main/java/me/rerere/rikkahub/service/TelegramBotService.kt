@@ -71,6 +71,7 @@ import me.rerere.rikkahub.data.repository.TaskArtifactRepository
 import me.rerere.rikkahub.data.repository.TaskSessionRepository
 import me.rerere.rikkahub.data.repository.TelegramChatRepository
 import me.rerere.rikkahub.data.telegram.AttachmentKind
+import me.rerere.rikkahub.data.telegram.TelegramActiveSenderTracker
 import me.rerere.rikkahub.data.telegram.TelegramApiException
 import me.rerere.rikkahub.data.telegram.TelegramApprovalScopeChoice
 import me.rerere.rikkahub.data.telegram.TelegramAuthGate
@@ -88,11 +89,11 @@ import me.rerere.rikkahub.data.telegram.TelegramUpdateIdDeduper
 import me.rerere.rikkahub.data.telegram.advanceTelegramOffset
 import me.rerere.rikkahub.data.telegram.isTelegramApprovalScopeAllowed
 import me.rerere.rikkahub.data.telegram.isTelegramAuthorized
-import me.rerere.rikkahub.data.telegram.isTelegramChatRevokedOnWhitelistChange
 import me.rerere.rikkahub.data.telegram.isTelegramToolApprovalAllowed
 import me.rerere.rikkahub.data.telegram.parseCallbackQuery
 import me.rerere.rikkahub.data.telegram.parseIncoming
 import me.rerere.rikkahub.data.telegram.parseMyChatMember
+import me.rerere.rikkahub.data.telegram.planTelegramWhitelistRevocations
 import me.rerere.rikkahub.data.telegram.shouldDeleteTelegramMappingOnWhitelistChange
 import me.rerere.rikkahub.data.telegram.telegramTokenFingerprint
 import kotlinx.serialization.json.JsonObject
@@ -118,6 +119,7 @@ class TelegramBotService : Service() {
     // it's Koin-managed there.
     internal val prefs: TelegramBotPreferences by inject()
     internal val client: TelegramBotClient by inject()
+    internal val activeSenderTracker: TelegramActiveSenderTracker by inject()
     internal val chatService: ChatService by inject()
     internal val conversationRepo: ConversationRepository by inject()
     internal val chatRepo: TelegramChatRepository by inject()
@@ -189,13 +191,16 @@ class TelegramBotService : Service() {
      *  /new and /stop on shared MAIN_BOT_CONVERSATION_ID never cancel an unrelated phone turn. */
     internal val activeGenerationJobsByChat = java.util.concurrent.ConcurrentHashMap<Long, Job>()
 
+    /** Active/parked Telegram turn conversation per chat, used by shutdown cleanup even after
+     *  the service scope is cancelled so ChatService's appScope generation job is stopped. */
+    internal val ownedTurnConversationByChat = java.util.concurrent.ConcurrentHashMap<Long, Uuid>()
+
     /**
      * Live authorization gate: always re-reads DataStore (never trusts the poll-cycle cfg
      * snapshot) and tracks per-chat revocation generations so in-flight handlers cannot write
      * back mappings or send messages after whitelist revocation / disable.
      */
     private val authGate = TelegramAuthGate { prefs.current() }
-    private val lastAuthorizedSenderByChat = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 
     private fun authEpochFor(chatId: Long): Long = authGate.generationFor(chatId)
 
@@ -204,7 +209,7 @@ class TelegramBotService : Service() {
     }
 
     private fun recordAuthorizedActor(chatId: Long, senderId: Long?) {
-        if (senderId != null) lastAuthorizedSenderByChat[chatId] = senderId
+        activeSenderTracker.record(chatId, senderId)
     }
 
     private suspend fun authorizeActorNow(
@@ -333,6 +338,7 @@ class TelegramBotService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeServiceRef.set(this)
         // Do NOT call startForeground here. Android 12+ ForegroundServiceStartNotAllowedException
         // will fire on any auto-revive (START_STICKY / process restart / etc.) because the
         // foreground "ticket" only exists when the service was explicitly started via
@@ -412,11 +418,66 @@ class TelegramBotService : Service() {
         setRunning(false)
         setPollWakeLockHeld(false)
         escalationBridgeJob = null
+        // Capture + cancel Telegram-owned generation/turn jobs BEFORE cancelling the service
+        // scope: handleLlmTurn's finally removes registry entries when its coroutine is
+        // cancelled, so the appScope ChatService generation needs an independent shutdown.
+        beginShutdownActiveTurns("onDestroy")
         forwardedEscalations.clear()
         EscalationPickRegistry.clear()
         TelegramCallbackTokenRegistry.clear()
         scope.cancel()
+        activeServiceRef.compareAndSet(this, null)
         super.onDestroy()
+    }
+
+    /**
+     * Cancels all Telegram-owned generation/turn jobs tracked by this service instance and
+     * launches the suspend ChatService owned-turn stop in a process-lifetime cleanup scope
+     * using NonCancellable. Safe to call from onDestroy / disable triggers; the map snapshot is
+     * consumed atomically-ish via remove so repeated calls do not duplicate owned stops.
+     */
+    internal fun beginShutdownActiveTurns(reason: String): Int {
+        val entries = captureTelegramTurnShutdownEntries(
+            activeGenerationJobsByChat = activeGenerationJobsByChat,
+            turnJobs = turnJobs,
+            ownedTurnConversationByChat = ownedTurnConversationByChat,
+        )
+        for (entry in entries) {
+            bumpAuthEpoch(entry.chatId)
+            isolatedScratchpadChats.remove(entry.chatId)
+            activeSenderTracker.clearChat(entry.chatId)
+            ApprovalPromptRegistry.clearChat(entry.chatId)
+            clearClarifyForChat(entry.chatId)
+            forgetForwardedEscalationsForChat(entry.chatId)
+        }
+        activeSenderTracker.clearAll()
+        if (entries.isNotEmpty()) {
+            telegramTurnShutdownScope.launch {
+                stopTelegramTurnShutdownEntries(
+                    entries = entries,
+                    resolveConversationId = { chatId ->
+                        me.rerere.rikkahub.utils.runSuspendCatching {
+                            chatRepo.getByChatId(chatId)?.conversationId
+                                ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                        }.getOrNull()
+                    },
+                    stopOwnedTurn = { chatId, convId, ownedJob ->
+                        chatService.stopGenerationForOwnedTurn(
+                            conversationId = convId,
+                            ownedJob = ownedJob,
+                            requestingTelegramChatId = chatId,
+                        )
+                    },
+                    onChatShutdown = { chatId ->
+                        android.util.Log.i(
+                            TAG,
+                            "beginShutdownActiveTurns($reason): stopping owned turn for chat=$chatId",
+                        )
+                    },
+                )
+            }
+        }
+        return entries.size
     }
 
     /**
@@ -443,10 +504,13 @@ class TelegramBotService : Service() {
                 val mappedChats = runCatching {
                     chatRepo.listByConversationId(taskId.toString()).map { it.chatId }
                 }.getOrDefault(emptyList())
-                val targetChat = cfg.defaultChatId?.takeIf { it in cfg.whitelist }
-                    ?: mappedChats.firstOrNull { it in cfg.whitelist }
-                    ?: cfg.whitelist.singleOrNull()
-                    ?: continue
+                val targetChat = selectTelegramEscalationForwardChat(
+                    defaultChatId = cfg.defaultChatId,
+                    mappedChats = mappedChats,
+                    whitelist = cfg.whitelist,
+                    kind = esc.kind,
+                    toolName = esc.toolName,
+                ) ?: continue
                 val token = EscalationPickRegistry.register(taskId, esc.id, esc.kind)
                 val body = buildEscalationPromptText(esc)
                 val keyboard = buildEscalationApprovalKeyboard(token, esc.kind, esc.options)
@@ -485,7 +549,7 @@ class TelegramBotService : Service() {
                     appendLine("<i>${TelegramHtmlRenderer.escape(esc.blockingReason.take(300))}</i>")
                 }
                 esc.toolArgsPreview?.takeIf { it.isNotBlank() }?.let { preview ->
-                    val redacted = me.rerere.rikkahub.data.bot.ConversationRedactor.redact(preview).take(600)
+                    val redacted = redactTelegramDisplay(preview).take(600)
                     appendLine("<pre>${TelegramHtmlRenderer.escape(redacted)}</pre>")
                 }
             }
@@ -532,21 +596,48 @@ class TelegramBotService : Service() {
             client.answerCallbackQuery(cq.callbackQueryId, "Global grants are only allowed in private chats")
             return
         }
-        val target = EscalationPickRegistry.resolve(token) ?: run {
+        val peeked = EscalationPickRegistry.peek(token) ?: run {
             client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
             return
         }
-        val pending = escalationCoordinator.getPending(target.taskConversationId)
-        if (pending == null || pending.id != target.escalationId) {
+        val pending = escalationCoordinator.getPending(peeked.taskConversationId)
+        if (pending == null || pending.id != peeked.escalationId) {
             client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
             return
         }
-        val key = "${target.taskConversationId}|${target.escalationId}"
+        val key = "${peeked.taskConversationId}|${peeked.escalationId}"
         forwardedEscalations[key]?.let { forwarded ->
             if (forwarded.chatId != cq.chatId) {
                 client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
                 return
             }
+        }
+        // P1-2: background tool-approval escalations must enforce the same private-chat-only
+        // rule as inline approval keyboards before consuming the token or calling
+        // handleToolApproval. Checking via peek means an unauthorized group tap cannot burn the
+        // token needed for the legitimate private-chat approval.
+        val rejection = if (
+            peeked.kind == me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL &&
+            !isTelegramToolApprovalAllowed(cq.chatType, pending.toolName.orEmpty())
+        ) {
+            "Configuration tools require approval in a private chat"
+        } else {
+            null
+        }
+        if (rejection != null) {
+            client.answerCallbackQuery(cq.callbackQueryId, rejection)
+            return
+        }
+        val target = EscalationPickRegistry.resolve(token) ?: run {
+            client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
+            return
+        }
+        if (target.taskConversationId != peeked.taskConversationId ||
+            target.escalationId != peeked.escalationId ||
+            target.kind != peeked.kind
+        ) {
+            client.answerCallbackQuery(cq.callbackQueryId, "approval prompt expired")
+            return
         }
         val resultText: String
         when (target.kind) {
@@ -988,15 +1079,20 @@ class TelegramBotService : Service() {
         val ownedJob = activeGenerationJobsByChat.remove(chatId)
         ownedJob?.cancel()
         turnJobs.remove(chatId)?.let { job -> runCatching { job.cancel() } }
-        if (convId != null) {
-            me.rerere.rikkahub.utils.runSuspendCatching {
-                chatService.stopGenerationForOwnedTurn(
-                    conversationId = convId,
-                    ownedJob = ownedJob,
-                    requestingTelegramChatId = chatId,
-                )
-            }.onFailure { err ->
-                android.util.Log.w(TAG, "config-unbind: failed to stop owned turn", err)
+        val ownedConvId = ownedTurnConversationByChat.remove(chatId) ?: convId
+        if (ownedConvId != null) {
+            // NonCancellable: revocation/disable cleanup must finish even when the service
+            // scope is being cancelled concurrently (onDestroy / prefs watcher race).
+            withContext(NonCancellable) {
+                me.rerere.rikkahub.utils.runSuspendCatching {
+                    chatService.stopGenerationForOwnedTurn(
+                        conversationId = ownedConvId,
+                        ownedJob = ownedJob,
+                        requestingTelegramChatId = chatId,
+                    )
+                }.onFailure { err ->
+                    android.util.Log.w(TAG, "config-unbind: failed to stop owned turn", err)
+                }
             }
         }
         ApprovalPromptRegistry.clearChat(chatId)
@@ -1040,27 +1136,34 @@ class TelegramBotService : Service() {
                             .getOrDefault(emptyList())
                         val candidateChats = buildSet {
                             rows.forEach { add(it.chatId) }
-                            lastAuthorizedSenderByChat.keys.forEach { add(it) }
+                            activeSenderTracker.chatIds().forEach { add(it) }
+                            turnJobs.keys.forEach { add(it) }
+                            activeGenerationJobsByChat.keys.forEach { add(it) }
+                            ownedTurnConversationByChat.keys.forEach { add(it) }
                         }
-                        val revokedChats = candidateChats.filter { chatId ->
-                            isTelegramChatRevokedOnWhitelistChange(
-                                chatId = chatId,
-                                whitelist = whitelist,
-                                lastAuthorizedSenderId = lastAuthorizedSenderByChat[chatId],
-                            )
-                        }
+                        val revokedChats = planTelegramWhitelistRevocations(
+                            candidateChats = candidateChats,
+                            whitelist = whitelist,
+                        ) { chatId -> activeSenderTracker.sendersFor(chatId) }
                         for (chatId in revokedChats) {
                             val row = rows.firstOrNull { it.chatId == chatId }
-                            val convId = row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-                            bumpAuthEpoch(chatId)
-                            isolatedScratchpadChats.remove(chatId)
-                            lastAuthorizedSenderByChat.remove(chatId)
-                            cancelActiveTelegramTurnForChat(chatId, convId)
-                            if (shouldDeleteTelegramMappingOnWhitelistChange(chatId, whitelist)) {
-                                me.rerere.rikkahub.utils.runSuspendCatching {
-                                    chatRepo.deleteByChatId(chatId)
-                                }.onFailure { err ->
-                                    android.util.Log.w(TAG, "config-unbind: failed to delete revoked mapping", err)
+                            val convId = ownedTurnConversationByChat[chatId]
+                                ?: row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                            withContext(NonCancellable) {
+                                bumpAuthEpoch(chatId)
+                                isolatedScratchpadChats.remove(chatId)
+                                if (chatId >= 0L) {
+                                    activeSenderTracker.clearChat(chatId)
+                                } else {
+                                    activeSenderTracker.pruneToWhitelist(chatId, whitelist)
+                                }
+                                cancelActiveTelegramTurnForChat(chatId, convId)
+                                if (shouldDeleteTelegramMappingOnWhitelistChange(chatId, whitelist)) {
+                                    me.rerere.rikkahub.utils.runSuspendCatching {
+                                        chatRepo.deleteByChatId(chatId)
+                                    }.onFailure { err ->
+                                        android.util.Log.w(TAG, "config-unbind: failed to delete revoked mapping", err)
+                                    }
                                 }
                             }
                         }
@@ -1069,13 +1172,20 @@ class TelegramBotService : Service() {
                                 rows.forEach { add(it.chatId) }
                                 turnJobs.keys.forEach { add(it) }
                                 activeGenerationJobsByChat.keys.forEach { add(it) }
+                                ownedTurnConversationByChat.keys.forEach { add(it) }
+                                activeSenderTracker.chatIds().forEach { add(it) }
                                 whitelist.forEach { add(it) }
                             }
-                            for (chatId in activeChats) {
-                                bumpAuthEpoch(chatId)
-                                val row = rows.firstOrNull { it.chatId == chatId }
-                                val convId = row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-                                cancelActiveTelegramTurnForChat(chatId, convId)
+                            withContext(NonCancellable) {
+                                for (chatId in activeChats) {
+                                    bumpAuthEpoch(chatId)
+                                    val row = rows.firstOrNull { it.chatId == chatId }
+                                    val convId = ownedTurnConversationByChat[chatId]
+                                        ?: row?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                                    activeSenderTracker.clearChat(chatId)
+                                    cancelActiveTelegramTurnForChat(chatId, convId)
+                                }
+                                activeSenderTracker.clearAll()
                             }
                         }
                     }
@@ -1186,7 +1296,8 @@ class TelegramBotService : Service() {
         cancelActiveTelegramTurnForChat(update.chatId, convId)
         // Cancel any parked turn for this chat so the per-chat mutex releases.
         turnJobs.remove(update.chatId)?.let { runCatching { it.cancelAndJoin() } }
-        lastAuthorizedSenderByChat.remove(update.chatId)
+        activeSenderTracker.clearChat(update.chatId)
+        ownedTurnConversationByChat.remove(update.chatId)
         // Drop the chat -> conversation mapping. Conversation rows stay in the DB so the
         // user can still browse history in-app; only the Telegram routing breaks.
         isolatedScratchpadChats.remove(update.chatId)
@@ -1493,14 +1604,20 @@ class TelegramBotService : Service() {
             return
         }
 
-        val turnHandle = chatService.startMessageTurn(
-            conversationId = convId,
-            content = parts,
-            origin = ChatService.TurnOrigin.TELEGRAM,
-            telegramChatId = m.chatId,
-            replyToMessageId = m.messageId,
-            systemAddendum = turnSystemAddendum,
-        )
+        ownedTurnConversationByChat[m.chatId] = convId
+        val turnHandle = try {
+            chatService.startMessageTurn(
+                conversationId = convId,
+                content = parts,
+                origin = ChatService.TurnOrigin.TELEGRAM,
+                telegramChatId = m.chatId,
+                replyToMessageId = m.messageId,
+                systemAddendum = turnSystemAddendum,
+            )
+        } catch (t: Throwable) {
+            ownedTurnConversationByChat.remove(m.chatId, convId)
+            throw t
+        }
         val anchorUserNodeId = turnHandle.userNodeId
         turnHandle.job?.let { activeGenerationJobsByChat[m.chatId] = it }
 
@@ -1526,6 +1643,7 @@ class TelegramBotService : Service() {
         if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
             turnHandle.job?.cancel()
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
+            ownedTurnConversationByChat.remove(m.chatId, convId)
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
             HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             me.rerere.rikkahub.utils.runSuspendCatching {
@@ -1829,6 +1947,7 @@ class TelegramBotService : Service() {
             }
             HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
+            ownedTurnConversationByChat.remove(m.chatId, convId)
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
             // Phase 24 — mark the ledger row terminal. cancelled (/stop or /new) →
             // cancelled; a generation failure (thrown OR reported via SendMessageResult) →
@@ -3610,6 +3729,19 @@ class TelegramBotService : Service() {
             "stream" to "Show or toggle auto-streamed screenshots. Usage: /stream [on|off]",
         )
 
+        private val activeServiceRef = java.util.concurrent.atomic.AtomicReference<TelegramBotService?>(null)
+
+        /**
+         * Called by disable paths (telegram_disable tool, debug importer, settings UI) before
+         * stopping the service. Captures and cancels active Telegram turns synchronously and
+         * launches appScope owned-turn cancellation in an independent cleanup scope, so a
+         * concurrently cancelled service scope cannot leave a ChatService generation running.
+         */
+        fun cancelActiveTurnsForDisable() {
+            runCatching { activeServiceRef.get()?.beginShutdownActiveTurns("disable") }
+                .onFailure { android.util.Log.w(TAG, "cancelActiveTurnsForDisable failed", it) }
+        }
+
         /** Set whenever the service is alive AND its long-poll loop is running. */
         @Volatile var isRunning: Boolean = false
             private set
@@ -3669,6 +3801,75 @@ class TelegramBotService : Service() {
         }
     }
 }
+
+/** Captured Telegram-owned turns that must be stopped outside the service scope. */
+internal data class TelegramTurnShutdownEntry(
+    val chatId: Long,
+    val conversationId: Uuid?,
+    val ownedJob: Job?,
+)
+
+/**
+ * Synchronously snapshots and clears Telegram turn tracking maps, cancelling the generation
+ * job and parked handler coroutine per chat. Pure JVM-testable helper used by onDestroy /
+ * disable cleanup; does not touch ChatService directly (its suspend stop runs in
+ * [stopTelegramTurnShutdownEntries] on an independent NonCancellable scope).
+ */
+internal fun captureTelegramTurnShutdownEntries(
+    activeGenerationJobsByChat: java.util.concurrent.ConcurrentHashMap<Long, Job>,
+    turnJobs: java.util.concurrent.ConcurrentHashMap<Long, Job>,
+    ownedTurnConversationByChat: java.util.concurrent.ConcurrentHashMap<Long, Uuid>,
+    extraChatIds: Collection<Long> = emptyList(),
+): List<TelegramTurnShutdownEntry> {
+    val chatIds = buildSet<Long> {
+        addAll(activeGenerationJobsByChat.keys)
+        addAll(turnJobs.keys)
+        addAll(ownedTurnConversationByChat.keys)
+        addAll(extraChatIds)
+    }
+    return chatIds.map { chatId ->
+        val ownedJob = activeGenerationJobsByChat.remove(chatId)
+        ownedJob?.cancel()
+        turnJobs.remove(chatId)?.let { job -> runCatching { job.cancel() } }
+        val convId = ownedTurnConversationByChat.remove(chatId)
+        TelegramTurnShutdownEntry(chatId, convId, ownedJob)
+    }
+}
+
+/**
+ * Completes shutdown by invoking the owned-turn stop for each captured chat. Runs every stop
+ * in NonCancellable context so cancellation of the caller/service scope cannot skip ChatService
+ * cleanup. The callback receives the originating chat id so
+ * [ChatService.stopGenerationForOwnedTurn] preserves shared MAIN_BOT phone-turn ownership.
+ */
+internal suspend fun stopTelegramTurnShutdownEntries(
+    entries: List<TelegramTurnShutdownEntry>,
+    resolveConversationId: suspend (Long) -> Uuid? = { null },
+    stopOwnedTurn: suspend (chatId: Long, conversationId: Uuid, ownedJob: Job?) -> Unit,
+    onChatShutdown: (Long) -> Unit = {},
+): Int {
+    var stopped = 0
+    for (entry in entries) {
+        onChatShutdown(entry.chatId)
+        val convId = entry.conversationId ?: try {
+            resolveConversationId(entry.chatId)
+        } catch (_: Throwable) {
+            null
+        } ?: continue
+        withContext(NonCancellable) {
+            try {
+                stopOwnedTurn(entry.chatId, convId, entry.ownedJob)
+                stopped++
+            } catch (_: Throwable) {
+                // Best-effort: one failed chat stop must not skip the remaining chats.
+            }
+        }
+    }
+    return stopped
+}
+
+/** Process-lifetime cleanup scope for shutdown work that outlives the cancelled service scope. */
+private val telegramTurnShutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 /** Testable lifecycle wrapper: starting the bot always re-arms the periodic health worker. */
 internal fun <T> runTelegramBotStartActions(

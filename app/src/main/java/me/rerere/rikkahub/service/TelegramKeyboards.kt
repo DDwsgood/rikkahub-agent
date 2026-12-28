@@ -11,6 +11,7 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.telegram.TelegramChatType
 import me.rerere.rikkahub.data.telegram.TelegramHtmlRenderer
+import me.rerere.rikkahub.data.telegram.isTelegramToolApprovalAllowed
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -208,6 +209,64 @@ const val ESCALATION_ACTION_OPTION_PREFIX: String = "o"
 internal fun isEscalationActionAllowedInChat(chatType: TelegramChatType, action: String): Boolean =
     action != ESCALATION_ACTION_ALLOW_GLOBAL || chatType == TelegramChatType.PRIVATE
 
+/**
+ * Tool-approval escalation policy: Telegram configuration tools may only be approved in a
+ * private chat, matching the inline-keyboard approval gate. Returns a user-facing rejection
+ * message when the callback must be refused, or null when allowed.
+ */
+internal fun telegramEscalationToolApprovalRejection(
+    chatType: TelegramChatType,
+    kind: String,
+    toolName: String?,
+): String? {
+    if (kind != me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL) return null
+    return if (isTelegramToolApprovalAllowed(chatType, toolName.orEmpty())) {
+        null
+    } else {
+        "Configuration tools require approval in a private chat"
+    }
+}
+
+/**
+ * Forwarding target policy for background escalations. Config-tool approvals are never
+ * forwarded to group/supergroup chats (negative Telegram chat ids); non-config escalations keep
+ * the existing group support.
+ */
+internal fun isTelegramEscalationForwardAllowed(
+    chatId: Long,
+    kind: String,
+    toolName: String?,
+): Boolean {
+    if (kind != me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL) return true
+    val chatType = if (chatId < 0) TelegramChatType.SUPERGROUP else TelegramChatType.PRIVATE
+    return isTelegramToolApprovalAllowed(chatType, toolName.orEmpty())
+}
+
+/**
+ * Picks a whitelisted forwarding chat for a background escalation. Preserves the original
+ * priority (default chat -> mapped chats -> single whitelist entry), filtered by
+ * [isTelegramEscalationForwardAllowed]. Returns null instead of forwarding a config-tool
+ * escalation into a group or to an unauthorized destination.
+ */
+internal fun selectTelegramEscalationForwardChat(
+    defaultChatId: Long?,
+    mappedChats: List<Long>,
+    whitelist: Set<Long>,
+    kind: String,
+    toolName: String?,
+): Long? {
+    if (whitelist.isEmpty()) return null
+    val candidates = buildList<Long> {
+        defaultChatId?.let(::add)
+        addAll(mappedChats)
+        if (whitelist.size == 1) add(whitelist.first())
+    }
+    return candidates.asSequence()
+        .filter { it in whitelist }
+        .distinct()
+        .firstOrNull { isTelegramEscalationForwardAllowed(it, kind, toolName) }
+}
+
 internal object EscalationPickRegistry {
     /** Prompt buttons older than this are treated as expired and evicted. */
     const val TOKEN_TTL_MS: Long = 24L * 60 * 60 * 1000
@@ -250,6 +309,21 @@ internal object EscalationPickRegistry {
     fun resolve(token: String, nowMs: Long = System.currentTimeMillis()): Target? {
         val target = byToken.remove(token) ?: return null
         return target.takeUnless { nowMs - it.createdAtMs > TOKEN_TTL_MS }
+    }
+
+    /**
+     * Non-consuming lookup used to enforce authorization/policy checks before a token is
+     * consumed, so an unauthorized group tap cannot burn a config-tool approval prompt that
+     * still needs to be answered in private.
+     */
+    @Synchronized
+    fun peek(token: String, nowMs: Long = System.currentTimeMillis()): Target? {
+        val target = byToken[token] ?: return null
+        if (nowMs - target.createdAtMs > TOKEN_TTL_MS) {
+            byToken.remove(token, target)
+            return null
+        }
+        return target
     }
 
     @Synchronized

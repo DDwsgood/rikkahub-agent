@@ -45,8 +45,11 @@ object TelegramStreamSignal {
  *
  * Flow:
  *  1. Guard: non-headless invocations bail immediately (no-op).
- *  2. Resolve Telegram chat id via [TelegramChatRepository.getByConversationId]. If no
- *     mapping exists (cron / sub-agent without a Telegram origin) bail silently.
+ *  2. Resolve the destination chat using the live config and current mapping: the bot must be
+ *     usable (enabled + token) and the chat authorized (private chat whitelisted, or a group
+ *     with an active whitelisted sender). Prefer the active turn's exact chat id over a single
+ *     mapping row so multi-chat conversations never stream to the wrong chat. Fail closed on
+ *     read errors, missing mappings, or missing authorization.
  *  3. Settle delay, then reload [ScreenSafetyPreferences] and evaluate the live active screen
  *     through [ScreenSafetyGuard]. Protected apps, sensitive fields, keyguard, unknown
  *     foreground, unreadable trees, missing service, or config errors all fail closed: no
@@ -66,11 +69,12 @@ class TelegramInteractiveToolStreamer(
     private val chatRepo: TelegramChatRepository,
     private val prefs: TelegramBotPreferences,
     private val screenSafetyPreferences: ScreenSafetyPreferences,
+    private val activeSenderTracker: TelegramActiveSenderTracker = TelegramActiveSenderTracker(),
 ) : InteractiveToolStreamer {
 
     private val core: TelegramScreenStreamCore<Bitmap> = TelegramScreenStreamCore(
         streamScreenshotsEnabled = { prefs.current().streamScreenshots },
-        resolveChatId = { convId -> chatRepo.getByConversationId(convId)?.chatId },
+        resolveChatId = { convId -> resolveAuthorizedStreamChatId(convId) },
         loadSafetyConfig = { screenSafetyPreferences.current() },
         evaluateActiveScreen = { config, toolName -> evaluateLiveScreenSafety(config, toolName) },
         capture = { captureScreenOrNull() },
@@ -85,7 +89,26 @@ class TelegramInteractiveToolStreamer(
         logInfo = { message -> Log.i(TAG, message) },
         logWarn = { message, t -> if (t != null) Log.w(TAG, message, t) else Log.w(TAG, message) },
         logDebug = { message -> Log.d(TAG, message) },
+        authorizeSend = { convId, chatId -> resolveAuthorizedStreamChatId(convId) == chatId },
     )
+
+    private suspend fun resolveAuthorizedStreamChatId(conversationId: String): Long? =
+        resolveAuthorizedTelegramScreenChatId(
+            conversationId = conversationId,
+            loadConfig = { prefs.current() },
+            lookupActiveTurnChatId = { id -> lookupActiveTurnTelegramChatId(id) },
+            lookupMappedChatIds = { id -> chatRepo.listByConversationId(id).map { it.chatId } },
+            activeSendersForChat = { chatId -> activeSenderTracker.sendersFor(chatId) },
+        )
+
+    private fun lookupActiveTurnTelegramChatId(conversationId: String): Long? {
+        val uuid = runCatching { kotlin.uuid.Uuid.parse(conversationId) }.getOrNull() ?: return null
+        val chatService = runCatching {
+            org.koin.core.context.GlobalContext.get()
+                .get<me.rerere.rikkahub.service.ChatService>()
+        }.getOrNull() ?: return null
+        return chatService.activeTurnRouting(uuid).first
+    }
 
     override suspend fun streamIfHeadless(
         invocationContext: ToolInvocationContext?,

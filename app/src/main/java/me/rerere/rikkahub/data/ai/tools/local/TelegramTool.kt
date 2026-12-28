@@ -71,7 +71,11 @@ private inline fun safeApi(client: TelegramBotClient, block: () -> JsonObject): 
  * Pure function: takes the thrown exception, returns the envelope. Unit-tested. Detail text
  * is scrubbed so a token never leaks through a library exception message.
  */
-internal fun classifyTokenVerifyError(t: Throwable): JsonObject {
+internal fun classifyTokenVerifyError(
+    t: Throwable,
+    candidateSecret: String? = null,
+): JsonObject {
+    val secrets = listOfNotNull(candidateSecret?.takeIf { it.isNotBlank() })
     val invalidToken = when (t) {
         is TelegramTokenFormatException -> true
         is TelegramApiException -> t.errorCode == 401 || t.errorCode == 404
@@ -90,11 +94,11 @@ internal fun classifyTokenVerifyError(t: Throwable): JsonObject {
             is TelegramTokenFormatException ->
                 "Telegram bot token format is invalid (expected digits:letters/digits/_- with no whitespace)."
             is TelegramApiException -> {
-                val description = redactTelegramSecrets(t.description, emptyList()) ?: t.description
+                val description = redactTelegramSecrets(t.description, secrets) ?: t.description
                 "Telegram API rejected the token (HTTP ${t.errorCode}: $description)."
             }
             is IllegalArgumentException -> {
-                val safeMessage = redactTelegramSecrets(t.message, emptyList()) ?: "invalid token URL"
+                val safeMessage = redactTelegramSecrets(t.message, secrets) ?: "invalid token URL"
                 "Telegram bot token produced an invalid request URL ($safeMessage)."
             }
             else -> "Telegram bot token was rejected."
@@ -111,11 +115,11 @@ internal fun classifyTokenVerifyError(t: Throwable): JsonObject {
     } else {
         val detail = when (t) {
             is TelegramApiException -> {
-                val description = redactTelegramSecrets(t.description, emptyList()) ?: t.description
+                val description = redactTelegramSecrets(t.description, secrets) ?: t.description
                 "Telegram API error ${t.errorCode}: $description"
             }
             else -> {
-                val message = redactTelegramSecrets(t.message, emptyList())
+                val message = redactTelegramSecrets(t.message, secrets)
                 message?.takeIf { it.isNotBlank() } ?: t::class.simpleName ?: "unknown network failure"
             }
         }
@@ -147,7 +151,7 @@ internal suspend fun verifyAndPersistTelegramToken(
     val previousToken = runCatching { prefs.current().token }.getOrDefault("")
     val token = rawToken.trim()
     if (!isValidTelegramBotToken(token)) {
-        return classifyTokenVerifyError(TelegramTokenFormatException())
+        return classifyTokenVerifyError(TelegramTokenFormatException(), candidateSecret = token)
     }
     val payload = try {
         val me = verify(token)
@@ -157,7 +161,7 @@ internal suspend fun verifyAndPersistTelegramToken(
         }
     } catch (t: Throwable) {
         if (t is kotlinx.coroutines.CancellationException) throw t
-        classifyTokenVerifyError(t)
+        classifyTokenVerifyError(t, candidateSecret = token)
     }
     if (payload["error"] == null) {
         prefs.setTokenAndResetPollState(token)
@@ -241,13 +245,21 @@ fun telegramEnableTool(context: Context, prefs: TelegramBotPreferences): Tool = 
 )
 
 /** Stop the long-poll service and clear the enabled flag. */
-fun telegramDisableTool(context: Context, prefs: TelegramBotPreferences): Tool = Tool(
+fun telegramDisableTool(
+    context: Context,
+    prefs: TelegramBotPreferences,
+    onDisable: () -> Unit = { TelegramBotService.cancelActiveTurnsForDisable() },
+    stopService: (Context) -> Unit = { TelegramBotService.stop(it) },
+): Tool = Tool(
     name = "telegram_disable",
     description = "Stop the Telegram bot service and clear the enabled flag. Token, whitelist, and other config are preserved.".trimIndent().replace("\n", " "),
     parameters = { InputSchema.Obj(properties = buildJsonObject {}) },
     execute = {
         prefs.update { it.copy(enabled = false) }
-        TelegramBotService.stop(context)
+        // Trigger reliable cancellation of Telegram-owned turns before asking the OS to
+        // stop the service (onDestroy also repeats this independently of the service scope).
+        runCatching { onDisable() }
+        runCatching { stopService(context) }
         textPart(buildJsonObject { put("success", true) })
     }
 )

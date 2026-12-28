@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonElement
@@ -47,19 +46,19 @@ import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.OpenRouterReasoningMetadata
 import me.rerere.ai.ui.UIMessage
-import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.buildStreamFailureException
+import me.rerere.ai.util.parseRetryAfterMs
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
-import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
@@ -214,7 +213,7 @@ class ChatCompletionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                var exception = t
+                var exception: Throwable? = null
 
                 // See ResponseAPI.streamText: close() must run even if logging or error-body
                 // parsing throws, otherwise the collector waits on an unclosed callbackFlow.
@@ -224,18 +223,24 @@ class ChatCompletionsAPI(
                     }
                     val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
                     if (!bodyRaw.isNullOrBlank()) {
-                        try {
-                            val bodyElement = Json.parseToJsonElement(bodyRaw)
-                            runCatching { logResponseContent(TAG) { "onFailure: error body $bodyElement" } }
-                            exception = bodyElement.parseErrorDetail()
-                            runCatching { Log.i(TAG, "onFailure: $exception") }
-                        } catch (e: Throwable) {
-                            runCatching { logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" } }
-                            exception = e
-                        }
+                        runCatching { logResponseContent(TAG) { "onFailure: error body $bodyRaw" } }
                     }
+                    exception = buildStreamFailureException(
+                        transportFailure = t,
+                        statusCode = response?.code,
+                        responseBody = bodyRaw,
+                        retryAfterMs = parseRetryAfterMs(response?.header("Retry-After")),
+                    )
+                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                } catch (e: Throwable) {
+                    exception = buildStreamFailureException(
+                        transportFailure = t ?: e,
+                        statusCode = response?.code,
+                        responseBody = null,
+                        retryAfterMs = runCatching { parseRetryAfterMs(response?.header("Retry-After")) }.getOrNull(),
+                    )
                 } finally {
-                    close(exception)
+                    close(exception ?: buildStreamFailureException(t, response?.code, null))
                 }
             }
 
@@ -958,37 +963,10 @@ class ChatCompletionsAPI(
                     add(UIMessagePart.Image(parsed.base64))
                 }
             },
-            annotations = parseAnnotations(
-                jsonArray = jsonObject["annotations"]?.jsonArrayOrNull ?: JsonArray(
-                    emptyList()
-                )
+            annotations = parseChatCompletionsAnnotations(
+                jsonObject["annotations"]?.jsonArrayOrNull ?: JsonArray(emptyList())
             ),
         )
-    }
-
-    private fun parseAnnotations(jsonArray: JsonArray): List<UIMessageAnnotation> {
-        return jsonArray.mapNotNull { element ->
-            val type =
-                element.jsonObject["type"]?.jsonPrimitive?.contentOrNull
-            when (type) {
-                "url_citation" -> {
-                    UIMessageAnnotation.UrlCitation(
-                        title = element.jsonObject["url_citation"]?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
-                            ?: "",
-                        url = element.jsonObject["url_citation"]?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
-                            ?: "",
-                    )
-                }
-
-                else -> {
-                    // Newer providers add annotation types (file_citation, web_search_result,
-                    // ...). Skip unknown/missing types instead of throwing, which would crash
-                    // the whole stream for the user.
-                    Log.w(TAG, "skipping unknown annotation type: $type")
-                    null
-                }
-            }
-        }
     }
 
     private fun parseTokenUsage(jsonObject: JsonObject?): TokenUsage? {

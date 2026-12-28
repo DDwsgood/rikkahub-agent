@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -22,6 +23,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.json
 import me.rerere.ai.util.parseErrorDetail
+import me.rerere.common.android.Logging
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
@@ -126,7 +128,9 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                     add(UIMessagePart.Image(parsed.base64))
                 }
             },
-            annotations = parseAnnotations(payload["annotations"]?.jsonArrayOrNull ?: JsonArray(emptyList())),
+            annotations = parseChatCompletionsAnnotations(
+                payload["annotations"]?.jsonArrayOrNull ?: JsonArray(emptyList())
+            ),
         )
     }
 
@@ -155,19 +159,6 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
         }
     }
 
-    private fun parseAnnotations(array: JsonArray): List<UIMessageAnnotation> = array.map { element ->
-        val type = element.jsonObject["type"]?.jsonPrimitive?.contentOrNull ?: error("type is null")
-        when (type) {
-            "url_citation" -> UIMessageAnnotation.UrlCitation(
-                title = element.jsonObject["url_citation"]?.jsonObject
-                    ?.get("title")?.jsonPrimitive?.contentOrNull ?: "",
-                url = element.jsonObject["url_citation"]?.jsonObject
-                    ?.get("url")?.jsonPrimitive?.contentOrNull ?: "",
-            )
-            else -> error("unknown annotation type: $type")
-        }
-    }
-
     private fun parseUsage(usage: JsonObject?): TokenUsage? {
         if (usage == null) return null
         return TokenUsage(
@@ -179,6 +170,9 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                 ?: usage["cached_tokens"]?.jsonPrimitive?.intOrNull
                 ?: usage["prompt_cache_hit_tokens"]?.jsonPrimitive?.intOrNull
                 ?: 0,
+            // OpenRouter reports the generation cost (USD) in usage.cost when the request asks
+            // for it via usage:{include:true}; keep streamed and non-streamed usage aligned.
+            cost = usage["cost"]?.jsonPrimitive?.doubleOrNull,
         )
     }
 
@@ -254,3 +248,32 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
         val REASONING_DETAIL_DELTA_FIELDS = setOf("text", "summary", "data", "signature")
     }
 }
+
+/**
+ * Parse OpenAI-style annotations leniently, matching the non-streaming parser: newer
+ * providers add annotation types (file_citation, web_search_result, ...) and a single
+ * unknown/malformed annotation must never discard the chunk carrying text or usage.
+ */
+internal fun parseChatCompletionsAnnotations(array: JsonArray): List<UIMessageAnnotation> =
+    array.mapNotNull { element ->
+        val obj = element as? JsonObject
+        if (obj == null) {
+            Logging.log("ChatCompletionsStreamDecoder", "skipping malformed annotation: $element")
+            return@mapNotNull null
+        }
+        val type = obj["type"]?.jsonPrimitiveOrNull?.contentOrNull
+        when (type) {
+            "url_citation" -> {
+                val citation = obj["url_citation"] as? JsonObject
+                UIMessageAnnotation.UrlCitation(
+                    title = citation?.get("title")?.jsonPrimitiveOrNull?.contentOrNull ?: "",
+                    url = citation?.get("url")?.jsonPrimitiveOrNull?.contentOrNull ?: "",
+                )
+            }
+
+            else -> {
+                Logging.log("ChatCompletionsStreamDecoder", "skipping unknown annotation type: $type")
+                null
+            }
+        }
+    }

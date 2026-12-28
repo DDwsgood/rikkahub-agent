@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonElement
@@ -62,13 +61,14 @@ import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.buildStreamFailureException
+import me.rerere.ai.util.parseRetryAfterMs
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
-import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
@@ -451,7 +451,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                var exception = t
+                var exception: Throwable? = null
 
                 // See ResponseAPI.streamText: close() must run even if logging or error-body
                 // parsing throws, otherwise the collector waits on an unclosed callbackFlow.
@@ -461,16 +461,24 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                     }
                     val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
                     if (!bodyRaw.isNullOrBlank()) {
-                        try {
-                            val bodyElement = Json.parseToJsonElement(bodyRaw)
-                            runCatching { logResponseContent(TAG) { "Error response: $bodyElement" } }
-                            exception = bodyElement.parseErrorDetail()
-                        } catch (e: Throwable) {
-                            runCatching { logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" } }
-                        }
+                        runCatching { logResponseContent(TAG) { "Error response: $bodyRaw" } }
                     }
+                    exception = buildStreamFailureException(
+                        transportFailure = t,
+                        statusCode = response?.code,
+                        responseBody = bodyRaw,
+                        retryAfterMs = parseRetryAfterMs(response?.header("Retry-After")),
+                    )
+                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                } catch (e: Throwable) {
+                    exception = buildStreamFailureException(
+                        transportFailure = t ?: e,
+                        statusCode = response?.code,
+                        responseBody = null,
+                        retryAfterMs = runCatching { parseRetryAfterMs(response?.header("Retry-After")) }.getOrNull(),
+                    )
                 } finally {
-                    close(exception)
+                    close(exception ?: buildStreamFailureException(t, response?.code, null))
                 }
             }
 

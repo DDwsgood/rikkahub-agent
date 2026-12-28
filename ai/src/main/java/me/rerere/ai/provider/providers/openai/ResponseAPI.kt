@@ -53,6 +53,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.buildStreamFailureException
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
@@ -60,6 +61,7 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.parseErrorDetail
+import me.rerere.ai.util.parseRetryAfterMs
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
@@ -338,9 +340,7 @@ class ResponseAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 if (canceledByCollector.get() || completionReceived.get()) return
 
-                var exception: Throwable = t ?: IOException(
-                    "Response stream failed${response?.code?.let { " (HTTP $it)" }.orEmpty()}"
-                )
+                var exception: Throwable? = null
 
                 // Never let logging or error-body decoding escape this callback: OkHttp will
                 // not re-dispatch an event source, so an uncaught exception here would strand
@@ -351,31 +351,63 @@ class ResponseAPI(
                     }
 
                     val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
+                    val retryAfter = runCatching { parseRetryAfterMs(response?.header("Retry-After")) }.getOrNull()
                     if (!bodyRaw.isNullOrBlank()) {
-                        try {
-                            val bodyElement = Json.parseToJsonElement(bodyRaw)
-                            runCatching { Log.d(TAG, "onFailure: error body $bodyElement") }
-                            val detail = bodyElement.parseErrorDetail()
-                            val code = (bodyElement as? JsonObject)?.responseErrorText("code")
-                            exception = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
-                                IOException("$code: ${detail.message.orEmpty()}", detail)
-                            } else {
-                                detail
-                            }
-                            runCatching { Log.i(TAG, "onFailure: $exception") }
-                        } catch (e: Throwable) {
-                            runCatching { Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e) }
-                        }
+                        runCatching { Log.d(TAG, "onFailure: error body $bodyRaw") }
                     }
-                    if (receivedMeaningfulOutput.get()) {
-                        exception = ResponseStreamFailureException(
+                    val detail = buildStreamFailureException(
+                        transportFailure = t,
+                        statusCode = response?.code,
+                        responseBody = bodyRaw,
+                        retryAfterMs = retryAfter,
+                    )
+                    val code = runCatching {
+                        (Json.parseToJsonElement(bodyRaw ?: "") as? JsonObject)?.responseErrorText("code")
+                    }.getOrNull()
+                    val withCode = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
+                        IOException("$code: ${detail.message.orEmpty()}", detail)
+                    } else {
+                        detail
+                    }
+                    val ioFailure = if (withCode is IOException) {
+                        withCode
+                    } else {
+                        IOException(withCode.message ?: "Response stream failed", withCode)
+                    }
+                    exception = if (receivedMeaningfulOutput.get()) {
+                        ResponseStreamFailureException(
                             receivedMeaningfulOutput = true,
-                            message = "Response stream failed after partial output: ${exception.message.orEmpty()}",
-                            cause = exception,
+                            message = "Response stream failed after partial output: ${ioFailure.message.orEmpty()}",
+                            cause = ioFailure,
                         )
+                    } else {
+                        ioFailure
+                    }
+                    runCatching { Log.i(TAG, "onFailure: $exception") }
+                } catch (e: Throwable) {
+                    val fallback = buildStreamFailureException(
+                        transportFailure = t ?: e,
+                        statusCode = response?.code,
+                        responseBody = null,
+                    )
+                    val ioFailure = if (fallback is IOException) {
+                        fallback
+                    } else {
+                        IOException(fallback.message ?: "Response stream failed", fallback)
+                    }
+                    exception = if (receivedMeaningfulOutput.get()) {
+                        ResponseStreamFailureException(
+                            receivedMeaningfulOutput = true,
+                            message = "Response stream failed after partial output: ${ioFailure.message.orEmpty()}",
+                            cause = ioFailure,
+                        )
+                    } else {
+                        ioFailure
                     }
                 } finally {
-                    close(exception)
+                    close(exception ?: IOException(
+                        "Response stream failed${response?.code?.let { " (HTTP $it)" }.orEmpty()}"
+                    ))
                 }
             }
 

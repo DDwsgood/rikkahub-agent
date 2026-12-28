@@ -139,6 +139,13 @@ private fun isCancellationFailure(failure: Throwable): Boolean =
                 }
         }
 
+internal fun retryAfterMsFromFailure(failure: Throwable): Long? =
+    generateSequence(failure) { it.cause }
+        .take(8)
+        .filterIsInstance<HttpException>()
+        .mapNotNull { it.retryAfterMs }
+        .firstOrNull()
+
 /**
  * A clean stream close only signals a transport failure worth retrying when NOTHING was ever
  * received. If at least one chunk arrived but none of them yielded parseable parts (e.g. every
@@ -523,15 +530,20 @@ internal suspend fun runTaskRetryableModelStep(
             taskRetryAttempt++
             val remainingWindowMs = (anchor + retryWindowMs - monotonicClockMs()).coerceAtLeast(0L)
             if (remainingWindowMs <= 0L) throw failure
+            val serverRetryAfterMs = retryAfterMsFromFailure(failure)
+            // Cannot honor the server's Retry-After delay inside the bounded retry window;
+            // surface the original failure instead of violating it or sleeping past the budget.
+            if (serverRetryAfterMs != null && serverRetryAfterMs >= remainingWindowMs) throw failure
             onBeforeRetry(remainingWindowMs)
             currentCoroutineContext().ensureActive()
-            val retryDelayMs = computeTaskRetryDelayMs(
+            val baseRetryDelayMs = computeTaskRetryDelayMs(
                 anchor,
                 monotonicClockMs(),
                 taskRetryAttempt,
                 maxRetries = maxRetries,
                 windowMs = retryWindowMs,
             ) ?: throw failure
+            val retryDelayMs = maxOf(baseRetryDelayMs, serverRetryAfterMs ?: 0L)
             onRetryScheduled(taskRetryAttempt, retryDelayMs, failure)
             if (retryDelayMs > 0L) sleepMs(retryDelayMs)
             continue

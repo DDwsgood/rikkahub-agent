@@ -13,7 +13,6 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.ResponseBody
-import okhttp3.internal.http.RealResponseBody
 
 private const val CUSTOM_HEADERS_TAG = "CustomHeaders"
 
@@ -112,10 +111,7 @@ fun Request.Builder.configureSessionHeaders(url: String, sessionId: String?): Re
 }
 
 fun ResponseBody.stringSafe(): String? {
-    return when (this) {
-        is RealResponseBody -> string()
-        else -> null
-    }
+    return runCatching { string() }.getOrNull()
 }
 
 fun JsonObject.mergeCustomBody(bodies: List<CustomBody>): JsonObject {

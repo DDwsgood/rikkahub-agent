@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -233,6 +234,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             totalTokens = usage["total_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
             cachedTokens = usage["input_tokens_details"]?.jsonObjectOrNull
                 ?.get("cached_tokens")?.jsonPrimitive?.intOrNull ?: 0,
+            cost = usage["cost"]?.jsonPrimitive?.doubleOrNull,
         )
     }
 

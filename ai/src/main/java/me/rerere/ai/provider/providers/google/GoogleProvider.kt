@@ -63,12 +63,14 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.buildStreamFailureException
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
+import me.rerere.ai.util.parseRetryAfterMs
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.sanitizeForGeminiSchema
 import me.rerere.ai.util.stringSafe
@@ -322,32 +324,32 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 t: Throwable?,
                 response: Response?
             ) {
-                var exception = t
+                var exception: Throwable? = null
 
                 // See ResponseAPI.streamText: close() must run even if logging or error-body
                 // parsing throws, otherwise the collector waits on an unclosed callbackFlow.
                 try {
                     runCatching { Log.w(TAG, "onFailure: ${t?.message}", t) }
-                    if (t == null && response != null) {
-                        val bodyStr = runCatching { response.body.stringSafe() }.getOrNull()
-                        if (!bodyStr.isNullOrEmpty()) {
-                            val bodyElement = json.parseToJsonElement(bodyStr)
-                            runCatching { logResponseContent(TAG) { "onFailure: error body $bodyElement" } }
-                            if (bodyElement is JsonObject) {
-                                exception = Exception(
-                                    bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
-                                        ?: "unknown"
-                                )
-                            }
-                        } else {
-                            exception = Exception("Unknown error: ${response.code}")
-                        }
+                    val bodyStr = runCatching { response?.body?.stringSafe() }.getOrNull()
+                    val retryAfter = runCatching { parseRetryAfterMs(response?.header("Retry-After")) }.getOrNull()
+                    if (!bodyStr.isNullOrBlank()) {
+                        runCatching { logResponseContent(TAG) { "onFailure: error body $bodyStr" } }
                     }
+                    exception = buildStreamFailureException(
+                        transportFailure = t,
+                        statusCode = response?.code,
+                        responseBody = bodyStr,
+                        retryAfterMs = retryAfter,
+                    )
+                    runCatching { Log.i(TAG, "onFailure: $exception") }
                 } catch (e: Throwable) {
-                    runCatching { Log.w(TAG, "onFailure: failed to parse error body", e) }
-                    exception = e
+                    exception = buildStreamFailureException(
+                        transportFailure = t ?: e,
+                        statusCode = response?.code,
+                        responseBody = null,
+                    )
                 } finally {
-                    close(exception ?: Exception("Stream failed"))
+                    close(exception ?: buildStreamFailureException(t, response?.code, null))
                 }
             }
 

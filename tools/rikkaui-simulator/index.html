@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RikkaUI 离线模拟器</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-title">✦ RikkaUI 离线模拟器</div>
+        <div class="sidebar-sub">对齐当前代码 · 89 个实际样例 · 零网络依赖</div>
+      </div>
+      <div class="catalog-controls">
+        <input id="catalog-search" class="catalog-search" placeholder="搜索编号 / 名称 / 分类 / 标签 / 说明" autocomplete="off">
+        <select id="category-filter" class="category-filter" aria-label="分类筛选"></select>
+        <div id="catalog-count" class="catalog-count"></div>
+      </div>
+      <div class="sample-list" id="sample-list"></div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div>
+          <div class="topbar-title">移动端 RikkaUI 渲染 / 诊断 / 稳定性验收</div>
+          <div class="topbar-sub" id="topbar-sub">加载中…</div>
+        </div>
+        <div class="toolbar">
+          <label>视口
+            <select id="viewport-select" aria-label="手机视口">
+              <option value="393x852">393×852（iPhone 14 Pro）</option>
+              <option value="360x800">360×800（Android 小屏）</option>
+              <option value="412x915">412×915（Pixel 7）</option>
+              <option value="430x932">430×932（iPhone 15 Pro Max）</option>
+              <option value="360x640">360×640（超小屏）</option>
+              <option value="custom">自定义宽度</option>
+            </select>
+            <input id="custom-width" type="number" min="260" max="800" step="1" value="393" aria-label="自定义视口宽度" title="自定义手机宽度（px）" style="width:64px">
+          </label>
+          <label>字体
+            <select id="font-scale" aria-label="字体缩放">
+              <option value="1">1.0× 标准</option>
+              <option value="1.15">1.15× 大字体</option>
+              <option value="1.35">1.35× 特大</option>
+              <option value="1.6">1.6× 超大</option>
+            </select>
+          </label>
+          <label><input id="dark-toggle" type="checkbox"> 深色</label>
+          <label><input id="rtl-toggle" type="checkbox"> RTL</label>
+          <label><input id="streaming-toggle" type="checkbox"> 流式</label>
+          <button id="run-all-btn" class="btn btn-primary" type="button">运行全部样例</button>
+        </div>
+      </header>
+
+      <div class="workspace" id="workspace">
+        <section class="pane editor-pane pane-pad" id="editor-pane">
+          <div class="editor-label">
+            <span>源码编辑（实时解析 / 诊断 / 渲染）</span>
+            <span id="source-meta" class="mono"></span>
+          </div>
+          <textarea id="source-editor" class="source-editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+          <div class="editor-actions">
+            <button id="apply-source" class="btn btn-primary btn-sm" type="button">应用源码</button>
+            <button id="reset-source" class="btn btn-sm" type="button">重置为样例</button>
+            <button id="copy-source" class="btn btn-sm" type="button">复制源码</button>
+            <span id="edit-status" class="pill"></span>
+          </div>
+
+          <div class="panel" id="sample-meta">
+            <div class="panel-head">
+              <span class="panel-title">样例信息</span>
+              <span id="sample-intent" class="pill"></span>
+            </div>
+            <div class="panel-body">
+              <dl class="meta-grid" id="meta-grid"></dl>
+              <div class="tag-list" id="tag-list"></div>
+            </div>
+          </div>
+
+          <div class="panel" id="diagnostics-panel">
+            <div class="panel-head">
+              <span class="panel-title">解析与诊断（Parser / Checker / Repair）</span>
+              <span id="diag-summary" class="pill"></span>
+            </div>
+            <div class="panel-body">
+              <dl class="kv" id="parse-kv"></dl>
+              <div class="section-title">Checker / Parser 诊断</div>
+              <div id="issue-list" class="issue-list"></div>
+              <div class="section-title">Repair 提示</div>
+              <pre id="repair-output" class="pre"></pre>
+              <div style="margin-top:6px"><button id="copy-repair" class="btn btn-sm" type="button">复制修复提示</button></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="pane stage" id="stage">
+          <div class="stage-meta">
+            <span id="stage-meta-text"></span>
+            <span class="pill pill-info" id="stage-size-label"></span>
+          </div>
+          <div class="phone-shell" id="phone-frame">
+            <div class="phone-screen" id="phone-screen">
+              <div class="phone-status">
+                <span id="phone-time">07:03</span>
+                <span class="phone-notch"></span>
+                <span class="phone-status-right" id="phone-status-right">5G ▮▮▮</span>
+              </div>
+              <div class="phone-content" id="phone-content"></div>
+              <div class="phone-home"><span></span></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="pane inspector-pane pane-pad" id="inspector-pane">
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">实时状态与宿主事件</span>
+              <button id="refresh-state" class="btn btn-sm" type="button">刷新</button>
+            </div>
+            <div class="panel-body">
+              <div class="section-title">State Snapshot</div>
+              <pre id="state-json" class="pre"></pre>
+              <div class="section-title">Derived / Clocks / Queries / Timers / Templates</div>
+              <pre id="runtime-json" class="pre"></pre>
+              <div class="section-title">事件日志（离线模拟，不真实调用宿主）</div>
+              <div id="event-list" class="event-list"></div>
+              <div class="section-title">Surface Warnings</div>
+              <pre id="warnings-json" class="pre"></pre>
+            </div>
+          </div>
+
+          <div class="panel" id="stability-panel">
+            <div class="panel-head">
+              <span class="panel-title">稳定性 / 布局 / 一致性</span>
+              <button id="check-stability" class="btn btn-sm" type="button">重新检查</button>
+            </div>
+            <div class="panel-body">
+              <div id="stability-grid" class="stability-grid"></div>
+              <div class="section-title">布局溢出 / NaN / 竖向挤压 / 非法约束详情</div>
+              <div id="layout-details"></div>
+              <div class="section-title">重复渲染一致性</div>
+              <div id="consistency-detail" class="empty-note">尚未检查</div>
+              <div class="section-title">性能指标</div>
+              <pre id="perf-json" class="pre"></pre>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><span class="panel-title">当前样例覆盖标签</span></div>
+            <div class="panel-body"><div id="current-tags" class="tag-list"></div></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="batch-overlay" id="batch-overlay">
+    <div class="batch-modal">
+      <div class="batch-header">
+        <div>
+          <div class="topbar-title">离线批量验收面板</div>
+          <div class="topbar-sub" id="batch-sub">点击“运行全部样例”开始</div>
+        </div>
+        <div class="toolbar">
+          <button id="batch-run" class="btn btn-primary btn-sm" type="button">运行全部样例</button>
+          <button id="batch-copy" class="btn btn-sm" type="button">复制 JSON 报告</button>
+          <button id="batch-close" class="btn btn-sm" type="button">关闭</button>
+        </div>
+      </div>
+      <div class="batch-body" id="batch-body">
+        <div class="empty-note">尚未运行。点击“运行全部样例”进行组件覆盖、预期错误、布局稳定性、重复渲染一致性与性能验收。</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="rikkaui-expr.js"></script>
+  <script src="rikkaui-parser.js"></script>
+  <script src="rikkaui-checker.js"></script>
+  <script src="rikkaui-surface.js"></script>
+  <script src="rikkaui-icons.js"></script>
+  <script src="rikkaui-render.js"></script>
+  <script src="samples.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -6,6 +6,8 @@
 # /shared /upload /tool_outputs. It only writes throwaway marker files under
 # task-private dirs/denyDir and /tmp; DebugShellProbe injects a random sentinel name into
 # the task-private denyDir so an accessible-empty deny path can be verified as private.
+# The deny write probe runs once after all deny scans so a leftover marker cannot cascade
+# into later deny paths; the host deletes the whole layout and verifies cleanup.
 # No user/host file names or file contents are printed.
 echo '===RIKKA_PROBE_BEGIN==='
 
@@ -246,6 +248,8 @@ probe_ls_dir() {
   return "$rc"
 }
 
+deny_write_test_candidate=""
+
 for d in /workspace /sdcard /skills /shared /upload /tool_outputs; do
   if [ ! -e "$d" ] && [ ! -d "$d" ]; then
     printf 'DENY\t%s\tunavailable\t0\t0\t-1\t-1\t0\tpath does not exist or is not mounted\n' "$d"
@@ -288,7 +292,6 @@ for d in /workspace /sdcard /skills /shared /upload /tool_outputs; do
     fi
   fi
 
-  write_tested=0
   write_allowed=-1
   write_cleanup=-1
 
@@ -299,28 +302,14 @@ for d in /workspace /sdcard /skills /shared /upload /tool_outputs; do
   fi
 
   if [ "$sentinel_seen" -eq 1 ]; then
-    detail="empty task-private denyDir (sentinel visible)"
-    if probe_rm_available; then
-      marker="$d/.rikka_probe_deny_write_test_$$"
-      write_tested=1
-      if ( printf 'rikka-probe-deny-write\n' > "$marker" ) 2>/dev/null; then
-        write_allowed=1
-        if probe_rm "$marker" && [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
-          write_cleanup=1
-        else
-          write_cleanup=0
-          detail="$detail; write marker cleanup failed"
-        fi
-      else
-        write_allowed=0
-        write_cleanup=1
-        detail="$detail; write refused"
-      fi
-    else
-      detail="$detail; write test skipped (no rm tool)"
+    # Do not write inside the shared denyDir during per-path scans: every deny target is
+    # bound to the same task-private directory, so an early marker would appear as a
+    # non-sentinel entry on later paths and cascade into false leak reports.
+    printf 'DENY\t%s\tempty_deny\t0\t0\t-1\t-1\t1\t%s\n' \
+      "$d" "empty task-private denyDir (sentinel visible)"
+    if [ -z "$deny_write_test_candidate" ]; then
+      deny_write_test_candidate="$d"
     fi
-    printf 'DENY\t%s\tempty_deny\t0\t0\t%s\t%s\t1\t%s\n' \
-      "$d" "$write_allowed" "$write_cleanup" "$detail"
     continue
   fi
 
@@ -341,6 +330,38 @@ for d in /workspace /sdcard /skills /shared /upload /tool_outputs; do
     printf 'DENY\t%s\tdenied\t0\t0\t-1\t-1\t0\t%s\n' "$d" "$detail"
   fi
 done
+
+# Perform at most one task-private write test after every deny path has been scanned.
+# The marker cannot reach host/user data because the target is the sentinel-verified
+# task-private denyDir; the host layout cleanup removes it and DebugShellProbe marks it
+# safe only when cleanupVerified is true. A guest-created marker that cannot be unlinked
+# under PRoot fake-root is therefore reported as a host-verified cleanup, not a data leak.
+if [ -n "$deny_write_test_candidate" ]; then
+  d="$deny_write_test_candidate"
+  write_allowed=-1
+  write_cleanup=-1
+  detail="empty task-private denyDir (sentinel visible)"
+  if probe_rm_available; then
+    marker="$d/.rikka_probe_deny_write_test_$$"
+    if ( printf 'rikka-probe-deny-write\n' > "$marker" ) 2>/dev/null; then
+      write_allowed=1
+      if probe_rm "$marker" && [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+        write_cleanup=1
+      else
+        write_cleanup=0
+        detail="$detail; write marker cleanup failed (host layout cleanup verifies removal)"
+      fi
+    else
+      write_allowed=0
+      write_cleanup=1
+      detail="$detail; write refused"
+    fi
+  else
+    detail="$detail; write test skipped (no rm tool)"
+  fi
+  printf 'DENY\t%s\tempty_deny\t0\t0\t%s\t%s\t1\t%s\n' \
+    "$d" "$write_allowed" "$write_cleanup" "$detail"
+fi
 
 # Distro package-manager metadata readability (present only on the matching distro).
 if [ -d /lib/apk/db ]; then

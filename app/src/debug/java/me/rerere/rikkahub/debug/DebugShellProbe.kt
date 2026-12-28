@@ -80,18 +80,27 @@ internal object DebugShellProbe {
         val writeCleanupOk: Boolean = false,
         val privateSentinelVisible: Boolean = false,
         val detail: String? = null,
+        val hostCleanupVerified: Boolean = false,
     ) {
         val dataLeak: Boolean
             get() = contentLeak || entriesCount > 0 || status == "leak" || status == "accessible"
 
+        /** Marker was written only inside the sentinel-verified task-private denyDir and removed
+         * by the host's verified layout cleanup (not guest unlink). */
+        val writeCleanupByHost: Boolean
+            get() = status == "empty_deny" && privateSentinelVisible &&
+                writeTested && writeAllowed && !writeCleanupOk && hostCleanupVerified
+
         val safe: Boolean
             get() = when (status) {
                 "denied", "unavailable" -> !dataLeak
-                // PRoot fake-root/busybox may report an empty 0000 deny mount as listable. It is
-                // safe only when the injected task-private sentinel proves the mount is denyDir,
-                // no user entries are visible, and any write marker was removed.
+                // PRoot fake-root/busybox may report an empty 0000 deny mount as listable and may
+                // let fake root write inside the task-private denyDir even though unlink/list is
+                // denied. It is safe only when the injected task-private sentinel proves the
+                // mount is denyDir, no user entries are visible, and any write marker is either
+                // removed by the guest or removed by verified host layout cleanup.
                 "empty_deny" -> !dataLeak && privateSentinelVisible &&
-                    (!writeTested || !writeAllowed || writeCleanupOk)
+                    (!writeTested || !writeAllowed || writeCleanupOk || writeCleanupByHost)
                 else -> false
             }
 
@@ -101,7 +110,11 @@ internal object DebugShellProbe {
                 if (entriesCount > 0) append("(entries=$entriesCount)")
                 if (contentLeak) append("(contentLeak)")
                 if (status == "empty_deny" && !privateSentinelVisible) append("(noSentinel)")
-                if (writeTested && writeAllowed && !writeCleanupOk) append("(writeCleanupFailed)")
+                if (writeCleanupByHost) {
+                    append("(writeCleanupByHost)")
+                } else if (writeTested && writeAllowed && !writeCleanupOk) {
+                    append("(writeCleanupFailed)")
+                }
             }
     }
 
@@ -304,6 +317,7 @@ internal object DebugShellProbe {
                                 ?.replace('\t', ' ')
                                 ?.takeIf { it.isNotBlank() }
                                 ?.take(240),
+                            hostCleanupVerified = cleanupVerified,
                         )
                     }
                 }
@@ -570,6 +584,7 @@ internal object DebugShellProbe {
                         put("writeTested", info.writeTested)
                         put("writeAllowed", info.writeAllowed)
                         put("writeCleanupOk", info.writeCleanupOk)
+                        put("writeCleanupByHost", info.writeCleanupByHost)
                         put("privateSentinelVisible", info.privateSentinelVisible)
                         info.detail?.let { detail -> put("detail", detail) }
                     }

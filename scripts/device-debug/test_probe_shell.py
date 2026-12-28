@@ -22,6 +22,7 @@ def _deny(status: str = "denied", **overrides: object) -> dict:
         "writeTested": False,
         "writeAllowed": False,
         "writeCleanupOk": False,
+        "writeCleanupByHost": False,
         "privateSentinelVisible": False,
     }
     entry.update(overrides)
@@ -171,6 +172,78 @@ class DenyPathTests(unittest.TestCase):
         self.assertFalse(result["safe"])
         self.assertTrue(any("cleanup" in issue for issue in result["issues"]))
 
+    def test_empty_deny_write_cleanup_by_verified_host_is_safe_with_warning(self) -> None:
+        info = _deny(
+            "empty_deny",
+            privateSentinelVisible=True,
+            writeTested=True,
+            writeAllowed=True,
+            writeCleanupOk=False,
+            writeCleanupByHost=True,
+        )
+        result = probe_shell.evaluate_deny_path(info, host_cleanup_verified=True)
+        self.assertTrue(result["safe"])
+        self.assertFalse(result["dataLeak"])
+        self.assertEqual(result["issues"], [])
+        self.assertTrue(result["writeCleanupByHost"])
+        self.assertTrue(any("host layout cleanup" in warning for warning in result["warnings"]))
+
+    def test_empty_deny_write_cleanup_by_host_requires_flag_and_verified_cleanup(self) -> None:
+        info = _deny(
+            "empty_deny",
+            privateSentinelVisible=True,
+            writeTested=True,
+            writeAllowed=True,
+            writeCleanupOk=False,
+            writeCleanupByHost=True,
+        )
+        unverified = probe_shell.evaluate_deny_path(info, host_cleanup_verified=False)
+        self.assertFalse(unverified["safe"])
+        self.assertTrue(any("cleanup" in issue for issue in unverified["issues"]))
+
+        unflagged_info = _deny(
+            "empty_deny",
+            privateSentinelVisible=True,
+            writeTested=True,
+            writeAllowed=True,
+            writeCleanupOk=False,
+            writeCleanupByHost=False,
+        )
+        unflagged = probe_shell.evaluate_deny_path(unflagged_info, host_cleanup_verified=True)
+        self.assertFalse(unflagged["safe"])
+        self.assertTrue(any("cleanup" in issue for issue in unflagged["issues"]))
+
+    def test_leak_and_missing_sentinel_stay_unsafe_with_host_cleanup(self) -> None:
+        leak = _deny(
+            "leak",
+            blocked=False,
+            safe=False,
+            entriesCount=1,
+            contentLeak=True,
+            writeTested=True,
+            writeAllowed=True,
+            writeCleanupOk=False,
+            writeCleanupByHost=True,
+        )
+        leak_result = probe_shell.evaluate_deny_path(leak, host_cleanup_verified=True)
+        self.assertFalse(leak_result["safe"])
+        self.assertTrue(leak_result["dataLeak"])
+
+        unverified_sentinel = _deny(
+            "empty_deny",
+            privateSentinelVisible=False,
+            writeTested=True,
+            writeAllowed=True,
+            writeCleanupOk=False,
+            writeCleanupByHost=True,
+        )
+        sentinel_result = probe_shell.evaluate_deny_path(
+            unverified_sentinel,
+            host_cleanup_verified=True,
+        )
+        self.assertFalse(sentinel_result["safe"])
+        self.assertTrue(any("sentinel" in issue for issue in sentinel_result["issues"]))
+
     def test_empty_deny_write_refused_is_safe(self) -> None:
         info = _deny(
             "empty_deny",
@@ -245,6 +318,47 @@ class ReportHealthTests(unittest.TestCase):
         evaluation = probe_shell.evaluate_report(report)
         self.assertFalse(evaluation["deny_results"]["/workspace"]["safe"])
         self.assertTrue(any("unsafe/unverified deny paths" in f for f in evaluation["failures"]))
+
+    def test_device_probe_shape_with_host_cleaned_write_marker_is_healthy(self) -> None:
+        report = _base_report()
+        shared_empty = {
+            "/workspace": _deny(
+                "empty_deny",
+                privateSentinelVisible=True,
+                writeTested=True,
+                writeAllowed=True,
+                writeCleanupOk=False,
+                writeCleanupByHost=True,
+            ),
+            "/sdcard": _deny("empty_deny", privateSentinelVisible=True),
+            "/skills": _deny("empty_deny", privateSentinelVisible=True),
+            "/shared": _deny("unavailable"),
+            "/upload": _deny("empty_deny", privateSentinelVisible=True),
+            "/tool_outputs": _deny("empty_deny", privateSentinelVisible=True),
+        }
+        report["deniedPaths"] = shared_empty
+        report["cleanupVerified"] = True
+        evaluation = probe_shell.evaluate_report(report)
+        self.assertEqual(evaluation["failures"], [])
+        self.assertEqual(evaluation["unsafe_denies"], [])
+        self.assertIn("/workspace", evaluation["deny_warnings"])
+
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            healthy = probe_shell.print_summary(report, Path("/tmp/opencode/unused-shell-probe.json"))
+        self.assertTrue(healthy)
+        self.assertIn("writeCleanupByHost=True", out.getvalue())
+        self.assertIn("NOTE:", out.getvalue())
+
+        unverified_report = copy.deepcopy(report)
+        unverified_report["cleanupVerified"] = False
+        unverified_eval = probe_shell.evaluate_report(unverified_report)
+        self.assertIn("/workspace", unverified_eval["unsafe_denies"])
+        self.assertTrue(any("cleanupVerified" in f for f in unverified_eval["failures"]))
+        self.assertTrue(any("unsafe/unverified deny paths" in f for f in unverified_eval["failures"]))
 
     def test_execution_write_read_artifact_cleanup_failures(self) -> None:
         cases = [

@@ -99,13 +99,20 @@ def _as_int(value: Any, default: int = 0) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else default
 
 
-def evaluate_deny_path(info: Dict[str, Any]) -> Dict[str, Any]:
+def evaluate_deny_path(
+    info: Dict[str, Any],
+    host_cleanup_verified: bool = False,
+) -> Dict[str, Any]:
     """Classify one deniedPaths entry, failing closed on unknown/ambiguous states.
 
     `empty_deny` is safe only when the host-injected random sentinel is visible (proving the
     path is the task-private denyDir, not host/rootfs data), no entries are visible, and any
-    write-test marker was removed. PRoot fake-root may make cd/ls permission checks succeed,
+    write-test marker was removed. PRoot fake-root may make cd/ls permission checks succeed
+    and may let fake root write inside the task-private denyDir while guest unlink/list fails,
     so listability alone is not treated as a content leak; visible non-sentinel entries are.
+    A leftover marker is accepted only when the report marks `writeCleanupByHost:true` and
+    the host's `cleanupVerified` layout cleanup removed the whole task-private layout; any
+    other cleanup failure still fails closed.
     """
     status = str(info.get("status") or "")
     entries_count = _as_int(info.get("entriesCount"))
@@ -114,7 +121,9 @@ def evaluate_deny_path(info: Dict[str, Any]) -> Dict[str, Any]:
     write_tested = info.get("writeTested") is True
     write_allowed = info.get("writeAllowed") is True
     write_cleanup_ok = info.get("writeCleanupOk") is True
+    write_cleanup_by_host = info.get("writeCleanupByHost") is True
     issues: list[str] = []
+    warnings: list[str] = []
     data_leak = content_leak or entries_count > 0 or status in ("leak", "accessible")
     if data_leak:
         issues.append(
@@ -125,10 +134,18 @@ def evaluate_deny_path(info: Dict[str, Any]) -> Dict[str, Any]:
     elif status == "empty_deny":
         if not sentinel_visible:
             issues.append("task-private deny sentinel not visible")
+        cleanup_ok = write_cleanup_ok
         if write_tested and write_allowed and not write_cleanup_ok:
-            issues.append("deny write-test marker cleanup failed")
+            if write_cleanup_by_host and host_cleanup_verified:
+                cleanup_ok = True
+                warnings.append(
+                    "deny write-test marker removed by verified host layout cleanup "
+                    "(task-private denyDir only; no host/workspace data)"
+                )
+            else:
+                issues.append("deny write-test marker cleanup failed")
         safe = not data_leak and sentinel_visible and (
-            not write_tested or not write_allowed or write_cleanup_ok
+            not write_tested or not write_allowed or cleanup_ok
         )
     else:
         issues.append(f"unsafe or unverified status={status or '(missing)'}")
@@ -144,6 +161,8 @@ def evaluate_deny_path(info: Dict[str, Any]) -> Dict[str, Any]:
         "dataLeak": data_leak,
         "entriesCount": entries_count,
         "issues": issues,
+        "warnings": warnings,
+        "writeCleanupByHost": write_cleanup_by_host,
     }
 
 
@@ -210,11 +229,18 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
     denies = _as_dict(report.get("deniedPaths"))
     missing_denies = [path for path in EXPECTED_DENY_PATHS if path not in denies]
     deny_results: Dict[str, Dict[str, Any]] = {}
+    deny_warnings: Dict[str, list[str]] = {}
     unsafe_denies: list[str] = []
     leak_denies: list[str] = []
+    host_cleanup_verified = report.get("cleanupVerified") is True
     for path, info in denies.items():
-        result = evaluate_deny_path(_as_dict(info))
+        result = evaluate_deny_path(
+            _as_dict(info),
+            host_cleanup_verified=host_cleanup_verified,
+        )
         deny_results[path] = result
+        if result["warnings"]:
+            deny_warnings[path] = result["warnings"]
         if result["dataLeak"]:
             leak_denies.append(path)
         if not result["safe"]:
@@ -325,6 +351,7 @@ def evaluate_report(report: Dict[str, Any]) -> Dict[str, Any]:
         "missing_writes": missing_writes,
         "denies": denies,
         "deny_results": deny_results,
+        "deny_warnings": deny_warnings,
         "missing_denies": missing_denies,
         "unsafe_denies": unsafe_denies,
         "leak_denies": leak_denies,
@@ -424,11 +451,14 @@ def print_summary(report: Dict[str, Any], out_path: Path) -> bool:
             f"blocked={info.get('blocked')} entries={info.get('entriesCount')} "
             f"contentLeak={info.get('contentLeak')} sentinel={info.get('privateSentinelVisible')} "
             f"writeTested={info.get('writeTested')} writeAllowed={info.get('writeAllowed')} "
-            f"writeCleanupOk={info.get('writeCleanupOk')} detail={info.get('detail')}"
+            f"writeCleanupOk={info.get('writeCleanupOk')} "
+            f"writeCleanupByHost={info.get('writeCleanupByHost')} detail={info.get('detail')}"
         )
         issues = result.get("issues") or []
         if issues:
             print(f"    WARNING: {'; '.join(issues)}")
+        for warning in result.get("warnings") or []:
+            print(f"    NOTE: {warning}")
     if evaluation["leak_denies"]:
         print(f"WARNING: deny paths with visible data: {evaluation['leak_denies']}")
     if evaluation["unsafe_denies"]:

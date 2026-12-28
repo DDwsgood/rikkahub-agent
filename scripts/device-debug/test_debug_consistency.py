@@ -104,6 +104,28 @@ def main() -> int:
     assert kotlin_sentinel, "Kotlin DENY_SENTINEL_PLACEHOLDER not found"
     assert sentinel_match.group(1) == kotlin_sentinel.group(1), "deny sentinel placeholder mismatch"
 
+    # Deny write probe must run once after every deny path scan so a leftover marker cannot
+    # cascade across the shared task-private denyDir; host cleanup semantics must stay wired in
+    # both the Kotlin parser and the host evaluator.
+    deny_scan_start = shell_probe.index("for d in /workspace")
+    write_probe_anchor = shell_probe.index("# Perform at most one task-private write test")
+    assert deny_scan_start < write_probe_anchor, "deny write probe must follow deny scans"
+    deny_scan_region = shell_probe[deny_scan_start:write_probe_anchor]
+    assert ".rikka_probe_deny_write_test_" not in deny_scan_region, (
+        "deny write marker must not be created during shared denyDir scans"
+    )
+    assert shell_probe.count(".rikka_probe_deny_write_test_") == 1, (
+        "deny write marker must be tested in exactly one place"
+    )
+    assert "write marker cleanup failed (host layout cleanup verifies removal)" in shell_probe, (
+        "shell deny write detail must describe host layout cleanup"
+    )
+    assert "writeCleanupByHost" in kotlin_probe, "Kotlin parser must emit writeCleanupByHost"
+    assert "writeCleanupByHost" in host_probe, "host evaluator must consume writeCleanupByHost"
+    assert re.search(r"hostCleanupVerified\s*=\s*cleanupVerified", kotlin_probe), (
+        "Kotlin deny parser must bind host cleanup verification"
+    )
+
     # Bridge action constants and report file names match host _common.py and manifest.
     kotlin_actions = dict(
         re.findall(r'const val ACTION_(\w+)\s*=\s*"([^"]+)"', receiver)

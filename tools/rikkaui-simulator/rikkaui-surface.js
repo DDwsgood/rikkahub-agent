@@ -19,6 +19,9 @@
     for (const [k, v] of map) out[k] = v;
     return out;
   }
+  function visibilityAttrs(node) {
+    return (node.attrs || []).filter((a) => a.name === 'show' || a.name === 'bind:show' || a.name === '...');
+  }
   function stableExprJson(expr) {
     if (expr == null) return 'null';
     if (Array.isArray(expr)) return '[' + expr.map(stableExprJson).join(',') + ']';
@@ -747,7 +750,13 @@
           if (!node.svg && node.name === 'slot') {
             if (slot != null) {
               const children = this.visit(slot.nodes, slot.scope, slot.outer, depth + 1, instance + '/' + node.pos);
-              out.push({ t: 'Scoped', children, scope: slot.scope });
+              out.push({
+                t: 'Scoped',
+                children,
+                scope: slot.scope,
+                showAttrs: visibilityAttrs(node),
+                showScope: scope,
+              });
             }
             continue;
           }
@@ -768,7 +777,13 @@
             const path = instance + '/' + node.pos;
             const local = this.surface.localScope(template, inner, path);
             const children = this.visit(template.children, local, { nodes: node.children, scope, outer: slot }, depth + 1, path);
-            out.push({ t: 'Scoped', children, scope: local });
+            out.push({
+              t: 'Scoped',
+              children,
+              scope: local,
+              showAttrs: visibilityAttrs(node),
+              showScope: scope,
+            });
           } else if (!node.svg && node.name === 'card') {
             const local = this.surface.localScope(node, scope, instance + '/' + node.pos);
             const card = Object.assign({}, node, {

@@ -1449,12 +1449,15 @@
 
     let idx = 0;
     function insertRemaining(remaining) {
-      const text = remaining == null ? '' : String(remaining).trim();
-      if (text !== '') lines.splice(idx, 0, text);
+      const text = (remaining == null ? '' : String(remaining)).replace(/\r$/, '');
+      if (text.trim() === '') return;
+      // Preserve suffix whitespace for Markdown (indented code/lists and two-space hard breaks).
+      lines.splice(idx, 0, text);
     }
     while (idx < lines.length) {
       const line = lines[idx];
       const trimmed = line.trim();
+      const blockLine = line.trimStart().replace(/\r$/, '');
       const fenceMatch = FENCE_START_REGEX.exec(trimmed);
       if (fenceMatch) {
         const fenceChars = fenceMatch[1];
@@ -1493,7 +1496,7 @@
           continue;
         }
       }
-      const openMatch = BLOCK_OPEN_REGEX.exec(trimmed);
+      const openMatch = BLOCK_OPEN_REGEX.exec(blockLine);
       if (openMatch) {
         const tag = openMatch[1].toLowerCase();
         const rawAttrs = openMatch[2] || '';
@@ -1512,7 +1515,7 @@
               while (probeIdx < lines.length && lines[probeIdx].trim() === '') probeIdx++;
             }
             if (probeIdx < lines.length) {
-              const probeTrimmed = lines[probeIdx].trim();
+              const probeTrimmed = lines[probeIdx].trimStart();
               if (probeTrimmed.toLowerCase().startsWith(closingTag)) {
                 remaining = probeTrimmed.substring(closingTag.length);
                 extraIdx = probeIdx + 1;

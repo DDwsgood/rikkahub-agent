@@ -604,6 +604,29 @@ function runSelfTests() {
     assert(!eachEmpty.ok && eachEmpty.issues.some((i) => i.code === 'unexpected-children'), 'empty each branch unexpected children');
   });
 
+  test('legacy rich block parser preserves suffix whitespace and artifact tails', () => {
+    const Rich = NS.RichContent;
+    assert(Rich && typeof Rich.parse === 'function', 'legacy RichContent parser loaded');
+    const blocks = Rich.parse(
+      '<link-card url="https://example.com/a" title="A" />    缩进代码\n' +
+      '<kpi-grid><kpi label="a" value="1" /></kpi-grid>第一行  \n' +
+      '第二行\n' +
+      '<artifact id="art_1" />说明 <artifact id="art_2" /> 结束',
+      false
+    );
+    assertEq(
+      blocks.map((b) => b.t),
+      ['LinkCard', 'Markdown', 'KpiGrid', 'Markdown', 'ArtifactRef', 'Markdown', 'ArtifactRef', 'Markdown'],
+      'legacy block sequence'
+    );
+    assertEq(blocks[1].text, '    缩进代码', 'legacy suffix indent preserved');
+    assertEq(blocks[3].text, '第一行  \n第二行', 'legacy hard-break trailing spaces preserved');
+    assertEq(blocks[4].id, 'art_1', 'legacy first artifact');
+    assertEq(blocks[5].text, '说明', 'legacy artifact middle text');
+    assertEq(blocks[6].id, 'art_2', 'legacy second artifact');
+    assertEq(blocks[7].text, '结束', 'legacy artifact tail text');
+  });
+
   return tests;
 }
 

@@ -326,8 +326,9 @@ internal fun RikkaSvgCanvas(
     unclosedStreaming: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    // Subscribe to reactive state version so SVG re-draws at 0ms when sliders/buttons change state.
+    // Subscribe to reactive state + clock revisions so SVG redraws and cached geometry/defs stay fresh.
     val tick = surface.version.intValue
+    val clockTick = surface.clockRevision
 
     val viewBoxRaw = surface.evalAttr(node.attrs.firstOrNull { it.name.equals("viewBox", ignoreCase = true) }?.value, scope)?.toString()
     val widthAttr = surface.evalAttr(node.attrs.firstOrNull { it.name == "width" }?.value, scope)
@@ -337,7 +338,7 @@ internal fun RikkaSvgCanvas(
     val aspect = (vbW / vbH).coerceIn(0.25f, 6f)
 
     val animation = if (animate && !isDragging) {
-        val target = remember(node, scope, tick) {
+        val target = remember(node, surface, scope, tick, clockTick) {
             val n = LinkedHashMap<String, Float>()
             val tr = LinkedHashMap<String, String>()
             collectNumericAttrSnapshot(node.children, surface, scope, "", n, tr)
@@ -346,11 +347,11 @@ internal fun RikkaSvgCanvas(
         rikkaAnimatedValue(target, true, ::interpolateSvg)
     } else null
 
-    // Collect <defs> gradients + interactive click targets on every recomposition.
-    val defs = remember(node, surface, scope, tick, palette) {
+    // Collect <defs> gradients + interactive click targets; rebuild only on state/clock/theme changes.
+    val defs = remember(node, surface, scope, tick, clockTick, palette) {
         collectSvgGradients(node.children, surface, scope, palette)
     }
-    val hitRegions = remember(node, surface, scope, tick) {
+    val hitRegions = remember(node, surface, scope, tick, clockTick) {
         mutableListOf<SvgHitRegion>().also { out ->
             collectSvgHitRegions(node.children, surface, scope, out)
         }

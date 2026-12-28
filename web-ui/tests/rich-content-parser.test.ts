@@ -63,6 +63,52 @@ test("parses adjacent block tags on the same line after close", () => {
   assert.deepEqual(blocks[2], { type: "markdown", text: "尾" });
 });
 
+test("preserves suffix indentation and markdown hard-break spaces", () => {
+  const input = [
+    '<link-card url="https://example.com/a" title="A" />    缩进代码',
+    '<kpi-grid><kpi label="a" value="1" /></kpi-grid>第一行  ',
+    "第二行",
+    '<link-card url="https://example.com/b" title="B">',
+    "</link-card>下一行  ",
+    "尾行",
+  ].join("\n");
+
+  const blocks = parseRichBlocks(input, false);
+  assert.equal(blocks.length, 6);
+  assert.equal(blocks[0].type, "link-card");
+  assert.deepEqual(blocks[1], { type: "markdown", text: "    缩进代码" });
+  assert.equal(blocks[2].type, "kpi-grid");
+  assert.deepEqual(blocks[3], { type: "markdown", text: "第一行  \n第二行" });
+  assert.equal(blocks[4].type, "link-card");
+  assert.deepEqual(blocks[5], { type: "markdown", text: "下一行  \n尾行" });
+});
+
+test("keeps artifact tags and suffix text as markdown on web", () => {
+  const onlyArtifact = parseRichBlocks('<artifact id="art_only" />后文', false);
+  assert.equal(onlyArtifact.length, 1);
+  assert.equal(onlyArtifact[0].type, "markdown");
+  assert.equal(onlyArtifact[0].type === "markdown" ? onlyArtifact[0].text : "", '<artifact id="art_only" />后文');
+
+  const mixed = parseRichBlocks(
+    [
+      '<link-card url="https://example.com/a" title="A" />前文',
+      '<artifact id="art_mix" />后文',
+      "<artifact id='art_pair'>",
+      "</artifact>尾",
+    ].join("\n"),
+    false,
+  );
+  assert.equal(mixed[0].type, "link-card");
+  const markdown = mixed
+    .filter((block) => block.type === "markdown")
+    .map((block) => (block.type === "markdown" ? block.text : ""))
+    .join("\n");
+  assert.match(markdown, /前文/);
+  assert.match(markdown, /<artifact id="art_mix" \/>后文/);
+  assert.match(markdown, /<artifact id='art_pair'>/);
+  assert.match(markdown, /<\/artifact>尾/);
+});
+
 test("streaming keeps suffix after closed block and hides incomplete container", () => {
   const closed = parseRichBlocks('<kpi-grid><kpi label="a" value="1"/></kpi-grid>后文', true);
   assert.equal(closed.length, 2);

@@ -22,6 +22,9 @@ export type RichBlock =
 const QUICK_MARKER_RE = /```rikka-ui|<kpi-grid\b|<media-card\b|<gallery\b|<link-card\b|<video-card\b|<citation\b/i;
 const CITATION_WRAPPER_RE = /<citation>\s*\(?(\[citation,[^\]]+\]\([^)]+\))\)?\s*<\/citation>/gi;
 const FENCE_START_RE = /^(`{3,}|~{3,})([^\n]*)$/;
+// Web legacy parser intentionally supports these five browser-visible rich blocks.
+// Android-only task `<artifact id="..." />` tags stay in Markdown (including any same-line suffix)
+// because web-ui has no task-artifact repository/viewer; do not drop their text or tags.
 const BLOCK_OPEN_RE = /^<(kpi-grid|media-card|gallery|link-card|video-card)\b([^>]*?)(\/?)>(.*)$/i;
 const YT_ID_RE = /(?:youtu\.be\/|[?&]v=|\/embed\/|\/shorts\/)([\w-]{11})/;
 
@@ -129,13 +132,16 @@ export function parseRichBlocks(rawInput: string, streaming: boolean): RichBlock
 
   let idx = 0;
   const insertRemaining = (remaining: string) => {
-    const trimmedRemaining = remaining.trim();
-    if (trimmedRemaining) lines.splice(idx, 0, trimmedRemaining);
+    if (!remaining || !remaining.trim()) return;
+    // Preserve suffix whitespace for Markdown (indented code/lists and two-space hard breaks).
+    const text = remaining.replace(/\r$/, "");
+    if (text.trim()) lines.splice(idx, 0, text);
   };
 
   while (idx < lines.length) {
     const line = lines[idx];
     const trimmed = line.trim();
+    const blockLine = line.trimStart().replace(/\r$/, "");
 
     const fenceMatch = FENCE_START_RE.exec(trimmed);
     if (fenceMatch) {
@@ -176,7 +182,7 @@ export function parseRichBlocks(rawInput: string, streaming: boolean): RichBlock
       continue;
     }
 
-    const openMatch = BLOCK_OPEN_RE.exec(trimmed);
+    const openMatch = BLOCK_OPEN_RE.exec(blockLine);
     if (openMatch) {
       const tag = openMatch[1].toLowerCase();
       const attrs = parseAttrs(openMatch[2]);
@@ -197,7 +203,7 @@ export function parseRichBlocks(rawInput: string, streaming: boolean): RichBlock
         let nextIdx = idx + 1;
         if (!selfClosing && !hasInlineClose && (tag === "link-card" || tag === "video-card")) {
           if (nextIdx < lines.length) {
-            const nextTrimmed = lines[nextIdx].trim();
+            const nextTrimmed = lines[nextIdx].trimStart();
             const nextLower = nextTrimmed.toLowerCase();
             if (nextLower.startsWith(closingTag)) {
               remaining = nextTrimmed.slice(closingTag.length);

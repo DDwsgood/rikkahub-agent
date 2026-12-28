@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZonedDateTime
 
 class RikkaUiSvgCanvasTest {
     private fun palette() = SvgPalette(
@@ -264,6 +265,51 @@ class RikkaUiSvgCanvasTest {
         assertFalse(region.contains(Offset(5f, 10f)))
         region.onClick()
         assertEquals(1.0, surface.get("n"))
+    }
+
+    @Test
+    fun `clock revision updates svg visibility gradients and hit regions`() {
+        val doc = RikkaUiParser.parse(
+            """
+                <query source="clock" into="now" refresh="minute" />
+                <svg viewBox="0 0 100 100">
+                  <defs>
+                    <linearGradient id="clockGrad" show={now.time === "07:03"}>
+                      <stop offset="0" stop-color="red" />
+                      <stop offset="1" stop-color="blue" />
+                    </linearGradient>
+                  </defs>
+                  <rect x="10" y="10" width="20" height="20" show={now.time === "07:03"} fill="url(#clockGrad)" on:click={toast("hit")} />
+                </svg>
+            """.trimIndent(),
+        )
+        val surface = RikkaUiSurface()
+        surface.update(doc)
+        val svg = doc.children.filterIsInstance<RikkaNode.ElementNode>().single { it.name == "svg" }
+        val colors = palette()
+
+        assertEquals(0, surface.clockRevision)
+        assertNull(collectSvgGradients(svg.children, surface, surface.rootScope, colors)["clockGrad"])
+        val beforeHits = mutableListOf<SvgHitRegion>()
+        collectSvgHitRegions(svg.children, surface, surface.rootScope, beforeHits)
+        assertTrue(beforeHits.isEmpty())
+
+        surface.refreshClocks(ZonedDateTime.parse("2026-12-28T07:03:00+08:00[Asia/Shanghai]"))
+        assertEquals(1, surface.clockRevision)
+        assertEquals(0, surface.version.intValue)
+        assertNotNull(collectSvgGradients(svg.children, surface, surface.rootScope, colors)["clockGrad"])
+        val afterHits = mutableListOf<SvgHitRegion>()
+        collectSvgHitRegions(svg.children, surface, surface.rootScope, afterHits)
+        val region = afterHits.single()
+        assertTrue(region.contains(Offset(15f, 15f)))
+        assertFalse(region.contains(Offset(50f, 50f)))
+
+        surface.refreshClocks(ZonedDateTime.parse("2026-12-28T07:04:00+08:00[Asia/Shanghai]"))
+        assertEquals(2, surface.clockRevision)
+        assertNull(collectSvgGradients(svg.children, surface, surface.rootScope, colors)["clockGrad"])
+        val afterTickHits = mutableListOf<SvgHitRegion>()
+        collectSvgHitRegions(svg.children, surface, surface.rootScope, afterTickHits)
+        assertTrue(afterTickHits.isEmpty())
     }
 
     @Test

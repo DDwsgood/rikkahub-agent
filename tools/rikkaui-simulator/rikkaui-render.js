@@ -828,6 +828,38 @@
     const attr = node.attrs.find((a) => a.name === 'on:' + event || a.name === camel);
     return attr && attr.value.k === 'expr' ? attr.value.expr : null;
   }
+  function resolveVisibilityProp(attrs, surface, scope, prop) {
+    let present = false;
+    let value = null;
+    const bindName = 'bind:' + prop;
+    for (const attr of attrs || []) {
+      if (attr.name === prop || attr.name === bindName) {
+        present = true;
+        value = surface.evalAttr(attr.value, scope);
+      } else if (attr.name === '...') {
+        const spread = surface.evalAttr(attr.value, scope);
+        if (spread != null && typeof spread === 'object' && !Array.isArray(spread) &&
+            !Expr.isCallable(spread) && Object.prototype.hasOwnProperty.call(spread, prop)) {
+          present = true;
+          value = spread[prop];
+        }
+      }
+    }
+    return { present, value };
+  }
+  function isElementVisible(node, ctx, scope) {
+    if (!node || node.t !== 'Element') return true;
+    const resolved = resolveVisibilityProp(node.attrs, ctx.surface, scope, 'show');
+    return !resolved.present || Expr.isTruthy(resolved.value);
+  }
+  function isScopedVisible(node, ctx) {
+    if (!node || node.t !== 'Scoped') return true;
+    const attrs = node.showAttrs || [];
+    if (attrs.length === 0) return true;
+    const scope = node.showScope || node.scope;
+    const resolved = resolveVisibilityProp(attrs, ctx.surface, scope, 'show');
+    return !resolved.present || Expr.isTruthy(resolved.value);
+  }
   function collectPlainText(nodes, ctx) {
     let sb = '';
     for (const n of nodes || []) {
@@ -853,8 +885,11 @@
       } else if (n.t === 'ConstNode') {
         if (!owned) { curScope = scope.child(); owned = true; }
         Expr.declarePattern(curScope, n.pattern, ctx.surface.evalExpr(n.expr, curScope));
-      } else if (n.t === 'Scoped') sb += collectSvgText(n.children, ctx, n.scope);
-      else if (n.t === 'Element') sb += collectSvgText(n.children, ctx, curScope);
+      } else if (n.t === 'Scoped') {
+        if (isScopedVisible(n, ctx)) sb += collectSvgText(n.children, ctx, n.scope);
+      } else if (n.t === 'Element') {
+        if (isElementVisible(n, ctx, curScope)) sb += collectSvgText(n.children, ctx, curScope);
+      }
     }
     return sb;
   }
@@ -911,10 +946,12 @@
         if (scope === parentScope) scope = parentScope.child();
         Expr.declarePattern(scope, n.pattern, ctx.surface.evalExpr(n.expr, scope));
       } else if (n.t === 'Scoped') {
-        walkSvgElements(n.children, ctx, n.scope, visit);
+        if (isScopedVisible(n, ctx)) walkSvgElements(n.children, ctx, n.scope, visit);
       } else if (n.t === 'Element') {
-        visit(n, scope);
-        walkSvgElements(n.children, ctx, scope, visit);
+        if (isElementVisible(n, ctx, scope)) {
+          visit(n, scope);
+          walkSvgElements(n.children, ctx, scope, visit);
+        }
       }
     }
   }
@@ -4527,8 +4564,11 @@
         if (!owned) { currentScope = scope.child(); owned = true; }
         Expr.declarePattern(currentScope, n.pattern, ctx.surface.evalExpr(n.expr, currentScope));
       } else if (n.t === 'Scoped') {
-        drawSvgChildren(parent, n.children, ctx, n.scope, palette, gradients, parentStyle, gradPrefix, svgProps);
+        if (isScopedVisible(n, ctx)) {
+          drawSvgChildren(parent, n.children, ctx, n.scope, palette, gradients, parentStyle, gradPrefix, svgProps);
+        }
       } else if (n.t === 'Element') {
+        if (!isElementVisible(n, ctx, currentScope)) continue;
         if (n.name === 'defs' || n.name === 'style' || n.name === 'desc' || n.name === 'title') continue;
         const attrs = {};
         for (const a of n.attrs) {

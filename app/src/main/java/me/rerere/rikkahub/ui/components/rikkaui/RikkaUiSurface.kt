@@ -83,7 +83,10 @@ internal class RikkaUiSurface(
     var clocks: Map<String, Boolean> = emptyMap()
         private set
     private val clockValues = mutableStateMapOf<String, Map<String, Any>>()
-    private val clockRevision = mutableIntStateOf(0)
+    private val clockRevisionState = mutableIntStateOf(0)
+
+    /** Read-only clock snapshot revision; reading it in composition subscribes to clock ticks. */
+    val clockRevision: Int get() = clockRevisionState.intValue
 
     fun refreshClocks(now: ZonedDateTime) {
         val snapshot = deviceTime(now)
@@ -99,7 +102,7 @@ internal class RikkaUiSurface(
                 changed = true
             }
         }
-        if (changed) clockRevision.intValue++
+        if (changed) clockRevisionState.intValue++
     }
     var primaryPersistKey: String? = null
         private set
@@ -180,7 +183,7 @@ internal class RikkaUiSurface(
             if (name in clocks) {
                 // Touch the revision state so readers observe ticks even before the first value exists.
                 @Suppress("UNUSED_VARIABLE")
-                val revision = clockRevision.intValue
+                val revision = clockRevisionState.intValue
                 return true to clockValues[name]
             }
             if (state.containsKey(name)) return true to state[name]
@@ -289,7 +292,7 @@ internal class RikkaUiSurface(
     }
 
     private fun computeDerived(name: String, expr: RikkaExpr): Any? {
-        val key = version.intValue to (clockRevision.intValue to declarationRevision)
+        val key = version.intValue to (clockRevisionState.intValue to declarationRevision)
         if (key != derivedCacheKey) {
             derivedCache.clear()
             derivedCacheKey = key

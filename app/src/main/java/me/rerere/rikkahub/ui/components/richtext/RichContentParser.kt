@@ -245,13 +245,15 @@ internal object RichContentParser {
         var idx = 0
         fun insertRemaining(remaining: String?) {
             if (remaining.isNullOrBlank()) return
-            val text = remaining.trim()
-            if (text.isNotEmpty()) lines.add(idx, text)
+            // Preserve suffix whitespace for Markdown (indented code/lists and two-space hard breaks).
+            val text = remaining.removeSuffix("\r")
+            if (text.isNotBlank()) lines.add(idx, text)
         }
 
         while (idx < lines.size) {
             val line = lines[idx]
             val trimmed = line.trim()
+            val blockLine = line.trimStart().trimEnd('\r')
 
             // 1. Check fenced code blocks (track non-rikka-ui fences so tags inside code examples are ignored)
             val fenceMatch = FENCE_START_REGEX.matchEntire(trimmed)
@@ -298,7 +300,7 @@ internal object RichContentParser {
             }
 
             // 2. Check custom Layer 1 rich block tags
-            val openMatch = BLOCK_OPEN_REGEX.matchEntire(trimmed)
+            val openMatch = BLOCK_OPEN_REGEX.matchEntire(blockLine)
             if (openMatch != null) {
                 val tag = openMatch.groupValues[1].lowercase()
                 val rawAttrs = openMatch.groupValues[2]
@@ -325,7 +327,7 @@ internal object RichContentParser {
                             }
                         }
                         if (probeIdx < lines.size) {
-                            val probeLine = lines[probeIdx].trim()
+                            val probeLine = lines[probeIdx].trimStart()
                             if (probeLine.startsWith(closingTag, ignoreCase = true)) {
                                 remaining = probeLine.substring(closingTag.length)
                                 extraIdx = probeIdx + 1

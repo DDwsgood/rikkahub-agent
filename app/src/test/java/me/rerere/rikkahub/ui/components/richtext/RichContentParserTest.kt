@@ -158,6 +158,26 @@ class RichContentParserTest {
     }
 
     @Test
+    fun `preserves suffix indentation and markdown hard-break spaces`() {
+        val input =
+            "<link-card url=\"https://example.com/a\" title=\"A\" />    缩进代码\n" +
+                "<kpi-grid><kpi label=\"a\" value=\"1\" /></kpi-grid>第一行  \n" +
+                "第二行\n" +
+                "<link-card url=\"https://example.com/b\" title=\"B\">\n" +
+                "</link-card>下一行  \n" +
+                "尾行"
+
+        val blocks = RichContentParser.parse(input, streaming = false)
+        assertEquals(6, blocks.size)
+        assertTrue(blocks[0] is RichBlock.LinkCard)
+        assertEquals(RichBlock.Markdown("    缩进代码"), blocks[1])
+        assertTrue(blocks[2] is RichBlock.KpiGrid)
+        assertEquals(RichBlock.Markdown("第一行  \n第二行"), blocks[3])
+        assertTrue(blocks[4] is RichBlock.LinkCard)
+        assertEquals(RichBlock.Markdown("下一行  \n尾行"), blocks[5])
+    }
+
+    @Test
     fun `streaming keeps suffix after closed block and hides incomplete container`() {
         val closed = RichContentParser.parse(
             """<kpi-grid><kpi label="a" value="1"/></kpi-grid>后文""",

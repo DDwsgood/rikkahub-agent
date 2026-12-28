@@ -30,6 +30,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.quickjs.QuickJSInterrupt
 import me.rerere.common.quickjs.QuickJSInterruptHandle
+import me.rerere.rikkahub.data.ai.approval.ToolApprovalDecision
 import me.rerere.rikkahub.utils.JsonInstant
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
@@ -226,9 +227,17 @@ internal object CodeModeApprovalAnalyzer {
 
         fun innerNeedsApproval(toolName: String): Boolean {
             if (toolName == "search_tools") return false
-            val tool = codemodeTools[toolName] ?: return false
-            val needs = tool.needsApproval(JsonObject(emptyMap()))
+            val tool = codemodeTools[toolName]
+            // Static analysis cannot inspect runtime arguments. Treat web_fetch as gated unless
+            // explicitly auto-approved, and fail closed for unknown/removed tool names.
+            val needs = if (toolName == "web_fetch") {
+                true
+            } else {
+                (tool?.needsApproval(JsonObject(emptyMap())) ?: false) ||
+                    ToolApprovalDefaults.requiresApproval(toolName)
+            }
             if (!needs) return false
+            if (tool == null) return true
             return if (toolName in ToolApprovalDefaults.NO_ALWAYS_ALLOW && !isHeadless) {
                 true
             } else {
@@ -548,15 +557,33 @@ internal fun isCodeModeInnerToolAllowed(
     allowCodeModeInnerTools: Boolean,
     isHeadless: Boolean,
     isInnerToolAutoApproved: (String) -> Boolean,
-): Boolean {
-    if (!needsApproval) return true
-    if (allowCodeModeInnerTools) return true
-    return if (toolName in ToolApprovalDefaults.NO_ALWAYS_ALLOW) {
-        approvedByUser || isHeadless
-    } else {
-        approvedByUser || isInnerToolAutoApproved(toolName)
-    }
-}
+): Boolean = isCodeModeInnerToolAllowedWithArgs(
+    toolName = toolName,
+    args = null,
+    needsApproval = needsApproval,
+    approvedByUser = approvedByUser,
+    allowCodeModeInnerTools = allowCodeModeInnerTools,
+    isHeadless = isHeadless,
+    isInnerToolAutoApproved = isInnerToolAutoApproved,
+)
+
+internal fun isCodeModeInnerToolAllowedWithArgs(
+    toolName: String,
+    args: JsonObject?,
+    needsApproval: Boolean,
+    approvedByUser: Boolean,
+    allowCodeModeInnerTools: Boolean,
+    isHeadless: Boolean,
+    isInnerToolAutoApproved: (String) -> Boolean,
+): Boolean = ToolApprovalDecision.isCodeModeInnerToolAllowed(
+    toolName = toolName,
+    args = args,
+    needsApproval = needsApproval,
+    approvedByUser = approvedByUser,
+    allowCodeModeInnerTools = allowCodeModeInnerTools,
+    isHeadless = isHeadless,
+    isInnerToolAutoApproved = isInnerToolAutoApproved,
+)
 
 /**
  * Bridges QuickJS worker startup with cancellation arriving before/while the native
@@ -760,9 +787,11 @@ fun createCodeModeTool(
                     return Result.failure(IllegalArgumentException(err))
                 }
 
-                val allowed = isCodeModeInnerToolAllowed(
+                val allowed = isCodeModeInnerToolAllowedWithArgs(
                     toolName = toolName,
-                    needsApproval = toolDef.needsApproval(argsObj),
+                    args = argsObj,
+                    needsApproval = toolDef.needsApproval(argsObj) ||
+                        ToolApprovalDefaults.requiresApproval(toolName, argsObj),
                     approvedByUser = approvedByUser,
                     allowCodeModeInnerTools = allowCodeModeInnerTools,
                     isHeadless = isHeadless,

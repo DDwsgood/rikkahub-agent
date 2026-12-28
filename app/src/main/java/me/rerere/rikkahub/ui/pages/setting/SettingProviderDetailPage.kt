@@ -107,6 +107,7 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.ModelsDevCatalog
 import me.rerere.ai.provider.resolveCapabilities
 import me.rerere.ai.provider.refreshAdvertisedModels
+import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.codex.CodexAccountRepository
@@ -1032,6 +1033,7 @@ private fun ModelSettingsForm(
                     // 内置工具页面
                     BuiltInToolsSettings(
                         tools = model.tools,
+                        provider = model.providerOverwrite ?: parentProvider,
                         onUpdateTools = { tools ->
                             onModelChange(model.copy(tools = tools))
                         }
@@ -1794,6 +1796,7 @@ private fun ModelCard(
 @Composable
 private fun BuiltInToolsSettings(
     tools: Set<BuiltInTools>,
+    provider: ProviderSetting?,
     onUpdateTools: (Set<BuiltInTools>) -> Unit
 ) {
     Column(
@@ -1831,6 +1834,8 @@ private fun BuiltInToolsSettings(
 
         availableTools.forEach { (tool, info) ->
             val (title, description) = info
+            val supported = provider?.supportsBuiltInTool(tool) == true
+            val checked = tool in tools
             Card(
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1854,12 +1859,21 @@ private fun BuiltInToolsSettings(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (!supported) {
+                            Text(
+                                text = stringResource(R.string.setting_page_built_in_tools_unsupported),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                     Switch(
-                        checked = tool in tools,
-                        onCheckedChange = { checked ->
-                            if (checked) {
-                                onUpdateTools(tools + tool)
+                        checked = checked,
+                        // Unsupported tools can only be turned off (never enabled).
+                        enabled = supported || checked,
+                        onCheckedChange = { next ->
+                            if (next) {
+                                if (supported) onUpdateTools(tools + tool)
                             } else {
                                 onUpdateTools(tools - tool)
                             }

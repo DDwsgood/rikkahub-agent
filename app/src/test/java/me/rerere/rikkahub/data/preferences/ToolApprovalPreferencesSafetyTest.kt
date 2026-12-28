@@ -136,4 +136,32 @@ class ToolApprovalPreferencesSafetyTest {
         assertTrue(isAlwaysAllowEligible("launch_activity"))
         assertFalse(isAlwaysAllowEligible(""))
     }
+
+    @Test
+    fun `manual built-in server tool consent defaults false and persists independently`() = runBlocking {
+        withPrefs { prefs, dataStore ->
+            assertFalse(prefs.currentAllowBuiltInServerToolsInManual())
+            assertFalse(prefs.allowBuiltInServerToolsInManualFlow.first())
+            assertNull(
+                "legacy store without the new key must migrate to fail-closed false",
+                dataStore.data.first()[ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL_KEY],
+            )
+
+            prefs.setAllowBuiltInServerToolsInManual(true)
+            assertTrue(prefs.currentAllowBuiltInServerToolsInManual())
+            assertEquals(
+                true,
+                dataStore.data.first()[ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL_KEY],
+            )
+
+            prefs.setPermissionMode(ChatPermissionMode.MANUAL)
+            assertTrue(
+                "changing permission mode must not silently flip built-in server tool consent",
+                prefs.currentAllowBuiltInServerToolsInManual(),
+            )
+
+            prefs.setAllowBuiltInServerToolsInManual(false)
+            assertFalse(prefs.currentAllowBuiltInServerToolsInManual())
+        }
+    }
 }

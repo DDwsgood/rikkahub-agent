@@ -53,12 +53,14 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.generateTextFromStream
+import me.rerere.ai.provider.withoutBuiltInTools
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -84,6 +86,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationHandler
 import me.rerere.rikkahub.data.ai.localizedGenerationFailure
+import me.rerere.rikkahub.data.ai.approval.ToolApprovalDecision
 import me.rerere.rikkahub.data.ai.approval.ToolReviewAction
 import me.rerere.rikkahub.data.ai.reviewForPermissionMode
 import me.rerere.rikkahub.data.ai.mcp.McpManager
@@ -104,6 +107,7 @@ import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.LocalTools
+import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.ai.tools.ToolRegistry
 import me.rerere.rikkahub.data.ai.tools.createCodeModeTool
@@ -113,6 +117,7 @@ import me.rerere.rikkahub.data.ai.tools.createWorkspaceTools
 import me.rerere.rikkahub.data.ai.tools.SCRATCH_SHELL
 import me.rerere.rikkahub.data.ai.tools.TaskScratchShell
 import me.rerere.rikkahub.data.ai.tools.isCodeModeTool
+import me.rerere.rikkahub.data.ai.tools.resolveEffectiveBuiltInTools
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
@@ -337,7 +342,10 @@ internal fun backgroundTextGenerationParams(
     model: Model,
     reasoningLevel: ReasoningLevel = ReasoningLevel.OFF,
 ): TextGenerationParams = TextGenerationParams(
-    model = model,
+    // Background/auxiliary calls are not tool turns: never attach provider server-side
+    // built-in tools (search/urlContext/image generation) to title, suggestion, compaction,
+    // memory or translation requests.
+    model = model.withoutBuiltInTools(),
     reasoningLevel = reasoningLevel,
     customHeaders = model.customHeaders,
     customBody = model.customBodies,
@@ -2132,16 +2140,35 @@ class ChatService(
             return false
         }
         val mode = toolApprovalPreferences.currentPermissionMode()
+        val toolNeedsApproval = tool.needsApproval(match.args)
+        val policyNeedsApproval = toolNeedsApproval ||
+            ToolApprovalDefaults.requiresApproval(match.toolName, match.args)
         val review = reviewForPermissionMode(mode, toolApprovalPreferences::currentPermissionMode) {
             autoApprovalPolicy.review(
                 toolName = match.toolName,
                 args = match.args,
-                needsApproval = tool.needsApproval(match.args),
+                needsApproval = policyNeedsApproval,
                 userIntent = trustedUserIntent,
             )
         }
-        if (review?.action == ToolReviewAction.ASK_USER ||
-            (review == null && tool.needsApproval(match.args)) ||
+        val effectiveNeedsApproval = if (mode == ChatPermissionMode.MANUAL) {
+            ToolApprovalDefaults.requiresHumanApprovalInManual(
+                match.toolName,
+                match.args,
+                toolNeedsApproval,
+            )
+        } else {
+            policyNeedsApproval
+        }
+        val decision = ToolApprovalDecision.evaluateInteractive(
+            mode = mode,
+            toolName = match.toolName,
+            args = match.args,
+            review = review,
+            effectiveNeedsApproval = effectiveNeedsApproval,
+            autoApproved = false,
+        )
+        if (decision.action != ToolReviewAction.ALLOW ||
             toolApprovalPreferences.currentPermissionMode() != mode
         ) return false
 
@@ -2778,11 +2805,29 @@ class ChatService(
             }
         }
 
-        if (!isMemoryCurationSession && (assistant.enableWebSearch || activeTaskSession != null)) {
-            if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
-                tools += createSearchTools(settings, mediaContext = context)
-            }
+        val rerunPermissionMode = toolApprovalPreferences.currentPermissionMode()
+        val rerunAllowBuiltInToolsInManual =
+            toolApprovalPreferences.currentAllowBuiltInServerToolsInManual()
+        val rerunProvider = model.findProvider(settings.providers)
+        val rerunMountExternalWebSearch = !isMemoryCurationSession && shouldUseExternalWebSearch(
+            assistant = assistant,
+            model = model,
+            provider = rerunProvider,
+            mode = rerunPermissionMode,
+            allowRemoteBuiltInToolsInManual = rerunAllowBuiltInToolsInManual,
+            forceTaskSearch = activeTaskSession != null,
+        )
+        if (rerunMountExternalWebSearch) {
+            tools += createSearchTools(settings, mediaContext = context)
         }
+        val rerunWebSearchActive = assistant.enableWebSearch ||
+            rerunMountExternalWebSearch ||
+            BuiltInTools.Search in resolveEffectiveBuiltInTools(
+                model = model,
+                provider = rerunProvider,
+                mode = rerunPermissionMode,
+                allowRemoteBuiltInToolsInManual = rerunAllowBuiltInToolsInManual,
+            )
 
         if (allowsWorkspaceToolsForPolicy(policy, initialPacks)) {
             tools += createWorkspaceToolsIfReady(
@@ -2894,7 +2939,7 @@ class ChatService(
                                 runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
                             )
                         ) add("run_js")
-                        if (assistant.enableWebSearch) {
+                        if (rerunWebSearchActive) {
                             add("search_web")
                             add("web_fetch")
                             add("web_extract")
@@ -3143,8 +3188,6 @@ class ChatService(
         } else {
             model.displayName
         }
-        val useExternalWebSearch = shouldUseExternalWebSearch(assistant, model)
-
         val generationResult = runCatching {
             // reset suggestions (field-level atomic update, never a whole stale snapshot)
             updateConversationState(conversationId) { current ->
@@ -3729,6 +3772,16 @@ class ChatService(
 
             val yoloSnapshot = toolApprovalPreferences.currentYolo()
             val alwaysAllowedSnapshot = toolApprovalPreferences.current()
+            val effectiveTurnPermissionMode = if (
+                (me.rerere.rikkahub.data.ai.tools.HeadlessConversations
+                    .shouldAutoApprove(conversationId) && activeTaskSession == null) || isSetupSession
+            ) {
+                null
+            } else {
+                toolApprovalPreferences.currentPermissionMode()
+            }
+            val allowRemoteBuiltInToolsInManual =
+                toolApprovalPreferences.currentAllowBuiltInServerToolsInManual()
             val isToolAutoApprovedSync: (String) -> Boolean = { toolName ->
                 if (toolName == "ask_user") {
                     me.rerere.rikkahub.data.ai.tools.HeadlessConversations
@@ -3744,15 +3797,31 @@ class ChatService(
             }
 
             // Honor explicit user search OFF toggle in Main Bot & Scratchpad; Task workers keep web search.
-            val webSearchTools = if (!isMemoryCurationSession && (assistant.enableWebSearch || activeTaskSession != null)) {
-                if (me.rerere.ai.provider.BuiltInTools.Search !in model.tools) {
-                    createSearchTools(settings, today = prefixSnapshot.pinnedDate, mediaContext = context)
-                } else {
-                    emptyList()
-                }
+            // When provider built-in search is unavailable/disabled (manual mode without explicit
+            // consent, unsupported provider, etc.), fall back to local approval-gated search_web.
+            val webSearchTools = if (
+                !isMemoryCurationSession && shouldUseExternalWebSearch(
+                    assistant = assistant,
+                    model = model,
+                    provider = resolvedProvider,
+                    mode = effectiveTurnPermissionMode,
+                    allowRemoteBuiltInToolsInManual = allowRemoteBuiltInToolsInManual,
+                    forceTaskSearch = activeTaskSession != null,
+                )
+            ) {
+                createSearchTools(settings, today = prefixSnapshot.pinnedDate, mediaContext = context)
             } else {
                 emptyList()
             }
+            val effectiveBuiltInToolsForTurn = resolveEffectiveBuiltInTools(
+                model = model,
+                provider = resolvedProvider,
+                mode = effectiveTurnPermissionMode,
+                allowRemoteBuiltInToolsInManual = allowRemoteBuiltInToolsInManual,
+            )
+            val webSearchActiveForPrompt = assistant.enableWebSearch ||
+                webSearchTools.any { it.name == "search_web" } ||
+                BuiltInTools.Search in effectiveBuiltInToolsForTurn
             val skillTools = if (!isMemoryCurationSession && effectiveAssistant.enabledSkills.isNotEmpty()) {
                 createSkillTools(
                     enabledSkills = effectiveAssistant.enabledSkills,
@@ -3932,7 +4001,7 @@ class ChatService(
                                     runCatching { skillManager.listSkills() }.getOrDefault(emptyList()),
                                 )
                             ) add("run_js")
-                            if (assistant.enableWebSearch) {
+                            if (webSearchActiveForPrompt) {
                                 add("search_web")
                                 add("web_fetch")
                                 add("web_extract")
@@ -4073,7 +4142,7 @@ class ChatService(
                 isMainBotSession -> me.rerere.rikkahub.data.bot.BotPrompts.buildMainBotStablePrompt(
                     customSoulPrompt = settings.botSoulPrompt,
                     includeRikkaUi = supportsRikkaUi,
-                    webSearchEnabled = assistant.enableWebSearch,
+                    webSearchEnabled = webSearchActiveForPrompt,
                     hasMediaSearchTool = hasMediaSearchTool,
                 )
                 supportsRikkaUi -> {
@@ -4087,7 +4156,7 @@ class ChatService(
                     listOf(
                         basePrompt,
                         me.rerere.rikkahub.data.ai.IntelligentUi.buildPrompt(
-                            webSearchEnabled = assistant.enableWebSearch,
+                            webSearchEnabled = webSearchActiveForPrompt,
                             hasMediaSearchTool = hasMediaSearchTool,
                         ).trimEnd(),
                     ).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -4222,6 +4291,9 @@ class ChatService(
                     } else {
                         toolApprovalPreferences.currentPermissionMode()
                     }
+                },
+                allowRemoteBuiltInToolsInManual = {
+                    toolApprovalPreferences.currentAllowBuiltInServerToolsInManual()
                 },
                 trustedUserIntent = trustedUserIntent,
                 persistToolState = true,

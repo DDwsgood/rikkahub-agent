@@ -735,6 +735,7 @@ fun workspaceStatusTool(
 ): Tool = Tool(
     name = "workspace_status",
     description = "Inspect PRoot workspace status: default workspace id/name, shell readiness, sdcard mount mode, active background processes, and top-level directory summary.",
+    needsApproval = { true },
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -828,6 +829,7 @@ fun workspaceManageTool(
     description = "Safely manage workspace processes and directories. Supported actions: list_processes, kill_process, clean_tmp, create_dir, list_dir. " +
         "/tmp is cleared on app restart and by clean_tmp; /workspace is persistent and never touched by clean_tmp. " +
         "Deliberately refuses modifying sdcard_mode without explicit human approval in Settings.",
+    needsApproval = { true },
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {

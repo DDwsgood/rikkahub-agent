@@ -69,12 +69,15 @@ import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
+import me.rerere.rikkahub.data.ai.approval.ToolApprovalDecision
 import me.rerere.rikkahub.data.ai.approval.ToolReviewAction
 import me.rerere.rikkahub.data.ai.approval.ToolReviewResult
 import me.rerere.rikkahub.data.ai.limits.ToolRuntimeLimits
 import me.rerere.rikkahub.data.ai.tools.HardlineCommandGuard
+import me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults
 import me.rerere.rikkahub.data.ai.tools.ToolInvocationContext
 import me.rerere.rikkahub.data.ai.tools.buildAssistantMemoryTools
+import me.rerere.rikkahub.data.ai.tools.resolveEffectiveBuiltInTools
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
@@ -956,10 +959,12 @@ internal suspend fun reviewForPermissionMode(
 }
 
 /**
- * Pure auto-execution decision shared by GenerationLoop and unit tests. Keeps the
- * NO_ALWAYS_ALLOW guarantee even if a review callback ever returns ALLOW: in interactive
- * non-FULL_ACCESS modes such tools must still pause for explicit user approval. Headless
- * callers (mode == null with shouldAutoApprove) keep their existing auto-approval path.
+ * Pure auto-execution decision shared by GenerationLoop and unit tests. Delegates to the
+ * single unified decision core ([ToolApprovalDecision]) which is fail-closed for unknown /
+ * sensitive tools and keeps the NO_ALWAYS_ALLOW guarantee even if a review callback ever
+ * returns ALLOW: in interactive non-FULL_ACCESS modes such tools must still pause for explicit
+ * user approval. Headless callers (mode == null with shouldAutoApprove) keep their existing
+ * auto-approval path.
  */
 internal fun isAutoCallAllowed(
     toolName: String,
@@ -967,18 +972,15 @@ internal fun isAutoCallAllowed(
     review: ToolReviewResult?,
     effectiveNeedsApproval: Boolean,
     autoApproved: Boolean,
-): Boolean {
-    val noAlwaysAllow = toolName in me.rerere.rikkahub.data.ai.tools.ToolApprovalDefaults.NO_ALWAYS_ALLOW
-    if (review != null) {
-        if (review.action != ToolReviewAction.ALLOW) return false
-        if (noAlwaysAllow && mode != ChatPermissionMode.FULL_ACCESS) return false
-        return true
-    }
-    if (noAlwaysAllow && mode != null && mode != ChatPermissionMode.FULL_ACCESS && effectiveNeedsApproval) {
-        return false
-    }
-    return !effectiveNeedsApproval || autoApproved
-}
+    args: JsonObject? = null,
+): Boolean = ToolApprovalDecision.evaluateInteractive(
+    mode = mode,
+    toolName = toolName,
+    args = args,
+    review = review,
+    effectiveNeedsApproval = effectiveNeedsApproval,
+    autoApproved = autoApproved,
+).action == ToolReviewAction.ALLOW
 
 internal suspend fun persistToolExecutionState(
     messages: List<UIMessage>,
@@ -1084,13 +1086,6 @@ private val FRESHNESS_TTL_MS_BY_TOOL: Map<String, Long> = mapOf(
  * reader). Keep it to genuine read-only observers: wrongly adding an ACTION tool here would
  * stop it from resetting the counter and reintroduce the false-positive loop_detected.
  */
-private val MANUAL_MODE_PROMPTED_WORKSPACE_TOOLS: Set<String> = setOf(
-    "workspace_write_file",
-    "workspace_edit_file",
-    "workspace_create_folder",
-    "workspace_export_to_downloads",
-)
-
 private val READ_ONLY_OBSERVATION_TOOLS: Set<String> =
     FRESHNESS_TTL_MS_BY_TOOL.keys + setOf("find_node", "task_wait", "task_list", "task_inspect")
 
@@ -1235,6 +1230,9 @@ class GenerationLoop(
             userIntent: String,
         ) -> ToolReviewResult)? = null,
         currentPermissionMode: suspend () -> ChatPermissionMode? = { null },
+        // Explicit user consent required before provider-executed server tools are sent in
+        // MANUAL approval mode. Default false keeps manual mode fail-closed.
+        allowRemoteBuiltInToolsInManual: suspend () -> Boolean = { false },
         trustedUserIntent: String = "",
         persistToolState: Boolean = false,
         // Optional per-call addendum appended to the system prompt. Used by surfaces that
@@ -1487,10 +1485,21 @@ class GenerationLoop(
                             mergedThisRound = false
                             attemptHadMeaningfulOutput.set(false)
                             messages = requestMessages
-                            val requestModel = if (currentPermissionMode() == ChatPermissionMode.AUTO_REVIEW) {
-                                model.copy(tools = emptySet())
-                            } else {
+                            val requestMode = currentPermissionMode()
+                            val effectiveBuiltInTools = resolveEffectiveBuiltInTools(
+                                model = model,
+                                provider = provider,
+                                mode = requestMode,
+                                allowRemoteBuiltInToolsInManual = if (requestMode == ChatPermissionMode.MANUAL) {
+                                    allowRemoteBuiltInToolsInManual()
+                                } else {
+                                    false
+                                },
+                            )
+                            val requestModel = if (effectiveBuiltInTools == model.tools) {
                                 model
+                            } else {
+                                model.copy(tools = effectiveBuiltInTools)
                             }
                             onBeforeModelRequest()
                             generateInternal(
@@ -1722,15 +1731,20 @@ class GenerationLoop(
                 val args = parsedInputs[tool.toolCallId]?.getOrNull() ?: return tool
                 val toolDef = resolveTool(tool.toolName) ?: return tool
                 val needsApproval = toolDef.needsApproval(args)
+                val classificationNeedsApproval = ToolApprovalDefaults.requiresApproval(tool.toolName, args)
+                val policyNeedsApproval = needsApproval || classificationNeedsApproval
                 val review = if (tool.toolName != "ask_user" && reviewToolForAutoApproval != null) {
                     reviewForPermissionMode(mode, currentPermissionMode) {
-                        reviewToolForAutoApproval(tool.toolName, args, needsApproval, userIntent)
+                        reviewToolForAutoApproval(tool.toolName, args, policyNeedsApproval, userIntent)
                     }
                 } else {
                     null
                 }
-                val effectiveNeedsApproval = needsApproval ||
-                    (mode == ChatPermissionMode.MANUAL && tool.toolName in MANUAL_MODE_PROMPTED_WORKSPACE_TOOLS)
+                val effectiveNeedsApproval = if (mode == ChatPermissionMode.MANUAL) {
+                    ToolApprovalDefaults.requiresHumanApprovalInManual(tool.toolName, args, needsApproval)
+                } else {
+                    policyNeedsApproval
+                }
                 val autoApproved = isToolAutoApproved(tool.toolName)
                 val allowed = isAutoCallAllowed(
                     toolName = tool.toolName,
@@ -1738,6 +1752,7 @@ class GenerationLoop(
                     review = review,
                     effectiveNeedsApproval = effectiveNeedsApproval,
                     autoApproved = autoApproved,
+                    args = args,
                 )
                 if (!allowed) return tool.awaitApprovalBeforeExecution()
                 approvedModes[tool.toolCallId] = mode

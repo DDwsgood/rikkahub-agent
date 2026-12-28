@@ -693,7 +693,8 @@
   <string name="setting_page_about">About</string>
   <string name="setting_page_about_desc">About this app</string>
   <string name="setting_page_built_in_tools">Built-in Tools</string>
-  <string name="setting_page_built_in_tools_desc">Select built-in tools supported by the model. These tools are directly provided by the API without requiring app support. Currently, this feature is only supported by the official Gemini API.</string>
+  <string name="setting_page_built_in_tools_desc">Select provider-executed built-in tools supported by this provider. These run remotely inside the provider request and do not go through local per-call tool approval; manual approval mode only sends them after explicit consent below, and otherwise falls back to the local search tool.</string>
+  <string name="setting_page_built_in_tools_unsupported">Not supported by this provider; ignored at runtime.</string>
   <string name="setting_page_built_in_tools_image_generation">Image Generation</string>
   <string name="setting_page_built_in_tools_image_generation_desc">Enable image generation capability</string>
   <string name="setting_page_built_in_tools_search">Search</string>
@@ -2126,6 +2127,8 @@
   <string name="permission_mode_auto_review_desc">Let the decision model review safe and user-authorized actions</string>
   <string name="permission_mode_full_access_desc">Approve every tool automatically; hard safety blocks still apply</string>
   <string name="permission_mode_model_missing">No decision model configured; actions needing review will use manual approval</string>
+  <string name="permission_mode_manual_builtin_title">Allow provider built-in tools in manual mode</string>
+  <string name="permission_mode_manual_builtin_desc">Off by default. Built-in server tools (provider-side search, URL context, image generation) execute remotely without local per-call approval. When off, manual mode disables them and falls back to local search_web where applicable.</string>
   <string name="setting_page_tool_approvals_decision_model">Configure SystemOne</string>
   <string name="setting_page_tool_approvals_decision_model_desc">Approve for me sends redacted tool details and user intent to a separate SystemOne decision model, not your chat model.</string>
   <string name="setting_page_tool_approvals_systemone_reconfigure">Previous chat-model selections are not reused. Set a SystemOne endpoint, model ID, and API key.</string>
@@ -2658,6 +2661,7 @@
   <string name="search_picker_mode_off">Off</string>
   <string name="search_picker_mode_local">Search tool</string>
   <string name="search_picker_mode_builtin">Built-in</string>
+  <string name="search_picker_builtin_manual_fallback">Manual approval mode disables provider built-in search unless explicitly allowed in Settings → Tool approvals. The local search_web fallback will be used instead.</string>
   <string name="search_picker_no_extra_config">No extra configuration required — ready to use.</string>
   <string name="search_picker_test_toggle">Test search</string>
   <string name="mcp_status_idle">Idle</string>

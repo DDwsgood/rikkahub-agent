@@ -255,8 +255,12 @@ class CodeModeToolTest {
         )
         for (name in listOf("web_fetch", "mcp_add", "browser_eval_js", "mcp_set_enabled")) {
             assertFalse(isCodeModeInnerToolAllowed(name, true, false, false, false) { false })
-            assertTrue(isCodeModeInnerToolAllowed(name, true, true, false, false) { false })
-            if (name != "web_fetch") {
+            if (name == "web_fetch") {
+                assertTrue(isCodeModeInnerToolAllowed(name, true, true, false, false) { false })
+            } else {
+                // NO_ALWAYS_ALLOW tools require direct per-call confirmation; approving the outer
+                // code_mode script or an allow-list grant must not silently approve them.
+                assertFalse(isCodeModeInnerToolAllowed(name, true, true, false, false) { false })
                 assertFalse(isCodeModeInnerToolAllowed(name, true, false, false, false) { true })
             }
         }

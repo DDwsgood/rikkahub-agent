@@ -59,11 +59,11 @@ import kotlin.uuid.Uuid
  * Concurrency: per-workflow mutex so two near-simultaneous fires (e.g. WiFi flicker) can't
  * race on the daily counter. Cross-workflow execution stays parallel.
  *
- * Approval semantics: HARDLINE applies in workflow context. Tool factories that set
- * `needsApproval = { true }` would normally pop a prompt — workflows are headless and the
- * pre-authorisation is the workflow_create approval the user already granted. So the
- * action runner just calls the tool's [Tool.execute] directly. This matches scheduled-jobs
- * direct-mode behavior.
+ * Approval semantics: HARDLINE applies in workflow context. Workflows have no interactive
+ * prompt, so [me.rerere.rikkahub.data.ai.tools.LocalTools.automationTools] wraps each action
+ * with the shared fail-closed approval decision: FULL_ACCESS allows, MANUAL allows only
+ * explicitly safe read-only tools, and AUTO_REVIEW may consult the decision model for
+ * non-NO_ALWAYS_ALLOW tools. This matches scheduled-jobs direct-mode behavior.
  *
  * The `Workflows` per-assistant toggle gates the seven `workflow_*` LLM tools, NOT the
  * trigger pipeline. A workflow that's been authored stays armed regardless of which

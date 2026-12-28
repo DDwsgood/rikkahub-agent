@@ -12,6 +12,7 @@ import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.withoutBuiltInTools
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
@@ -109,7 +110,7 @@ internal fun buildTranslationRequestPlan(
         return TranslationRequestPlan(
             messages = listOf(UIMessage.user(prompt)),
             params = TextGenerationParams(
-                model = model,
+                model = model.withoutBuiltInTools(),
                 reasoningLevel = ReasoningLevel.fromBudgetTokens(translateThinkingBudget),
             ),
             accumulationMode = TranslationAccumulationMode.INCREMENTAL,
@@ -136,7 +137,7 @@ internal fun buildTranslationRequestPlan(
     return TranslationRequestPlan(
         messages = listOf(UIMessage.user(sourceText)),
         params = TextGenerationParams(
-            model = model,
+            model = model.withoutBuiltInTools(),
             temperature = 0.3f,
             topP = 0.95f,
             customBody = customBody,

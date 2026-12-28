@@ -45,7 +45,8 @@ val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_read_file" to false,
     "workspace_write_file" to false,
     "workspace_edit_file" to false,
-    "workspace_export_to_downloads" to false,
+    // Exports leave the workspace sandbox for shared Downloads; always reviewed.
+    "workspace_export_to_downloads" to true,
     "workspace_create_folder" to false,
     "workspace_read_folder" to false,
     "workspace_shell" to true,
@@ -108,7 +109,13 @@ private fun createReadFileTool(
             required = emptyList(),
         )
     },
-    needsApproval = { needsApproval("workspace_read_file") },
+    needsApproval = {
+        needsApproval("workspace_read_file") ||
+            ToolApprovalDefaults.workspacePathRequiresApproval(
+                "workspace_read_file",
+                it as? JsonObject,
+            )
+    },
     execute = { input ->
         val obj = input.jsonObject
         val batchPaths = obj.stringList("paths")
@@ -250,7 +257,11 @@ private fun createWriteFileTool(
         )
     },
     needsApproval = {
-        needsApproval("workspace_write_file") || it.anyWritePathOutsideWritableRoots()
+        needsApproval("workspace_write_file") ||
+            ToolApprovalDefaults.workspacePathRequiresApproval(
+                "workspace_write_file",
+                it as? JsonObject,
+            )
     },
     execute = { input ->
         val params = input.jsonObject
@@ -357,7 +368,11 @@ private fun createEditFileTool(
         )
     },
     needsApproval = {
-        needsApproval("workspace_edit_file") || it.anyEditPathOutsideWritableRoots()
+        needsApproval("workspace_edit_file") ||
+            ToolApprovalDefaults.workspacePathRequiresApproval(
+                "workspace_edit_file",
+                it as? JsonObject,
+            )
     },
     execute = { input ->
         val params = input.jsonObject
@@ -482,7 +497,13 @@ private fun createCreateFolderTool(
             required = listOf("path"),
         )
     },
-    needsApproval = { needsApproval("workspace_create_folder") || it.pathOutsideWritableRoots("path") },
+    needsApproval = {
+        needsApproval("workspace_create_folder") ||
+            ToolApprovalDefaults.workspacePathRequiresApproval(
+                "workspace_create_folder",
+                it as? JsonObject,
+            )
+    },
     execute = {
         val path = it.jsonObject.absolutePath("path")
         val entry = workspaceRepository.createFolderInRootfs(workspaceId, path)
@@ -509,7 +530,13 @@ private fun createReadFolderTool(
             required = listOf("path"),
         )
     },
-    needsApproval = { needsApproval("workspace_read_folder") },
+    needsApproval = {
+        needsApproval("workspace_read_folder") ||
+            ToolApprovalDefaults.workspacePathRequiresApproval(
+                "workspace_read_folder",
+                it as? JsonObject,
+            )
+    },
     execute = {
         val path = it.jsonObject.absolutePath("path")
         val result = workspaceRepository.readFolderTree(workspaceId, path)
@@ -725,7 +752,13 @@ private fun createExportToDownloadsTool(
             required = emptyList(),
         )
     },
-    needsApproval = { needsApproval("workspace_export_to_downloads") },
+    needsApproval = {
+        needsApproval("workspace_export_to_downloads") ||
+            ToolApprovalDefaults.requiresApproval(
+                "workspace_export_to_downloads",
+                it as? JsonObject,
+            )
+    },
     execute = { input ->
         val obj = input.jsonObject
         val batchPaths = obj.stringList("paths")
@@ -911,18 +944,6 @@ internal fun normalizeWorkspaceCwd(raw: String): String {
     }
 }
 
-private fun kotlinx.serialization.json.JsonElement.anyWritePathOutsideWritableRoots(): Boolean {
-    val obj = this as? JsonObject ?: return true
-    val targets = resolveWorkspaceToolTargetPaths("workspace_write_file", obj) ?: return true
-    return targets.any { it.isOutsideWritableRoots() }
-}
-
-private fun kotlinx.serialization.json.JsonElement.anyEditPathOutsideWritableRoots(): Boolean {
-    val obj = this as? JsonObject ?: return true
-    val targets = resolveWorkspaceToolTargetPaths("workspace_edit_file", obj) ?: return true
-    return targets.any { it.isOutsideWritableRoots() }
-}
-
 private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
     val raw = string(name) ?: error("$name is required")
     return WorkspacePublicExport.normalizeRootfsPath(raw)
@@ -930,11 +951,6 @@ private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): St
 
 // 免强制审批的可写安全区: 工作区文件目录和临时目录；技能会持久影响后续会话，写入需要审批
 private val WRITABLE_ROOT_PREFIXES = listOf("/workspace", "/tmp")
-
-private fun kotlinx.serialization.json.JsonElement.pathOutsideWritableRoots(name: String): Boolean =
-    runCatching {
-        jsonObject.absolutePath(name).isOutsideWritableRoots()
-    }.getOrDefault(true)
 
 internal fun String.isOutsideWritableRoots(): Boolean {
     val normalized = WorkspacePublicExport.normalizeRootfsPath(this)

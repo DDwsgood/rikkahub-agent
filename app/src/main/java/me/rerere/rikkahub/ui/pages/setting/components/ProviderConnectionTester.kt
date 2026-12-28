@@ -40,6 +40,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.generateTextFromStream
+import me.rerere.ai.provider.withoutBuiltInTools
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -140,7 +141,7 @@ fun ProviderConnectionTester(
                                             UIMessage.user("hello"),
                                         ),
                                         params = TextGenerationParams(
-                                            model = testModel,
+                                            model = testModel.withoutBuiltInTools(),
                                             customHeaders = testModel.customHeaders,
                                             customBody = testModel.customBodies
                                         )
@@ -161,7 +162,7 @@ fun ProviderConnectionTester(
                                             UIMessage.user("hello"),
                                         ),
                                         params = TextGenerationParams(
-                                            model = testModel,
+                                            model = testModel.withoutBuiltInTools(),
                                             customHeaders = testModel.customHeaders,
                                             customBody = testModel.customBodies
                                         )
@@ -189,7 +190,7 @@ fun ProviderConnectionTester(
                                             UIMessage.user("Use the get_current_time tool."),
                                         ),
                                         params = TextGenerationParams(
-                                            model = testModel,
+                                            model = testModel.withoutBuiltInTools(),
                                             tools = listOf(testTool),
                                             customHeaders = testModel.customHeaders,
                                             customBody = testModel.customBodies

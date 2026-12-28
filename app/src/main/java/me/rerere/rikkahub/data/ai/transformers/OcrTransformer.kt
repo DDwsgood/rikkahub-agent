@@ -14,6 +14,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.generateTextFromStream
+import me.rerere.ai.provider.withoutBuiltInTools
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.cache.LruCache
@@ -211,7 +212,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
                         )
                     ),
                     params = TextGenerationParams(
-                        model = model,
+                        model = model.withoutBuiltInTools(),
                         customHeaders = model.customHeaders,
                         customBody = model.customBodies,
                     ),

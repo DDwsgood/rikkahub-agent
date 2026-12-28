@@ -94,6 +94,7 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
@@ -195,7 +196,10 @@ internal fun ChatInput(
         model?.reasoningChoices(model.findProvider(settings.providers)).orEmpty()
     }
     val level = model?.let(settings::chatReasoning) ?: ReasoningLevel.AUTO
-    val searchActive = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true
+    val builtInSearchSupported = model?.let { it.findProvider(settings.providers) }
+        ?.supportsBuiltInTool(BuiltInTools.Search) == true
+    val searchActive = enableSearch ||
+        (model?.tools?.contains(BuiltInTools.Search) == true && builtInSearchSupported)
     val recent = remember(settings.recentChatModelIds, settings.providers, model?.id) { settings.recentChatModels() }
 
     // While generating, the send button stays "Stop" only when there's nothing typed

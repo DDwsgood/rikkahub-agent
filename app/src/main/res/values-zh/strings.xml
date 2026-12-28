@@ -689,7 +689,8 @@
   <string name="setting_page_about">关于</string>
   <string name="setting_page_about_desc">关于本APP</string>
   <string name="setting_page_built_in_tools">内置工具</string>
-  <string name="setting_page_built_in_tools_desc">选择模型支持的内置工具, 这些工具直接由API内置，无需APP提供，当前这个功能仅支持Gemini官方API。</string>
+  <string name="setting_page_built_in_tools_desc">选择当前提供商支持的、由提供商远端执行的内置工具。这些工具直接随请求在远端运行，不经过本地逐次工具审批；人工审批模式下仅在下方显式确认后才会发送，否则回退到本地搜索工具。</string>
+  <string name="setting_page_built_in_tools_unsupported">当前提供商不支持，运行时将被忽略。</string>
   <string name="setting_page_built_in_tools_image_generation">图像生成</string>
   <string name="setting_page_built_in_tools_image_generation_desc">启用图像生成功能</string>
   <string name="setting_page_built_in_tools_search">搜索</string>
@@ -2029,6 +2030,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="permission_mode_auto_review_desc">由决策模型审查安全或用户已授权的操作</string>
   <string name="permission_mode_full_access_desc">自动批准所有工具；硬性安全拦截仍然生效</string>
   <string name="permission_mode_model_missing">未配置决策模型；需要审查的操作将转人工审批</string>
+  <string name="permission_mode_manual_builtin_title">人工审批模式下允许提供商内置工具</string>
+  <string name="permission_mode_manual_builtin_desc">默认关闭。提供商内置服务端工具（远端搜索、URL 上下文、图像生成）在远端执行，不经过本地逐次审批。关闭时人工审批模式会禁用它们，并在需要时回退到本地 search_web。</string>
   <string name="setting_page_tool_approvals_decision_model">配置 SystemOne</string>
   <string name="setting_page_tool_approvals_decision_model_desc">“替我审批”会把脱敏后的工具信息和用户意图发给独立的 SystemOne 决策模型，不使用聊天模型。</string>
   <string name="setting_page_tool_approvals_systemone_reconfigure">不再沿用之前选择的聊天模型。请配置 SystemOne 端点、模型 ID 和 API 密钥。</string>
@@ -2454,6 +2457,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="search_picker_mode_off">关闭</string>
   <string name="search_picker_mode_local">搜索工具</string>
   <string name="search_picker_mode_builtin">模型内置</string>
+  <string name="search_picker_builtin_manual_fallback">人工审批模式下默认禁用提供商内置搜索，除非在“设置 → 工具审批”中显式允许；此时将回退使用本地 search_web。</string>
   <string name="search_picker_no_extra_config">无需额外配置，开箱即用。</string>
   <string name="search_picker_test_toggle">测试搜索</string>
   <string name="workspace_terminal_tab">终端 %1$d</string>

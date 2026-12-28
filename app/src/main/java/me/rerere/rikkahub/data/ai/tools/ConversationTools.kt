@@ -64,6 +64,7 @@ fun createConversationTools(
                     List the user's recent conversations (titles + last-activity dates, pinned
                     first). Use conversation_search or conversation_history to look up actual message content.
                 """.trimIndent(),
+                needsApproval = { true },
                 parameters = {
                     InputSchema.Obj(
                         properties = buildJsonObject {
@@ -108,6 +109,7 @@ fun createConversationTools(
                     `node_id`; open one in full with
                     conversation_history(conversation_id=..., record_id=<node_id>).
                 """.trimIndent(),
+                needsApproval = { true },
                 parameters = {
                     InputSchema.Obj(
                         properties = buildJsonObject {
@@ -205,6 +207,7 @@ internal fun createConversationHistoryToolWithLoader(
         2) Pre-compaction or recent history: pass `mode="compacted"` (with optional `before_node_id`, `query`, `offset`, `limit`) or `mode="recent"` to inspect conversation turns.
         3) Inside a delegated task session, pass `conversation_id="parent"` with `mode="recent"` (or `mode="compacted"`) to inspect the Main Bot's parent conversation context when earlier turns or details may be missing.
     """.trimIndent(),
+    needsApproval = { true },
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {

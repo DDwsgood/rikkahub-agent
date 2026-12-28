@@ -75,6 +75,8 @@ fun SettingToolApprovalsPage() {
     val permissionMode by prefs.permissionModeFlow.collectAsStateWithLifecycle(
         initialValue = ChatPermissionMode.AUTO_REVIEW
     )
+    val allowBuiltInServerToolsInManual by prefs.allowBuiltInServerToolsInManualFlow
+        .collectAsStateWithLifecycle(initialValue = false)
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val scope = rememberCoroutineScope()
 
@@ -177,6 +179,33 @@ fun SettingToolApprovalsPage() {
                             },
                         )
                     }
+                }
+            }
+
+            item {
+                CardGroup(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp),
+                ) {
+                    item(
+                        headlineContent = {
+                            Text(stringResource(R.string.permission_mode_manual_builtin_title))
+                        },
+                        supportingContent = {
+                            Text(stringResource(R.string.permission_mode_manual_builtin_desc))
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = allowBuiltInServerToolsInManual,
+                                onCheckedChange = { enabled ->
+                                    scope.launch {
+                                        prefs.setAllowBuiltInServerToolsInManual(enabled)
+                                    }
+                                },
+                            )
+                        },
+                    )
                 }
             }
 

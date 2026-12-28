@@ -22,10 +22,13 @@ object ToolApprovalAllowList {
 
     /** True iff "Allow for this chat" has been granted for [toolName] in [conversationId]. */
     fun isAllowedForChat(conversationId: Uuid, toolName: String): Boolean =
-        perChat.contains(key(conversationId, toolName))
+        toolName.isNotBlank() &&
+            ToolApprovalDefaults.allowsAlwaysAllow(toolName) &&
+            perChat.contains(key(conversationId, toolName))
 
-    /** Record an "Allow for this chat" grant. */
+    /** Record an "Allow for this chat" grant. NO_ALWAYS_ALLOW tools are rejected here too. */
     fun grantForChat(conversationId: Uuid, toolName: String) {
+        if (toolName.isBlank() || !ToolApprovalDefaults.allowsAlwaysAllow(toolName)) return
         perChat.add(key(conversationId, toolName))
     }
 

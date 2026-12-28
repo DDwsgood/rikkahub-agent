@@ -8,9 +8,11 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.UpdateAssistantModelRequest
@@ -173,6 +175,13 @@ fun Route.settingsRoutes(
                     ?: throw NotFoundException("Model not found")
                 if (model.type != ModelType.CHAT) {
                     throw BadRequestException("modelId must be a chat model")
+                }
+                if (request.enabled) {
+                    val provider = model.findProvider(settings.providers)
+                        ?: throw BadRequestException("Model provider not found")
+                    if (!provider.supportsBuiltInTool(targetTool)) {
+                        throw BadRequestException("Built-in tool is not supported by this provider")
+                    }
                 }
 
                 val updatedModel = model.copy(

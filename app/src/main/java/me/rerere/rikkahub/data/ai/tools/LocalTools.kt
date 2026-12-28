@@ -22,6 +22,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.rikkahub.data.ai.approval.AutoApprovalPolicy
+import me.rerere.rikkahub.data.ai.approval.ToolApprovalDecision
 import me.rerere.rikkahub.data.ai.approval.ToolReviewAction
 import me.rerere.rikkahub.data.bot.CapabilityPack
 import me.rerere.rikkahub.data.bot.CapabilityPackCatalog
@@ -597,16 +598,25 @@ class LocalTools(
                 tool.copy(execute = { args ->
                     check(authorized(tool.name)) { "capability_revoked: ${tool.name}" }
                     val mode = approvalPreferences.currentPermissionMode()
-                    val needsApproval = tool.needsApproval(args)
-                    val allowed = when (mode) {
-                        ChatPermissionMode.FULL_ACCESS -> true
-                        ChatPermissionMode.MANUAL -> !needsApproval
-                        ChatPermissionMode.AUTO_REVIEW -> tool.name !in ToolApprovalDefaults.NO_ALWAYS_ALLOW &&
-                            autoApprovalPolicy.review(tool.name, args.jsonObject, needsApproval, intent).action == ToolReviewAction.ALLOW
-                    }
+                    val argsObj = args.jsonObject
+                    val policyNeedsApproval = tool.needsApproval(args) ||
+                        ToolApprovalDefaults.requiresApproval(tool.name, argsObj)
+                    val decision = ToolApprovalDecision.evaluateNonInteractive(
+                        mode = mode,
+                        toolName = tool.name,
+                        args = argsObj,
+                        toolNeedsApproval = policyNeedsApproval,
+                        autoApproved = approvalPreferences.current().contains(tool.name),
+                        review = {
+                            autoApprovalPolicy.review(tool.name, argsObj, policyNeedsApproval, intent)
+                        },
+                    )
                     // There is no interactive prompt in an action sequence. Fail closed if a
                     // user decision is needed or settings changed while review was pending.
-                    check(allowed && approvalPreferences.currentPermissionMode() == mode) { "approval_required: ${tool.name}" }
+                    check(
+                        decision.action == ToolReviewAction.ALLOW &&
+                            approvalPreferences.currentPermissionMode() == mode
+                    ) { "approval_required: ${tool.name}" }
                     check(authorized(tool.name)) { "capability_revoked: ${tool.name}" }
                     tool.execute(args)
                 })

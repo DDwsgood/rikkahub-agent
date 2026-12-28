@@ -55,10 +55,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
-import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.supportsBuiltInTool
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.AiSearch02
@@ -74,6 +75,8 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.preferences.ChatPermissionMode
+import me.rerere.rikkahub.data.preferences.ToolApprovalPreferences
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ToggleSurface
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -91,6 +94,11 @@ enum class SearchMode {
     BUILT_IN,
 }
 
+private fun providerSupportsBuiltInSearch(model: Model?, settings: Settings): Boolean {
+    val provider = model?.findProvider(settings.providers) ?: return false
+    return provider.supportsBuiltInTool(BuiltInTools.Search)
+}
+
 /**
  * Compact circular trigger positioned next to the model search input inside [ModelListSheet].
  * Opens the all-in-one [UnifiedSearchSheet] for mode toggling, provider switching, and config.
@@ -105,7 +113,8 @@ internal fun SearchPickerIconButton(
     modifier: Modifier = Modifier,
 ) {
     var showSheet by remember { mutableStateOf(false) }
-    val hasBuiltIn = model?.tools?.contains(BuiltInTools.Search) == true
+    val hasBuiltIn = model?.tools?.contains(BuiltInTools.Search) == true &&
+        providerSupportsBuiltInSearch(model, settings)
     val active = enableSearch || hasBuiltIn
     val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
     val containerColor by animateColorAsState(
@@ -180,10 +189,12 @@ fun SearchPickerButton(
 ) {
     var showSearchPicker by remember { mutableStateOf(false) }
     val currentService = settings.searchServices.getOrNull(settings.searchServiceSelected)
+    val hasBuiltInSearch = model?.tools?.contains(BuiltInTools.Search) == true &&
+        providerSupportsBuiltInSearch(model, settings)
 
     ToggleSurface(
         modifier = modifier,
-        checked = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true,
+        checked = enableSearch || hasBuiltInSearch,
         onClick = { showSearchPicker = true }
     ) {
         Row(
@@ -195,7 +206,7 @@ fun SearchPickerButton(
                 modifier = Modifier.size(24.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (model?.tools?.contains(BuiltInTools.Search) == true) {
+                if (hasBuiltInSearch) {
                     Icon(HugeIcons.AiSearch02, contentDescription = null)
                 } else if (enableSearch && currentService != null) {
                     AutoAIIcon(name = currentService.displayName, color = Color.Transparent)
@@ -230,18 +241,27 @@ private fun UnifiedSearchSheet(
 ) {
     val navBackStack = LocalNavController.current
     val settingsStore: SettingsStore = koinInject()
+    val approvalPreferences: ToolApprovalPreferences = koinInject()
     val scope = rememberCoroutineScope()
 
     val provider = model?.findProvider(settings.providers)
-    val supportsBuiltInSearch = provider is ProviderSetting.Google ||
-        provider is ProviderSetting.OpenAI && provider.useResponseApi
-    val hasBuiltInSearchEnabled = model?.tools?.contains(BuiltInTools.Search) == true
-    val showBuiltInOption = model != null && (supportsBuiltInSearch || hasBuiltInSearchEnabled)
+    val supportsBuiltInSearch = provider?.supportsBuiltInTool(BuiltInTools.Search) == true
+    val hasBuiltInSearchEnabled = model?.tools?.contains(BuiltInTools.Search) == true &&
+        supportsBuiltInSearch
+    val showBuiltInOption = model != null && supportsBuiltInSearch
+    val permissionMode by approvalPreferences.permissionModeFlow.collectAsStateWithLifecycle(
+        initialValue = ChatPermissionMode.AUTO_REVIEW,
+    )
+    val allowBuiltInInManual by approvalPreferences.allowBuiltInServerToolsInManualFlow
+        .collectAsStateWithLifecycle(initialValue = false)
     val currentMode = when {
         hasBuiltInSearchEnabled -> SearchMode.BUILT_IN
         enableSearch -> SearchMode.LOCAL
         else -> SearchMode.OFF
     }
+    val builtInSuppressedInManual = currentMode == SearchMode.BUILT_IN &&
+        permissionMode == ChatPermissionMode.MANUAL &&
+        !allowBuiltInInManual
     val selectedIndex = settings.searchServiceSelected.coerceIn(
         0,
         (settings.searchServices.size - 1).coerceAtLeast(0),
@@ -357,6 +377,14 @@ private fun UnifiedSearchSheet(
                         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
+            }
+
+            if (builtInSuppressedInManual) {
+                Text(
+                    text = stringResource(R.string.search_picker_builtin_manual_fallback),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
 
             // 3. Search tool common switches (Web fetch toggle + result count stepper)

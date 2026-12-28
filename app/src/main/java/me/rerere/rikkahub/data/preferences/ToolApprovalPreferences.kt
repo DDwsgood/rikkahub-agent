@@ -22,6 +22,15 @@ private val Context.toolApprovalDataStore by preferencesDataStore(name = "tool_a
 /** Raw preference key for the persistent "Always Allow" tool-name set. */
 internal val TOOL_APPROVAL_ALWAYS_ALLOW_KEY = stringSetPreferencesKey("always_allow_tool_names")
 
+/**
+ * Explicit opt-in allowing provider-executed built-in server tools to be sent in MANUAL
+ * approval mode. Defaults to false (fail closed): manual mode must not trigger remote
+ * provider-side tool execution without the user's explicit acknowledgement, and built-in
+ * search falls back to the locally approval-gated `search_web` tool instead.
+ */
+internal val ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL_KEY =
+    booleanPreferencesKey("allow_builtin_server_tools_in_manual")
+
 enum class ChatPermissionMode {
     MANUAL,
     AUTO_REVIEW,
@@ -75,6 +84,8 @@ class ToolApprovalPreferences private constructor(
     private val K_ALWAYS_ALLOW = TOOL_APPROVAL_ALWAYS_ALLOW_KEY
     private val K_GLOBAL_YOLO = booleanPreferencesKey("global_auto_approve_yolo")
     private val K_PERMISSION_MODE = stringPreferencesKey("chat_permission_mode")
+    private val K_ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL =
+        ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL_KEY
     private val K_SYSTEMONE_ENDPOINT = stringPreferencesKey("systemone_endpoint")
     private val K_SYSTEMONE_MODEL = stringPreferencesKey("systemone_model")
     private val K_SYSTEMONE_API_KEY = stringPreferencesKey("systemone_api_key")
@@ -118,9 +129,25 @@ class ToolApprovalPreferences private constructor(
     /** Live flow of the legacy "I AM STUPID" switch, backed by the three-mode setting. */
     val globalYoloFlow: Flow<Boolean> = permissionModeFlow.map { it == ChatPermissionMode.FULL_ACCESS }
 
+    /**
+     * Explicit user consent for provider-executed built-in server tools in MANUAL mode.
+     * Missing/legacy store values default to false (fail closed). Independent of the local
+     * tool permission mode and allow-lists.
+     */
+    val allowBuiltInServerToolsInManualFlow: Flow<Boolean> = store.data.map {
+        it[K_ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL] ?: false
+    }
+
     suspend fun current(): Set<String> = alwaysAllowFlow.first()
 
     suspend fun currentPermissionMode(): ChatPermissionMode = permissionModeFlow.first()
+
+    suspend fun currentAllowBuiltInServerToolsInManual(): Boolean =
+        allowBuiltInServerToolsInManualFlow.first()
+
+    suspend fun setAllowBuiltInServerToolsInManual(enabled: Boolean) {
+        store.edit { it[K_ALLOW_BUILT_IN_SERVER_TOOLS_IN_MANUAL] = enabled }
+    }
 
     suspend fun setPermissionMode(mode: ChatPermissionMode) {
         store.edit {

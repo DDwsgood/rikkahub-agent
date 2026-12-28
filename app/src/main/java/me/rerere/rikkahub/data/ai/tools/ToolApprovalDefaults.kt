@@ -1,27 +1,39 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
 /**
  * Single source of truth for which tools require user approval before they execute.
  *
- * The matching policy is "tool name in the set" — there's no per-arg gating yet (e.g. you
- * can't say "approve termux but only if the command doesn't start with rm"). When the
- * runtime decides whether to ask the user, it consults this set, then the per-conversation
- * "Allow for this chat" allow-list, then the persistent "Always Allow" allow-list (in that
- * order); the prompt only fires when none of those let it through.
+ * Classification is intentionally fail-closed: only tools explicitly known to be harmless
+ * read-only/local status tools, baseline public web reads, or ordinary in-root workspace file
+ * operations may run without approval. Any new or unknown tool (including MCP tools) requires
+ * approval until it is deliberately classified here.
  *
- * MCP-relayed tools (any name starting with `mcp__`) are gated separately at the
- * GenerationHandler level — this set covers only locally-defined tools. See
- * [requiresApproval] for the combined logic.
+ * Workspace file tools are argument-aware: ordinary paths inside `/workspace` or `/tmp`
+ * without sensitive material remain low risk, while sensitive paths (credentials, keys, `.ssh`,
+ * …), outside-root writes, malformed/conflicting arguments and sensitive content require
+ * approval.
+ *
+ * MCP-relayed tools (any name starting with `mcp__`) are always gated because the MCP server's
+ * tool surface is opaque to us.
  *
  * If you add a new LLM-callable tool, decide:
- *   - Is it side-effecting (writes to disk, runs shell, controls hardware, posts to a
- *     remote service, manipulates UI)? → add it here.
- *   - Is it a pure read (battery, location, screenshot, list-installed-apps)? → leave it
- *     out; the user doesn't need to be interrupted for "what's the brightness".
+ *   - Is it a pure read / harmless status query with no private data, network egress or device
+ *     control? -> add it to [SAFE_READ_ONLY_TOOLS].
+ *   - Is it side-effecting (writes to disk, runs shell, controls hardware, posts to a remote
+ *     service, manipulates UI) or privacy-sensitive? -> add it to [ALWAYS_ASK] (or ensure it is
+ *     intentionally sensitive and thus fail-closed); add to [NO_ALWAYS_ALLOW] when a standing
+ *     grant would be privilege escalation.
  *
- * Privacy-sensitive READS (contacts, sms, call log) ARE in here: reading PII off the
- * device into an LLM context deserves the same friction as a write does — the secret
- * is leaving the device either way.
+ * Privacy-sensitive READS (contacts, sms, call log, clipboard, location, notifications, screen
+ * tree, conversation search, telephony info) ARE gated: reading PII off the device into an LLM
+ * context deserves the same friction as a write does — the secret is leaving the device either
+ * way.
  */
 object ToolApprovalDefaults {
 
@@ -79,8 +91,18 @@ object ToolApprovalDefaults {
         "search_contacts",
         "list_sms_inbox",
         "search_sms",
+        "clipboard_tool",
+        "get_location",
+        "get_telephony_info",
+        "list_active_notifications",
+        "list_recent_notifications",
+        "read_window_tree",
+        "find_node",
+        "recent_chats",
+        "conversation_search",
+        "conversation_history",
 
-        // Notification listener side effects (read-only listing is free, mutating is not)
+        // Notification listener side effects (read-only listing is sensitive above; mutating is too)
         "dismiss_notification",
         "notification_action_click",
         "notification_reply",       // fires a notification's direct-reply RemoteInput action
@@ -191,12 +213,19 @@ object ToolApprovalDefaults {
         "browser_eval_js",
         "browser_get_cookies",
         "browser_click_and_read",
+        "browser_handle_dialog",
+        "browser_set_viewport",
 
         // SMS send, NFC write, SAF grant.
         "send_sms",                 // sends a real SMS — costs money / leaves the device
         "nfc_read_tag",             // opens a foreground reader session
         "nfc_write_tag",            // writes NDEF to a physical tag (NO_ALWAYS_ALLOW below)
         "grant_directory_access",   // persistent read+write to a whole tree (NO_ALWAYS_ALLOW below)
+
+        // Workspace management / status tools are host-level inspection/mutation surfaces.
+        // Ordinary file tools stay argument-aware below; explicit management tools always prompt.
+        "workspace_status",
+        "workspace_manage",
 
         // agent-keyboard control — every tool that mutates the focused text field or cursor
         // is side-effecting and approval-gated. The two read tools (keyboard_read_field,
@@ -248,46 +277,260 @@ object ToolApprovalDefaults {
         "app_assistant_delete",
     )
 
+    /**
+     * Fail-closed allow-list of genuinely harmless read-only / local status tools.
+     *
+     * Nothing is auto-approved merely because it is absent from [ALWAYS_ASK]: unrecognised
+     * tools are treated as approval-requiring. Add only tools that never read private user
+     * data, never egress to the network, and never mutate device/user state.
+     */
+    val SAFE_READ_ONLY_TOOLS: Set<String> = setOf(
+        // Local status / sensors
+        "get_time_info",
+        "get_battery_status",
+        "get_wifi_info",
+        "get_storage_info",
+        "get_brightness",
+        "get_volume",
+        "get_audio_info",
+        "get_media_status",
+        "list_sensors",
+        "read_sensor",
+        "whisper_status",
+        "notification_status",
+
+        // Read-only app / storage / job introspection
+        "list_installed_apps",
+        "list_app_activities",
+        "list_storage_volumes",
+        "list_granted_directories",
+        "list_jobs",
+        "check_app_updates",
+        "check_token_usage",
+        "external_automation_status",
+
+        // Search / skill / memory reads
+        "search_tools",
+        "use_skill",
+        "skill_get_content",
+        "memory_search",
+        "memory_recall",
+
+        // Read-only MCP management introspection (mcp__* relayed tools remain fail-closed)
+        "mcp_list",
+        "mcp_get",
+        "mcp_test",
+        "mcp_list_tools",
+
+        // Workflow / sub-agent / task introspection
+        "workflow_list",
+        "workflow_get",
+        "subagent_list",
+        "subagent_get",
+        "subagent_cancel",
+        "subagent_profile_list",
+        "task_list",
+        "task_inspect",
+        "task_wait",
+        "task_tools",
+        "task_register_artifact",
+        "task_fail",
+        "task_ask_clarification",
+        "task_request_capability",
+
+        // Agent-keyboard read-only helpers (documented as intentionally free)
+        "keyboard_read_field",
+        "keyboard_editor_info",
+
+        // App setup read-only helpers
+        "app_config_get",
+        "app_assistant_list",
+        "app_provider_list",
+        "app_doctor_run",
+
+        // Memory curation read-only helpers
+        "memory_curation_read_tasks",
+        "memory_curation_read_all_memories",
+        "memory_curation_read_conversations",
+    )
+
+    /**
+     * Baseline public web/browser reads that are explicitly allowed without a model review
+     * only when their arguments contain no sensitive material (and for `web_fetch`, only
+     * body-less GET/HEAD).
+     */
+    val BASELINE_PUBLIC_WEB_READ_TOOLS: Set<String> = setOf(
+        "search_web",
+        "scrape_web",
+        "search_media",
+        "web_fetch",
+        "web_extract",
+        "browser_open",
+        "browser_current_url",
+        "browser_get_text",
+        "browser_get_dom",
+        "browser_get_links",
+        "browser_back",
+        "browser_forward",
+        "browser_wait_for",
+        "browser_scroll",
+        "browser_list_tabs",
+        "browser_new_tab",
+        "browser_select_tab",
+        "browser_close_tab",
+        "browser_set_user_agent",
+        "browser_screenshot",
+        "browser_snapshot",
+        "browser_console_messages",
+        "browser_network_requests",
+        "browser_done",
+    )
+
+    /** Workspace file tools eligible for the ordinary in-root fast path. */
+    val WORKSPACE_FILE_TOOLS: Set<String> = setOf(
+        "workspace_read_file",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_read_folder",
+        "workspace_create_folder",
+    )
+
+    /**
+     * Explicit workspace tools that still prompt in MANUAL mode even for ordinary paths.
+     * Reads remain free for ordinary in-root paths; writes/edits/creates/exports ask.
+     */
+    val MANUAL_FORCE_APPROVAL_TOOLS: Set<String> = setOf(
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_create_folder",
+        "workspace_export_to_downloads",
+    )
+
+    private val WORKSPACE_ROOTS = setOf("/workspace", "/tmp")
+    private val SAFE_WEB_FETCH_METHODS = setOf("GET", "HEAD")
+    private val SENSITIVE_KEY_REGEX = Regex(
+        "(?:pass(?:word)?|secret|token|credential|cookie|authorization|api[_-]?key|private[_-]?key)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SENSITIVE_PATH_REGEX = Regex(
+        "(?:^|[/\\\\])(?:\\.env(?:\\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|\\.ssh|\\.gnupg)(?:$|[/\\\\])",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PRIVATE_KEY_REGEX = Regex("-----BEGIN (?:[A-Z ]+)?PRIVATE KEY-----")
+
+    /** Coarse risk class consumed by every approval entry point. */
+    enum class ToolApprovalClass {
+        /** Explicit harmless read / baseline public web read / ordinary in-root workspace file op. */
+        SAFE,
+
+        /** Sensitive, side-effecting or unclassified tool; requires human/model review. */
+        REQUIRES_APPROVAL,
+
+        /** Per-call human confirmation surface; never covered by allow-lists or model verdicts. */
+        CRITICAL,
+    }
+
     fun allowsAlwaysAllow(toolName: String): Boolean = toolName !in NO_ALWAYS_ALLOW
 
     /**
-     * True if [toolName] requires approval. Local tools are looked up in [ALWAYS_ASK];
-     * MCP-relayed tools (`mcp__*`) are always gated because the MCP server's tool surface
-     * is opaque to us — we can't know which calls are destructive. An MCP server that
-     * exposes purely-read tools costs the user one approval per session via "Always
-     * Allow", which is a fair trade for the floor.
+     * Fail-closed classification with argument-aware exceptions. Unknown tool names are
+     * classified [ToolApprovalClass.REQUIRES_APPROVAL].
      */
-    fun requiresApproval(toolName: String): Boolean =
-        toolName in ALWAYS_ASK || toolName.startsWith("mcp__")
+    fun classify(toolName: String, args: JsonObject? = null): ToolApprovalClass {
+        if (toolName.isBlank()) return ToolApprovalClass.REQUIRES_APPROVAL
+        if (toolName in NO_ALWAYS_ALLOW) return ToolApprovalClass.CRITICAL
+        if (toolName in ALWAYS_ASK || toolName.startsWith("mcp__")) {
+            return ToolApprovalClass.REQUIRES_APPROVAL
+        }
+        if (toolName in WORKSPACE_FILE_TOOLS) {
+            return if (isOrdinaryWorkspaceFileCall(toolName, args)) {
+                ToolApprovalClass.SAFE
+            } else {
+                ToolApprovalClass.REQUIRES_APPROVAL
+            }
+        }
+        if (isBaselinePublicWebRead(toolName, args)) return ToolApprovalClass.SAFE
+        if (toolName in SAFE_READ_ONLY_TOOLS) return ToolApprovalClass.SAFE
+        return ToolApprovalClass.REQUIRES_APPROVAL
+    }
 
     /**
-     * Parameter-aware approval check (P1-09). Enforces that `web_fetch` is only auto-allowed as
-     * a baseline read when doing a body-less GET/HEAD without sensitive auth headers; POST/body
-     * or auth-header requests ALWAYS require approval in MANUAL, AUTO_REVIEW, and CodeMode.
+     * True if [toolName] requires approval. Fail-closed: only explicitly safe tools return
+     * false. Callers with arguments should use the argument-aware overload.
      */
-    fun requiresApproval(toolName: String, args: kotlinx.serialization.json.JsonObject?): Boolean {
+    fun requiresApproval(toolName: String): Boolean =
+        classify(toolName, args = null) != ToolApprovalClass.SAFE
+
+    /**
+     * Parameter-aware approval check. `web_fetch` is only auto-allowed as a baseline read for
+     * body-less GET/HEAD without sensitive auth headers; workspace file tools are only safe for
+     * ordinary in-root paths without sensitive material. Everything unclassified asks.
+     */
+    fun requiresApproval(toolName: String, args: JsonObject?): Boolean =
+        classify(toolName, args) != ToolApprovalClass.SAFE
+
+    /**
+     * Single source for MANUAL-mode and interactive per-tool gating. A tool needs user
+     * confirmation when it is not explicitly safe, when its tool definition asks for approval,
+     * or when it is one of the workspace mutators that must always ask in MANUAL mode.
+     * NO_ALWAYS_ALLOW tools are handled by the decision layer as always-ask in interactive
+     * non-FULL_ACCESS modes.
+     */
+    fun requiresHumanApprovalInManual(
+        toolName: String,
+        args: JsonObject? = null,
+        toolNeedsApproval: Boolean = false,
+    ): Boolean {
+        if (classify(toolName, args) != ToolApprovalClass.SAFE) return true
+        if (toolName in MANUAL_FORCE_APPROVAL_TOOLS) return true
+        return toolNeedsApproval
+    }
+
+    /** True when the call is an explicitly allowed baseline public web/browser read. */
+    fun isBaselinePublicWebRead(toolName: String, args: JsonObject? = null): Boolean {
+        if (toolName !in BASELINE_PUBLIC_WEB_READ_TOOLS) return false
+        if (args == null) return true
+        if (containsSensitiveMaterial(args)) return false
         if (toolName == "web_fetch") {
-            if (args == null) return false
-            val method = (args["method"] as? kotlinx.serialization.json.JsonPrimitive)
-                ?.takeIf { it.isString }?.content?.trim()?.uppercase()
-            if (method != null && method.isNotEmpty() && method != "GET" && method != "HEAD") {
-                return true
-            }
-            val body = (args["body"] as? kotlinx.serialization.json.JsonPrimitive)
-                ?.takeIf { it.isString }?.content
-            if (!body.isNullOrBlank()) return true
-            val headers = args["headers"] as? kotlinx.serialization.json.JsonObject
-            if (headers != null && headers.keys.any { k ->
-                    k.equals("authorization", ignoreCase = true) ||
-                        k.equals("cookie", ignoreCase = true) ||
-                        k.contains("api-key", ignoreCase = true) ||
-                        k.contains("token", ignoreCase = true)
-                }
-            ) {
-                return true
-            }
-            return false
+            val method = (args["method"] as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase()
+            if (!method.isNullOrEmpty() && method !in SAFE_WEB_FETCH_METHODS) return false
+            val body = (args["body"] as? JsonPrimitive)?.contentOrNull
+            if (!body.isNullOrBlank()) return false
         }
-        return requiresApproval(toolName)
+        return true
+    }
+
+    /**
+     * Ordinary workspace file calls: known workspace file tool, args resolve to at least one
+     * path, every target is inside a trusted root, no sensitive path component or content is
+     * present, and conflicting/malformed batch arguments are rejected (fail closed).
+     */
+    fun isOrdinaryWorkspaceFileCall(toolName: String, args: JsonObject?): Boolean {
+        if (toolName !in WORKSPACE_FILE_TOOLS || args == null) return false
+        if (containsSensitiveMaterial(args)) return false
+        val paths = resolveWorkspaceToolTargetPaths(toolName, args) ?: return false
+        if (paths.isEmpty()) return false
+        return paths.all { normalized ->
+            if (SENSITIVE_PATH_REGEX.containsMatchIn(normalized)) return@all false
+            WORKSPACE_ROOTS.any { normalized == it || normalized.startsWith("$it/") }
+        }
+    }
+
+    /** Argument-aware check for workspace tool `needsApproval` lambdas (fail closed). */
+    fun workspacePathRequiresApproval(toolName: String, args: JsonObject?): Boolean {
+        if (toolName !in WORKSPACE_FILE_TOOLS) return true
+        return !isOrdinaryWorkspaceFileCall(toolName, args)
+    }
+
+    fun containsSensitiveMaterial(element: JsonElement?): Boolean = when (element) {
+        null -> false
+        is JsonObject -> element.any { (key, value) ->
+            SENSITIVE_KEY_REGEX.containsMatchIn(key) || containsSensitiveMaterial(value)
+        }
+        is JsonArray -> element.any(::containsSensitiveMaterial)
+        is JsonPrimitive -> element.contentOrNull?.let { value ->
+            SENSITIVE_PATH_REGEX.containsMatchIn(value) || PRIVATE_KEY_REGEX.containsMatchIn(value)
+        } == true
+        else -> false
     }
 }

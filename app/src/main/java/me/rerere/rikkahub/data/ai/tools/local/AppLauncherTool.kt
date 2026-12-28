@@ -48,6 +48,7 @@ fun launchAppTool(
     context: Context,
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "launch_app",
     description = """
@@ -77,6 +78,8 @@ fun launchAppTool(
                 )
             )
         }
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
+        val protectedCategory = ScreenSafetyGuard.protectedAppCategory(pkg, safetyConfig)
         val intent = context.packageManager.getLaunchIntentForPackage(pkg)
         if (intent == null) {
             return@Tool listOf(
@@ -145,8 +148,16 @@ fun launchAppTool(
                                     put("warn", "Screen is woken but PIN/biometric keyguard is up. The user must unlock for the launched app to be visible and drivable.")
                                 }
                             }
+                            if (protectedCategory != null) {
+                                put("safety_protected", true)
+                                put(
+                                    "safety_note",
+                                    "This app is protected by the screen-safety guard. You may open it for the user, " +
+                                        "but reading, clicking, typing, swiping, keyboard input, and global actions are blocked while it is in the foreground."
+                                )
+                            }
                             RikkaAccessibilityService.instance?.let { svc ->
-                                put("after", screenStateJson(svc, screenChanged = null))
+                                put("after", screenStateJson(svc, screenChanged = null, safetyConfig = safetyConfig))
                             }
                         }.toString()
                     )
@@ -331,6 +342,7 @@ fun openUrlTool(
     context: Context,
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "open_url",
     description = """
@@ -369,6 +381,7 @@ fun openUrlTool(
         }
         val pkg = input.jsonObject["package_name"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.isNotBlank() }
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
 
         val wasOff = !ScreenWaker.isInteractive(context)
         val woke = if (wasOff) ScreenWaker.wakeIfOff(context) else false
@@ -397,6 +410,7 @@ fun openUrlTool(
         val result = try {
             context.startActivity(intent)
             val handlerPkg = resolved.activityInfo?.packageName
+            val protectedHandler = ScreenSafetyGuard.protectedAppCategory(handlerPkg, safetyConfig)
             AgentTurnTracker.recordNavigatedAway(handlerPkg)
             if (!handlerPkg.isNullOrBlank()) AgentTurnTracker.touchPackage(handlerPkg)
             listOf(
@@ -412,6 +426,14 @@ fun openUrlTool(
                             if (keySecure) {
                                 put("warn", "Screen is woken but PIN/biometric keyguard is up. The user must unlock for the URL handler to be visible.")
                             }
+                        }
+                        if (protectedHandler != null) {
+                            put("safety_protected", true)
+                            put(
+                                "safety_note",
+                                "The URL handler is protected by the screen-safety guard. " +
+                                    "Screen automation will be blocked while it is in the foreground."
+                            )
                         }
                     }.toString()
                 )
@@ -552,6 +574,7 @@ fun launchActivityTool(
     context: Context,
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "launch_activity",
     description = """
@@ -590,6 +613,8 @@ fun launchActivityTool(
             )
         }
         val activity = if (rawActivity.startsWith(".")) pkg + rawActivity else rawActivity
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
+        val protectedCategory = ScreenSafetyGuard.protectedAppCategory(pkg, safetyConfig)
 
         // Same keyguard handling as launch_app: without waking, the activity starts behind the
         // lock screen and every follow-up screen-automation call sees no_active_window.
@@ -623,8 +648,16 @@ fun launchActivityTool(
                                 put("warn", "Screen is woken but PIN/biometric keyguard is up. The user must unlock before this screen is visible.")
                             }
                         }
+                        if (protectedCategory != null) {
+                            put("safety_protected", true)
+                            put(
+                                "safety_note",
+                                "This app is protected by the screen-safety guard. You may open it for the user, " +
+                                    "but screen automation is blocked while it is in the foreground."
+                            )
+                        }
                         RikkaAccessibilityService.instance?.let { svc ->
-                            put("after", screenStateJson(svc, screenChanged = null))
+                            put("after", screenStateJson(svc, screenChanged = null, safetyConfig = safetyConfig))
                         }
                     }.toString()
                 )

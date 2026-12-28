@@ -22,6 +22,7 @@ private fun numOrNull(input: kotlinx.serialization.json.JsonElement, key: String
 fun swipeTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "swipe",
     description = """
@@ -73,8 +74,9 @@ fun swipeTool(
                 )
             )
         }
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
         val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc) { _ ->
+            withActionEnvelope(svc, toolName = "swipe", safetyConfig = safetyConfig) { _ ->
                 val dm = svc.resources.displayMetrics
                 if (coordsOutOfBounds(sx, sy, dm.widthPixels, dm.heightPixels) ||
                     coordsOutOfBounds(ex, ey, dm.widthPixels, dm.heightPixels)

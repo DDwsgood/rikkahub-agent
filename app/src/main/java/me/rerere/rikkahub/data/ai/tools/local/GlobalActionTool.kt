@@ -28,6 +28,7 @@ private val ACTION_MAP: Map<String, Int> = mapOf(
 fun globalActionTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "global_action",
     description = """
@@ -63,8 +64,9 @@ fun globalActionTool(
                 )
             )
         }
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
         val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc) { _ ->
+            withActionEnvelope(svc, toolName = "global_action", safetyConfig = safetyConfig) { _ ->
                 val ok = svc.performGlobalAction(code)
                 svc.appendLog(
                     ActionLogEntry(

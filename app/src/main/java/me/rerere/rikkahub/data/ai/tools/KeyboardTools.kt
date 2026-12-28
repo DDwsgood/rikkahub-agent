@@ -12,7 +12,11 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyConfig
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyGuard
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyVerdict
 import me.rerere.rikkahub.data.keyboard.KeyboardApiClient
+import me.rerere.rikkahub.service.RikkaAccessibilityService
 
 /**
  * LLM tools that drive the active text field through the co-signed agent-keyboard IME.
@@ -26,7 +30,8 @@ import me.rerere.rikkahub.data.keyboard.KeyboardApiClient
  * Read tools (`keyboard_read_field`, `keyboard_editor_info`) are NOT approval-gated. The
  * side-effecting tools are listed in [ToolApprovalDefaults.ALWAYS_ASK]. None need a
  * HARDLINE arm: typing a string into a focused field is not shell execution and the
- * keyboard itself refuses password / sensitive fields.
+ * keyboard itself refuses password / sensitive fields. Every tool additionally runs the
+ * shared [ScreenSafetyGuard] preflight (foreground package + focused editor fields).
  */
 
 // Settle delay between committing typed text and firing Enter in keyboard_type(submit=true).
@@ -104,9 +109,55 @@ private inline fun <T> handle(
     is KeyboardApiClient.Result.Err -> failureEnvelope(result.failure)
 }
 
+private fun safetyBlocked(toolName: String, verdict: ScreenSafetyVerdict.Deny): List<UIMessagePart> =
+    listOf(
+        UIMessagePart.Text(
+            ScreenSafetyGuard.blockedResult(RikkaAccessibilityService.instance, toolName, verdict).toString()
+        )
+    )
+
+/**
+ * Unified preflight for every keyboard tool: when protection is enabled, check the live
+ * accessibility foreground (if bound) and the focused editor info (package, password flag,
+ * input type, hint) before reading/typing/editing. Failure to obtain editor info is handled
+ * fail-closed by the existing failure envelope; a protected or sensitive field returns the
+ * structured screen_safety_blocked envelope.
+ */
+private suspend fun safetyPreflight(
+    client: KeyboardApiClient,
+    toolName: String,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig,
+): List<UIMessagePart>? {
+    val config = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
+    if (!config.enabled) return null
+    val activeVerdict = ScreenSafetyGuard.evaluateRunningAccessibilityScreen(toolName, config)
+    if (activeVerdict is ScreenSafetyVerdict.Deny) {
+        return safetyBlocked(toolName, activeVerdict)
+    }
+    when (val infoResult = client.getEditorInfo()) {
+        is KeyboardApiClient.Result.Err -> return failureEnvelope(infoResult.failure)
+        is KeyboardApiClient.Result.Ok -> {
+            val info = infoResult.value
+            val verdict = ScreenSafetyGuard.evaluateEditorInfo(
+                packageName = info?.packageName,
+                fieldHint = info?.fieldHint,
+                inputType = info?.inputType,
+                isPassword = info?.isPassword == true,
+                config = config,
+                toolName = toolName,
+            )
+            if (verdict is ScreenSafetyVerdict.Deny) return safetyBlocked(toolName, verdict)
+        }
+    }
+    return null
+}
+
 // -- tools ------------------------------------------------------------------------------
 
-fun keyboardTypeTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardTypeTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_type",
     description = "Type text into the currently focused text field on the device via the " +
         "agent-keyboard IME. Inserts at the cursor. Set submit=true to press Enter right " +
@@ -141,6 +192,7 @@ fun keyboardTypeTool(client: KeyboardApiClient): Tool = Tool(
                 "Provide the text to type.",
             )
         val submit = args.jsonObject["submit"]?.jsonPrimitive?.booleanOrNull ?: false
+        safetyPreflight(client, "keyboard_type", screenSafetyConfig)?.let { return@Tool it }
         when (val typed = client.typeText(text)) {
             is KeyboardApiClient.Result.Err -> failureEnvelope(typed.failure)
             is KeyboardApiClient.Result.Ok -> {
@@ -160,7 +212,10 @@ fun keyboardTypeTool(client: KeyboardApiClient): Tool = Tool(
     },
 )
 
-fun keyboardReadFieldTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardReadFieldTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_read_field",
     description = "Read the full text content of the currently focused text field via the " +
         "agent-keyboard IME. Returns the field text and the selected substring (if any). " +
@@ -170,6 +225,7 @@ fun keyboardReadFieldTool(client: KeyboardApiClient): Tool = Tool(
         "Example: keyboard_read_field().",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     execute = {
+        safetyPreflight(client, "keyboard_read_field", screenSafetyConfig)?.let { return@Tool it }
         when (val text = client.getCurrentText()) {
             is KeyboardApiClient.Result.Ok -> {
                 val selected = (client.getSelectedText() as? KeyboardApiClient.Result.Ok)?.value
@@ -183,7 +239,10 @@ fun keyboardReadFieldTool(client: KeyboardApiClient): Tool = Tool(
     },
 )
 
-fun keyboardPressKeyTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardPressKeyTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_press_key",
     description = "Send a single key press to the focused field via the agent-keyboard IME. " +
         "The 'key' argument accepts a common name (enter, tab, backspace, delete, space, " +
@@ -208,11 +267,15 @@ fun keyboardPressKeyTool(client: KeyboardApiClient): Tool = Tool(
                 "invalid_key", "could not resolve key '$raw' to a keycode",
                 "Use a known key name (enter, tab, backspace, ...) or a raw Android keycode integer.",
             )
+        safetyPreflight(client, "keyboard_press_key", screenSafetyConfig)?.let { return@Tool it }
         handle(client.pressKey(keyCode)) { ok { put("key_code", keyCode) } }
     },
 )
 
-fun keyboardDeleteTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardDeleteTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_delete",
     description = "Delete a number of characters before the cursor in the focused field via " +
         "the agent-keyboard IME. Example: keyboard_delete(count=3).",
@@ -238,22 +301,30 @@ fun keyboardDeleteTool(client: KeyboardApiClient): Tool = Tool(
             "invalid_count", "count must be >= 1",
             "Provide a positive integer count.",
         )
+        safetyPreflight(client, "keyboard_delete", screenSafetyConfig)?.let { return@Tool it }
         handle(client.deleteChars(count)) { ok { put("deleted", count) } }
     },
 )
 
-fun keyboardClearTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardClearTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_clear",
     description = "Clear all text from the currently focused text field via the " +
         "agent-keyboard IME. Example: keyboard_clear().",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     needsApproval = { true },
     execute = {
+        safetyPreflight(client, "keyboard_clear", screenSafetyConfig)?.let { return@Tool it }
         handle(client.clearField()) { ok { put("cleared", true) } }
     },
 )
 
-fun keyboardEditorInfoTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardEditorInfoTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_editor_info",
     description = "Get metadata about the currently focused editor via the agent-keyboard " +
         "IME: owning package, field hint, input type, whether it is a password / multi-line " +
@@ -261,6 +332,7 @@ fun keyboardEditorInfoTool(client: KeyboardApiClient): Tool = Tool(
         "typing is safe before calling keyboard_type. Example: keyboard_editor_info().",
     parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
     execute = {
+        safetyPreflight(client, "keyboard_editor_info", screenSafetyConfig)?.let { return@Tool it }
         handle(client.getEditorInfo()) { info ->
             if (info == null) {
                 failureEnvelope(KeyboardApiClient.Failure.OPERATION_FAILED)
@@ -280,7 +352,10 @@ fun keyboardEditorInfoTool(client: KeyboardApiClient): Tool = Tool(
     },
 )
 
-fun keyboardSetCursorTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardSetCursorTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_set_cursor",
     description = "Move the cursor in the focused text field to a character position via the " +
         "agent-keyboard IME. Example: keyboard_set_cursor(pos=0) moves to the start.",
@@ -306,11 +381,15 @@ fun keyboardSetCursorTool(client: KeyboardApiClient): Tool = Tool(
             "invalid_pos", "pos must be >= 0",
             "Provide a non-negative integer position.",
         )
+        safetyPreflight(client, "keyboard_set_cursor", screenSafetyConfig)?.let { return@Tool it }
         handle(client.setCursorPosition(pos)) { ok { put("cursor", pos) } }
     },
 )
 
-fun keyboardSelectRangeTool(client: KeyboardApiClient): Tool = Tool(
+fun keyboardSelectRangeTool(
+    client: KeyboardApiClient,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
+): Tool = Tool(
     name = "keyboard_select_range",
     description = "Select a character range in the focused text field via the agent-keyboard " +
         "IME. Example: keyboard_select_range(start=0, end=5) selects the first 5 characters.",
@@ -346,6 +425,7 @@ fun keyboardSelectRangeTool(client: KeyboardApiClient): Tool = Tool(
             "invalid_range", "start and end must both be >= 0",
             "Provide non-negative integer start and end offsets.",
         )
+        safetyPreflight(client, "keyboard_select_range", screenSafetyConfig)?.let { return@Tool it }
         handle(client.selectRange(start, end)) {
             ok { put("selection_start", start); put("selection_end", end) }
         }

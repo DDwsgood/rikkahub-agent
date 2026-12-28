@@ -5,14 +5,19 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -22,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -42,6 +48,9 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.AccessibilityServiceHandle
 import me.rerere.rikkahub.data.ai.tools.local.PermissionHelper
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyConfig
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyGuard
+import me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences
 import me.rerere.rikkahub.service.ActionLogEntry
 import me.rerere.rikkahub.service.RikkaAccessibilityService
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -50,14 +59,15 @@ import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.launchSystemIntentSafely
 import me.rerere.rikkahub.ui.theme.CustomColors
+import org.koin.compose.koinInject
 import java.io.File
 import java.io.FileOutputStream
 
 /**
  * Settings page for the screen-automation AccessibilityService.
- * Shows live running status, last 50 actions, deep-link to system settings, and a
- * diagnostic-screenshot button so the user can verify capture works without going through
- * the LLM.
+ * Shows live running status, screen-safety guard controls/hits, last 50 actions,
+ * deep-link to system settings, and a diagnostic-screenshot button so the user can verify
+ * capture works without going through the LLM.
  */
 @Composable
 internal fun SettingAccessibilityContent(
@@ -66,6 +76,12 @@ internal fun SettingAccessibilityContent(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
+    val screenSafetyPreferences: ScreenSafetyPreferences = koinInject()
+    val safetyConfig by screenSafetyPreferences.configFlow
+        .collectAsStateWithLifecycle(initialValue = ScreenSafetyConfig())
+    val safetyHits by ScreenSafetyGuard.recentHits.collectAsStateWithLifecycle()
+    var newProtectedPackage by remember { mutableStateOf("") }
+    var addProtectedPackageInvalid by remember { mutableStateOf(false) }
 
     // Poll the live service singleton so connect/disconnect in system settings is reflected
     // without a manual page reload (the service has no instanceFlow).
@@ -190,6 +206,151 @@ internal fun SettingAccessibilityContent(
                         },
                     )
                 }
+            }
+
+            // Screen safety guard card
+            Text(
+                text = stringResource(R.string.setting_page_accessibility_safety_section),
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.padding(start = 16.dp, top = 8.dp)
+            )
+            CardGroup {
+                item(
+                    headlineContent = {
+                        Text(stringResource(R.string.setting_page_accessibility_safety_enabled_title))
+                    },
+                    supportingContent = {
+                        Text(
+                            stringResource(
+                                if (safetyConfig.enabled) R.string.setting_page_accessibility_safety_enabled_desc
+                                else R.string.setting_page_accessibility_safety_disabled_desc
+                            )
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = safetyConfig.enabled,
+                            onCheckedChange = { checked ->
+                                scope.launch { screenSafetyPreferences.setProtectionEnabled(checked) }
+                            },
+                        )
+                    },
+                )
+                item(
+                    headlineContent = {
+                        Text(stringResource(R.string.setting_page_accessibility_safety_default_title))
+                    },
+                    supportingContent = {
+                        Text(stringResource(R.string.setting_page_accessibility_safety_default_desc))
+                    },
+                )
+                item(
+                    headlineContent = {
+                        Text(stringResource(R.string.setting_page_accessibility_safety_custom_title))
+                    },
+                    supportingContent = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = stringResource(R.string.setting_page_accessibility_safety_custom_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = newProtectedPackage,
+                                    onValueChange = {
+                                        newProtectedPackage = it
+                                        addProtectedPackageInvalid = false
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    label = {
+                                        Text(stringResource(R.string.setting_page_accessibility_safety_package_label))
+                                    },
+                                    isError = addProtectedPackageInvalid,
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val raw = newProtectedPackage
+                                        scope.launch {
+                                            if (screenSafetyPreferences.addCustomProtectedPackage(raw)) {
+                                                newProtectedPackage = ""
+                                                addProtectedPackageInvalid = false
+                                            } else {
+                                                addProtectedPackageInvalid = true
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.setting_page_accessibility_safety_add))
+                                }
+                            }
+                            if (addProtectedPackageInvalid) {
+                                Text(
+                                    text = stringResource(R.string.setting_page_accessibility_safety_package_invalid),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            safetyConfig.customProtectedPackages.sorted().forEach { pkg ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = pkg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch {
+                                                screenSafetyPreferences.removeCustomProtectedPackage(pkg)
+                                            }
+                                        },
+                                    ) {
+                                        Text(stringResource(R.string.setting_page_accessibility_safety_remove))
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                item(
+                    headlineContent = {
+                        Text(stringResource(R.string.setting_page_accessibility_safety_recent_title))
+                    },
+                    supportingContent = {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (safetyHits.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.setting_page_accessibility_safety_no_hits),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                safetyHits.asReversed().take(5).forEach { hit ->
+                                    Text(
+                                        text = stringResource(
+                                            R.string.setting_page_accessibility_safety_hit_line,
+                                            hit.toolName,
+                                            hit.reason,
+                                            hit.category ?: "-",
+                                            hit.packageName ?: "-",
+                                            formatRelativeTime(System.currentTimeMillis() - hit.timestampMs),
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                )
             }
 
             // Diagnostics card

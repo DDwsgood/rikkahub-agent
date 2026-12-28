@@ -58,6 +58,7 @@ private fun findFirstScrollable(root: AccessibilityNodeInfo): AccessibilityNodeI
 fun scrollTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "scroll",
     description = """
@@ -99,9 +100,10 @@ fun scrollTool(
         val anchorX = input.jsonObject["x"]?.jsonPrimitive?.doubleOrNull?.takeIf { it.isFinite() }
         val anchorY = input.jsonObject["y"]?.jsonPrimitive?.doubleOrNull?.takeIf { it.isFinite() }
 
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
         val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc) { _ ->
-                val root = svc.rootInActiveWindow
+            withActionEnvelope(svc, toolName = "scroll", safetyConfig = safetyConfig) { _ ->
+                val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
                     ?: return@withActionEnvelope buildJsonObject { put("error", "no_active_window") }
 
                 val target = if (anchorX != null && anchorY != null) {

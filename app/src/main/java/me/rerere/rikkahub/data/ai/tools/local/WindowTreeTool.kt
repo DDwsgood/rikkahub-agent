@@ -57,6 +57,7 @@ internal fun defaultFilter(n: AccessibilityNodeInfo, depth: Int): Boolean {
 fun readWindowTreeTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "read_window_tree",
     description = "Snapshot of the active window's a11y node tree. Default filters to visible nodes that are clickable / scrollable / editable / have text or content_description. verbose=true skips the filter (use sparingly). max_nodes caps result (default 500, max 2000). package_name optionally restricts + errors if the foreground app doesn't match. Every node carries a node_id you can pass directly to click_node / set_text (preferred over by/value or coordinates). The result includes screen_state identifying the current surface (package, shade_open, ime_visible, display size).",
@@ -84,9 +85,10 @@ fun readWindowTreeTool(
         val maxNodesRaw = input.jsonObject["max_nodes"]?.jsonPrimitive?.intOrNull ?: DEFAULT_MAX_NODES
         val maxNodes = maxNodesRaw.coerceIn(1, MAX_NODES_HARD_CEILING)
         val pkgFilter = input.jsonObject["package_name"]?.jsonPrimitive?.contentOrNull
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
 
         val payload = AccessibilityServiceHandle.withService { svc ->
-            val root = svc.rootInActiveWindow
+            val root = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
             if (root == null) {
                 svc.appendLog(
                     ActionLogEntry(
@@ -101,7 +103,16 @@ fun readWindowTreeTool(
                     put("nodes", buildJsonArray { })
                 }
             }
-            val pkg = root.packageName?.toString().orEmpty()
+            val safety = ScreenSafetyGuard.evaluateRoot(
+                svc = svc,
+                root = root,
+                toolName = "read_window_tree",
+                config = safetyConfig,
+            )
+            if (safety is ScreenSafetyVerdict.Deny) {
+                return@withService ScreenSafetyGuard.blockedResult(svc, "read_window_tree", safety)
+            }
+            val pkg = try { root.packageName?.toString().orEmpty() } catch (_: Throwable) { "" }
             if (pkgFilter != null && pkgFilter != pkg) {
                 svc.appendLog(
                     ActionLogEntry(
@@ -140,7 +151,7 @@ fun readWindowTreeTool(
                 put("total_seen", seen)
                 put("package", pkg)
                 root.window?.title?.toString()?.let { put("window_title", it) } ?: put("window_title", "")
-                put("screen_state", screenStateJson(svc, screenChanged = null))
+                put("screen_state", screenStateJson(svc, screenChanged = null, safetyConfig = safetyConfig))
             }
         }
         streamer.streamIfHeadless(invocationContext, "ReadWindowTree")

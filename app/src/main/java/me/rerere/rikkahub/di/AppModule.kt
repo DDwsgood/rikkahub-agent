@@ -74,6 +74,7 @@ val appModule = module {
         me.rerere.rikkahub.data.telegram.TelegramInteractiveToolStreamer(get(), get(), get(), get())
     }
     single { me.rerere.rikkahub.data.preferences.ToolApprovalPreferences(get()) }
+    single { me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences(get()) }
     single {
         val preferences = get<me.rerere.rikkahub.data.preferences.ToolApprovalPreferences>()
         me.rerere.rikkahub.data.ai.approval.DecisionModelClient(loadConfiguration = preferences::currentDecisionModel)
@@ -266,6 +267,7 @@ val appModule = module {
             embeddedTermuxRunner = get(),
             workspaceRepository = get(),
             termuxEnvironment = get(),
+            screenSafetyPreferences = get(),
         )
     }
 

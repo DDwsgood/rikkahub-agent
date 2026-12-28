@@ -32,6 +32,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.BiometricResultBuffer
 import me.rerere.rikkahub.data.ai.tools.local.CameraResultBuffer
 import me.rerere.rikkahub.data.ai.tools.local.InteractiveToolStreamer
+import me.rerere.rikkahub.data.ai.tools.local.ScreenSafetyConfig
 import me.rerere.rikkahub.data.ai.tools.local.audioInfoTool
 import me.rerere.rikkahub.data.ai.tools.local.batteryTool
 import me.rerere.rikkahub.data.ai.tools.local.callLogTool
@@ -357,6 +358,7 @@ class LocalTools(
     private val workspaceRepository: me.rerere.rikkahub.data.repository.WorkspaceRepository,
     // TermuxEnvironment — authoritative Termux paths for share_file's termux:~/ source.
     private val termuxEnvironment: me.rerere.rikkahub.data.termux.TermuxEnvironment,
+    private val screenSafetyPreferences: me.rerere.rikkahub.data.preferences.ScreenSafetyPreferences,
 ) {
     init {
         // Bridge the DI-provided runner into the process-scoped holder so legacy
@@ -628,6 +630,7 @@ class LocalTools(
         invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     ): List<Tool> {
         val tools = mutableListOf<Tool>()
+        val screenSafetyConfig: suspend () -> ScreenSafetyConfig = { screenSafetyPreferences.current() }
         if (options.contains(LocalToolOption.TimeInfo)) {
             tools.add(timeTool)
         }
@@ -723,23 +726,23 @@ class LocalTools(
             tools.add(me.rerere.rikkahub.data.ai.tools.local.getJobHistoryTool(scheduledJobRepository, scheduledJobRunRepository))
         }
         if (options.contains(LocalToolOption.ScreenAutomation)) {
-            tools.add(tapTool(invocationContext, interactiveToolStreamer))
-            tools.add(longPressTool(invocationContext, interactiveToolStreamer))
-            tools.add(swipeTool(invocationContext, interactiveToolStreamer))
-            tools.add(readWindowTreeTool(invocationContext, interactiveToolStreamer))
-            tools.add(findNodeTool(invocationContext, interactiveToolStreamer))
-            tools.add(clickNodeTool(invocationContext, interactiveToolStreamer))
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.setTextTool(invocationContext, interactiveToolStreamer))
-            tools.add(scrollTool(invocationContext, interactiveToolStreamer))
-            tools.add(globalActionTool(invocationContext, interactiveToolStreamer))
+            tools.add(tapTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(longPressTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(swipeTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(readWindowTreeTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(findNodeTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(clickNodeTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(me.rerere.rikkahub.data.ai.tools.local.setTextTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(scrollTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(globalActionTool(invocationContext, interactiveToolStreamer, screenSafetyConfig))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.wakeScreenTool(context))
         }
         if (options.contains(LocalToolOption.AppLauncher)) {
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.launchAppTool(context, invocationContext, interactiveToolStreamer))
+            tools.add(me.rerere.rikkahub.data.ai.tools.local.launchAppTool(context, invocationContext, interactiveToolStreamer, screenSafetyConfig))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.listInstalledAppsTool(context))
             tools.add(me.rerere.rikkahub.data.ai.tools.local.listAppActivitiesTool(context))
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.launchActivityTool(context, invocationContext, interactiveToolStreamer))
-            tools.add(me.rerere.rikkahub.data.ai.tools.local.openUrlTool(context, invocationContext, interactiveToolStreamer))
+            tools.add(me.rerere.rikkahub.data.ai.tools.local.launchActivityTool(context, invocationContext, interactiveToolStreamer, screenSafetyConfig))
+            tools.add(me.rerere.rikkahub.data.ai.tools.local.openUrlTool(context, invocationContext, interactiveToolStreamer, screenSafetyConfig))
         }
         if (options.contains(LocalToolOption.Termux)) {
             tools.add(me.rerere.rikkahub.data.ai.tools.local.termuxRunCommandTool(context, embeddedTermuxRunner))
@@ -903,14 +906,14 @@ class LocalTools(
             // Drives the active text field through the co-signed agent-keyboard IME.
             // Write tools are approval-gated via ToolApprovalDefaults; the two read tools
             // (keyboard_read_field, keyboard_editor_info) are not.
-            tools.add(keyboardTypeTool(keyboardApiClient))
-            tools.add(keyboardReadFieldTool(keyboardApiClient))
-            tools.add(keyboardPressKeyTool(keyboardApiClient))
-            tools.add(keyboardDeleteTool(keyboardApiClient))
-            tools.add(keyboardClearTool(keyboardApiClient))
-            tools.add(keyboardEditorInfoTool(keyboardApiClient))
-            tools.add(keyboardSetCursorTool(keyboardApiClient))
-            tools.add(keyboardSelectRangeTool(keyboardApiClient))
+            tools.add(keyboardTypeTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardReadFieldTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardPressKeyTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardDeleteTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardClearTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardEditorInfoTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardSetCursorTool(keyboardApiClient, screenSafetyConfig))
+            tools.add(keyboardSelectRangeTool(keyboardApiClient, screenSafetyConfig))
         }
         // Register all tools to ToolRegistry so search_tools can discover them by keyword
         // or category. The schema lambda is invoked eagerly here (wrapped in runCatching so

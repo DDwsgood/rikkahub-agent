@@ -24,6 +24,7 @@ private fun coordOrError(jsonObj: kotlinx.serialization.json.JsonElement, key: S
 fun tapTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "tap",
     description = """
@@ -65,8 +66,9 @@ fun tapTool(
                 )
             )
         }
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
         val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc) { _ ->
+            withActionEnvelope(svc, toolName = "tap", safetyConfig = safetyConfig) { _ ->
                 val dm = svc.resources.displayMetrics
                 if (coordsOutOfBounds(x, y, dm.widthPixels, dm.heightPixels)) {
                     return@withActionEnvelope buildJsonObject {
@@ -105,6 +107,7 @@ fun tapTool(
 fun longPressTool(
     invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
     streamer: InteractiveToolStreamer = InteractiveToolStreamer.NoOp,
+    screenSafetyConfig: suspend () -> ScreenSafetyConfig = { ScreenSafetyConfig() },
 ): Tool = Tool(
     name = "long_press",
     description = """
@@ -157,8 +160,9 @@ fun longPressTool(
                 )
             )
         }
+        val safetyConfig = ScreenSafetyGuard.loadConfig(screenSafetyConfig)
         val payload = AccessibilityServiceHandle.withService { svc ->
-            withActionEnvelope(svc) { _ ->
+            withActionEnvelope(svc, toolName = "long_press", safetyConfig = safetyConfig) { _ ->
                 val dm = svc.resources.displayMetrics
                 if (coordsOutOfBounds(x, y, dm.widthPixels, dm.heightPixels)) {
                     return@withActionEnvelope buildJsonObject {

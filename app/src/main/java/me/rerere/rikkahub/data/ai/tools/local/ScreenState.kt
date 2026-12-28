@@ -111,7 +111,7 @@ internal fun surfaceFactsOf(svc: RikkaAccessibilityService): List<SurfaceFacts> 
             )
         }
     } catch (t: Throwable) {
-        Log.w("ScreenState", "getWindows failed: ${t.message}")
+        Log.w("ScreenState", "getWindows failed: ${t::class.java.simpleName}")
         emptyList()
     }
 
@@ -145,16 +145,25 @@ internal fun screenStateJson(
     svc: RikkaAccessibilityService,
     screenChanged: Boolean?,
     settleTimedOut: Boolean = false,
+    safetyConfig: ScreenSafetyConfig = ScreenSafetyConfig(),
 ): JsonObject {
     val root = try { svc.rootInActiveWindow } catch (t: Throwable) { null }
     val windows = surfaceFactsOf(svc)
     val dm = svc.resources.displayMetrics
     val pm = svc.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val km = svc.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val rootPackage = root?.packageName?.toString() ?: ""
+    val protectedForeground = safetyConfig.enabled &&
+        (rootPackage.isBlank() || ScreenSafetyGuard.isProtectedPackage(rootPackage, safetyConfig))
     return buildJsonObject {
-        put("package", JsonPrimitive(root?.packageName?.toString() ?: ""))
-        root?.window?.title?.toString()?.takeIf { it.isNotEmpty() }?.let {
-            put("window", JsonPrimitive(it))
+        put("package", JsonPrimitive(rootPackage))
+        if (protectedForeground) {
+            // Never expose the window title of a protected app (it can contain account data).
+            put("safety_protected", JsonPrimitive(true))
+        } else {
+            root?.window?.title?.toString()?.takeIf { it.isNotEmpty() }?.let {
+                put("window", JsonPrimitive(it))
+            }
         }
         if (shadeOpen(windows, dm.heightPixels)) put("shade_open", JsonPrimitive(true))
         if (imeVisible(windows)) put("ime_visible", JsonPrimitive(true))
@@ -177,22 +186,31 @@ internal fun screenStateJson(
  */
 internal suspend fun withActionEnvelope(
     svc: RikkaAccessibilityService,
+    toolName: String = "screen_action",
+    safetyConfig: ScreenSafetyConfig = ScreenSafetyConfig(),
     act: suspend (RikkaAccessibilityService) -> JsonObject,
 ): JsonObject {
-    val before = try { treeHash(svc) } catch (t: Throwable) {
-        Log.w("ScreenState", "before-hash failed: ${t.message}")
-        null
+    // Fail closed before touching the tree or dispatching any gesture/action.
+    val preflight = ScreenSafetyGuard.evaluateActiveScreen(svc, toolName, safetyConfig)
+    if (preflight is ScreenSafetyVerdict.Deny) {
+        return ScreenSafetyGuard.blockedResult(svc, toolName, preflight)
     }
+    val before = if (ScreenSafetyGuard.isTreeReadSafe(svc, safetyConfig)) {
+        try { treeHash(svc) } catch (t: Throwable) {
+            Log.w("ScreenState", "before-hash failed: ${t::class.java.simpleName}")
+            null
+        }
+    } else null
     val actionStart = SystemClock.uptimeMillis()
     val result = try {
         act(svc)
     } catch (c: CancellationException) {
         throw c
     } catch (t: Throwable) {
-        Log.w("ScreenState", "action threw: ${t.message}", t)
+        Log.w("ScreenState", "action threw: ${t::class.java.simpleName}", t)
         buildJsonObject {
             put("error", "tool_exception")
-            put("message", t.message ?: t::class.java.simpleName)
+            put("message", t::class.java.simpleName)
         }
     }
     if (result.containsKey("error")) return result
@@ -203,11 +221,18 @@ internal suspend fun withActionEnvelope(
         lastEvent = { svc.lastWindowEventUptime },
         floor = actionStart,
     )
-    val after = try { treeHash(svc) } catch (t: Throwable) {
-        Log.w("ScreenState", "after-hash failed: ${t.message}")
-        null
-    }
+    val after = if (ScreenSafetyGuard.isTreeReadSafe(svc, safetyConfig)) {
+        try { treeHash(svc) } catch (t: Throwable) {
+            Log.w("ScreenState", "after-hash failed: ${t::class.java.simpleName}")
+            null
+        }
+    } else null
     val changed = if (before != null && after != null) before != after else null
-    val state = screenStateJson(svc, screenChanged = changed, settleTimedOut = !quiet)
+    val state = screenStateJson(
+        svc,
+        screenChanged = changed,
+        settleTimedOut = !quiet,
+        safetyConfig = safetyConfig,
+    )
     return JsonObject(result + ("after" to state))
 }

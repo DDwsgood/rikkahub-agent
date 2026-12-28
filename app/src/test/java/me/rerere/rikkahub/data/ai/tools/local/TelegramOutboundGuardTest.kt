@@ -49,7 +49,7 @@ class TelegramOutboundGuardTest {
     private fun dummyClient(): TelegramBotClient = TelegramBotClient(
         tokenProvider = { token },
         proxyConfigProvider = { TelegramBotConfig() },
-        clientFactory = {
+        clientFactory = { _ ->
             TelegramHttpClients(
                 shortClient = OkHttpClient.Builder().build(),
                 pollClient = OkHttpClient.Builder().build(),
@@ -105,7 +105,8 @@ class TelegramOutboundGuardTest {
 
         val outside = tempFolder.newFile("outside-secret.png").apply { writeText("secret") }
         assertNull(resolveLocalArtifactFile(outside.absolutePath, roots))
-        assertNull(resolveLocalArtifactFile(File(filesDir, "task_artifacts", "../outside-secret.png").absolutePath, roots))
+        val traversalPath = File(File(filesDir, "task_artifacts"), "../../outside-secret.png").absolutePath
+        assertNull(resolveLocalArtifactFile(traversalPath, roots))
         assertNull(resolveLocalArtifactFile(cacheDir.absolutePath, roots))
         assertNull(resolveLocalArtifactFile("https://example.com/image.png", roots))
         assertNull(resolveLocalArtifactFile("content://media/external/images/1", roots))

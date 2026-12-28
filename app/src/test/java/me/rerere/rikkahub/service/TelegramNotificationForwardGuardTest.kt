@@ -6,6 +6,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
+private const val TEST_TELEGRAM_TOKEN = "123456789:TEST_TOKEN_SECRET_abcdef"
+
 /**
  * P1-11/P2-16 notification forwarding boundary: only forward when the bot is usable
  * (enabled + non-blank token), the package is whitelisted, and the default chat is still in
@@ -14,11 +16,10 @@ import org.junit.Test
  */
 class TelegramNotificationForwardGuardTest {
 
-    private val token = "123456789:TEST_TOKEN_SECRET_abcdef"
     private val packages = setOf("com.example.chat", "com.example.sms")
 
     private fun cfg(
-        tokenValue: String = token,
+        tokenValue: String = TEST_TELEGRAM_TOKEN,
         enabled: Boolean = true,
         defaultChatId: Long? = 42L,
         whitelist: Set<Long> = setOf(42L),

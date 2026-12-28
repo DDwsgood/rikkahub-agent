@@ -72,7 +72,7 @@ class TelegramStaleCfgAuthorizationTest {
         chatType = chatType,
     )
 
-    private fun config(enabled: Boolean = true, whitelist: Set<Long>) = TelegramBotConfig(
+    private fun config(whitelist: Set<Long>, enabled: Boolean = true) = TelegramBotConfig(
         token = token,
         enabled = enabled,
         whitelist = whitelist,

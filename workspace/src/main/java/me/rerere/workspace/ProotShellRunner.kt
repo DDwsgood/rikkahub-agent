@@ -15,6 +15,12 @@ data class WorkspaceBindMount(
     val trustedAnchorRoot: File? = null,
     /** Relative path from [trustedAnchorRoot] to [source]. */
     val anchorRelativePath: String = "",
+    /**
+     * When true, PRoot binds the exact guest target path (appends `!`) instead of dereferencing
+     * a symbolic link already present in the guest rootfs. Used by task overlays to ensure a
+     * malicious/symlinked rootfs entry cannot redirect a private `/etc`/`/opt`/deny mount.
+     */
+    val noDerefGuestTarget: Boolean = false,
 ) {
     init {
         require(target.startsWith("/")) { "Bind mount target must be absolute: $target" }
@@ -81,7 +87,7 @@ class ProotShellRunner(
         }
 
         ensureGuestTempDir(context)
-        patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
+        if (!context.skipRootfsPatch) patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
         val process = newProcessBuilder(context, proot, loader).start()
 
         return process.readResult(context.timeoutMillis, context.stdin)
@@ -102,7 +108,7 @@ class ProotShellRunner(
         }
 
         ensureGuestTempDir(context)
-        patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
+        if (!context.skipRootfsPatch) patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
         return newProcessBuilder(context, proot, loader).start()
     }
 
@@ -125,7 +131,7 @@ class ProotShellRunner(
         }
 
         ensureGuestTempDir(context)
-        patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
+        if (!context.skipRootfsPatch) patcher.patch(context.linuxDir, rootfsPatchOptionsProvider())
         return newStructuredProcessBuilder(context, proot, loader, args, extraEnv).start()
     }
 
@@ -232,6 +238,11 @@ class ProotShellRunner(
         context: WorkspaceShellContext,
         proot: File,
     ): MutableList<String> {
+        val guestTempTarget = if (context.noDerefGuestTempBind) {
+            "${WorkspaceTempDirs.GUEST_MOUNT_PATH}!"
+        } else {
+            WorkspaceTempDirs.GUEST_MOUNT_PATH
+        }
         val command = mutableListOf(
             proot.absolutePath,
             "--root-id",
@@ -244,7 +255,7 @@ class ProotShellRunner(
             context.prootCwd(),
             // 客机 /tmp -> <workspace>/tmp/guest 或独立隔离临时目录 (与 proot 自身的 PROOT_TMP_DIR 隔离)
             "-b",
-            "${resolvedGuestTempDir(context).absolutePath}:${WorkspaceTempDirs.GUEST_MOUNT_PATH}",
+            "${resolvedGuestTempDir(context).absolutePath}:$guestTempTarget",
         )
         if (effectiveMountWorkspace(context)) {
             command += "-b"
@@ -258,8 +269,9 @@ class ProotShellRunner(
             val target = mount.target.trimEnd('/')
             if (target in explicitTargets) return@forEach
             if (mount.source.exists()) {
+                val guestTarget = if (mount.noDerefGuestTarget) "$target!" else target
                 command += "-b"
-                command += "${mount.source.absolutePath}:$target"
+                command += "${mount.source.absolutePath}:$guestTarget"
                 explicitTargets += target
             } else {
                 // source 缺失时静默跳过会让进程内挂载点变成 rootfs 里的空目录,

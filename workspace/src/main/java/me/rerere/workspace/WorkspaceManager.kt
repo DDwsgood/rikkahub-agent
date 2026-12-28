@@ -733,9 +733,11 @@ class WorkspaceManager(
      * toolchain (`bash`, `python3`, `node`, `git`, `rg`, `fd`, `jq`, `curl`, `ssh`, `zip`,
      * `uv`, etc.) WITHOUT mounting `<workspace>/files` (`/workspace`) or the default workspace
      * bind mounts (`/skills`, `/upload`, `/tool_outputs`, `/sdcard`, `/shared`). Callers such as
-     * `TaskScratchShell` must pass [bindMounts] that overlay task-private writable dirs
-     * (`/root`, `/home`, `/var`, `/run`, `/dev/shm`) and deny `/workspace` plus user-storage
-     * targets; this method itself performs no data-path filtering. Still registers under
+     * `TaskScratchShell` must pass [bindMounts] that overlay task-private dirs (`/etc`, `/opt`,
+     * `/usr/local`, `/root`, `/home`, `/var`, `/run`, `/dev/shm`, etc.) and deny `/workspace`
+     * plus user-storage targets; this method itself performs no data-path filtering. Restricted
+     * launches also skip [RootfsPatcher] on the shared rootfs (the caller patches its private
+     * `/etc` overlay) and mark guest `/tmp` binds no-dereference. Still registers under
      * [backgroundLifecycleLock] so rootfs reinstall or workspace deletion tears down running
      * restricted commands atomically.
      */
@@ -768,6 +770,8 @@ class WorkspaceManager(
                 shellCompatibilityMode = shellCompatibilityMode,
                 mountWorkspace = false,
                 guestTempDirOverride = guestTempDir,
+                skipRootfsPatch = true,
+                noDerefGuestTempBind = true,
             )
         )
         foregroundProcesses.computeIfAbsent(root) { ConcurrentHashMap.newKeySet() }.apply {

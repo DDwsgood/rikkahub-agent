@@ -153,4 +153,26 @@ class ProotTempMountTest {
         assertEquals("/tmp", command[command.size - 2])
         assertTrue(command.none { it.contains(context.filesDir.absolutePath) })
     }
+
+    @Test
+    fun `restricted no-deref mode suffixes guest bind targets with bang`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-nd")
+        val denyDir = tempFolder.newFolder("task-deny-nd")
+        val restricted = context.copy(
+            mountWorkspace = false,
+            guestTempDirOverride = taskTmp,
+            noDerefGuestTempBind = true,
+            bindMounts = listOf(
+                WorkspaceBindMount(
+                    source = denyDir,
+                    target = "/workspace",
+                    noDerefGuestTarget = true,
+                ),
+            ),
+        )
+        val command = runner().buildCommand(restricted, proot())
+        assertTrue(command.contains("${taskTmp.absolutePath}:/tmp!"))
+        assertTrue(command.contains("${denyDir.absolutePath}:/workspace!"))
+    }
 }

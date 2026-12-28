@@ -56,6 +56,13 @@ data class WorkspaceShellContext(
     val mountWorkspace: Boolean = true,
     /** 可选覆盖客机 `/tmp` 的宿主机目录（用于按任务隔离的受限 Shell）。 */
     val guestTempDirOverride: File? = null,
+    /**
+     * When true, the runner must NOT run [RootfsPatcher] against the shared rootfs before
+     * launch. Restricted task shells overlay a task-private `/etc` and patch that instead.
+     */
+    val skipRootfsPatch: Boolean = false,
+    /** When true, bind guest `/tmp` with `!` so a symlinked rootfs `/tmp` is not dereferenced. */
+    val noDerefGuestTempBind: Boolean = false,
 )
 
 class HostShellRunner : WorkspaceShellRunner {

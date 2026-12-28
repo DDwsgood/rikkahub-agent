@@ -239,6 +239,17 @@ class TelegramBotService : Service() {
     internal suspend fun authorizeCallbackNow(cq: TelegramCallbackQuery): TelegramBotConfig? =
         authorizeActorNow(cq.chatType, cq.chatId, cq.senderId)
 
+    /** Callback authorization plus live shutdown/revocation-generation check (before AND after). */
+    private suspend fun isCallbackStillAuthorized(cq: TelegramCallbackQuery, epoch: Long): Boolean {
+        if (!isCallbackResumeAllowed(cq.chatId, epoch)) return false
+        if (authorizeCallbackNow(cq) == null) return false
+        return isCallbackResumeAllowed(cq.chatId, epoch)
+    }
+
+    /** Synchronous resume guard passed into ChatService.handleToolApproval. */
+    private fun isCallbackResumeAllowed(chatId: Long, epoch: Long): Boolean =
+        isTelegramCallbackResumeAllowed(shuttingDown, epoch, authEpochFor(chatId))
+
     private suspend fun isActorStillAuthorizedForConversation(
         m: TelegramIncomingMessage,
         convId: Uuid,
@@ -283,9 +294,8 @@ class TelegramBotService : Service() {
      * (a snapshot read) and both call handleToolApproval; the second cancel()
      * interrupts the first's resume coroutine and the recorded scope can flip silently.
      */
-    private val approvalMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
-    private fun approvalMutexFor(toolCallId: String): Mutex =
-        approvalMutexes.getOrPut(toolCallId) { Mutex() }
+    private val approvalMutexes = BoundedMutexCache(MAX_APPROVAL_MUTEX_ENTRIES)
+    private fun approvalMutexFor(toolCallId: String): Mutex = approvalMutexes.forKey(toolCallId)
 
     /**
      * Tracks the active handleLlmTurn coroutine per chat so /stop and /new can cancel it
@@ -478,6 +488,9 @@ class TelegramBotService : Service() {
                             "beginShutdownActiveTurns($reason): stopping owned turn for chat=$chatId",
                         )
                     },
+                    hasActiveOwnedTurn = { chatId, convId ->
+                        chatService.hasActiveOwnedTelegramTurn(convId, chatId)
+                    },
                 )
             }
         }
@@ -542,48 +555,17 @@ class TelegramBotService : Service() {
 
     private fun buildEscalationPromptText(
         esc: me.rerere.rikkahub.data.bot.PendingTaskEscalation,
-    ): String = buildString {
-        appendLine("⚠️ <b>Background task needs your action</b>")
-        appendLine()
-        when (esc.kind) {
-            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL -> {
-                appendLine("Tool: <code>${TelegramHtmlRenderer.escape(esc.toolName.orEmpty())}</code>")
-                if (esc.question.isNotBlank()) appendLine(TelegramHtmlRenderer.escape(esc.question))
-                if (esc.blockingReason.isNotBlank()) {
-                    appendLine("<i>${TelegramHtmlRenderer.escape(esc.blockingReason.take(300))}</i>")
-                }
-                esc.toolArgsPreview?.takeIf { it.isNotBlank() }?.let { preview ->
-                    val redacted = redactTelegramDisplay(preview).take(600)
-                    appendLine("<pre>${TelegramHtmlRenderer.escape(redacted)}</pre>")
-                }
-            }
-            me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST -> {
-                if (esc.question.isNotBlank()) appendLine(TelegramHtmlRenderer.escape(esc.question))
-                esc.requestedPack?.let { appendLine("Pack: <code>${TelegramHtmlRenderer.escape(it.wire)}</code>") }
-                if (esc.blockingReason.isNotBlank()) {
-                    appendLine(TelegramHtmlRenderer.escape(esc.blockingReason.take(300)))
-                }
-                esc.targetScope?.let { appendLine("Scope: ${TelegramHtmlRenderer.escape(it.take(200))}") }
-            }
-            else -> {
-                if (esc.question.isNotBlank()) appendLine(TelegramHtmlRenderer.escape(esc.question))
-                if (esc.blockingReason.isNotBlank()) {
-                    appendLine("<i>${TelegramHtmlRenderer.escape(esc.blockingReason.take(300))}</i>")
-                }
-                if (!esc.canParentAnswer) {
-                    appendLine("<i>This clarification requires your direct answer.</i>")
-                }
-                if (esc.options.isEmpty()) {
-                    appendLine("<i>Free-text clarifications must be answered in the app task card.</i>")
-                }
-            }
-        }
-    }.trimEnd()
+    ): String = formatTelegramEscalationPromptText(esc)
 
     private suspend fun handleEscalationCallback(cq: TelegramCallbackQuery) {
+        if (shuttingDown) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Bot is stopping — action ignored") }
+            return
+        }
+        val escalationEpoch = authEpochFor(cq.chatId)
         // Re-read live config at entry (never trust the poll-cycle snapshot): revoked chats /
         // disabled bots / non-whitelisted group members must not resolve escalations.
-        if (authorizeCallbackNow(cq) == null) {
+        if (authorizeCallbackNow(cq) == null || !isCallbackResumeAllowed(cq.chatId, escalationEpoch)) {
             android.util.Log.w(TAG, "handleEscalationCallback: dropping non-authorized escalation callback")
             runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
             return
@@ -659,6 +641,10 @@ class TelegramBotService : Service() {
                     client.answerCallbackQuery(cq.callbackQueryId, "tool call is missing; use the app")
                     return
                 }
+                if (!isCallbackStillAuthorized(cq, escalationEpoch)) {
+                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+                    return
+                }
                 client.answerCallbackQuery(
                     cq.callbackQueryId,
                     if (approved) "✅ Approved (once)" else "❌ Denied",
@@ -669,6 +655,7 @@ class TelegramBotService : Service() {
                     approved = approved,
                     reason = if (!approved) "Denied by user via Telegram" else "",
                     toolName = pending.toolName,
+                    isResumeStillAllowed = { isCallbackResumeAllowed(cq.chatId, escalationEpoch) },
                 )
                 resultText = if (approved) "✅ Approved once" else "❌ Denied"
             }
@@ -1081,9 +1068,9 @@ class TelegramBotService : Service() {
      */
     private suspend fun cancelActiveTelegramTurnForChat(chatId: Long, convId: Uuid?) {
         turnJobs.remove(chatId)?.let { job -> runCatching { job.cancel() } }
-        this.stopOwnedTelegramTurnForChat(chatId, convId)
+        val stoppedOwned = this.stopOwnedTelegramTurnForChat(chatId, convId)
         ApprovalPromptRegistry.clearChat(chatId)
-        clearClarifyForChat(chatId)
+        clearClarifyForChat(chatId, cancelPendingTools = stoppedOwned)
         forgetForwardedEscalationsForChat(chatId)
     }
 
@@ -1550,6 +1537,7 @@ class TelegramBotService : Service() {
         // calls must go through the per-tool approval gate.
         val browserHeadlessToken = "telegram:${m.chatId}:${Uuid.random()}"
         HeadlessConversations.acquireBrowserHeadless(convId, browserHeadlessToken)
+        try {
         // Register the agent-context preamble as a SYSTEM addendum (sent once per
         // generation by GenerationHandler) instead of prepending it to the user message.
         // The previous design persisted the preamble inside `UIMessagePart.Text` so it
@@ -1575,7 +1563,6 @@ class TelegramBotService : Service() {
         )
         val parts = prebuiltParts ?: buildInboundMessageParts(m)
         if (!isActorStillAuthorizedForConversation(m, convId, epoch)) {
-            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             return
         }
         // Snapshot the conversation BEFORE sending so the streaming render can ignore the
@@ -1592,7 +1579,6 @@ class TelegramBotService : Service() {
                 coroutineActive = currentCoroutineContext()[Job]?.isActive != false,
             )
         ) {
-            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             return
         }
 
@@ -1625,7 +1611,6 @@ class TelegramBotService : Service() {
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
             ownedTurnConversationByChat.remove(m.chatId, convId)
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
-            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             return
         }
 
@@ -1653,7 +1638,6 @@ class TelegramBotService : Service() {
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
             ownedTurnConversationByChat.remove(m.chatId, convId)
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
-            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
             me.rerere.rikkahub.utils.runSuspendCatching {
                 withContext(NonCancellable) {
                     agentRunRepo.markTerminal(
@@ -1880,6 +1864,7 @@ class TelegramBotService : Service() {
                                 approved = false,
                                 reason = "Telegram configuration tools can only be approved in a private chat.",
                                 toolName = tool.toolName,
+                                isResumeStillAllowed = { isCallbackResumeAllowed(m.chatId, epoch) },
                             )
                             try {
                                 client.sendMessage(
@@ -1907,6 +1892,7 @@ class TelegramBotService : Service() {
                                 approved = false,
                                 reason = "aborted_repeated_failure: ${tool.toolName} returned an error $recentFailures times in this turn — stop retrying and report to the user.",
                                 toolName = tool.toolName,
+                                isResumeStillAllowed = { isCallbackResumeAllowed(m.chatId, epoch) },
                             )
                             try {
                                 client.sendMessage(
@@ -1954,11 +1940,19 @@ class TelegramBotService : Service() {
                 existing?.cancel()
                 removalJob
             }
-            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+            val interrupted = turnCancelled || currentCoroutineContext()[Job]?.isActive == false
             runCatching { turnHandle.job?.cancel() }
             turnHandle.job?.let { activeGenerationJobsByChat.remove(m.chatId, it) }
             ownedTurnConversationByChat.remove(m.chatId, convId)
             chatService.clearTurnAddendum(convId, expectedAddendum = turnSystemAddendum)
+            // Owner-scoped fallback: if the handler was cancelled while an approval-resume job
+            // (or pending tools) is still active, stop that owned turn without touching a phone
+            // turn sharing MAIN_BOT. Runs in NonCancellable and never recreates a dropped session.
+            if (interrupted && chatService.currentGenerationJob(convId) != null) {
+                withContext(NonCancellable) {
+                    stopOwnedTelegramTurnForChat(m.chatId, convId)
+                }
+            }
             // Phase 24 — mark the ledger row terminal. cancelled (/stop or /new) →
             // cancelled; a generation failure (thrown OR reported via SendMessageResult) →
             // failed; otherwise succeeded. Runs in the finally so the row is closed even on
@@ -2093,6 +2087,9 @@ class TelegramBotService : Service() {
             deliverArtifactMedia(m.chatId, preparedFinal.mediaAttachments)
         }
         chatRepo.touch(m.chatId, System.currentTimeMillis())
+        } finally {
+            HeadlessConversations.releaseBrowserHeadless(convId, browserHeadlessToken)
+        }
     }
 
     /**
@@ -2456,7 +2453,7 @@ class TelegramBotService : Service() {
         val existingConvId = existing?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
         // P1-07/P1-1: stop the Telegram-owned turn (including an approval-resumed generation
         // on shared MAIN_BOT) without killing an unrelated phone user's active turn.
-        this.stopOwnedTelegramTurnForChat(chatId, existingConvId)
+        val stoppedOwned = this.stopOwnedTelegramTurnForChat(chatId, existingConvId)
         if (existingConvId != null && existingConvId != MAIN_BOT_CONVERSATION_ID) {
             me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(existingConvId)
             me.rerere.rikkahub.data.ai.tools.ToolApprovalAllowList.clearChat(existingConvId)
@@ -2468,7 +2465,7 @@ class TelegramBotService : Service() {
         }
         turnJobs.remove(chatId)?.cancelAndJoin()
         cancelStaleApprovalKeyboards(chatId, reason = "/new")
-        clearClarifyForChat(chatId)
+        clearClarifyForChat(chatId, cancelPendingTools = stoppedOwned)
         isolatedScratchpadChats.add(chatId)
         chatRepo.deleteByChatId(chatId)
         val (modelName, _) = activeModelDisplay()
@@ -2484,19 +2481,28 @@ class TelegramBotService : Service() {
         val settings = loadedSettingsOrNull() ?: return
         val existing = chatRepo.getByChatId(chatId)
         val existingConvId = existing?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-        // /main only leaves an isolated scratchpad; when already on the unified thread keep
-        // the old behavior and do not cancel an active MAIN_BOT turn.
-        val stopConvId = existingConvId?.takeIf { it != MAIN_BOT_CONVERSATION_ID }
-            ?: ownedTurnConversationByChat[chatId]?.takeIf { it != MAIN_BOT_CONVERSATION_ID }
-        if (stopConvId != null) {
+        // /main leaves an isolated scratchpad and reconnects to the unified thread. When
+        // already on MAIN_BOT, still go through the owner-scoped stop so a current
+        // Telegram-owned generation (including an approval-resume job) is stopped cleanly
+        // instead of cancelling only the stale handler while leaving the resumed Job alive;
+        // a phone-owned MAIN_BOT turn is preserved by ChatService ownership checks.
+        val stopConvId = telegramReconnectStopConversationId(
+            existingConvId = existingConvId,
+            ownedConvId = ownedTurnConversationByChat[chatId],
+        )
+        val stoppedOwned = if (stopConvId != null) {
             this.stopOwnedTelegramTurnForChat(chatId, stopConvId)
+        } else {
+            false
         }
         if (existingConvId != null && existingConvId != MAIN_BOT_CONVERSATION_ID) {
             me.rerere.rikkahub.data.ai.tools.ConversationSystemAddendum.clear(existingConvId)
         }
-        turnJobs.remove(chatId)?.cancelAndJoin()
+        withContext(NonCancellable) {
+            turnJobs.remove(chatId)?.cancelAndJoin()
+        }
         cancelStaleApprovalKeyboards(chatId, reason = "/main")
-        clearClarifyForChat(chatId)
+        clearClarifyForChat(chatId, cancelPendingTools = stoppedOwned)
         isolatedScratchpadChats.remove(chatId)
 
         if (!settings.telegramUnifiedMainThread) {
@@ -2629,11 +2635,7 @@ class TelegramBotService : Service() {
         // re-prompting. Capped diagnostic — just the error class + first line of the
         // message, so the bot token / chat content can't accidentally leak out.
         if (anyChunkFailed) {
-            val cls = lastFailure?.javaClass?.simpleName.orEmpty()
-            val first = lastFailure?.message?.lineSequence()?.firstOrNull()?.take(120).orEmpty()
-            val notice = "⚠️ Reply too long for Telegram and the formatting was rejected by the API." +
-                (if (cls.isNotBlank()) " ($cls${if (first.isNotBlank()) ": $first" else ""})" else "") +
-                " Ask me to summarise, split the request, or save as a file."
+            val notice = formatTelegramChunkFailureNotice(lastFailure)
             runCatching {
                 client.sendMessage(chatId = chatId, text = notice, parseMode = null)
             }.onFailure {
@@ -2683,16 +2685,27 @@ class TelegramBotService : Service() {
     private suspend fun trySendReplyAsDocument(chatId: Long, text: String, replyTo: Long?): Boolean {
         var file: java.io.File? = null
         return try {
-            file = java.io.File.createTempFile("rikkahub_reply_", ".md", cacheDir).apply { writeText(text) }
+            val tempFile = java.io.File.createTempFile("rikkahub_reply_", ".md", cacheDir).apply { writeText(text) }
+            file = tempFile
             val preview = text.take(500).let { if (text.length > 500) "$it…" else it }
-            sendWithFloodRetry(
-                chatId,
-                "📄 Reply is long (${text.length} chars); the full text is attached as a file below.\n\n$preview",
-                null,
-                replyTo,
+            // Upload the document FIRST and only send the short preview after it succeeded.
+            // If the upload fails nothing has been shown yet, so the caller can fall back to
+            // sendChunked without duplicating an already-sent preview; if the preview send
+            // fails after a successful upload, the full reply is already delivered.
+            deliverTelegramLongReplyAsDocument(
+                sendDocument = {
+                    client.sendDocument(chatId, tempFile, caption = "Full reply (${text.length} chars)")
+                },
+                sendPreview = {
+                    val err = sendWithFloodRetry(
+                        chatId,
+                        "📄 Reply is long (${text.length} chars); the full text is attached above as a file.\n\n$preview",
+                        null,
+                        replyTo,
+                    )
+                    if (err != null) throw err
+                },
             )
-            client.sendDocument(chatId, file, caption = "Full reply (${text.length} chars)")
-            true
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -2749,21 +2762,6 @@ class TelegramBotService : Service() {
     // answers back through handleToolApproval(answer=…) — the same hook the in-app card uses.
     // Modelled on the Hermes clarify_gateway pattern; questions are asked one at a time.
 
-    private data class ClarifyQuestion(val id: String, val text: String, val options: List<String>)
-
-    private class ClarifyPending(
-        val chatId: Long,
-        val convId: Uuid,
-        val toolCallId: String,
-        val questions: List<ClarifyQuestion>,
-    ) {
-        val answers = LinkedHashMap<String, String>()
-        var currentIdx = 0
-        var awaitingText = false
-        /** message_id of the question currently on screen, so we can clear its keyboard once answered. */
-        var questionMessageId: Long? = null
-    }
-
     /** Pending clarify prompts keyed by toolCallId; resolved by a button tap or a text reply. */
     private val clarifyPending = java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>()
 
@@ -2800,13 +2798,18 @@ class TelegramBotService : Service() {
                 approved = false,
                 reason = "ask_user could not be rendered over Telegram. Ask your question in plain reply text instead.",
                 toolName = "ask_user",
+                isResumeStillAllowed = { isCallbackResumeAllowed(chatId, epoch) },
             )
             return
         }
         val entry = ClarifyPending(chatId, convId, tool.toolCallId, questions)
         if (!isActorStillAuthorizedForConversation(m, convId, epoch)) return
         clarifyPending[tool.toolCallId] = entry
-        val sent = sendClarifyQuestion(entry) { isActorStillAuthorizedForConversation(m, convId, epoch) }
+        val sent = sendClarifyQuestion(
+            entry = entry,
+            authorize = { isActorStillAuthorizedForConversation(m, convId, epoch) },
+            isResumeStillAllowed = { isCallbackResumeAllowed(chatId, epoch) },
+        )
         if (!sent) {
             clarifyPending.remove(tool.toolCallId, entry)
             cleanupFailedInteractivePrompt(
@@ -2822,6 +2825,7 @@ class TelegramBotService : Service() {
                         approved = false,
                         reason = "ask_user prompt could not be delivered to Telegram.",
                         toolName = "ask_user",
+                        isResumeStillAllowed = { isCallbackResumeAllowed(chatId, epoch) },
                     )
                 },
             )
@@ -2833,8 +2837,12 @@ class TelegramBotService : Service() {
     private suspend fun sendClarifyQuestion(
         entry: ClarifyPending,
         authorize: suspend () -> Boolean = { true },
+        isResumeStillAllowed: () -> Boolean = { true },
     ): Boolean {
-        val q = entry.questions.getOrNull(entry.currentIdx) ?: run { finalizeClarify(entry); return true }
+        val q = entry.questions.getOrNull(entry.currentIdx) ?: run {
+            finalizeClarify(entry, isResumeStillAllowed)
+            return true
+        }
         if (!authorize()) return false
         val header = if (entry.questions.size > 1)
             "❓ <b>Question ${entry.currentIdx + 1}/${entry.questions.size}</b>\n\n" else "❓ "
@@ -2850,36 +2858,38 @@ class TelegramBotService : Service() {
                 )
             }
         }
-        return when (delivery) {
-            is TelegramPromptDelivery.Delivered -> {
-                if (!authorize()) {
-                    // Revocation raced the send: delete the orphan question/keyboard message
-                    // and fail the delivery instead of leaving an actionable-looking prompt.
-                    runCatching { client.deleteMessage(entry.chatId, delivery.messageId) }
-                    entry.questionMessageId = null
-                    entry.awaitingText = false
-                    return false
-                }
-                entry.questionMessageId = delivery.messageId
+        return handleTelegramClarifyQuestionDelivery(
+            delivery = delivery,
+            authorized = authorize,
+            deleteOrphanMessage = { messageId -> client.deleteMessage(entry.chatId, messageId) },
+            onDelivered = { messageId ->
+                entry.questionMessageId = messageId
                 entry.awaitingText = q.options.isEmpty()
-                true
-            }
-            is TelegramPromptDelivery.Failed -> {
+            },
+            onFailed = { failed ->
                 entry.questionMessageId = null
                 entry.awaitingText = false
                 android.util.Log.w(
                     TAG,
                     "clarify question send failed",
-                    delivery.error?.let { client.sanitizedThrowable(it) }
+                    failed.error?.let { client.sanitizedThrowable(it) }
                         ?: IllegalStateException("missing message_id"),
                 )
-                false
-            }
-        }
+            },
+            onRevoked = {
+                entry.questionMessageId = null
+                entry.awaitingText = false
+            },
+        )
     }
 
     private suspend fun handleClarifyCallback(cq: TelegramCallbackQuery) {
-        if (authorizeCallbackNow(cq) == null) {
+        if (shuttingDown) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Bot is stopping — action ignored") }
+            return
+        }
+        val clarifyEpoch = authEpochFor(cq.chatId)
+        if (!isCallbackStillAuthorized(cq, clarifyEpoch)) {
             runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
             return
         }
@@ -2903,6 +2913,7 @@ class TelegramBotService : Service() {
         if (qIdx != entry.currentIdx) { client.answerCallbackQuery(cq.callbackQueryId, "already answered"); return }
         val q = entry.questions.getOrNull(entry.currentIdx)
             ?: run { client.answerCallbackQuery(cq.callbackQueryId, "done"); return }
+        val allowResume = { isCallbackResumeAllowed(cq.chatId, clarifyEpoch) }
         if (sel == "o") {
             entry.awaitingText = false
             val delivery = deliverTelegramPromptMessage {
@@ -2912,52 +2923,54 @@ class TelegramBotService : Service() {
                     parseMode = PARSE_MODE_HTML,
                 )
             }
-            when (delivery) {
-                is TelegramPromptDelivery.Delivered -> {
-                    if (authorizeCallbackNow(cq) == null) {
-                        runCatching { client.deleteMessage(entry.chatId, delivery.messageId) }
-                        clarifyPending.remove(entry.toolCallId, entry)
-                        TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
-                        runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
-                        return
-                    }
-                    entry.awaitingText = true
-                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Type your answer") }
-                }
-                is TelegramPromptDelivery.Failed -> {
-                    entry.awaitingText = false
+            val awaitingText = applyTelegramClarifyTextPromptResult(
+                delivery = delivery,
+                authorized = { isCallbackStillAuthorized(cq, clarifyEpoch) },
+                deleteMessage = { messageId -> client.deleteMessage(entry.chatId, messageId) },
+                setAwaitingText = { entry.awaitingText = it },
+                removePending = { clarifyPending.remove(entry.toolCallId, entry) },
+                cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId) },
+                notifyUser = {
+                    client.sendMessage(entry.chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
+                },
+                cancelPendingTool = {
+                    chatService.handleToolApproval(
+                        conversationId = entry.convId,
+                        toolCallId = entry.toolCallId,
+                        approved = false,
+                        reason = "ask_user text-answer prompt could not be delivered to Telegram.",
+                        toolName = "ask_user",
+                        isResumeStillAllowed = allowResume,
+                    )
+                },
+                onFailure = { failed ->
                     android.util.Log.w(
                         TAG,
                         "clarify text prompt send failed",
-                        delivery.error?.let { client.sanitizedThrowable(it) }
+                        failed.error?.let { client.sanitizedThrowable(it) }
                             ?: IllegalStateException("missing message_id"),
                     )
-                    clarifyPending.remove(entry.toolCallId, entry)
-                    cleanupFailedInteractivePrompt(
-                        authorized = { authorizeCallbackNow(cq) != null },
-                        cleanupToken = { TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId) },
-                        notifyUser = {
-                            client.sendMessage(entry.chatId, CLARIFY_PROMPT_DELIVERY_FAILED_TEXT, parseMode = null)
-                        },
-                        cancelPendingTool = {
-                            chatService.handleToolApproval(
-                                conversationId = entry.convId,
-                                toolCallId = entry.toolCallId,
-                                approved = false,
-                                reason = "ask_user text-answer prompt could not be delivered to Telegram.",
-                                toolName = "ask_user",
-                            )
-                        },
-                    )
-                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Could not send prompt — try again") }
-                }
+                },
+            )
+            if (awaitingText) {
+                runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Type your answer") }
+            } else if (delivery is TelegramPromptDelivery.Failed) {
+                runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Could not send prompt — try again") }
+            } else {
+                runCatching { client.answerCallbackQuery(cq.callbackQueryId) }
             }
             return
         }
         val chosen = sel.toIntOrNull()?.let { q.options.getOrNull(it) }
         if (chosen == null) { client.answerCallbackQuery(cq.callbackQueryId, "unknown option"); return }
         client.answerCallbackQuery(cq.callbackQueryId, "✓ ${chosen.take(28)}")
-        recordAndAdvance(entry, q, chosen) { authorizeCallbackNow(cq) != null }
+        recordAndAdvance(
+            entry = entry,
+            q = q,
+            answer = chosen,
+            authorize = { isCallbackStillAuthorized(cq, clarifyEpoch) },
+            isResumeStillAllowed = allowResume,
+        )
     }
 
     private fun extractApprovalCallbackRef(data: String): String? {
@@ -2982,6 +2995,15 @@ class TelegramBotService : Service() {
     }
 
     private suspend fun cleanupExpiredApprovalCallback(cq: TelegramCallbackQuery) {
+        if (shuttingDown) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Bot is stopping — approval ignored") }
+            return
+        }
+        val cleanupEpoch = authEpochFor(cq.chatId)
+        if (!isCallbackStillAuthorized(cq, cleanupEpoch)) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+            return
+        }
         val toolCallId = resolveCallbackRefForCleanup(extractApprovalCallbackRef(cq.data))
         var cancelledPending = false
         if (toolCallId != null) {
@@ -2994,6 +3016,10 @@ class TelegramBotService : Service() {
                 val pendingTool = chatService.getConversationFlow(convId).value.currentMessages
                     .flatMap { it.parts.filterIsInstance<UIMessagePart.Tool>() }
                     .firstOrNull { it.toolCallId == toolCallId && it.isPending }
+                if (!isCallbackStillAuthorized(cq, cleanupEpoch)) {
+                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+                    return
+                }
                 ApprovalPromptRegistry.clear(toolCallId)
                 TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
                 if (pendingTool != null) {
@@ -3003,10 +3029,15 @@ class TelegramBotService : Service() {
                         approved = false,
                         reason = "Telegram approval prompt expired before it was answered; ask again or send /new.",
                         toolName = pendingTool.toolName,
+                        isResumeStillAllowed = { isCallbackResumeAllowed(cq.chatId, cleanupEpoch) },
                     )
                     cancelledPending = true
                 }
             } else {
+                if (!isCallbackStillAuthorized(cq, cleanupEpoch)) {
+                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+                    return
+                }
                 ApprovalPromptRegistry.clear(toolCallId)
                 TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
             }
@@ -3024,23 +3055,47 @@ class TelegramBotService : Service() {
     }
 
     private suspend fun cleanupExpiredClarifyCallback(cq: TelegramCallbackQuery) {
+        if (shuttingDown) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Bot is stopping — action ignored") }
+            return
+        }
+        val cleanupEpoch = authEpochFor(cq.chatId)
+        if (!isCallbackStillAuthorized(cq, cleanupEpoch)) {
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+            return
+        }
         val toolCallId = resolveCallbackRefForCleanup(extractClarifyCallbackRef(cq.data))
         var cancelledPending = false
-        val entry = toolCallId?.let { clarifyPending[it] }
-        if (entry != null && entry.chatId == cq.chatId) {
-            clarifyPending.remove(entry.toolCallId, entry)
-            TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
-            entry.awaitingText = false
-            chatService.handleToolApproval(
-                conversationId = entry.convId,
-                toolCallId = entry.toolCallId,
-                approved = false,
-                reason = "Telegram clarify prompt expired before it was answered; ask again or send /new.",
-                toolName = "ask_user",
-            )
-            cancelledPending = true
-        } else if (toolCallId != null) {
-            TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
+        when (val plan = planExpiredClarifyCleanup(toolCallId, cq.chatId, clarifyPending)) {
+            is ExpiredClarifyCleanupPlan.Cancel -> {
+                if (!isCallbackStillAuthorized(cq, cleanupEpoch)) {
+                    runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+                    return
+                }
+                val entry = plan.entry
+                clarifyPending.remove(entry.toolCallId, entry)
+                TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
+                entry.awaitingText = false
+                chatService.handleToolApproval(
+                    conversationId = entry.convId,
+                    toolCallId = entry.toolCallId,
+                    approved = false,
+                    reason = "Telegram clarify prompt expired before it was answered; ask again or send /new.",
+                    toolName = "ask_user",
+                    isResumeStillAllowed = { isCallbackResumeAllowed(cq.chatId, cleanupEpoch) },
+                )
+                cancelledPending = true
+            }
+            is ExpiredClarifyCleanupPlan.MissingEntry -> {
+                // Orphan token with no pending prompt: remove only when no live entry owns it.
+                if (clarifyPending[plan.toolCallId] == null) {
+                    TelegramCallbackTokenRegistry.removeForToolCall(plan.toolCallId)
+                }
+            }
+            ExpiredClarifyCleanupPlan.CrossChat -> {
+                // Never remove another chat's still-live clarify token because of a foreign tap.
+            }
+            ExpiredClarifyCleanupPlan.UnknownToken -> Unit
         }
         runCatching {
             client.answerCallbackQuery(
@@ -3060,8 +3115,16 @@ class TelegramBotService : Service() {
         if (text.isBlank()) return false
         val entry = clarifyPending.values.firstOrNull { it.chatId == chatId && it.awaitingText } ?: return false
         val q = entry.questions.getOrNull(entry.currentIdx) ?: return false
+        val resolveEpoch = authEpochFor(chatId)
+        val allowResume = { isCallbackResumeAllowed(chatId, resolveEpoch) }
         entry.awaitingText = false
-        recordAndAdvance(entry, q, text.trim())
+        recordAndAdvance(
+            entry = entry,
+            q = q,
+            answer = text.trim(),
+            authorize = { allowResume() && isChatStillAuthorizedForConversation(chatId, entry.convId) },
+            isResumeStillAllowed = allowResume,
+        )
         return true
     }
 
@@ -3070,6 +3133,7 @@ class TelegramBotService : Service() {
         q: ClarifyQuestion,
         answer: String,
         authorize: suspend () -> Boolean = { true },
+        isResumeStillAllowed: () -> Boolean = { true },
     ) {
         if (!authorize()) return
         entry.answers[q.id] = answer
@@ -3089,7 +3153,11 @@ class TelegramBotService : Service() {
         entry.currentIdx++
         if (!authorize()) return
         if (entry.currentIdx < entry.questions.size) {
-            val sent = sendClarifyQuestion(entry, authorize)
+            val sent = sendClarifyQuestion(
+                entry = entry,
+                authorize = authorize,
+                isResumeStillAllowed = isResumeStillAllowed,
+            )
             if (!sent) {
                 clarifyPending.remove(entry.toolCallId, entry)
                 cleanupFailedInteractivePrompt(
@@ -3105,16 +3173,21 @@ class TelegramBotService : Service() {
                             approved = false,
                             reason = "ask_user follow-up question could not be delivered to Telegram.",
                             toolName = "ask_user",
+                            isResumeStillAllowed = isResumeStillAllowed,
                         )
                     },
                 )
             }
         } else {
-            finalizeClarify(entry)
+            finalizeClarify(entry, isResumeStillAllowed)
         }
     }
 
-    private fun finalizeClarify(entry: ClarifyPending) {
+    private fun finalizeClarify(
+        entry: ClarifyPending,
+        isResumeStillAllowed: () -> Boolean = { true },
+    ) {
+        if (!isResumeStillAllowed()) return
         clarifyPending.remove(entry.toolCallId)
         TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
         val answerJson = buildJsonObject {
@@ -3130,25 +3203,46 @@ class TelegramBotService : Service() {
             approved = true,
             answer = answerJson,
             toolName = "ask_user",
+            isResumeStillAllowed = isResumeStillAllowed,
         )
     }
 
     /** Drop any pending clarify prompts for a chat — the user moved on or cancelled the turn. */
-    internal fun clearClarifyForChat(chatId: Long) {
-        val toRemove = clarifyPending.values.filter { it.chatId == chatId }
-        toRemove.forEach { entry ->
-            clarifyPending.remove(entry.toolCallId, entry)
-            TelegramCallbackTokenRegistry.removeForToolCall(entry.toolCallId)
-            entry.awaitingText = false
-            // Best-effort remove the orphan question keyboard; never block cancellation.
-            entry.questionMessageId?.let { msgId ->
-                scope.launch {
-                    runCatching {
-                        client.editMessageText(entry.chatId, msgId, "❌ Question cancelled", parseMode = null)
+    internal fun clearClarifyForChat(chatId: Long, cancelPendingTools: Boolean = true) {
+        clearTelegramClarifyForChat(
+            chatId = chatId,
+            pending = clarifyPending,
+            cleanupToken = { toolCallId -> TelegramCallbackTokenRegistry.removeForToolCall(toolCallId) },
+            cancelPendingTool = { entry ->
+                // Cancelling the abandoned ask_user tool releases a turn otherwise parked
+                // forever waiting for an answer whose keyboard/token was just removed.
+                // Idempotent: /new and /stop already stopped the turn, so the tool is no
+                // longer pending and no resume job is created. During shutdown the guard
+                // prevents starting a new resume job; the shutdown stop pass cancels the
+                // pending tool instead. Callers that did NOT own/stop the shared turn pass
+                // cancelPendingTools=false so a phone-owned turn is never resumed.
+                if (cancelPendingTools && !shuttingDown && chatService.isToolPending(entry.convId, entry.toolCallId)) {
+                    chatService.handleToolApproval(
+                        conversationId = entry.convId,
+                        toolCallId = entry.toolCallId,
+                        approved = false,
+                        reason = "clarify abandoned",
+                        toolName = "ask_user",
+                        isResumeStillAllowed = { !shuttingDown },
+                    )
+                }
+            },
+            editQuestionCancelled = { entry ->
+                // Best-effort remove the orphan question keyboard; never block cancellation.
+                entry.questionMessageId?.let { msgId ->
+                    scope.launch {
+                        runCatching {
+                            client.editMessageText(entry.chatId, msgId, "❌ Question cancelled", parseMode = null)
+                        }
                     }
                 }
-            }
-        }
+            },
+        )
     }
 
     private suspend fun sendApprovalPrompt(
@@ -3296,6 +3390,7 @@ class TelegramBotService : Service() {
                             approved = false,
                             reason = "Approval prompt could not be delivered to Telegram.",
                             toolName = tool.toolName,
+                            isResumeStillAllowed = { isCallbackResumeAllowed(chatId, epoch) },
                         )
                     },
                 )
@@ -3475,9 +3570,17 @@ class TelegramBotService : Service() {
     ) {
         val cbStartMs = System.currentTimeMillis()
         android.util.Log.i(TAG, "cb:${cq.callbackQueryId} START chatType=${cq.chatType}")
+        if (shuttingDown) {
+            android.util.Log.w(TAG, "handleCallbackQuery: dropping callback during shutdown")
+            runCatching { client.answerCallbackQuery(cq.callbackQueryId, "Bot is stopping — action ignored") }
+            return
+        }
         // P1-07/P1-08: re-read live config and authorize the actual sender (not just the
-        // chat id) for every callback, including callbacks in groups/supergroups.
-        if (authorizeCallbackNow(cq) == null) {
+        // chat id) for every callback, including callbacks in groups/supergroups. Also latch
+        // the authorization generation so shutdown/revocation racing later side effects is
+        // detected before any approval/clarify resume is started.
+        val callbackEpoch = authEpochFor(cq.chatId)
+        if (!isCallbackStillAuthorized(cq, callbackEpoch)) {
             android.util.Log.w(TAG, "handleCallbackQuery: dropping non-authorized callback (chatType=${cq.chatType})")
             // ALWAYS ack, even when dropping. Spec requires answerCallbackQuery within
             // ~15 s or Telegram resends the tap multiple times — without this ack the
@@ -3548,7 +3651,18 @@ class TelegramBotService : Service() {
         // resume — the recorded scope would flip silently. The mutex serves as an atomic
         // guard around (read-state, decide, mutate) so only one tap actually applies.
         val approvalMutex = approvalMutexFor(toolCallId)
+        try {
         approvalMutex.withLock {
+            // Waiting on the per-tool mutex may have outlived authorization/shutdown.
+            if (!isCallbackStillAuthorized(cq, callbackEpoch)) {
+                runCatching {
+                    client.answerCallbackQuery(
+                        cq.callbackQueryId,
+                        if (shuttingDown) "Bot is stopping — action ignored" else "not authorized",
+                    )
+                }
+                return@withLock
+            }
             // Look up the tool to recover its name (callback_data only carries the call id).
             val tool = chatService.getConversationFlow(convId).value
                 .currentMessages.flatMap { it.parts.filterIsInstance<UIMessagePart.Tool>() }
@@ -3593,10 +3707,15 @@ class TelegramBotService : Service() {
                     return@withLock
                 }
             }
-            // Re-check immediately before mutating approval state: revocation may have landed
-            // while waiting on the per-toolCallId mutex.
-            if (authorizeCallbackNow(cq) == null) {
-                runCatching { client.answerCallbackQuery(cq.callbackQueryId, "not authorized") }
+            // Re-check immediately before mutating approval state: revocation/shutdown may
+            // have landed while waiting on the per-toolCallId mutex.
+            if (!isCallbackStillAuthorized(cq, callbackEpoch)) {
+                runCatching {
+                    client.answerCallbackQuery(
+                        cq.callbackQueryId,
+                        if (shuttingDown) "Bot is stopping — action ignored" else "not authorized",
+                    )
+                }
                 return@withLock
             }
             val currentMapping = me.rerere.rikkahub.utils.runSuspendCatching { chatRepo.getByChatId(cq.chatId) }
@@ -3621,6 +3740,11 @@ class TelegramBotService : Service() {
             client.answerCallbackQuery(cq.callbackQueryId, label)
             android.util.Log.i(TAG, "cb:${cq.callbackQueryId} ACKED in ${System.currentTimeMillis() - ackStart} ms (total ${System.currentTimeMillis() - cbStartMs} ms since START)")
 
+            // answerCallbackQuery is a suspend network call: re-check once more right before
+            // creating the resume job so shutdown/revocation during the ack cannot resume.
+            if (!isCallbackStillAuthorized(cq, callbackEpoch)) {
+                return@withLock
+            }
             chatService.handleToolApproval(
                 conversationId = convId,
                 toolCallId = toolCallId,
@@ -3628,7 +3752,11 @@ class TelegramBotService : Service() {
                 reason = if (!approved) "Denied by user via Telegram" else "",
                 scope = scope,
                 toolName = toolName,
+                isResumeStillAllowed = { isCallbackResumeAllowed(cq.chatId, callbackEpoch) },
             )
+            // If authorization was invalidated while the approval was being submitted, skip
+            // the success edit/token cleanup: the shutdown/revocation cleanup owns the turn.
+            if (!isCallbackResumeAllowed(cq.chatId, callbackEpoch)) return@withLock
             // Fire the edit on a separate coroutine so handleCallbackQuery returns
             // immediately. Without this, the second tap arriving on a different card was
             // hitting Telegram's per-chat rate limit because edit-A was still in flight
@@ -3655,9 +3783,13 @@ class TelegramBotService : Service() {
             }
             ApprovalPromptRegistry.clear(toolCallId)
             TelegramCallbackTokenRegistry.removeForToolCall(toolCallId)
-            // Drop the per-toolCallId mutex once we've acted on it. Successive taps would
-            // hit the isPending early-out anyway, but no need to keep the entry around.
-            approvalMutexes.remove(toolCallId)
+        }
+        } finally {
+            // Drop the per-toolCallId mutex on EVERY exit path (including early returns), once
+            // it is no longer held by us or a concurrent waiter.
+            if (!approvalMutex.isLocked) {
+                approvalMutexes.remove(toolCallId, approvalMutex)
+            }
         }
         android.util.Log.i(TAG, "cb:${cq.callbackQueryId} END after ${System.currentTimeMillis() - cbStartMs} ms")
     }
@@ -3970,6 +4102,118 @@ class TelegramBotService : Service() {
     }
 }
 
+internal const val MAX_APPROVAL_MUTEX_ENTRIES: Int = 128
+
+/** Bounded per-key mutex cache so old approval cards cannot grow the map without bound. */
+internal class BoundedMutexCache(private val maxEntries: Int = MAX_APPROVAL_MUTEX_ENTRIES) {
+    private val mutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val insertionOrder = java.util.ArrayDeque<String>()
+
+    @Synchronized
+    fun forKey(key: String): Mutex {
+        mutexes[key]?.let { return it }
+        while (mutexes.size >= maxEntries) {
+            val oldest = insertionOrder.pollFirst() ?: break
+            mutexes.remove(oldest)
+        }
+        val mutex = Mutex()
+        mutexes[key] = mutex
+        insertionOrder.addLast(key)
+        return mutex
+    }
+
+    @Synchronized
+    fun remove(key: String, mutex: Mutex) {
+        if (mutexes.remove(key, mutex)) {
+            insertionOrder.remove(key)
+        }
+    }
+
+    @Synchronized
+    fun size(): Int = mutexes.size
+}
+
+internal data class ClarifyQuestion(val id: String, val text: String, val options: List<String>)
+
+internal class ClarifyPending(
+    val chatId: Long,
+    val convId: Uuid,
+    val toolCallId: String,
+    val questions: List<ClarifyQuestion>,
+) {
+    val answers = LinkedHashMap<String, String>()
+    var currentIdx = 0
+    var awaitingText = false
+    /** message_id of the question currently on screen, so we can clear its keyboard once answered. */
+    var questionMessageId: Long? = null
+}
+
+/** Removes every clarify entry for [chatId] and runs [onEntryAbandoned] for each removed entry. */
+internal fun abandonClarifyForChat(
+    chatId: Long,
+    pending: java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>,
+    onEntryAbandoned: (ClarifyPending) -> Unit,
+): Int {
+    val toRemove = pending.values.filter { it.chatId == chatId }
+    var removed = 0
+    for (entry in toRemove) {
+        if (!pending.remove(entry.toolCallId, entry)) continue
+        entry.awaitingText = false
+        removed++
+        onEntryAbandoned(entry)
+    }
+    return removed
+}
+
+/** Full abandon flow for one chat: token cleanup + pending-tool cancel + keyboard edit hook. */
+internal fun clearTelegramClarifyForChat(
+    chatId: Long,
+    pending: java.util.concurrent.ConcurrentHashMap<String, ClarifyPending>,
+    cleanupToken: (String) -> Unit,
+    cancelPendingTool: (ClarifyPending) -> Unit,
+    editQuestionCancelled: (ClarifyPending) -> Unit,
+): Int = abandonClarifyForChat(chatId, pending) { entry ->
+    cleanupToken(entry.toolCallId)
+    cancelPendingTool(entry)
+    editQuestionCancelled(entry)
+}
+
+internal sealed interface ExpiredClarifyCleanupPlan {
+    data object UnknownToken : ExpiredClarifyCleanupPlan
+    data class MissingEntry(val toolCallId: String) : ExpiredClarifyCleanupPlan
+    data object CrossChat : ExpiredClarifyCleanupPlan
+    data class Cancel(val entry: ClarifyPending) : ExpiredClarifyCleanupPlan
+}
+
+internal fun planExpiredClarifyCleanup(
+    toolCallId: String?,
+    callbackChatId: Long,
+    clarifyPending: Map<String, ClarifyPending>,
+): ExpiredClarifyCleanupPlan {
+    if (toolCallId == null) return ExpiredClarifyCleanupPlan.UnknownToken
+    val entry = clarifyPending[toolCallId]
+        ?: return ExpiredClarifyCleanupPlan.MissingEntry(toolCallId)
+    if (entry.chatId != callbackChatId) return ExpiredClarifyCleanupPlan.CrossChat
+    return ExpiredClarifyCleanupPlan.Cancel(entry)
+}
+
+/** Pure callback resume guard: false once the service is shutting down or the auth epoch moved. */
+internal fun isTelegramCallbackResumeAllowed(
+    shuttingDown: Boolean,
+    entryEpoch: Long,
+    currentEpoch: Long,
+): Boolean = !shuttingDown && entryEpoch == currentEpoch
+
+/**
+ * `/main` stops whichever conversation this chat is leaving before reconnecting (including an
+ * active MAIN_BOT Telegram turn); only null when there is nothing tracked/mapped. The ChatService
+ * ownership check still protects an unrelated phone turn sharing MAIN_BOT.
+ */
+internal fun telegramReconnectStopConversationId(
+    existingConvId: Uuid?,
+    ownedConvId: Uuid?,
+): Uuid? = existingConvId ?: ownedConvId
+
 /** Captured Telegram-owned turns that must be stopped outside the service scope. */
 internal data class TelegramTurnShutdownEntry(
     val chatId: Long,
@@ -4015,6 +4259,7 @@ internal suspend fun stopTelegramTurnShutdownEntries(
     resolveConversationId: suspend (Long) -> Uuid? = { null },
     stopOwnedTurn: suspend (chatId: Long, conversationId: Uuid, ownedJob: Job?) -> Boolean,
     onChatShutdown: (Long) -> Unit = {},
+    hasActiveOwnedTurn: suspend (chatId: Long, conversationId: Uuid) -> Boolean = { _, _ -> false },
 ): Int {
     var stopped = 0
     for (entry in entries) {
@@ -4026,13 +4271,28 @@ internal suspend fun stopTelegramTurnShutdownEntries(
         }
         val convId = resolvedConvId ?: continue
         withContext(NonCancellable) {
-            try {
-                if (stopOwnedTurn(entry.chatId, convId, entry.ownedJob)) {
-                    stopped++
+            var chatStopped = false
+            var attempts = 0
+            // Re-check after each stop: an approval-resume job may have registered via
+            // session.setJob after the first stop's cancelJobs snapshot. Ownership is checked
+            // again by hasActiveOwnedTurn so a phone/other-chat turn is never matched.
+            while (attempts < 3) {
+                attempts++
+                try {
+                    if (stopOwnedTurn(entry.chatId, convId, entry.ownedJob)) {
+                        chatStopped = true
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort: one failed chat stop must not skip the remaining chats.
                 }
-            } catch (_: Throwable) {
-                // Best-effort: one failed chat stop must not skip the remaining chats.
+                val stillActive = try {
+                    hasActiveOwnedTurn(entry.chatId, convId)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!stillActive) break
             }
+            if (chatStopped) stopped++
         }
     }
     return stopped
@@ -4222,10 +4482,112 @@ internal fun telegramGenerationFailureMessage(result: SendMessageResult): String
 
 /** Formats the Telegram empty-reply fallback line for a generation failure (capped to 600 chars). */
 internal fun formatTelegramGenerationFailureMessage(rawMessage: String?): String {
-    val msg = rawMessage?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown error"
+    val trimmed = rawMessage?.trim().orEmpty()
+    val msg = if (trimmed.isEmpty()) {
+        "unknown error"
+    } else {
+        redactTelegramDisplay(trimmed).trim().ifEmpty { "unknown error" }
+    }
     val capped = if (msg.length <= 600) msg else msg.take(600) + "…"
     return "⚠️ Generation failed: $capped"
 }
+
+/** Formats the bounded failure notice shown when sendChunked's HTML/plain fallbacks fail. */
+internal fun formatTelegramChunkFailureNotice(failure: Throwable?): String {
+    val cls = failure?.javaClass?.simpleName.orEmpty()
+    val first = failure?.message
+        ?.lineSequence()
+        ?.firstOrNull()
+        ?.let(::redactTelegramDisplay)
+        ?.take(120)
+        .orEmpty()
+    return "⚠️ Reply too long for Telegram and the formatting was rejected by the API." +
+        (if (cls.isNotBlank()) " ($cls${if (first.isNotBlank()) ": $first" else ""})" else "") +
+        " Ask me to summarise, split the request, or save as a file."
+}
+
+/** Redacts secrets first, then elides/truncates Telegram display text. */
+internal fun redactAndTruncateTelegramText(raw: String, maxChars: Int): String {
+    if (maxChars <= 0) return ""
+    return redactTelegramDisplay(raw).take(maxChars)
+}
+
+/**
+ * Delivers a long reply as a document then a short preview. Uploading first means a failed
+ * document upload leaves nothing visible to duplicate when the caller falls back to chunked
+ * sends; a failed preview after a successful document never triggers a duplicate fallback.
+ */
+internal suspend fun deliverTelegramLongReplyAsDocument(
+    sendDocument: suspend () -> Unit,
+    sendPreview: suspend () -> Unit,
+): Boolean {
+    try {
+        sendDocument()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        return false
+    }
+    try {
+        sendPreview()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // Full reply already delivered as a document; do not duplicate it through fallback.
+    }
+    return true
+}
+
+/** Testable formatting of background-escalation prompts with redaction before truncation. */
+internal fun formatTelegramEscalationPromptText(
+    esc: me.rerere.rikkahub.data.bot.PendingTaskEscalation,
+): String = buildString {
+    appendLine("⚠️ <b>Background task needs your action</b>")
+    appendLine()
+    when (esc.kind) {
+        me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_TOOL_APPROVAL -> {
+            appendLine("Tool: <code>${TelegramHtmlRenderer.escape(redactTelegramDisplay(esc.toolName.orEmpty()))}</code>")
+            if (esc.question.isNotBlank()) {
+                appendLine(TelegramHtmlRenderer.escape(redactTelegramDisplay(esc.question)))
+            }
+            if (esc.blockingReason.isNotBlank()) {
+                appendLine("<i>${TelegramHtmlRenderer.escape(redactAndTruncateTelegramText(esc.blockingReason, 300))}</i>")
+            }
+            esc.toolArgsPreview?.takeIf { it.isNotBlank() }?.let { preview ->
+                val redacted = redactAndTruncateTelegramText(preview, 600)
+                appendLine("<pre>${TelegramHtmlRenderer.escape(redacted)}</pre>")
+            }
+        }
+        me.rerere.rikkahub.data.bot.TaskEscalationCoordinator.KIND_CAPABILITY_REQUEST -> {
+            if (esc.question.isNotBlank()) {
+                appendLine(TelegramHtmlRenderer.escape(redactTelegramDisplay(esc.question)))
+            }
+            esc.requestedPack?.let {
+                appendLine("Pack: <code>${TelegramHtmlRenderer.escape(redactTelegramDisplay(it.wire))}</code>")
+            }
+            if (esc.blockingReason.isNotBlank()) {
+                appendLine(TelegramHtmlRenderer.escape(redactAndTruncateTelegramText(esc.blockingReason, 300)))
+            }
+            esc.targetScope?.let {
+                appendLine("Scope: ${TelegramHtmlRenderer.escape(redactAndTruncateTelegramText(it, 200))}")
+            }
+        }
+        else -> {
+            if (esc.question.isNotBlank()) {
+                appendLine(TelegramHtmlRenderer.escape(redactTelegramDisplay(esc.question)))
+            }
+            if (esc.blockingReason.isNotBlank()) {
+                appendLine("<i>${TelegramHtmlRenderer.escape(redactAndTruncateTelegramText(esc.blockingReason, 300))}</i>")
+            }
+            if (!esc.canParentAnswer) {
+                appendLine("<i>This clarification requires your direct answer.</i>")
+            }
+            if (esc.options.isEmpty()) {
+                appendLine("<i>Free-text clarifications must be answered in the app task card.</i>")
+            }
+        }
+    }
+}.trimEnd()
 
 /** Ledger terminal status for a Telegram turn: cancellation wins, then generation failure. */
 internal fun resolveTelegramLedgerStatus(

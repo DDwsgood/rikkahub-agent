@@ -163,7 +163,7 @@ internal suspend fun TelegramBotService.handleResetCommand(chatId: Long) {
     // stopped too, while an unrelated phone turn on the same conversation stays untouched.
     val existing = chatRepo.getByChatId(chatId)
     val existingConvId = existing?.conversationId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-    this.stopOwnedTelegramTurnForChat(chatId, existingConvId)
+    val stoppedOwned = this.stopOwnedTelegramTurnForChat(chatId, existingConvId)
     if (existingConvId != null && existingConvId != me.rerere.rikkahub.data.bot.MAIN_BOT_CONVERSATION_ID) {
         // /new also drops the old conversation's "Allow for this chat" grants so
         // a fresh conversation starts with a clean approval slate. "Always Allow"
@@ -193,7 +193,7 @@ internal suspend fun TelegramBotService.handleResetCommand(chatId: Long) {
     cancelStaleApprovalKeyboards(chatId, reason = "/new")
     // Drop any unanswered ask_user clarify so the user's next message starts fresh instead
     // of being swallowed as the answer to a question from the discarded conversation.
-    clearClarifyForChat(chatId)
+    clearClarifyForChat(chatId, cancelPendingTools = stoppedOwned)
     chatRepo.deleteByChatId(chatId)
     val (modelName, _) = activeModelDisplay()
     val msg = """
@@ -211,6 +211,20 @@ internal fun Settings.telegramActiveAssistant(): Assistant =
         getCurrentAssistant()
     }
 
+internal fun shouldCascadeTelegramStopToSharedChildren(stoppedOwned: Boolean): Boolean = stoppedOwned
+
+internal fun buildTelegramStopCommandReply(
+    stoppedOwned: Boolean,
+    cancelledBackgroundTasks: Int,
+): String = when {
+    !stoppedOwned ->
+        "🛑 Nothing to stop for this chat — the active Main Bot turn belongs to another client."
+    cancelledBackgroundTasks > 0 ->
+        "🛑 Generation cancelled (also stopped $cancelledBackgroundTasks background task${if (cancelledBackgroundTasks == 1) "" else "s"}). Send a new message when you're ready."
+    else ->
+        "🛑 Generation cancelled. Send a new message when you're ready."
+}
+
 internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
     val mapping = chatRepo.getByChatId(chatId)
     if (mapping == null) {
@@ -224,35 +238,46 @@ internal suspend fun TelegramBotService.handleStopCommand(chatId: Long) {
     val convId = ownedTurnConversationByChat.remove(chatId) ?: mappedConvId
     val ownedJob = activeGenerationJobsByChat.remove(chatId)
     ownedJob?.cancel()
-    withContext(NonCancellable) {
+    val stoppedOwned = withContext(NonCancellable) {
         me.rerere.rikkahub.utils.runSuspendCatching {
             chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
-        }
+        }.getOrDefault(false)
     }
     // ALSO cancel the handleLlmTurn coroutine if it's parked waiting for a new
     // generation that won't come (typical when /stop is sent during the gap between
     // approval iterations). Without this, the per-chat mutex stays held forever.
-    turnJobs.remove(chatId)?.cancelAndJoin()
-    cancelStaleApprovalKeyboards(chatId, reason = "/stop")
-    // Drop any unanswered ask_user clarify so the user's next message starts a new turn
-    // instead of being consumed as the answer to the stopped turn's question.
-    clearClarifyForChat(chatId)
+    withContext(NonCancellable) {
+        turnJobs.remove(chatId)?.cancelAndJoin()
+        cancelStaleApprovalKeyboards(chatId, reason = "/stop")
+        // Drop any unanswered ask_user clarify so the user's next message starts a new turn
+        // instead of being consumed as the answer to the stopped turn's question. Only cancel
+        // the pending ask_user tool when this chat actually owned the stopped turn.
+        clearClarifyForChat(chatId, cancelPendingTools = stoppedOwned)
+    }
+    if (!stoppedOwned) {
+        // Shared MAIN_BOT currently belongs to the phone or another Telegram chat. Never
+        // cascade-cancel its sub-agents/background tasks or claim a stop we did not perform.
+        try {
+            client.sendMessage(chatId, buildTelegramStopCommandReply(stoppedOwned = false, cancelledBackgroundTasks = 0))
+        } catch (_: Throwable) {}
+        return
+    }
     // Phase 11: cascading /stop. Cancel every active sub-agent dispatched from this
     // parent conversation. Spec hard constraint 8: "every model stops" — single tick.
-    val cancelledSubAgents = runCatching {
-        org.koin.java.KoinJavaComponent.getKoin()
-            .get<me.rerere.rikkahub.subagent.SubAgentRegistry>()
-            .cancelAllForParent(convId.toString())
-    }.getOrDefault(0)
-    val cancelledTasks = me.rerere.rikkahub.utils.runSuspendCatching {
-        taskSessionEngine.cancelTasksForParent(convId)
-    }.getOrDefault(0)
+    val cancelledSubAgents = if (shouldCascadeTelegramStopToSharedChildren(stoppedOwned)) {
+        runCatching {
+            org.koin.java.KoinJavaComponent.getKoin()
+                .get<me.rerere.rikkahub.subagent.SubAgentRegistry>()
+                .cancelAllForParent(convId.toString())
+        }.getOrDefault(0)
+    } else 0
+    val cancelledTasks = if (shouldCascadeTelegramStopToSharedChildren(stoppedOwned)) {
+        me.rerere.rikkahub.utils.runSuspendCatching {
+            taskSessionEngine.cancelTasksForParent(convId)
+        }.getOrDefault(0)
+    } else 0
     val cancelledTotal = cancelledSubAgents + cancelledTasks
-    val msg = if (cancelledTotal > 0) {
-        "🛑 Generation cancelled (also stopped $cancelledTotal background task${if (cancelledTotal == 1) "" else "s"}). Send a new message when you're ready."
-    } else {
-        "🛑 Generation cancelled. Send a new message when you're ready."
-    }
+    val msg = buildTelegramStopCommandReply(stoppedOwned = true, cancelledBackgroundTasks = cancelledTotal)
     try { client.sendMessage(chatId, msg) } catch (_: Throwable) {}
 }
 
@@ -553,17 +578,21 @@ internal suspend fun TelegramBotService.autoCancelStuckTurn(chatId: Long) {
     val convId = ownedTurnConversationByChat.remove(chatId) ?: mappedConvId
     val ownedJob = activeGenerationJobsByChat.remove(chatId)
     ownedJob?.cancel()
-    withContext(NonCancellable) {
+    val stoppedOwned = withContext(NonCancellable) {
         me.rerere.rikkahub.utils.runSuspendCatching {
             chatService.stopGenerationForOwnedTurn(convId, ownedJob, requestingTelegramChatId = chatId)
-        }
+        }.getOrDefault(false)
     }
-    turnJobs.remove(chatId)?.let { runCatching { it.cancelAndJoin() } }
-    cancelStaleApprovalKeyboards(chatId, reason = "auto-cancelled by new message")
-    runCatching {
-        org.koin.java.KoinJavaComponent.getKoin()
-            .get<me.rerere.rikkahub.subagent.SubAgentRegistry>()
-            .cancelAllForParent(convId.toString())
+    withContext(NonCancellable) {
+        turnJobs.remove(chatId)?.let { runCatching { it.cancelAndJoin() } }
+        cancelStaleApprovalKeyboards(chatId, reason = "auto-cancelled by new message")
+    }
+    if (shouldCascadeTelegramStopToSharedChildren(stoppedOwned)) {
+        runCatching {
+            org.koin.java.KoinJavaComponent.getKoin()
+                .get<me.rerere.rikkahub.subagent.SubAgentRegistry>()
+                .cancelAllForParent(convId.toString())
+        }
     }
 }
 

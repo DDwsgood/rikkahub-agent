@@ -82,6 +82,91 @@ internal suspend fun cleanupFailedInteractivePrompt(
     return true
 }
 
+/**
+ * Applies the result of sending a clarify question: on Delivered, re-check authorization and
+ * delete the orphan message (returning false) if the actor was revoked/shut down while the
+ * send was in flight; otherwise record the message id and return true. Failed delivery clears
+ * awaiting state and returns false.
+ */
+internal suspend fun handleTelegramClarifyQuestionDelivery(
+    delivery: TelegramPromptDelivery,
+    authorized: suspend () -> Boolean,
+    deleteOrphanMessage: suspend (Long) -> Unit,
+    onDelivered: (Long) -> Unit,
+    onFailed: (TelegramPromptDelivery.Failed) -> Unit,
+    onRevoked: () -> Unit = {},
+): Boolean = when (delivery) {
+    is TelegramPromptDelivery.Delivered -> {
+        if (!authorized()) {
+            try {
+                deleteOrphanMessage(delivery.messageId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Best-effort orphan cleanup.
+            }
+            onRevoked()
+            false
+        } else {
+            onDelivered(delivery.messageId)
+            true
+        }
+    }
+    is TelegramPromptDelivery.Failed -> {
+        onFailed(delivery)
+        false
+    }
+}
+
+/**
+ * Applies the result of the clarify "type your own answer" prompt. On Delivered + revoked,
+ * deletes the orphan prompt and drops the pending entry/token without enabling text capture;
+ * on Delivered + authorized flips awaitingText=true; on Failed rolls awaitingText back to
+ * false, removes pending/token, and cancels the pending ask_user tool (when still authorized).
+ */
+internal suspend fun applyTelegramClarifyTextPromptResult(
+    delivery: TelegramPromptDelivery,
+    authorized: suspend () -> Boolean,
+    deleteMessage: suspend (Long) -> Unit,
+    setAwaitingText: (Boolean) -> Unit,
+    removePending: () -> Unit,
+    cleanupToken: () -> Unit,
+    notifyUser: suspend () -> Unit,
+    cancelPendingTool: suspend () -> Unit,
+    onFailure: (TelegramPromptDelivery.Failed) -> Unit = {},
+): Boolean = when (delivery) {
+    is TelegramPromptDelivery.Delivered -> {
+        if (!authorized()) {
+            try {
+                deleteMessage(delivery.messageId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Best-effort orphan cleanup.
+            }
+            setAwaitingText(false)
+            removePending()
+            cleanupToken()
+            false
+        } else {
+            setAwaitingText(true)
+            true
+        }
+    }
+    is TelegramPromptDelivery.Failed -> {
+        setAwaitingText(false)
+        onFailure(delivery)
+        removePending()
+        cleanupFailedInteractivePrompt(
+            authorized = authorized,
+            cleanupToken = cleanupToken,
+            notifyUser = notifyUser,
+            cancelPendingTool = cancelPendingTool,
+        )
+        false
+    }
+}
+
 internal enum class TelegramFinalDeliveryOutcome {
     EDITED,
     NOT_MODIFIED,

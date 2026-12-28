@@ -146,7 +146,7 @@ class TelegramInteractivePromptTest {
             onRevoked = { revoked = true },
         )
         assertFalse(accepted)
-        assertEquals(55L, deleted)
+        assertTrue("orphan message must be deleted", deleted == 55L)
         assertTrue(revoked)
         assertFalse(delivered)
         assertFalse(failed)
@@ -164,7 +164,7 @@ class TelegramInteractivePromptTest {
             onFailed = {},
         )
         assertTrue(accepted)
-        assertEquals(66L, deliveredId)
+        assertTrue("message id must be recorded", deliveredId == 66L)
         assertNull(deleted)
     }
 
@@ -186,7 +186,7 @@ class TelegramInteractivePromptTest {
             cancelPendingTool = { cancelled = true },
         )
         assertFalse(awaitingResult)
-        assertEquals(false, awaiting)
+        assertTrue("awaitingText must be false", awaiting == false)
         assertTrue(removed)
         assertTrue(tokenCleaned)
         assertTrue(notified)
@@ -211,8 +211,8 @@ class TelegramInteractivePromptTest {
             cancelPendingTool = { cancelled = true },
         )
         assertFalse(awaitingResult)
-        assertEquals(77L, deleted)
-        assertEquals(false, awaiting)
+        assertTrue("orphan prompt must be deleted", deleted == 77L)
+        assertTrue("awaitingText must be false", awaiting == false)
         assertTrue(removed)
         assertTrue(tokenCleaned)
         assertFalse("revoked text prompt must not cancel/resume pending tool", cancelled)
@@ -233,7 +233,7 @@ class TelegramInteractivePromptTest {
             cancelPendingTool = {},
         )
         assertTrue(awaitingResult)
-        assertEquals(true, awaiting)
+        assertTrue("awaitingText must be true", awaiting == true)
         assertFalse(removed)
     }
 

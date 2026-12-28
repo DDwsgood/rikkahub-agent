@@ -198,8 +198,9 @@ class ProotShellRunner(
         val sourceStr = sourceNormalized.toString()
         val isSafeDevice = !mount.sourceMustBeDirectory && sourceStr in SAFE_RESTRICTED_DEVICE_SOURCES
         val allowedRootPath = allowedSourceRoot.toPath().toAbsolutePath().normalize()
-        val anchorRoot: File
-        val relPath: String
+        val deviceRootPath = File("/dev").toPath().toAbsolutePath().normalize()
+        val validationRoot: File
+        val validationRelPath: String
         val explicitAnchor = mount.trustedAnchorRoot
         if (explicitAnchor != null) {
             val anchorPath = explicitAnchor.toPath().toAbsolutePath().normalize()
@@ -210,24 +211,74 @@ class ProotShellRunner(
                     "Restricted shell refused: invalid bind source anchor for $target",
                 )
             }
+            if (relSegments.isEmpty()) {
+                throw WorkspaceShellSecurityException(
+                    "Restricted shell refused: bind source anchor must name a non-empty relative path for $target",
+                )
+            }
             val resolved = relSegments.fold(anchorPath) { acc, seg -> acc.resolve(seg) }
             if (resolved != sourceNormalized) {
                 throw WorkspaceShellSecurityException(
                     "Restricted shell refused: bind source does not match trusted anchor for $target",
                 )
             }
-            if (!isSafeDevice) {
-                if (!anchorPath.startsWith(allowedRootPath) || sourceNormalized == allowedRootPath) {
+            if (isSafeDevice) {
+                // Production device binds use the fixed host /dev anchor and a single device name.
+                if (anchorPath != deviceRootPath) {
+                    throw WorkspaceShellSecurityException(
+                        "Restricted shell refused: device bind source anchor must be /dev for $target",
+                    )
+                }
+                validationRoot = deviceRootPath.toFile()
+                validationRelPath = relSegments.joinToString("/")
+            } else {
+                if (!anchorPath.startsWith(allowedRootPath) ||
+                    !sourceNormalized.startsWith(allowedRootPath) ||
+                    sourceNormalized == allowedRootPath ||
+                    sourceNormalized == anchorPath
+                ) {
                     throw WorkspaceShellSecurityException(
                         "Restricted shell refused: bind source is outside the task-private root for $target",
                     )
                 }
+                val anchorRelativeSegments = if (anchorPath == allowedRootPath) {
+                    emptyList()
+                } else {
+                    val relative = allowedRootPath.relativize(anchorPath)
+                    val segments = (0 until relative.nameCount).map { relative.getName(it).toString() }
+                    if (segments.isEmpty() || segments.any { it.isEmpty() || it == "." || it == ".." }) {
+                        throw WorkspaceShellSecurityException(
+                            "Restricted shell refused: invalid bind source anchor for $target",
+                        )
+                    }
+                    segments
+                }
+                if (anchorRelativeSegments.isNotEmpty()) {
+                    // Validate the explicit anchor itself strictly relative to the task-private
+                    // root with FD-relative NOFOLLOW traversal before using it to reach source.
+                    val anchorAttrs = try {
+                        WorkspaceSafeFiles.statEntryNoFollow(
+                            allowedSourceRoot,
+                            anchorRelativeSegments.joinToString("/"),
+                            target,
+                        )
+                    } catch (e: Throwable) {
+                        throw WorkspaceShellSecurityException(
+                            "Restricted shell refused: bind source anchor missing, symlinked, or unreadable for $target",
+                        )
+                    }
+                    if (anchorAttrs.isSymbolicLink || !anchorAttrs.isDirectory) {
+                        throw WorkspaceShellSecurityException(
+                            "Restricted shell refused: bind source anchor is not a real directory for $target",
+                        )
+                    }
+                }
+                validationRoot = allowedSourceRoot
+                validationRelPath = (anchorRelativeSegments + relSegments).joinToString("/")
             }
-            anchorRoot = anchorPath.toFile()
-            relPath = relSegments.joinToString("/")
         } else if (isSafeDevice) {
-            anchorRoot = File("/dev")
-            relPath = sourceNormalized.fileName?.toString()
+            validationRoot = deviceRootPath.toFile()
+            validationRelPath = sourceNormalized.fileName?.toString()
                 ?: throw WorkspaceShellSecurityException(
                     "Restricted shell refused: invalid device bind source for $target",
                 )
@@ -239,16 +290,16 @@ class ProotShellRunner(
             }
             val relative = allowedRootPath.relativize(sourceNormalized)
             val relSegments = (0 until relative.nameCount).map { relative.getName(it).toString() }
-            if (relSegments.any { it.isEmpty() || it == "." || it == ".." }) {
+            if (relSegments.isEmpty() || relSegments.any { it.isEmpty() || it == "." || it == ".." }) {
                 throw WorkspaceShellSecurityException(
                     "Restricted shell refused: invalid bind source path for $target",
                 )
             }
-            anchorRoot = allowedRootPath.toFile()
-            relPath = relSegments.joinToString("/")
+            validationRoot = allowedRootPath.toFile()
+            validationRelPath = relSegments.joinToString("/")
         }
         val attrs = try {
-            WorkspaceSafeFiles.statEntryNoFollow(anchorRoot, relPath, target)
+            WorkspaceSafeFiles.statEntryNoFollow(validationRoot, validationRelPath, target)
         } catch (e: Throwable) {
             throw WorkspaceShellSecurityException(
                 "Restricted shell refused: bind source missing, symlinked, or unreadable for $target",
@@ -457,6 +508,14 @@ class ProotShellRunner(
         proot: File,
     ): MutableList<String> {
         val restricted = isRestricted(context)
+        if (restricted && effectiveMountWorkspace(context)) {
+            // Reject this combination before appending the host filesDir bind below: otherwise
+            // the unrestricted `/workspace` bind is added without validation and pre-fills
+            // explicitTargets, masking a missing required task-private `/workspace` shadow.
+            throw WorkspaceShellSecurityException(
+                "Restricted shell refused: skipRootfsPatch cannot be combined with mounting /workspace",
+            )
+        }
         val guestTempDir = resolvedGuestTempDir(context)
         if (restricted) {
             // The host working directory of the proot tracee is a task-private directory, never
@@ -525,6 +584,10 @@ class ProotShellRunner(
             }
             if (target in explicitTargets) return@forEach
             if (mount.required || restricted || mount.source.exists()) {
+                // PRoot accepts only path strings for -b, so the validated FD-relative source path
+                // is re-resolved by PRoot at exec time. The residual validation-to-exec window is
+                // constrained by callers serializing commands (TaskScratchShell command mutex) and
+                // by --kill-on-exit above preventing prior guest processes from swapping sources.
                 val sourceForBind = if (restricted) {
                     mount.source.toPath().toAbsolutePath().normalize().toString()
                 } else {

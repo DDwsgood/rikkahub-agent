@@ -68,24 +68,35 @@ class ProotTempMountTest {
             WorkspaceBindMount(
                 source = source,
                 target = "/dev/$name",
+                trustedAnchorRoot = File("/dev"),
+                anchorRelativePath = name,
                 noDerefGuestTarget = true,
                 required = true,
                 sourceMustBeDirectory = false,
             )
         }
+        fun privateMount(source: File, target: String): WorkspaceBindMount =
+            WorkspaceBindMount(
+                source = source,
+                target = target,
+                trustedAnchorRoot = tempFolder.root,
+                anchorRelativePath = source.name,
+                noDerefGuestTarget = true,
+                required = true,
+            )
         val mountsByTarget = linkedMapOf<String, WorkspaceBindMount>()
         fun addMount(mount: WorkspaceBindMount) {
             mountsByTarget[mount.target] = mount
         }
         listOf(
-            WorkspaceBindMount(procDir, "/proc", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(sysDir, "/sys", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(devDir, "/dev", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(etcDir, "/etc", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(rootDir, "/root", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(homeDir, "/home", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(varDir, "/var", noDerefGuestTarget = true, required = true),
-            WorkspaceBindMount(workspaceDir, "/workspace", noDerefGuestTarget = true, required = true),
+            privateMount(procDir, "/proc"),
+            privateMount(sysDir, "/sys"),
+            privateMount(devDir, "/dev"),
+            privateMount(etcDir, "/etc"),
+            privateMount(rootDir, "/root"),
+            privateMount(homeDir, "/home"),
+            privateMount(varDir, "/var"),
+            privateMount(workspaceDir, "/workspace"),
         ).forEach(::addMount)
         deviceMounts.forEach(::addMount)
         extraMounts.forEach(::addMount)
@@ -179,11 +190,11 @@ class ProotTempMountTest {
             }
         }
 
-        val scratchContext = restrictedContext(context)
+        val scratchFixture = restrictedFixture(context)
         val scratch = ProotShellRunner(
             nativeLibraryDir = File(tempFolder.root, "native-lib"),
             mountWorkspace = false,
-        ).buildCommand(scratchContext, proot())
+        ).buildCommand(scratchFixture.context, proot())
         val guestTmp = File(context.tempDir, WorkspaceTempDirs.GUEST_DIR).absolutePath
         assertEquals("-b", scratch[scratch.indexOf("$guestTmp:/tmp!") - 1])
         assertEquals("/tmp", scratch[scratch.indexOf("-w") + 1])
@@ -201,6 +212,14 @@ class ProotTempMountTest {
             scratchSpecs.any { it.endsWith(":/proc!") } &&
                 scratchSpecs.any { it.endsWith(":/sys!") } &&
                 scratchSpecs.any { it.endsWith(":/dev!") })
+        val workspaceShadow = scratchFixture.context.bindMounts
+            .first { it.target.trimEnd('/') == "/workspace" }
+            .source
+        assertTrue(
+            "expected /workspace! bind from fixture shadow ${workspaceShadow.absolutePath}: $scratchSpecs",
+            scratchSpecs.contains("${workspaceShadow.absolutePath}:/workspace!"),
+        )
+        assertTrue(workspaceShadow.toPath().startsWith(tempFolder.root.toPath()))
     }
 
     @Test
@@ -284,6 +303,9 @@ class ProotTempMountTest {
                 "expected allowed safe device file-bind /dev/$name in $specs",
                 specs.contains("/dev/$name:/dev/$name!"),
             )
+            val deviceMount = fixture.context.bindMounts.first { it.target == "/dev/$name" }
+            assertEquals(File("/dev"), deviceMount.trustedAnchorRoot)
+            assertEquals(name, deviceMount.anchorRelativePath)
         }
         assertTrue(
             "restricted shell must not bind host /proc,/sys,/dev dirs: $specs",
@@ -428,27 +450,168 @@ class ProotTempMountTest {
     }
 
     @Test
-    fun `restricted launch refuses missing private overlays and missing guest tmp`() {
+    fun `restricted launch refuses missing private overlays for each required shadow and missing guest tmp`() {
         val context = newContext()
         val taskTmp = tempFolder.newFolder("task-guest-tmp-missing-overlay")
-        val base = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
-        val withoutEtc = base.copy(
-            bindMounts = base.bindMounts.filterNot { it.target.trimEnd('/') == "/etc" },
+        val requiredTargets = listOf(
+            "/proc",
+            "/sys",
+            "/dev",
+            "/etc",
+            "/root",
+            "/home",
+            "/var",
+            "/workspace",
+            "/tmp",
         )
-        val etcError = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
-            runner().buildCommand(withoutEtc, proot())
+        for (target in requiredTargets) {
+            val fixture = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+            val contextToTest = if (target == "/tmp") {
+                fixture.copy(
+                    guestTempDirOverride = File(tempFolder.root, "missing-task-guest-tmp-${System.nanoTime()}"),
+                )
+            } else {
+                fixture.copy(
+                    bindMounts = fixture.bindMounts.filterNot { it.target.trimEnd('/') == target },
+                )
+            }
+            val error = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+                runner().buildCommand(contextToTest, proot())
+            }
+            val expectedToken = if (target == "/tmp") "temp" else target
+            assertTrue(
+                "expected missing shadow error for $target, got: ${error.message}",
+                error.message.orEmpty().contains(expectedToken),
+            )
         }
-        assertTrue(etcError.message.orEmpty().contains("/etc"))
+    }
 
-        val withoutTmp = context.copy(
-            mountWorkspace = false,
-            guestTempDirOverride = File(tempFolder.root, "missing-task-guest-tmp"),
-            bindMounts = base.bindMounts,
-            allowedSourceRoot = tempFolder.root,
+    @Test
+    fun `restricted launch validates explicit trusted anchor paths`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-anchor")
+        val base = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+        val anchoredDir = tempFolder.newFolder("anchored-dir")
+
+        // Production-style anchors on fixture shadows and devices are accepted.
+        val fixtureShadow = base.bindMounts.first { it.target.trimEnd('/') == "/proc" }
+        assertEquals(tempFolder.root, fixtureShadow.trustedAnchorRoot)
+        assertEquals(fixtureShadow.source.name, fixtureShadow.anchorRelativePath)
+        val fixtureDevice = base.bindMounts.first { it.target == "/dev/null" }
+        assertEquals(File("/dev"), fixtureDevice.trustedAnchorRoot)
+        assertEquals("null", fixtureDevice.anchorRelativePath)
+
+        val valid = base.copy(
+            bindMounts = base.bindMounts + WorkspaceBindMount(
+                source = anchoredDir,
+                target = "/opt",
+                trustedAnchorRoot = tempFolder.root,
+                anchorRelativePath = anchoredDir.name,
+                noDerefGuestTarget = true,
+                required = true,
+            ),
         )
-        val tmpError = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
-            runner().buildCommand(withoutTmp, proot())
+        val command = runner().buildCommand(valid, proot())
+        assertTrue(command.contains("${anchoredDir.absolutePath}:/opt!"))
+
+        // anchorRelativePath resolves to a different source than the declared source.
+        val mismatch = base.copy(
+            bindMounts = base.bindMounts + WorkspaceBindMount(
+                source = anchoredDir,
+                target = "/opt",
+                trustedAnchorRoot = tempFolder.root,
+                anchorRelativePath = "some-other-dir",
+                noDerefGuestTarget = true,
+                required = true,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(mismatch, proot())
         }
-        assertTrue(tmpError.message.orEmpty().contains("temp"))
+
+        // Anchor outside allowedSourceRoot is rejected even if its relative path resolves back
+        // into the allowed root.
+        val escapedAnchorRoot = tempFolder.root.parentFile!!.toPath().toAbsolutePath().normalize()
+        val escapedRel = "${tempFolder.root.name}/${anchoredDir.name}"
+        val escaped = base.copy(
+            bindMounts = base.bindMounts + WorkspaceBindMount(
+                source = anchoredDir,
+                target = "/opt",
+                trustedAnchorRoot = escapedAnchorRoot.toFile(),
+                anchorRelativePath = escapedRel,
+                noDerefGuestTarget = true,
+                required = true,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(escaped, proot())
+        }
+
+        // A symlinked ancestor inside allowedSourceRoot is rejected via FD-relative NOFOLLOW.
+        val realAnchorParent = tempFolder.newFolder("real-anchor-parent")
+        File(realAnchorParent, "child").mkdirs()
+        val linkedParent = File(tempFolder.root, "linked-anchor-parent")
+        Files.createSymbolicLink(linkedParent.toPath(), realAnchorParent.toPath())
+        val linkedSource = File(linkedParent, "child")
+        val ancestorLink = base.copy(
+            bindMounts = base.bindMounts + WorkspaceBindMount(
+                source = linkedSource,
+                target = "/opt",
+                trustedAnchorRoot = linkedParent,
+                anchorRelativePath = "child",
+                noDerefGuestTarget = true,
+                required = true,
+            ),
+        )
+        org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(ancestorLink, proot())
+        }
+
+        // anchor == source with empty/dot relative path must never pass as a directory source.
+        for (emptyRel in listOf("", ".", "child/..")) {
+            val selfAnchor = base.copy(
+                bindMounts = base.bindMounts + WorkspaceBindMount(
+                    source = anchoredDir,
+                    target = "/opt",
+                    trustedAnchorRoot = anchoredDir,
+                    anchorRelativePath = emptyRel,
+                    noDerefGuestTarget = true,
+                    required = true,
+                ),
+            )
+            org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+                runner().buildCommand(selfAnchor, proot())
+            }
+        }
+    }
+
+    @Test
+    fun `restricted launch refuses skipRootfsPatch with mountWorkspace and execute returns 126`() {
+        val context = newContext()
+        val taskTmp = tempFolder.newFolder("task-guest-tmp-skip-patch")
+        val base = restrictedFixture(context.copy(guestTempDirOverride = taskTmp)).context
+        val bad = base.copy(mountWorkspace = true, skipRootfsPatch = true)
+
+        val error = org.junit.Assert.assertThrows(WorkspaceShellSecurityException::class.java) {
+            runner().buildCommand(bad, proot())
+        }
+        assertTrue(
+            "unexpected security error: ${error.message}",
+            error.message.orEmpty().contains("skipRootfsPatch") ||
+                error.message.orEmpty().contains("/workspace"),
+        )
+
+        val linuxDir = bad.linuxDir
+        File(linuxDir, "bin").mkdirs()
+        File(linuxDir, "bin/sh").writeText("#!/bin/sh\n")
+        val nativeDir = File(tempFolder.root, "native-lib-execute").apply { mkdirs() }
+        File(nativeDir, "libproot_exec.so").writeText("stub")
+        File(nativeDir, "libproot_loader.so").writeText("stub")
+        val result = ProotShellRunner(nativeDir).execute(bad)
+        assertEquals(126, result.exitCode)
+        assertTrue(
+            "expected security refusal detail, got: ${result.stderr}",
+            result.stderr.contains("skipRootfsPatch") || result.stderr.contains("/workspace"),
+        )
     }
 }

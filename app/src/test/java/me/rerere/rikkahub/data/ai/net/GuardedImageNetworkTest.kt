@@ -166,7 +166,8 @@ class GuardedImageNetworkTest {
                 expectedMessage = "HTTP 404",
             )
 
-            // HTML response is rejected.
+            // HTML response is rejected. OkHttp's String.toResponseBody adds the UTF-8 charset
+            // parameter to the media type, so the exact production message includes it.
             val html = OkHttpClient.Builder().addInterceptor { chain ->
                 Response.Builder()
                     .request(chain.request())
@@ -180,7 +181,7 @@ class GuardedImageNetworkTest {
                 "https://example.com/a.png",
                 File(dir, "html.img"),
                 html,
-                expectedMessage = "unexpected_content_type: text/html",
+                expectedMessage = "unexpected_content_type: text/html; charset=utf-8",
             )
 
             // Oversized response is rejected.

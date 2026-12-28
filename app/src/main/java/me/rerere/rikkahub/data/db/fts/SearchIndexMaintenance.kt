@@ -107,7 +107,7 @@ internal object FtsRecoveryMarker {
             prefs.all
         } catch (e: Exception) {
             Log.w(TAG, "FtsRecoveryMarker: could not read marker snapshot", e)
-            emptyMap()
+            emptyMap<String, Any?>()
         }
         return MarkerSnapshot(
             phase = snapshotKey(prefs, all, KEY_RECOVERY_PHASE),

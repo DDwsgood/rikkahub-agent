@@ -627,6 +627,221 @@
     });
   }
 
+  const DATATABLE_MAX_ROWS = 500;
+  const DATATABLE_MAX_COLUMNS = 20;
+
+  function probeTableList(attr, stateExprs) {
+    if (attr == null) return { kind: 'dynamic' };
+    let expr = null;
+    if (attr.k === 'expr') {
+      expr = attr.expr.t === 'Ident' ? (stateExprs.get(attr.expr.name) || attr.expr) : attr.expr;
+    }
+    if (expr != null && expr.t === 'ArrayLit') {
+      if (!expr.items.some((item) => item.k === 'spread')) return { kind: 'ast', items: expr.items };
+      const value = staticExprValue(expr);
+      if (value === DYNAMIC_STATIC) return { kind: 'dynamic' };
+      if (Array.isArray(value)) return { kind: 'values', values: value };
+      return { kind: 'invalid' };
+    }
+    const value = expr != null ? staticExprValue(expr) : staticAttrValue(attr);
+    if (value === DYNAMIC_STATIC) return { kind: 'dynamic' };
+    if (Array.isArray(value)) return { kind: 'values', values: value };
+    return { kind: 'invalid' };
+  }
+
+  function tableRowIsObject(expr) {
+    if (expr == null) return null;
+    if (expr.t === 'ObjectLit') return true;
+    if (expr.t === 'ArrayLit' || expr.t === 'TemplateStr') return false;
+    if (expr.t === 'Literal') return isMap(expr.value);
+    if (expr.t === 'Ident' || expr.t === 'Call' || expr.t === 'Member') return null;
+    const value = staticExprValue(expr);
+    if (value === DYNAMIC_STATIC) return null;
+    return isMap(value);
+  }
+
+  function tableColumnKeyText(value) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return null;
+  }
+
+  function probeTableColumnValue(value) {
+    if (value === DYNAMIC_STATIC) return { kind: 'dynamic' };
+    if (value == null) return { kind: 'wrong' };
+    if (typeof value === 'string') {
+      return value.trim() === '' ? { kind: 'wrong' } : { kind: 'key', key: value };
+    }
+    if (isMap(value)) {
+      if (!Object.prototype.hasOwnProperty.call(value, 'key')) return { kind: 'missing' };
+      const rawKey = value.key;
+      if (rawKey === DYNAMIC_STATIC) return { kind: 'dynamic' };
+      if (rawKey == null) return { kind: 'missing' };
+      const key = tableColumnKeyText(rawKey);
+      if (key == null || key.trim() === '') return { kind: 'wrong' };
+      return { kind: 'key', key };
+    }
+    return { kind: 'wrong' };
+  }
+
+  function probeTableColumnObject(expr) {
+    if (expr.props.some((prop) => prop.k === 'spread')) return { kind: 'dynamic' };
+    let keyExpr = null;
+    let ambiguous = false;
+    for (const prop of expr.props) {
+      if (prop.k !== 'prop') continue;
+      let keyName;
+      if (prop.computed) {
+        const keyValue = prop.keyExpr != null ? staticExprValue(prop.keyExpr) : null;
+        if (keyValue === DYNAMIC_STATIC) {
+          ambiguous = true;
+          keyName = null;
+        } else {
+          const display = Expr.displayValue(keyValue);
+          keyName = display != null ? display : (keyValue == null ? null : String(keyValue));
+        }
+      } else {
+        keyName = prop.key;
+      }
+      if (keyName === 'key') keyExpr = prop.value;
+    }
+    if (ambiguous) return { kind: 'dynamic' };
+    if (keyExpr == null) return { kind: 'missing' };
+    const value = staticExprValue(keyExpr);
+    if (value === DYNAMIC_STATIC) return { kind: 'dynamic' };
+    if (value == null) return { kind: 'missing' };
+    const text = tableColumnKeyText(value);
+    if (text == null || text.trim() === '') return { kind: 'wrong' };
+    return { kind: 'key', key: text };
+  }
+
+  function probeTableColumnExpr(expr) {
+    if (expr.t === 'ObjectLit') return probeTableColumnObject(expr);
+    return probeTableColumnValue(staticExprValue(expr));
+  }
+
+  function validateTableColumnEntries(count, probeAt, issue) {
+    const seen = new Set();
+    let wrongReported = false;
+    let missingReported = false;
+    for (let index = 0; index < count; index++) {
+      const probe = probeAt(index);
+      if (probe.kind === 'key') {
+        if (seen.has(probe.key)) {
+          issue('duplicate-name', 'warning', '<DataTable> columns declares "' + probe.key + '" more than once');
+        } else {
+          seen.add(probe.key);
+        }
+      } else if (probe.kind === 'missing') {
+        if (!missingReported) {
+          issue('missing-prop', 'error', '<DataTable> column ' + (index + 1) + ' needs a key');
+          missingReported = true;
+        }
+      } else if (probe.kind === 'wrong') {
+        if (!wrongReported) {
+          issue('wrong-type', 'error', '<DataTable> column ' + (index + 1) + ' must be a non-empty string or { key, label } object');
+          wrongReported = true;
+        }
+      }
+    }
+  }
+
+  function validateDataTable(node, stateExprs, issue) {
+    const dataAttr = effectivePropAttr(node, 'data');
+    const columnsAttr = effectivePropAttr(node, 'columns');
+    const dataProbe = dataAttr != null ? probeTableList(dataAttr, stateExprs) : null;
+
+    if (dataProbe != null) {
+      if (dataProbe.kind === 'invalid') {
+        issue('wrong-type', 'error', '<DataTable> data must be a list of row objects');
+      } else if (dataProbe.kind === 'ast') {
+        const count = dataProbe.items.length;
+        if (count > DATATABLE_MAX_ROWS) {
+          issue('too-many', 'error', '<DataTable> supports at most ' + DATATABLE_MAX_ROWS + ' rows (got ' + count + ')');
+        } else {
+          let reported = false;
+          dataProbe.items.forEach((arg, index) => {
+            if (arg.k !== 'value' || reported) return;
+            if (tableRowIsObject(arg.expr) === false) {
+              issue('wrong-type', 'error', '<DataTable> data row ' + (index + 1) + ' must be an object');
+              reported = true;
+            }
+          });
+        }
+      } else if (dataProbe.kind === 'values') {
+        const count = dataProbe.values.length;
+        if (count > DATATABLE_MAX_ROWS) {
+          issue('too-many', 'error', '<DataTable> supports at most ' + DATATABLE_MAX_ROWS + ' rows (got ' + count + ')');
+        } else {
+          let reported = false;
+          dataProbe.values.forEach((item, index) => {
+            if (item === DYNAMIC_STATIC || reported) return;
+            if (!isMap(item)) {
+              issue('wrong-type', 'error', '<DataTable> data row ' + (index + 1) + ' must be an object');
+              reported = true;
+            }
+          });
+        }
+      }
+    }
+
+    const columnsProbe = columnsAttr != null ? probeTableList(columnsAttr, stateExprs) : null;
+    if (columnsProbe != null) {
+      if (columnsProbe.kind === 'invalid') {
+        issue('wrong-type', 'error', '<DataTable> columns must be a list of strings or { key, label } objects');
+      } else if (columnsProbe.kind === 'ast') {
+        const items = columnsProbe.items;
+        const count = items.length;
+        if (count === 0) {
+          issue('missing-prop', 'error', '<DataTable> columns must contain at least one column');
+        }
+        if (count > DATATABLE_MAX_COLUMNS) {
+          issue('too-many', 'error', '<DataTable> supports at most ' + DATATABLE_MAX_COLUMNS + ' columns (got ' + count + ')');
+        }
+        const inspect = Math.min(count, DATATABLE_MAX_COLUMNS + 1);
+        validateTableColumnEntries(
+          inspect,
+          (index) => {
+            const arg = items[index];
+            return arg.k === 'value' ? probeTableColumnExpr(arg.expr) : { kind: 'dynamic' };
+          },
+          issue,
+        );
+      } else if (columnsProbe.kind === 'values') {
+        const values = columnsProbe.values;
+        const count = values.length;
+        if (count === 0) {
+          issue('missing-prop', 'error', '<DataTable> columns must contain at least one column');
+        }
+        if (count > DATATABLE_MAX_COLUMNS) {
+          issue('too-many', 'error', '<DataTable> supports at most ' + DATATABLE_MAX_COLUMNS + ' columns (got ' + count + ')');
+        }
+        const inspect = Math.min(count, DATATABLE_MAX_COLUMNS + 1);
+        validateTableColumnEntries(inspect, (index) => probeTableColumnValue(values[index]), issue);
+      }
+    } else if (dataProbe != null) {
+      let firstRow = null;
+      if (dataProbe.kind === 'ast') {
+        const first = dataProbe.items.length > 0 ? dataProbe.items[0] : null;
+        if (first != null && first.k === 'value') {
+          const value = staticExprValue(first.expr);
+          if (value !== DYNAMIC_STATIC) firstRow = value;
+        }
+      } else if (dataProbe.kind === 'values' && dataProbe.values.length > 0) {
+        const value = dataProbe.values[0];
+        if (value !== DYNAMIC_STATIC) firstRow = value;
+      }
+      if (isMap(firstRow)) {
+        const count = Object.keys(firstRow).length;
+        if (count === 0) {
+          issue('missing-prop', 'error', '<DataTable> needs at least one column');
+        } else if (count > DATATABLE_MAX_COLUMNS) {
+          issue('too-many', 'error', '<DataTable> supports at most ' + DATATABLE_MAX_COLUMNS + ' columns (got ' + count + ')');
+        }
+      }
+    }
+  }
+
   function hasMeaningfulChildren(nodes) {
     return (nodes || []).some((node) => {
       switch (node.t) {
@@ -760,6 +975,7 @@
 
     const stateDecls = new Map();
     const stateStaticVals = new Map();
+    const stateStaticExprs = new Map();
     const deriveDecls = new Map();
     const templates = new Set();
     const clockDecls = new Map();
@@ -779,9 +995,14 @@
                   add('duplicate-name', 'warning', '"' + a.name + '" is declared twice', node.pos);
                 } else {
                   stateDecls.set(a.name, node.pos);
-                  if (a.value.k === 'static') stateStaticVals.set(a.name, a.value.value);
-                  else if (a.value.k === 'expr' && a.value.expr.t === 'Literal' && a.value.expr.value != null) {
-                    stateStaticVals.set(a.name, a.value.expr.value);
+                  if (a.value.k === 'static') {
+                    stateStaticVals.set(a.name, a.value.value);
+                    stateStaticExprs.set(a.name, { t: 'Literal', value: a.value.value });
+                  } else if (a.value.k === 'expr') {
+                    stateStaticExprs.set(a.name, a.value.expr);
+                    if (a.value.expr.t === 'Literal' && a.value.expr.value != null) {
+                      stateStaticVals.set(a.name, a.value.expr.value);
+                    }
                   }
                 }
               });
@@ -1097,6 +1318,8 @@
                 else requireNonBlankStaticProperty('src');
               } else if (tag === 'SearchImage') {
                 requireNonBlankStaticProperty('query');
+              } else if (tag === 'DataTable') {
+                validateDataTable(node, stateStaticExprs, structuralIssue);
               }
             }
 

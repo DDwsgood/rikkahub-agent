@@ -96,6 +96,7 @@ internal object RikkaUiChecker {
         // 1. Collect declarations (<state>, <derive>, <define>)
         val stateDecls = linkedMapOf<String, Int>()
         val stateStaticVals = linkedMapOf<String, Any>()
+        val stateStaticExprs = linkedMapOf<String, RikkaExpr>()
         val deriveDecls = linkedMapOf<String, Pair<RikkaExpr, Int>>()
         val templates = linkedSetOf<String>()
         val clockDecls = linkedMapOf<String, Int>()
@@ -116,9 +117,15 @@ internal object RikkaUiChecker {
                                     } else {
                                         stateDecls[a.name] = node.pos
                                         when (val v = a.value) {
-                                            is RikkaAttrValue.Static -> stateStaticVals[a.name] = v.value
-                                            is RikkaAttrValue.ExprVal -> if (v.expr is RikkaExpr.Literal && v.expr.value != null) {
-                                                stateStaticVals[a.name] = v.expr.value
+                                            is RikkaAttrValue.Static -> {
+                                                stateStaticVals[a.name] = v.value
+                                                stateStaticExprs[a.name] = RikkaExpr.Literal(v.value)
+                                            }
+                                            is RikkaAttrValue.ExprVal -> {
+                                                stateStaticExprs[a.name] = v.expr
+                                                if (v.expr is RikkaExpr.Literal && v.expr.value != null) {
+                                                    stateStaticVals[a.name] = v.expr.value
+                                                }
                                             }
                                             else -> {}
                                         }
@@ -444,6 +451,7 @@ internal object RikkaUiChecker {
                                     }
                                 }
                                 "SearchImage" -> requireNonBlankStaticProperty("query")
+                                "DataTable" -> validateDataTable(node, stateStaticExprs, structuralIssue)
                                 else -> {}
                             }
                         }
@@ -1112,6 +1120,333 @@ internal object RikkaUiChecker {
         }
         static.forEachIndexed { index, item ->
             if (item !== DYNAMIC_STATIC) validatePlotPoint(item, index, issue)
+        }
+    }
+
+    private sealed class StaticListProbe {
+        class AstItems(val items: List<RikkaArg>) : StaticListProbe()
+        class Values(val values: List<*>) : StaticListProbe()
+        object Dynamic : StaticListProbe()
+        object Invalid : StaticListProbe()
+    }
+
+    private sealed class ColumnProbe {
+        data class Key(val key: String) : ColumnProbe()
+        object Dynamic : ColumnProbe()
+        object MissingKey : ColumnProbe()
+        object WrongType : ColumnProbe()
+    }
+
+    private fun probeStaticList(
+        attr: RikkaAttrValue?,
+        stateExprs: Map<String, RikkaExpr>,
+    ): StaticListProbe {
+        if (attr == null) return StaticListProbe.Dynamic
+        val expr = when (attr) {
+            is RikkaAttrValue.ExprVal -> when (val e = attr.expr) {
+                is RikkaExpr.Ident -> stateExprs[e.name]
+                else -> e
+            }
+            else -> null
+        }
+        if (expr is RikkaExpr.ArrayLit) {
+            if (expr.items.none { it is RikkaArg.Spread }) {
+                return StaticListProbe.AstItems(expr.items)
+            }
+            val value = staticExprValue(expr)
+            return when {
+                value === DYNAMIC_STATIC -> StaticListProbe.Dynamic
+                value is List<*> -> StaticListProbe.Values(value)
+                else -> StaticListProbe.Invalid
+            }
+        }
+        val value = if (expr != null) staticExprValue(expr) else staticAttrValue(attr)
+        return when {
+            value === DYNAMIC_STATIC -> StaticListProbe.Dynamic
+            value is List<*> -> StaticListProbe.Values(value)
+            else -> StaticListProbe.Invalid
+        }
+    }
+
+    private fun staticRowValueIsObject(expr: RikkaExpr): Boolean? = when (expr) {
+        is RikkaExpr.ObjectLit -> true
+        is RikkaExpr.ArrayLit -> false
+        is RikkaExpr.TemplateStr -> false
+        is RikkaExpr.Literal -> expr.value is Map<*, *>
+        is RikkaExpr.Ident, is RikkaExpr.Call, is RikkaExpr.Member -> null
+        else -> {
+            val value = staticExprValue(expr)
+            if (value === DYNAMIC_STATIC) null else value is Map<*, *>
+        }
+    }
+
+    private fun columnKeyText(value: Any?): String? = when (value) {
+        is String -> value
+        is Number -> value.toString()
+        is Boolean -> value.toString()
+        else -> null
+    }
+
+    private fun probeColumnValue(value: Any?): ColumnProbe {
+        if (value === DYNAMIC_STATIC) return ColumnProbe.Dynamic
+        return when (value) {
+            null -> ColumnProbe.WrongType
+            is String -> if (value.isBlank()) ColumnProbe.WrongType else ColumnProbe.Key(value)
+            is Map<*, *> -> {
+                if (!value.containsKey("key")) {
+                    ColumnProbe.MissingKey
+                } else {
+                    val rawKey = value["key"]
+                    if (rawKey === DYNAMIC_STATIC) {
+                        ColumnProbe.Dynamic
+                    } else if (rawKey == null) {
+                        ColumnProbe.MissingKey
+                    } else {
+                        val key = columnKeyText(rawKey)
+                        if (key == null || key.isBlank()) ColumnProbe.WrongType else ColumnProbe.Key(key)
+                    }
+                }
+            }
+            else -> ColumnProbe.WrongType
+        }
+    }
+
+    private fun probeColumnExpr(expr: RikkaExpr): ColumnProbe = when (expr) {
+        is RikkaExpr.ObjectLit -> probeColumnObject(expr)
+        else -> probeColumnValue(staticExprValue(expr))
+    }
+
+    private fun probeColumnObject(expr: RikkaExpr.ObjectLit): ColumnProbe {
+        if (expr.props.any { it is RikkaObjProp.Spread }) return ColumnProbe.Dynamic
+        var keyExpr: RikkaExpr? = null
+        var ambiguous = false
+        for (prop in expr.props) {
+            if (prop !is RikkaObjProp.Prop) continue
+            val keyName = if (prop.computed) {
+                val keyValue = prop.keyExpr?.let { staticExprValue(it) }
+                if (keyValue === DYNAMIC_STATIC) {
+                    ambiguous = true
+                    null
+                } else {
+                    RikkaUiExpr.displayValue(keyValue) ?: keyValue?.toString()
+                }
+            } else {
+                prop.key
+            }
+            if (keyName == "key") keyExpr = prop.value
+        }
+        if (ambiguous) return ColumnProbe.Dynamic
+        val key = keyExpr ?: return ColumnProbe.MissingKey
+        val value = staticExprValue(key)
+        return when {
+            value === DYNAMIC_STATIC -> ColumnProbe.Dynamic
+            value == null -> ColumnProbe.MissingKey
+            else -> {
+                val text = columnKeyText(value)
+                if (text == null || text.isBlank()) ColumnProbe.WrongType else ColumnProbe.Key(text)
+            }
+        }
+    }
+
+    private fun validateColumnEntries(
+        count: Int,
+        probeAt: (Int) -> ColumnProbe,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        val seen = hashSetOf<String>()
+        var wrongReported = false
+        var missingReported = false
+        for (index in 0 until count) {
+            when (val probe = probeAt(index)) {
+                is ColumnProbe.Key -> {
+                    if (!seen.add(probe.key)) {
+                        issue(
+                            "duplicate-name",
+                            DiagnosticSeverity.WARNING,
+                            "<DataTable> columns declares \"${probe.key}\" more than once",
+                        )
+                    }
+                }
+                ColumnProbe.Dynamic -> {}
+                ColumnProbe.MissingKey -> {
+                    if (!missingReported) {
+                        issue(
+                            "missing-prop",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> column ${index + 1} needs a key",
+                        )
+                        missingReported = true
+                    }
+                }
+                ColumnProbe.WrongType -> {
+                    if (!wrongReported) {
+                        issue(
+                            "wrong-type",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> column ${index + 1} must be a non-empty string or { key, label } object",
+                        )
+                        wrongReported = true
+                    }
+                }
+            }
+        }
+    }
+
+    private fun validateDataTable(
+        node: RikkaNode.ElementNode,
+        stateExprs: Map<String, RikkaExpr>,
+        issue: (String, DiagnosticSeverity, String) -> Unit,
+    ) {
+        val dataAttr = effectivePropAttr(node, "data")
+        val columnsAttr = effectivePropAttr(node, "columns")
+        val dataProbe = if (dataAttr != null) probeStaticList(dataAttr, stateExprs) else null
+
+        if (dataProbe != null) {
+            when (dataProbe) {
+                is StaticListProbe.Invalid -> issue(
+                    "wrong-type",
+                    DiagnosticSeverity.ERROR,
+                    "<DataTable> data must be a list of row objects",
+                )
+                is StaticListProbe.AstItems -> {
+                    val count = dataProbe.items.size
+                    if (count > RikkaUiDataTablePolicy.MAX_ROWS) {
+                        issue(
+                            "too-many",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> supports at most ${RikkaUiDataTablePolicy.MAX_ROWS} rows (got $count)",
+                        )
+                    } else {
+                        var reported = false
+                        for ((index, arg) in dataProbe.items.withIndex()) {
+                            if (arg !is RikkaArg.Value) continue
+                            if (staticRowValueIsObject(arg.expr) == false && !reported) {
+                                issue(
+                                    "wrong-type",
+                                    DiagnosticSeverity.ERROR,
+                                    "<DataTable> data row ${index + 1} must be an object",
+                                )
+                                reported = true
+                            }
+                        }
+                    }
+                }
+                is StaticListProbe.Values -> {
+                    val count = dataProbe.values.size
+                    if (count > RikkaUiDataTablePolicy.MAX_ROWS) {
+                        issue(
+                            "too-many",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> supports at most ${RikkaUiDataTablePolicy.MAX_ROWS} rows (got $count)",
+                        )
+                    } else {
+                        var reported = false
+                        dataProbe.values.forEachIndexed { index, item ->
+                            if (item === DYNAMIC_STATIC) return@forEachIndexed
+                            if (item !is Map<*, *> && !reported) {
+                                issue(
+                                    "wrong-type",
+                                    DiagnosticSeverity.ERROR,
+                                    "<DataTable> data row ${index + 1} must be an object",
+                                )
+                                reported = true
+                            }
+                        }
+                    }
+                }
+                StaticListProbe.Dynamic -> {}
+            }
+        }
+
+        val columnsProbe = columnsAttr?.let { probeStaticList(it, stateExprs) }
+        if (columnsProbe != null) {
+            when (columnsProbe) {
+                is StaticListProbe.Invalid -> issue(
+                    "wrong-type",
+                    DiagnosticSeverity.ERROR,
+                    "<DataTable> columns must be a list of strings or { key, label } objects",
+                )
+                is StaticListProbe.AstItems -> {
+                    val items = columnsProbe.items
+                    val count = items.size
+                    if (count == 0) {
+                        issue(
+                            "missing-prop",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> columns must contain at least one column",
+                        )
+                    }
+                    if (count > RikkaUiDataTablePolicy.MAX_COLUMNS) {
+                        issue(
+                            "too-many",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> supports at most ${RikkaUiDataTablePolicy.MAX_COLUMNS} columns (got $count)",
+                        )
+                    }
+                    val inspect = minOf(count, RikkaUiDataTablePolicy.MAX_COLUMNS + 1)
+                    validateColumnEntries(
+                        count = inspect,
+                        probeAt = { index ->
+                            val arg = items[index]
+                            if (arg is RikkaArg.Value) probeColumnExpr(arg.expr) else ColumnProbe.Dynamic
+                        },
+                        issue = issue,
+                    )
+                }
+                is StaticListProbe.Values -> {
+                    val values = columnsProbe.values
+                    val count = values.size
+                    if (count == 0) {
+                        issue(
+                            "missing-prop",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> columns must contain at least one column",
+                        )
+                    }
+                    if (count > RikkaUiDataTablePolicy.MAX_COLUMNS) {
+                        issue(
+                            "too-many",
+                            DiagnosticSeverity.ERROR,
+                            "<DataTable> supports at most ${RikkaUiDataTablePolicy.MAX_COLUMNS} columns (got $count)",
+                        )
+                    }
+                    val inspect = minOf(count, RikkaUiDataTablePolicy.MAX_COLUMNS + 1)
+                    validateColumnEntries(
+                        count = inspect,
+                        probeAt = { index -> probeColumnValue(values[index]) },
+                        issue = issue,
+                    )
+                }
+                StaticListProbe.Dynamic -> {}
+            }
+        } else {
+            // No explicit columns: the renderer infers them from the first row's keys.
+            val firstRow: Any? = when (val probe = dataProbe) {
+                is StaticListProbe.AstItems -> {
+                    val first = probe.items.firstOrNull()
+                    if (first is RikkaArg.Value) {
+                        val value = staticExprValue(first.expr)
+                        value.takeIf { it !== DYNAMIC_STATIC }
+                    } else null
+                }
+                is StaticListProbe.Values -> probe.values.firstOrNull()?.takeIf { it !== DYNAMIC_STATIC }
+                else -> null
+            }
+            if (firstRow is Map<*, *>) {
+                val count = firstRow.size
+                when {
+                    count == 0 -> issue(
+                        "missing-prop",
+                        DiagnosticSeverity.ERROR,
+                        "<DataTable> needs at least one column",
+                    )
+                    count > RikkaUiDataTablePolicy.MAX_COLUMNS -> issue(
+                        "too-many",
+                        DiagnosticSeverity.ERROR,
+                        "<DataTable> supports at most ${RikkaUiDataTablePolicy.MAX_COLUMNS} columns (got $count)",
+                    )
+                }
+            }
         }
     }
 

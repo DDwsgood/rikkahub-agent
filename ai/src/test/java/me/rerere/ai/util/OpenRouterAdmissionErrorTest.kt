@@ -90,10 +90,12 @@ class OpenRouterAdmissionErrorTest {
         assertTrue("expected HttpException, got $failure", failure is HttpException)
         val http = failure as HttpException
         assertEquals(statusCode, http.statusCode)
+        val prefix = "Response stream failed (HTTP $statusCode): "
         assertEquals(
-            "Response stream failed (HTTP $statusCode): " + body.trim().take(500),
+            prefix + body.trim().take(500 - prefix.length),
             http.message,
         )
+        assertTrue("message must be bounded", (http.message?.length ?: 0) <= 500)
         return http
     }
 
@@ -119,6 +121,81 @@ class OpenRouterAdmissionErrorTest {
             "Response stream failed (HTTP 502): <html>Bad Gateway</html>",
             short.message,
         )
+    }
+
+    @Test
+    fun `parsed json error message is bounded and keeps metadata`() {
+        val longMessage = "x".repeat(100_000)
+        val failure = buildStreamFailureException(
+            transportFailure = null,
+            statusCode = 429,
+            responseBody = """{"error":{"message":"$longMessage","metadata":{"limit_source":"openrouter_admission_control"}}}""",
+            retryAfterMs = 7_000L,
+        )
+
+        assertTrue(failure is HttpException)
+        val http = failure as HttpException
+        assertEquals(429, http.statusCode)
+        assertEquals(7_000L, http.retryAfterMs)
+        assertEquals("openrouter_admission_control", http.limitSource)
+        assertEquals(500, http.message?.length)
+        assertEquals(longMessage.take(500), http.message)
+    }
+
+    @Test
+    fun `no standard field long json object is bounded before unbounded serialization`() {
+        val tailMarker = "TAIL_MARKER_MUST_NOT_APPEAR"
+        val longBody = """{"metadata":{"limit_source":"openrouter_admission_control"},"payload":"${"y".repeat(100_000)}$tailMarker"}"""
+        val failure = buildStreamFailureException(
+            transportFailure = null,
+            statusCode = 429,
+            responseBody = longBody,
+            retryAfterMs = 3_000L,
+        )
+
+        assertTrue(failure is HttpException)
+        val http = failure as HttpException
+        assertEquals(429, http.statusCode)
+        assertEquals(3_000L, http.retryAfterMs)
+        assertEquals("openrouter_admission_control", http.limitSource)
+        val message = http.message.orEmpty()
+        assertEquals(500, message.length)
+        assertTrue(message.startsWith("{\"metadata\":"))
+        assertTrue(!message.contains(tailMarker))
+    }
+
+    @Test
+    fun `long json array and direct long primitive messages are bounded`() {
+        val longText = "z".repeat(100_000)
+        val fromArray = buildStreamFailureException(
+            transportFailure = null,
+            statusCode = 502,
+            responseBody = """[{"message":"$longText"}]""",
+        )
+        assertTrue(fromArray is HttpException)
+        val arrayHttp = fromArray as HttpException
+        assertEquals(502, arrayHttp.statusCode)
+        assertEquals(500, arrayHttp.message?.length)
+        assertEquals(longText.take(500), arrayHttp.message)
+
+        val directPrimitive = Json.parseToJsonElement("\"$longText\"").parseErrorDetail(statusCode = 503)
+        assertEquals(503, directPrimitive.statusCode)
+        assertEquals(500, directPrimitive.message?.length)
+        assertEquals(longText.take(500), directPrimitive.message)
+
+        val noFieldArray = buildStreamFailureException(
+            transportFailure = null,
+            statusCode = 429,
+            responseBody = """[{"metadata":{"limit_source":"openrouter_admission_control"},"payload":"${"w".repeat(100_000)}"}]""",
+            retryAfterMs = 4_000L,
+        )
+        assertTrue(noFieldArray is HttpException)
+        val noFieldHttp = noFieldArray as HttpException
+        assertEquals(429, noFieldHttp.statusCode)
+        assertEquals(4_000L, noFieldHttp.retryAfterMs)
+        assertEquals("openrouter_admission_control", noFieldHttp.limitSource)
+        assertEquals(500, noFieldHttp.message?.length)
+        assertTrue(noFieldHttp.message.orEmpty().startsWith("[{\"metadata\":"))
     }
 
     @Test

@@ -40,6 +40,94 @@ private fun JsonObject.findLimitSource(): String? {
         .firstOrNull()
 }
 
+private fun StringBuilder.appendBoundedJsonString(value: String, maxLength: Int) {
+    append('"')
+    for (ch in value) {
+        if (length >= maxLength) return
+        when (ch) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\b' -> append("\\b")
+            '\u000C' -> append("\\f")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch.code < 0x20) {
+                append("\\u")
+                append(ch.code.toString(16).padStart(4, '0'))
+            } else {
+                append(ch)
+            }
+        }
+    }
+    if (length < maxLength) append('"')
+}
+
+private fun appendBoundedJsonElement(
+    out: StringBuilder,
+    element: JsonElement,
+    depth: Int,
+    maxLength: Int,
+) {
+    if (out.length >= maxLength) return
+    when (element) {
+        is JsonObject -> {
+            if (depth >= 20) {
+                out.append('…')
+                return
+            }
+            out.append('{')
+            var first = true
+            for ((key, value) in element) {
+                if (out.length >= maxLength) break
+                if (!first) out.append(',')
+                first = false
+                out.appendBoundedJsonString(key, maxLength)
+                if (out.length >= maxLength) break
+                out.append(':')
+                appendBoundedJsonElement(out, value, depth + 1, maxLength)
+            }
+            if (out.length < maxLength) out.append('}')
+        }
+
+        is JsonArray -> {
+            if (depth >= 20) {
+                out.append('…')
+                return
+            }
+            out.append('[')
+            var first = true
+            for (item in element) {
+                if (out.length >= maxLength) break
+                if (!first) out.append(',')
+                first = false
+                appendBoundedJsonElement(out, item, depth + 1, maxLength)
+            }
+            if (out.length < maxLength) out.append(']')
+        }
+
+        is JsonPrimitive -> {
+            if (element.isString) {
+                out.appendBoundedJsonString(element.content, maxLength)
+            } else {
+                val raw = element.content
+                val remaining = maxLength - out.length
+                if (remaining > 0) out.append(raw, 0, minOf(raw.length, remaining))
+            }
+        }
+    }
+}
+
+/**
+ * Bounded compact JSON encoding for error payloads without a standard message field. This
+ * avoids materializing a huge Json.encodeToString string before truncation.
+ */
+private fun JsonElement.boundedJsonString(maxLength: Int = MAX_RAW_ERROR_LENGTH): String {
+    val out = StringBuilder(minOf(maxLength, 128))
+    appendBoundedJsonElement(out, this, depth = 0, maxLength = maxLength)
+    return out.toString().take(maxLength)
+}
+
 fun JsonElement.parseErrorDetail(
     statusCode: Int? = null,
     retryAfterMs: Long? = null,
@@ -62,9 +150,9 @@ fun JsonElement.parseErrorDetail(
                     limitSource = resolvedLimitSource,
                 )
             } else {
-                // 如果没有找到任何错误字段，序列化整个对象
+                // 如果没有找到任何错误字段，有界序列化整个对象（避免先生成无界大字符串）
                 HttpException(
-                    Json.encodeToString(JsonElement.serializer(), this),
+                    boundedJsonString(MAX_RAW_ERROR_LENGTH),
                     statusCode = statusCode,
                     retryAfterMs = retryAfterMs,
                     limitSource = resolvedLimitSource,
@@ -93,7 +181,7 @@ fun JsonElement.parseErrorDetail(
         is JsonPrimitive -> {
             // 对于基本类型，直接使用其内容 (covers JsonNull too — it's a JsonPrimitive subclass)
             HttpException(
-                this.jsonPrimitive.content,
+                this.jsonPrimitive.content.take(MAX_RAW_ERROR_LENGTH),
                 statusCode = statusCode,
                 retryAfterMs = retryAfterMs,
                 limitSource = limitSource,
@@ -161,7 +249,7 @@ fun buildStreamFailureException(
         if (parsed != null) {
             return if (transportFailure != null) {
                 HttpException(
-                    message = parsed.message ?: "HTTP error",
+                    message = (parsed.message ?: "HTTP error").take(MAX_RAW_ERROR_LENGTH),
                     statusCode = parsed.statusCode ?: httpStatus,
                     retryAfterMs = parsed.retryAfterMs ?: retryAfter,
                     cause = transportFailure,
@@ -177,18 +265,19 @@ fun buildStreamFailureException(
         return transportFailure ?: IOException("Response stream failed")
     }
 
-    val message = buildString {
+    val header = buildString {
         append("Response stream failed")
         if (httpStatus != null) append(" (HTTP $httpStatus)")
-        val detail = responseBody?.trim()?.takeIf { it.isNotEmpty() }
-            ?.take(MAX_RAW_ERROR_LENGTH)
-            ?: transportFailure?.message?.trim()?.takeIf { it.isNotEmpty() }
-                ?.take(MAX_RAW_ERROR_LENGTH)
-        if (detail != null) {
-            append(": ")
-            append(detail)
-        }
     }
+    val rawDetail = responseBody?.trim()?.takeIf { it.isNotEmpty() }
+        ?: transportFailure?.message?.trim()?.takeIf { it.isNotEmpty() }
+    val message = if (rawDetail != null) {
+        val separator = ": "
+        val detailBudget = (MAX_RAW_ERROR_LENGTH - header.length - separator.length).coerceAtLeast(0)
+        header + separator + rawDetail.take(detailBudget)
+    } else {
+        header
+    }.take(MAX_RAW_ERROR_LENGTH)
     return HttpException(
         message = message,
         statusCode = httpStatus,

@@ -156,6 +156,7 @@ internal fun retryAfterMsFromFailure(failure: Throwable): Long? =
 internal const val OPENROUTER_ADMISSION_CONTROL_LIMIT_SOURCE = "openrouter_admission_control"
 internal val ADMISSION_RETRY_DELAYS_MS = listOf(5_000L, 15_000L, 30_000L)
 internal const val MAX_ADMISSION_RETRY_AFTER_MS = 60_000L
+/** Retries allowed after the initial request (initial + 3 retries = 4 total requests). */
 internal const val OPENROUTER_ADMISSION_MAX_RETRIES = 3
 
 /**

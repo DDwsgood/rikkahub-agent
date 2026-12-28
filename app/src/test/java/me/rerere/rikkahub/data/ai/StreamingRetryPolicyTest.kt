@@ -759,12 +759,15 @@ class StreamingRetryPolicyTest {
     }
 
     @Test
-    fun `admission 429 retries are capped at three attempts in all paths`() {
+    fun `admission 429 permits three retries after the initial request in all paths`() {
+        assertEquals(3, OPENROUTER_ADMISSION_MAX_RETRIES)
         val admission = HttpException(
             "busy",
             statusCode = 429,
             limitSource = "openrouter_admission_control",
         )
+        // retryAttempt counts retries already performed: 0, 1, 2 allow three retries after the
+        // initial request (four total requests); retryAttempt == 3 stops.
         for (retryAttempt in 0..2) {
             assertTrue(shouldRetryInteractiveGenerationFailure(admission, retryAttempt))
             assertTrue(
@@ -775,6 +778,102 @@ class StreamingRetryPolicyTest {
         assertFalse(shouldRetryInteractiveGenerationFailure(admission, 3))
         assertFalse(shouldRetryGenerationStreamFailure(admission, 3L, 5, false))
         assertFalse(shouldRetryTaskGenerationFailure(admission, 3))
+    }
+
+    @Test
+    fun `admission retry then non admission failure returns to the normal retry window budget`() = runBlocking {
+        val baseline = listOf(UIMessage.user("go"))
+        val admission = HttpException(
+            "busy",
+            statusCode = 429,
+            limitSource = "openrouter_admission_control",
+        )
+        val serverError = HttpException("server", statusCode = 503)
+        var nowMs = 0L
+        var attempts = 0
+        val budgets = mutableListOf<RetryWindowBudget>()
+        val scheduledDelays = mutableListOf<Long>()
+        val result = runTaskRetryableModelStep(
+            initialMessages = baseline,
+            isTaskSession = false,
+            drainSteer = { emptyList() },
+            onSteerInjected = {},
+            onRollback = { _, _ -> },
+            onRetryScheduled = { _, delayMs, _ -> scheduledDelays += delayMs },
+            onRecovered = {},
+            monotonicClockMs = { nowMs },
+            sleepMs = { nowMs += it },
+            attemptExecution = { _, budget ->
+                attempts++
+                budgets += budget
+                when (attempts) {
+                    1 -> throw admission
+                    2 -> throw serverError
+                    else -> baseline
+                }
+            },
+            currentAttemptMessages = { baseline },
+            maxRetries = 12,
+            retryWindowMs = 60_000L,
+        )
+
+        assertEquals(baseline, result)
+        assertEquals(3, attempts)
+        assertEquals(listOf(5_000L, 4_230L), scheduledDelays)
+        assertEquals(
+            RetryWindowBudget.Bounded(ADMISSION_RETRY_TOTAL_BUDGET_MS - 5_000L),
+            budgets[1],
+        )
+        // After the non-admission 503, the normal 60s window applies again to the retry attempt.
+        assertEquals(RetryWindowBudget.Bounded(50_770L), budgets.last())
+    }
+
+    @Test
+    fun `admission retry after deducts onBeforeRetry wait across attempts`() = runBlocking {
+        val baseline = listOf(UIMessage.user("go"))
+        val failure = HttpException(
+            "busy",
+            statusCode = 429,
+            retryAfterMs = 60_000L,
+            limitSource = "openrouter_admission_control",
+        )
+        var nowMs = 0L
+        var attempts = 0
+        val budgets = mutableListOf<RetryWindowBudget>()
+        val scheduledDelays = mutableListOf<Long>()
+        val result = runTaskRetryableModelStep(
+            initialMessages = baseline,
+            isTaskSession = false,
+            drainSteer = { emptyList() },
+            onSteerInjected = {},
+            onRollback = { _, _ -> },
+            onRetryScheduled = { _, delayMs, _ -> scheduledDelays += delayMs },
+            onRecovered = {},
+            monotonicClockMs = { nowMs },
+            sleepMs = { nowMs += it },
+            attemptExecution = { _, budget ->
+                attempts++
+                budgets += budget
+                if (attempts == 1) throw failure
+                assertEquals(60_000L, nowMs)
+                baseline
+            },
+            currentAttemptMessages = { baseline },
+            maxRetries = 12,
+            retryWindowMs = 60_000L,
+            onBeforeRetry = {
+                if (attempts == 1) nowMs += 20_000L
+            },
+        )
+
+        assertEquals(baseline, result)
+        assertEquals(2, attempts)
+        // 60s Retry-After minus the 20s onBeforeRetry wait already spent.
+        assertEquals(listOf(40_000L), scheduledDelays)
+        assertEquals(
+            RetryWindowBudget.Bounded(ADMISSION_RETRY_TOTAL_BUDGET_MS - 60_000L),
+            budgets.last(),
+        )
     }
 
     @Test
